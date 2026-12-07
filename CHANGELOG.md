@@ -4,6 +4,16 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-07
+
+### Added
+
+- Non-breaking protocol negotiation across local and remote edges: `X-Latch-Protocol` / `X-Latch-Version` headers on Hub traffic, `/v1/health` capability discovery (`version`, `protocol`, `min_protocol`, `max_protocol`, `features`), and `426 Upgrade Required` only when a peer's major wire protocol generation is genuinely unsupported.
+- Local daemon version/IPC reporting in `Pong`, `TopSnapshot`, and `HubCtlResponse::Status`, soft version-skew advisories in `latch doctor` / `latch top`, `latch up --restart`, and `latch doctor --hubs` live Hub probing.
+- Fail-closed SQLite forward-schema guard (`StoreError::UnsupportedSchemaVersion`) so rolling back to an older binary never corrupts a newer database.
+- Optional `min_version` guard across `config.toml`, `hub.toml`, and `.config/latch.toml`, plus non-fatal stderr warnings on unknown top-level keys in `config.toml` and `hub.toml`.
+- End-to-end compatibility and release distribution test coverage (`compat_e2e.rs`), multi-arch GHCR container publishing, Homebrew tap formula generation, crates.io/`cargo-binstall` packaging, and `@machineyearningengineer/latch` npm wrapper.
+
 ## [0.1.0] - 2026-12-07
 
 ### Added
@@ -17,5 +27,6 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - Remote Hub (`latch hub`) with 6-digit SPAKE2+ pairing over TLS 1.3 (`X25519MLKEM768`), offline lease attenuation (`latch grant --save-as <alias>`, automatic `--hub --budget` child attenuation), RFC 9449 DPoP, on-behalf-of intersection, fork-safe CI OIDC (`latch up --oidc --alias <name>`), signed webhook bridge, `1Password` / `Bitwarden` / `SOPS` sync adapters, encrypted DR backups, and `<100 ms` active stream revocation (`latch revoke`).
 - Mechanical workspace gate (`cargo xtask gate`) covering formatting, clippy, tracked-file limits, type boundaries, SQL query plans, cross-boundary E2E tests, and 80,000 kernel property-test cases.
 
-[Unreleased]: https://github.com/machineyearningengineer/latch/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/machineyearningengineer/latch/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/machineyearningengineer/latch/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/machineyearningengineer/latch/releases/tag/v0.1.0

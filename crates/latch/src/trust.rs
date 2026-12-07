@@ -50,6 +50,8 @@ pub enum TrustError {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RepoManifest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_version: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -249,6 +251,10 @@ impl RepoManifest {
         if let Some(raw_cur) = parsed.currency.as_deref() {
             CurrencyCode::parse(raw_cur)
                 .map_err(|e| TrustError::UnsafeManifest(format!("invalid currency: {e}")))?;
+        }
+        if let Some(req) = parsed.min_version.as_deref() {
+            crate::compat::check_min_version(brand::REPO_MANIFEST, req)
+                .map_err(TrustError::UnsafeManifest)?;
         }
         if let Some(usd) = parsed.budget_usd
             && (!usd.is_finite() || usd < 0.0)

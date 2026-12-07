@@ -158,7 +158,9 @@ CREATE TABLE IF NOT EXISTS budget_counters (
 "#;
 
 /// Applies connection pragmas and initializes/migrates the schema.
-pub fn initialize(conn: &Connection) -> rusqlite::Result<()> {
+///
+/// Fails closed if the database already contains a schema version newer than [`SCHEMA_VERSION`].
+pub fn initialize(conn: &Connection) -> Result<(), crate::store::StoreError> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA foreign_keys = ON;
@@ -166,6 +168,19 @@ pub fn initialize(conn: &Connection) -> rusqlite::Result<()> {
          PRAGMA synchronous = NORMAL;",
     )?;
     conn.execute_batch(SCHEMA_DDL)?;
+    let max_ver: Option<i64> = conn.query_row(
+        crate::store::queries::SELECT_MAX_SCHEMA_VERSION,
+        [],
+        |row| row.get(0),
+    )?;
+    if let Some(db_ver) = max_ver
+        && db_ver > SCHEMA_VERSION
+    {
+        return Err(crate::store::StoreError::UnsupportedSchemaVersion {
+            db_ver,
+            supported: SCHEMA_VERSION,
+        });
+    }
     conn.execute(
         "INSERT OR IGNORE INTO schema_meta (version) VALUES (?1)",
         [SCHEMA_VERSION],

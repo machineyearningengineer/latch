@@ -14,6 +14,9 @@ pub struct RegisteredQuery {
     pub explainable: bool,
 }
 
+// --- Schema Version Guard ---
+pub const SELECT_MAX_SCHEMA_VERSION: &str = "SELECT MAX(version) FROM schema_meta";
+
 // --- Master Key Canary ---
 pub const SELECT_KEY_CANARY: &str = "SELECT verifier FROM key_canary WHERE id = 1";
 
@@ -200,6 +203,11 @@ pub const SUM_BUDGET_WINDOW: &str = "SELECT COALESCE(SUM(calls), 0), COALESCE(SU
 
 /// Complete list of queries audited by `gate-sql`.
 pub const REGISTERED_QUERIES: &[RegisteredQuery] = &[
+    RegisteredQuery {
+        name: "SELECT_MAX_SCHEMA_VERSION",
+        sql: SELECT_MAX_SCHEMA_VERSION,
+        explainable: true,
+    },
     RegisteredQuery {
         name: "SELECT_PRINCIPAL_BY_SUBJECT",
         sql: SELECT_PRINCIPAL_BY_SUBJECT,
@@ -678,6 +686,6 @@ mod tests {
 
         conn.execute_batch("ANALYZE;").unwrap();
         let plans = audit_query_plans(&conn).unwrap();
-        assert_eq!(plans.len(), 39);
+        assert_eq!(plans.len(), 40);
     }
 }

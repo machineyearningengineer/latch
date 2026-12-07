@@ -173,13 +173,14 @@ impl HubH2Client {
         method: Method,
         path_and_query: &str,
         body: Option<Bytes>,
-        extra_headers: HeaderMap,
+        mut extra_headers: HeaderMap,
     ) -> Result<Response<hyper::body::Incoming>, TunnelError> {
         self.sender
             .ready()
             .await
             .map_err(|e| TunnelError::Transport(e.to_string()))?;
 
+        crate::compat::stamp_client_request_headers(&mut extra_headers);
         let uri = self.full_request_url(path_and_query);
         let mut req_builder = Request::builder().method(method).uri(uri);
         for (k, v) in &extra_headers {

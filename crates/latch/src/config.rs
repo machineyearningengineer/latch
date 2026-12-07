@@ -28,6 +28,8 @@ pub enum ConfigError {
     TomlWrite(#[from] toml::ser::Error),
     #[error("invalid route key '{0}': {1}")]
     InvalidRouteKey(String, String),
+    #[error("{0}")]
+    UnsupportedVersion(String),
 }
 
 /// Canonical filesystem locations under `~/.latch/` (or `$LATCH_HOME` for isolated tests).
@@ -89,6 +91,8 @@ impl StatePaths {
 /// Top-level per-user config stored in `~/.latch/config.toml`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UserConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_version: Option<String>,
     #[serde(default)]
     pub defaults: DefaultsConfig,
     #[serde(default)]
@@ -261,7 +265,16 @@ impl UserConfig {
             return Ok(Self::default());
         }
         let raw = std::fs::read_to_string(path)?;
+        crate::compat::warn_unknown_toml_keys(
+            &path.display().to_string(),
+            &raw,
+            &["min_version", "defaults", "routes", "scopes", "profiles"],
+        );
         let cfg: Self = toml::from_str(&raw)?;
+        if let Some(req) = cfg.min_version.as_deref() {
+            crate::compat::check_min_version(&path.display().to_string(), req)
+                .map_err(ConfigError::UnsupportedVersion)?;
+        }
         for key in cfg.routes.keys() {
             RouteKey::parse(key)
                 .map_err(|e| ConfigError::InvalidRouteKey(key.clone(), e.to_string()))?;

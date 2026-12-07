@@ -27,6 +27,10 @@ pub enum StoreError {
         "master key does not match this database — restore your Keychain/backup key, or re-add/re-login routes"
     )]
     MasterKeyMismatch,
+    #[error(
+        "database schema v{db_ver} is newer than this latch binary (supports up to v{supported}) — upgrade latch or restore an older backup"
+    )]
+    UnsupportedSchemaVersion { db_ver: i64, supported: i64 },
 }
 
 /// Account row describing a configured local or remote upstream route.

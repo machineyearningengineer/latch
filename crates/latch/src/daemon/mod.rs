@@ -267,6 +267,8 @@ async fn handle_ctl_conn(
         Ok(CtlRequest::Ping) => CtlResponse::Pong {
             pid: std::process::id(),
             active_keepalive: router.active_keepalive_count().await,
+            version: Some(crate::compat::current_version().to_owned()),
+            ipc_protocol: Some(crate::compat::IPC_PROTOCOL_VERSION),
         },
         Ok(CtlRequest::Reload) => match router.reload_config().await {
             Ok(()) => CtlResponse::Ok {
@@ -381,7 +383,11 @@ async fn handle_ctl_conn(
         }
         Err(e) => CtlResponse::Error {
             code: "bad_request".to_owned(),
-            message: e.to_string(),
+            message: format!(
+                "daemon {} could not decode control request ({e}); if CLI and daemon versions differ, run: {} up --restart",
+                crate::compat::current_version(),
+                brand::APP_NAME
+            ),
         },
     };
 
@@ -407,6 +413,8 @@ async fn handle_data_conn(
     let resp = match serde_json::from_str::<DataRequest>(line.trim()) {
         Ok(DataRequest::Ping) => DataResponse::Pong {
             pid: std::process::id(),
+            version: Some(crate::compat::current_version().to_owned()),
+            ipc_protocol: Some(crate::compat::IPC_PROTOCOL_VERSION),
         },
         Ok(DataRequest::ListRoutes) => match router.list_routes().await {
             Ok(routes) => DataResponse::Routes { routes },
@@ -476,6 +484,8 @@ async fn handle_data_conn(
             DataResponse::Top {
                 snapshot: TopSnapshot {
                     pid: std::process::id(),
+                    version: Some(crate::compat::current_version().to_owned()),
+                    ipc_protocol: Some(crate::compat::IPC_PROTOCOL_VERSION),
                     active_keepalive: router.active_keepalive_count().await,
                     parked_eval_vms: router.parked_eval_vms(),
                     http_addr,
@@ -489,7 +499,11 @@ async fn handle_data_conn(
         }
         Err(e) => DataResponse::Error {
             code: "bad_request".to_owned(),
-            message: e.to_string(),
+            message: format!(
+                "daemon {} could not decode data request ({e}); if CLI and daemon versions differ, run: {} up --restart",
+                crate::compat::current_version(),
+                brand::APP_NAME
+            ),
         },
     };
 

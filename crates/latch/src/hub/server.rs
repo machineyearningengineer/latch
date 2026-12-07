@@ -238,6 +238,8 @@ async fn handle_hub_ctl_conn(stream: UnixStream, state: Arc<HubState>) {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .len();
             HubCtlResponse::Status {
+                version: Some(crate::compat::current_version().to_owned()),
+                protocol: Some(crate::compat::HUB_PROTOCOL_VERSION),
                 hub_pk_b64: state.hub_pk_b64(),
                 routes: cfg.routes.iter().map(|r| r.key.clone()).collect(),
                 active_revocations: rev_count,
@@ -353,39 +355,63 @@ async fn handle_hub_http(
         .unwrap_or("localhost");
     let request_url = format!("https://{host_authority}{path}");
 
-    match (method, path.as_str()) {
-        (Method::GET, "/v1/health") => {
-            let cfg = state.current_config();
-            let routes: Vec<&str> = cfg.routes.iter().map(|r| r.key.as_str()).collect();
-            json_ok(&serde_json::json!({
-                "status": "ok",
-                "hub_pk_b64": state.hub_pk_b64(),
-                "kx": kx_name,
-                "routes": routes,
-            }))
+    let mut resp = if let Err(msg) = crate::compat::check_hub_protocol_header(req.headers()) {
+        let payload = serde_json::json!({
+            "error": msg,
+            "code": "protocol_unsupported",
+            "hub_version": crate::compat::current_version(),
+            "min_protocol": crate::compat::HUB_MIN_PROTOCOL_VERSION,
+            "max_protocol": crate::compat::HUB_MAX_PROTOCOL_VERSION,
+        });
+        let mut r = json_ok(&payload);
+        *r.status_mut() = StatusCode::UPGRADE_REQUIRED;
+        r
+    } else {
+        match (method, path.as_str()) {
+            (Method::GET, "/v1/health") => {
+                let cfg = state.current_config();
+                let routes: Vec<&str> = cfg.routes.iter().map(|r| r.key.as_str()).collect();
+                json_ok(&serde_json::json!({
+                    "status": "ok",
+                    "version": crate::compat::current_version(),
+                    "protocol": crate::compat::HUB_PROTOCOL_VERSION,
+                    "min_protocol": crate::compat::HUB_MIN_PROTOCOL_VERSION,
+                    "max_protocol": crate::compat::HUB_MAX_PROTOCOL_VERSION,
+                    "features": crate::compat::HUB_FEATURES,
+                    "hub_pk_b64": state.hub_pk_b64(),
+                    "kx": kx_name,
+                    "routes": routes,
+                }))
+            }
+            (Method::POST, "/v1/pair/start") => handle_pair_start(req, &state).await,
+            (Method::POST, "/v1/pair/finish") => handle_pair_finish(req, &state).await,
+            (Method::POST, "/v1/oidc/exchange") => handle_oidc_exchange(req, &state).await,
+            (Method::POST, "/v1/oidc/revoke") => {
+                handle_oidc_revoke(req, &state, &request_url).await
+            }
+            (Method::GET, "/v1/events/stream") => {
+                handle_events_stream(req, state, &request_url).await
+            }
+            (Method::GET, "/v1/leases/revocations") => {
+                handle_revocations_stream(req, state, &request_url).await
+            }
+            (Method::POST, p) if p.starts_with("/v1/webhooks/") => {
+                let name = p.trim_start_matches("/v1/webhooks/");
+                handle_webhook_ingest(req, &state, name).await
+            }
+            (_, p) if p.starts_with("/v1/up/") => {
+                let rest = p.trim_start_matches("/v1/up/");
+                let (route, upstream_path) = match rest.split_once('/') {
+                    Some((r, tail)) => (r, format!("/{tail}")),
+                    None => (rest, "/".to_owned()),
+                };
+                handle_hub_upstream_proxy(req, state, route, &upstream_path, &request_url).await
+            }
+            _ => json_error(StatusCode::NOT_FOUND, "unknown hub endpoint"),
         }
-        (Method::POST, "/v1/pair/start") => handle_pair_start(req, &state).await,
-        (Method::POST, "/v1/pair/finish") => handle_pair_finish(req, &state).await,
-        (Method::POST, "/v1/oidc/exchange") => handle_oidc_exchange(req, &state).await,
-        (Method::POST, "/v1/oidc/revoke") => handle_oidc_revoke(req, &state, &request_url).await,
-        (Method::GET, "/v1/events/stream") => handle_events_stream(req, state, &request_url).await,
-        (Method::GET, "/v1/leases/revocations") => {
-            handle_revocations_stream(req, state, &request_url).await
-        }
-        (Method::POST, p) if p.starts_with("/v1/webhooks/") => {
-            let name = p.trim_start_matches("/v1/webhooks/");
-            handle_webhook_ingest(req, &state, name).await
-        }
-        (_, p) if p.starts_with("/v1/up/") => {
-            let rest = p.trim_start_matches("/v1/up/");
-            let (route, upstream_path) = match rest.split_once('/') {
-                Some((r, tail)) => (r, format!("/{tail}")),
-                None => (rest, "/".to_owned()),
-            };
-            handle_hub_upstream_proxy(req, state, route, &upstream_path, &request_url).await
-        }
-        _ => json_error(StatusCode::NOT_FOUND, "unknown hub endpoint"),
-    }
+    };
+    crate::compat::stamp_hub_response_headers(&mut resp);
+    resp
 }
 
 #[derive(Deserialize)]

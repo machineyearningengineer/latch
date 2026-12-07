@@ -534,10 +534,16 @@ async fn cmd_hub_ctl_simple(args: &[String], req: HubCtlRequest) -> ExitCode {
     let ctl_sock = resolve_hub_state_dir(args).join("hub-ctl.sock");
     match send_hub_ctl(&ctl_sock, &req).await {
         Ok(HubCtlResponse::Status {
+            version,
+            protocol,
             hub_pk_b64,
             routes,
             active_revocations,
         }) => {
+            if let Some(v) = version {
+                let p = protocol.unwrap_or(crate::compat::HUB_PROTOCOL_VERSION);
+                println!("version={v} (protocol v{p})");
+            }
             println!("hub_pk={hub_pk_b64}");
             println!("routes={}", routes.join(","));
             println!("revoked_roots={active_revocations}");

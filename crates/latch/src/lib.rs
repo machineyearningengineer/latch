@@ -4,6 +4,7 @@ pub mod action_card;
 pub mod add;
 pub mod budget;
 pub mod cli;
+pub mod compat;
 pub mod config;
 pub mod custody;
 pub mod daemon;

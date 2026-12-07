@@ -24,6 +24,8 @@ pub enum HubConfigError {
 /// Top-level `hub.toml` document.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HubConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_version: Option<String>,
     #[serde(default)]
     pub hub: HubSettings,
     #[serde(default)]
@@ -248,6 +250,20 @@ impl HubConfig {
         let digest = *blake3::hash(&raw).as_bytes();
         let text = std::str::from_utf8(&raw)
             .map_err(|e| HubConfigError::Invalid(format!("hub.toml is not UTF-8: {e}")))?;
+        crate::compat::warn_unknown_toml_keys(
+            &path.display().to_string(),
+            text,
+            &[
+                "min_version",
+                "hub",
+                "members",
+                "bots",
+                "routes",
+                "workloads",
+                "webhooks",
+                "external_custody",
+            ],
+        );
         let cfg: Self = toml::from_str(text)?;
         cfg.validate()?;
         Ok((cfg, digest))
@@ -262,6 +278,9 @@ impl HubConfig {
 
     /// Validates invariants across routes, members, bots, and workloads.
     pub fn validate(&self) -> Result<(), HubConfigError> {
+        if let Some(req) = self.min_version.as_deref() {
+            crate::compat::check_min_version("hub.toml", req).map_err(HubConfigError::Invalid)?;
+        }
         let mut seen_routes = BTreeSet::new();
         for route in &self.routes {
             RouteKey::parse(&route.key).map_err(|e| {

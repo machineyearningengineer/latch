@@ -68,6 +68,10 @@ pub enum CtlResponse {
     Pong {
         pid: u32,
         active_keepalive: usize,
+        #[serde(default)]
+        version: Option<String>,
+        #[serde(default)]
+        ipc_protocol: Option<u16>,
     },
     LeaseMinted {
         lease_id: String,
@@ -137,6 +141,10 @@ pub struct ActiveLeaseSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TopSnapshot {
     pub pid: u32,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub ipc_protocol: Option<u16>,
     pub active_keepalive: usize,
     pub parked_eval_vms: usize,
     pub http_addr: Option<String>,
@@ -162,14 +170,35 @@ pub struct TopEventRow {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum DataResponse {
-    Pong { pid: u32 },
-    Routes { routes: Vec<RouteSummary> },
-    Tools { tools: Vec<NamespacedTool> },
-    CallResult { result: McpCallResult },
-    EvalResult { value: Value },
-    Logs { lines: Vec<String> },
-    Top { snapshot: TopSnapshot },
-    Error { code: String, message: String },
+    Pong {
+        pid: u32,
+        #[serde(default)]
+        version: Option<String>,
+        #[serde(default)]
+        ipc_protocol: Option<u16>,
+    },
+    Routes {
+        routes: Vec<RouteSummary>,
+    },
+    Tools {
+        tools: Vec<NamespacedTool>,
+    },
+    CallResult {
+        result: McpCallResult,
+    },
+    EvalResult {
+        value: Value,
+    },
+    Logs {
+        lines: Vec<String>,
+    },
+    Top {
+        snapshot: TopSnapshot,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
 }
 
 /// Sends a control-plane request to `ctl_sock`, hard-refusing if `LATCH_LEASE` is set.
@@ -183,12 +212,21 @@ pub async fn send_data(data_sock: &Path, req: &DataRequest) -> Result<DataRespon
     send_json_line(data_sock, req).await
 }
 
+/// Returns `(pid, version, ipc_protocol)` if a live daemon responds on `data_sock`.
+pub async fn ping_daemon(data_sock: &Path) -> Option<(u32, Option<String>, Option<u16>)> {
+    match send_data(data_sock, &DataRequest::Ping).await {
+        Ok(DataResponse::Pong {
+            pid,
+            version,
+            ipc_protocol,
+        }) => Some((pid, version, ipc_protocol)),
+        _ => None,
+    }
+}
+
 /// Returns `true` if a live daemon responds on `data_sock`.
 pub async fn is_daemon_alive(data_sock: &Path) -> bool {
-    matches!(
-        send_data(data_sock, &DataRequest::Ping).await,
-        Ok(DataResponse::Pong { .. })
-    )
+    ping_daemon(data_sock).await.is_some()
 }
 
 async fn send_json_line<Req: Serialize, Resp: for<'de> Deserialize<'de>>(

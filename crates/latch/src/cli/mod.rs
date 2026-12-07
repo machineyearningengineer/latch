@@ -1,5 +1,6 @@
 //! Quiet, literal CLI command dispatch for `latch`.
 
+mod doctor;
 mod hub;
 mod hub_ops;
 mod m2;
@@ -16,7 +17,7 @@ use crate::cli::hub::{cmd_grant, cmd_hub, cmd_up_oidc, cmd_up_pair};
 use crate::cli::m2::{cmd_add, cmd_approve, cmd_gate, cmd_run, cmd_trust};
 use crate::cli::mcp::{cmd_mcp, fetch_routes_via_daemon_or_local, print_route_table};
 use crate::config::{StatePaths, UserConfig};
-use crate::custody::crypto::{load_or_create_master_key, load_or_create_master_key_with_backend};
+use crate::custody::crypto::load_or_create_master_key;
 use crate::custody::oauth::{now_unix_ms, run_interactive_login};
 use crate::custody::{InteractiveBrowserPrompt, OAuthStaticConfig};
 use crate::daemon::ipc::{
@@ -52,7 +53,7 @@ pub async fn dispatch(args: Vec<String>) -> ExitCode {
         "import" => cmd_import(&args[1..]).await,
         "mcp" => cmd_mcp(&args[1..]).await,
         "login" => cmd_login(&args[1..]).await,
-        "doctor" => cmd_doctor().await,
+        "doctor" => doctor::cmd_doctor(&args[1..]).await,
         "logs" | "log" => cmd_logs(&args[1..]).await,
         "top" => cmd_top(&args[1..]).await,
         "revoke" => cmd_revoke(&args[1..]).await,
@@ -192,7 +193,18 @@ async fn cmd_up(args: &[String]) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    if is_daemon_alive(&paths.data_sock).await {
+    let restart = args.iter().any(|a| a == "--restart");
+    if restart && is_daemon_alive(&paths.data_sock).await {
+        let _ = send_ctl(&paths.ctl_sock, &CtlRequest::Shutdown).await;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if !is_daemon_alive(&paths.data_sock).await {
+                break;
+            }
+        }
+    }
+
+    if !restart && is_daemon_alive(&paths.data_sock).await {
         println!("daemon running");
         return ExitCode::SUCCESS;
     }
@@ -433,104 +445,6 @@ async fn cmd_login(args: &[String]) -> ExitCode {
     }
 }
 
-async fn cmd_doctor() -> ExitCode {
-    let paths = match StatePaths::resolve() {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return ExitCode::from(1);
-        }
-    };
-
-    let mut issues = 0usize;
-    let daemon_up = is_daemon_alive(&paths.data_sock).await;
-    println!("daemon:  {}", if daemon_up { "running" } else { "stopped" });
-    println!("state:   {}", paths.root.display());
-
-    let loaded_key = match load_or_create_master_key_with_backend(
-        &paths.root,
-        paths.master_key_override.as_deref(),
-    ) {
-        Ok(loaded) => {
-            println!("custody: {}", loaded.backend);
-            Some(loaded)
-        }
-        Err(e) => {
-            println!("custody: error ({e})");
-            issues += 1;
-            None
-        }
-    };
-
-    match UserConfig::load(&paths.config_file) {
-        Ok(cfg) => {
-            println!("routes:  {}", cfg.routes.len());
-            let store = Store::open(&paths.db_file).ok();
-            if let (Some(s), Some(loaded)) = (store.as_ref(), loaded_key.as_ref())
-                && let Err(e) = s.verify_or_seed_master_key(&loaded.key)
-            {
-                println!("key:     error ({e})");
-                issues += 1;
-            }
-            let owner_id = store
-                .as_ref()
-                .and_then(|s| s.ensure_local_owner(now_unix_ms()).ok());
-
-            for (name, route) in &cfg.routes {
-                if route.kind == "stdio"
-                    && let Some(cmd) = route.command.as_deref()
-                    && !command_exists(cmd)
-                {
-                    println!("  {name}: missing command binary ({cmd})");
-                    issues += 1;
-                }
-                if route.kind == "oauth2"
-                    && let (Some(s), Some(oid)) = (store.as_ref(), owner_id)
-                {
-                    let has_tok = s
-                        .get_account(oid, name)
-                        .ok()
-                        .flatten()
-                        .and_then(|a| s.get_secret(a.id).ok().flatten())
-                        .is_some();
-                    if !has_tok {
-                        println!(
-                            "  {name}: auth required (run: {} login {name})",
-                            brand::APP_NAME
-                        );
-                        issues += 1;
-                    }
-                }
-                for env_name in &route.require_env {
-                    if std::env::var_os(env_name).is_none() {
-                        println!("  {name}: missing required env {env_name}");
-                        issues += 1;
-                    }
-                }
-            }
-            if let Some(s) = store.as_ref()
-                && let Ok(hubs) = s.list_paired_hubs(64)
-                && !hubs.is_empty()
-            {
-                println!("hubs:   {}", hubs.len());
-                for h in hubs {
-                    println!("  {} -> {}", h.alias, h.endpoint);
-                }
-            }
-        }
-        Err(e) => {
-            println!("config: error ({e})");
-            issues += 1;
-        }
-    }
-
-    if issues == 0 {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(1)
-    }
-}
-
 async fn cmd_logs(args: &[String]) -> ExitCode {
     let Some(route) = args.first() else {
         eprintln!(
@@ -609,8 +523,9 @@ async fn cmd_top(args: &[String]) -> ExitCode {
             return ExitCode::SUCCESS;
         }
         println!(
-            "pid={}  keep-alive={}  routes={}{}",
+            "pid={}  ver={}  keep-alive={}  routes={}{}",
             snapshot.pid,
+            snapshot.version.as_deref().unwrap_or("unknown"),
             snapshot.active_keepalive,
             snapshot.routes.len(),
             snapshot
@@ -619,6 +534,14 @@ async fn cmd_top(args: &[String]) -> ExitCode {
                 .map(|a| format!("  http={a}"))
                 .unwrap_or_default()
         );
+        if snapshot.version.as_deref() != Some(crate::compat::current_version()) {
+            println!(
+                "note: daemon v{} != cli v{} (compatible; run '{} up --restart' when convenient)",
+                snapshot.version.as_deref().unwrap_or("unknown"),
+                crate::compat::current_version(),
+                brand::APP_NAME
+            );
+        }
         print_route_table(&snapshot.routes);
         if !snapshot.active_leases.is_empty() || snapshot.hourly_spend_micros > 0 {
             println!(
@@ -744,41 +667,26 @@ async fn cmd_revoke(args: &[String]) -> ExitCode {
     }
 }
 
-fn command_exists(cmd: &str) -> bool {
-    let p = PathBuf::from(cmd);
-    if p.components().count() > 1 {
-        return p.is_file();
-    }
-    if let Some(path_env) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_env) {
-            if dir.join(cmd).is_file() {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 fn print_usage() {
     let app = brand::APP_NAME;
     let _ = writeln!(
         io::stdout(),
         "{app} {} — Use credentials. Never hold them.\n\n\
          Usage:\n  \
-           {app} up [--foreground | --install-agent | --stop | <code>@<host> | --oidc --hub <url> [--alias <name>]]\n  \
+           {app} up [--foreground | --install-agent | --restart | --stop | <code>@<host> | --oidc --hub <url> [--alias <name>]]\n  \
            {app} hub <init|serve|pair|gate|status|reload|revoke|sync-vault|backup|restore|install-service|stop>\n  \
            {app} grant --hub <alias> [--route <r>] [--budget <amount>] [--read-only] [--save-as <alias>]\n  \
            {app} import mcporter [path]\n  \
            {app} add <name> [--api-key-stdin] | [name] --from-env <.env> [--env-var <VAR>] [--shred]\n  \
            {app} trust [--revoke] [path]\n  \
-           {app} run [--hub <alias>] [--budget <amount>] [--route <r>] -- <cmd>\n  \
+           {app} run [--profile <name>] [--hub <alias>] [--budget <amount>] [--route <r>] -- <cmd>\n  \
            {app} gate [gate-id] [--deny] [-v] [--json]\n  \
            {app} approve <gate-id> [--deny] [-v]\n  \
            {app} mcp list [server] [--schema] [--json]\n  \
            {app} mcp call <server>.<tool> [--args '<json>'] [--json]\n  \
-           {app} mcp serve [--servers <a,b>] [--compact]\n  \
+           {app} mcp serve [--profile <name>] [--servers <a,b>] [--compact]\n  \
            {app} login <server>\n  \
-           {app} doctor\n  \
+           {app} doctor [--hubs]\n  \
            {app} log <route> [--limit N] [--stderr]\n  \
            {app} top [--json]\n  \
            {app} revoke <route|lease-id>",

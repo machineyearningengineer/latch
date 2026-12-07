@@ -71,6 +71,10 @@ pub struct HubPendingGate {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HubCtlResponse {
     Status {
+        #[serde(default)]
+        version: Option<String>,
+        #[serde(default)]
+        protocol: Option<u16>,
         hub_pk_b64: String,
         routes: Vec<String>,
         active_revocations: usize,
