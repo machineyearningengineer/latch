@@ -9,7 +9,7 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 ### Added
 
 - One-shot loopback browser card (`latch add [routes...] --web`) matching the Dark Cockpit design language, with blended route/secret compound inputs, progressive `+ Add key`, paste-anywhere / drag-and-drop `.env` batch expansion (skipping app-internal vars by default), 256-bit single-use token, and strict `Host` + `Origin` CSRF protection.
-- Remote Hub deployment guide and recipes: `docs/HUB.md`, `docs/hub/docker-compose.yml`, and `docs/hub/fly.toml` (raw TCP passthrough on port `8443` preserving end-to-end `X25519MLKEM768` TLS 1.3).
+- Remote Hub deployment guide and vendor-agnostic container recipe: `docs/HUB.md` and `docs/hub/docker-compose.yml` (raw TCP passthrough on port `8443` preserving end-to-end `X25519MLKEM768` TLS 1.3).
 
 ### Changed
 
