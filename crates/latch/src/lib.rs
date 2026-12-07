@@ -20,3 +20,4 @@ pub mod secret;
 pub mod store;
 pub mod trust;
 pub mod upstream;
+pub mod web_intake;

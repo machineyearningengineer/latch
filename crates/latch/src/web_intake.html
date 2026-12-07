@@ -1,0 +1,848 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>latch — seal credentials</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    background: #060607;
+    color: #f2f2f4;
+    font-family: "Space Grotesk", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    font-size: 14px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+  }
+  .shell {
+    max-width: 660px;
+    margin: 44px auto;
+    padding: 0 16px;
+  }
+  .module {
+    position: relative;
+    background: #131317;
+    border-radius: 26px;
+    padding: 30px 58px 28px 34px;
+    overflow: hidden;
+    transition: box-shadow 160ms ease;
+  }
+  .module.drag-over {
+    box-shadow: inset 0 0 0 1.5px rgba(251, 191, 36, 0.55);
+  }
+  .tick {
+    position: absolute;
+    width: 10px;
+    height: 10px;
+    pointer-events: none;
+    opacity: 0.24;
+    z-index: 3;
+  }
+  .tick.tl { top: 14px; left: 14px; border-top: 1px solid #fff; border-left: 1px solid #fff; }
+  .tick.tr { top: 14px; right: 14px; border-top: 1px solid #fff; border-right: 1px solid #fff; }
+  .tick.bl { bottom: 14px; left: 14px; border-bottom: 1px solid #fff; border-left: 1px solid #fff; }
+  .tick.br { bottom: 14px; right: 14px; border-bottom: 1px solid #fff; border-right: 1px solid #fff; }
+
+  .bayer-edge {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: 80px;
+    pointer-events: none;
+    z-index: 1;
+    opacity: 0;
+    transition: opacity 220ms ease;
+  }
+  .bayer-edge.visible { opacity: 1; }
+  .top, #intakeView, #doneView { position: relative; z-index: 2; }
+
+  .top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+  }
+  .brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .cam-bar { transition: fill 180ms ease; }
+  .cam-shell { transition: fill-opacity 180ms ease; }
+  .wordmark {
+    font-size: 16px;
+    font-weight: 600;
+    letter-spacing: -0.03em;
+    color: #fafafa;
+  }
+  .meta-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 16px;
+    font-family: "Paper Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 12px;
+    color: #71717a;
+  }
+  .ttl.warn { color: #fbbf24; }
+  .ttl.expired { color: #f87171; }
+
+  h1 {
+    margin-top: 26px;
+    margin-bottom: 18px;
+    font-size: 20px;
+    font-weight: 500;
+    letter-spacing: -0.025em;
+    color: #fafafa;
+  }
+
+  .rows {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .entry {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .compound {
+    display: flex;
+    align-items: center;
+    background: #0b0b0e;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 11px;
+    height: 44px;
+    transition: border-color 120ms ease;
+  }
+  .compound:focus-within {
+    border-color: rgba(255, 255, 255, 0.34);
+  }
+  .route-seg {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    width: 132px;
+    flex-shrink: 0;
+    height: 100%;
+    padding: 0 10px 0 13px;
+    border-right: 1px solid rgba(255, 255, 255, 0.07);
+  }
+  .route-input {
+    width: 100%;
+    min-width: 0;
+    background: transparent;
+    border: 0;
+    outline: none;
+    color: #e4e4e7;
+    font-family: "Paper Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 12.5px;
+    font-weight: 500;
+  }
+  .route-input::placeholder { color: #4a4a54; font-weight: 400; }
+  .key-ext {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    flex-shrink: 0;
+    color: #52525b;
+    text-decoration: none;
+    border-radius: 4px;
+    opacity: 0.55;
+    transition: color 120ms ease, opacity 120ms ease;
+  }
+  .compound:hover .key-ext, .compound:focus-within .key-ext { opacity: 1; }
+  .key-ext:hover { color: #fafafa; }
+
+  .secret-input {
+    flex: 1;
+    min-width: 0;
+    height: 100%;
+    background: transparent;
+    border: 0;
+    outline: none;
+    color: #fafafa;
+    font-family: "Paper Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 13px;
+    padding: 0 8px 0 13px;
+  }
+  .secret-input::placeholder { color: #46464f; }
+
+  .seg-icons {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding-right: 8px;
+    flex-shrink: 0;
+  }
+  .ico-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    border: 0;
+    background: transparent;
+    color: #5a5a66;
+    border-radius: 7px;
+    cursor: pointer;
+    transition: color 120ms ease, opacity 120ms ease;
+  }
+  .ico-btn:hover { color: #fafafa; }
+  .ico-btn.rm {
+    width: 0;
+    overflow: hidden;
+    opacity: 0;
+    pointer-events: none;
+    transition: width 120ms ease, opacity 120ms ease, color 120ms ease;
+  }
+  .compound:hover .ico-btn.rm,
+  .compound:focus-within .ico-btn.rm {
+    width: 26px;
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .ico-btn.rm:hover { color: #f87171; }
+
+  .url-input {
+    width: 100%;
+    background: #0b0b0e;
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    border-radius: 9px;
+    color: #a1a1aa;
+    font-family: "Paper Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 12px;
+    padding: 7px 13px;
+    outline: none;
+    transition: border-color 120ms ease;
+  }
+  .url-input::placeholder { color: #46464f; }
+  .url-input:focus { border-color: rgba(255, 255, 255, 0.28); }
+
+  .sub-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-top: 14px;
+  }
+  .add-btn {
+    border: 0;
+    background: none;
+    padding: 2px 0;
+    font-family: "Paper Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 12px;
+    color: #8b8b96;
+    cursor: pointer;
+    transition: color 120ms ease;
+  }
+  .add-btn:hover { color: #fafafa; }
+  .paste-hint {
+    font-size: 12px;
+    color: #52525b;
+  }
+
+  .skip-note {
+    margin-top: 10px;
+    font-family: "Paper Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 11.5px;
+    color: #63636e;
+    display: none;
+  }
+  .error-line {
+    margin-top: 12px;
+    color: #f87171;
+    font-family: "Paper Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 12px;
+    display: none;
+  }
+
+  .foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    margin-top: 26px;
+  }
+  .foot-note {
+    font-size: 12px;
+    color: #5a5a66;
+  }
+  .btns {
+    display: inline-flex;
+    align-items: center;
+    gap: 16px;
+  }
+  .cancel-btn {
+    border: 0;
+    background: none;
+    color: #71717a;
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    padding: 8px 4px;
+    transition: color 120ms ease;
+  }
+  .cancel-btn:hover { color: #f87171; }
+  .seal-btn {
+    border: 0;
+    border-radius: 999px;
+    background: #fafafa;
+    color: #09090a;
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    padding: 9px 22px;
+    cursor: pointer;
+    transition: opacity 120ms ease, transform 120ms ease;
+  }
+  .seal-btn:hover:not(:disabled) { opacity: 0.9; }
+  .seal-btn:active:not(:disabled) { transform: scale(0.98); }
+  .seal-btn:disabled { opacity: 0.25; cursor: not-allowed; }
+
+  .done {
+    display: none;
+    padding: 24px 0 8px;
+  }
+  .done-title {
+    font-size: 20px;
+    font-weight: 500;
+    letter-spacing: -0.025em;
+    color: #fafafa;
+  }
+  .done-sub {
+    margin-top: 8px;
+    color: #71717a;
+    font-size: 13px;
+  }
+  .done-list {
+    margin-top: 16px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    font-family: "Paper Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 12.5px;
+    color: #d4d4d8;
+  }
+  .hidden { display: none !important; }
+  @media (max-width: 560px) {
+    .module { padding: 24px 20px; }
+    .route-seg { width: 108px; }
+    .sub-bar, .foot { flex-direction: column; align-items: stretch; }
+    .btns { justify-content: flex-end; }
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <div id="module" class="module">
+    <span class="tick tl"></span>
+    <span class="tick tr"></span>
+    <span class="tick bl"></span>
+    <span class="tick br"></span>
+    <svg id="bayer" class="bayer-edge visible" viewBox="0 0 112 560" preserveAspectRatio="none" aria-hidden="true"></svg>
+
+    <div class="top">
+      <div class="brand">
+        <svg viewBox="0 0 64 64" width="24" height="24" aria-hidden="true">
+          <g transform="translate(32 32) scale(0.94) translate(-32 -32)">
+            <path class="cam-shell" fill="#FAFAFA" fill-opacity="1" d="M22 8H25V17H22C19.239 17 17 19.239 17 22V42C17 44.761 19.239 47 22 47H25V56H22C14.268 56 8 49.732 8 42V22C8 14.268 14.268 8 22 8Z"/>
+            <path class="cam-shell" fill="#FAFAFA" fill-opacity="1" d="M42 8H39V17H42C44.761 17 47 19.239 47 22V42C47 44.761 44.761 47 42 47H39V56H42C49.732 56 56 49.732 56 42V22C56 14.268 49.732 8 42 8Z"/>
+            <rect id="camBar" class="cam-bar" x="17" y="27.5" width="30" height="9" rx="4.5" fill="#FBBF24" transform="rotate(-45 32 32)"/>
+          </g>
+        </svg>
+        <span class="wordmark">latch</span>
+      </div>
+      <div class="meta-right">
+        <span id="custodyTag"></span>
+        <span id="ttlText" class="ttl">--:--</span>
+      </div>
+    </div>
+
+    <div id="intakeView">
+      <h1>Seal credentials</h1>
+
+      <div id="rows" class="rows"></div>
+
+      <datalist id="providerList">
+        <option value="openai"></option>
+        <option value="anthropic"></option>
+        <option value="gemini"></option>
+        <option value="github"></option>
+        <option value="stripe"></option>
+        <option value="linear"></option>
+        <option value="resend"></option>
+      </datalist>
+
+      <div class="sub-bar">
+        <button id="addBtn" class="add-btn" type="button">+ Add key</button>
+        <span class="paste-hint">Paste .env anywhere or drop a file</span>
+      </div>
+
+      <div id="skipNote" class="skip-note"></div>
+      <div id="errorBox" class="error-line"></div>
+
+      <div class="foot">
+        <div class="foot-note">127.0.0.1 only. Seals straight to your vault.</div>
+        <div class="btns">
+          <button id="cancelBtn" class="cancel-btn" type="button">Cancel</button>
+          <button id="sealBtn" class="seal-btn" type="button" disabled>Seal</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="doneView" class="done">
+      <div id="doneTitle" class="done-title">Sealed</div>
+      <div id="doneSub" class="done-sub">One-time loopback listener closed. Safe to close this tab.</div>
+      <div id="doneList" class="done-list"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+const BOOT = __LATCH_BOOT_JSON__;
+
+const CATALOG = {
+  openai:    { url: "https://api.openai.com",      keyUrl: "https://platform.openai.com/api-keys",       placeholder: "sk-proj-..." },
+  anthropic: { url: "https://api.anthropic.com",   keyUrl: "https://console.anthropic.com/settings/keys", placeholder: "sk-ant-..." },
+  gemini:    { url: "https://generativelanguage.googleapis.com", keyUrl: "https://aistudio.google.com/apikey", placeholder: "AIza..." },
+  github:    { url: "https://api.github.com",      keyUrl: "https://github.com/settings/tokens",          placeholder: "ghp_... or github_pat_..." },
+  stripe:    { url: "https://api.stripe.com",      keyUrl: "https://dashboard.stripe.com/apikeys",        placeholder: "sk_test_... or sk_live_..." },
+  linear:    { url: "https://api.linear.app",      keyUrl: "https://linear.app/settings/api",             placeholder: "lin_api_..." },
+  resend:    { url: "https://api.resend.com",      keyUrl: "https://resend.com/api-keys",                 placeholder: "re_..." },
+};
+
+const ENV_MAP = {
+  OPENAI_API_KEY: "openai",
+  ANTHROPIC_API_KEY: "anthropic",
+  GEMINI_API_KEY: "gemini",
+  GOOGLE_API_KEY: "gemini",
+  GITHUB_TOKEN: "github",
+  GH_TOKEN: "github",
+  STRIPE_API_KEY: "stripe",
+  STRIPE_SECRET_KEY: "stripe",
+  LINEAR_API_KEY: "linear",
+  RESEND_API_KEY: "resend",
+};
+
+const EYE_OPEN = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>';
+const EYE_OFF  = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9.9 4.2A10.7 10.7 0 0 1 12 4c6.4 0 10 8 10 8a18.5 18.5 0 0 1-2.2 3.2"/><path d="M6.6 6.6A18.2 18.2 0 0 0 2 12s3.6 7 10 7a10.4 10.4 0 0 0 5.4-1.6"/><line x1="2" y1="2" x2="22" y2="22"/></svg>';
+const EXT_ICO  = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17 17 7"/><path d="M8 7h9v9"/></svg>';
+const RM_ICO   = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>';
+
+let rows = [];
+let remainingSecs = BOOT.ttl_secs || 300;
+let submitted = false;
+
+function drawBayer(color) {
+  const M = [[0,8,2,10],[12,4,14,6],[3,11,1,9],[15,7,13,5]];
+  const svg = document.getElementById("bayer");
+  let out = "";
+  const cell = 4;
+  for (let y = 0; y < 140; y++) {
+    for (let x = 0; x < 28; x++) {
+      if (x >= 21 && (y <= 7 || y >= 132)) continue;
+      const nx = x / 27;
+      const ny = Math.abs((y / 139) - 0.5) * 2;
+      const density = Math.max(0, Math.pow(nx, 2.5) * (1 - 0.3 * ny) - 0.18);
+      const thresh = (M[y % 4][x % 4] + 0.5) / 16;
+      if (density > thresh) {
+        out += `<rect x="${x*cell}" y="${y*cell}" width="${cell-1}" height="${cell-1}" fill="${color}" fill-opacity="${(0.1 + 0.42 * nx).toFixed(2)}"/>`;
+      }
+    }
+  }
+  svg.innerHTML = out;
+}
+
+function setCamState(state) {
+  const bar = document.getElementById("camBar");
+  const shells = document.querySelectorAll(".cam-shell");
+  const bayer = document.getElementById("bayer");
+  if (state === "engaged") {
+    bar.setAttribute("x", "15");
+    bar.setAttribute("y", "27");
+    bar.setAttribute("width", "34");
+    bar.setAttribute("height", "10");
+    bar.setAttribute("rx", "5");
+    bar.setAttribute("fill", "#FAFAFA");
+    bar.removeAttribute("transform");
+    shells.forEach((s) => s.setAttribute("fill-opacity", "1"));
+    bayer.classList.remove("visible");
+  } else if (state === "cut") {
+    bar.setAttribute("x", "28");
+    bar.setAttribute("y", "16");
+    bar.setAttribute("width", "8");
+    bar.setAttribute("height", "32");
+    bar.setAttribute("rx", "4");
+    bar.setAttribute("fill", "#F87171");
+    bar.removeAttribute("transform");
+    shells.forEach((s) => s.setAttribute("fill-opacity", "0.4"));
+    drawBayer("#F87171");
+    bayer.classList.add("visible");
+  } else {
+    bar.setAttribute("x", "17");
+    bar.setAttribute("y", "27.5");
+    bar.setAttribute("width", "30");
+    bar.setAttribute("height", "9");
+    bar.setAttribute("rx", "4.5");
+    bar.setAttribute("fill", "#FBBF24");
+    bar.setAttribute("transform", "rotate(-45 32 32)");
+    shells.forEach((s) => s.setAttribute("fill-opacity", "1"));
+    drawBayer("#FBBF24");
+    bayer.classList.add("visible");
+  }
+}
+
+function mkRow(route, secret, urlOverride) {
+  const clean = (route || "").trim().toLowerCase();
+  const meta = CATALOG[clean] || {};
+  return {
+    route: clean,
+    url: urlOverride || meta.url || "",
+    secret: secret || "",
+    show: false,
+  };
+}
+
+function needsCustomUrl(row) {
+  return Boolean(row.route && !CATALOG[row.route]);
+}
+
+function ingestEnvBlock(text) {
+  const lines = text.split(/\r?\n/);
+  const parsed = [];
+  const skipped = [];
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) continue;
+    const cleaned = line.startsWith("export ") ? line.slice(7).trim() : line;
+    const eq = cleaned.indexOf("=");
+    if (eq <= 0) continue;
+    const varName = cleaned.slice(0, eq).trim();
+    let val = cleaned.slice(eq + 1).trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    }
+    if (!val) continue;
+    const mapped = ENV_MAP[varName.toUpperCase()];
+    if (mapped) {
+      parsed.push({ route: mapped, secret: val, url: CATALOG[mapped].url });
+    } else {
+      skipped.push(varName);
+    }
+  }
+  if (parsed.length === 0 && skipped.length === 0) return false;
+
+  if (parsed.length > 0) {
+    // Drop untouched blank rows before merging imported keys.
+    rows = rows.filter((r) => r.secret.trim().length > 0 || parsed.every((p) => p.route !== r.route));
+    for (const item of parsed) {
+      const idx = rows.findIndex((r) => r.route === item.route);
+      if (idx >= 0) {
+        rows[idx].secret = item.secret;
+        rows[idx].url = item.url;
+      } else {
+        rows.push(mkRow(item.route, item.secret, item.url));
+      }
+    }
+    // Clean any remaining empty unnamed placeholder row.
+    if (rows.length > 1) {
+      rows = rows.filter((r) => r.route || r.secret);
+    }
+    renderRows();
+    updateSealButton();
+  }
+
+  const note = document.getElementById("skipNote");
+  if (skipped.length > 0) {
+    const preview = skipped.slice(0, 4).join(", ") + (skipped.length > 4 ? ` +${skipped.length - 4}` : "");
+    note.textContent = `Skipped app vars: ${preview}`;
+    note.style.display = "block";
+  } else {
+    note.style.display = "none";
+  }
+  return true;
+}
+
+function isKeyValueBlob(text) {
+  if (!text) return false;
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+  if (lines.length === 0) return false;
+  const kvCount = lines.filter((l) => /^(export\s+)?[A-Z][A-Z0-9_]{2,}\s*=/.test(l)).length;
+  return kvCount >= 1 && (lines.length > 1 || kvCount === lines.length);
+}
+
+function initState() {
+  document.getElementById("custodyTag").textContent = BOOT.custody || "OS Keychain";
+  if (BOOT.routes && BOOT.routes.length > 0) {
+    rows = BOOT.routes.map((r) => mkRow(r.route, "", r.url));
+  } else {
+    rows = [mkRow("openai", "", "")];
+  }
+  setCamState("waiting");
+  renderRows();
+  updateSealButton();
+  tickTimer();
+  if (!BOOT.preview_only) {
+    setInterval(tickTimer, 1000);
+  }
+}
+
+function tickTimer() {
+  const txt = document.getElementById("ttlText");
+  if (remainingSecs <= 0) {
+    txt.textContent = "expired";
+    txt.className = "ttl expired";
+    setCamState("cut");
+    document.getElementById("sealBtn").disabled = true;
+    return;
+  }
+  const m = Math.floor(remainingSecs / 60);
+  const s = String(remainingSecs % 60).padStart(2, "0");
+  txt.textContent = `${m}:${s}`;
+  txt.className = remainingSecs <= 45 ? "ttl warn" : "ttl";
+  if (!submitted) remainingSecs -= 1;
+}
+
+function renderRows() {
+  const container = document.getElementById("rows");
+  container.innerHTML = "";
+  rows.forEach((row, idx) => {
+    const entry = document.createElement("div");
+    entry.className = "entry";
+
+    const bar = document.createElement("div");
+    bar.className = "compound";
+
+    const routeSeg = document.createElement("div");
+    routeSeg.className = "route-seg";
+
+    const rIn = document.createElement("input");
+    rIn.className = "route-input";
+    rIn.setAttribute("list", "providerList");
+    rIn.placeholder = "route";
+    rIn.value = row.route;
+    rIn.oninput = (e) => {
+      const next = e.target.value.trim().toLowerCase();
+      const wasCustom = needsCustomUrl(row);
+      row.route = next;
+      if (CATALOG[next]) row.url = CATALOG[next].url;
+      updateSealButton();
+      if (wasCustom !== needsCustomUrl(row)) {
+        renderRows();
+      }
+    };
+    routeSeg.appendChild(rIn);
+
+    const meta = CATALOG[row.route];
+    if (meta && meta.keyUrl) {
+      const a = document.createElement("a");
+      a.className = "key-ext";
+      a.href = meta.keyUrl;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      a.title = `Open ${row.route} API keys`;
+      a.innerHTML = EXT_ICO;
+      routeSeg.appendChild(a);
+    }
+    bar.appendChild(routeSeg);
+
+    const sIn = document.createElement("input");
+    sIn.className = "secret-input";
+    sIn.type = row.show ? "text" : "password";
+    sIn.autocomplete = "off";
+    sIn.spellcheck = false;
+    sIn.placeholder = (meta && meta.placeholder) || "paste secret or .env";
+    sIn.value = row.secret;
+    sIn.oninput = (e) => {
+      row.secret = e.target.value;
+      updateSealButton();
+    };
+    sIn.onpaste = (e) => {
+      const clip = (e.clipboardData || window.clipboardData).getData("text");
+      if (isKeyValueBlob(clip)) {
+        e.preventDefault();
+        ingestEnvBlock(clip);
+      }
+    };
+    bar.appendChild(sIn);
+
+    const icons = document.createElement("div");
+    icons.className = "seg-icons";
+
+    const eye = document.createElement("button");
+    eye.type = "button";
+    eye.className = "ico-btn";
+    eye.title = row.show ? "Hide secret" : "Reveal secret";
+    eye.innerHTML = row.show ? EYE_OFF : EYE_OPEN;
+    eye.onclick = () => {
+      row.show = !row.show;
+      sIn.type = row.show ? "text" : "password";
+      eye.title = row.show ? "Hide secret" : "Reveal secret";
+      eye.innerHTML = row.show ? EYE_OFF : EYE_OPEN;
+    };
+    icons.appendChild(eye);
+
+    if (rows.length > 1) {
+      const rm = document.createElement("button");
+      rm.type = "button";
+      rm.className = "ico-btn rm";
+      rm.title = "Remove row";
+      rm.innerHTML = RM_ICO;
+      rm.onclick = () => {
+        rows.splice(idx, 1);
+        renderRows();
+        updateSealButton();
+      };
+      icons.appendChild(rm);
+    }
+    bar.appendChild(icons);
+    entry.appendChild(bar);
+
+    if (needsCustomUrl(row)) {
+      const uIn = document.createElement("input");
+      uIn.className = "url-input";
+      uIn.type = "url";
+      uIn.placeholder = `https://api.${row.route || "example"}.com`;
+      uIn.value = row.url;
+      uIn.oninput = (e) => {
+        row.url = e.target.value.trim();
+        updateSealButton();
+      };
+      entry.appendChild(uIn);
+    }
+
+    container.appendChild(entry);
+  });
+}
+
+function collectPayload() {
+  return rows
+    .filter((r) => r.route.trim() && r.secret.trim())
+    .map((r) => ({ route: r.route.trim(), secret: r.secret.trim(), url: r.url.trim() || null }));
+}
+
+function updateSealButton() {
+  const items = collectPayload();
+  const btn = document.getElementById("sealBtn");
+  const n = items.length;
+  btn.textContent = n === 0 ? "Seal" : n === 1 ? "Seal 1 key" : `Seal ${n} keys`;
+  btn.disabled = n === 0 || submitted || remainingSecs <= 0;
+}
+
+function showError(msg) {
+  const box = document.getElementById("errorBox");
+  box.textContent = msg;
+  box.style.display = msg ? "block" : "none";
+}
+
+document.getElementById("addBtn").onclick = () => {
+  rows.push(mkRow("", "", ""));
+  renderRows();
+  const inputs = document.querySelectorAll(".route-input");
+  if (inputs.length > 0) inputs[inputs.length - 1].focus();
+  updateSealButton();
+};
+
+// Global paste & drag-and-drop .env support anywhere on the module.
+document.addEventListener("paste", (e) => {
+  if (e.target && e.target.classList && e.target.classList.contains("secret-input")) return;
+  const clip = (e.clipboardData || window.clipboardData).getData("text");
+  if (isKeyValueBlob(clip)) {
+    e.preventDefault();
+    ingestEnvBlock(clip);
+  }
+});
+
+const mod = document.getElementById("module");
+mod.addEventListener("dragover", (e) => { e.preventDefault(); mod.classList.add("drag-over"); });
+mod.addEventListener("dragleave", () => mod.classList.remove("drag-over"));
+mod.addEventListener("drop", async (e) => {
+  e.preventDefault();
+  mod.classList.remove("drag-over");
+  const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+  if (file && file.size <= 65536) {
+    const text = await file.text();
+    ingestEnvBlock(text);
+  }
+});
+
+document.getElementById("cancelBtn").onclick = async () => {
+  setCamState("cut");
+  if (!BOOT.preview_only) {
+    submitted = true;
+    try { await fetch(BOOT.cancel_path, { method: "POST" }); } catch (_) {}
+  }
+  document.getElementById("intakeView").classList.add("hidden");
+  document.getElementById("doneView").style.display = "block";
+  document.getElementById("doneTitle").textContent = "Cancelled";
+  document.getElementById("doneSub").textContent = "No secrets were saved. Safe to close this tab.";
+  document.getElementById("doneList").innerHTML = "";
+};
+
+document.getElementById("sealBtn").onclick = async () => {
+  showError("");
+  const items = collectPayload();
+  if (items.length === 0) return;
+  if (BOOT.preview_only) {
+    setCamState("engaged");
+    document.getElementById("intakeView").classList.add("hidden");
+    document.getElementById("doneView").style.display = "block";
+    document.getElementById("doneTitle").textContent =
+      `Sealed ${items.length} key${items.length === 1 ? "" : "s"}`;
+    document.getElementById("doneSub").textContent =
+      `Stored in ${BOOT.custody || "OS Keychain"}. Safe to close this tab.`;
+    const list = document.getElementById("doneList");
+    list.innerHTML = "";
+    items.forEach((it) => {
+      const s = document.createElement("span");
+      s.textContent = it.route;
+      list.appendChild(s);
+    });
+    return;
+  }
+  submitted = true;
+  updateSealButton();
+  try {
+    const res = await fetch(BOOT.submit_path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ items }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      submitted = false;
+      updateSealButton();
+      showError(data.error || `HTTP ${res.status}`);
+      return;
+    }
+    setCamState("engaged");
+    document.getElementById("intakeView").classList.add("hidden");
+    document.getElementById("doneView").style.display = "block";
+    const sealed = data.sealed || [];
+    document.getElementById("doneTitle").textContent =
+      `Sealed ${sealed.length} key${sealed.length === 1 ? "" : "s"}`;
+    document.getElementById("doneSub").textContent =
+      `Stored in ${BOOT.custody || "OS Keychain"}. One-time listener closed.`;
+    const list = document.getElementById("doneList");
+    list.innerHTML = "";
+    sealed.forEach((name) => {
+      const s = document.createElement("span");
+      s.textContent = name;
+      list.appendChild(s);
+    });
+  } catch (err) {
+    submitted = false;
+    updateSealButton();
+    showError(String(err));
+  }
+};
+
+initState();
+</script>
+</body>
+</html>

@@ -6,7 +6,7 @@ Run `latch --help` for concise usage from the terminal.
 |---|---|
 | `latch up [--install-agent \| --restart \| --stop]` | Manage the local daemon (`LaunchAgent` on macOS, `systemd --user` on Linux). |
 | `latch up <code>@<host>` / `--oidc [--alias <name>]` | Pair with a remote Hub via 6-digit code, or authenticate from CI via OIDC and persist the session. |
-| `latch add <name> [--api-key-stdin] \| [name] --from-env <.env> [--env-var <VAR>] [--shred]` | Seal API keys locally via hidden TTY prompt, stdin, or `.env` (`--shred` scrubs only imported keys). |
+| `latch add [routes...] --web \| <name> [--api-key-stdin] \| [name] --from-env <.env> [--env-var <VAR>] [--shred]` | Seal one or many API keys via private `127.0.0.1` browser card (`Keys` + `Paste .env`), hidden TTY prompt, stdin, or `.env`. |
 | `latch run [--hub <alias>] [--profile <name>] [--budget <amount>] [--route <r>] -- <cmd>` | Run a command with zero raw secrets in `env` and an exact spend cap. |
 | `latch gate [id] [--deny] [--yes] [-v]` | Review, approve, or deny pending human-approval gates. |
 | `latch mcp <list \| call \| serve>` | Inspect tools, call tools headlessly, or serve filtered stdio MCP (`--servers`, `--profile`, `--compact`). |

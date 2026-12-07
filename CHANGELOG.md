@@ -4,6 +4,18 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-07
+
+### Added
+
+- One-shot loopback browser card (`latch add [routes...] --web`) matching the Dark Cockpit design language, with blended route/secret compound inputs, progressive `+ Add key`, paste-anywhere / drag-and-drop `.env` batch expansion (skipping app-internal vars by default), 256-bit single-use token, and strict `Host` + `Origin` CSRF protection.
+- Remote Hub deployment guide and recipes: `docs/HUB.md`, `docs/hub/docker-compose.yml`, and `docs/hub/fly.toml` (raw TCP passthrough on port `8443` preserving end-to-end `X25519MLKEM768` TLS 1.3).
+
+### Changed
+
+- Rewrote `ARCHITECTURE.md` into a concise codebase map with native Mermaid diagrams for trust boundaries, request/policy verdicts, and non-cascading revocation.
+- Grouped `latch --help` into `Core`, `Inspect`, and `Remote Hub` sections, and updated `docs/AGENT-SETUP.md` with the 3-tier secret intake ladder (`request_secret` -> `--web` -> TTY).
+
 ## [0.1.1] - 2026-12-07
 
 ### Added
@@ -27,6 +39,7 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - Remote Hub (`latch hub`) with 6-digit SPAKE2+ pairing over TLS 1.3 (`X25519MLKEM768`), offline lease attenuation (`latch grant --save-as <alias>`, automatic `--hub --budget` child attenuation), RFC 9449 DPoP, on-behalf-of intersection, fork-safe CI OIDC (`latch up --oidc --alias <name>`), signed webhook bridge, `1Password` / `Bitwarden` / `SOPS` sync adapters, encrypted DR backups, and `<100 ms` active stream revocation (`latch revoke`).
 - Mechanical workspace gate (`cargo xtask gate`) covering formatting, clippy, tracked-file limits, type boundaries, SQL query plans, cross-boundary E2E tests, and 80,000 kernel property-test cases.
 
-[Unreleased]: https://github.com/machineyearningengineer/latch/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/machineyearningengineer/latch/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/machineyearningengineer/latch/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/machineyearningengineer/latch/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/machineyearningengineer/latch/releases/tag/v0.1.0

@@ -45,7 +45,7 @@ npm install -g @machineyearningengineer/latch
 
 ## Container (Remote Hub, multi-arch `linux/amd64` + `linux/arm64`)
 
-Pull the minimal `FROM scratch` image from GitHub Container Registry:
+Pull the minimal `FROM scratch` image from GitHub Container Registry (see [HUB.md](./HUB.md) for [Docker Compose](./hub/docker-compose.yml), container-cloud requirements, and `systemd` setup):
 
 ```sh
 docker pull ghcr.io/machineyearningengineer/latch:latest

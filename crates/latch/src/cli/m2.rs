@@ -12,14 +12,15 @@ use crate::add::{
     AddApiKeySpec, DotenvScrubOutcome, ImportDotenvSpec, add_api_key_route, import_from_dotenv,
 };
 use crate::config::StatePaths;
-use crate::custody::crypto::load_or_create_master_key;
+use crate::custody::crypto::load_or_create_master_key_with_backend;
 use crate::custody::oauth::now_unix_ms;
 use crate::daemon::ipc::{CtlRequest, CtlResponse, is_daemon_alive, send_ctl};
 use crate::gate::{LocalUserPresence, format_gate_id, parse_gate_id};
-use crate::process::ensure_not_inside_lease;
+use crate::process::{ensure_not_inside_lease, scrubbed_command};
 use crate::run::{RunOptions, execute_run};
 use crate::store::Store;
 use crate::trust::{preview_repo_manifest, revoke_repo_trust, trust_repo};
+use crate::web_intake::{WebIntakeOptions, WebIntakeOutcome, start_web_intake};
 
 /// Handles `latch trust [--revoke] [path]`.
 pub async fn cmd_trust(args: &[String]) -> ExitCode {
@@ -170,24 +171,32 @@ pub async fn cmd_add(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let master_key =
-        match load_or_create_master_key(&paths.root, paths.master_key_override.as_deref()) {
-            Ok(k) => k,
-            Err(e) => {
-                eprintln!("error: {e}");
-                return ExitCode::from(1);
-            }
-        };
+    let loaded_key = match load_or_create_master_key_with_backend(
+        &paths.root,
+        paths.master_key_override.as_deref(),
+    ) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let custody_label = loaded_key.backend.to_string();
+    let master_key = loaded_key.key;
 
     let mut from_env: Option<PathBuf> = None;
     let mut env_var: Option<String> = None;
     let mut shred = false;
-    let mut route_name: Option<String> = None;
+    let mut route_names: Vec<String> = Vec::new();
     let mut url: Option<String> = None;
     let mut preset: Option<String> = None;
     let mut header_name: Option<String> = None;
     let mut header_prefix: Option<String> = None;
     let mut api_key_stdin = false;
+    let mut web_mode = false;
+    let mut no_open = false;
+    let mut as_json = false;
+    let mut ttl_secs = 300u64;
 
     let mut i = 0;
     while i < args.len() {
@@ -228,8 +237,24 @@ pub async fn cmd_add(args: &[String]) -> ExitCode {
                 header_prefix = args.get(i).cloned();
             }
             "--api-key-stdin" => api_key_stdin = true,
-            other if !other.starts_with('-') && route_name.is_none() => {
-                route_name = Some(other.to_owned());
+            "--web" => web_mode = true,
+            "--no-open" => no_open = true,
+            "--json" => as_json = true,
+            "--ttl" => {
+                i += 1;
+                if let Some(raw) = args.get(i)
+                    && let Ok(parsed) = raw.parse::<u64>()
+                {
+                    ttl_secs = parsed;
+                } else {
+                    eprintln!("error: --ttl requires seconds (e.g. --ttl 300)");
+                    return ExitCode::from(2);
+                }
+            }
+            other if !other.starts_with('-') => {
+                for part in other.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    route_names.push(part.to_owned());
+                }
             }
             other => {
                 eprintln!("error: unexpected argument '{other}'");
@@ -238,6 +263,73 @@ pub async fn cmd_add(args: &[String]) -> ExitCode {
         }
         i += 1;
     }
+
+    if web_mode {
+        let intake = match start_web_intake(
+            paths.clone(),
+            master_key,
+            WebIntakeOptions {
+                routes: route_names,
+                custody_label: custody_label.clone(),
+                ttl_secs,
+                url_override: url,
+                preset_override: preset,
+                header_name,
+                header_prefix,
+            },
+        )
+        .await
+        {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        eprintln!("Open this one-time local page to seal credentials:");
+        eprintln!("  {}", intake.url);
+        if !no_open {
+            let opener = if cfg!(target_os = "macos") {
+                "open"
+            } else {
+                "xdg-open"
+            };
+            if let Ok(mut cmd) = scrubbed_command(opener, Vec::<(&str, &str)>::new()) {
+                let _ = cmd
+                    .arg(&intake.url)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+            }
+        }
+        return match intake.wait().await {
+            WebIntakeOutcome::Sealed { routes } => {
+                if is_daemon_alive(&paths.data_sock).await {
+                    let _ = send_ctl(&paths.ctl_sock, &CtlRequest::Reload).await;
+                }
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::json!({ "sealed": routes, "custody": custody_label })
+                    );
+                } else {
+                    println!("sealed {} route(s): {}", routes.len(), routes.join(", "));
+                }
+                ExitCode::SUCCESS
+            }
+            WebIntakeOutcome::Cancelled => {
+                eprintln!("cancelled");
+                ExitCode::from(1)
+            }
+            WebIntakeOutcome::TimedOut => {
+                eprintln!("error: intake session timed out");
+                ExitCode::from(1)
+            }
+        };
+    }
+
+    let route_name = route_names.first().cloned();
 
     if let Some(env_file) = from_env {
         let spec = ImportDotenvSpec {
@@ -285,7 +377,8 @@ pub async fn cmd_add(args: &[String]) -> ExitCode {
 
     let Some(name) = route_name else {
         eprintln!(
-            "usage: {} add <name> [--api-key-stdin] [--preset <p> | --url <u>] | {} add [name] --from-env <.env> [--env-var <VAR>] [--shred]",
+            "usage: {} add <name> [--api-key-stdin] [--preset <p> | --url <u>] | {} add [routes...] --web | {} add [name] --from-env <.env> [--env-var <VAR>] [--shred]",
+            brand::APP_NAME,
             brand::APP_NAME,
             brand::APP_NAME
         );
@@ -309,7 +402,8 @@ pub async fn cmd_add(args: &[String]) -> ExitCode {
         }
     } else {
         eprintln!(
-            "error: pass secret via --api-key-stdin or --from-env <.env> (or run interactively in a TTY)"
+            "error: stdin is not a TTY — run `{} add {name} --web` for a private browser card, or pipe via --api-key-stdin / --from-env <.env>",
+            brand::APP_NAME
         );
         return ExitCode::from(2);
     };

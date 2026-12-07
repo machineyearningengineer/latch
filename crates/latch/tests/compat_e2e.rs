@@ -112,6 +112,102 @@ url = "http://127.0.0.1:9"
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+#[tokio::test]
+async fn web_intake_batch_seal_blocks_csrf_and_seals_multiple_routes() {
+    use latch::config::StatePaths;
+    use latch::custody::crypto::load_or_create_master_key;
+    use latch::web_intake::{WebIntakeOptions, WebIntakeOutcome, start_web_intake};
+
+    let tmp = short_tmp_dir("webin");
+    let key_file = tmp.join("master.key");
+    let paths = StatePaths::from_root(tmp.clone(), Some(key_file.clone()));
+    let master_key = load_or_create_master_key(&tmp, Some(&key_file)).unwrap();
+
+    let intake = start_web_intake(
+        paths.clone(),
+        master_key.clone(),
+        WebIntakeOptions {
+            routes: vec!["openai".to_owned(), "stripe".to_owned()],
+            custody_label: "Key file".to_owned(),
+            ttl_secs: 60,
+            url_override: None,
+            preset_override: None,
+            header_name: None,
+            header_prefix: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let client = reqwest::Client::new();
+
+    // 1. Wrong path token is rejected with 404.
+    let bad = client
+        .get(format!(
+            "http://127.0.0.1:{}/seal/deadbeef",
+            intake.addr.port()
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // 2. Valid GET returns the card HTML with no-store & CSP headers.
+    let page = client.get(&intake.url).send().await.unwrap();
+    assert_eq!(page.status(), reqwest::StatusCode::OK);
+    assert!(
+        page.headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .contains("no-store")
+    );
+    assert!(page.headers().contains_key("content-security-policy"));
+    let html = page.text().await.unwrap();
+    assert!(html.contains("Seal credentials"));
+
+    // 3. Cross-origin POST is hard-blocked with 403 (CSRF protection).
+    let csrf = client
+        .post(&intake.submit_url)
+        .header("origin", "https://evil.example")
+        .json(&serde_json::json!({
+            "items": [{ "route": "openai", "secret": "sk-evil" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(csrf.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 4. Legitimate loopback batch submit seals multiple routes cleanly and shuts down.
+    let ok = client
+        .post(&intake.submit_url)
+        .header("origin", format!("http://127.0.0.1:{}", intake.addr.port()))
+        .json(&serde_json::json!({
+            "items": [
+                { "route": "openai", "secret": "sk-batch-openai-123" },
+                { "route": "stripe", "secret": "sk_test_batch_456", "url": "https://api.stripe.com" }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), reqwest::StatusCode::OK);
+
+    let outcome = intake.wait().await;
+    assert_eq!(
+        outcome,
+        WebIntakeOutcome::Sealed {
+            routes: vec!["openai".to_owned(), "stripe".to_owned()],
+        }
+    );
+
+    let cfg = UserConfig::load(&paths.config_file).unwrap();
+    assert!(cfg.routes.contains_key("openai"));
+    assert!(cfg.routes.contains_key("stripe"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 #[test]
 fn sqlite_forward_schema_guard_and_manifest_min_version_fail_closed() {
     let tmp = short_tmp_dir("schema");

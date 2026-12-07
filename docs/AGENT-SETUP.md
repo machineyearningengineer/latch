@@ -41,11 +41,14 @@ On macOS this installs a `LaunchAgent`; on Linux it installs a `systemd --user` 
 
 ### Seal API keys and isolate repos / worktrees
 
-Ask the user to seal their key interactively (never paste secrets into agent chat):
+Never ask the user to paste secrets into agent chat. Use this 3-tier intake ladder:
+
+1. **Host secret card (T3 Code `request_secret`):** Request the key with `delivery: "file"` and pipe directly into `latch add <name> --api-key-stdin < "$file"`. The secret never enters agent context.
+2. **Any other agent host or batch setup (`--web`):** Run `latch add openai anthropic --web` (or `latch add --web` for open batch / `.env` paste). Opens a one-shot `127.0.0.1` card that seals directly into OS Keychain and shuts down immediately.
+3. **Interactive terminal:** `latch add openai` (hidden-echo TTY) or `latch add --from-env .env` (ask before `--shred`).
 
 ```sh
-latch add openai --from-env .env
-latch trust
+latch add openai anthropic --web
 latch run --budget 2.50 --route openai -- pnpm dev
 ```
 

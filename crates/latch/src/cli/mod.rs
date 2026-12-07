@@ -671,25 +671,25 @@ fn print_usage() {
     let app = brand::APP_NAME;
     let _ = writeln!(
         io::stdout(),
-        "{app} {} — Use credentials. Never hold them.\n\n\
-         Usage:\n  \
-           {app} up [--foreground | --install-agent | --restart | --stop | <code>@<host> | --oidc --hub <url> [--alias <name>]]\n  \
-           {app} hub <init|serve|pair|gate|status|reload|revoke|sync-vault|backup|restore|install-service|stop>\n  \
-           {app} grant --hub <alias> [--route <r>] [--budget <amount>] [--read-only] [--save-as <alias>]\n  \
-           {app} import mcporter [path]\n  \
-           {app} add <name> [--api-key-stdin] | [name] --from-env <.env> [--env-var <VAR>] [--shred]\n  \
-           {app} trust [--revoke] [path]\n  \
+        "{app} {}  Use credentials. Never hold them.\n\n\
+         Core:\n  \
+           {app} up [--install-agent | --restart | --stop | --foreground]\n  \
+           {app} add [routes...] --web | <name> [--api-key-stdin] | [name] --from-env <.env> [--shred]\n  \
            {app} run [--profile <name>] [--hub <alias>] [--budget <amount>] [--route <r>] -- <cmd>\n  \
-           {app} gate [gate-id] [--deny] [-v] [--json]\n  \
-           {app} approve <gate-id> [--deny] [-v]\n  \
-           {app} mcp list [server] [--schema] [--json]\n  \
-           {app} mcp call <server>.<tool> [--args '<json>'] [--json]\n  \
-           {app} mcp serve [--profile <name>] [--servers <a,b>] [--compact]\n  \
+           {app} mcp <list|call|serve> [--servers <a,b>] [--profile <name>] [--compact] [--json]\n  \
            {app} login <server>\n  \
+           {app} gate [gate-id] [--deny] [--yes] [-v] [--json]\n  \
+           {app} revoke <route|lease-id>\n  \
+           {app} trust [--revoke] [path]\n\n\
+         Inspect:\n  \
            {app} doctor [--hubs]\n  \
-           {app} log <route> [--limit N] [--stderr]\n  \
            {app} top [--json]\n  \
-           {app} revoke <route|lease-id>",
+           {app} log <route> [--limit N] [--stderr]\n  \
+           {app} import mcporter [path]\n\n\
+         Remote Hub:\n  \
+           {app} up <code>@<host> [--alias <name>] | --oidc --hub <url> [--alias <name>]\n  \
+           {app} grant --hub <alias> [--route <r>] [--budget <amount>] [--read-only] [--save-as <alias>]\n  \
+           {app} hub <init|serve|pair|gate|status|reload|revoke|sync-vault|backup|restore|install-service|stop>",
         env!("CARGO_PKG_VERSION")
     );
 }
