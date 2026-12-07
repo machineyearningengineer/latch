@@ -1,0 +1,369 @@
+//! Single-writer OAuth token refresh (`tokio::sync::Mutex` + cross-process `File::lock` + SQLite `generation` CAS).
+
+use std::collections::HashMap;
+use std::fs::OpenOptions;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde::Deserialize;
+use url::Url;
+use zeroize::Zeroizing;
+
+use crate::custody::crypto::MasterKey;
+use crate::custody::http::{build_safe_client, validate_outbound_url};
+use crate::custody::oauth::now_unix_ms;
+use crate::custody::{CustodyError, OAuthTokenSet};
+use crate::secret::SecretBytes;
+use crate::store::{CasOutcome, Store};
+
+/// Refresh window ahead of token expiry (60 seconds).
+const REFRESH_SKEW_MS: i64 = 60_000;
+
+#[derive(Debug, Deserialize)]
+struct RefreshResponse {
+    access_token: String,
+    refresh_token: Option<String>,
+    expires_in: Option<u64>,
+    token_type: Option<String>,
+    scope: Option<String>,
+}
+
+type AccountLockMap = HashMap<[u8; 16], Arc<tokio::sync::Mutex<()>>>;
+
+/// Coordinates single-writer OAuth token refreshes per `account_id`.
+#[derive(Clone)]
+pub struct RefreshCoordinator {
+    lock_dir: PathBuf,
+    in_process: Arc<Mutex<AccountLockMap>>,
+}
+
+impl RefreshCoordinator {
+    /// Creates a coordinator storing cross-process lock files under `lock_dir`.
+    pub fn new(lock_dir: PathBuf) -> Result<Self, CustodyError> {
+        std::fs::create_dir_all(&lock_dir)?;
+        Ok(Self {
+            lock_dir,
+            in_process: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
+    fn account_mutex(&self, account_id: [u8; 16]) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self
+            .in_process
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .entry(account_id)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    /// Returns a fresh bearer token for `account_id`, executing at most one refresh
+    /// across concurrent tasks and processes when the stored token is expired (or `force = true` after HTTP 401).
+    pub async fn get_or_refresh_bearer(
+        &self,
+        db_path: &Path,
+        master_key: &MasterKey,
+        account_id: [u8; 16],
+        route_key: &str,
+        allow_loopback: bool,
+        force: bool,
+    ) -> Result<SecretBytes, CustodyError> {
+        // Fast path without taking refresh lock if token is still fresh and not forced.
+        let observed_gen = {
+            let store = Store::open(db_path)?;
+            let Some(row) = store.get_secret(account_id)? else {
+                return Err(CustodyError::AuthRequired {
+                    route_key: route_key.to_owned(),
+                });
+            };
+            let tokens = decode_tokens(master_key, account_id, &row.ciphertext)?;
+            if !force && !is_expiring(&tokens, now_unix_ms()) {
+                return Ok(SecretBytes::from_vec(tokens.access_token.into_bytes()));
+            }
+            row.generation
+        };
+
+        // 1. In-process single-flight mutex per account_id.
+        let mutex = self.account_mutex(account_id);
+        let _in_proc_guard = mutex.lock().await;
+
+        // 2. Cross-process advisory flock on lock file (held across re-read + refresh + CAS).
+        let lock_file = self.acquire_flock(account_id)?;
+
+        // 3. Re-read under lock: if another task/process already refreshed, reuse immediately.
+        let (current_gen, current_tokens) = {
+            let store = Store::open(db_path)?;
+            let Some(row) = store.get_secret(account_id)? else {
+                drop(lock_file);
+                return Err(CustodyError::AuthRequired {
+                    route_key: route_key.to_owned(),
+                });
+            };
+            let tokens = decode_tokens(master_key, account_id, &row.ciphertext)?;
+            if row.generation > observed_gen && !is_expiring(&tokens, now_unix_ms()) {
+                drop(lock_file);
+                return Ok(SecretBytes::from_vec(tokens.access_token.into_bytes()));
+            }
+            if !force && !is_expiring(&tokens, now_unix_ms()) {
+                drop(lock_file);
+                return Ok(SecretBytes::from_vec(tokens.access_token.into_bytes()));
+            }
+            (row.generation, tokens)
+        };
+
+        let Some(refresh_token) = current_tokens.refresh_token.as_deref() else {
+            drop(lock_file);
+            return Err(CustodyError::AuthRequired {
+                route_key: route_key.to_owned(),
+            });
+        };
+
+        // Execute single upstream refresh request.
+        // If refresh token itself is rejected (400/401 invalid_grant), surface AuthRequired cleanly.
+        let refreshed = match execute_refresh(&current_tokens, refresh_token, allow_loopback).await
+        {
+            Ok(t) => t,
+            Err(CustodyError::OAuth(msg))
+                if msg.contains("HTTP 400") || msg.contains("HTTP 401") =>
+            {
+                drop(lock_file);
+                return Err(CustodyError::AuthRequired {
+                    route_key: route_key.to_owned(),
+                });
+            }
+            Err(err) => {
+                drop(lock_file);
+                return Err(err);
+            }
+        };
+        let access_bytes = refreshed.access_token.as_bytes().to_vec();
+
+        let serialized = Zeroizing::new(
+            serde_json::to_vec(&refreshed)
+                .map_err(|e| CustodyError::OAuth(format!("token serialize failed: {e}")))?,
+        );
+        let sealed = master_key.seal(&account_id, &serialized)?;
+
+        let mut store = Store::open(db_path)?;
+        let cas = store.put_or_cas_secret(account_id, Some(current_gen), &sealed, now_unix_ms())?;
+        drop(lock_file);
+
+        match cas {
+            CasOutcome::Updated { .. } => Ok(SecretBytes::from_vec(access_bytes)),
+            CasOutcome::Conflict => {
+                // Another writer somehow beat CAS; re-read winning generation.
+                let latest =
+                    store
+                        .get_secret(account_id)?
+                        .ok_or_else(|| CustodyError::AuthRequired {
+                            route_key: route_key.to_owned(),
+                        })?;
+                let winning = decode_tokens(master_key, account_id, &latest.ciphertext)?;
+                Ok(SecretBytes::from_vec(winning.access_token.into_bytes()))
+            }
+        }
+    }
+
+    fn acquire_flock(&self, account_id: [u8; 16]) -> Result<std::fs::File, CustodyError> {
+        let mut hex = String::with_capacity(32);
+        for b in account_id {
+            hex.push_str(&format!("{b:02x}"));
+        }
+        let path = self.lock_dir.join(format!("{hex}.lock"));
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(path)?;
+        file.lock()?;
+        Ok(file)
+    }
+}
+
+fn is_expiring(tokens: &OAuthTokenSet, now_ms: i64) -> bool {
+    match tokens.expires_at_ms {
+        Some(exp) => now_ms.saturating_add(REFRESH_SKEW_MS) >= exp,
+        None => false,
+    }
+}
+
+fn decode_tokens(
+    master_key: &MasterKey,
+    account_id: [u8; 16],
+    ciphertext: &[u8],
+) -> Result<OAuthTokenSet, CustodyError> {
+    let raw = master_key.unseal(&account_id, ciphertext)?;
+    serde_json::from_slice(raw.as_slice())
+        .map_err(|e| CustodyError::OAuth(format!("stored token decode failed: {e}")))
+}
+
+async fn execute_refresh(
+    current: &OAuthTokenSet,
+    refresh_token: &str,
+    allow_loopback: bool,
+) -> Result<OAuthTokenSet, CustodyError> {
+    let url = Url::parse(&current.token_endpoint)
+        .map_err(|e| CustodyError::OAuth(format!("invalid token_endpoint: {e}")))?;
+    validate_outbound_url(&url, allow_loopback).await?;
+
+    let client = build_safe_client(Duration::from_secs(20))?;
+    let mut form = vec![
+        ("grant_type", "refresh_token"),
+        ("refresh_token", refresh_token),
+        ("client_id", current.client_id.as_str()),
+    ];
+    if let Some(secret) = current.client_secret.as_deref()
+        && current.token_endpoint_auth_method != "none"
+    {
+        form.push(("client_secret", secret));
+    }
+
+    let resp = client
+        .post(url)
+        .form(&form)
+        .send()
+        .await
+        .map_err(|e| CustodyError::Http(format!("token refresh failed: {e}")))?;
+
+    if !resp.status().is_success() {
+        return Err(CustodyError::OAuth(format!(
+            "token refresh returned HTTP {}",
+            resp.status()
+        )));
+    }
+
+    let raw_body = Zeroizing::new(
+        resp.text()
+            .await
+            .map_err(|e| CustodyError::Http(format!("refresh body read failed: {e}")))?,
+    );
+    let parsed: RefreshResponse = serde_json::from_str(&raw_body)
+        .map_err(|e| CustodyError::OAuth(format!("refresh JSON decode failed: {e}")))?;
+
+    let now_ms = now_unix_ms();
+    let expires_at_ms = parsed
+        .expires_in
+        .map(|secs| now_ms.saturating_add(i64::try_from(secs).unwrap_or(3600) * 1000));
+
+    Ok(OAuthTokenSet {
+        access_token: parsed.access_token,
+        refresh_token: parsed
+            .refresh_token
+            .or_else(|| current.refresh_token.clone()),
+        expires_at_ms,
+        token_type: parsed
+            .token_type
+            .unwrap_or_else(|| current.token_type.clone()),
+        scope: parsed.scope.or_else(|| current.scope.clone()),
+        client_id: current.client_id.clone(),
+        client_secret: current.client_secret.clone(),
+        token_endpoint: current.token_endpoint.clone(),
+        token_endpoint_auth_method: current.token_endpoint_auth_method.clone(),
+        issuer: current.issuer.clone(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::store::UpsertAccount;
+
+    #[tokio::test]
+    async fn eight_parallel_expired_calls_trigger_exactly_one_refresh() {
+        let dir = std::env::temp_dir().join(format!("latch-refresh-test-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("state.db");
+        let lock_dir = dir.join("locks");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let count = hits_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                let body = format!(
+                    r#"{{"access_token":"fresh-token-{count}","refresh_token":"rt-{count}","expires_in":3600}}"#
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let key = MasterKey::generate().unwrap();
+        let mut store = Store::open(&db_path).unwrap();
+        let owner = store.ensure_local_owner(now_unix_ms()).unwrap();
+        let acct = store
+            .upsert_account(&UpsertAccount {
+                owner_id: owner,
+                route_key: "porkbun",
+                kind: "oauth2",
+                destination_origin: &format!("http://{addr}"),
+                issuer: Some(&format!("http://{addr}")),
+                token_origin: Some(&format!("http://{addr}")),
+                config_json: "{}",
+                now_ms: now_unix_ms(),
+            })
+            .unwrap();
+
+        let expired = OAuthTokenSet {
+            access_token: "stale-token".to_owned(),
+            refresh_token: Some("rt-0".to_owned()),
+            expires_at_ms: Some(1_000), // expired
+            token_type: "Bearer".to_owned(),
+            scope: Some("api".to_owned()),
+            client_id: "cid".to_owned(),
+            client_secret: None,
+            token_endpoint: format!("http://{addr}/token"),
+            token_endpoint_auth_method: "none".to_owned(),
+            issuer: format!("http://{addr}"),
+        };
+        let ct = key
+            .seal(&acct.id, &serde_json::to_vec(&expired).unwrap())
+            .unwrap();
+        store
+            .put_or_cas_secret(acct.id, None, &ct, now_unix_ms())
+            .unwrap();
+        drop(store);
+
+        let coord = RefreshCoordinator::new(lock_dir).unwrap();
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let c = coord.clone();
+            let p = db_path.clone();
+            let k = key.clone();
+            let id = acct.id;
+            handles.push(tokio::spawn(async move {
+                c.get_or_refresh_bearer(&p, &k, id, "porkbun", true, false)
+                    .await
+            }));
+        }
+
+        for h in handles {
+            let tok = h.await.unwrap().unwrap();
+            assert_eq!(tok.as_slice(), b"fresh-token-1");
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

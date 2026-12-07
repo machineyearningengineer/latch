@@ -1,0 +1,540 @@
+//! Aggregated stdio MCP server (`latch mcp serve [--compact] [--servers a,b,c]`) with `2026-07-28` extensions.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use latch_kernel::{RouteKey, RouteScope, ToolId, brand};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+use crate::config::{StatePaths, UserConfig};
+use crate::custody::crypto::load_or_create_master_key;
+use crate::daemon::ipc::{DataRequest, DataResponse, is_daemon_alive, send_data};
+use crate::pipe::mcp::McpRouter;
+use crate::pipe::mcp::extensions::{McpExtensions, load_lease_filtered_skills};
+use crate::pipe::mcp::protocol::DEFAULT_INIT_PROTOCOL_VERSION;
+use crate::store::Store;
+use crate::trust::{RepoManifest, compose_narrowing_scopes, verify_repo_if_present};
+
+/// Serves an aggregated MCP JSON-RPC 2.0 server over stdio.
+///
+/// Routes requests through the local daemon (`data.sock`) when running, or falls back
+/// to an in-process [`McpRouter`] otherwise. Monotonically composes matching user `[scopes]`
+/// in `~/.latch/config.toml`, optional `--profile <name>`, trusted repo `.config/latch.toml`
+/// (or `latch.toml`), and `--servers`.
+pub async fn run_mcp_stdio_server(
+    paths: StatePaths,
+    compact: bool,
+    servers: Option<Vec<String>>,
+    profile: Option<String>,
+) -> Result<(), String> {
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let trusted_repo = {
+        paths.ensure_dirs().map_err(|e| e.to_string())?;
+        let store = Store::open(&paths.db_file).map_err(|e| e.to_string())?;
+        verify_repo_if_present(&store, &cwd).map_err(|e| e.to_string())?
+    };
+
+    let user_cfg = UserConfig::load(&paths.config_file).map_err(|e| e.to_string())?;
+    let mut scope_layers: Vec<&RepoManifest> = user_cfg.matching_scopes(&cwd);
+    if let Some(profile_name) = profile.as_deref() {
+        scope_layers.push(user_cfg.require_profile(profile_name)?);
+    }
+    if let Some(repo) = &trusted_repo {
+        scope_layers.push(&repo.manifest);
+    }
+    let composed = compose_narrowing_scopes(&scope_layers, None)?;
+
+    let repo_blocked: BTreeSet<String> = composed.blocked_tools;
+    let repo_blocked_vec: Vec<String> = repo_blocked.iter().cloned().collect();
+
+    // Intersect `--servers` with composed `[scopes]` ∩ `--profile` ∩ repo manifest routes.
+    let effective_servers: Option<Vec<String>> = match (servers, composed.routes) {
+        (Some(cli), Some(scoped)) => Some(cli.into_iter().filter(|r| scoped.contains(r)).collect()),
+        (Some(cli), None) => Some(cli),
+        (None, Some(scoped)) => Some(scoped),
+        (None, None) => None,
+    };
+
+    let use_daemon = is_daemon_alive(&paths.data_sock).await;
+    let local_router: Option<Arc<McpRouter>> = if use_daemon {
+        None
+    } else {
+        let key = load_or_create_master_key(&paths.root, paths.master_key_override.as_deref())
+            .map_err(|e| e.to_string())?;
+        Some(McpRouter::new(paths.clone(), key).map_err(|e| e.to_string())?)
+    };
+    let local_ext = McpExtensions::new();
+    let allowed_set: Option<BTreeSet<String>> = effective_servers
+        .as_ref()
+        .map(|v| v.iter().cloned().collect());
+    let lease_scope = match &effective_servers {
+        Some(list) => RouteScope::Only(
+            list.iter()
+                .filter_map(|r| RouteKey::parse(r).ok())
+                .collect(),
+        ),
+        None => RouteScope::All,
+    };
+
+    let mut stdin = BufReader::new(tokio::io::stdin()).lines();
+    let mut stdout = tokio::io::stdout();
+
+    while let Ok(Some(line)) = stdin.next_line().await {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+
+        let Some(id) = msg.get("id").cloned() else {
+            continue;
+        };
+        let method = msg
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        let ext_ref = local_router.as_ref().map_or(&local_ext, |r| r.extensions());
+
+        let reply = match method {
+            "initialize" => {
+                let requested_ver = params
+                    .get("protocolVersion")
+                    .and_then(Value::as_str)
+                    .unwrap_or(DEFAULT_INIT_PROTOCOL_VERSION);
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": requested_ver,
+                        "capabilities": McpExtensions::capabilities_json(),
+                        "serverInfo": {
+                            "name": brand::APP_NAME,
+                            "version": env!("CARGO_PKG_VERSION")
+                        }
+                    }
+                })
+            }
+            "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+            "tools/list" => {
+                if compact {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "tools": McpRouter::compact_tool_schemas() }
+                    })
+                } else {
+                    match fetch_all_visible_tools(
+                        &paths,
+                        local_router.as_ref(),
+                        allowed_set.as_ref(),
+                        &repo_blocked,
+                    )
+                    .await
+                    {
+                        Ok(tools) => {
+                            let wire_tools: Vec<Value> = tools
+                                .into_iter()
+                                .map(|t| {
+                                    json!({
+                                        "name": t.wire_name,
+                                        "description": t.description,
+                                        "inputSchema": t.input_schema,
+                                    })
+                                })
+                                .collect();
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "tools": wire_tools }
+                            })
+                        }
+                        Err(e) => rpc_error(&id, -32000, &e),
+                    }
+                }
+            }
+            "tools/call" => {
+                handle_tools_call(
+                    &paths,
+                    local_router.as_ref(),
+                    compact,
+                    allowed_set.as_ref(),
+                    effective_servers.as_deref(),
+                    &repo_blocked,
+                    &repo_blocked_vec,
+                    &id,
+                    &params,
+                )
+                .await
+            }
+            "io.modelcontextprotocol/events/list" | "events/list" => {
+                let route = params.get("route").and_then(Value::as_str);
+                let topic = params.get("topic").and_then(Value::as_str);
+                let limit = params
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(50);
+                let events = ext_ref.list_events(route, topic, limit).await;
+                json!({ "jsonrpc": "2.0", "id": id, "result": { "events": events } })
+            }
+            "io.modelcontextprotocol/events/poll" | "events/poll" => {
+                let cursor = params.get("cursor").and_then(Value::as_u64).unwrap_or(0);
+                let route = params.get("route").and_then(Value::as_str);
+                let wait_ms = params.get("waitMs").and_then(Value::as_u64).unwrap_or(0);
+                let events = ext_ref
+                    .poll_events(cursor, route, Duration::from_millis(wait_ms))
+                    .await;
+                json!({ "jsonrpc": "2.0", "id": id, "result": { "events": events } })
+            }
+            "io.modelcontextprotocol/events/subscriptions/listen"
+            | "events/subscriptions/listen" => {
+                let topic = params
+                    .get("topic")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let route = params
+                    .get("route")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let sub = ext_ref.subscribe(topic, route).await;
+                json!({ "jsonrpc": "2.0", "id": id, "result": sub })
+            }
+            "tasks/list" => {
+                let tasks = ext_ref.list_tasks().await;
+                json!({ "jsonrpc": "2.0", "id": id, "result": { "tasks": tasks } })
+            }
+            "tasks/get" => {
+                let tid = params
+                    .get("taskId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                match ext_ref.get_task(tid).await {
+                    Some(task) => json!({ "jsonrpc": "2.0", "id": id, "result": task }),
+                    None => rpc_error(&id, -32602, &format!("task '{tid}' not found")),
+                }
+            }
+            "tasks/cancel" => {
+                let tid = params
+                    .get("taskId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                match ext_ref.cancel_task(tid).await {
+                    Some(task) => json!({ "jsonrpc": "2.0", "id": id, "result": task }),
+                    None => rpc_error(&id, -32602, &format!("task '{tid}' not found")),
+                }
+            }
+            "skills/list" => {
+                let mut skills = match &local_router {
+                    Some(r) => r.list_skills(&lease_scope).await,
+                    None => {
+                        let cfg = UserConfig::load(&paths.config_file).unwrap_or_default();
+                        load_lease_filtered_skills(&paths.root.join("skills"), &cfg, &lease_scope)
+                    }
+                };
+                if !repo_blocked.is_empty() {
+                    skills.retain(|sk| {
+                        !sk.required_tools
+                            .iter()
+                            .any(|t| is_repo_blocked_tool(&repo_blocked, t, t))
+                    });
+                }
+                json!({ "jsonrpc": "2.0", "id": id, "result": { "skills": skills } })
+            }
+            other => rpc_error(&id, -32601, &format!("unsupported method '{other}'")),
+        };
+
+        if let Ok(mut encoded) = serde_json::to_string(&reply) {
+            encoded.push('\n');
+            if stdout.write_all(encoded.as_bytes()).await.is_err() {
+                break;
+            }
+            let _ = stdout.flush().await;
+        }
+    }
+
+    if let Some(router) = local_router {
+        router.shutdown().await;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_tools_call(
+    paths: &StatePaths,
+    local_router: Option<&Arc<McpRouter>>,
+    compact: bool,
+    allowed_set: Option<&BTreeSet<String>>,
+    allowed_slice: Option<&[String]>,
+    repo_blocked: &BTreeSet<String>,
+    repo_blocked_vec: &[String],
+    id: &Value,
+    params: &Value,
+) -> Value {
+    let tool_name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let args = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    if compact && tool_name == "search" {
+        let query = args
+            .get("query")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let route = args.get("route").and_then(Value::as_str).map(str::to_owned);
+        return match search_tools(paths, local_router, query, route, allowed_set, repo_blocked)
+            .await
+        {
+            Ok(tools) => {
+                let text = serde_json::to_string_pretty(&tools).unwrap_or_else(|_| "[]".to_owned());
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{ "type": "text", "text": text }],
+                        "isError": false
+                    }
+                })
+            }
+            Err(e) => rpc_error(id, -32000, &e),
+        };
+    }
+
+    if compact && tool_name == "eval" {
+        let Some(script) = args.get("script").and_then(Value::as_str) else {
+            return rpc_error(id, -32602, "eval requires string argument 'script'");
+        };
+        return match run_eval_luau(paths, local_router, script, allowed_slice, repo_blocked_vec)
+            .await
+        {
+            Ok(val) => {
+                let text = serde_json::to_string_pretty(&val).unwrap_or_else(|_| "null".to_owned());
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{ "type": "text", "text": text }],
+                        "structuredContent": val,
+                        "isError": false
+                    }
+                })
+            }
+            Err(e) => rpc_error(id, -32000, &e),
+        };
+    }
+
+    let (wire_target, call_args) = if compact && tool_name == "call" {
+        let target = args
+            .get("tool")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let inner_args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+        (target, inner_args)
+    } else {
+        (tool_name.to_owned(), args)
+    };
+
+    let Ok(tool_id) = ToolId::parse_wire(&wire_target) else {
+        return rpc_error(
+            id,
+            -32602,
+            &format!("expected '<route>__<tool>', got '{wire_target}'"),
+        );
+    };
+
+    if let Some(allow) = allowed_set
+        && !allow.contains(tool_id.route().as_str())
+    {
+        return rpc_error(
+            id,
+            -32602,
+            &format!(
+                "route '{}' is not enabled in this server session",
+                tool_id.route()
+            ),
+        );
+    }
+
+    if is_repo_blocked_tool(repo_blocked, &tool_id.wire_name(), tool_id.tool().as_str()) {
+        return rpc_error(
+            id,
+            -32000,
+            &format!(
+                "tool '{}' is hidden/blocked by repository policy",
+                tool_id.wire_name()
+            ),
+        );
+    }
+
+    match call_tool(
+        paths,
+        local_router,
+        tool_id.route().as_str(),
+        tool_id.tool().as_str(),
+        call_args,
+    )
+    .await
+    {
+        Ok(res) => json!({ "jsonrpc": "2.0", "id": id, "result": res }),
+        Err(e) => rpc_error(id, -32000, &e),
+    }
+}
+
+fn is_repo_blocked_tool(blocked: &BTreeSet<String>, wire_name: &str, bare_tool: &str) -> bool {
+    if blocked.contains(wire_name) || blocked.contains(bare_tool) {
+        return true;
+    }
+    if let Some((_, suffix)) = wire_name.split_once("__")
+        && blocked.contains(suffix)
+    {
+        return true;
+    }
+    false
+}
+
+async fn fetch_all_visible_tools(
+    paths: &StatePaths,
+    local_router: Option<&Arc<McpRouter>>,
+    allowed_set: Option<&BTreeSet<String>>,
+    repo_blocked: &BTreeSet<String>,
+) -> Result<Vec<crate::pipe::mcp::NamespacedTool>, String> {
+    if let Some(allow) = allowed_set {
+        let mut all = Vec::new();
+        for r in allow {
+            if let Ok(tools) = search_tools(
+                paths,
+                local_router,
+                String::new(),
+                Some(r.clone()),
+                Some(allow),
+                repo_blocked,
+            )
+            .await
+            {
+                all.extend(tools);
+            }
+        }
+        return Ok(all);
+    }
+    search_tools(paths, local_router, String::new(), None, None, repo_blocked).await
+}
+
+async fn search_tools(
+    paths: &StatePaths,
+    local_router: Option<&Arc<McpRouter>>,
+    query: String,
+    route: Option<String>,
+    allowed_set: Option<&BTreeSet<String>>,
+    repo_blocked: &BTreeSet<String>,
+) -> Result<Vec<crate::pipe::mcp::NamespacedTool>, String> {
+    if let Some(allow) = allowed_set
+        && let Some(r) = &route
+        && !allow.contains(r)
+    {
+        return Ok(Vec::new());
+    }
+    let mut tools = if let Some(router) = local_router {
+        router
+            .search_tools(&query, route.as_deref())
+            .await
+            .map_err(|e| e.to_string())?
+    } else {
+        match send_data(&paths.data_sock, &DataRequest::SearchTools { query, route })
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            DataResponse::Tools { tools } => tools,
+            DataResponse::Error { message, .. } => return Err(message),
+            _ => return Err("unexpected daemon response".to_owned()),
+        }
+    };
+    if let Some(allow) = allowed_set {
+        tools.retain(|t| allow.contains(&t.route));
+    }
+    if !repo_blocked.is_empty() {
+        tools.retain(|t| !is_repo_blocked_tool(repo_blocked, &t.wire_name, &t.tool));
+    }
+    Ok(tools)
+}
+
+async fn call_tool(
+    paths: &StatePaths,
+    local_router: Option<&Arc<McpRouter>>,
+    route: &str,
+    tool: &str,
+    arguments: Value,
+) -> Result<crate::pipe::mcp::protocol::McpCallResult, String> {
+    if let Some(router) = local_router {
+        return router
+            .call_tool(route, tool, arguments)
+            .await
+            .map_err(|e| e.to_string());
+    }
+    match send_data(
+        &paths.data_sock,
+        &DataRequest::CallTool {
+            route: route.to_owned(),
+            tool: tool.to_owned(),
+            arguments,
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?
+    {
+        DataResponse::CallResult { result } => Ok(result),
+        DataResponse::Error { message, .. } => Err(message),
+        _ => Err("unexpected daemon response".to_owned()),
+    }
+}
+
+async fn run_eval_luau(
+    paths: &StatePaths,
+    local_router: Option<&Arc<McpRouter>>,
+    script: &str,
+    allowed_slice: Option<&[String]>,
+    blocked_tools: &[String],
+) -> Result<Value, String> {
+    let allowed_routes = allowed_slice.map(<[String]>::to_vec);
+    let blocked_vec = blocked_tools.to_vec();
+    if let Some(router) = local_router {
+        return router
+            .eval_luau(script, allowed_routes, blocked_vec)
+            .await
+            .map_err(|e| e.to_string());
+    }
+    match send_data(
+        &paths.data_sock,
+        &DataRequest::EvalLuau {
+            script: script.to_owned(),
+            allowed_routes,
+            blocked_tools: blocked_vec,
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?
+    {
+        DataResponse::EvalResult { value } => Ok(value),
+        DataResponse::Error { message, .. } => Err(message),
+        _ => Err("unexpected daemon response".to_owned()),
+    }
+}
+
+fn rpc_error(id: &Value, code: i32, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": message }
+    })
+}

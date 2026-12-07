@@ -1,0 +1,17 @@
+//! Remote Hub mode (`latch hub serve`): GitOps config, 3-role governance,
+//! PQC TLS 1.3 (`X25519MLKEM768`), SPAKE2+ pairing, RFC 9449 DPoP, OBO, CI OIDC,
+//! signed webhooks, external vault sync, and encrypted DR backup/restore.
+
+pub mod backup;
+pub mod config;
+pub mod custody_ext;
+pub mod dpop;
+pub mod obo;
+pub mod oidc;
+pub mod proxy;
+pub mod roles;
+pub mod server;
+pub mod spake2;
+pub mod state;
+pub mod tls;
+pub mod webhooks;

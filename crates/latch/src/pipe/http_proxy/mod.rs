@@ -1,0 +1,660 @@
+//! Authenticated loopback HTTP/2 reverse proxy (`127.0.0.1:4731`) with `<100 ms` stream abort.
+
+mod helpers;
+mod leases;
+
+pub use helpers::ProxyBody;
+pub use leases::{HttpProxyState, MintLeaseRequest, MintedLease};
+
+use std::collections::BTreeSet;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Instant;
+
+use bytes::Bytes;
+use http::header::{
+    AUTHORIZATION, CONTENT_TYPE, COOKIE, HOST, ORIGIN, REFERER, SET_COOKIE, WWW_AUTHENTICATE,
+};
+use http::{Request, Response, StatusCode};
+use http_body_util::BodyExt;
+use hyper::body::{Frame, Incoming};
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
+use latch_kernel::{
+    AuthorizeError, AuthorizedHop, CanonicalPath, EvalContext, HttpMethod, RequestFrame,
+    RequestTarget, RouteKey, Verdict, authorize_hop,
+};
+use serde_json::Value;
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, watch};
+use url::Url;
+
+use crate::action_card::{ActionCard, HttpActionInput};
+use crate::budget::{BudgetError, BudgetReservation, ScopeCap};
+use crate::config::UserConfig;
+use crate::custody::http::validate_outbound_url;
+use crate::custody::oauth::now_unix_ms;
+use crate::pipe::http_proxy::helpers::{
+    error_response, extract_sse_usage_incremental, is_allowed_loopback_host,
+    load_route_auth_header, parse_capability_route, record_http_audit, wait_revoked,
+};
+use crate::pipe::http_proxy::leases::ActiveLease;
+use crate::presets::{TokenUsage, extract_usage};
+use crate::store::m2::BudgetScopeKind;
+
+const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+const FORBIDDEN_BROWSER_HEADERS: &[&str] = &[
+    "origin",
+    "referer",
+    "sec-fetch-site",
+    "sec-fetch-mode",
+    "sec-fetch-dest",
+    "sec-fetch-user",
+];
+
+/// Binds the authenticated loopback HTTP/1.1 + HTTP/2 server on `bind_addr` (e.g. `127.0.0.1:4731`).
+pub async fn bind_http_proxy(
+    bind_addr: SocketAddr,
+    state: Arc<HttpProxyState>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), String> {
+    let listener = TcpListener::bind(bind_addr)
+        .await
+        .map_err(|e| format!("failed binding HTTP proxy on {bind_addr}: {e}"))?;
+    let local_addr = listener
+        .local_addr()
+        .map_err(|e| format!("local_addr failed: {e}"))?;
+
+    let handle = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                accepted = listener.accept() => {
+                    let Ok((stream, _peer)) = accepted else {
+                        continue;
+                    };
+                    let st = Arc::clone(&state);
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let svc = service_fn(move |req| {
+                            let st = Arc::clone(&st);
+                            async move { Ok::<_, std::convert::Infallible>(handle_request(req, st).await) }
+                        });
+                        let _ = AutoServerBuilder::new(TokioExecutor::new())
+                            .serve_connection(io, svc)
+                            .await;
+                    });
+                }
+            }
+        }
+    });
+
+    Ok((local_addr, handle))
+}
+
+async fn handle_request(req: Request<Incoming>, state: Arc<HttpProxyState>) -> Response<ProxyBody> {
+    let start = Instant::now();
+
+    let Some(host_val) = req.headers().get(HOST).and_then(|v| v.to_str().ok()) else {
+        return error_response(StatusCode::FORBIDDEN, "missing Host header");
+    };
+    if !is_allowed_loopback_host(host_val) {
+        return error_response(StatusCode::FORBIDDEN, "disallowed Host header");
+    }
+
+    for &hdr in FORBIDDEN_BROWSER_HEADERS {
+        if req.headers().contains_key(hdr) {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                "browser-originated requests are rejected",
+            );
+        }
+    }
+
+    let raw_path = req.uri().path().to_owned();
+    let raw_query = req.uri().query().map(str::to_owned);
+    let bearer_header = req
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(str::to_owned);
+
+    let Some((token, hub_alias, route_raw, upstream_path_raw)) =
+        parse_capability_route(&raw_path, bearer_header.as_deref())
+    else {
+        return error_response(StatusCode::UNAUTHORIZED, "missing or malformed lease route");
+    };
+
+    let Some(active_lease) = state.lookup_lease(&token) else {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "invalid, expired, or revoked lease",
+        );
+    };
+
+    let Ok(method) = HttpMethod::parse(req.method().as_str()) else {
+        return error_response(StatusCode::METHOD_NOT_ALLOWED, "unsupported HTTP method");
+    };
+    let Ok(route_key) = RouteKey::parse(&route_raw) else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid route key");
+    };
+    let Ok(canonical_path) = CanonicalPath::parse(&upstream_path_raw) else {
+        return error_response(StatusCode::BAD_REQUEST, "disallowed path or traversal");
+    };
+
+    let caller_headers = req.headers().clone();
+    let Ok(collected) = req.into_body().collect().await else {
+        return error_response(StatusCode::BAD_REQUEST, "failed reading request body");
+    };
+    let body_bytes = collected.to_bytes();
+    if body_bytes.len() > MAX_HTTP_BODY_BYTES {
+        return error_response(StatusCode::PAYLOAD_TOO_LARGE, "request body exceeds 16 MiB");
+    }
+
+    let frame = RequestFrame::new(
+        RequestTarget::Http {
+            route: route_key.clone(),
+            method,
+            path: canonical_path.clone(),
+        },
+        &body_bytes,
+    );
+    let ctx = current_eval_context(&active_lease.verified);
+
+    let hop = match authorize_hop(
+        &active_lease.verified,
+        &active_lease.policy,
+        None,
+        &frame,
+        &ctx,
+        None,
+    ) {
+        Ok(h) => h,
+        Err(AuthorizeError::GateRequired { request_digest }) => {
+            let route_actions = UserConfig::load(&state.paths.config_file)
+                .ok()
+                .and_then(|c| c.routes.get(route_key.as_str()).map(|r| r.actions.clone()));
+            let preset_actions = state
+                .presets
+                .provider(route_key.as_str())
+                .map(|p| &p.actions);
+            let card = ActionCard::from_http(&HttpActionInput {
+                route: route_key.as_str(),
+                method: method.as_str(),
+                path: canonical_path.as_str(),
+                body: &body_bytes,
+                actor: "agent",
+                route_actions: route_actions.as_ref(),
+                preset_actions,
+            });
+            let summary = card.encode_storage();
+            match state
+                .gates
+                .wait_for_approval(
+                    active_lease.lease_id,
+                    route_key.as_str(),
+                    request_digest,
+                    &summary,
+                    active_lease.gate_wait_timeout,
+                )
+                .await
+            {
+                Ok(proof) => match authorize_hop(
+                    &active_lease.verified,
+                    &active_lease.policy,
+                    None,
+                    &frame,
+                    &ctx,
+                    Some(&proof),
+                ) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        record_http_audit(
+                            &state,
+                            active_lease.lease_id,
+                            route_key.as_str(),
+                            None,
+                            Verdict::Deny,
+                            403,
+                            start,
+                            TokenUsage::default(),
+                            0,
+                        );
+                        return error_response(StatusCode::FORBIDDEN, &e.to_string());
+                    }
+                },
+                Err(e) => {
+                    record_http_audit(
+                        &state,
+                        active_lease.lease_id,
+                        route_key.as_str(),
+                        None,
+                        Verdict::Gate,
+                        403,
+                        start,
+                        TokenUsage::default(),
+                        0,
+                    );
+                    return error_response(StatusCode::FORBIDDEN, &e.to_string());
+                }
+            }
+        }
+        Err(e) => {
+            record_http_audit(
+                &state,
+                active_lease.lease_id,
+                route_key.as_str(),
+                None,
+                Verdict::Deny,
+                403,
+                start,
+                TokenUsage::default(),
+                0,
+            );
+            return error_response(StatusCode::FORBIDDEN, &e.to_string());
+        }
+    };
+
+    if hub_alias != "local" {
+        let eff_budget = hop.effective_budget_micros();
+        return crate::pipe::tunnel::forward_via_paired_hub(
+            &state.paths.root,
+            &state.master_key,
+            &hub_alias,
+            route_key.as_str(),
+            canonical_path.as_str(),
+            raw_query.as_deref(),
+            method.as_str(),
+            &caller_headers,
+            body_bytes.clone(),
+            active_lease.verified.routes(),
+            eff_budget,
+            active_lease.revoke_rx.clone(),
+        )
+        .await;
+    }
+
+    dispatch_authorized_http(
+        hop,
+        &active_lease,
+        &state,
+        caller_headers,
+        body_bytes.clone(),
+        raw_query,
+        start,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_authorized_http<'frame>(
+    hop: AuthorizedHop<'frame>,
+    active_lease: &ActiveLease,
+    state: &Arc<HttpProxyState>,
+    caller_headers: http::HeaderMap,
+    mut body_bytes: Bytes,
+    raw_query: Option<String>,
+    start: Instant,
+) -> Response<ProxyBody> {
+    let RequestTarget::Http {
+        route,
+        method,
+        path,
+    } = &hop.frame().target
+    else {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "unexpected target");
+    };
+
+    let cfg = match UserConfig::load(&state.paths.config_file) {
+        Ok(c) => c,
+        Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    let Some(route_cfg) = cfg.routes.get(route.as_str()) else {
+        return error_response(StatusCode::NOT_FOUND, "route not configured");
+    };
+    let Some(base_url_str) = route_cfg.url.as_deref() else {
+        return error_response(StatusCode::BAD_GATEWAY, "route has no HTTP base URL");
+    };
+    let preset = state.presets.provider(route.as_str()).cloned();
+
+    let mut model_name: Option<String> = None;
+    let mut max_tokens: Option<u64> = None;
+    if !body_bytes.is_empty()
+        && let Ok(mut parsed_json) = serde_json::from_slice::<Value>(&body_bytes)
+    {
+        model_name = parsed_json
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        max_tokens = parsed_json
+            .get("max_completion_tokens")
+            .or_else(|| parsed_json.get("max_tokens"))
+            .and_then(Value::as_u64);
+
+        if preset
+            .as_ref()
+            .is_some_and(|p| p.inject_stream_include_usage)
+            && parsed_json.get("stream").and_then(Value::as_bool) == Some(true)
+            && let Some(obj) = parsed_json.as_object_mut()
+        {
+            let opts = obj
+                .entry("stream_options")
+                .or_insert_with(|| serde_json::json!({}));
+            if let Some(opts_obj) = opts.as_object_mut() {
+                opts_obj.insert("include_usage".to_owned(), Value::Bool(true));
+            }
+            if let Ok(rewritten) = serde_json::to_vec(&parsed_json) {
+                body_bytes = Bytes::from(rewritten);
+            }
+        }
+    }
+
+    let reservation: Option<BudgetReservation> = match reserve_pre_stream_budget(
+        state,
+        &hop,
+        active_lease,
+        model_name.as_deref(),
+        body_bytes.len(),
+        max_tokens,
+    ) {
+        Ok(r) => r,
+        Err(BudgetError::UnpricedModel { model }) => {
+            record_http_audit(
+                state,
+                hop.lease_id().0,
+                route.as_str(),
+                Some(&model),
+                Verdict::Deny,
+                402,
+                start,
+                TokenUsage::default(),
+                0,
+            );
+            return error_response(
+                StatusCode::PAYMENT_REQUIRED,
+                &format!("unpriced model '{model}' blocked on budgeted lease"),
+            );
+        }
+        Err(e) => {
+            record_http_audit(
+                state,
+                hop.lease_id().0,
+                route.as_str(),
+                model_name.as_deref(),
+                Verdict::Deny,
+                402,
+                start,
+                TokenUsage::default(),
+                0,
+            );
+            return error_response(StatusCode::PAYMENT_REQUIRED, &e.to_string());
+        }
+    };
+
+    let base_trimmed = base_url_str.trim_end_matches('/');
+    let mut full_url = format!("{base_trimmed}{}", path.as_str());
+    if let Some(q) = raw_query {
+        full_url.push('?');
+        full_url.push_str(&q);
+    }
+    let Ok(upstream_url) = Url::parse(&full_url) else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid upstream URL");
+    };
+    if let Err(e) = validate_outbound_url(&upstream_url, route_cfg.allows_loopback()).await {
+        return error_response(StatusCode::FORBIDDEN, &e.to_string());
+    }
+
+    let injected_header = match load_route_auth_header(state, route.as_str(), route_cfg).await {
+        Ok(h) => h,
+        Err(msg) => return error_response(StatusCode::UNAUTHORIZED, &msg),
+    };
+
+    let req_method = match reqwest::Method::from_bytes(method.as_str().as_bytes()) {
+        Ok(m) => m,
+        Err(_) => return error_response(StatusCode::METHOD_NOT_ALLOWED, "invalid method"),
+    };
+
+    let mut builder = state.client.request(req_method, upstream_url);
+    for (k, v) in &caller_headers {
+        let lower = k.as_str().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "host"
+                | "authorization"
+                | "cookie"
+                | "origin"
+                | "referer"
+                | "proxy-authorization"
+                | "content-length"
+                | "connection"
+                | "transfer-encoding"
+                | "x-api-key"
+                | "x-goog-api-key"
+        ) {
+            continue;
+        }
+        builder = builder.header(k, v);
+    }
+    if let Some((hdr_name, mut hdr_val)) = injected_header {
+        hdr_val.set_sensitive(true);
+        builder = builder.header(hdr_name, hdr_val);
+    }
+    if !body_bytes.is_empty() {
+        builder = builder.body(body_bytes);
+    }
+
+    let mut revoke_rx = active_lease.revoke_rx.clone();
+    let send_res = tokio::select! {
+        res = builder.send() => res,
+        _ = wait_revoked(&mut revoke_rx) => {
+            record_http_audit(state, hop.lease_id().0, route.as_str(), model_name.as_deref(), Verdict::Deny, 499, start, TokenUsage::default(), 0);
+            return error_response(StatusCode::FORBIDDEN, "lease revoked");
+        }
+    };
+
+    let mut upstream_resp = match send_res {
+        Ok(r) => r,
+        Err(e) => {
+            if let Some(resv) = reservation {
+                resv.settle(0, true, now_unix_ms());
+            }
+            record_http_audit(
+                state,
+                hop.lease_id().0,
+                route.as_str(),
+                model_name.as_deref(),
+                Verdict::Allow,
+                502,
+                start,
+                TokenUsage::default(),
+                0,
+            );
+            return error_response(StatusCode::BAD_GATEWAY, &format!("upstream error: {e}"));
+        }
+    };
+
+    let status = upstream_resp.status();
+    let content_type = upstream_resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+
+    let mut resp_builder = Response::builder().status(status);
+    for (k, v) in upstream_resp.headers() {
+        if *k == SET_COOKIE
+            || *k == WWW_AUTHENTICATE
+            || *k == AUTHORIZATION
+            || *k == COOKIE
+            || *k == ORIGIN
+            || *k == REFERER
+        {
+            continue;
+        }
+        resp_builder = resp_builder.header(k, v);
+    }
+
+    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(16);
+    let state_bg = Arc::clone(state);
+    let route_bg = route.as_str().to_owned();
+    let lease_id_bg = hop.lease_id().0;
+    let model_bg = model_name.clone();
+    let is_sse = content_type.contains("text/event-stream");
+    let status_u16 = i64::from(status.as_u16());
+    let is_err = !status.is_success();
+
+    tokio::spawn(async move {
+        let mut usage = TokenUsage::default();
+        let mut sse_buf = String::new();
+        let mut json_buf = Vec::new();
+        let mut aborted = false;
+
+        loop {
+            let next_chunk = tokio::select! {
+                c = upstream_resp.chunk() => c,
+                _ = wait_revoked(&mut revoke_rx) => {
+                    aborted = true;
+                    break;
+                }
+            };
+
+            match next_chunk {
+                Ok(Some(chunk)) => {
+                    if is_sse {
+                        if let Ok(s) = std::str::from_utf8(&chunk) {
+                            sse_buf.push_str(s);
+                            extract_sse_usage_incremental(
+                                &mut sse_buf,
+                                preset.as_ref(),
+                                &mut usage,
+                            );
+                        }
+                    } else if json_buf.len() + chunk.len() <= 2 * 1024 * 1024 {
+                        json_buf.extend_from_slice(&chunk);
+                    }
+
+                    if tx.send(Ok(Frame::data(chunk))).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
+                    break;
+                }
+            }
+        }
+
+        if aborted {
+            let _ = tx
+                .send(Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionAborted,
+                    "lease revoked mid-stream",
+                )))
+                .await;
+        } else if !is_sse
+            && !json_buf.is_empty()
+            && let Ok(val) = serde_json::from_slice::<Value>(&json_buf)
+        {
+            usage.merge_max(extract_usage(preset.as_ref(), &val));
+        }
+
+        let actual_cost = model_bg
+            .as_deref()
+            .and_then(|m| state_bg.presets.calculate_cost_micros(m, usage))
+            .unwrap_or(0);
+
+        if let Some(resv) = reservation {
+            resv.settle(actual_cost, is_err || aborted, now_unix_ms());
+        }
+        record_http_audit(
+            &state_bg,
+            lease_id_bg,
+            &route_bg,
+            model_bg.as_deref(),
+            if aborted {
+                Verdict::Deny
+            } else {
+                Verdict::Allow
+            },
+            if aborted { 499 } else { status_u16 },
+            start,
+            usage,
+            actual_cost,
+        );
+    });
+
+    resp_builder
+        .body(ProxyBody::stream(rx))
+        .unwrap_or_else(|_| {
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "response build error")
+        })
+}
+
+fn reserve_pre_stream_budget(
+    state: &HttpProxyState,
+    hop: &AuthorizedHop<'_>,
+    active_lease: &ActiveLease,
+    model: Option<&str>,
+    body_len: usize,
+    max_tokens: Option<u64>,
+) -> Result<Option<BudgetReservation>, BudgetError> {
+    let mut scopes = Vec::new();
+    if let Some(cap) = hop.effective_budget_micros() {
+        scopes.push(ScopeCap {
+            scope_kind: BudgetScopeKind::Worktree,
+            scope_id: active_lease.root_lease_id.to_vec(),
+            cap_micros: cap,
+        });
+    }
+    if let (Some(repo_id), Some(repo_cap)) =
+        (&active_lease.repo_scope_id, active_lease.repo_budget_micros)
+    {
+        scopes.push(ScopeCap {
+            scope_kind: BudgetScopeKind::Repo,
+            scope_id: repo_id.clone(),
+            cap_micros: repo_cap,
+        });
+    }
+    if scopes.is_empty() {
+        return Ok(None);
+    }
+
+    let est_micros = match model {
+        Some(m) => match state
+            .presets
+            .estimate_pre_stream_micros(m, body_len, max_tokens)
+        {
+            Some(est) => est,
+            None if hop.allow_unpriced() => 0,
+            None => {
+                return Err(BudgetError::UnpricedModel {
+                    model: m.to_owned(),
+                });
+            }
+        },
+        None if hop.allow_unpriced() => 0,
+        None => 1_000,
+    };
+
+    let resv = state.budgets.reserve(scopes, est_micros, now_unix_ms())?;
+    Ok(Some(resv))
+}
+
+fn current_eval_context(lease: &latch_kernel::VerifiedLease) -> EvalContext {
+    let mut satisfied_needs = BTreeSet::new();
+    for need in lease.needs() {
+        if std::env::var_os(need).is_some() {
+            satisfied_needs.insert(need.clone());
+        }
+    }
+    EvalContext { satisfied_needs }
+}

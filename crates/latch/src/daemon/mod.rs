@@ -1,0 +1,548 @@
+//! Local daemon holding split `0600` Unix sockets (`ctl.sock` / `data.sock`) and authenticated HTTP/2 proxy.
+
+pub mod ipc;
+
+use std::collections::BTreeSet;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use latch_kernel::{RouteKey, brand};
+use serde::Serialize;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::watch;
+
+use crate::config::StatePaths;
+use crate::custody::CustodyError;
+use crate::custody::crypto::load_or_create_master_key;
+use crate::custody::oauth::now_unix_ms;
+use crate::daemon::ipc::{
+    CtlRequest, CtlResponse, DataRequest, DataResponse, PendingGateSummary, TopEventRow,
+    TopSnapshot,
+};
+use crate::gate::{format_gate_id, parse_gate_id};
+use crate::pipe::http_proxy::{HttpProxyState, MintLeaseRequest, bind_http_proxy};
+use crate::pipe::mcp::{McpError, McpRouter};
+use crate::run::build_http_policy;
+use crate::store::Store;
+
+/// Runs the local daemon until shutdown is requested via `ctl.sock` or `SIGINT`/`SIGTERM`.
+pub async fn run_daemon(paths: StatePaths) -> Result<(), String> {
+    paths.ensure_dirs().map_err(|e| e.to_string())?;
+    let master_key = load_or_create_master_key(&paths.root, paths.master_key_override.as_deref())
+        .map_err(|e| e.to_string())?;
+    {
+        let store = Store::open(&paths.db_file).map_err(|e| e.to_string())?;
+        store
+            .verify_or_seed_master_key(&master_key)
+            .map_err(|e| e.to_string())?;
+    }
+    let http_state = HttpProxyState::new(paths.clone(), master_key.clone())?;
+    let router = McpRouter::new_with_gates(paths.clone(), master_key, http_state.gates.clone())
+        .map_err(|e| e.to_string())?;
+
+    let ctl_listener = bind_private_socket(&paths.ctl_sock)?;
+    let data_listener = bind_private_socket(&paths.data_sock)?;
+
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+    // Bind optional authenticated loopback HTTP/2 proxy (`127.0.0.1:4731`, overridable via LATCH_HTTP_PORT).
+    let http_port = resolve_http_port();
+    let (http_addr_str, http_task) = if http_port > 0 {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), http_port);
+        match bind_http_proxy(addr, Arc::clone(&http_state), shutdown_rx.clone()).await {
+            Ok((bound, handle)) => (Some(bound.to_string()), Some(handle)),
+            Err(_) => {
+                // Fall back to ephemeral loopback port if 4731 is occupied by another instance.
+                let ephem = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+                let (bound, handle) =
+                    bind_http_proxy(ephem, Arc::clone(&http_state), shutdown_rx.clone()).await?;
+                (Some(bound.to_string()), Some(handle))
+            }
+        }
+    } else {
+        let ephem = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let (bound, handle) =
+            bind_http_proxy(ephem, Arc::clone(&http_state), shutdown_rx.clone()).await?;
+        (Some(bound.to_string()), Some(handle))
+    };
+
+    let ctl_router = Arc::clone(&router);
+    let ctl_http = Arc::clone(&http_state);
+    let ctl_http_addr = http_addr_str.clone();
+    let ctl_shutdown = shutdown_tx.clone();
+    let mut ctl_rx = shutdown_rx.clone();
+    let ctl_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = ctl_rx.changed() => {
+                    if *ctl_rx.borrow() {
+                        break;
+                    }
+                }
+                accepted = ctl_listener.accept() => {
+                    if let Ok((stream, _)) = accepted {
+                        let r = Arc::clone(&ctl_router);
+                        let hs = Arc::clone(&ctl_http);
+                        let ha = ctl_http_addr.clone();
+                        let tx = ctl_shutdown.clone();
+                        tokio::spawn(async move {
+                            handle_ctl_conn(stream, r, hs, ha, tx).await;
+                        });
+                    }
+                }
+            }
+        }
+    });
+
+    let data_router = Arc::clone(&router);
+    let data_http = Arc::clone(&http_state);
+    let data_db = paths.db_file.clone();
+    let data_http_addr = http_addr_str;
+    let mut data_rx = shutdown_rx.clone();
+    let data_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = data_rx.changed() => {
+                    if *data_rx.borrow() {
+                        break;
+                    }
+                }
+                accepted = data_listener.accept() => {
+                    if let Ok((stream, _)) = accepted {
+                        let r = Arc::clone(&data_router);
+                        let hs = Arc::clone(&data_http);
+                        let db = data_db.clone();
+                        let ha = data_http_addr.clone();
+                        tokio::spawn(async move {
+                            handle_data_conn(stream, r, hs, db, ha).await;
+                        });
+                    }
+                }
+            }
+        }
+    });
+
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {
+            let _ = shutdown_tx.send(true);
+        }
+        _ = wait_sigterm() => {
+            let _ = shutdown_tx.send(true);
+        }
+        _ = async {
+            while !*shutdown_rx.borrow() {
+                if shutdown_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        } => {}
+    }
+
+    let _ = ctl_task.await;
+    let _ = data_task.await;
+    if let Some(ht) = http_task {
+        let _ = ht.await;
+    }
+    router.shutdown().await;
+    let _ = std::fs::remove_file(&paths.ctl_sock);
+    let _ = std::fs::remove_file(&paths.data_sock);
+    Ok(())
+}
+
+fn resolve_http_port() -> u16 {
+    let key = format!("{}_HTTP_PORT", brand::APP_NAME.to_ascii_uppercase());
+    std::env::var(&key)
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok())
+        .unwrap_or(brand::LOOPBACK_PORT)
+}
+
+/// Renders a macOS `LaunchAgent` plist for explicit opt-in daemon persistence.
+#[must_use]
+pub fn render_launch_agent_plist(binary_path: &Path, state_root: &Path) -> String {
+    let label = format!("dev.{}.daemon", brand::APP_NAME);
+    let bin = binary_path.display();
+    let log_dir = state_root.display();
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>{label}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{bin}</string>
+    <string>up</string>
+    <string>--foreground</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>{log_dir}/daemon.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>{log_dir}/daemon.err.log</string>
+</dict>
+</plist>
+"#
+    )
+}
+
+/// Renders a Linux `systemd --user` unit file for explicit opt-in local daemon persistence.
+#[must_use]
+pub fn render_systemd_user_unit(binary_path: &Path) -> String {
+    let app = brand::APP_NAME;
+    let bin = binary_path.display();
+    format!(
+        "[Unit]\n\
+         Description={app} local credential and MCP boundary daemon\n\
+         After=network-online.target\n\
+         \n\
+         [Service]\n\
+         Type=simple\n\
+         ExecStart={bin} up --foreground\n\
+         Restart=on-failure\n\
+         RestartSec=2\n\
+         UMask=0077\n\
+         NoNewPrivileges=yes\n\
+         \n\
+         [Install]\n\
+         WantedBy=default.target\n"
+    )
+}
+
+/// Renders a hardened Linux `systemd` system unit for headless `latch hub serve`.
+#[must_use]
+pub fn render_hub_systemd_unit(binary_path: &Path, state_dir: &Path, config_path: &Path) -> String {
+    let app = brand::APP_NAME;
+    let bin = binary_path.display();
+    let state = state_dir.display();
+    let cfg = config_path.display();
+    format!(
+        "[Unit]\n\
+         Description={app} remote team Hub\n\
+         After=network-online.target\n\
+         Wants=network-online.target\n\
+         \n\
+         [Service]\n\
+         Type=simple\n\
+         ExecStart={bin} hub serve --state-dir {state} --config {cfg}\n\
+         Restart=always\n\
+         RestartSec=3\n\
+         UMask=0077\n\
+         NoNewPrivileges=yes\n\
+         ProtectSystem=strict\n\
+         ProtectHome=yes\n\
+         PrivateTmp=yes\n\
+         ReadWritePaths={state}\n\
+         # Optional systemd-creds master wrapping key:\n\
+         # LoadCredentialEncrypted={app}-master-key:/etc/{app}/master-key.cred\n\
+         \n\
+         [Install]\n\
+         WantedBy=multi-user.target\n"
+    )
+}
+
+async fn handle_ctl_conn(
+    stream: UnixStream,
+    router: Arc<McpRouter>,
+    http_state: Arc<HttpProxyState>,
+    http_addr: Option<String>,
+    shutdown_tx: watch::Sender<bool>,
+) {
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    let Ok(n) = reader.read_line(&mut line).await else {
+        return;
+    };
+    if n == 0 {
+        return;
+    }
+
+    let resp = match serde_json::from_str::<CtlRequest>(line.trim()) {
+        Ok(CtlRequest::Ping) => CtlResponse::Pong {
+            pid: std::process::id(),
+            active_keepalive: router.active_keepalive_count().await,
+        },
+        Ok(CtlRequest::Reload) => match router.reload_config().await {
+            Ok(()) => CtlResponse::Ok {
+                message: "configuration reloaded".to_owned(),
+            },
+            Err(e) => CtlResponse::Error {
+                code: "reload_failed".to_owned(),
+                message: e.to_string(),
+            },
+        },
+        Ok(CtlRequest::Revoke { target }) => {
+            if let Ok(lease_uuid) = uuid::Uuid::parse_str(target.trim()) {
+                let cut = http_state.revoke_lease(*lease_uuid.as_bytes());
+                CtlResponse::Ok {
+                    message: if cut {
+                        format!("revoked lease '{target}'")
+                    } else {
+                        format!("lease '{target}' not active")
+                    },
+                }
+            } else {
+                match router.revoke_route(&target).await {
+                    Ok(changed) => CtlResponse::Ok {
+                        message: if changed {
+                            format!("revoked '{target}'")
+                        } else {
+                            format!("no active session or token for '{target}'")
+                        },
+                    },
+                    Err(e) => CtlResponse::Error {
+                        code: "revoke_failed".to_owned(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+        }
+        Ok(CtlRequest::MintLease {
+            routes,
+            budget_micros,
+            ttl_ms,
+            needs,
+            gate_paths,
+            blocked_tools,
+            allow_unpriced,
+            repo_scope,
+            repo_budget_micros,
+        }) => {
+            let parsed_routes: Result<Vec<RouteKey>, String> = routes
+                .iter()
+                .map(|r| RouteKey::parse(r).map_err(|e| format!("invalid route '{r}': {e}")))
+                .collect();
+            match parsed_routes.and_then(|rks| {
+                let need_set: BTreeSet<String> = needs.into_iter().collect();
+                let policy = build_http_policy(
+                    &rks,
+                    &gate_paths,
+                    &blocked_tools,
+                    &need_set,
+                    budget_micros,
+                    allow_unpriced,
+                )?;
+                let minted = http_state.mint_lease(MintLeaseRequest {
+                    routes: rks,
+                    policy,
+                    budget_micros,
+                    ttl_ms,
+                    needs: need_set,
+                    repo_scope_id: repo_scope.map(String::into_bytes),
+                    repo_budget_micros,
+                    gate_wait_timeout: None,
+                })?;
+                Ok((minted, http_addr.unwrap_or_default()))
+            }) {
+                Ok((minted, addr)) => CtlResponse::LeaseMinted {
+                    lease_id: uuid::Uuid::from_bytes(minted.lease_id).to_string(),
+                    token: minted.token,
+                    http_addr: addr,
+                },
+                Err(e) => CtlResponse::Error {
+                    code: "mint_failed".to_owned(),
+                    message: e,
+                },
+            }
+        }
+        Ok(CtlRequest::DecideGate { gate_id, approve }) => match parse_gate_id(&gate_id) {
+            Ok(id) => match http_state.gates.decide(id, approve, http_state.owner_id) {
+                Ok(true) => CtlResponse::Ok {
+                    message: format!(
+                        "{} gate {gate_id}",
+                        if approve { "approved" } else { "denied" }
+                    ),
+                },
+                Ok(false) => CtlResponse::Error {
+                    code: "gate_not_pending".to_owned(),
+                    message: format!("gate '{gate_id}' is not pending or has expired"),
+                },
+                Err(e) => CtlResponse::Error {
+                    code: "gate_error".to_owned(),
+                    message: e.to_string(),
+                },
+            },
+            Err(e) => CtlResponse::Error {
+                code: "invalid_gate_id".to_owned(),
+                message: e.to_string(),
+            },
+        },
+        Ok(CtlRequest::Shutdown) => {
+            let _ = shutdown_tx.send(true);
+            CtlResponse::Ok {
+                message: "shutting down".to_owned(),
+            }
+        }
+        Err(e) => CtlResponse::Error {
+            code: "bad_request".to_owned(),
+            message: e.to_string(),
+        },
+    };
+
+    let _ = write_json_line(reader.into_inner(), &resp).await;
+}
+
+async fn handle_data_conn(
+    stream: UnixStream,
+    router: Arc<McpRouter>,
+    http_state: Arc<HttpProxyState>,
+    db_path: PathBuf,
+    http_addr: Option<String>,
+) {
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    let Ok(n) = reader.read_line(&mut line).await else {
+        return;
+    };
+    if n == 0 {
+        return;
+    }
+
+    let resp = match serde_json::from_str::<DataRequest>(line.trim()) {
+        Ok(DataRequest::Ping) => DataResponse::Pong {
+            pid: std::process::id(),
+        },
+        Ok(DataRequest::ListRoutes) => match router.list_routes().await {
+            Ok(routes) => DataResponse::Routes { routes },
+            Err(e) => map_mcp_err(e),
+        },
+        Ok(DataRequest::ListTools { route }) => match router.list_tools(&route).await {
+            Ok(tools) => DataResponse::Tools { tools },
+            Err(e) => map_mcp_err(e),
+        },
+        Ok(DataRequest::SearchTools { query, route }) => {
+            match router.search_tools(&query, route.as_deref()).await {
+                Ok(tools) => DataResponse::Tools { tools },
+                Err(e) => map_mcp_err(e),
+            }
+        }
+        Ok(DataRequest::CallTool {
+            route,
+            tool,
+            arguments,
+        }) => match router.call_tool(&route, &tool, arguments).await {
+            Ok(result) => DataResponse::CallResult { result },
+            Err(e) => map_mcp_err(e),
+        },
+        Ok(DataRequest::EvalLuau {
+            script,
+            allowed_routes,
+            blocked_tools,
+        }) => match router
+            .eval_luau(&script, allowed_routes, blocked_tools)
+            .await
+        {
+            Ok(value) => DataResponse::EvalResult { value },
+            Err(e) => map_mcp_err(e),
+        },
+        Ok(DataRequest::Logs { route, limit }) => DataResponse::Logs {
+            lines: router.recent_logs(&route, limit).await,
+        },
+        Ok(DataRequest::Top) => {
+            let routes = router.list_routes().await.unwrap_or_default();
+            let store = Store::open(&db_path).ok();
+            let pending_gates = store
+                .as_ref()
+                .and_then(|s| s.list_pending_gates(now_unix_ms(), 20).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|g| PendingGateSummary {
+                    id: format_gate_id(g.id),
+                    route: g.route,
+                    summary: crate::action_card::ActionCard::decode_storage(&g.display_summary)
+                        .headline,
+                })
+                .collect();
+            let recent_events = store
+                .as_ref()
+                .and_then(|s| s.list_recent_events(20).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|ev| TopEventRow {
+                    route: ev.route,
+                    decision: ev.decision,
+                    status: ev.status,
+                    latency_us: ev.latency_us,
+                })
+                .collect();
+            let active_leases = http_state.active_lease_summaries();
+            let hourly_spend_micros = http_state.budgets.total_worktree_spend_micros();
+            DataResponse::Top {
+                snapshot: TopSnapshot {
+                    pid: std::process::id(),
+                    active_keepalive: router.active_keepalive_count().await,
+                    parked_eval_vms: router.parked_eval_vms(),
+                    http_addr,
+                    routes,
+                    active_leases,
+                    hourly_spend_micros,
+                    pending_gates,
+                    recent_events,
+                },
+            }
+        }
+        Err(e) => DataResponse::Error {
+            code: "bad_request".to_owned(),
+            message: e.to_string(),
+        },
+    };
+
+    let _ = write_json_line(reader.into_inner(), &resp).await;
+}
+
+fn map_mcp_err(err: McpError) -> DataResponse {
+    let code = match &err {
+        McpError::Unauthorized | McpError::Custody(CustodyError::AuthRequired { .. }) => {
+            "auth_required"
+        }
+        McpError::UnknownRoute(_) => "unknown_route",
+        McpError::Authorize(_) => "denied",
+        _ => "error",
+    };
+    DataResponse::Error {
+        code: code.to_owned(),
+        message: err.to_string(),
+    }
+}
+
+fn bind_private_socket(path: &Path) -> Result<UnixListener, String> {
+    if path.exists() {
+        let _ = std::fs::remove_file(path);
+    }
+    let listener = UnixListener::bind(path)
+        .map_err(|e| format!("failed binding socket {}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("failed setting 0600 on {}: {e}", path.display()))?;
+    }
+    Ok(listener)
+}
+
+async fn write_json_line<T: Serialize>(mut stream: UnixStream, msg: &T) -> std::io::Result<()> {
+    let mut out = serde_json::to_string(msg).unwrap_or_default();
+    out.push('\n');
+    stream.write_all(out.as_bytes()).await?;
+    stream.flush().await
+}
+
+#[cfg(unix)]
+async fn wait_sigterm() {
+    if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        let _ = sig.recv().await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+#[cfg(not(unix))]
+async fn wait_sigterm() {
+    std::future::pending::<()>().await;
+}

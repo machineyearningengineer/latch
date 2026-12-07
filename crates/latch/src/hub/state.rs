@@ -1,0 +1,553 @@
+//! Shared runtime state for `latch hub serve`: GitOps hot-reload, lease minting,
+//! instant `<100 ms` revocation fan-out, and upstream credential lookup.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use ed25519_dalek::SigningKey;
+use latch_kernel::{
+    LeaseChain, LeaseId, PublicKeyBytes, RootGrant, RootGrantSpec, RouteKey, RouteScope,
+    encode_lease_chain,
+};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{broadcast, watch};
+use uuid::Uuid;
+
+use crate::budget::BudgetManager;
+use crate::custody::crypto::{MasterKey, load_hub_master_key};
+use crate::custody::http::build_safe_client;
+use crate::custody::oauth::now_unix_ms;
+use crate::gate::{GateBroker, format_gate_id, parse_gate_id};
+use crate::hub::backup::load_or_create_hub_identity;
+use crate::hub::config::HubConfig;
+use crate::hub::custody_ext::{
+    MintedUpstreamToken, exchange_cloud_oidc_token, mint_github_app_token, sync_external_vault,
+};
+use crate::hub::dpop::DpopVerifier;
+use crate::hub::roles::{RevokeReport, revoke_principal_cascade, sync_config_principals};
+use crate::hub::spake2::PairingRegistry;
+use crate::hub::webhooks::HubEventBus;
+use crate::presets::PresetRegistry;
+use crate::store::Store;
+use crate::store::m4::{NewHubLease, PrincipalRow};
+
+/// Control-plane IPC request sent over `hub-ctl.sock` (`0600`).
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum HubCtlRequest {
+    Status,
+    Reload,
+    Pair {
+        subject: String,
+        role: String,
+        code: Option<String>,
+    },
+    Revoke {
+        target: String,
+    },
+    ListGates,
+    DecideGate {
+        gate_id: String,
+        approve: bool,
+    },
+    SyncVault,
+    Shutdown,
+}
+
+/// Pending Hub approval gate item returned over `hub-ctl.sock`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubPendingGate {
+    pub id: String,
+    pub route: String,
+    pub display_summary: String,
+    pub request_digest_hex: String,
+}
+
+/// Control-plane IPC response returned over `hub-ctl.sock`.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HubCtlResponse {
+    Status {
+        hub_pk_b64: String,
+        routes: Vec<String>,
+        active_revocations: usize,
+    },
+    PairedSlot {
+        pair_id: String,
+        code: String,
+        expires_in_secs: u64,
+    },
+    Gates {
+        gates: Vec<HubPendingGate>,
+    },
+    Ok {
+        message: String,
+    },
+    Error {
+        message: String,
+    },
+}
+
+/// Live revocation notification pushed over `/v1/leases/revocations` SSE stream.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevocationNotice {
+    pub root_lease_id: String,
+    pub revoked_at_ms: i64,
+}
+
+/// Runtime state shared across all Hub HTTP/2 handlers and background watchers.
+pub struct HubState {
+    pub state_dir: PathBuf,
+    pub db_path: PathBuf,
+    pub config_path: PathBuf,
+    pub master_key: MasterKey,
+    pub hub_identity: SigningKey,
+    pub hub_owner_id: [u8; 16],
+    pub config: RwLock<HubConfig>,
+    pub config_digest: RwLock<[u8; 32]>,
+    pub pairings: Mutex<PairingRegistry>,
+    pub dpop: DpopVerifier,
+    pub events: HubEventBus,
+    pub revoked_roots: RwLock<BTreeSet<[u8; 16]>>,
+    pub revoke_epoch_tx: watch::Sender<u64>,
+    pub revocation_bus: broadcast::Sender<RevocationNotice>,
+    pub budgets: BudgetManager,
+    pub gates: GateBroker,
+    pub presets: PresetRegistry,
+    pub client: reqwest::Client,
+    pub ephemeral_tokens: Mutex<BTreeMap<String, MintedUpstreamToken>>,
+    pub shutdown_tx: watch::Sender<bool>,
+}
+
+impl HubState {
+    /// Initializes Hub state from `state_dir` and `hub.toml`.
+    pub fn init(
+        state_dir: PathBuf,
+        config_path: PathBuf,
+        key_file_override: Option<&Path>,
+    ) -> Result<Arc<Self>, String> {
+        std::fs::create_dir_all(&state_dir).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700));
+        }
+
+        let master_key = load_hub_master_key(&state_dir, key_file_override)
+            .map_err(|e| format!("failed loading hub master key: {e}"))?;
+        let hub_identity = load_or_create_hub_identity(&state_dir, &master_key)
+            .map_err(|e| format!("failed loading hub identity: {e}"))?;
+        let (cfg, digest) = HubConfig::load(&config_path)
+            .map_err(|e| format!("failed loading {}: {e}", config_path.display()))?;
+
+        let db_path = state_dir.join("state.db");
+        let mut store = Store::open(&db_path).map_err(|e| e.to_string())?;
+        store
+            .verify_or_seed_master_key(&master_key)
+            .map_err(|e| e.to_string())?;
+        let now = now_unix_ms();
+        let hub_owner_id = store.ensure_local_owner(now).map_err(|e| e.to_string())?;
+        let _ = sync_config_principals(&store, &cfg, now).map_err(|e| e.to_string())?;
+
+        if let Some(vault) = cfg.external_custody.as_ref() {
+            let _ = sync_external_vault(&mut store, &master_key, hub_owner_id, vault);
+        }
+
+        let presets = PresetRegistry::load(Some(&state_dir.join("presets")), None);
+        let client =
+            build_safe_client(std::time::Duration::from_secs(120)).map_err(|e| e.to_string())?;
+        let (revoke_epoch_tx, _) = watch::channel(0u64);
+        let (revocation_bus, _) = broadcast::channel(256);
+        let (shutdown_tx, _) = watch::channel(false);
+
+        let budgets = BudgetManager::new(Some(db_path.clone()));
+        let gates = GateBroker::new(db_path.clone());
+
+        Ok(Arc::new(Self {
+            state_dir,
+            db_path,
+            config_path,
+            master_key,
+            hub_identity,
+            hub_owner_id,
+            config: RwLock::new(cfg),
+            config_digest: RwLock::new(digest),
+            pairings: Mutex::new(PairingRegistry::default()),
+            dpop: DpopVerifier::default(),
+            events: HubEventBus::default(),
+            revoked_roots: RwLock::new(BTreeSet::new()),
+            revoke_epoch_tx,
+            revocation_bus,
+            budgets,
+            gates,
+            presets,
+            client,
+            ephemeral_tokens: Mutex::new(BTreeMap::new()),
+            shutdown_tx,
+        }))
+    }
+
+    /// Returns pending approval gates on this Hub for `hub-ctl.sock`.
+    pub fn list_pending_gates_ctl(&self) -> HubCtlResponse {
+        let store = match Store::open(&self.db_path) {
+            Ok(s) => s,
+            Err(e) => {
+                return HubCtlResponse::Error {
+                    message: e.to_string(),
+                };
+            }
+        };
+        match store.list_pending_gates(now_unix_ms(), 50) {
+            Ok(rows) => {
+                let gates = rows
+                    .into_iter()
+                    .map(|g| {
+                        let mut hex = String::with_capacity(64);
+                        for b in g.request_digest {
+                            hex.push_str(&format!("{b:02x}"));
+                        }
+                        HubPendingGate {
+                            id: format_gate_id(g.id),
+                            route: g.route,
+                            display_summary: g.display_summary,
+                            request_digest_hex: hex,
+                        }
+                    })
+                    .collect();
+                HubCtlResponse::Gates { gates }
+            }
+            Err(e) => HubCtlResponse::Error {
+                message: e.to_string(),
+            },
+        }
+    }
+
+    /// Approves or denies a pending Hub gate and wakes any waiting HTTP/2 request.
+    pub fn decide_gate_ctl(&self, gate_id: &str, approve: bool) -> HubCtlResponse {
+        match parse_gate_id(gate_id) {
+            Ok(id) => match self.gates.decide(id, approve, self.hub_owner_id) {
+                Ok(true) => HubCtlResponse::Ok {
+                    message: format!(
+                        "{} gate {gate_id}",
+                        if approve { "approved" } else { "denied" }
+                    ),
+                },
+                Ok(false) => HubCtlResponse::Error {
+                    message: format!("gate '{gate_id}' is not pending or has expired"),
+                },
+                Err(e) => HubCtlResponse::Error {
+                    message: e.to_string(),
+                },
+            },
+            Err(e) => HubCtlResponse::Error {
+                message: e.to_string(),
+            },
+        }
+    }
+
+    /// Returns the Hub's 32-byte Ed25519 verifying key.
+    #[must_use]
+    pub fn hub_pk(&self) -> [u8; 32] {
+        self.hub_identity.verifying_key().to_bytes()
+    }
+
+    /// Returns base64url-encoded Hub Ed25519 public key.
+    #[must_use]
+    pub fn hub_pk_b64(&self) -> String {
+        URL_SAFE_NO_PAD.encode(self.hub_pk())
+    }
+
+    /// Returns a cloned snapshot of the active [`HubConfig`].
+    #[must_use]
+    pub fn current_config(&self) -> HubConfig {
+        self.config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Checks `hub.toml` BLAKE3 digest and hot-reloads if changed, immediately revoking
+    /// active leases for any principals removed from GitOps config.
+    pub fn hot_reload_if_changed(&self) -> Result<bool, String> {
+        let (new_cfg, new_digest) = HubConfig::load(&self.config_path)
+            .map_err(|e| format!("hot-reload parse failed: {e}"))?;
+        let current_digest = *self
+            .config_digest
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if new_digest == current_digest {
+            return Ok(false);
+        }
+
+        let store = Store::open(&self.db_path).map_err(|e| e.to_string())?;
+        let now = now_unix_ms();
+        let report = sync_config_principals(&store, &new_cfg, now).map_err(|e| e.to_string())?;
+
+        *self
+            .config
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = new_cfg;
+        *self
+            .config_digest
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = new_digest;
+
+        self.broadcast_revocations(&report.revoked_root_lease_ids, now);
+        Ok(true)
+    }
+
+    /// Marks `root_lease_id`s revoked in memory and pushes `<100 ms` abort signals to
+    /// both local Hub streams and subscribed Edge tunnels.
+    pub fn broadcast_revocations(&self, root_ids: &[[u8; 16]], now_ms: i64) {
+        if root_ids.is_empty() {
+            return;
+        }
+        {
+            let mut set = self
+                .revoked_roots
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for &id in root_ids {
+                set.insert(id);
+            }
+        }
+        let next = self.revoke_epoch_tx.borrow().wrapping_add(1);
+        let _ = self.revoke_epoch_tx.send(next);
+        for &id in root_ids {
+            let _ = self.revocation_bus.send(RevocationNotice {
+                root_lease_id: Uuid::from_bytes(id).to_string(),
+                revoked_at_ms: now_ms,
+            });
+        }
+    }
+
+    /// Checks whether `root_lease_id` or `jti` is revoked (fast in-memory set + SQLite fallback).
+    #[must_use]
+    pub fn is_lease_revoked(&self, root_lease_id: [u8; 16], jti: [u8; 16]) -> bool {
+        {
+            let set = self
+                .revoked_roots
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if set.contains(&root_lease_id) || set.contains(&jti) {
+                return true;
+            }
+        }
+        if let Ok(store) = Store::open(&self.db_path) {
+            if let Ok(Some(row)) = store.get_lease(root_lease_id)
+                && row.revoked_at_ms.is_some()
+            {
+                return true;
+            }
+            if jti != root_lease_id
+                && let Ok(Some(row)) = store.get_lease(jti)
+                && row.revoked_at_ms.is_some()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Revokes either a UUID lease ID or a principal subject (with cascade) and pushes remote kill.
+    pub fn revoke_target(&self, target: &str) -> Result<String, String> {
+        let store = Store::open(&self.db_path).map_err(|e| e.to_string())?;
+        let now = now_unix_ms();
+
+        if let Ok(uuid) = Uuid::parse_str(target) {
+            let id = *uuid.as_bytes();
+            let count = store
+                .revoke_lease_by_root(id, now)
+                .map_err(|e| e.to_string())?;
+            let single = store
+                .revoke_lease_by_id(id, now)
+                .map_err(|e| e.to_string())?;
+            self.broadcast_revocations(&[id], now);
+            return Ok(format!(
+                "revoked lease {target} ({} row(s))",
+                count + usize::from(single)
+            ));
+        }
+
+        let report: RevokeReport =
+            revoke_principal_cascade(&store, None, target, now).map_err(|e| e.to_string())?;
+        self.broadcast_revocations(&report.revoked_root_lease_ids, now);
+        Ok(format!(
+            "revoked principals [{}] and {} lease(s)",
+            report.revoked_principals.join(", "),
+            report.revoked_lease_ids.len()
+        ))
+    }
+
+    /// Mints and persists a root Ed25519 `LeaseChain` bound to `holder_pk` and `dpop_jkt`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mint_root_lease(
+        &self,
+        store: &Store,
+        principal: &PrincipalRow,
+        obo_user_id: Option<[u8; 16]>,
+        holder_pk: [u8; 32],
+        dpop_jkt: [u8; 32],
+        allowed_routes: &[String],
+        budget_micros: Option<u64>,
+        read_only: bool,
+        ttl_ms: i64,
+    ) -> Result<(LeaseChain, String, i64), String> {
+        let cfg = self.current_config();
+        let policy = cfg.compile_policy(allowed_routes, read_only, budget_micros);
+        let policy_hash = policy.content_hash();
+        store
+            .put_policy(policy_hash, &policy_hash)
+            .map_err(|e| e.to_string())?;
+
+        let now = now_unix_ms();
+        let expires_at_ms = now + ttl_ms;
+        let lease_id = *Uuid::now_v7().as_bytes();
+        let route_scope = if allowed_routes.is_empty() || allowed_routes.iter().any(|r| r == "*") {
+            RouteScope::All
+        } else {
+            let set: BTreeSet<RouteKey> = allowed_routes
+                .iter()
+                .filter_map(|r| RouteKey::parse(r).ok())
+                .collect();
+            RouteScope::Only(set)
+        };
+
+        let root = RootGrant::mint(
+            &self.hub_identity,
+            RootGrantSpec {
+                root_lease_id: LeaseId(lease_id),
+                jti: LeaseId(lease_id),
+                holder_pk: PublicKeyBytes(holder_pk),
+                expires_at_ms: u64::try_from(expires_at_ms).unwrap_or(u64::MAX),
+                budget_micros,
+                routes: route_scope,
+                read_only_only: read_only,
+                needs: BTreeSet::new(),
+            },
+        );
+        let chain = LeaseChain::from_root(root);
+
+        store
+            .insert_hub_lease(&NewHubLease {
+                id: lease_id,
+                root_lease_id: lease_id,
+                parent_id: None,
+                principal_id: principal.id,
+                on_behalf_of_id: obo_user_id,
+                dpop_jkt: Some(&dpop_jkt),
+                policy_hash,
+                budget_micros: budget_micros.and_then(|v| i64::try_from(v).ok()),
+                expires_at_ms,
+            })
+            .map_err(|e| e.to_string())?;
+
+        let b64 = URL_SAFE_NO_PAD.encode(encode_lease_chain(&chain));
+        Ok((chain, b64, expires_at_ms))
+    }
+
+    /// Resolves upstream auth header `(name, value)` for a Hub route, supporting
+    /// per-user/Hub sealed secrets, `secret_env`, `github-app`, and `oidc` STS exchange.
+    pub async fn resolve_upstream_auth(
+        &self,
+        route_cfg: &crate::hub::config::HubRouteConfig,
+        account: Option<&crate::store::AccountRow>,
+    ) -> Result<Option<(http::HeaderName, http::HeaderValue)>, String> {
+        let hdr_name_str = route_cfg.auth_header.as_deref().unwrap_or("authorization");
+        let prefix = route_cfg.auth_prefix.as_deref().unwrap_or("Bearer ");
+        let hdr_name = http::HeaderName::from_bytes(hdr_name_str.as_bytes())
+            .map_err(|_| "invalid auth_header".to_owned())?;
+
+        // 1. Sealed per-user or Hub account secret in SQLite.
+        if let Some(acct) = account {
+            let store = Store::open(&self.db_path).map_err(|e| e.to_string())?;
+            if let Ok(Some(row)) = store.get_secret(acct.id) {
+                let raw = self
+                    .master_key
+                    .unseal(&acct.id, &row.ciphertext)
+                    .map_err(|e| e.to_string())?;
+                let secret_str = std::str::from_utf8(raw.as_slice())
+                    .map_err(|_| "non-utf8 secret".to_owned())?;
+                let mut val = http::HeaderValue::from_str(&format!("{prefix}{secret_str}"))
+                    .map_err(|_| "invalid header value".to_owned())?;
+                val.set_sensitive(true);
+                return Ok(Some((hdr_name, val)));
+            }
+        }
+
+        // 2. GitHub App installation token minting (cached in memory until expiry).
+        if let Some(gh) = route_cfg.github_app.as_ref() {
+            let tok = self
+                .get_or_mint_ephemeral(&route_cfg.key, || {
+                    mint_github_app_token(gh, route_cfg.allow_loopback)
+                })
+                .await?;
+            let mut val = http::HeaderValue::from_str(&format!("{prefix}{tok}"))
+                .map_err(|_| "invalid header value".to_owned())?;
+            val.set_sensitive(true);
+            return Ok(Some((hdr_name, val)));
+        }
+
+        // 3. GCP / AWS OIDC STS token exchange.
+        if let Some(oidc_cfg) = route_cfg.oidc_exchange.as_ref() {
+            let tok = self
+                .get_or_mint_ephemeral(&route_cfg.key, || {
+                    exchange_cloud_oidc_token(oidc_cfg, route_cfg.allow_loopback)
+                })
+                .await?;
+            let mut val = http::HeaderValue::from_str(&format!("{prefix}{tok}"))
+                .map_err(|_| "invalid header value".to_owned())?;
+            val.set_sensitive(true);
+            return Ok(Some((hdr_name, val)));
+        }
+
+        // 4. Optional Hub server-side `secret_env` (never exposed to Edge or agents).
+        if let Some(env_name) = route_cfg.secret_env.as_deref()
+            && let Ok(val_str) = std::env::var(env_name)
+            && !val_str.is_empty()
+        {
+            let mut val = http::HeaderValue::from_str(&format!("{prefix}{val_str}"))
+                .map_err(|_| "invalid header value".to_owned())?;
+            val.set_sensitive(true);
+            return Ok(Some((hdr_name, val)));
+        }
+
+        Ok(None)
+    }
+
+    async fn get_or_mint_ephemeral<F, Fut>(
+        &self,
+        route_key: &str,
+        mint_fn: F,
+    ) -> Result<String, String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<
+                Output = Result<MintedUpstreamToken, crate::hub::custody_ext::CustodyExtError>,
+            >,
+    {
+        let now = now_unix_ms();
+        {
+            let cache = self
+                .ephemeral_tokens
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = cache.get(route_key)
+                && entry.expires_at_ms > now + 30_000
+            {
+                return Ok(entry.access_token.clone());
+            }
+        }
+        let minted = mint_fn().await.map_err(|e| e.to_string())?;
+        let tok = minted.access_token.clone();
+        let mut cache = self
+            .ephemeral_tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.insert(route_key.to_owned(), minted);
+        Ok(tok)
+    }
+}

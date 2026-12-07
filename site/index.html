@@ -1,0 +1,439 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>latch: Use credentials. Never hold them.</title>
+<meta name="description" content="Local credential proxy, MCP gateway, and team Hub for AI agents and dev servers. One binary, zero secrets in child environments." />
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23131317'/%3E%3Cg transform='translate(6.4 6.4) scale(0.8)' fill='%23FAFAFA'%3E%3Cpath d='M22 8H25V17H22C19.239 17 17 19.239 17 22V42C17 44.761 19.239 47 22 47H25V56H22C14.268 56 8 49.732 8 42V22C8 14.268 14.268 8 22 8Z'/%3E%3Cpath d='M42 8H39V17H42C44.761 17 47 19.239 47 22V42C47 44.761 44.761 47 42 47H39V56H42C49.732 56 56 49.732 56 42V22C56 14.268 49.732 8 42 8Z'/%3E%3Crect x='15' y='27' width='34' height='10' rx='5'/%3E%3C/g%3E%3C/svg%3E" />
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    min-height: 100vh;
+    background: #060607;
+    font-family: "Space Grotesk", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    color: #f2f2f4;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+  }
+  body {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+  }
+
+  .world {
+    width: 100%;
+    max-width: 820px;
+    background: #09090a;
+    border-radius: 26px;
+    padding: 28px 34px 30px;
+    position: relative;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 34px;
+    min-height: 540px;
+  }
+
+  .tick { position: absolute; width: 10px; height: 10px; pointer-events: none; opacity: 0.28; z-index: 3; }
+  .tick.tl { top: 14px; left: 14px; border-top: 1px solid #fff; border-left: 1px solid #fff; }
+  .tick.tr { top: 14px; right: 14px; border-top: 1px solid #fff; border-right: 1px solid #fff; }
+  .tick.bl { bottom: 14px; left: 14px; border-bottom: 1px solid #fff; border-left: 1px solid #fff; }
+  .tick.br { bottom: 14px; right: 14px; border-bottom: 1px solid #fff; border-right: 1px solid #fff; }
+
+  .bayer-edge {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: 112px;
+    pointer-events: none;
+    z-index: 1;
+    opacity: 0;
+    transition: opacity 240ms ease;
+  }
+  .bayer-edge.visible { opacity: 1; }
+
+  .nav {
+    position: relative;
+    z-index: 2;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    color: #f4f4f6;
+    font-size: 16px;
+    font-weight: 600;
+    letter-spacing: -0.03em;
+    text-decoration: none;
+  }
+  .links {
+    display: inline-flex;
+    align-items: center;
+    gap: 20px;
+    font-size: 12.5px;
+    color: #888892;
+  }
+  .links a {
+    color: inherit;
+    text-decoration: none;
+    transition: color 120ms ease;
+  }
+  .links a:hover { color: #f4f4f6; }
+
+  .center {
+    position: relative;
+    z-index: 2;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 22px;
+  }
+
+  .cam-button {
+    background: none;
+    border: none;
+    padding: 8px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 24px;
+    transition: transform 140ms ease;
+  }
+  .cam-button:hover { transform: scale(1.03); }
+  .cam-button:active { transform: scale(0.97); }
+
+  .cam-rot {
+    transform-origin: 0px 0px;
+    transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .cam-bar { transition: fill 180ms ease; }
+  .cam-shell { transition: fill-opacity 200ms ease; }
+
+  .tagline {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .tagline h1 {
+    font-size: 26px;
+    font-weight: 600;
+    letter-spacing: -0.03em;
+    color: #fafafa;
+    line-height: 1.15;
+  }
+  .tagline p {
+    font-size: 13.5px;
+    color: #8b8b96;
+    max-width: 440px;
+  }
+
+  .detents {
+    display: inline-flex;
+    align-items: center;
+    gap: 22px;
+    font-family: "Paper Mono", "IBM Plex Mono", ui-monospace, monospace;
+    font-size: 11.5px;
+  }
+  .det {
+    background: none;
+    border: none;
+    color: #64646e;
+    font-family: inherit;
+    font-size: inherit;
+    cursor: pointer;
+    padding: 0 0 4px 0;
+    border-bottom: 1.5px solid transparent;
+    transition: color 140ms ease, border-color 140ms ease;
+  }
+  .det:hover { color: #d4d4dc; }
+  .det.active[data-st="allow"] { color: #f4f4f6; border-bottom-color: #f4f4f6; }
+  .det.active[data-st="gate"]  { color: #FBBF24; border-bottom-color: #FBBF24; }
+  .det.active[data-st="cut"]   { color: #F87171; border-bottom-color: #F87171; }
+
+  .readout {
+    width: 100%;
+    max-width: 520px;
+    text-align: left;
+    background: #101012;
+    border-radius: 16px;
+    padding: 15px 18px;
+    font-family: "Paper Mono", "IBM Plex Mono", ui-monospace, monospace;
+    font-size: 11.5px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-height: 108px;
+    justify-content: center;
+  }
+  .readout-title {
+    font-family: "Space Grotesk", -apple-system, BlinkMacSystemFont, sans-serif;
+    font-size: 14px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    color: #f4f4f6;
+  }
+  .readout-title.amb { color: #FBBF24; }
+  .readout-title.cor { color: #F87171; }
+  .kv {
+    display: grid;
+    grid-template-columns: 78px 1fr;
+    row-gap: 4px;
+    column-gap: 10px;
+  }
+  .kv .k { color: #61616c; }
+  .kv .v { color: #dcdce2; }
+  .kv .v.cor { color: #F87171; }
+
+  .foot {
+    position: relative;
+    z-index: 2;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+  }
+  .install-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 12px;
+    background: #111114;
+    border-radius: 10px;
+    padding: 8px 12px;
+    font-family: "Paper Mono", "IBM Plex Mono", ui-monospace, monospace;
+    font-size: 11.5px;
+    color: #e4e4ea;
+    max-width: 100%;
+    overflow-x: auto;
+  }
+  .install-row .prompt { color: #5b5b66; user-select: none; }
+  .copy-btn {
+    background: none;
+    border: none;
+    color: #8b8b96;
+    font-family: inherit;
+    font-size: 11px;
+    cursor: pointer;
+    padding: 2px 6px;
+    border-radius: 5px;
+    flex-shrink: 0;
+  }
+  .copy-btn:hover { color: #f4f4f6; background: rgba(255,255,255,0.06); }
+  .pkg-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 12px;
+    font-family: "Paper Mono", ui-monospace, monospace;
+    font-size: 11px;
+    color: #62626d;
+  }
+  .pkg-toggle button {
+    background: none;
+    border: none;
+    color: inherit;
+    font-family: inherit;
+    font-size: inherit;
+    cursor: pointer;
+    padding: 0;
+  }
+  .pkg-toggle button.active { color: #e4e4ea; }
+  .pkg-toggle button:hover { color: #d4d4dc; }
+
+  @media (max-width: 600px) {
+    .world { padding: 20px; }
+    .tagline h1 { font-size: 22px; }
+    .install-row { width: 100%; justify-content: space-between; font-size: 10.5px; }
+  }
+</style>
+</head>
+<body>
+
+<div class="world">
+  <span class="tick tl"></span><span class="tick tr"></span>
+  <span class="tick bl"></span><span class="tick br"></span>
+  <svg class="bayer-edge" id="bayer" viewBox="0 0 112 560" preserveAspectRatio="none"></svg>
+
+  <header class="nav">
+    <a class="brand" href="https://github.com/machineyearningengineer/latch">
+      <svg width="20" height="20" viewBox="0 0 64 64" fill="none">
+        <path d="M22 8H25V17H22C19.239 17 17 19.239 17 22V42C17 44.761 19.239 47 22 47H25V56H22C14.268 56 8 49.732 8 42V22C8 14.268 14.268 8 22 8Z" fill="#F4F4F6"/>
+        <path d="M42 8H39V17H42C44.761 17 47 19.239 47 22V42C47 44.761 44.761 47 42 47H39V56H42C49.732 56 56 49.732 56 42V22C56 14.268 49.732 8 42 8Z" fill="#F4F4F6"/>
+        <rect x="15" y="27" width="34" height="10" rx="5" fill="#F4F4F6"/>
+      </svg>
+      <span>latch</span>
+    </a>
+    <nav class="links">
+      <a href="https://github.com/machineyearningengineer/latch">GitHub</a>
+      <a href="https://github.com/machineyearningengineer/latch/blob/main/ARCHITECTURE.md">Architecture</a>
+      <a href="https://github.com/machineyearningengineer/latch/releases">Releases</a>
+    </nav>
+  </header>
+
+  <main class="center">
+    <button class="cam-button" onclick="cycleState()" title="Click to turn latch (or press 1 / 2 / 3)">
+      <svg width="108" height="108" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <path class="cam-shell" id="shell-l" d="M22 8H25V17H22C19.239 17 17 19.239 17 22V42C17 44.761 19.239 47 22 47H25V56H22C14.268 56 8 49.732 8 42V22C8 14.268 14.268 8 22 8Z" fill="#F4F4F6" fill-opacity="1"/>
+        <path class="cam-shell" id="shell-r" d="M42 8H39V17H42C44.761 17 47 19.239 47 22V42C47 44.761 44.761 47 42 47H39V56H42C49.732 56 56 49.732 56 42V22C56 14.268 49.732 8 42 8Z" fill="#F4F4F6" fill-opacity="1"/>
+        <g transform="translate(32 32)">
+          <g class="cam-rot" id="cam-rot">
+            <rect class="cam-bar" id="cam-bar" x="-17" y="-5" width="34" height="10" rx="5" fill="#F4F4F6"/>
+          </g>
+        </g>
+      </svg>
+    </button>
+
+    <div class="tagline">
+      <h1>Use credentials. Never hold them.</h1>
+      <p>Credential proxy, MCP gateway, and team Hub for AI agents and scripts. One binary, zero secrets in child environments.</p>
+    </div>
+
+    <div class="detents" role="group" aria-label="Latch state">
+      <button class="det active" data-st="allow" onclick="setState('allow')">0° Engaged</button>
+      <button class="det" data-st="gate" onclick="setState('gate')">-45° Gate</button>
+      <button class="det" data-st="cut" onclick="setState('cut')">90° Cut</button>
+    </div>
+
+    <div class="readout" id="readout"></div>
+  </main>
+
+  <footer class="foot">
+    <div class="install-row">
+      <span><span class="prompt">$ </span><span id="cmd-text">curl -fsSL https://raw.githubusercontent.com/machineyearningengineer/latch/main/scripts/install.sh | sh</span></span>
+      <button class="copy-btn" id="copy-btn" onclick="copyCmd()">Copy</button>
+    </div>
+    <div class="pkg-toggle">
+      <button class="active" data-pkg="sh" onclick="setPkg('sh')">Shell</button>
+      <button data-pkg="cargo" onclick="setPkg('cargo')">Cargo</button>
+      <button data-pkg="source" onclick="setPkg('source')">Source</button>
+    </div>
+  </footer>
+</div>
+
+<script>
+  const ORDER = ['allow', 'gate', 'cut'];
+  let cur = 'allow';
+  let curPkg = 'sh';
+
+  const CMDS = {
+    sh:     'curl -fsSL https://raw.githubusercontent.com/machineyearningengineer/latch/main/scripts/install.sh | sh',
+    cargo:  'cargo install --git https://github.com/machineyearningengineer/latch latch-cli',
+    source: 'git clone https://github.com/machineyearningengineer/latch && cargo install --path latch/crates/latch'
+  };
+
+  const READOUTS = {
+    allow: `
+      <div class="readout-title">Running safely</div>
+      <div class="kv">
+        <span class="k">Command</span><span class="v">latch run --budget 2.50 --route openai -- pnpm dev</span>
+        <span class="k">Spend</span><span class="v">$0.42 of $2.50 cap</span>
+        <span class="k">Cold start</span><span class="v">3.6 ms</span>
+      </div>`,
+    gate: `
+      <div class="readout-title amb">Send email?</div>
+      <div class="kv">
+        <span class="k">To</span><span class="v">founders@acme.com</span>
+        <span class="k">Affects</span><span class="v">External message</span>
+        <span class="k">Confirm</span><span class="v">latch gate ([y] in terminal)</span>
+      </div>`,
+    cut: `
+      <div class="readout-title cor">All leases severed</div>
+      <div class="kv">
+        <span class="k">Active</span><span class="v cor">4 streams terminated in 14 ms</span>
+        <span class="k">Keys held</span><span class="v">0 in any child process</span>
+        <span class="k">Recovery</span><span class="v">Rotate nothing. Grant a fresh lease.</span>
+      </div>`
+  };
+
+  function drawBayer(color) {
+    const M = [[0,8,2,10],[12,4,14,6],[3,11,1,9],[15,7,13,5]];
+    const svg = document.getElementById('bayer');
+    let out = '';
+    const cell = 4;
+    for (let y = 0; y < 140; y++) {
+      for (let x = 0; x < 28; x++) {
+        if (x >= 21 && (y <= 7 || y >= 132)) continue;
+        const nx = x / 27;
+        const ny = Math.abs((y / 139) - 0.5) * 2;
+        const density = Math.max(0, Math.pow(nx, 2.3) * (1 - 0.3 * ny) - 0.14);
+        const thresh = (M[y % 4][x % 4] + 0.5) / 16;
+        if (density > thresh) {
+          out += `<rect x="${x*cell}" y="${y*cell}" width="${cell-1}" height="${cell-1}" fill="${color}" fill-opacity="${(0.12 + 0.48 * nx).toFixed(2)}"/>`;
+        }
+      }
+    }
+    svg.innerHTML = out;
+  }
+
+  function setState(st) {
+    cur = st;
+    document.querySelectorAll('.det').forEach(b => b.classList.toggle('active', b.dataset.st === st));
+
+    const rot = document.getElementById('cam-rot');
+    const bar = document.getElementById('cam-bar');
+    const sl = document.getElementById('shell-l');
+    const sr = document.getElementById('shell-r');
+    const bayer = document.getElementById('bayer');
+
+    if (st === 'allow') {
+      bar.setAttribute('x', '-17'); bar.setAttribute('y', '-5'); bar.setAttribute('width', '34'); bar.setAttribute('height', '10'); bar.setAttribute('rx', '5');
+      rot.style.transform = 'rotate(0deg)';
+      bar.style.fill = '#F4F4F6';
+      sl.setAttribute('fill-opacity', '1'); sr.setAttribute('fill-opacity', '1');
+      bayer.classList.remove('visible');
+    } else if (st === 'gate') {
+      bar.setAttribute('x', '-15'); bar.setAttribute('y', '-4.5'); bar.setAttribute('width', '30'); bar.setAttribute('height', '9'); bar.setAttribute('rx', '4.5');
+      rot.style.transform = 'rotate(-45deg)';
+      bar.style.fill = '#FBBF24';
+      sl.setAttribute('fill-opacity', '1'); sr.setAttribute('fill-opacity', '1');
+      drawBayer('#FBBF24');
+      bayer.classList.add('visible');
+    } else {
+      bar.setAttribute('x', '-16'); bar.setAttribute('y', '-4'); bar.setAttribute('width', '32'); bar.setAttribute('height', '8'); bar.setAttribute('rx', '4');
+      rot.style.transform = 'rotate(90deg)';
+      bar.style.fill = '#F87171';
+      sl.setAttribute('fill-opacity', '0.4'); sr.setAttribute('fill-opacity', '0.4');
+      drawBayer('#F87171');
+      bayer.classList.add('visible');
+    }
+    document.getElementById('readout').innerHTML = READOUTS[st];
+  }
+
+  function cycleState() {
+    setState(ORDER[(ORDER.indexOf(cur) + 1) % ORDER.length]);
+  }
+
+  function setPkg(p) {
+    curPkg = p;
+    document.querySelectorAll('[data-pkg]').forEach(b => b.classList.toggle('active', b.dataset.pkg === p));
+    document.getElementById('cmd-text').textContent = CMDS[p];
+    document.getElementById('copy-btn').textContent = 'Copy';
+  }
+
+  function copyCmd() {
+    const txt = CMDS[curPkg];
+    if (navigator.clipboard) navigator.clipboard.writeText(txt).catch(() => {});
+    const btn = document.getElementById('copy-btn');
+    btn.textContent = 'Copied';
+    setTimeout(() => { btn.textContent = 'Copy'; }, 1200);
+  }
+
+  window.addEventListener('keydown', (e) => {
+    if (e.key === '1') setState('allow');
+    if (e.key === '2') setState('gate');
+    if (e.key === '3') setState('cut');
+  });
+
+  setState('allow');
+</script>
+</body>
+</html>

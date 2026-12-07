@@ -1,0 +1,207 @@
+//! Cross-platform `UserPresence` trait and digest-bound single-use `GateBroker`.
+
+use std::io::{IsTerminal, Write};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use latch_kernel::{ApprovalProof, LeaseId};
+use thiserror::Error;
+use tokio::sync::Notify;
+
+use crate::action_card::{ActionCard, stderr_supports_color};
+use crate::custody::oauth::now_unix_ms;
+use crate::store::m2::GateStatus;
+use crate::store::{Store, StoreError};
+
+const DEFAULT_GATE_TTL_MS: i64 = 120_000;
+
+/// Errors produced during operator presence verification or gate approval.
+#[derive(Debug, Error)]
+pub enum GateError {
+    #[error("operator approval refused in non-interactive CI environment")]
+    CiNonInteractive,
+    #[error("operator declined approval")]
+    Declined,
+    #[error("approval timed out")]
+    TimedOut,
+    #[error("gate not found or already decided")]
+    NotFound,
+    #[error("store error: {0}")]
+    Store(#[from] StoreError),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Cross-platform operator presence verification boundary.
+///
+/// Abstracts macOS Touch ID / Windows Hello / Linux Polkit locally, TTY
+/// confirmation over SSH/headless, inline WebAuthn Passkey on remote Hubs (M4),
+/// and fail-closed refusal in CI.
+pub trait UserPresence: Send + Sync {
+    fn verify_presence(&self, summary: &str) -> Result<(), GateError>;
+}
+
+/// Default local operator presence verifier.
+///
+/// Fails closed in CI and non-interactive pipes; requires interactive TTY confirmation
+/// displaying the 4-slot `ActionCard` (`[y]` approve, `[n]` deny, `[d]` raw JSON + digest).
+#[derive(Debug, Default)]
+pub struct LocalUserPresence;
+
+impl UserPresence for LocalUserPresence {
+    fn verify_presence(&self, summary: &str) -> Result<(), GateError> {
+        let card = ActionCard::decode_storage(summary);
+        self.verify_action_card(&card, None)
+    }
+}
+
+impl LocalUserPresence {
+    /// Interactive `latch`-native gate confirmation supporting `[y]` approve, `[n]` deny,
+    /// and `[d]` progressive disclosure of raw JSON + canonical `request_digest`.
+    pub fn verify_action_card(
+        &self,
+        card: &ActionCard,
+        request_digest: Option<&[u8; 32]>,
+    ) -> Result<(), GateError> {
+        if std::env::var_os("CI").is_some() || std::env::var_os("GITHUB_ACTIONS").is_some() {
+            return Err(GateError::CiNonInteractive);
+        }
+        if !std::io::stdin().is_terminal() {
+            return Err(GateError::CiNonInteractive);
+        }
+
+        let color = stderr_supports_color();
+        let mut stderr = std::io::stderr();
+        write!(stderr, "{}", card.render_gate_prompt(color))?;
+        stderr.flush()?;
+
+        loop {
+            write!(stderr, "  > ")?;
+            stderr.flush()?;
+            let mut line = String::new();
+            if std::io::stdin().read_line(&mut line)? == 0 {
+                return Err(GateError::Declined);
+            }
+            match line.trim().to_ascii_lowercase().as_str() {
+                "y" | "yes" => return Ok(()),
+                "d" | "details" => {
+                    if let Some(digest) = request_digest {
+                        write!(stderr, "{}", card.render_details(digest, color))?;
+                    } else if let Some(raw) = &card.raw_detail {
+                        writeln!(stderr, "  {raw}")?;
+                    } else {
+                        writeln!(stderr, "  No additional details recorded")?;
+                    }
+                    stderr.flush()?;
+                }
+                _ => return Err(GateError::Declined),
+            }
+        }
+    }
+}
+
+/// Coordinates pending single-use digest-bound gates and live wakeups.
+#[derive(Clone)]
+pub struct GateBroker {
+    db_path: PathBuf,
+    notify: Arc<Notify>,
+}
+
+impl GateBroker {
+    #[must_use]
+    pub fn new(db_path: PathBuf) -> Self {
+        Self {
+            db_path,
+            notify: Arc::new(Notify::new()),
+        }
+    }
+
+    /// Registers a pending gate (or reuses an existing one for `(lease_id, request_digest)`),
+    /// then waits until approved/denied or timed out, atomically consuming `status = 1 -> 3`.
+    pub async fn wait_for_approval(
+        &self,
+        lease_id: [u8; 16],
+        route: &str,
+        request_digest: [u8; 32],
+        display_summary: &str,
+        wait_timeout: Duration,
+    ) -> Result<ApprovalProof, GateError> {
+        let now_ms = now_unix_ms();
+        let expires_at_ms = now_ms + DEFAULT_GATE_TTL_MS;
+        {
+            let store = Store::open(&self.db_path)?;
+            let _ = store.create_or_get_gate(
+                lease_id,
+                route,
+                request_digest,
+                display_summary,
+                expires_at_ms,
+            )?;
+        }
+
+        let deadline = tokio::time::Instant::now() + wait_timeout;
+        loop {
+            {
+                let store = Store::open(&self.db_path)?;
+                let now = now_unix_ms();
+                if let Some(gate_id) = store.consume_approved_gate(lease_id, request_digest, now)? {
+                    return Ok(ApprovalProof {
+                        gate_id: LeaseId(gate_id),
+                        lease_id: LeaseId(lease_id),
+                        request_digest,
+                    });
+                }
+                if let Some(row) = store.get_gate_by_lease_digest(lease_id, request_digest)? {
+                    if row.status == GateStatus::Denied as i64 {
+                        return Err(GateError::Declined);
+                    }
+                    if row.status == GateStatus::Consumed as i64 {
+                        // Already consumed by another caller (replay protection).
+                        return Err(GateError::Declined);
+                    }
+                }
+            }
+
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(GateError::TimedOut);
+            }
+            let step = remaining.min(Duration::from_millis(250));
+            let _ = tokio::time::timeout(step, self.notify.notified()).await;
+        }
+    }
+
+    /// Records an operator decision (`approve` / `deny`) and wakes any waiting request.
+    pub fn decide(
+        &self,
+        gate_id: [u8; 16],
+        approved: bool,
+        decided_by: [u8; 16],
+    ) -> Result<bool, GateError> {
+        let store = Store::open(&self.db_path)?;
+        let changed = store.decide_gate(gate_id, approved, decided_by, now_unix_ms())?;
+        if changed {
+            self.notify.notify_waiters();
+        }
+        Ok(changed)
+    }
+
+    /// Wakes waiters after an external SQLite approval (e.g., direct CLI approve).
+    pub fn notify_update(&self) {
+        self.notify.notify_waiters();
+    }
+}
+
+/// Parses a UUID string (hyphenated or 32-char hex) into a 16-byte gate ID.
+pub fn parse_gate_id(raw: &str) -> Result<[u8; 16], GateError> {
+    uuid::Uuid::parse_str(raw.trim())
+        .map(|u| *u.as_bytes())
+        .map_err(|_| GateError::NotFound)
+}
+
+/// Formats a 16-byte gate ID as a standard hyphenated UUID string.
+#[must_use]
+pub fn format_gate_id(id: [u8; 16]) -> String {
+    uuid::Uuid::from_bytes(id).to_string()
+}

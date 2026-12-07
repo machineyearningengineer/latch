@@ -1,0 +1,19 @@
+name = "gemini"
+base_url = "https://generativelanguage.googleapis.com"
+auth_header = "x-goog-api-key"
+auth_prefix = ""
+base_url_env = "GEMINI_API_BASE_URL"
+api_key_env = "GEMINI_API_KEY"
+inject_stream_include_usage = false
+input_tokens_path = "usageMetadata.promptTokenCount"
+output_tokens_path = "usageMetadata.candidatesTokenCount"
+cache_read_tokens_path = "usageMetadata.cachedContentTokenCount"
+cache_write_tokens_path = ""
+
+[actions."POST /v1beta/models/*"]
+headline = "Run Gemini generation?"
+action_verb = "Run"
+target_label = "Model"
+target_path = "model"
+affects = "Billed to Gemini account"
+destructive = false

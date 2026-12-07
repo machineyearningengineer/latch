@@ -1,0 +1,228 @@
+//! Importer for `~/.mcporter/mcporter.json` (`latch import mcporter`).
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use latch_kernel::RouteKey;
+use serde::Deserialize;
+use thiserror::Error;
+
+use crate::config::{ConfigError, RouteConfig, StatePaths, UserConfig};
+use crate::custody::OAuthStaticConfig;
+use crate::custody::oauth::now_unix_ms;
+use crate::store::{Store, StoreError, UpsertAccount};
+
+/// Errors produced when importing external MCP configurations.
+#[derive(Debug, Error)]
+pub enum ImportError {
+    #[error("mcporter config not found at {0}")]
+    NotFound(String),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("JSON parse error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("config error: {0}")]
+    Config(#[from] ConfigError),
+    #[error("store error: {0}")]
+    Store(#[from] StoreError),
+}
+
+#[derive(Debug, Deserialize)]
+struct McporterFile {
+    #[serde(rename = "mcpServers", default)]
+    mcp_servers: BTreeMap<String, McporterServer>,
+}
+
+#[derive(Debug, Deserialize)]
+struct McporterServer {
+    description: Option<String>,
+    #[serde(rename = "baseUrl")]
+    base_url: Option<String>,
+    command: Option<String>,
+    #[serde(default)]
+    args: Vec<String>,
+    cwd: Option<String>,
+    auth: Option<String>,
+    lifecycle: Option<String>,
+    #[serde(rename = "blockedTools", default)]
+    blocked_tools: Vec<String>,
+    #[serde(rename = "oauthClientId")]
+    oauth_client_id: Option<String>,
+    #[serde(rename = "oauthTokenEndpointAuthMethod")]
+    oauth_token_endpoint_auth_method: Option<String>,
+    #[serde(rename = "oauthRedirectUrl")]
+    oauth_redirect_url: Option<String>,
+    #[serde(rename = "oauthRequestedScope")]
+    oauth_requested_scope: Option<String>,
+}
+
+/// Summary returned after importing `mcporter.json`.
+#[derive(Debug, Clone)]
+pub struct ImportReport {
+    pub imported: Vec<String>,
+    pub skipped: Vec<(String, String)>,
+}
+
+/// Default path `~/.mcporter/mcporter.json`.
+pub fn default_mcporter_path() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".mcporter/mcporter.json"))
+}
+
+/// Imports servers from `mcporter_path` into `paths.config_file` and syncs `accounts`.
+pub fn import_mcporter(
+    paths: &StatePaths,
+    mcporter_path: &Path,
+) -> Result<ImportReport, ImportError> {
+    if !mcporter_path.exists() {
+        return Err(ImportError::NotFound(mcporter_path.display().to_string()));
+    }
+    paths.ensure_dirs()?;
+
+    let raw = std::fs::read_to_string(mcporter_path)?;
+    let parsed: McporterFile = serde_json::from_str(&raw)?;
+
+    let mut cfg = UserConfig::load(&paths.config_file)?;
+    let mut imported = Vec::new();
+    let mut skipped = Vec::new();
+
+    for (name, srv) in parsed.mcp_servers {
+        if let Err(err) = RouteKey::parse(&name) {
+            skipped.push((name, format!("invalid route key: {err}")));
+            continue;
+        }
+
+        let (kind, url, command) = if let Some(base) = srv.base_url {
+            let k = if srv.auth.as_deref() == Some("oauth") {
+                "oauth2"
+            } else {
+                "http"
+            };
+            (k.to_owned(), Some(base), None)
+        } else if let Some(cmd) = srv.command {
+            ("stdio".to_owned(), None, Some(cmd))
+        } else {
+            skipped.push((name, "missing both baseUrl and command".to_owned()));
+            continue;
+        };
+
+        let oauth = if srv.oauth_client_id.is_some()
+            || srv.oauth_redirect_url.is_some()
+            || srv.oauth_requested_scope.is_some()
+            || srv.oauth_token_endpoint_auth_method.is_some()
+        {
+            Some(OAuthStaticConfig {
+                client_id: srv.oauth_client_id,
+                redirect_url: srv.oauth_redirect_url,
+                requested_scope: srv.oauth_requested_scope,
+                token_endpoint_auth_method: srv.oauth_token_endpoint_auth_method,
+                cimd_url: None,
+            })
+        } else {
+            None
+        };
+
+        let lifecycle = srv
+            .lifecycle
+            .filter(|l| l == "keep-alive" || l == "on-demand")
+            .unwrap_or_else(|| "on-demand".to_owned());
+
+        let route_cfg = RouteConfig {
+            kind,
+            description: srv.description,
+            url,
+            command,
+            args: srv.args,
+            cwd: srv.cwd,
+            lifecycle,
+            blocked_tools: srv.blocked_tools,
+            gate_tools: Vec::new(),
+            allow_destructive: false,
+            require_env: Vec::new(),
+            oauth,
+            actions: std::collections::BTreeMap::new(),
+        };
+
+        cfg.routes.insert(name.clone(), route_cfg);
+        if !cfg.defaults.routes.contains(&name) {
+            cfg.defaults.routes.push(name.clone());
+        }
+        imported.push(name);
+    }
+
+    cfg.save(&paths.config_file)?;
+
+    // Sync into SQLite accounts immediately.
+    let store = Store::open(&paths.db_file)?;
+    let owner_id = store.ensure_local_owner(now_unix_ms())?;
+    let now_ms = now_unix_ms();
+    for (route_key, route_cfg) in &cfg.routes {
+        let config_json = serde_json::to_string(route_cfg)?;
+        store.upsert_account(&UpsertAccount {
+            owner_id,
+            route_key,
+            kind: &route_cfg.kind,
+            destination_origin: &route_cfg.destination_origin(),
+            issuer: None,
+            token_origin: None,
+            config_json: &config_json,
+            now_ms,
+        })?;
+    }
+
+    Ok(ImportReport { imported, skipped })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn imports_stdio_http_oauth_static_and_blocked_tools() {
+        let dir = std::env::temp_dir().join(format!("latch-import-test-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("mcporter.json");
+        std::fs::write(
+            &src,
+            r#"{
+              "mcpServers": {
+                "openaiDeveloperDocs": { "baseUrl": "https://developers.openai.com/mcp", "lifecycle": "keep-alive" },
+                "systems-learning": {
+                  "command": "/usr/bin/env",
+                  "args": ["node"],
+                  "cwd": "/tmp",
+                  "lifecycle": "keep-alive",
+                  "blockedTools": ["decide_proposal"]
+                },
+                "porkbun": {
+                  "baseUrl": "https://mcp.porkbun.com/mcp/no-purchases",
+                  "auth": "oauth",
+                  "oauthClientId": "cid-1",
+                  "oauthTokenEndpointAuthMethod": "none",
+                  "oauthRedirectUrl": "http://127.0.0.1:58744/callback",
+                  "oauthRequestedScope": "api offline_access"
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let paths = StatePaths::from_root(dir.join("state"), None);
+        let report = import_mcporter(&paths, &src).unwrap();
+        assert_eq!(report.imported.len(), 3);
+        assert!(report.skipped.is_empty());
+
+        let loaded = UserConfig::load(&paths.config_file).unwrap();
+        assert_eq!(
+            loaded.routes["systems-learning"].blocked_tools,
+            vec!["decide_proposal"]
+        );
+        let porkbun_oauth = loaded.routes["porkbun"].oauth.as_ref().unwrap();
+        assert_eq!(porkbun_oauth.client_id.as_deref(), Some("cid-1"));
+        assert_eq!(
+            porkbun_oauth.redirect_url.as_deref(),
+            Some("http://127.0.0.1:58744/callback")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

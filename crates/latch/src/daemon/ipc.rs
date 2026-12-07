@@ -1,0 +1,215 @@
+//! Split control-plane (`ctl.sock`) and data-plane (`data.sock`) Unix socket IPC.
+
+use std::path::Path;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use thiserror::Error;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+
+use crate::pipe::mcp::protocol::McpCallResult;
+use crate::pipe::mcp::{NamespacedTool, RouteSummary};
+use crate::process::ensure_not_inside_lease;
+
+const IPC_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// IPC errors.
+#[derive(Debug, Error)]
+pub enum IpcError {
+    #[error("operator command refused: {0}")]
+    LeaseRefused(String),
+    #[error(
+        "daemon is not running (start with `{} up`)",
+        latch_kernel::brand::APP_NAME
+    )]
+    DaemonUnavailable,
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("IPC request timed out")]
+    Timeout,
+}
+
+/// Control-plane requests accepted exclusively on `~/.latch/ctl.sock`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum CtlRequest {
+    Ping,
+    Reload,
+    Revoke {
+        target: String,
+    },
+    MintLease {
+        routes: Vec<String>,
+        budget_micros: Option<u64>,
+        ttl_ms: u64,
+        needs: Vec<String>,
+        gate_paths: Vec<String>,
+        #[serde(default)]
+        blocked_tools: Vec<String>,
+        allow_unpriced: bool,
+        repo_scope: Option<String>,
+        repo_budget_micros: Option<u64>,
+    },
+    DecideGate {
+        gate_id: String,
+        approve: bool,
+    },
+    Shutdown,
+}
+
+/// Control-plane responses from `~/.latch/ctl.sock`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum CtlResponse {
+    Pong {
+        pid: u32,
+        active_keepalive: usize,
+    },
+    LeaseMinted {
+        lease_id: String,
+        token: String,
+        http_addr: String,
+    },
+    Ok {
+        message: String,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
+}
+
+/// Data-plane requests accepted on `~/.latch/data.sock`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum DataRequest {
+    Ping,
+    ListRoutes,
+    ListTools {
+        route: String,
+    },
+    SearchTools {
+        query: String,
+        route: Option<String>,
+    },
+    CallTool {
+        route: String,
+        tool: String,
+        arguments: Value,
+    },
+    EvalLuau {
+        script: String,
+        #[serde(default)]
+        allowed_routes: Option<Vec<String>>,
+        #[serde(default)]
+        blocked_tools: Vec<String>,
+    },
+    Logs {
+        route: String,
+        limit: usize,
+    },
+    Top,
+}
+
+/// Pending approval gate summary shown in `latch top`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingGateSummary {
+    pub id: String,
+    pub route: String,
+    pub summary: String,
+}
+
+/// Live active lease entry shown in `latch top`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveLeaseSummary {
+    pub id: String,
+    pub routes: Vec<String>,
+    pub budget_micros: Option<u64>,
+    pub spent_micros: u64,
+    pub expires_at_ms: i64,
+}
+
+/// Snapshot of daemon status and recent audit entries for `latch top`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TopSnapshot {
+    pub pid: u32,
+    pub active_keepalive: usize,
+    pub parked_eval_vms: usize,
+    pub http_addr: Option<String>,
+    pub routes: Vec<RouteSummary>,
+    #[serde(default)]
+    pub active_leases: Vec<ActiveLeaseSummary>,
+    #[serde(default)]
+    pub hourly_spend_micros: u64,
+    pub pending_gates: Vec<PendingGateSummary>,
+    pub recent_events: Vec<TopEventRow>,
+}
+
+/// Compact audit row for `latch top`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TopEventRow {
+    pub route: String,
+    pub decision: i64,
+    pub status: i64,
+    pub latency_us: i64,
+}
+
+/// Data-plane responses from `~/.latch/data.sock`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum DataResponse {
+    Pong { pid: u32 },
+    Routes { routes: Vec<RouteSummary> },
+    Tools { tools: Vec<NamespacedTool> },
+    CallResult { result: McpCallResult },
+    EvalResult { value: Value },
+    Logs { lines: Vec<String> },
+    Top { snapshot: TopSnapshot },
+    Error { code: String, message: String },
+}
+
+/// Sends a control-plane request to `ctl_sock`, hard-refusing if `LATCH_LEASE` is set.
+pub async fn send_ctl(ctl_sock: &Path, req: &CtlRequest) -> Result<CtlResponse, IpcError> {
+    ensure_not_inside_lease().map_err(|e| IpcError::LeaseRefused(e.to_string()))?;
+    send_json_line(ctl_sock, req).await
+}
+
+/// Sends a data-plane request to `data_sock`.
+pub async fn send_data(data_sock: &Path, req: &DataRequest) -> Result<DataResponse, IpcError> {
+    send_json_line(data_sock, req).await
+}
+
+/// Returns `true` if a live daemon responds on `data_sock`.
+pub async fn is_daemon_alive(data_sock: &Path) -> bool {
+    matches!(
+        send_data(data_sock, &DataRequest::Ping).await,
+        Ok(DataResponse::Pong { .. })
+    )
+}
+
+async fn send_json_line<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
+    sock_path: &Path,
+    req: &Req,
+) -> Result<Resp, IpcError> {
+    let mut stream = UnixStream::connect(sock_path)
+        .await
+        .map_err(|_| IpcError::DaemonUnavailable)?;
+    let mut line = serde_json::to_string(req)?;
+    line.push('\n');
+    stream.write_all(line.as_bytes()).await?;
+    stream.flush().await?;
+
+    let mut reader = BufReader::new(stream);
+    let mut resp_line = String::new();
+    let n = tokio::time::timeout(IPC_TIMEOUT, reader.read_line(&mut resp_line))
+        .await
+        .map_err(|_| IpcError::Timeout)??;
+    if n == 0 {
+        return Err(IpcError::DaemonUnavailable);
+    }
+    Ok(serde_json::from_str(resp_line.trim())?)
+}

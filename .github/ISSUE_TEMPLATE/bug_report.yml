@@ -1,0 +1,18 @@
+name: Bug report
+description: Report a reproducible bug in latch.
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: latch version and OS
+      placeholder: "latch 0.1.0, macOS 15 arm64"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps
+      placeholder: "Exact commands and expected vs. actual output (redact any secrets)."
+    validations:
+      required: true

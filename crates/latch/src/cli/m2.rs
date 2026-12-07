@@ -1,0 +1,684 @@
+//! M2 CLI handlers: `trust`, `add`, `approve`, and `run`.
+
+use std::io::{BufRead, IsTerminal, Read, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use latch_kernel::{brand, format_money_micros, parse_money_micros};
+use zeroize::Zeroizing;
+
+use crate::action_card::{ActionCard, stderr_supports_color};
+use crate::add::{
+    AddApiKeySpec, DotenvScrubOutcome, ImportDotenvSpec, add_api_key_route, import_from_dotenv,
+};
+use crate::config::StatePaths;
+use crate::custody::crypto::load_or_create_master_key;
+use crate::custody::oauth::now_unix_ms;
+use crate::daemon::ipc::{CtlRequest, CtlResponse, is_daemon_alive, send_ctl};
+use crate::gate::{LocalUserPresence, format_gate_id, parse_gate_id};
+use crate::process::ensure_not_inside_lease;
+use crate::run::{RunOptions, execute_run};
+use crate::store::Store;
+use crate::trust::{preview_repo_manifest, revoke_repo_trust, trust_repo};
+
+/// Handles `latch trust [--revoke] [path]`.
+pub async fn cmd_trust(args: &[String]) -> ExitCode {
+    if let Err(err) = ensure_not_inside_lease() {
+        eprintln!("error: {err}");
+        return ExitCode::from(2);
+    }
+    let paths = match StatePaths::resolve() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let mut revoke = false;
+    let mut target_arg: Option<PathBuf> = None;
+    for arg in args {
+        match arg.as_str() {
+            "--revoke" => revoke = true,
+            other if !other.starts_with('-') && target_arg.is_none() => {
+                target_arg = Some(PathBuf::from(other));
+            }
+            other => {
+                eprintln!("error: unexpected argument '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let target_dir = match target_arg {
+        Some(p) => p,
+        None => match std::env::current_dir() {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(1);
+            }
+        },
+    };
+    let store = match Store::open(&paths.db_file) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    if revoke {
+        return match revoke_repo_trust(&store, &target_dir) {
+            Ok((path, true)) => {
+                println!("revoked trust for {path}");
+                ExitCode::SUCCESS
+            }
+            Ok((path, false)) => {
+                println!("no trust record found for {path}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
+    // Require an interactive TTY (and reject CI) so non-interactive agent shells
+    // cannot silently approve a repo manifest via `env -u LATCH_LEASE latch trust`.
+    if std::env::var_os("CI").is_some()
+        || std::env::var_os("GITHUB_ACTIONS").is_some()
+        || !std::io::stdin().is_terminal()
+    {
+        eprintln!(
+            "error: {} trust requires an interactive terminal confirmation",
+            brand::APP_NAME
+        );
+        return ExitCode::from(2);
+    }
+
+    let (canonical_path, manifest) = match preview_repo_manifest(&target_dir) {
+        Ok(preview) => preview,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let mut stderr = std::io::stderr();
+    let _ = writeln!(
+        stderr,
+        "Trust {} in {canonical_path}?",
+        brand::REPO_MANIFEST
+    );
+    if !manifest.routes.is_empty() {
+        let _ = writeln!(stderr, "  routes        {}", manifest.routes.join(", "));
+    }
+    if let Some(cap) = manifest.effective_budget_micros() {
+        let cur = manifest
+            .effective_currency()
+            .map(|c| c.as_str().to_owned())
+            .unwrap_or_else(|| "USD".to_owned());
+        let _ = writeln!(stderr, "  budget        {}", format_money_micros(cap, &cur));
+    }
+    if !manifest.blocked_tools.is_empty() {
+        let _ = writeln!(
+            stderr,
+            "  blocked_tools {}",
+            manifest.blocked_tools.join(", ")
+        );
+    }
+    if !manifest.gate_paths.is_empty() {
+        let _ = writeln!(stderr, "  gate_paths    {}", manifest.gate_paths.join(", "));
+    }
+    let _ = write!(stderr, "Confirm? [y/N]: ");
+    let _ = stderr.flush();
+
+    let mut answer = String::new();
+    if std::io::stdin().read_line(&mut answer).is_err() {
+        eprintln!("error: failed reading confirmation");
+        return ExitCode::from(1);
+    }
+    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        eprintln!("aborted");
+        return ExitCode::from(1);
+    }
+
+    match trust_repo(&store, &target_dir, now_unix_ms()) {
+        Ok(trusted) => {
+            println!("trusted {}", trusted.canonical_repo_path);
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Handles `latch add <name> ...` and `latch add --from-env <file> [--shred]`.
+pub async fn cmd_add(args: &[String]) -> ExitCode {
+    if let Err(err) = ensure_not_inside_lease() {
+        eprintln!("error: {err}");
+        return ExitCode::from(2);
+    }
+    let paths = match StatePaths::resolve() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let master_key =
+        match load_or_create_master_key(&paths.root, paths.master_key_override.as_deref()) {
+            Ok(k) => k,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(1);
+            }
+        };
+
+    let mut from_env: Option<PathBuf> = None;
+    let mut env_var: Option<String> = None;
+    let mut shred = false;
+    let mut route_name: Option<String> = None;
+    let mut url: Option<String> = None;
+    let mut preset: Option<String> = None;
+    let mut header_name: Option<String> = None;
+    let mut header_prefix: Option<String> = None;
+    let mut api_key_stdin = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--from-env" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    from_env = Some(PathBuf::from(p));
+                } else {
+                    eprintln!("error: --from-env requires a file path");
+                    return ExitCode::from(2);
+                }
+            }
+            "--env-var" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    env_var = Some(v.clone());
+                } else {
+                    eprintln!("error: --env-var requires a variable name");
+                    return ExitCode::from(2);
+                }
+            }
+            "--shred" => shred = true,
+            "--url" => {
+                i += 1;
+                url = args.get(i).cloned();
+            }
+            "--preset" => {
+                i += 1;
+                preset = args.get(i).cloned();
+            }
+            "--header" => {
+                i += 1;
+                header_name = args.get(i).cloned();
+            }
+            "--prefix" => {
+                i += 1;
+                header_prefix = args.get(i).cloned();
+            }
+            "--api-key-stdin" => api_key_stdin = true,
+            other if !other.starts_with('-') && route_name.is_none() => {
+                route_name = Some(other.to_owned());
+            }
+            other => {
+                eprintln!("error: unexpected argument '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    if let Some(env_file) = from_env {
+        let spec = ImportDotenvSpec {
+            route_filter: route_name.as_deref(),
+            env_var: env_var.as_deref(),
+            url: url.as_deref(),
+            preset: preset.as_deref(),
+            header_name: header_name.as_deref(),
+            header_prefix: header_prefix.as_deref(),
+            shred,
+        };
+        return match import_from_dotenv(&paths, &master_key, &env_file, &spec) {
+            Ok(res) => {
+                if is_daemon_alive(&paths.data_sock).await {
+                    let _ = send_ctl(&paths.ctl_sock, &CtlRequest::Reload).await;
+                }
+                println!(
+                    "imported {} route(s): {}",
+                    res.imported.len(),
+                    res.imported.join(", ")
+                );
+                match res.scrub_outcome {
+                    DotenvScrubOutcome::Unchanged => {}
+                    DotenvScrubOutcome::Scrubbed {
+                        removed_lines,
+                        remaining_vars,
+                    } => {
+                        println!(
+                            "scrubbed {removed_lines} secret line(s) from {} (preserved {remaining_vars} other var(s))",
+                            env_file.display()
+                        );
+                    }
+                    DotenvScrubOutcome::Deleted => {
+                        println!("shredded and removed {}", env_file.display());
+                    }
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
+    let Some(name) = route_name else {
+        eprintln!(
+            "usage: {} add <name> [--api-key-stdin] [--preset <p> | --url <u>] | {} add [name] --from-env <.env> [--env-var <VAR>] [--shred]",
+            brand::APP_NAME,
+            brand::APP_NAME
+        );
+        return ExitCode::from(2);
+    };
+
+    let secret = if api_key_stdin {
+        let mut raw = String::new();
+        if let Err(e) = std::io::stdin().read_to_string(&mut raw) {
+            eprintln!("error: failed reading stdin: {e}");
+            return ExitCode::from(1);
+        }
+        Zeroizing::new(raw)
+    } else if std::io::stdin().is_terminal() {
+        match read_hidden_tty_secret(&name) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error: failed reading secret from terminal: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        eprintln!(
+            "error: pass secret via --api-key-stdin or --from-env <.env> (or run interactively in a TTY)"
+        );
+        return ExitCode::from(2);
+    };
+
+    match add_api_key_route(
+        &paths,
+        &master_key,
+        &AddApiKeySpec {
+            route_key: name.clone(),
+            url,
+            preset,
+            header_name,
+            header_prefix,
+        },
+        secret,
+    ) {
+        Ok(()) => {
+            if is_daemon_alive(&paths.data_sock).await {
+                let _ = send_ctl(&paths.ctl_sock, &CtlRequest::Reload).await;
+            }
+            println!("added route '{name}'");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Handles `latch gate [gate-id] [--deny] [--yes] [-v] [--json]`.
+///
+/// With no gate ID, lists pending approvals cleanly in Swiss 2-column alignment
+/// (quiet monochrome `no pending gates` when empty). With a gate ID, opens the
+/// `latch`-native ActionCard approval flow.
+pub async fn cmd_gate(args: &[String]) -> ExitCode {
+    if let Err(err) = ensure_not_inside_lease() {
+        eprintln!("error: {err}");
+        return ExitCode::from(2);
+    }
+    if args.first().is_some_and(|a| !a.starts_with('-')) {
+        return cmd_approve(args).await;
+    }
+
+    let as_json = args.iter().any(|a| a == "--json");
+    let verbose = args.iter().any(|a| a == "-v" || a == "--verbose");
+    let paths = match StatePaths::resolve() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let store = match Store::open(&paths.db_file) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let gates = match store.list_pending_gates(now_unix_ms(), 50) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    if as_json {
+        let rows: Vec<serde_json::Value> = gates
+            .iter()
+            .map(|g| {
+                let card = ActionCard::decode_storage(&g.display_summary);
+                serde_json::json!({
+                    "id": format_gate_id(g.id),
+                    "route": g.route,
+                    "card": card,
+                    "expires_at_ms": g.expires_at_ms,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".to_owned())
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    if gates.is_empty() {
+        println!("no pending gates");
+        return ExitCode::SUCCESS;
+    }
+
+    let color = stderr_supports_color();
+    for g in gates {
+        let card = ActionCard::decode_storage(&g.display_summary);
+        println!(
+            "{:<36}  {:<18}  {}",
+            format_gate_id(g.id),
+            g.route,
+            card.headline
+        );
+        if verbose {
+            print!("{}", card.render_details(&g.request_digest, color));
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// Handles `latch approve <gate-id> [--deny] [--yes] [-v]`.
+pub async fn cmd_approve(args: &[String]) -> ExitCode {
+    if let Err(err) = ensure_not_inside_lease() {
+        eprintln!("error: {err}");
+        return ExitCode::from(2);
+    }
+    let Some(raw_id) = args.first() else {
+        eprintln!("usage: {} approve <gate-id> [--deny] [-v]", brand::APP_NAME);
+        return ExitCode::from(2);
+    };
+    let deny = args[1..].iter().any(|a| a == "--deny");
+    let skip_prompt = args[1..].iter().any(|a| a == "--yes");
+    let verbose = args[1..].iter().any(|a| a == "-v" || a == "--verbose");
+
+    let gate_id = match parse_gate_id(raw_id) {
+        Ok(id) => id,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let paths = match StatePaths::resolve() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    // Fetch structured ActionCard and verify operator presence before approving.
+    let store = match Store::open(&paths.db_file) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let Some(gate) = store.get_gate_by_id(gate_id).ok().flatten() else {
+        eprintln!("error: gate '{raw_id}' not found");
+        return ExitCode::from(1);
+    };
+    let card = ActionCard::decode_storage(&gate.display_summary);
+    if verbose {
+        eprint!(
+            "{}",
+            card.render_details(&gate.request_digest, stderr_supports_color())
+        );
+    }
+
+    if !deny && !skip_prompt {
+        let presence = LocalUserPresence;
+        if let Err(e) = presence.verify_action_card(&card, Some(&gate.request_digest)) {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    }
+
+    if is_daemon_alive(&paths.data_sock).await {
+        return match send_ctl(
+            &paths.ctl_sock,
+            &CtlRequest::DecideGate {
+                gate_id: raw_id.clone(),
+                approve: !deny,
+            },
+        )
+        .await
+        {
+            Ok(CtlResponse::Ok { message }) => {
+                println!("{message}");
+                ExitCode::SUCCESS
+            }
+            Ok(CtlResponse::Error { message, .. }) => {
+                eprintln!("error: {message}");
+                ExitCode::from(1)
+            }
+            Ok(_) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
+    let owner = match store.ensure_local_owner(now_unix_ms()) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    match store.decide_gate(gate_id, !deny, owner, now_unix_ms()) {
+        Ok(true) => {
+            println!("{} gate {raw_id}", if deny { "denied" } else { "approved" });
+            ExitCode::SUCCESS
+        }
+        Ok(false) => {
+            eprintln!("error: gate '{raw_id}' is not pending or has expired");
+            ExitCode::from(1)
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Handles `latch run [--budget <usd>] [--route <r>] [--need <env>] [--gate "<M> <path>"] [--allow-unpriced] -- <cmd> ...`.
+pub async fn cmd_run(args: &[String]) -> ExitCode {
+    let paths = match StatePaths::resolve() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let mut opts = RunOptions::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--" => {
+                opts.command = args[i + 1..].to_vec();
+                break;
+            }
+            "--hub" => {
+                i += 1;
+                if let Some(h) = args.get(i) {
+                    opts.hub = Some(h.clone());
+                } else {
+                    eprintln!("error: --hub requires a paired hub alias");
+                    return ExitCode::from(2);
+                }
+            }
+            "--profile" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    opts.profile = Some(p.clone());
+                } else {
+                    eprintln!("error: --profile requires a profile name");
+                    return ExitCode::from(2);
+                }
+            }
+            "--route" => {
+                i += 1;
+                if let Some(r) = args.get(i) {
+                    opts.routes.push(r.clone());
+                } else {
+                    eprintln!("error: --route requires a route name");
+                    return ExitCode::from(2);
+                }
+            }
+            "--budget" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    eprintln!("error: --budget requires a decimal amount (e.g. 0.50 or 2.50USD)");
+                    return ExitCode::from(2);
+                };
+                match parse_money_micros(raw) {
+                    Ok(amount) => {
+                        opts.budget_micros = Some(amount.micros);
+                        opts.budget_currency = amount.currency;
+                    }
+                    Err(e) => {
+                        eprintln!("error: invalid --budget '{raw}': {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--need" => {
+                i += 1;
+                if let Some(n) = args.get(i) {
+                    opts.needs.push(n.clone());
+                } else {
+                    eprintln!("error: --need requires an environment variable name");
+                    return ExitCode::from(2);
+                }
+            }
+            "--gate" => {
+                i += 1;
+                if let Some(g) = args.get(i) {
+                    opts.gate_paths.push(g.clone());
+                } else {
+                    eprintln!("error: --gate requires '<METHOD> <path>'");
+                    return ExitCode::from(2);
+                }
+            }
+            "--allow-unpriced" => opts.allow_unpriced = true,
+            other => {
+                opts.command = args[i..].to_vec();
+                let _ = other;
+                break;
+            }
+        }
+        i += 1;
+    }
+
+    match execute_run(&paths, opts).await {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Prompts for an API key on an interactive TTY with terminal echo disabled,
+/// unconditionally restoring echo on drop/error and zeroizing the read buffer.
+fn read_hidden_tty_secret(route_name: &str) -> std::io::Result<Zeroizing<String>> {
+    struct EchoGuard {
+        disabled: bool,
+    }
+
+    impl Drop for EchoGuard {
+        fn drop(&mut self) {
+            if self.disabled {
+                let _ = set_tty_echo(true);
+            }
+        }
+    }
+
+    let mut stderr = std::io::stderr();
+    write!(stderr, "API key for {route_name} (input hidden): ")?;
+    stderr.flush()?;
+
+    let disabled = set_tty_echo(false).is_ok();
+    let _guard = EchoGuard { disabled };
+
+    let mut raw = Zeroizing::new(String::new());
+    let mut reader = std::io::BufReader::new(std::io::stdin().lock());
+    reader.read_line(&mut raw)?;
+    drop(_guard);
+
+    let _ = writeln!(stderr);
+    let _ = stderr.flush();
+    Ok(raw)
+}
+
+#[cfg(unix)]
+fn set_tty_echo(enable: bool) -> std::io::Result<()> {
+    let tty = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")?;
+    let flag = if enable { "echo" } else { "-echo" };
+    let status = crate::process::scrubbed_command("stty", Vec::<(&str, &str)>::new())
+        .map_err(std::io::Error::other)?
+        .arg(flag)
+        .stdin(std::process::Stdio::from(tty))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("stty failed to toggle terminal echo"))
+    }
+}
+
+#[cfg(not(unix))]
+fn set_tty_echo(_enable: bool) -> std::io::Result<()> {
+    Ok(())
+}

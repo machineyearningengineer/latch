@@ -1,0 +1,267 @@
+//! Local Ed25519 lease minting, lookup, and `<100 ms` watch-channel revocation for HTTP proxy.
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use ed25519_dalek::SigningKey;
+use latch_kernel::{
+    LeaseChain, LeaseId, Policy, PublicKeyBytes, RootGrant, RootGrantSpec, RouteKey, RouteScope,
+    VerifiedLease,
+};
+use tokio::sync::watch;
+
+use crate::budget::BudgetManager;
+use crate::config::StatePaths;
+use crate::custody::crypto::MasterKey;
+use crate::custody::http::build_safe_client;
+use crate::custody::oauth::now_unix_ms;
+use crate::custody::refresh::RefreshCoordinator;
+use crate::daemon::ipc::ActiveLeaseSummary;
+use crate::gate::GateBroker;
+use crate::presets::PresetRegistry;
+use crate::store::Store;
+use crate::store::m2::{BudgetScopeKind, NewLease};
+
+const GATE_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
+const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Parameters for minting a scoped, `$`-capped local lease token.
+#[derive(Debug, Clone)]
+pub struct MintLeaseRequest {
+    pub routes: Vec<RouteKey>,
+    pub policy: Policy,
+    pub budget_micros: Option<u64>,
+    pub ttl_ms: u64,
+    pub needs: BTreeSet<String>,
+    pub repo_scope_id: Option<Vec<u8>>,
+    pub repo_budget_micros: Option<u64>,
+    pub gate_wait_timeout: Option<Duration>,
+}
+
+/// Newly minted capability token + UUIDv7 lease identifier.
+#[derive(Debug, Clone)]
+pub struct MintedLease {
+    pub lease_id: [u8; 16],
+    pub token: String,
+    pub expires_at_ms: i64,
+}
+
+#[derive(Clone)]
+pub(super) struct ActiveLease {
+    pub(super) lease_id: [u8; 16],
+    pub(super) root_lease_id: [u8; 16],
+    pub(super) verified: VerifiedLease,
+    pub(super) policy: Policy,
+    pub(super) repo_scope_id: Option<Vec<u8>>,
+    pub(super) repo_budget_micros: Option<u64>,
+    pub(super) gate_wait_timeout: Duration,
+    pub(super) revoke_tx: watch::Sender<bool>,
+    pub(super) revoke_rx: watch::Receiver<bool>,
+}
+
+/// Shared state for the authenticated loopback HTTP/2 reverse proxy.
+pub struct HttpProxyState {
+    pub paths: StatePaths,
+    pub master_key: MasterKey,
+    pub owner_id: [u8; 16],
+    pub root_key: SigningKey,
+    pub budgets: BudgetManager,
+    pub gates: GateBroker,
+    pub refresh: RefreshCoordinator,
+    pub presets: PresetRegistry,
+    pub client: reqwest::Client,
+    leases_by_token: Mutex<HashMap<String, ActiveLease>>,
+    token_by_lease_id: Mutex<HashMap<[u8; 16], String>>,
+}
+
+impl HttpProxyState {
+    /// Initializes proxy state with master key, budget manager, gate broker, and presets.
+    pub fn new(paths: StatePaths, master_key: MasterKey) -> Result<Arc<Self>, String> {
+        paths.ensure_dirs().map_err(|e| e.to_string())?;
+        let store = Store::open(&paths.db_file).map_err(|e| e.to_string())?;
+        let owner_id = store
+            .ensure_local_owner(now_unix_ms())
+            .map_err(|e| e.to_string())?;
+
+        let mut seed = [0u8; 32];
+        getrandom::fill(&mut seed).map_err(|e| format!("rng failed: {e}"))?;
+        let client = build_safe_client(UPSTREAM_TIMEOUT).map_err(|e| e.to_string())?;
+        let presets = PresetRegistry::load(Some(&paths.root.join("presets")), None);
+        let refresh = RefreshCoordinator::new(paths.lock_dir.clone()).map_err(|e| e.to_string())?;
+
+        Ok(Arc::new(Self {
+            budgets: BudgetManager::new(Some(paths.db_file.clone())),
+            gates: GateBroker::new(paths.db_file.clone()),
+            refresh,
+            paths,
+            master_key,
+            owner_id,
+            root_key: SigningKey::from_bytes(&seed),
+            presets,
+            client,
+            leases_by_token: Mutex::new(HashMap::new()),
+            token_by_lease_id: Mutex::new(HashMap::new()),
+        }))
+    }
+
+    /// Mints a signed Ed25519 lease, persists it in SQLite, and returns its capability token.
+    pub fn mint_lease(&self, req: MintLeaseRequest) -> Result<MintedLease, String> {
+        let now_ms_i64 = now_unix_ms();
+        let now_ms = u64::try_from(now_ms_i64).unwrap_or(0);
+        let expires_u64 = now_ms.saturating_add(req.ttl_ms);
+        let expires_i64 = i64::try_from(expires_u64).unwrap_or(i64::MAX);
+
+        let lease_id = *uuid::Uuid::now_v7().as_bytes();
+        let pk = PublicKeyBytes(self.root_key.verifying_key().to_bytes());
+        let route_scope = if req.routes.is_empty() {
+            RouteScope::All
+        } else {
+            RouteScope::Only(req.routes.into_iter().collect())
+        };
+
+        let root = RootGrant::mint(
+            &self.root_key,
+            RootGrantSpec {
+                root_lease_id: LeaseId(lease_id),
+                jti: LeaseId(lease_id),
+                holder_pk: pk,
+                expires_at_ms: expires_u64,
+                budget_micros: req.budget_micros,
+                routes: route_scope,
+                read_only_only: false,
+                needs: req.needs,
+            },
+        );
+        let verified = LeaseChain::from_root(root)
+            .verify(&pk, &pk, now_ms, |_, _| false)
+            .map_err(|e| format!("lease verify failed: {e}"))?;
+
+        let policy_hash = req.policy.content_hash();
+        let store = Store::open(&self.paths.db_file).map_err(|e| e.to_string())?;
+        store
+            .put_policy(policy_hash, &policy_hash)
+            .map_err(|e| e.to_string())?;
+        store
+            .insert_lease(&NewLease {
+                id: lease_id,
+                root_lease_id: lease_id,
+                parent_id: None,
+                principal_id: self.owner_id,
+                policy_hash,
+                budget_micros: req
+                    .budget_micros
+                    .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
+                expires_at_ms: expires_i64,
+            })
+            .map_err(|e| e.to_string())?;
+
+        let mut rand_bytes = [0u8; 24];
+        getrandom::fill(&mut rand_bytes).map_err(|e| format!("token rng failed: {e}"))?;
+        let token = format!("lt_{}", URL_SAFE_NO_PAD.encode(rand_bytes));
+
+        let (revoke_tx, revoke_rx) = watch::channel(false);
+        let active = ActiveLease {
+            lease_id,
+            root_lease_id: lease_id,
+            verified,
+            policy: req.policy,
+            repo_scope_id: req.repo_scope_id,
+            repo_budget_micros: req.repo_budget_micros,
+            gate_wait_timeout: req.gate_wait_timeout.unwrap_or(GATE_WAIT_TIMEOUT),
+            revoke_tx,
+            revoke_rx,
+        };
+
+        self.leases_by_token
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(token.clone(), active);
+        self.token_by_lease_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(lease_id, token.clone());
+
+        Ok(MintedLease {
+            lease_id,
+            token,
+            expires_at_ms: expires_i64,
+        })
+    }
+
+    /// Returns active non-revoked, non-expired leases with their current spend counters.
+    #[must_use]
+    pub fn active_lease_summaries(&self) -> Vec<ActiveLeaseSummary> {
+        let now_ms = u64::try_from(now_unix_ms()).unwrap_or(0);
+        let map = self
+            .leases_by_token
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut out = Vec::new();
+        for lease in map.values() {
+            if *lease.revoke_rx.borrow() || lease.verified.expires_at_ms() <= now_ms {
+                continue;
+            }
+            let routes = match lease.verified.routes() {
+                RouteScope::All => vec!["*".to_owned()],
+                RouteScope::Only(set) => set.iter().map(|r| r.as_str().to_owned()).collect(),
+            };
+            let spent_micros = self
+                .budgets
+                .spent_micros(BudgetScopeKind::Worktree, &lease.root_lease_id);
+            out.push(ActiveLeaseSummary {
+                id: uuid::Uuid::from_bytes(lease.lease_id).to_string(),
+                routes,
+                budget_micros: lease.verified.budget_micros(),
+                spent_micros,
+                expires_at_ms: i64::try_from(lease.verified.expires_at_ms()).unwrap_or(i64::MAX),
+            });
+        }
+        out
+    }
+
+    /// Revokes a lease immediately, firing its `tokio::sync::watch` abort channel (<100ms).
+    pub fn revoke_lease(&self, lease_id: [u8; 16]) -> bool {
+        let token = self
+            .token_by_lease_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&lease_id);
+        let mut revoked = false;
+        if let Some(tok) = token
+            && let Some(active) = self
+                .leases_by_token
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&tok)
+        {
+            let _ = active.revoke_tx.send(true);
+            revoked = true;
+        }
+        if let Ok(store) = Store::open(&self.paths.db_file)
+            && let Ok(n) = store.revoke_lease_by_root(lease_id, now_unix_ms())
+            && n > 0
+        {
+            revoked = true;
+        }
+        revoked
+    }
+
+    pub(super) fn lookup_lease(&self, token: &str) -> Option<ActiveLease> {
+        let guard = self
+            .leases_by_token
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let active = guard.get(token)?.clone();
+        if *active.revoke_rx.borrow() {
+            return None;
+        }
+        let now_u64 = u64::try_from(now_unix_ms()).unwrap_or(0);
+        if now_u64 >= active.verified.expires_at_ms() {
+            return None;
+        }
+        Some(active)
+    }
+}

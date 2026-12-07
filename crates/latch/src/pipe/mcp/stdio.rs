@@ -1,0 +1,422 @@
+//! Local `stdio` MCP child pool with scrubbed env, stderr ring buffer, and keep-alive management.
+
+use std::collections::{HashMap, VecDeque};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout};
+use tokio::sync::Mutex;
+
+use crate::config::RouteConfig;
+use crate::pipe::mcp::McpError;
+use crate::pipe::mcp::protocol::{
+    DEFAULT_INIT_PROTOCOL_VERSION, JsonRpcNotification, JsonRpcRequest, McpCallResult, McpToolDef,
+    fail_closed_server_request_reply, initialize_params,
+};
+use crate::process::scrubbed_command;
+
+const STDERR_RING_CAPACITY: usize = 200;
+const STDIO_RPC_TIMEOUT: Duration = Duration::from_secs(60);
+
+struct StdioProcess {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    next_id: AtomicU64,
+    protocol_version: String,
+}
+
+impl StdioProcess {
+    async fn spawn_and_init(
+        route_key: &str,
+        cfg: &RouteConfig,
+        stderr_ring: Arc<Mutex<VecDeque<String>>>,
+    ) -> Result<Self, McpError> {
+        let program = cfg.command.as_deref().ok_or_else(|| {
+            McpError::Config(format!("stdio route '{route_key}' missing 'command'"))
+        })?;
+
+        let mut std_cmd = scrubbed_command(program, Vec::<(&str, &str)>::new())
+            .map_err(|e| McpError::Process(e.to_string()))?;
+        std_cmd.args(&cfg.args);
+        if let Some(cwd) = cfg.cwd.as_deref() {
+            std_cmd.current_dir(cwd);
+        }
+        std_cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut tokio_cmd = tokio::process::Command::from(std_cmd);
+        tokio_cmd.kill_on_drop(true);
+
+        let mut child = tokio_cmd
+            .spawn()
+            .map_err(|e| McpError::Process(format!("failed spawning '{program}': {e}")))?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| McpError::Process("child stdin unavailable".to_owned()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| McpError::Process("child stdout unavailable".to_owned()))?;
+
+        if let Some(stderr) = child.stderr.take() {
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let mut ring = stderr_ring.lock().await;
+                    if ring.len() >= STDERR_RING_CAPACITY {
+                        ring.pop_front();
+                    }
+                    ring.push_back(line);
+                }
+            });
+        }
+
+        let mut proc = Self {
+            child,
+            stdin,
+            stdout: BufReader::new(stdout),
+            next_id: AtomicU64::new(1),
+            protocol_version: DEFAULT_INIT_PROTOCOL_VERSION.to_owned(),
+        };
+
+        // Handshake: initialize -> notifications/initialized.
+        let init_res = proc
+            .rpc(
+                "initialize",
+                Some(initialize_params(DEFAULT_INIT_PROTOCOL_VERSION)),
+            )
+            .await?;
+        if let Some(ver) = init_res.get("protocolVersion").and_then(Value::as_str) {
+            proc.protocol_version = ver.to_owned();
+        }
+        proc.notify("notifications/initialized", Some(json!({})))
+            .await?;
+
+        Ok(proc)
+    }
+
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    async fn notify(&mut self, method: &str, params: Option<Value>) -> Result<(), McpError> {
+        let msg = JsonRpcNotification::new(method, params);
+        let mut line =
+            serde_json::to_string(&msg).map_err(|e| McpError::Protocol(e.to_string()))?;
+        line.push('\n');
+        self.stdin
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|e| McpError::Process(format!("stdin write failed: {e}")))?;
+        self.stdin
+            .flush()
+            .await
+            .map_err(|e| McpError::Process(format!("stdin flush failed: {e}")))?;
+        Ok(())
+    }
+
+    async fn rpc(&mut self, method: &str, params: Option<Value>) -> Result<Value, McpError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let req = JsonRpcRequest::new(id, method, params);
+        let mut line =
+            serde_json::to_string(&req).map_err(|e| McpError::Protocol(e.to_string()))?;
+        line.push('\n');
+
+        self.stdin
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|e| McpError::Process(format!("stdin write failed: {e}")))?;
+        self.stdin
+            .flush()
+            .await
+            .map_err(|e| McpError::Process(format!("stdin flush failed: {e}")))?;
+
+        let read_fut = async {
+            let mut buf = String::new();
+            loop {
+                buf.clear();
+                let n = self
+                    .stdout
+                    .read_line(&mut buf)
+                    .await
+                    .map_err(|e| McpError::Process(format!("stdout read failed: {e}")))?;
+                if n == 0 {
+                    return Err(McpError::Process(
+                        "stdio MCP server closed stdout unexpectedly".to_owned(),
+                    ));
+                }
+                let trimmed = buf.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                    // Ignore stray non-JSON stdout noise emitted by buggy MCP servers.
+                    continue;
+                };
+
+                // Fail-closed on upstream server-initiated requests (`sampling/createMessage`, `roots/list`).
+                if let (Some(srv_id), Some(srv_method)) =
+                    (msg.get("id"), msg.get("method").and_then(Value::as_str))
+                    && msg.get("result").is_none()
+                    && msg.get("error").is_none()
+                {
+                    let deny = fail_closed_server_request_reply(srv_id, srv_method);
+                    if let Ok(mut deny_line) = serde_json::to_string(&deny) {
+                        deny_line.push('\n');
+                        let _ = self.stdin.write_all(deny_line.as_bytes()).await;
+                        let _ = self.stdin.flush().await;
+                    }
+                    continue;
+                }
+
+                if msg.get("id").and_then(Value::as_u64) == Some(id) {
+                    if let Some(err) = msg.get("error") {
+                        let emsg = err
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("upstream JSON-RPC error");
+                        return Err(McpError::Upstream(emsg.to_owned()));
+                    }
+                    return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
+                }
+            }
+        };
+
+        tokio::time::timeout(STDIO_RPC_TIMEOUT, read_fut)
+            .await
+            .map_err(|_| McpError::Process(format!("stdio MCP call '{method}' timed out")))?
+    }
+}
+
+/// Manages local `stdio` MCP processes (`keep-alive` pooled vs `on-demand` ephemeral) and stderr logs.
+#[derive(Default)]
+pub struct StdioMcpPool {
+    processes: Mutex<HashMap<String, Arc<Mutex<Option<StdioProcess>>>>>,
+    stderr_logs: Mutex<HashMap<String, Arc<Mutex<VecDeque<String>>>>>,
+}
+
+impl StdioMcpPool {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    async fn ring_for(&self, route_key: &str) -> Arc<Mutex<VecDeque<String>>> {
+        let mut map = self.stderr_logs.lock().await;
+        map.entry(route_key.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_RING_CAPACITY))))
+            .clone()
+    }
+
+    async fn slot_for(&self, route_key: &str) -> Arc<Mutex<Option<StdioProcess>>> {
+        let mut map = self.processes.lock().await;
+        map.entry(route_key.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(None)))
+            .clone()
+    }
+
+    /// Lists all tools exposed by a `stdio` MCP server (follows `nextCursor` pagination).
+    pub async fn list_tools(
+        &self,
+        route_key: &str,
+        cfg: &RouteConfig,
+    ) -> Result<Vec<McpToolDef>, McpError> {
+        let ring = self.ring_for(route_key).await;
+        if cfg.is_keep_alive() {
+            let slot = self.slot_for(route_key).await;
+            let mut guard = slot.lock().await;
+            for attempt in 0..2 {
+                let need_spawn = match guard.as_mut() {
+                    Some(p) => !p.is_alive(),
+                    None => true,
+                };
+                if need_spawn {
+                    *guard = Some(
+                        StdioProcess::spawn_and_init(route_key, cfg, Arc::clone(&ring)).await?,
+                    );
+                }
+                let Some(proc) = guard.as_mut() else {
+                    return Err(McpError::Process("stdio process slot empty".to_owned()));
+                };
+                match fetch_all_tools(proc).await {
+                    Ok(tools) => return Ok(tools),
+                    Err(McpError::Process(_)) if attempt == 0 => {
+                        if let Some(mut dead) = guard.take() {
+                            let _ = dead.child.kill().await;
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            Err(McpError::Process(format!(
+                "stdio route '{route_key}' failed after reconnect"
+            )))
+        } else {
+            let mut proc = StdioProcess::spawn_and_init(route_key, cfg, ring).await?;
+            let tools = fetch_all_tools(&mut proc).await;
+            let _ = proc.child.kill().await;
+            tools
+        }
+    }
+
+    /// Invokes `tools/call` on a `stdio` MCP server.
+    pub async fn call_tool(
+        &self,
+        route_key: &str,
+        cfg: &RouteConfig,
+        tool_name: &str,
+        arguments: Value,
+    ) -> Result<McpCallResult, McpError> {
+        let ring = self.ring_for(route_key).await;
+        let params = json!({
+            "name": tool_name,
+            "arguments": arguments,
+        });
+
+        let raw = if cfg.is_keep_alive() {
+            let slot = self.slot_for(route_key).await;
+            let mut guard = slot.lock().await;
+            let mut last_err = None;
+            let mut ok_val = None;
+            for attempt in 0..2 {
+                let need_spawn = match guard.as_mut() {
+                    Some(p) => !p.is_alive(),
+                    None => true,
+                };
+                if need_spawn {
+                    *guard = Some(
+                        StdioProcess::spawn_and_init(route_key, cfg, Arc::clone(&ring)).await?,
+                    );
+                }
+                let Some(proc) = guard.as_mut() else {
+                    return Err(McpError::Process("stdio process slot empty".to_owned()));
+                };
+                match proc.rpc("tools/call", Some(params.clone())).await {
+                    Ok(v) => {
+                        ok_val = Some(v);
+                        break;
+                    }
+                    Err(McpError::Process(_)) if attempt == 0 => {
+                        if let Some(mut dead) = guard.take() {
+                            let _ = dead.child.kill().await;
+                        }
+                    }
+                    Err(err) => {
+                        last_err = Some(err);
+                        break;
+                    }
+                }
+            }
+            match (ok_val, last_err) {
+                (Some(v), _) => v,
+                (None, Some(err)) => return Err(err),
+                (None, None) => {
+                    return Err(McpError::Process(format!(
+                        "stdio route '{route_key}' failed after reconnect"
+                    )));
+                }
+            }
+        } else {
+            let mut proc = StdioProcess::spawn_and_init(route_key, cfg, ring).await?;
+            let res = proc.rpc("tools/call", Some(params)).await;
+            let _ = proc.child.kill().await;
+            res?
+        };
+
+        serde_json::from_value(raw)
+            .map_err(|e| McpError::Protocol(format!("invalid tools/call result: {e}")))
+    }
+
+    /// Returns recent stderr lines captured from `route_key`.
+    pub async fn recent_stderr(&self, route_key: &str, limit: usize) -> Vec<String> {
+        let ring = self.ring_for(route_key).await;
+        let guard = ring.lock().await;
+        let skip = guard.len().saturating_sub(limit);
+        guard.iter().skip(skip).cloned().collect()
+    }
+
+    /// Returns the number of currently alive `keep-alive` stdio child processes.
+    pub async fn active_keepalive_count(&self) -> usize {
+        let slots: Vec<Arc<Mutex<Option<StdioProcess>>>> = {
+            let map = self.processes.lock().await;
+            map.values().cloned().collect()
+        };
+        let mut count = 0;
+        for slot in slots {
+            let mut guard = slot.lock().await;
+            if let Some(proc) = guard.as_mut()
+                && proc.is_alive()
+            {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Terminates a single pooled `stdio` process (used by `latch revoke`).
+    pub async fn kill_route(&self, route_key: &str) -> bool {
+        let slot = {
+            let map = self.processes.lock().await;
+            map.get(route_key).cloned()
+        };
+        if let Some(slot) = slot {
+            let mut guard = slot.lock().await;
+            if let Some(mut proc) = guard.take() {
+                let _ = proc.child.kill().await;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Reaps all pooled child processes cleanly on daemon shutdown.
+    pub async fn shutdown_all(&self) {
+        let slots: Vec<Arc<Mutex<Option<StdioProcess>>>> = {
+            let mut map = self.processes.lock().await;
+            map.drain().map(|(_, v)| v).collect()
+        };
+        for slot in slots {
+            let mut guard = slot.lock().await;
+            if let Some(mut proc) = guard.take() {
+                let _ = proc.child.kill().await;
+            }
+        }
+    }
+}
+
+async fn fetch_all_tools(proc: &mut StdioProcess) -> Result<Vec<McpToolDef>, McpError> {
+    let mut all = Vec::new();
+    let mut cursor: Option<String> = None;
+
+    for _ in 0..32 {
+        let params = match &cursor {
+            Some(c) => Some(json!({ "cursor": c })),
+            None => Some(json!({})),
+        };
+        let result = proc.rpc("tools/list", params).await?;
+        let tools_val = result.get("tools").cloned().unwrap_or_else(|| json!([]));
+        let page: Vec<McpToolDef> = serde_json::from_value(tools_val)
+            .map_err(|e| McpError::Protocol(format!("invalid tools/list response: {e}")))?;
+        all.extend(page);
+
+        cursor = result
+            .get("nextCursor")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+    }
+
+    Ok(all)
+}

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="latch">
+  <rect x="0" y="0" width="64" height="64" rx="14" ry="14" fill="#131317"/>
+  <g transform="translate(6.4 6.4) scale(0.8)" fill="#FAFAFA">
+    <path d="M22 8H25V17H22C19.239 17 17 19.239 17 22V42C17 44.761 19.239 47 22 47H25V56H22C14.268 56 8 49.732 8 42V22C8 14.268 14.268 8 22 8Z"/>
+    <path d="M42 8H39V17H42C44.761 17 47 19.239 47 22V42C47 44.761 44.761 47 42 47H39V56H42C49.732 56 56 49.732 56 42V22C56 14.268 49.732 8 42 8Z"/>
+    <rect x="15" y="27" width="34" height="10" rx="5"/>
+  </g>
+</svg>

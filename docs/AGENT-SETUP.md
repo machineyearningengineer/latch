@@ -1,0 +1,89 @@
+# Agent Setup Guide
+
+Read this file when a user asks you to install or configure `latch`.
+
+## Rules
+
+- Never print, echo, or commit raw API keys, tokens, or `.env` values.
+- Do not edit IDE or agent configs unless the user asks which clients to wire.
+- Ask the user before running `--shred` on an existing `.env` file.
+
+## 1. Install
+
+macOS or Linux (prebuilt binary with SHA-256 verification):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/machineyearningengineer/latch/main/scripts/install.sh | sh
+```
+
+Or build from source (Rust `1.89+`, plus `cmake` and a C compiler on Linux):
+
+```sh
+cargo install --git https://github.com/machineyearningengineer/latch latch-cli
+```
+
+Verify the binary:
+
+```sh
+latch --version
+```
+
+## 2. Start the Local Daemon
+
+```sh
+latch up --install-agent
+latch doctor
+```
+
+On macOS this installs a `LaunchAgent`; on Linux it installs a `systemd --user` service.
+
+## 3. Common User Workflows
+
+### Seal API keys and isolate repos / worktrees
+
+Ask the user to seal their key interactively (never paste secrets into agent chat):
+
+```sh
+latch add openai --from-env .env
+latch trust
+latch run --budget 2.50 --route openai -- pnpm dev
+```
+
+To isolate routes and caps per repo or git worktree without adding any file to the repo, define `[scopes."~/dev/work/**"]` or `[profiles.<name>]` in `~/.latch/config.toml` (no `latch trust` needed). When committing shared team policy to a repo, prefer `.config/latch.toml` to keep the repo root clean (root `latch.toml` also works; pin with `latch trust`):
+
+```toml
+routes = ["openai", "github"]
+budget = "2.50"
+currency = "USD"
+blocked_tools = ["github__delete_repository"]
+gate_paths = ["POST /v1/batches"]
+```
+
+### Connect MCP servers
+
+```sh
+latch import mcporter       # optional: migrate an existing mcporter registry
+latch mcp list
+latch login <server>        # interactive OAuth sign-in when required
+```
+
+To expose a filtered MCP server to an agent client over stdio:
+
+```sh
+latch mcp serve --servers github,linear --compact
+```
+
+### Pair with a Remote Hub (multi-machine, CI, or teams)
+
+Ask the user for their 6-digit pairing code and Hub host, then run:
+
+```sh
+latch up <code>@<hub-host>:8443 --alias team
+latch run --hub team --route openai --budget 1.00 -- pnpm dev
+```
+
+### Review pending gates
+
+```sh
+latch gate
+```

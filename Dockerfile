@@ -1,0 +1,27 @@
+# syntax=docker/dockerfile:1.7
+# Minimal multi-arch `FROM scratch` single-binary image for `latch hub serve`.
+
+FROM rust:1.89-alpine AS builder
+ARG TARGETARCH
+RUN apk add --no-cache musl-dev cmake make gcc g++ perl linux-headers
+WORKDIR /src
+COPY Cargo.toml Cargo.lock clippy.toml ./
+COPY crates ./crates
+COPY xtask ./xtask
+RUN case "${TARGETARCH:-amd64}" in \
+      amd64) TARGET="x86_64-unknown-linux-musl" ;; \
+      arm64) TARGET="aarch64-unknown-linux-musl" ;; \
+      *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac && \
+    cargo build --release --locked --bin latch --target "$TARGET" && \
+    cp "/src/target/${TARGET}/release/latch" /tmp/latch
+
+FROM scratch
+LABEL org.opencontainers.image.source="https://github.com/machineyearningengineer/latch" \
+      org.opencontainers.image.description="Zero-secret credential proxy, MCP gateway, and Remote Hub" \
+      org.opencontainers.image.licenses="AGPL-3.0-only"
+COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder /tmp/latch /latch
+VOLUME ["/var/lib/latch"]
+EXPOSE 8443
+ENTRYPOINT ["/latch", "hub", "serve", "--state-dir", "/var/lib/latch"]

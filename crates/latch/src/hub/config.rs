@@ -1,0 +1,499 @@
+//! Hub GitOps configuration (`hub.toml`) with atomic hot-reload and policy compilation.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use latch_kernel::{
+    CanonicalPath, HttpMethod, MethodMatcher, Policy, PolicyLayer, PolicyRule, RouteKey,
+    RouteMatcher, RuleMatcher, ToolMatcher, Verdict,
+};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Errors returned while loading or validating `hub.toml`.
+#[derive(Debug, Error)]
+pub enum HubConfigError {
+    #[error("failed reading hub config: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("failed parsing hub.toml: {0}")]
+    Toml(#[from] toml::de::Error),
+    #[error("invalid hub config: {0}")]
+    Invalid(String),
+}
+
+/// Top-level `hub.toml` document.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HubConfig {
+    #[serde(default)]
+    pub hub: HubSettings,
+    #[serde(default)]
+    pub members: Vec<HubMemberConfig>,
+    #[serde(default)]
+    pub bots: Vec<HubBotConfig>,
+    #[serde(default)]
+    pub routes: Vec<HubRouteConfig>,
+    #[serde(default)]
+    pub workloads: Vec<HubWorkloadConfig>,
+    #[serde(default)]
+    pub webhooks: Vec<HubWebhookConfig>,
+    #[serde(default)]
+    pub external_custody: Option<ExternalVaultConfig>,
+}
+
+/// Network and TLS settings for `latch hub serve`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubSettings {
+    #[serde(default = "default_hub_bind")]
+    pub bind: String,
+    #[serde(default)]
+    pub public_url: Option<String>,
+    #[serde(default)]
+    pub tls_cert: Option<String>,
+    #[serde(default)]
+    pub tls_key: Option<String>,
+    #[serde(default = "default_reload_interval_ms")]
+    pub hot_reload_ms: u64,
+    #[serde(default)]
+    pub global_budget_micros: Option<u64>,
+}
+
+impl Default for HubSettings {
+    fn default() -> Self {
+        Self {
+            bind: default_hub_bind(),
+            public_url: None,
+            tls_cert: None,
+            tls_key: None,
+            hot_reload_ms: default_reload_interval_ms(),
+            global_budget_micros: None,
+        }
+    }
+}
+
+fn default_hub_bind() -> String {
+    "127.0.0.1:8443".to_owned()
+}
+
+fn default_reload_interval_ms() -> u64 {
+    1_000
+}
+
+/// Human member definition in `hub.toml`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubMemberConfig {
+    pub subject: String,
+    #[serde(default = "default_member_role")]
+    pub role: String,
+    #[serde(default)]
+    pub public_key_b64: Option<String>,
+    #[serde(default)]
+    pub invited_by: Option<String>,
+    #[serde(default)]
+    pub routes: Vec<String>,
+    #[serde(default)]
+    pub budget_micros: Option<u64>,
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+fn default_member_role() -> String {
+    "member".to_owned()
+}
+
+/// Bot/agent principal owned by a human `owner`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubBotConfig {
+    pub subject: String,
+    pub owner: String,
+    #[serde(default)]
+    pub public_key_b64: Option<String>,
+    #[serde(default)]
+    pub routes: Vec<String>,
+    #[serde(default)]
+    pub budget_micros: Option<u64>,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default = "default_true")]
+    pub obo_allowed: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Upstream route configured on the Hub.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubRouteConfig {
+    pub key: String,
+    #[serde(default = "default_http_kind")]
+    pub kind: String,
+    pub url: String,
+    #[serde(default)]
+    pub auth_header: Option<String>,
+    #[serde(default)]
+    pub auth_prefix: Option<String>,
+    #[serde(default)]
+    pub secret_env: Option<String>,
+    #[serde(default)]
+    pub budget_micros: Option<u64>,
+    #[serde(default)]
+    pub allow_methods: Vec<String>,
+    #[serde(default)]
+    pub gate_methods: Vec<String>,
+    #[serde(default)]
+    pub blocked_tools: Vec<String>,
+    #[serde(default)]
+    pub allow_unpriced: bool,
+    #[serde(default)]
+    pub allow_loopback: bool,
+    #[serde(default)]
+    pub github_app: Option<GitHubAppRouteConfig>,
+    #[serde(default)]
+    pub oidc_exchange: Option<OidcUpstreamConfig>,
+}
+
+fn default_http_kind() -> String {
+    "http".to_owned()
+}
+
+/// GitHub App installation token configuration for a Hub route.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitHubAppRouteConfig {
+    pub app_id: String,
+    pub installation_id: String,
+    #[serde(default = "default_github_api")]
+    pub api_base_url: String,
+    #[serde(default)]
+    pub private_key_pem_env: Option<String>,
+    #[serde(default)]
+    pub private_key_pem_file: Option<String>,
+}
+
+fn default_github_api() -> String {
+    "https://api.github.com".to_owned()
+}
+
+/// Cloud STS / RFC 8693 OIDC token exchange configuration for a Hub route (GCP / AWS).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OidcUpstreamConfig {
+    pub provider: String,
+    pub token_endpoint: String,
+    pub audience: String,
+    #[serde(default)]
+    pub role_arn: Option<String>,
+    #[serde(default)]
+    pub subject_token_env: Option<String>,
+}
+
+/// Zero-secret CI workload OIDC rule (`[[workloads]]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubWorkloadConfig {
+    pub name: String,
+    pub issuer: String,
+    pub audience: String,
+    pub repository_id: String,
+    pub workflow_ref: String,
+    #[serde(default)]
+    pub jwks_url: Option<String>,
+    #[serde(default)]
+    pub pinned_public_key_pem: Option<String>,
+    #[serde(default)]
+    pub pinned_ed25519_pk_b64: Option<String>,
+    #[serde(default)]
+    pub routes: Vec<String>,
+    #[serde(default)]
+    pub budget_micros: Option<u64>,
+    #[serde(default = "default_ci_ttl_secs")]
+    pub ttl_secs: u64,
+    #[serde(default)]
+    pub allow_fork_pr: bool,
+}
+
+fn default_ci_ttl_secs() -> u64 {
+    900
+}
+
+/// Inbound signed webhook bridge rule (`[[webhooks]]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubWebhookConfig {
+    pub name: String,
+    pub event_topic: String,
+    #[serde(default = "default_webhook_header")]
+    pub signature_header: String,
+    #[serde(default)]
+    pub secret_env: Option<String>,
+    #[serde(default)]
+    pub secret_inline: Option<String>,
+}
+
+fn default_webhook_header() -> String {
+    "x-hub-signature-256".to_owned()
+}
+
+/// Off-hot-path external vault / encrypted-file sync configuration (`Bitwarden` / `1Password` / `SOPS`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalVaultConfig {
+    pub provider: String,
+    /// Optional shared encrypted file path for `provider = "sops"` when items specify extract expressions only.
+    #[serde(default)]
+    pub file: Option<String>,
+    #[serde(default)]
+    pub items: BTreeMap<String, String>,
+}
+
+impl HubConfig {
+    /// Loads and validates `hub.toml`, returning the parsed config and its BLAKE3 digest.
+    pub fn load(path: &Path) -> Result<(Self, [u8; 32]), HubConfigError> {
+        let raw = std::fs::read(path)?;
+        let digest = *blake3::hash(&raw).as_bytes();
+        let text = std::str::from_utf8(&raw)
+            .map_err(|e| HubConfigError::Invalid(format!("hub.toml is not UTF-8: {e}")))?;
+        let cfg: Self = toml::from_str(text)?;
+        cfg.validate()?;
+        Ok((cfg, digest))
+    }
+
+    /// Parses `hub.toml` from an in-memory string (used in unit tests).
+    pub fn parse_str(text: &str) -> Result<Self, HubConfigError> {
+        let cfg: Self = toml::from_str(text)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Validates invariants across routes, members, bots, and workloads.
+    pub fn validate(&self) -> Result<(), HubConfigError> {
+        let mut seen_routes = BTreeSet::new();
+        for route in &self.routes {
+            RouteKey::parse(&route.key).map_err(|e| {
+                HubConfigError::Invalid(format!("invalid route key '{}': {e}", route.key))
+            })?;
+            if !seen_routes.insert(route.key.as_str()) {
+                return Err(HubConfigError::Invalid(format!(
+                    "duplicate route key '{}'",
+                    route.key
+                )));
+            }
+        }
+        for wl in &self.workloads {
+            if wl.issuer.trim().is_empty()
+                || wl.audience.trim().is_empty()
+                || wl.repository_id.trim().is_empty()
+                || wl.workflow_ref.trim().is_empty()
+            {
+                return Err(HubConfigError::Invalid(format!(
+                    "workload '{}' must pin issuer, audience, repository_id, and workflow_ref",
+                    wl.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Finds a route definition by key.
+    #[must_use]
+    pub fn route(&self, key: &str) -> Option<&HubRouteConfig> {
+        self.routes.iter().find(|r| r.key == key)
+    }
+
+    /// Finds a member config by subject.
+    #[must_use]
+    pub fn member(&self, subject: &str) -> Option<&HubMemberConfig> {
+        self.members.iter().find(|m| m.subject == subject)
+    }
+
+    /// Finds a bot config by subject.
+    #[must_use]
+    pub fn bot(&self, subject: &str) -> Option<&HubBotConfig> {
+        self.bots.iter().find(|b| b.subject == subject)
+    }
+
+    /// Compiles a kernel [`Policy`] for a principal with allowed route keys, read-only flag, and budget.
+    #[must_use]
+    pub fn compile_policy(
+        &self,
+        allowed_routes: &[String],
+        read_only: bool,
+        budget_micros: Option<u64>,
+    ) -> Policy {
+        let mut rules = Vec::new();
+        let root_path = CanonicalPath::parse("/").unwrap_or_else(|_| unreachable_root());
+        let filter_set: BTreeSet<&str> = allowed_routes.iter().map(String::as_str).collect();
+        let allow_all_routes = filter_set.is_empty() || filter_set.contains("*");
+
+        let mut blocked_tools = BTreeSet::new();
+        for route in &self.routes {
+            if !allow_all_routes && !filter_set.contains(route.key.as_str()) {
+                continue;
+            }
+            let Ok(rk) = RouteKey::parse(&route.key) else {
+                continue;
+            };
+            for raw_tool in &route.blocked_tools {
+                if let Ok(tid) = latch_kernel::ToolId::parse_wire(raw_tool) {
+                    blocked_tools.insert(tid);
+                } else if let Ok(tn) = latch_kernel::ToolName::parse(raw_tool) {
+                    blocked_tools.insert(latch_kernel::ToolId::new(rk.clone(), tn));
+                }
+            }
+
+            if read_only {
+                let mut ro_methods = BTreeSet::new();
+                ro_methods.insert(HttpMethod::Get);
+                ro_methods.insert(HttpMethod::Head);
+                rules.push(PolicyRule {
+                    matcher: RuleMatcher::Http {
+                        route: RouteMatcher::Exact(rk.clone()),
+                        methods: MethodMatcher::OneOf(ro_methods),
+                        path_prefix: root_path.clone(),
+                    },
+                    verdict: Verdict::Allow,
+                });
+                rules.push(PolicyRule {
+                    matcher: RuleMatcher::McpTool {
+                        route: RouteMatcher::Exact(rk),
+                        tool: ToolMatcher::Any,
+                        require_read_only: true,
+                        reject_destructive: true,
+                        require_destructive: false,
+                    },
+                    verdict: Verdict::Allow,
+                });
+                continue;
+            }
+
+            if !route.gate_methods.is_empty() {
+                let gm: BTreeSet<HttpMethod> = route
+                    .gate_methods
+                    .iter()
+                    .filter_map(|m| HttpMethod::parse(m).ok())
+                    .collect();
+                if !gm.is_empty() {
+                    rules.push(PolicyRule {
+                        matcher: RuleMatcher::Http {
+                            route: RouteMatcher::Exact(rk.clone()),
+                            methods: MethodMatcher::OneOf(gm),
+                            path_prefix: root_path.clone(),
+                        },
+                        verdict: Verdict::Gate,
+                    });
+                }
+            }
+
+            let allow_matcher = if route.allow_methods.is_empty() {
+                MethodMatcher::Any
+            } else {
+                let am: BTreeSet<HttpMethod> = route
+                    .allow_methods
+                    .iter()
+                    .filter_map(|m| HttpMethod::parse(m).ok())
+                    .collect();
+                MethodMatcher::OneOf(am)
+            };
+            rules.push(PolicyRule {
+                matcher: RuleMatcher::Http {
+                    route: RouteMatcher::Exact(rk.clone()),
+                    methods: allow_matcher,
+                    path_prefix: root_path.clone(),
+                },
+                verdict: Verdict::Allow,
+            });
+            rules.push(PolicyRule {
+                matcher: RuleMatcher::McpTool {
+                    route: RouteMatcher::Exact(rk),
+                    tool: ToolMatcher::Any,
+                    require_read_only: false,
+                    reject_destructive: false,
+                    require_destructive: false,
+                },
+                verdict: Verdict::Allow,
+            });
+        }
+
+        let eff_budget = latch_kernel::min_budget_opt(self.hub.global_budget_micros, budget_micros);
+
+        // Keep `allow_unpriced = false` globally so one route's `allow_unpriced = true`
+        // never leaks onto budgeted LLM routes; per-route `allow_unpriced` is checked in `hub/proxy.rs`.
+        Policy::from_layer(PolicyLayer {
+            rules,
+            blocked_tools,
+            needs: BTreeSet::new(),
+            max_budget_micros: eff_budget,
+            allow_unpriced: false,
+        })
+    }
+}
+
+fn unreachable_root() -> CanonicalPath {
+    // "/" is statically guaranteed valid by CanonicalPath::parse.
+    CanonicalPath::parse("/").unwrap_or_else(|_| {
+        // Unreachable fallback satisfying clippy without unwrap/panic.
+        loop {
+            std::hint::spin_loop();
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hub_toml_parses_and_rejects_unpinned_workload() {
+        let valid = r#"
+[hub]
+bind = "127.0.0.1:8443"
+global_budget_micros = 5000000
+
+[[members]]
+subject = "alice"
+role = "owner"
+routes = ["*"]
+
+[[routes]]
+key = "openai"
+kind = "http"
+url = "https://api.openai.com"
+allow_methods = ["GET", "POST"]
+gate_methods = ["DELETE"]
+
+[[workloads]]
+name = "ci-build"
+issuer = "https://token.actions.githubusercontent.com"
+audience = "latch://dev-hub"
+repository_id = "123456"
+workflow_ref = "org/repo/.github/workflows/ci.yml@refs/heads/main"
+routes = ["openai"]
+"#;
+        let cfg = HubConfig::parse_str(valid).unwrap();
+        assert_eq!(cfg.routes.len(), 1);
+        assert_eq!(cfg.workloads.len(), 1);
+
+        let bad = r#"
+[[workloads]]
+name = "missing-repo-id"
+issuer = "https://token.actions.githubusercontent.com"
+audience = "latch://dev-hub"
+repository_id = ""
+workflow_ref = "org/repo/.github/workflows/ci.yml@refs/heads/main"
+"#;
+        assert!(HubConfig::parse_str(bad).is_err());
+
+        let with_sops = r#"
+[external_custody]
+provider = "sops"
+file = "secrets.sops.yaml"
+
+[external_custody.items]
+openai = '["openai"]["api_key"]'
+stripe = 'billing.sops.yaml#["stripe"]["secret"]'
+"#;
+        let sops_cfg = HubConfig::parse_str(with_sops).unwrap();
+        let ext = sops_cfg.external_custody.unwrap();
+        assert_eq!(ext.provider, "sops");
+        assert_eq!(ext.file.as_deref(), Some("secrets.sops.yaml"));
+        assert_eq!(
+            ext.items.get("openai").map(String::as_str),
+            Some(r#"["openai"]["api_key"]"#)
+        );
+    }
+}

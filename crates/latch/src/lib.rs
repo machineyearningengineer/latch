@@ -1,0 +1,21 @@
+//! Single-binary shell around `latch-kernel`.
+
+pub mod action_card;
+pub mod add;
+pub mod budget;
+pub mod cli;
+pub mod config;
+pub mod custody;
+pub mod daemon;
+pub mod gate;
+pub mod hub;
+pub mod import;
+pub mod mcp_serve;
+pub mod pipe;
+pub mod presets;
+pub mod process;
+pub mod run;
+pub mod secret;
+pub mod store;
+pub mod trust;
+pub mod upstream;

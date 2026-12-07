@@ -1,0 +1,381 @@
+//! MCP CLI subcommands (`latch mcp list | call | serve`) and quiet table formatting.
+
+use std::process::ExitCode;
+
+use latch_kernel::brand;
+use serde_json::Value;
+
+use crate::config::StatePaths;
+use crate::custody::crypto::load_or_create_master_key;
+use crate::custody::{AUTH_REQUIRED_EXIT_CODE, CustodyError};
+use crate::daemon::ipc::{DataRequest, DataResponse, is_daemon_alive, send_data};
+use crate::mcp_serve::run_mcp_stdio_server;
+use crate::pipe::mcp::protocol::McpCallResult;
+use crate::pipe::mcp::{McpError, McpRouter, NamespacedTool, RouteSummary};
+
+/// Handles `latch mcp <list | call | serve>`.
+pub async fn cmd_mcp(args: &[String]) -> ExitCode {
+    let Some(sub) = args.first().map(String::as_str) else {
+        eprintln!(
+            "usage: {} mcp <list [server] [--schema] [--json] | call <server>.<tool> [--args '<json>'] | serve [--compact]>",
+            brand::APP_NAME
+        );
+        return ExitCode::from(2);
+    };
+    let paths = match StatePaths::resolve() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    match sub {
+        "list" => cmd_mcp_list(&paths, &args[1..]).await,
+        "call" => cmd_mcp_call(&paths, &args[1..]).await,
+        "serve" => {
+            let mut compact = false;
+            let mut servers: Option<Vec<String>> = None;
+            let mut profile: Option<String> = None;
+            let rest = &args[1..];
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--compact" => compact = true,
+                    "--servers" => {
+                        i += 1;
+                        let Some(raw) = rest.get(i) else {
+                            eprintln!("error: --servers requires a comma-separated route list");
+                            return ExitCode::from(2);
+                        };
+                        let list: Vec<String> = raw
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .collect();
+                        servers = Some(list);
+                    }
+                    "--profile" => {
+                        i += 1;
+                        let Some(p) = rest.get(i) else {
+                            eprintln!("error: --profile requires a profile name");
+                            return ExitCode::from(2);
+                        };
+                        profile = Some(p.clone());
+                    }
+                    other => {
+                        eprintln!("error: unexpected argument '{other}'");
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 1;
+            }
+            match run_mcp_stdio_server(paths, compact, servers, profile).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        other => {
+            eprintln!("error: unknown mcp subcommand '{other}'");
+            ExitCode::from(2)
+        }
+    }
+}
+
+async fn cmd_mcp_list(paths: &StatePaths, args: &[String]) -> ExitCode {
+    let mut server: Option<&str> = None;
+    let mut show_schema = false;
+    let mut as_json = false;
+
+    for arg in args {
+        match arg.as_str() {
+            "--schema" => show_schema = true,
+            "--json" => as_json = true,
+            other if !other.starts_with('-') && server.is_none() => server = Some(other),
+            other => {
+                eprintln!("error: unexpected argument '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    if let Some(route) = server {
+        match fetch_tools_via_daemon_or_local(paths, route).await {
+            Ok(tools) => {
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&tools).unwrap_or_else(|_| "[]".to_owned())
+                    );
+                } else {
+                    print_tool_table(&tools, show_schema);
+                }
+                ExitCode::SUCCESS
+            }
+            Err((code, msg)) => {
+                eprintln!("error: {msg}");
+                ExitCode::from(code)
+            }
+        }
+    } else {
+        match fetch_routes_via_daemon_or_local(paths).await {
+            Ok(routes) => {
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&routes).unwrap_or_else(|_| "[]".to_owned())
+                    );
+                } else {
+                    print_route_table(&routes);
+                }
+                ExitCode::SUCCESS
+            }
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                ExitCode::from(1)
+            }
+        }
+    }
+}
+
+async fn cmd_mcp_call(paths: &StatePaths, args: &[String]) -> ExitCode {
+    let Some(target) = args.first() else {
+        eprintln!(
+            "usage: {} mcp call <server>.<tool> [--args '<json>'] [--json]",
+            brand::APP_NAME
+        );
+        return ExitCode::from(2);
+    };
+
+    let (route, tool) = if let Some((r, t)) = target.split_once("__") {
+        (r, t)
+    } else if let Some((r, t)) = target.split_once('.') {
+        (r, t)
+    } else {
+        eprintln!("error: expected '<server>.<tool>' or '<server>__<tool>', got '{target}'");
+        return ExitCode::from(2);
+    };
+
+    let mut raw_args: Option<&str> = None;
+    let mut as_json = false;
+    let mut idx = 1;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--args" => {
+                idx += 1;
+                if let Some(v) = args.get(idx) {
+                    raw_args = Some(v.as_str());
+                } else {
+                    eprintln!("error: --args requires a JSON object value");
+                    return ExitCode::from(2);
+                }
+            }
+            "--json" => as_json = true,
+            other => {
+                eprintln!("error: unexpected argument '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+        idx += 1;
+    }
+
+    let arguments: Value = match raw_args {
+        Some(raw) => match serde_json::from_str(raw) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("error: invalid JSON for --args: {e}");
+                return ExitCode::from(2);
+            }
+        },
+        None => serde_json::json!({}),
+    };
+
+    match call_tool_via_daemon_or_local(paths, route, tool, arguments).await {
+        Ok(res) => {
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_owned())
+                );
+            } else {
+                print_call_result(&res);
+            }
+            if res.is_error {
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err((code, msg)) => {
+            eprintln!("error: {msg}");
+            ExitCode::from(code)
+        }
+    }
+}
+
+pub async fn fetch_routes_via_daemon_or_local(
+    paths: &StatePaths,
+) -> Result<Vec<RouteSummary>, String> {
+    if is_daemon_alive(&paths.data_sock).await {
+        return match send_data(&paths.data_sock, &DataRequest::ListRoutes)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            DataResponse::Routes { routes } => Ok(routes),
+            DataResponse::Error { message, .. } => Err(message),
+            _ => Err("unexpected daemon response".to_owned()),
+        };
+    }
+    let key = load_or_create_master_key(&paths.root, paths.master_key_override.as_deref())
+        .map_err(|e| e.to_string())?;
+    let router = McpRouter::new(paths.clone(), key).map_err(|e| e.to_string())?;
+    let res = router.list_routes().await.map_err(|e| e.to_string());
+    router.shutdown().await;
+    res
+}
+
+async fn fetch_tools_via_daemon_or_local(
+    paths: &StatePaths,
+    route: &str,
+) -> Result<Vec<NamespacedTool>, (u8, String)> {
+    if is_daemon_alive(&paths.data_sock).await {
+        return match send_data(
+            &paths.data_sock,
+            &DataRequest::ListTools {
+                route: route.to_owned(),
+            },
+        )
+        .await
+        .map_err(|e| (1u8, e.to_string()))?
+        {
+            DataResponse::Tools { tools } => Ok(tools),
+            DataResponse::Error { code, message } => {
+                let exit = if code == "auth_required" {
+                    AUTH_REQUIRED_EXIT_CODE
+                } else {
+                    1
+                };
+                Err((exit, message))
+            }
+            _ => Err((1, "unexpected daemon response".to_owned())),
+        };
+    }
+
+    let key = load_or_create_master_key(&paths.root, paths.master_key_override.as_deref())
+        .map_err(|e| (1u8, e.to_string()))?;
+    let router = McpRouter::new(paths.clone(), key).map_err(|e| (1u8, e.to_string()))?;
+    let res = router.list_tools(route).await.map_err(mcp_err_to_exit);
+    router.shutdown().await;
+    res
+}
+
+async fn call_tool_via_daemon_or_local(
+    paths: &StatePaths,
+    route: &str,
+    tool: &str,
+    arguments: Value,
+) -> Result<McpCallResult, (u8, String)> {
+    if is_daemon_alive(&paths.data_sock).await {
+        return match send_data(
+            &paths.data_sock,
+            &DataRequest::CallTool {
+                route: route.to_owned(),
+                tool: tool.to_owned(),
+                arguments,
+            },
+        )
+        .await
+        .map_err(|e| (1u8, e.to_string()))?
+        {
+            DataResponse::CallResult { result } => Ok(result),
+            DataResponse::Error { code, message } => {
+                let exit = if code == "auth_required" {
+                    AUTH_REQUIRED_EXIT_CODE
+                } else {
+                    1
+                };
+                Err((exit, message))
+            }
+            _ => Err((1, "unexpected daemon response".to_owned())),
+        };
+    }
+
+    let key = load_or_create_master_key(&paths.root, paths.master_key_override.as_deref())
+        .map_err(|e| (1u8, e.to_string()))?;
+    let router = McpRouter::new(paths.clone(), key).map_err(|e| (1u8, e.to_string()))?;
+    let res = router
+        .call_tool(route, tool, arguments)
+        .await
+        .map_err(mcp_err_to_exit);
+    router.shutdown().await;
+    res
+}
+
+fn mcp_err_to_exit(err: McpError) -> (u8, String) {
+    let code = match &err {
+        McpError::Unauthorized | McpError::Custody(CustodyError::AuthRequired { .. }) => {
+            AUTH_REQUIRED_EXIT_CODE
+        }
+        _ => 1,
+    };
+    (code, err.to_string())
+}
+
+pub fn print_route_table(routes: &[RouteSummary]) {
+    if routes.is_empty() {
+        println!(
+            "no routes configured (run `{} import mcporter`)",
+            brand::APP_NAME
+        );
+        return;
+    }
+    for r in routes {
+        let note = if !r.has_token {
+            "  auth required"
+        } else if r.blocked_tools > 0 {
+            "  filtered"
+        } else {
+            ""
+        };
+        println!("{:<22} {:<8} {:<10}{note}", r.route, r.kind, r.lifecycle);
+    }
+}
+
+fn print_tool_table(tools: &[NamespacedTool], show_schema: bool) {
+    for t in tools {
+        let desc = t
+            .description
+            .as_deref()
+            .and_then(|d| d.lines().next())
+            .unwrap_or_default();
+        if desc.is_empty() {
+            println!("{}", t.tool);
+        } else {
+            println!("{:<36} {desc}", t.tool);
+        }
+        if show_schema && let Ok(pretty) = serde_json::to_string_pretty(&t.input_schema) {
+            println!("{pretty}");
+        }
+    }
+}
+
+fn print_call_result(res: &McpCallResult) {
+    if let Some(items) = res.content.as_array() {
+        for item in items {
+            if let Some(text) = item.get("text").and_then(Value::as_str) {
+                println!("{text}");
+            } else {
+                println!("{}", serde_json::to_string_pretty(item).unwrap_or_default());
+            }
+        }
+    } else if !res.content.is_null() {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&res.content).unwrap_or_default()
+        );
+    }
+}

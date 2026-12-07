@@ -1,0 +1,18 @@
+name: Feature request
+description: Propose a new command, preset, or policy capability.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      placeholder: "What workflow is blocked or unsafe today?"
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      placeholder: "Smallest CLI or config change that solves it."
+    validations:
+      required: true

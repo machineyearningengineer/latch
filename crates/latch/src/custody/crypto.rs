@@ -1,0 +1,427 @@
+//! AEAD secret sealing and master wrapping key custody (macOS Keychain + file/memory).
+
+use std::fmt;
+#[cfg(target_os = "macos")]
+use std::io::Write;
+use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
+use std::process::Stdio;
+
+use chacha20poly1305::aead::{Aead, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
+use latch_kernel::brand;
+use zeroize::Zeroizing;
+
+use crate::custody::CustodyError;
+use crate::process::scrubbed_command;
+use crate::secret::SecretBytes;
+
+const SEAL_VERSION_V1: u8 = 1;
+const NONCE_LEN: usize = 12;
+const KEY_LEN: usize = 32;
+#[cfg(target_os = "macos")]
+const KEYCHAIN_ACCOUNT: &str = "master-wrapping-key";
+#[cfg(target_os = "macos")]
+const ERR_SEC_ITEM_NOT_FOUND: i32 = 44;
+
+/// Active custody backend used to load or create the master wrapping key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CustodyBackend {
+    MacOsKeychain,
+    SystemdCreds(PathBuf),
+    AgeFile(PathBuf),
+    EnvVar(String),
+    ExplicitKeyFile(PathBuf),
+    LocalKeyFile(PathBuf),
+}
+
+impl fmt::Display for CustodyBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MacOsKeychain => write!(f, "macOS Keychain"),
+            Self::SystemdCreds(p) => write!(f, "systemd-creds ({})", p.display()),
+            Self::AgeFile(p) => write!(f, "age file ({})", p.display()),
+            Self::EnvVar(var) => write!(f, "env ({var})"),
+            Self::ExplicitKeyFile(p) => write!(f, "file ({})", p.display()),
+            Self::LocalKeyFile(p) => write!(f, "file ({})", p.display()),
+        }
+    }
+}
+
+/// Master wrapping key paired with the custody backend it was loaded from.
+#[derive(Clone)]
+pub struct LoadedMasterKey {
+    pub key: MasterKey,
+    pub backend: CustodyBackend,
+}
+
+/// 32-byte master DB wrapping key zeroized on drop.
+#[derive(Clone)]
+pub struct MasterKey(Zeroizing<[u8; KEY_LEN]>);
+
+impl MasterKey {
+    /// Wraps a raw 32-byte key.
+    #[must_use]
+    pub fn from_bytes(bytes: [u8; KEY_LEN]) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+
+    /// Generates a fresh random 32-byte master key from OS CSPRNG.
+    pub fn generate() -> Result<Self, CustodyError> {
+        let mut bytes = [0u8; KEY_LEN];
+        getrandom::fill(&mut bytes)
+            .map_err(|e| CustodyError::Crypto(format!("rng failed: {e}")))?;
+        Ok(Self(Zeroizing::new(bytes)))
+    }
+
+    /// Seals plaintext bytes with ChaCha20-Poly1305 bound to `aad`.
+    pub fn seal(&self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, CustodyError> {
+        let mut nonce_bytes = [0u8; NONCE_LEN];
+        getrandom::fill(&mut nonce_bytes)
+            .map_err(|e| CustodyError::Crypto(format!("nonce rng failed: {e}")))?;
+
+        let cipher = ChaCha20Poly1305::new_from_slice(&*self.0)
+            .map_err(|_| CustodyError::Crypto("invalid master key length".to_owned()))?;
+        let ciphertext = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce_bytes),
+                Payload {
+                    msg: plaintext,
+                    aad,
+                },
+            )
+            .map_err(|_| CustodyError::Crypto("aead encryption failed".to_owned()))?;
+
+        let mut out = Vec::with_capacity(1 + NONCE_LEN + ciphertext.len());
+        out.push(SEAL_VERSION_V1);
+        out.extend_from_slice(&nonce_bytes);
+        out.extend_from_slice(&ciphertext);
+        Ok(out)
+    }
+
+    /// Unseals AEAD ciphertext bound to `aad` into [`SecretBytes`].
+    pub fn unseal(&self, aad: &[u8], sealed: &[u8]) -> Result<SecretBytes, CustodyError> {
+        if sealed.len() < 1 + NONCE_LEN + 16 {
+            return Err(CustodyError::Crypto("sealed blob too short".to_owned()));
+        }
+        if sealed[0] != SEAL_VERSION_V1 {
+            return Err(CustodyError::Crypto(format!(
+                "unsupported seal version {}",
+                sealed[0]
+            )));
+        }
+        let nonce = Nonce::from_slice(&sealed[1..=NONCE_LEN]);
+        let ct = &sealed[1 + NONCE_LEN..];
+
+        let cipher = ChaCha20Poly1305::new_from_slice(&*self.0)
+            .map_err(|_| CustodyError::Crypto("invalid master key length".to_owned()))?;
+        let plaintext = cipher
+            .decrypt(nonce, Payload { msg: ct, aad })
+            .map_err(|_| CustodyError::Crypto("aead authentication failed".to_owned()))?;
+        Ok(SecretBytes::from_vec(plaintext))
+    }
+
+    /// Returns raw key bytes for encrypted DR archive sealing (never log or display).
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8; KEY_LEN] {
+        &self.0
+    }
+
+    /// Parses a 64-char hex string into a [`MasterKey`].
+    pub fn parse_hex(raw: &str) -> Result<Self, CustodyError> {
+        Self::from_hex(raw)
+    }
+
+    /// Formats the key as a zeroized hex string for `0600` file persistence.
+    #[must_use]
+    pub fn encode_hex(&self) -> Zeroizing<String> {
+        self.to_hex()
+    }
+
+    fn to_hex(&self) -> Zeroizing<String> {
+        let mut out = String::with_capacity(KEY_LEN * 2);
+        for b in self.0.iter() {
+            out.push_str(&format!("{b:02x}"));
+        }
+        Zeroizing::new(out)
+    }
+
+    fn from_hex(raw: &str) -> Result<Self, CustodyError> {
+        let trimmed = raw.trim();
+        if trimmed.len() != KEY_LEN * 2 {
+            return Err(CustodyError::Crypto(
+                "invalid hex master key length".to_owned(),
+            ));
+        }
+        let mut out = [0u8; KEY_LEN];
+        let bytes = trimmed.as_bytes();
+        for i in 0..KEY_LEN {
+            let hi = decode_hex_nibble(bytes[i * 2])?;
+            let lo = decode_hex_nibble(bytes[i * 2 + 1])?;
+            out[i] = (hi << 4) | lo;
+        }
+        Ok(Self::from_bytes(out))
+    }
+}
+
+/// Loads or initializes the Hub master wrapping key and reports the active [`CustodyBackend`].
+///
+/// Order:
+/// 1. Explicit `key_file_override` (e.g. `LATCH_MASTER_KEY_FILE` or CLI flag).
+/// 2. `LATCH_MASTER_KEY` hex environment variable (zeroized immediately).
+/// 3. `systemd-creds` (`$CREDENTIALS_DIRECTORY/latch-master-key`).
+/// 4. `age`-encrypted key file (`LATCH_MASTER_KEY_AGE_FILE` + `LATCH_AGE_IDENTITY`).
+/// 5. Standard `load_or_create_master_key_with_backend` (strict Keychain on macOS, `0600` file on Linux).
+pub fn load_hub_master_key_with_backend(
+    state_dir: &Path,
+    key_file_override: Option<&Path>,
+) -> Result<LoadedMasterKey, CustodyError> {
+    if let Some(path) = key_file_override {
+        return Ok(LoadedMasterKey {
+            key: load_or_create_file_key(path)?,
+            backend: CustodyBackend::ExplicitKeyFile(path.to_path_buf()),
+        });
+    }
+
+    let env_key_name = format!("{}_MASTER_KEY", brand::APP_NAME.to_ascii_uppercase());
+    if let Ok(raw) = std::env::var(&env_key_name) {
+        let z = Zeroizing::new(raw);
+        if !z.trim().is_empty() {
+            return Ok(LoadedMasterKey {
+                key: MasterKey::from_hex(&z)?,
+                backend: CustodyBackend::EnvVar(env_key_name),
+            });
+        }
+    }
+
+    if let Some(creds_dir) = std::env::var_os("CREDENTIALS_DIRECTORY") {
+        let cred_path = Path::new(&creds_dir).join(format!("{}-master-key", brand::APP_NAME));
+        if cred_path.is_file() {
+            let content = Zeroizing::new(std::fs::read_to_string(&cred_path)?);
+            return Ok(LoadedMasterKey {
+                key: MasterKey::from_hex(&content)?,
+                backend: CustodyBackend::SystemdCreds(cred_path),
+            });
+        }
+    }
+
+    let age_file_var = format!(
+        "{}_MASTER_KEY_AGE_FILE",
+        brand::APP_NAME.to_ascii_uppercase()
+    );
+    let age_id_var = format!("{}_AGE_IDENTITY", brand::APP_NAME.to_ascii_uppercase());
+    if let (Some(age_file), Some(age_id)) = (
+        std::env::var_os(&age_file_var),
+        std::env::var_os(&age_id_var),
+    ) {
+        let out = scrubbed_command("age", Vec::<(&str, &str)>::new())
+            .map_err(|e| CustodyError::Crypto(format!("age command error: {e}")))?
+            .args([
+                "-d",
+                "-i",
+                &age_id.to_string_lossy(),
+                &age_file.to_string_lossy(),
+            ])
+            .output()?;
+        if !out.status.success() {
+            return Err(CustodyError::Crypto(format!(
+                "age decryption failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        let hex = Zeroizing::new(String::from_utf8_lossy(&out.stdout).into_owned());
+        return Ok(LoadedMasterKey {
+            key: MasterKey::from_hex(&hex)?,
+            backend: CustodyBackend::AgeFile(PathBuf::from(age_file)),
+        });
+    }
+
+    load_or_create_master_key_with_backend(state_dir, None)
+}
+
+/// Loads or initializes the Hub master wrapping key for headless Linux / server custody.
+pub fn load_hub_master_key(
+    state_dir: &Path,
+    key_file_override: Option<&Path>,
+) -> Result<MasterKey, CustodyError> {
+    load_hub_master_key_with_backend(state_dir, key_file_override).map(|loaded| loaded.key)
+}
+
+/// Loads or initializes the master wrapping key and reports the active [`CustodyBackend`].
+///
+/// Order:
+/// 1. Explicit key file in `key_file_override` (tests, CI, or `LATCH_MASTER_KEY_FILE`).
+/// 2. On macOS: Login Keychain (`brand::KEYCHAIN_SERVICE`), failing loudly on Keychain errors
+///    instead of silently downgrading to a plaintext `master.key` file.
+/// 3. On non-macOS: `0600` file inside `state_dir/master.key`.
+pub fn load_or_create_master_key_with_backend(
+    state_dir: &Path,
+    key_file_override: Option<&Path>,
+) -> Result<LoadedMasterKey, CustodyError> {
+    if let Some(path) = key_file_override {
+        return Ok(LoadedMasterKey {
+            key: load_or_create_file_key(path)?,
+            backend: CustodyBackend::ExplicitKeyFile(path.to_path_buf()),
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = state_dir;
+        let key = load_or_create_macos_keychain_key()?;
+        Ok(LoadedMasterKey {
+            key,
+            backend: CustodyBackend::MacOsKeychain,
+        })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let path = state_dir.join("master.key");
+        let key = load_or_create_file_key(&path)?;
+        Ok(LoadedMasterKey {
+            key,
+            backend: CustodyBackend::LocalKeyFile(path),
+        })
+    }
+}
+
+/// Loads or initializes the master wrapping key.
+pub fn load_or_create_master_key(
+    state_dir: &Path,
+    key_file_override: Option<&Path>,
+) -> Result<MasterKey, CustodyError> {
+    load_or_create_master_key_with_backend(state_dir, key_file_override).map(|loaded| loaded.key)
+}
+
+fn load_or_create_file_key(path: &Path) -> Result<MasterKey, CustodyError> {
+    if path.exists() {
+        let content = Zeroizing::new(std::fs::read_to_string(path)?);
+        return MasterKey::from_hex(&content);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let key = MasterKey::generate()?;
+    let hex = key.to_hex();
+    std::fs::write(path, hex.as_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(key)
+}
+
+#[cfg(target_os = "macos")]
+fn load_or_create_macos_keychain_key() -> Result<MasterKey, CustodyError> {
+    // 1. Attempt read from Login Keychain via Apple-signed `/usr/bin/security`
+    //    (prevents repeated Keychain prompts across local dev rebuilds).
+    let read_out = scrubbed_command("/usr/bin/security", Vec::<(&str, &str)>::new())
+        .map_err(|e| CustodyError::Keychain(e.to_string()))?
+        .args([
+            "find-generic-password",
+            "-s",
+            brand::KEYCHAIN_SERVICE,
+            "-a",
+            KEYCHAIN_ACCOUNT,
+            "-w",
+        ])
+        .output()?;
+
+    if read_out.status.success() {
+        let hex = Zeroizing::new(String::from_utf8_lossy(&read_out.stdout).into_owned());
+        return MasterKey::from_hex(&hex);
+    }
+
+    let stderr = String::from_utf8_lossy(&read_out.stderr).trim().to_owned();
+    let item_not_found = read_out.status.code() == Some(ERR_SEC_ITEM_NOT_FOUND)
+        || stderr.to_ascii_lowercase().contains("could not be found");
+    if !item_not_found {
+        return Err(CustodyError::Keychain(format!(
+            "macOS Keychain access failed ({stderr}). Unlock your Login Keychain or set {}_MASTER_KEY_FILE to an explicit key file.",
+            brand::APP_NAME.to_ascii_uppercase()
+        )));
+    }
+
+    // 2. Item genuinely does not exist yet: generate and store via `security -i` on stdin
+    //    so the key never enters argv/ps.
+    let key = MasterKey::generate()?;
+    let hex = key.to_hex();
+    let mut child = scrubbed_command("/usr/bin/security", Vec::<(&str, &str)>::new())
+        .map_err(|e| CustodyError::Keychain(e.to_string()))?
+        .arg("-i")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let line = Zeroizing::new(format!(
+            "add-generic-password -U -s \"{}\" -a \"{}\" -w \"{}\"\n",
+            brand::KEYCHAIN_SERVICE,
+            KEYCHAIN_ACCOUNT,
+            hex.as_str()
+        ));
+        stdin.write_all(line.as_bytes())?;
+    }
+
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        let add_err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(CustodyError::Keychain(format!(
+            "failed storing master key in macOS Keychain ({add_err}). Unlock your Login Keychain or set {}_MASTER_KEY_FILE.",
+            brand::APP_NAME.to_ascii_uppercase()
+        )));
+    }
+
+    Ok(key)
+}
+
+fn decode_hex_nibble(b: u8) -> Result<u8, CustodyError> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(CustodyError::Crypto("invalid hex character".to_owned())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CustodyBackend, MasterKey, load_or_create_master_key_with_backend};
+
+    #[test]
+    fn aead_seal_unseal_and_aad_binding() {
+        let key = MasterKey::generate().unwrap();
+        let sealed = key.seal(b"acct-1", b"secret-token-value").unwrap();
+        let unsealed = key.unseal(b"acct-1", &sealed).unwrap();
+        assert_eq!(unsealed.as_slice(), b"secret-token-value");
+
+        // Swapping AAD (cross-account ciphertext transplant) must fail authentication.
+        assert!(key.unseal(b"acct-2", &sealed).is_err());
+
+        // Flipping any ciphertext byte must fail authentication.
+        let mut tampered = sealed;
+        if let Some(last) = tampered.last_mut() {
+            *last ^= 0x01;
+        }
+        assert!(key.unseal(b"acct-1", &tampered).is_err());
+    }
+
+    #[test]
+    fn explicit_key_file_reports_backend_and_persists() {
+        let dir = std::env::temp_dir().join(format!("latch-custody-test-{}", uuid::Uuid::now_v7()));
+        let key_path = dir.join("explicit.key");
+        let first = load_or_create_master_key_with_backend(&dir, Some(&key_path)).unwrap();
+        assert_eq!(
+            first.backend,
+            CustodyBackend::ExplicitKeyFile(key_path.clone())
+        );
+        assert!(first.backend.to_string().contains("explicit.key"));
+
+        let second = load_or_create_master_key_with_backend(&dir, Some(&key_path)).unwrap();
+        assert_eq!(first.key.as_bytes(), second.key.as_bytes());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,34 @@
+name = "openai"
+base_url = "https://api.openai.com"
+auth_header = "Authorization"
+auth_prefix = "Bearer "
+base_url_env = "OPENAI_BASE_URL"
+api_key_env = "OPENAI_API_KEY"
+inject_stream_include_usage = true
+input_tokens_path = "usage.prompt_tokens"
+output_tokens_path = "usage.completion_tokens"
+cache_read_tokens_path = "usage.prompt_tokens_details.cached_tokens"
+cache_write_tokens_path = ""
+
+[actions."POST /v1/responses"]
+headline = "Run OpenAI response?"
+action_verb = "Run"
+target_label = "Model"
+target_path = "model"
+affects = "Billed to OpenAI account"
+destructive = false
+
+[actions."POST /v1/chat/completions"]
+headline = "Run OpenAI completion?"
+action_verb = "Run"
+target_label = "Model"
+target_path = "model"
+affects = "Billed to OpenAI account"
+destructive = false
+
+[actions."DELETE /v1/files/*"]
+headline = "Delete OpenAI file?"
+action_verb = "Delete"
+target_label = "File"
+affects = "Permanently deletes uploaded file"
+destructive = true

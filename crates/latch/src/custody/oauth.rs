@@ -1,0 +1,575 @@
+//! OAuth 2.1 discovery (RFC 9728 / RFC 8414), DCR (RFC 7591), static overrides, CIMD, and PKCE login.
+
+use std::net::SocketAddr;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use url::Url;
+use zeroize::Zeroizing;
+
+use crate::custody::crypto::MasterKey;
+use crate::custody::http::{build_safe_client, validate_outbound_url};
+use crate::custody::{AuthPrompt, CustodyError, OAuthStaticConfig, OAuthTokenSet};
+use crate::store::{AccountRow, Store};
+
+const CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Discovered OAuth 2.1 server endpoints pinned to an issuer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredOAuth {
+    pub issuer: String,
+    pub authorization_endpoint: String,
+    pub token_endpoint: String,
+    pub registration_endpoint: Option<String>,
+    pub scopes_supported: Vec<String>,
+    pub client_id_metadata_document_supported: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProtectedResourceMeta {
+    authorization_servers: Option<Vec<String>>,
+    scopes_supported: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AuthServerMeta {
+    issuer: Option<String>,
+    authorization_endpoint: String,
+    token_endpoint: String,
+    registration_endpoint: Option<String>,
+    scopes_supported: Option<Vec<String>>,
+    #[serde(default)]
+    client_id_metadata_document_supported: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct DcrResponse {
+    client_id: String,
+    client_secret: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TokenEndpointResponse {
+    access_token: String,
+    refresh_token: Option<String>,
+    expires_in: Option<u64>,
+    token_type: Option<String>,
+    scope: Option<String>,
+}
+
+/// Discovers OAuth 2.1 metadata for a protected MCP resource URL via RFC 9728 + RFC 8414.
+pub async fn discover_oauth(
+    resource_url: &str,
+    www_authenticate_resource_meta: Option<&str>,
+    allow_loopback: bool,
+) -> Result<DiscoveredOAuth, CustodyError> {
+    let client = build_safe_client(Duration::from_secs(15))?;
+    let parsed_resource =
+        Url::parse(resource_url).map_err(|e| CustodyError::OAuth(format!("invalid URL: {e}")))?;
+
+    // 1. Try RFC 9728 Protected Resource Metadata.
+    let mut prm_candidates = Vec::new();
+    if let Some(hint) = www_authenticate_resource_meta {
+        prm_candidates.push(hint.to_owned());
+    }
+    let origin = parsed_resource.origin().ascii_serialization();
+    let path = parsed_resource.path().trim_matches('/');
+    if !path.is_empty() {
+        prm_candidates.push(format!(
+            "{origin}/.well-known/oauth-protected-resource/{path}"
+        ));
+    }
+    prm_candidates.push(format!("{origin}/.well-known/oauth-protected-resource"));
+
+    let mut auth_server_issuer: Option<String> = None;
+    let mut prm_scopes: Vec<String> = Vec::new();
+
+    for candidate in prm_candidates {
+        if let Ok(url) = Url::parse(&candidate)
+            && validate_outbound_url(&url, allow_loopback).await.is_ok()
+            && let Ok(resp) = client.get(url).send().await
+            && resp.status().is_success()
+            && let Ok(meta) = resp.json::<ProtectedResourceMeta>().await
+        {
+            if let Some(servers) = meta.authorization_servers
+                && let Some(first) = servers.into_iter().next()
+            {
+                auth_server_issuer = Some(first);
+            }
+            if let Some(scopes) = meta.scopes_supported {
+                prm_scopes = scopes;
+            }
+            if auth_server_issuer.is_some() {
+                break;
+            }
+        }
+    }
+
+    let issuer_base = auth_server_issuer.unwrap_or_else(|| origin.clone());
+    let issuer_url = Url::parse(&issuer_base)
+        .map_err(|e| CustodyError::OAuth(format!("invalid issuer URL: {e}")))?;
+    let issuer_origin = issuer_url.origin().ascii_serialization();
+    let issuer_path = issuer_url.path().trim_matches('/');
+
+    // 2. Try RFC 8414 Authorization Server Metadata + OIDC fallback.
+    let mut as_candidates = Vec::new();
+    if !issuer_path.is_empty() {
+        as_candidates.push(format!(
+            "{issuer_origin}/.well-known/oauth-authorization-server/{issuer_path}"
+        ));
+        as_candidates.push(format!(
+            "{issuer_origin}/.well-known/openid-configuration/{issuer_path}"
+        ));
+        as_candidates.push(format!(
+            "{issuer_origin}/{issuer_path}/.well-known/openid-configuration"
+        ));
+    }
+    as_candidates.push(format!(
+        "{issuer_origin}/.well-known/oauth-authorization-server"
+    ));
+    as_candidates.push(format!("{issuer_origin}/.well-known/openid-configuration"));
+
+    for candidate in as_candidates {
+        if let Ok(url) = Url::parse(&candidate)
+            && validate_outbound_url(&url, allow_loopback).await.is_ok()
+            && let Ok(resp) = client.get(url).send().await
+            && resp.status().is_success()
+            && let Ok(meta) = resp.json::<AuthServerMeta>().await
+        {
+            // Prefer resource-scoped PRM scopes over broad authorization-server scopes
+            // (e.g., executor-google PRM scopes `mcp offline_access` vs AS `mcp executor desktop offline_access`).
+            let scopes = if !prm_scopes.is_empty() {
+                prm_scopes
+            } else {
+                meta.scopes_supported.unwrap_or_default()
+            };
+            return Ok(DiscoveredOAuth {
+                issuer: meta.issuer.unwrap_or(issuer_base),
+                authorization_endpoint: meta.authorization_endpoint,
+                token_endpoint: meta.token_endpoint,
+                registration_endpoint: meta.registration_endpoint,
+                scopes_supported: scopes,
+                client_id_metadata_document_supported: meta.client_id_metadata_document_supported,
+            });
+        }
+    }
+
+    Err(CustodyError::OAuth(format!(
+        "could not discover OAuth metadata for {resource_url}"
+    )))
+}
+
+/// Probes `resource_url` without credentials to extract `resource_metadata` and `scope`
+/// hints from an RFC 9728 `WWW-Authenticate: Bearer ...` challenge header.
+async fn probe_www_authenticate(
+    resource_url: &str,
+    allow_loopback: bool,
+) -> (Option<String>, Option<String>) {
+    let Ok(url) = Url::parse(resource_url) else {
+        return (None, None);
+    };
+    if validate_outbound_url(&url, allow_loopback).await.is_err() {
+        return (None, None);
+    }
+    let Ok(client) = build_safe_client(Duration::from_secs(10)) else {
+        return (None, None);
+    };
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": { "name": latch_kernel::brand::APP_NAME, "version": env!("CARGO_PKG_VERSION") }
+        }
+    });
+    let Ok(resp) = client
+        .post(url)
+        .header("Accept", "application/json, text/event-stream")
+        .json(&body)
+        .send()
+        .await
+    else {
+        return (None, None);
+    };
+    let Some(hdr) = resp
+        .headers()
+        .get(http::header::WWW_AUTHENTICATE)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return (None, None);
+    };
+    (
+        extract_auth_param(hdr, "resource_metadata"),
+        extract_auth_param(hdr, "scope"),
+    )
+}
+
+fn extract_auth_param(header: &str, key: &str) -> Option<String> {
+    let needle = format!("{key}=\"");
+    let start = header.find(&needle)? + needle.len();
+    let rest = &header[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_owned())
+}
+
+/// Runs an interactive OAuth 2.1 PKCE login flow for `account` and seals the resulting tokens.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_interactive_login(
+    store: &mut Store,
+    master_key: &MasterKey,
+    account: &AccountRow,
+    resource_url: &str,
+    static_cfg: &OAuthStaticConfig,
+    prompt: &dyn AuthPrompt,
+    allow_loopback: bool,
+) -> Result<OAuthTokenSet, CustodyError> {
+    let (www_prm, www_scope) = probe_www_authenticate(resource_url, allow_loopback).await;
+    let discovered = discover_oauth(resource_url, www_prm.as_deref(), allow_loopback).await?;
+
+    // Bind local loopback callback listener (honoring static redirect_url port/path like porkbun).
+    let (listener, redirect_uri, expected_path) =
+        bind_callback_listener(static_cfg.redirect_url.as_deref()).await?;
+
+    let auth_method = static_cfg
+        .token_endpoint_auth_method
+        .clone()
+        .unwrap_or_else(|| "none".to_owned());
+
+    // Resolve client_id: static override -> CIMD -> RFC 7591 Dynamic Client Registration.
+    let (client_id, client_secret) = if let Some(static_id) = &static_cfg.client_id {
+        (static_id.clone(), None)
+    } else if let Some(cimd) = &static_cfg.cimd_url
+        && discovered.client_id_metadata_document_supported
+    {
+        (cimd.clone(), None)
+    } else if let Some(reg_url) = &discovered.registration_endpoint {
+        register_dynamic_client(reg_url, &redirect_uri, &auth_method, allow_loopback).await?
+    } else {
+        return Err(CustodyError::OAuth(
+            "OAuth server has no registration_endpoint and no static client_id was configured"
+                .to_owned(),
+        ));
+    };
+
+    // PKCE S256 verifier + random state.
+    let verifier = Zeroizing::new(random_urlsafe(32)?);
+    let challenge = pkce_s256_challenge(&verifier);
+    let state = random_urlsafe(24)?;
+
+    let now_ms = now_unix_ms();
+    let sealed_verifier = master_key.seal(
+        format!("oauth_pending:{state}").as_bytes(),
+        verifier.as_bytes(),
+    )?;
+    store.put_oauth_pending(
+        &state,
+        &account.route_key,
+        &sealed_verifier,
+        now_ms + 300_000,
+    )?;
+
+    let mut auth_url = Url::parse(&discovered.authorization_endpoint)
+        .map_err(|e| CustodyError::OAuth(format!("invalid authorization_endpoint: {e}")))?;
+    {
+        let mut q = auth_url.query_pairs_mut();
+        q.append_pair("response_type", "code");
+        q.append_pair("client_id", &client_id);
+        q.append_pair("redirect_uri", &redirect_uri);
+        q.append_pair("code_challenge", &challenge);
+        q.append_pair("code_challenge_method", "S256");
+        q.append_pair("state", &state);
+        if let Some(scope) = &static_cfg.requested_scope {
+            q.append_pair("scope", scope);
+        } else if let Some(scope) = &www_scope {
+            q.append_pair("scope", scope);
+        } else if !discovered.scopes_supported.is_empty() {
+            q.append_pair("scope", &discovered.scopes_supported.join(" "));
+        }
+        q.append_pair("resource", resource_url);
+    }
+
+    prompt.present_auth_url(&account.route_key, auth_url.as_str())?;
+
+    let (code, returned_state) = wait_for_callback(listener, &expected_path).await?;
+    if returned_state != state {
+        return Err(CustodyError::OAuth("OAuth state mismatch".to_owned()));
+    }
+
+    let pending = store
+        .take_oauth_pending(&state, now_unix_ms())?
+        .ok_or_else(|| CustodyError::OAuth("OAuth pending state missing or expired".to_owned()))?;
+    let unsealed_verifier = master_key.unseal(
+        format!("oauth_pending:{state}").as_bytes(),
+        &pending.pkce_verifier_ct,
+    )?;
+    let verifier_str = std::str::from_utf8(unsealed_verifier.as_slice())
+        .map_err(|_| CustodyError::Crypto("invalid PKCE verifier bytes".to_owned()))?;
+
+    let token_set = exchange_authorization_code(
+        &discovered.token_endpoint,
+        &client_id,
+        client_secret.as_deref(),
+        &auth_method,
+        &redirect_uri,
+        &code,
+        verifier_str,
+        resource_url,
+        &discovered.issuer,
+        allow_loopback,
+    )
+    .await?;
+
+    let serialized = Zeroizing::new(
+        serde_json::to_vec(&token_set)
+            .map_err(|e| CustodyError::OAuth(format!("token serialize failed: {e}")))?,
+    );
+    let sealed = master_key.seal(&account.id, &serialized)?;
+    let existing_gen = store.get_secret(account.id)?.map(|s| s.generation);
+    store.put_or_cas_secret(account.id, existing_gen, &sealed, now_unix_ms())?;
+
+    // Pin discovered RFC 9728 issuer + token_origin onto the account row.
+    let token_origin = Url::parse(&discovered.token_endpoint)
+        .ok()
+        .map(|u| u.origin().ascii_serialization());
+    let _ = store.upsert_account(&crate::store::UpsertAccount {
+        owner_id: account.owner_id,
+        route_key: &account.route_key,
+        kind: &account.kind,
+        destination_origin: &account.destination_origin,
+        issuer: Some(&discovered.issuer),
+        token_origin: token_origin.as_deref(),
+        config_json: &account.config_json,
+        now_ms: now_unix_ms(),
+    });
+
+    Ok(token_set)
+}
+
+async fn register_dynamic_client(
+    registration_endpoint: &str,
+    redirect_uri: &str,
+    auth_method: &str,
+    allow_loopback: bool,
+) -> Result<(String, Option<String>), CustodyError> {
+    let url = Url::parse(registration_endpoint)
+        .map_err(|e| CustodyError::OAuth(format!("invalid registration_endpoint: {e}")))?;
+    validate_outbound_url(&url, allow_loopback).await?;
+
+    let client = build_safe_client(Duration::from_secs(15))?;
+    let body = serde_json::json!({
+        "client_name": latch_kernel::brand::APP_NAME,
+        "redirect_uris": [redirect_uri],
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"],
+        "token_endpoint_auth_method": auth_method,
+    });
+    let resp = client
+        .post(url)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| CustodyError::Http(format!("DCR failed: {e}")))?;
+    if !resp.status().is_success() {
+        return Err(CustodyError::OAuth(format!(
+            "dynamic client registration returned HTTP {}",
+            resp.status()
+        )));
+    }
+    let reg: DcrResponse = resp
+        .json()
+        .await
+        .map_err(|e| CustodyError::OAuth(format!("DCR response parse failed: {e}")))?;
+    Ok((reg.client_id, reg.client_secret))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn exchange_authorization_code(
+    token_endpoint: &str,
+    client_id: &str,
+    client_secret: Option<&str>,
+    auth_method: &str,
+    redirect_uri: &str,
+    code: &str,
+    code_verifier: &str,
+    resource_url: &str,
+    issuer: &str,
+    allow_loopback: bool,
+) -> Result<OAuthTokenSet, CustodyError> {
+    let url = Url::parse(token_endpoint)
+        .map_err(|e| CustodyError::OAuth(format!("invalid token_endpoint: {e}")))?;
+    validate_outbound_url(&url, allow_loopback).await?;
+
+    let client = build_safe_client(Duration::from_secs(20))?;
+    let mut form = vec![
+        ("grant_type", "authorization_code"),
+        ("code", code),
+        ("redirect_uri", redirect_uri),
+        ("code_verifier", code_verifier),
+        ("client_id", client_id),
+        ("resource", resource_url),
+    ];
+    if let Some(secret) = client_secret
+        && auth_method != "none"
+    {
+        form.push(("client_secret", secret));
+    }
+
+    let resp = client
+        .post(url)
+        .form(&form)
+        .send()
+        .await
+        .map_err(|e| CustodyError::Http(format!("token exchange failed: {e}")))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(CustodyError::OAuth(format!(
+            "token exchange failed (HTTP {status}): {text}"
+        )));
+    }
+
+    let raw_body = Zeroizing::new(
+        resp.text()
+            .await
+            .map_err(|e| CustodyError::Http(format!("token body read failed: {e}")))?,
+    );
+    let parsed: TokenEndpointResponse = serde_json::from_str(&raw_body)
+        .map_err(|e| CustodyError::OAuth(format!("token JSON parse failed: {e}")))?;
+
+    let now_ms = now_unix_ms();
+    let expires_at_ms = parsed
+        .expires_in
+        .map(|secs| now_ms.saturating_add(i64::try_from(secs).unwrap_or(3600) * 1000));
+
+    Ok(OAuthTokenSet {
+        access_token: parsed.access_token,
+        refresh_token: parsed.refresh_token,
+        expires_at_ms,
+        token_type: parsed.token_type.unwrap_or_else(|| "Bearer".to_owned()),
+        scope: parsed.scope,
+        client_id: client_id.to_owned(),
+        client_secret: client_secret.map(str::to_owned),
+        token_endpoint: token_endpoint.to_owned(),
+        token_endpoint_auth_method: auth_method.to_owned(),
+        issuer: issuer.to_owned(),
+    })
+}
+
+async fn bind_callback_listener(
+    configured_redirect: Option<&str>,
+) -> Result<(TcpListener, String, String), CustodyError> {
+    if let Some(raw) = configured_redirect {
+        let parsed = Url::parse(raw)
+            .map_err(|e| CustodyError::OAuth(format!("invalid redirect_url '{raw}': {e}")))?;
+        let port = parsed.port().unwrap_or(0);
+        let path = parsed.path().to_owned();
+        let bind_addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let listener = TcpListener::bind(bind_addr).await?;
+        let actual_port = listener.local_addr()?.port();
+        let uri = format!("http://127.0.0.1:{actual_port}{path}");
+        Ok((listener, uri, path))
+    } else {
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
+        let port = listener.local_addr()?.port();
+        let path = "/callback".to_owned();
+        let uri = format!("http://127.0.0.1:{port}{path}");
+        Ok((listener, uri, path))
+    }
+}
+
+async fn wait_for_callback(
+    listener: TcpListener,
+    expected_path: &str,
+) -> Result<(String, String), CustodyError> {
+    let deadline = tokio::time::Instant::now() + CALLBACK_TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(CustodyError::OAuth("OAuth login timed out".to_owned()));
+        }
+
+        let (mut stream, _) = tokio::time::timeout(remaining, listener.accept())
+            .await
+            .map_err(|_| CustodyError::OAuth("OAuth login timed out".to_owned()))??;
+
+        let mut buf = vec![0u8; 8192];
+        let n = stream.read(&mut buf).await?;
+        if n == 0 {
+            continue;
+        }
+        let req = String::from_utf8_lossy(&buf[..n]);
+        let first_line = req.lines().next().unwrap_or_default();
+        let target = first_line.split_whitespace().nth(1).unwrap_or_default();
+        let full = format!("http://127.0.0.1{target}");
+        let Ok(url) = Url::parse(&full) else {
+            continue;
+        };
+        if url.path() != expected_path {
+            let _ = stream
+                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                .await;
+            continue;
+        }
+
+        let mut code = None;
+        let mut state = None;
+        let mut error = None;
+        for (k, v) in url.query_pairs() {
+            match k.as_ref() {
+                "code" => code = Some(v.into_owned()),
+                "state" => state = Some(v.into_owned()),
+                "error" => error = Some(v.into_owned()),
+                _ => {}
+            }
+        }
+
+        if let Some(err) = error {
+            let body = "Login declined. You may close this tab.";
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            return Err(CustodyError::OAuth(format!("authorization error: {err}")));
+        }
+
+        if let (Some(c), Some(s)) = (code, state) {
+            let body = "Signed in. You may close this tab.";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            return Ok((c, s));
+        }
+    }
+}
+
+/// Computes `BASE64URL(SHA256(verifier))` for PKCE S256.
+#[must_use]
+pub fn pkce_s256_challenge(verifier: &str) -> String {
+    let digest = Sha256::digest(verifier.as_bytes());
+    URL_SAFE_NO_PAD.encode(digest)
+}
+
+fn random_urlsafe(num_bytes: usize) -> Result<String, CustodyError> {
+    let mut buf = vec![0u8; num_bytes];
+    getrandom::fill(&mut buf).map_err(|e| CustodyError::Crypto(format!("rng failed: {e}")))?;
+    Ok(URL_SAFE_NO_PAD.encode(buf))
+}
+
+/// Current Unix epoch time in milliseconds.
+#[must_use]
+pub fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}

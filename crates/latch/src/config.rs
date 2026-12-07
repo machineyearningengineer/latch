@@ -1,0 +1,288 @@
+//! Global user configuration (`~/.latch/config.toml`) and runtime state paths.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use latch_kernel::{
+    Policy, PolicyLayer, PolicyRule, RouteKey, RouteMatcher, RuleMatcher, ToolId, ToolMatcher,
+    ToolName, Verdict, brand,
+};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use url::Url;
+
+use crate::action_card::ActionTemplate;
+use crate::custody::OAuthStaticConfig;
+use crate::trust::{ScopeConfig, scope_pattern_matches};
+
+/// Configuration errors.
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("cannot determine home directory")]
+    NoHomeDir,
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("TOML parse error: {0}")]
+    TomlRead(#[from] toml::de::Error),
+    #[error("TOML encode error: {0}")]
+    TomlWrite(#[from] toml::ser::Error),
+    #[error("invalid route key '{0}': {1}")]
+    InvalidRouteKey(String, String),
+}
+
+/// Canonical filesystem locations under `~/.latch/` (or `$LATCH_HOME` for isolated tests).
+#[derive(Debug, Clone)]
+pub struct StatePaths {
+    pub root: PathBuf,
+    pub config_file: PathBuf,
+    pub db_file: PathBuf,
+    pub ctl_sock: PathBuf,
+    pub data_sock: PathBuf,
+    pub lock_dir: PathBuf,
+    pub master_key_override: Option<PathBuf>,
+}
+
+impl StatePaths {
+    /// Resolves state paths from `LATCH_HOME` (if set) or `$HOME/.latch`.
+    pub fn resolve() -> Result<Self, ConfigError> {
+        let env_override_key = format!("{}_HOME", brand::APP_NAME.to_ascii_uppercase());
+        let root = if let Some(custom) = std::env::var_os(&env_override_key) {
+            PathBuf::from(custom)
+        } else {
+            let home = std::env::var_os("HOME").ok_or(ConfigError::NoHomeDir)?;
+            PathBuf::from(home).join(brand::CONFIG_DIR)
+        };
+        let key_env = format!("{}_MASTER_KEY_FILE", brand::APP_NAME.to_ascii_uppercase());
+        let master_key_override = std::env::var_os(&key_env).map(PathBuf::from);
+        Ok(Self::from_root(root, master_key_override))
+    }
+
+    /// Builds paths rooted at `root`.
+    #[must_use]
+    pub fn from_root(root: PathBuf, master_key_override: Option<PathBuf>) -> Self {
+        Self {
+            config_file: root.join(brand::CONFIG_FILE),
+            db_file: root.join("state.db"),
+            ctl_sock: root.join(brand::CTL_SOCKET),
+            data_sock: root.join(brand::DATA_SOCKET),
+            lock_dir: root.join("locks"),
+            root,
+            master_key_override,
+        }
+    }
+
+    /// Ensures the state directory exists with `0700` permissions on Unix.
+    pub fn ensure_dirs(&self) -> Result<(), ConfigError> {
+        std::fs::create_dir_all(&self.root)?;
+        std::fs::create_dir_all(&self.lock_dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.root, std::fs::Permissions::from_mode(0o700));
+            let _ =
+                std::fs::set_permissions(&self.lock_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        Ok(())
+    }
+}
+
+/// Top-level per-user config stored in `~/.latch/config.toml`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UserConfig {
+    #[serde(default)]
+    pub defaults: DefaultsConfig,
+    #[serde(default)]
+    pub routes: BTreeMap<String, RouteConfig>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub scopes: BTreeMap<String, ScopeConfig>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub profiles: BTreeMap<String, ScopeConfig>,
+}
+
+/// Global personal route defaults (`[defaults]`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DefaultsConfig {
+    #[serde(default)]
+    pub routes: Vec<String>,
+}
+
+/// Transport & lifecycle configuration for a single MCP/API route.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouteConfig {
+    /// `"stdio"` | `"http"` | `"oauth2"`
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// `"keep-alive"` | `"on-demand"`
+    #[serde(default = "default_lifecycle")]
+    pub lifecycle: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gate_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_destructive: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub require_env: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<OAuthStaticConfig>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub actions: BTreeMap<String, ActionTemplate>,
+}
+
+fn default_lifecycle() -> String {
+    "on-demand".to_owned()
+}
+
+const fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+impl RouteConfig {
+    /// Returns `true` if this route is configured for persistent `keep-alive`.
+    #[must_use]
+    pub fn is_keep_alive(&self) -> bool {
+        self.lifecycle == "keep-alive"
+    }
+
+    /// Returns `true` if the configured URL explicitly targets local loopback (`127.0.0.1` / `localhost`).
+    #[must_use]
+    pub fn allows_loopback(&self) -> bool {
+        let Some(raw) = self.url.as_deref() else {
+            return false;
+        };
+        let Ok(parsed) = Url::parse(raw) else {
+            return false;
+        };
+        matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "::1"))
+    }
+
+    /// Extracts canonical origin (`scheme://host[:port]`) for `accounts.destination_origin`.
+    #[must_use]
+    pub fn destination_origin(&self) -> String {
+        if let Some(raw) = self.url.as_deref()
+            && let Ok(parsed) = Url::parse(raw)
+        {
+            return parsed.origin().ascii_serialization();
+        }
+        if let Some(cmd) = self.command.as_deref() {
+            return format!("stdio://{cmd}");
+        }
+        "stdio://unknown".to_owned()
+    }
+
+    /// Compiles this route's policy (`Hide` for `blocked_tools`, `Gate` for `gate_tools` and
+    /// `destructiveHint: true` unless `allow_destructive = true`, fail-closed `needs` for
+    /// `require_env`, and `Allow` for all other tools on `route_key`).
+    #[must_use]
+    pub fn to_kernel_policy(&self, route_key: &RouteKey) -> Policy {
+        let mut blocked_tools = BTreeSet::new();
+        for raw_tool in &self.blocked_tools {
+            if let Ok(tool_name) = ToolName::parse(raw_tool) {
+                blocked_tools.insert(ToolId::new(route_key.clone(), tool_name));
+            }
+        }
+        let mut rules = vec![PolicyRule {
+            matcher: RuleMatcher::McpTool {
+                route: RouteMatcher::Exact(route_key.clone()),
+                tool: ToolMatcher::Any,
+                require_read_only: false,
+                reject_destructive: false,
+                require_destructive: false,
+            },
+            verdict: Verdict::Allow,
+        }];
+        if !self.allow_destructive {
+            rules.push(PolicyRule {
+                matcher: RuleMatcher::McpTool {
+                    route: RouteMatcher::Exact(route_key.clone()),
+                    tool: ToolMatcher::Any,
+                    require_read_only: false,
+                    reject_destructive: false,
+                    require_destructive: true,
+                },
+                verdict: Verdict::Gate,
+            });
+        }
+        for raw_tool in &self.gate_tools {
+            if let Ok(tool_name) = ToolName::parse(raw_tool) {
+                rules.push(PolicyRule {
+                    matcher: RuleMatcher::McpTool {
+                        route: RouteMatcher::Exact(route_key.clone()),
+                        tool: ToolMatcher::Exact(tool_name),
+                        require_read_only: false,
+                        reject_destructive: false,
+                        require_destructive: false,
+                    },
+                    verdict: Verdict::Gate,
+                });
+            }
+        }
+        let needs: BTreeSet<String> = self.require_env.iter().cloned().collect();
+        Policy::from_layer(PolicyLayer {
+            rules,
+            blocked_tools,
+            needs,
+            max_budget_micros: None,
+            allow_unpriced: true,
+        })
+    }
+}
+
+impl UserConfig {
+    /// Returns all `[scopes."<pattern>"]` entries matching `cwd` (no `latch trust` needed).
+    #[must_use]
+    pub fn matching_scopes(&self, cwd: &Path) -> Vec<&ScopeConfig> {
+        self.scopes
+            .iter()
+            .filter(|(pattern, _)| scope_pattern_matches(pattern, cwd))
+            .map(|(_, scope)| scope)
+            .collect()
+    }
+
+    /// Looks up a named `[profiles.<name>]`, failing closed if absent.
+    pub fn require_profile(&self, name: &str) -> Result<&ScopeConfig, String> {
+        self.profiles
+            .get(name)
+            .ok_or_else(|| format!("profile '{name}' not found in {}", brand::CONFIG_FILE))
+    }
+
+    /// Loads `config.toml` if present, or returns an empty default config.
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = std::fs::read_to_string(path)?;
+        let cfg: Self = toml::from_str(&raw)?;
+        for key in cfg.routes.keys() {
+            RouteKey::parse(key)
+                .map_err(|e| ConfigError::InvalidRouteKey(key.clone(), e.to_string()))?;
+        }
+        Ok(cfg)
+    }
+
+    /// Writes `config.toml` atomically with `0600` permissions on Unix.
+    pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let encoded = toml::to_string_pretty(self)?;
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, encoded)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+}

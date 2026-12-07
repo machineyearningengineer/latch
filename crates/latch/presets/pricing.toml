@@ -1,0 +1,46 @@
+# Declarative integer micro-unit pricing (`1.00 = 1_000_000` micros per 1M tokens).
+# Syncable from models.dev; override/extend anytime via ~/.latch/presets/pricing.toml.
+version = "2026-12-01"
+currency = "USD"
+
+[models."gpt-4o"]
+input_micros_per_m = 2_500_000
+output_micros_per_m = 10_000_000
+cache_read_micros_per_m = 1_250_000
+cache_write_micros_per_m = 0
+
+[models."gpt-4o-mini"]
+input_micros_per_m = 150_000
+output_micros_per_m = 600_000
+cache_read_micros_per_m = 75_000
+cache_write_micros_per_m = 0
+
+[models."gpt-5"]
+input_micros_per_m = 1_250_000
+output_micros_per_m = 10_000_000
+cache_read_micros_per_m = 125_000
+cache_write_micros_per_m = 0
+
+[models."claude-sonnet-4-5"]
+input_micros_per_m = 3_000_000
+output_micros_per_m = 15_000_000
+cache_read_micros_per_m = 300_000
+cache_write_micros_per_m = 3_750_000
+
+[models."claude-haiku-4-5"]
+input_micros_per_m = 800_000
+output_micros_per_m = 4_000_000
+cache_read_micros_per_m = 80_000
+cache_write_micros_per_m = 1_000_000
+
+[models."gemini-2.5-pro"]
+input_micros_per_m = 1_250_000
+output_micros_per_m = 10_000_000
+cache_read_micros_per_m = 310_000
+cache_write_micros_per_m = 0
+
+[models."gemini-2.5-flash"]
+input_micros_per_m = 300_000
+output_micros_per_m = 2_500_000
+cache_read_micros_per_m = 75_000
+cache_write_micros_per_m = 0

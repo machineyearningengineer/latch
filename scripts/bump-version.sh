@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ "$#" -ne 1 ]; then
+  echo "usage: $0 <X.Y.Z>" >&2
+  exit 1
+fi
+
+VERSION="${1#v}"
+if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$'; then
+  echo "invalid semver: $VERSION" >&2
+  exit 1
+fi
+
+python3 - "$VERSION" <<'PY'
+import pathlib, re, sys
+
+version = sys.argv[1]
+
+def replace_once(path, pattern, repl):
+    p = pathlib.Path(path)
+    text = p.read_text()
+    new_text, count = re.subn(pattern, repl, text, count=1, flags=re.M)
+    if count != 1:
+        raise SystemExit(f"expected 1 match in {path}, got {count}")
+    p.write_text(new_text)
+
+replace_once("Cargo.toml", r'^version = "[^"]+"$', f'version = "{version}"')
+replace_once(
+    "crates/latch/Cargo.toml",
+    r'^latch-kernel = \{ version = "[^"]+", path = "\.\./latch-kernel" \}$',
+    f'latch-kernel = {{ version = "{version}", path = "../latch-kernel" }}',
+)
+replace_once(
+    "npm/latch/package.json",
+    r'^  "version": "[^"]+",$',
+    f'  "version": "{version}",',
+)
+PY
+
+cargo check --workspace --quiet
+
+echo "Bumped workspace + npm wrapper to ${VERSION}."
+echo "Next:"
+echo "  1. Update CHANGELOG.md for [${VERSION}]"
+echo "  2. git add -A && git commit -m \"chore(release): v${VERSION}\""
+echo "  3. git tag -a \"v${VERSION}\" -m \"latch v${VERSION}\" && git push origin main --follow-tags"

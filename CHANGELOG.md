@@ -1,0 +1,21 @@
+# Changelog
+
+All notable changes to `latch` are documented here. This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-07
+
+### Added
+
+- Local daemon (`latch up`, `--install-agent`) with split operator (`ctl.sock`) and agent (`data.sock`) Unix sockets, `LaunchAgent` (macOS) and `systemd --user` (Linux) autostart, and live lease/spend telemetry in `latch top` and `latch log`.
+- Strict OS Keychain custody (failing loudly on locked/denied macOS Keychain access instead of silently downgrading to plaintext `master.key`), SQLite `key_canary` mismatch detection, hidden-echo TTY secret prompts (`latch add <name>`), and safe targeted `latch add --from-env .env --shred`.
+- Three-layer narrow-only scoping: zero-repo-file `[scopes."<path-or-glob>"]` and `[profiles.<name>]` (`--profile <name>`) in `~/.latch/config.toml`, plus optional git-committed `.config/latch.toml` (preferred) or `latch.toml` with interactive TTY TOFU approval (`latch trust`, `--revoke`) and fail-closed checks on ambiguous or deleted trusted manifests.
+- Local MCP router (`latch mcp list`, `call`, `serve`, `import mcporter`) with `stdio` and Streamable HTTP transports, OAuth 2.1 single-writer refresh, repo `blocked_tools` enforcement, destructive tool gating (`destructiveHint` / `gate_tools`, opt-out via `allow_destructive = true`), and `--compact` mode (`search`, `call`, sandboxed Luau `eval`).
+- Zero-secret command runner (`latch run`) with authenticated loopback HTTP/2 proxy (`127.0.0.1:4731`), OAuth2 bearer auth forwarding, per-route `allow_unpriced` enforcement (`402 Payment Required` on unpriced budgeted calls), and exact integer decimal budget caps with ISO 4217 currency tagging.
+- Human approval gates (`latch gate`, `latch approve`, `latch hub gate`) using a unified 4-slot `ActionCard` bound to the canonical request digest.
+- Remote Hub (`latch hub`) with 6-digit SPAKE2+ pairing over TLS 1.3 (`X25519MLKEM768`), offline lease attenuation (`latch grant --save-as <alias>`, automatic `--hub --budget` child attenuation), RFC 9449 DPoP, on-behalf-of intersection, fork-safe CI OIDC (`latch up --oidc --alias <name>`), signed webhook bridge, `1Password` / `Bitwarden` / `SOPS` sync adapters, encrypted DR backups, and `<100 ms` active stream revocation (`latch revoke`).
+- Mechanical workspace gate (`cargo xtask gate`) covering formatting, clippy, tracked-file limits, type boundaries, SQL query plans, cross-boundary E2E tests, and 80,000 kernel property-test cases.
+
+[Unreleased]: https://github.com/machineyearningengineer/latch/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/machineyearningengineer/latch/releases/tag/v0.1.0

@@ -1,0 +1,387 @@
+//! Scoped child execution (`latch run`) with ephemeral HTTP pipe fallback and `OSC 7577` resume.
+
+use std::collections::BTreeSet;
+use std::io::Write;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use latch_kernel::{
+    CanonicalPath, CurrencyCode, HttpMethod, MethodMatcher, Policy, PolicyLayer, PolicyRule,
+    RouteKey, RouteMatcher, RuleMatcher, ToolId, ToolName, Verdict, brand, ensure_currency_matches,
+};
+use tokio::sync::watch;
+
+use crate::config::{StatePaths, UserConfig};
+use crate::custody::crypto::load_or_create_master_key;
+use crate::daemon::ipc::{CtlRequest, CtlResponse, is_daemon_alive, send_ctl};
+use crate::pipe::http_proxy::{HttpProxyState, MintLeaseRequest, bind_http_proxy};
+use crate::pipe::tunnel::load_sealed_hub_session;
+use crate::presets::PresetRegistry;
+use crate::process::scoped_run_command;
+use crate::store::Store;
+use crate::trust::{RepoManifest, compose_narrowing_scopes, verify_repo_if_present};
+
+const DEFAULT_RUN_TTL_MS: u64 = 4 * 60 * 60 * 1000; // 4 hours
+
+/// Parsed options for `latch run`.
+#[derive(Debug, Clone, Default)]
+pub struct RunOptions {
+    pub hub: Option<String>,
+    pub profile: Option<String>,
+    pub routes: Vec<String>,
+    pub budget_micros: Option<u64>,
+    pub budget_currency: Option<CurrencyCode>,
+    pub needs: Vec<String>,
+    pub gate_paths: Vec<String>,
+    pub allow_unpriced: bool,
+    pub command: Vec<String>,
+}
+
+/// Executes `opts.command` inside a scoped, zero-secret lease environment.
+pub async fn execute_run(paths: &StatePaths, opts: RunOptions) -> Result<ExitCode, String> {
+    if opts.command.is_empty() {
+        return Err(format!(
+            "usage: {} run [--budget <usd>] [--route <r>] -- <cmd> [args...]",
+            brand::APP_NAME
+        ));
+    }
+
+    paths.ensure_dirs().map_err(|e| e.to_string())?;
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+
+    // 1. Verify repo latch.toml (if present) via TOFU `repo_trust` — fails closed if untrusted.
+    let trusted_repo = {
+        let store = Store::open(&paths.db_file).map_err(|e| e.to_string())?;
+        verify_repo_if_present(&store, &cwd).map_err(|e| e.to_string())?
+    };
+
+    let user_cfg = UserConfig::load(&paths.config_file).map_err(|e| e.to_string())?;
+    let presets = PresetRegistry::load(
+        Some(&paths.root.join("presets")),
+        trusted_repo
+            .as_ref()
+            .map(|r| {
+                PathBuf::from(&r.canonical_repo_path)
+                    .join(brand::CONFIG_DIR)
+                    .join("presets")
+            })
+            .as_deref(),
+    );
+
+    // 2. Monotonically compose `[scopes]` ∩ `--profile` ∩ trusted repo manifest ∩ CLI flags.
+    let mut scope_layers: Vec<&RepoManifest> = user_cfg.matching_scopes(&cwd);
+    if let Some(profile_name) = opts.profile.as_deref() {
+        scope_layers.push(user_cfg.require_profile(profile_name)?);
+    }
+    if let Some(repo) = &trusted_repo {
+        scope_layers.push(&repo.manifest);
+    }
+    let composed = compose_narrowing_scopes(&scope_layers, opts.hub.as_deref())?;
+
+    let target_hub = composed.hub.clone().unwrap_or_else(|| "local".to_owned());
+
+    let hub_routes: Vec<String> = if target_hub != "local" {
+        let mk = load_or_create_master_key(&paths.root, paths.master_key_override.as_deref())
+            .map_err(|e| e.to_string())?;
+        let sess = load_sealed_hub_session(&paths.root, &mk, &target_hub)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| {
+                format!(
+                    "hub '{target_hub}' is not paired (run `{} up <code>@<host> --alias {target_hub}`)",
+                    brand::APP_NAME
+                )
+            })?;
+        sess.routes
+    } else {
+        Vec::new()
+    };
+
+    let mut effective_routes: Vec<String> = if !opts.routes.is_empty() {
+        opts.routes.clone()
+    } else if let Some(scoped_routes) = &composed.routes {
+        scoped_routes.clone()
+    } else if target_hub != "local" {
+        hub_routes
+    } else if !user_cfg.defaults.routes.is_empty() {
+        user_cfg
+            .defaults
+            .routes
+            .iter()
+            .filter(|r| user_cfg.routes.contains_key(*r))
+            .cloned()
+            .collect()
+    } else {
+        user_cfg.routes.keys().cloned().collect()
+    };
+
+    if let Some(scoped_routes) = &composed.routes {
+        effective_routes.retain(|r| scoped_routes.contains(r));
+    }
+
+    let mut route_keys = Vec::new();
+    for r in &effective_routes {
+        let rk = RouteKey::parse(r).map_err(|e| format!("invalid route '{r}': {e}"))?;
+        route_keys.push(rk);
+    }
+
+    let pricing_currency =
+        CurrencyCode::parse(&presets.pricing.currency).unwrap_or_else(|_| CurrencyCode::usd());
+    ensure_currency_matches(opts.budget_currency.as_ref(), &pricing_currency)
+        .map_err(|e| e.to_string())?;
+    ensure_currency_matches(composed.currency.as_ref(), &pricing_currency)
+        .map_err(|e| e.to_string())?;
+
+    let repo_budget = trusted_repo
+        .as_ref()
+        .and_then(|r| r.manifest.effective_budget_micros());
+    let effective_budget = match (opts.budget_micros, composed.budget_micros) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
+    let mut needs: BTreeSet<String> = opts.needs.iter().cloned().collect();
+    needs.extend(composed.require_env);
+    let mut gate_specs = opts.gate_paths.clone();
+    gate_specs.extend(composed.gate_paths);
+    let repo_blocked_tools: Vec<String> = composed.blocked_tools.into_iter().collect();
+    let allow_unpriced = opts.allow_unpriced;
+
+    let policy = build_http_policy(
+        &route_keys,
+        &gate_specs,
+        &repo_blocked_tools,
+        &needs,
+        effective_budget,
+        allow_unpriced,
+    )?;
+
+    // 3. Mint lease on running daemon (ctl.sock) OR spin up an ephemeral in-process HTTP pipe.
+    let (lease_id, token, http_addr, ephemeral_guard) = if is_daemon_alive(&paths.data_sock).await
+        && std::env::var_os(brand::LEASE_ENV).is_none()
+    {
+        match send_ctl(
+            &paths.ctl_sock,
+            &CtlRequest::MintLease {
+                routes: effective_routes.clone(),
+                budget_micros: effective_budget,
+                ttl_ms: DEFAULT_RUN_TTL_MS,
+                needs: needs.iter().cloned().collect(),
+                gate_paths: gate_specs.clone(),
+                blocked_tools: repo_blocked_tools.clone(),
+                allow_unpriced,
+                repo_scope: trusted_repo.as_ref().map(|r| r.canonical_repo_path.clone()),
+                repo_budget_micros: repo_budget,
+            },
+        )
+        .await
+        {
+            Ok(CtlResponse::LeaseMinted {
+                lease_id,
+                token,
+                http_addr,
+            }) => (lease_id, token, http_addr, None),
+            _ => {
+                start_ephemeral_proxy(
+                    paths,
+                    route_keys,
+                    policy,
+                    effective_budget,
+                    needs,
+                    trusted_repo
+                        .as_ref()
+                        .map(|r| r.canonical_repo_path.as_bytes().to_vec()),
+                    repo_budget,
+                )
+                .await?
+            }
+        }
+    } else {
+        start_ephemeral_proxy(
+            paths,
+            route_keys,
+            policy,
+            effective_budget,
+            needs,
+            trusted_repo
+                .as_ref()
+                .map(|r| r.canonical_repo_path.as_bytes().to_vec()),
+            repo_budget,
+        )
+        .await?
+    };
+
+    // 4. Emit token-MAC'd OSC 7577 resume sequence (never includes raw secrets; token stripped from child).
+    if let Some(osc_tok) = std::env::var_os(brand::OSC7577_TOKEN_ENV) {
+        let osc_str = osc_tok.to_string_lossy();
+        let pid = std::process::id();
+        let seq = format_osc7577_resume(&osc_str, &lease_id, pid);
+        let _ = write!(std::io::stderr(), "{seq}");
+    }
+
+    // 5. Build zero-secret child env: ONLY capability proxy base URLs + harmless placeholder key.
+    let mut extra_env: Vec<(String, String)> = Vec::new();
+    let app_upper = brand::APP_NAME.to_ascii_uppercase();
+    extra_env.push((
+        format!("{app_upper}_HTTP_URL"),
+        format!("http://{http_addr}"),
+    ));
+
+    for route in &effective_routes {
+        let proxy_base = format!("http://{http_addr}/l/{token}/up/{target_hub}/{route}");
+        let route_env_prefix = route.to_ascii_uppercase().replace('-', "_");
+        extra_env.push((format!("{route_env_prefix}_BASE_URL"), proxy_base.clone()));
+        if let Some(preset) = presets.provider(route) {
+            if !preset.base_url_env.is_empty() {
+                extra_env.push((preset.base_url_env.clone(), proxy_base));
+            }
+            if !preset.api_key_env.is_empty() {
+                extra_env.push((
+                    preset.api_key_env.clone(),
+                    format!("{}-lease-scoped", brand::APP_NAME),
+                ));
+            }
+        }
+    }
+
+    let mut cmd =
+        scoped_run_command(&opts.command[0], &token, extra_env).map_err(|e| e.to_string())?;
+    cmd.args(&opts.command[1..]);
+
+    let status = tokio::process::Command::from(cmd)
+        .status()
+        .await
+        .map_err(|e| format!("failed running '{}': {e}", opts.command[0]))?;
+
+    // 6. Auto-revoke lease / shut down ephemeral proxy on child exit.
+    if let Some((shutdown_tx, handle)) = ephemeral_guard {
+        let _ = shutdown_tx.send(true);
+        let _ = handle.await;
+    } else if is_daemon_alive(&paths.data_sock).await {
+        let _ = send_ctl(&paths.ctl_sock, &CtlRequest::Revoke { target: lease_id }).await;
+    }
+
+    let code = status
+        .code()
+        .and_then(|c| u8::try_from(c).ok())
+        .unwrap_or(1);
+    Ok(ExitCode::from(code))
+}
+
+/// Builds an HTTP policy from allowed routes, optional `gate_paths`, and `blocked_tools`.
+pub fn build_http_policy(
+    routes: &[RouteKey],
+    gate_paths: &[String],
+    blocked_tools: &[String],
+    needs: &BTreeSet<String>,
+    budget_micros: Option<u64>,
+    allow_unpriced: bool,
+) -> Result<Policy, String> {
+    let root_path = CanonicalPath::parse("/").map_err(|e| e.to_string())?;
+    let mut rules = Vec::new();
+
+    if routes.is_empty() {
+        rules.push(PolicyRule {
+            matcher: RuleMatcher::Http {
+                route: RouteMatcher::Any,
+                methods: MethodMatcher::Any,
+                path_prefix: root_path,
+            },
+            verdict: Verdict::Allow,
+        });
+    } else {
+        for r in routes {
+            rules.push(PolicyRule {
+                matcher: RuleMatcher::Http {
+                    route: RouteMatcher::Exact(r.clone()),
+                    methods: MethodMatcher::Any,
+                    path_prefix: root_path.clone(),
+                },
+                verdict: Verdict::Allow,
+            });
+        }
+    }
+
+    for spec in gate_paths {
+        let (m_raw, p_raw) = spec
+            .split_once(' ')
+            .ok_or_else(|| format!("gate spec must be '<METHOD> <path>', got '{spec}'"))?;
+        let method = HttpMethod::parse(m_raw).map_err(|e| e.to_string())?;
+        let path_prefix = CanonicalPath::parse(p_raw.trim()).map_err(|e| e.to_string())?;
+        rules.push(PolicyRule {
+            matcher: RuleMatcher::Http {
+                route: RouteMatcher::Any,
+                methods: MethodMatcher::OneOf(BTreeSet::from([method])),
+                path_prefix,
+            },
+            verdict: Verdict::Gate,
+        });
+    }
+
+    let mut blocked_set = BTreeSet::new();
+    for entry in blocked_tools {
+        if let Ok(tid) = ToolId::parse_wire(entry) {
+            blocked_set.insert(tid);
+        } else if let Ok(tool_name) = ToolName::parse(entry) {
+            for r in routes {
+                blocked_set.insert(ToolId::new(r.clone(), tool_name.clone()));
+            }
+        }
+    }
+
+    Ok(Policy::from_layer(PolicyLayer {
+        rules,
+        blocked_tools: blocked_set,
+        needs: needs.clone(),
+        max_budget_micros: budget_micros,
+        allow_unpriced,
+    }))
+}
+
+/// Formats a token-MAC'd OSC 7577 resume sequence bound to lease ID and PID (zero secrets).
+#[must_use]
+pub fn format_osc7577_resume(osc_token: &str, lease_id: &str, pid: u32) -> String {
+    let payload = format!("cmd={} resume {lease_id};pid={pid}", brand::APP_NAME);
+    let mac = blake3::keyed_hash(
+        blake3::hash(osc_token.as_bytes()).as_bytes(),
+        payload.as_bytes(),
+    );
+    format!("\x1b]7577;{payload};mac={}\x07", mac.to_hex())
+}
+
+type EphemeralGuard = Option<(watch::Sender<bool>, tokio::task::JoinHandle<()>)>;
+
+async fn start_ephemeral_proxy(
+    paths: &StatePaths,
+    route_keys: Vec<RouteKey>,
+    policy: Policy,
+    budget_micros: Option<u64>,
+    needs: BTreeSet<String>,
+    repo_scope_id: Option<Vec<u8>>,
+    repo_budget_micros: Option<u64>,
+) -> Result<(String, String, String, EphemeralGuard), String> {
+    let master_key = load_or_create_master_key(&paths.root, paths.master_key_override.as_deref())
+        .map_err(|e| e.to_string())?;
+    let state = HttpProxyState::new(paths.clone(), master_key)?;
+    let minted = state.mint_lease(MintLeaseRequest {
+        routes: route_keys,
+        policy,
+        budget_micros,
+        ttl_ms: DEFAULT_RUN_TTL_MS,
+        needs,
+        repo_scope_id,
+        repo_budget_micros,
+        gate_wait_timeout: None,
+    })?;
+    let (tx, rx) = watch::channel(false);
+    let (addr, handle) = bind_http_proxy(SocketAddr::from(([127, 0, 0, 1], 0)), state, rx).await?;
+    let lease_str = uuid::Uuid::from_bytes(minted.lease_id).to_string();
+    Ok((
+        lease_str,
+        minted.token,
+        addr.to_string(),
+        Some((tx, handle)),
+    ))
+}

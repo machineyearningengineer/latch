@@ -1,0 +1,229 @@
+//! Pure ingress parsers, streaming body adapter, auth header loader, and audit helpers.
+
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::Instant;
+
+use bytes::Bytes;
+use http::header::CONTENT_TYPE;
+use http::{HeaderName, HeaderValue, Response, StatusCode};
+use http_body_util::Full;
+use hyper::body::{Body, Frame};
+use latch_kernel::Verdict;
+use serde_json::Value;
+use tokio::sync::{mpsc, watch};
+
+use crate::add::ApiKeySecret;
+use crate::config::RouteConfig;
+use crate::pipe::http_proxy::HttpProxyState;
+use crate::pipe::mcp::protocol::parse_sse_events;
+use crate::presets::{ProviderPreset, TokenUsage, extract_usage};
+use crate::store::{NewEvent, Store};
+
+/// Streaming response body that aborts immediately when the sender drops on revocation.
+pub struct ProxyBody {
+    inner: ProxyBodyInner,
+}
+
+enum ProxyBodyInner {
+    Full(Full<Bytes>),
+    Stream(mpsc::Receiver<Result<Frame<Bytes>, std::io::Error>>),
+}
+
+impl ProxyBody {
+    pub fn full(msg: impl Into<Bytes>) -> Self {
+        Self {
+            inner: ProxyBodyInner::Full(Full::new(msg.into())),
+        }
+    }
+
+    pub(super) fn text(msg: impl Into<Bytes>) -> Self {
+        Self::full(msg)
+    }
+
+    pub fn stream(rx: mpsc::Receiver<Result<Frame<Bytes>, std::io::Error>>) -> Self {
+        Self {
+            inner: ProxyBodyInner::Stream(rx),
+        }
+    }
+}
+
+impl Body for ProxyBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match &mut self.get_mut().inner {
+            ProxyBodyInner::Full(f) => Pin::new(f).poll_frame(cx).map_err(|never| match never {}),
+            ProxyBodyInner::Stream(rx) => rx.poll_recv(cx),
+        }
+    }
+}
+
+pub(super) async fn load_route_auth_header(
+    state: &HttpProxyState,
+    route: &str,
+    route_cfg: &RouteConfig,
+) -> Result<Option<(HeaderName, HeaderValue)>, String> {
+    if route_cfg.kind == "http" {
+        return Ok(None);
+    }
+    let store = Store::open(&state.paths.db_file).map_err(|e| e.to_string())?;
+    let acct = store
+        .get_account(state.owner_id, route)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("account '{route}' not configured"))?;
+
+    if route_cfg.kind == "oauth2" {
+        let token = state
+            .refresh
+            .get_or_refresh_bearer(
+                &state.paths.db_file,
+                &state.master_key,
+                acct.id,
+                route,
+                route_cfg.allows_loopback(),
+                false,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let token_str = zeroize::Zeroizing::new(
+            String::from_utf8(token.as_slice().to_vec())
+                .map_err(|_| "invalid utf-8 oauth2 access token".to_owned())?,
+        );
+        let hdr_val = HeaderValue::from_str(&format!("Bearer {}", token_str.as_str()))
+            .map_err(|_| "invalid oauth2 access token header".to_owned())?;
+        return Ok(Some((http::header::AUTHORIZATION, hdr_val)));
+    }
+
+    let sealed = store
+        .get_secret(acct.id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("no secret stored for '{route}'"))?;
+    let plain = state
+        .master_key
+        .unseal(&acct.id, &sealed.ciphertext)
+        .map_err(|e| e.to_string())?;
+
+    let api_key: ApiKeySecret = serde_json::from_slice(plain.as_slice())
+        .map_err(|e| format!("stored secret decode failed: {e}"))?;
+    let hdr_name = HeaderName::from_bytes(api_key.header_name.as_bytes())
+        .map_err(|_| "invalid auth header name".to_owned())?;
+    let hdr_val = HeaderValue::from_str(&format!("{}{}", api_key.header_prefix, api_key.value))
+        .map_err(|_| "invalid auth header value".to_owned())?;
+    Ok(Some((hdr_name, hdr_val)))
+}
+
+pub(super) fn extract_sse_usage_incremental(
+    buf: &mut String,
+    preset: Option<&ProviderPreset>,
+    usage: &mut TokenUsage,
+) {
+    if let Some(last_sep) = buf.rfind("\n\n") {
+        let complete = buf[..last_sep + 2].to_owned();
+        buf.drain(..last_sep + 2);
+        for ev in parse_sse_events(&complete) {
+            let trimmed = ev.data.trim();
+            if trimmed.is_empty() || trimmed == "[DONE]" {
+                continue;
+            }
+            if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                usage.merge_max(extract_usage(preset, &val));
+            }
+        }
+    }
+}
+
+pub(super) fn is_allowed_loopback_host(host: &str) -> bool {
+    let bare = match host.rsplit_once(':') {
+        Some((h, port)) if !h.contains(':') && port.chars().all(|c| c.is_ascii_digit()) => h,
+        _ => host,
+    };
+    bare.eq_ignore_ascii_case("127.0.0.1") || bare.eq_ignore_ascii_case("localhost")
+}
+
+pub(super) fn parse_capability_route(
+    raw_path: &str,
+    bearer: Option<&str>,
+) -> Option<(String, String, String, String)> {
+    let (token, after_up) = if let Some(rest) = raw_path.strip_prefix("/l/") {
+        let (tok, tail) = rest.split_once("/up/")?;
+        if tok.is_empty() {
+            return None;
+        }
+        (tok.to_owned(), tail)
+    } else {
+        let tail = raw_path.strip_prefix("/up/")?;
+        let tok = bearer?.to_owned();
+        if tok.is_empty() {
+            return None;
+        }
+        (tok, tail)
+    };
+
+    let (hub, after_hub) = after_up.split_once('/')?;
+    if hub.is_empty() {
+        return None;
+    }
+    let (route, upstream_path) = match after_hub.split_once('/') {
+        Some((r, p)) => (r.to_owned(), format!("/{p}")),
+        None => (after_hub.to_owned(), "/".to_owned()),
+    };
+    if route.is_empty() {
+        return None;
+    }
+    Some((token, hub.to_owned(), route, upstream_path))
+}
+
+pub(super) async fn wait_revoked(rx: &mut watch::Receiver<bool>) {
+    while !*rx.borrow() {
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn record_http_audit(
+    state: &HttpProxyState,
+    lease_id: [u8; 16],
+    route: &str,
+    model: Option<&str>,
+    verdict: Verdict,
+    status: i64,
+    start: Instant,
+    usage: TokenUsage,
+    cost_micros: u64,
+) {
+    let latency_us = i64::try_from(start.elapsed().as_micros()).unwrap_or(i64::MAX);
+    if let Ok(store) = Store::open(&state.paths.db_file) {
+        let _ = store.record_event(&NewEvent {
+            lease_id,
+            principal_id: state.owner_id,
+            on_behalf_of_id: None,
+            route,
+            model,
+            decision: verdict as i64,
+            status,
+            latency_us,
+            input_tokens: i64::try_from(usage.input_tokens).unwrap_or(i64::MAX),
+            output_tokens: i64::try_from(usage.output_tokens).unwrap_or(i64::MAX),
+            cache_read_tokens: i64::try_from(usage.cache_read_tokens).unwrap_or(i64::MAX),
+            cache_write_tokens: i64::try_from(usage.cache_write_tokens).unwrap_or(i64::MAX),
+            cost_micros: i64::try_from(cost_micros).unwrap_or(i64::MAX),
+            pricing_ver: Some(state.presets.pricing.version.as_str()),
+        });
+    }
+}
+
+pub(super) fn error_response(status: StatusCode, msg: &str) -> Response<ProxyBody> {
+    let body = serde_json::json!({ "error": msg }).to_string();
+    Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, "application/json")
+        .body(ProxyBody::text(body))
+        .unwrap_or_else(|_| Response::new(ProxyBody::text("error")))
+}

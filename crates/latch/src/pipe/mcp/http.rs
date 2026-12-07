@@ -1,0 +1,486 @@
+//! Streamable HTTP + legacy `/sse` MCP client with persistent `upstream_sessions` pinning.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use http::{HeaderMap, HeaderValue, StatusCode};
+use serde_json::{Value, json};
+use url::Url;
+
+use crate::config::RouteConfig;
+use crate::custody::CustodyError;
+use crate::custody::crypto::MasterKey;
+use crate::custody::http::{build_safe_client, sensitive_bearer_header, validate_outbound_url};
+use crate::custody::oauth::now_unix_ms;
+use crate::custody::refresh::RefreshCoordinator;
+use crate::pipe::mcp::McpError;
+use crate::pipe::mcp::protocol::{
+    DEFAULT_INIT_PROTOCOL_VERSION, JsonRpcNotification, JsonRpcRequest, McpCallResult, McpToolDef,
+    extract_jsonrpc_response, initialize_params,
+};
+use crate::store::Store;
+
+const HTTP_RPC_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_CLIENT_KEY: &str = "default";
+
+/// Multi-version HTTP MCP client supporting Streamable HTTP + persistent `Mcp-Session-Id`.
+pub struct HttpMcpClient {
+    client: reqwest::Client,
+    refresh: RefreshCoordinator,
+    next_id: AtomicU64,
+}
+
+impl HttpMcpClient {
+    pub fn new(refresh: RefreshCoordinator) -> Result<Self, McpError> {
+        let client = build_safe_client(HTTP_RPC_TIMEOUT)?;
+        Ok(Self {
+            client,
+            refresh,
+            next_id: AtomicU64::new(1),
+        })
+    }
+
+    /// Lists tools from a remote HTTP or OAuth2 MCP server.
+    pub async fn list_tools(
+        &self,
+        db_path: &Path,
+        master_key: &MasterKey,
+        owner_id: [u8; 16],
+        route_key: &str,
+        cfg: &RouteConfig,
+    ) -> Result<Vec<McpToolDef>, McpError> {
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+
+        for _ in 0..32 {
+            let params = match &cursor {
+                Some(c) => Some(json!({ "cursor": c })),
+                None => Some(json!({})),
+            };
+            let result = self
+                .rpc_with_session(
+                    db_path,
+                    master_key,
+                    owner_id,
+                    route_key,
+                    cfg,
+                    "tools/list",
+                    params,
+                )
+                .await?;
+            let tools_val = result.get("tools").cloned().unwrap_or_else(|| json!([]));
+            let page: Vec<McpToolDef> = serde_json::from_value(tools_val)
+                .map_err(|e| McpError::Protocol(format!("invalid tools/list response: {e}")))?;
+            all.extend(page);
+
+            cursor = result
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(all)
+    }
+
+    /// Invokes `tools/call` on a remote HTTP or OAuth2 MCP server.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn call_tool(
+        &self,
+        db_path: &Path,
+        master_key: &MasterKey,
+        owner_id: [u8; 16],
+        route_key: &str,
+        cfg: &RouteConfig,
+        tool_name: &str,
+        arguments: Value,
+    ) -> Result<McpCallResult, McpError> {
+        let raw = self
+            .rpc_with_session(
+                db_path,
+                master_key,
+                owner_id,
+                route_key,
+                cfg,
+                "tools/call",
+                Some(json!({ "name": tool_name, "arguments": arguments })),
+            )
+            .await?;
+
+        serde_json::from_value(raw)
+            .map_err(|e| McpError::Protocol(format!("invalid tools/call result: {e}")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn rpc_with_session(
+        &self,
+        db_path: &Path,
+        master_key: &MasterKey,
+        owner_id: [u8; 16],
+        route_key: &str,
+        cfg: &RouteConfig,
+        method: &str,
+        params: Option<Value>,
+    ) -> Result<Value, McpError> {
+        let raw_url = cfg
+            .url
+            .as_deref()
+            .ok_or_else(|| McpError::Config(format!("HTTP route '{route_key}' missing 'url'")))?;
+        let url = Url::parse(raw_url)
+            .map_err(|e| McpError::Config(format!("invalid URL for '{route_key}': {e}")))?;
+        let allow_loopback = cfg.allows_loopback();
+        let mut auth_header = self
+            .resolve_auth_header(
+                db_path,
+                master_key,
+                owner_id,
+                route_key,
+                cfg,
+                allow_loopback,
+                false,
+            )
+            .await?;
+        validate_outbound_url(&url, allow_loopback).await?;
+
+        // Attempt once, retrying with forced single-flight OAuth refresh if server returns HTTP 401
+        // on an early-revoked/rotated access token.
+        for attempt in 0..2 {
+            match self
+                .rpc_with_session_inner(
+                    db_path,
+                    route_key,
+                    &url,
+                    auth_header.as_ref(),
+                    method,
+                    params.clone(),
+                )
+                .await
+            {
+                Ok(val) => return Ok(val),
+                Err(McpError::Unauthorized) if attempt == 0 && cfg.kind == "oauth2" => {
+                    auth_header = self
+                        .resolve_auth_header(
+                            db_path,
+                            master_key,
+                            owner_id,
+                            route_key,
+                            cfg,
+                            allow_loopback,
+                            true,
+                        )
+                        .await?;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(McpError::Unauthorized)
+    }
+
+    async fn rpc_with_session_inner(
+        &self,
+        db_path: &Path,
+        route_key: &str,
+        url: &Url,
+        auth_header: Option<&HeaderValue>,
+        method: &str,
+        params: Option<Value>,
+    ) -> Result<Value, McpError> {
+        // Load pinned upstream session (e.g., executor-google sticky approval session).
+        let pinned = {
+            let store = Store::open(db_path)?;
+            store.get_upstream_session(route_key, DEFAULT_CLIENT_KEY)?
+        };
+
+        let (session_id, protocol_ver) = match pinned {
+            Some(row) => (Some(row.session_id), row.protocol_ver),
+            None => {
+                self.initialize_session(db_path, route_key, url, auth_header)
+                    .await?
+            }
+        };
+
+        match self
+            .post_jsonrpc(
+                url,
+                auth_header,
+                session_id.as_deref(),
+                &protocol_ver,
+                method,
+                params.clone(),
+            )
+            .await
+        {
+            Ok((result, maybe_new_sid)) => {
+                if let Some(new_sid) = maybe_new_sid
+                    && session_id.as_deref() != Some(new_sid.as_str())
+                {
+                    let store = Store::open(db_path)?;
+                    store.upsert_upstream_session(
+                        route_key,
+                        DEFAULT_CLIENT_KEY,
+                        &new_sid,
+                        &protocol_ver,
+                        now_unix_ms(),
+                    )?;
+                }
+                Ok(result)
+            }
+            Err(McpError::SessionExpired) => {
+                // Auto-reinit on expired Mcp-Session-Id (HTTP 404 or session error) and retry once.
+                let store = Store::open(db_path)?;
+                let _ = store.delete_upstream_session(route_key, DEFAULT_CLIENT_KEY);
+                drop(store);
+
+                let (fresh_sid, fresh_ver) = self
+                    .initialize_session(db_path, route_key, url, auth_header)
+                    .await?;
+                let (result, _) = self
+                    .post_jsonrpc(
+                        url,
+                        auth_header,
+                        fresh_sid.as_deref(),
+                        &fresh_ver,
+                        method,
+                        params,
+                    )
+                    .await?;
+                Ok(result)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_auth_header(
+        &self,
+        db_path: &Path,
+        master_key: &MasterKey,
+        owner_id: [u8; 16],
+        route_key: &str,
+        cfg: &RouteConfig,
+        allow_loopback: bool,
+        force_refresh: bool,
+    ) -> Result<Option<HeaderValue>, McpError> {
+        if cfg.kind != "oauth2" {
+            return Ok(None);
+        }
+        let account = {
+            let store = Store::open(db_path)?;
+            store.get_account(owner_id, route_key)?
+        };
+        let Some(acct) = account else {
+            return Err(McpError::Custody(CustodyError::AuthRequired {
+                route_key: route_key.to_owned(),
+            }));
+        };
+        let token = self
+            .refresh
+            .get_or_refresh_bearer(
+                db_path,
+                master_key,
+                acct.id,
+                route_key,
+                allow_loopback,
+                force_refresh,
+            )
+            .await?;
+        let hv = sensitive_bearer_header(&token)?;
+        Ok(Some(hv))
+    }
+
+    async fn initialize_session(
+        &self,
+        db_path: &Path,
+        route_key: &str,
+        url: &Url,
+        auth_header: Option<&HeaderValue>,
+    ) -> Result<(Option<String>, String), McpError> {
+        let (init_result, session_id) = self
+            .post_jsonrpc(
+                url,
+                auth_header,
+                None,
+                DEFAULT_INIT_PROTOCOL_VERSION,
+                "initialize",
+                Some(initialize_params(DEFAULT_INIT_PROTOCOL_VERSION)),
+            )
+            .await?;
+
+        let protocol_ver = init_result
+            .get("protocolVersion")
+            .and_then(Value::as_str)
+            .unwrap_or(DEFAULT_INIT_PROTOCOL_VERSION)
+            .to_owned();
+
+        // Send notifications/initialized (ignore 202/204/405).
+        let _ = self
+            .post_notification(
+                url,
+                auth_header,
+                session_id.as_deref(),
+                &protocol_ver,
+                "notifications/initialized",
+                Some(json!({})),
+            )
+            .await;
+
+        if let Some(sid) = &session_id {
+            let store = Store::open(db_path)?;
+            store.upsert_upstream_session(
+                route_key,
+                DEFAULT_CLIENT_KEY,
+                sid,
+                &protocol_ver,
+                now_unix_ms(),
+            )?;
+        }
+
+        Ok((session_id, protocol_ver))
+    }
+
+    async fn post_notification(
+        &self,
+        url: &Url,
+        auth_header: Option<&HeaderValue>,
+        session_id: Option<&str>,
+        protocol_ver: &str,
+        method: &str,
+        params: Option<Value>,
+    ) -> Result<(), McpError> {
+        let headers = build_mcp_headers(auth_header, session_id, protocol_ver)?;
+        let notif = JsonRpcNotification::new(method, params);
+        let _ = self
+            .client
+            .post(url.clone())
+            .headers(headers)
+            .json(&notif)
+            .send()
+            .await;
+        Ok(())
+    }
+
+    async fn post_jsonrpc(
+        &self,
+        url: &Url,
+        auth_header: Option<&HeaderValue>,
+        session_id: Option<&str>,
+        protocol_ver: &str,
+        method: &str,
+        params: Option<Value>,
+    ) -> Result<(Value, Option<String>), McpError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let req = JsonRpcRequest::new(id, method, params);
+        let headers = build_mcp_headers(auth_header, session_id, protocol_ver)?;
+
+        let resp = self
+            .client
+            .post(url.clone())
+            .headers(headers)
+            .json(&req)
+            .send()
+            .await
+            .map_err(|e| McpError::Transport(format!("HTTP POST {url} failed: {e}")))?;
+
+        let status = resp.status();
+        let resp_sid = resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let content_type = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/json")
+            .to_owned();
+
+        if status == StatusCode::UNAUTHORIZED {
+            return Err(McpError::Unauthorized);
+        }
+        if status == StatusCode::NOT_FOUND && session_id.is_some() {
+            return Err(McpError::SessionExpired);
+        }
+
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| McpError::Transport(format!("response read failed: {e}")))?;
+
+        if !status.is_success() {
+            let lower = body.to_ascii_lowercase();
+            if session_id.is_some()
+                && (lower.contains("session") || status == StatusCode::BAD_REQUEST)
+                && (lower.contains("invalid")
+                    || lower.contains("expired")
+                    || lower.contains("not found"))
+            {
+                return Err(McpError::SessionExpired);
+            }
+            return Err(McpError::Upstream(format!(
+                "HTTP {status} from {url}: {}",
+                truncate_msg(&body, 240)
+            )));
+        }
+
+        let msg = extract_jsonrpc_response(&content_type, &body, id).map_err(McpError::Protocol)?;
+        if let Some(err) = msg.get("error") {
+            let emsg = err
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("upstream JSON-RPC error");
+            let lower = emsg.to_ascii_lowercase();
+            if session_id.is_some()
+                && lower.contains("session")
+                && (lower.contains("expired")
+                    || lower.contains("invalid")
+                    || lower.contains("not found"))
+            {
+                return Err(McpError::SessionExpired);
+            }
+            return Err(McpError::Upstream(emsg.to_owned()));
+        }
+
+        Ok((msg.get("result").cloned().unwrap_or(Value::Null), resp_sid))
+    }
+}
+
+fn build_mcp_headers(
+    auth_header: Option<&HeaderValue>,
+    session_id: Option<&str>,
+    protocol_ver: &str,
+) -> Result<HeaderMap, McpError> {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        ACCEPT,
+        HeaderValue::from_static("application/json, text/event-stream"),
+    );
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    if let Ok(ver_val) = HeaderValue::from_str(protocol_ver) {
+        headers.insert("mcp-protocol-version", ver_val);
+    }
+    if let Some(sid) = session_id {
+        let sid_val = HeaderValue::from_str(sid)
+            .map_err(|_| McpError::Protocol("invalid Mcp-Session-Id header".to_owned()))?;
+        headers.insert("mcp-session-id", sid_val);
+    }
+    if let Some(auth) = auth_header {
+        headers.insert(AUTHORIZATION, auth.clone());
+    }
+    Ok(headers)
+}
+
+fn truncate_msg(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        s
+    } else {
+        let mut end = max;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        &s[..end]
+    }
+}
