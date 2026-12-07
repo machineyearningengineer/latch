@@ -218,12 +218,17 @@ impl RepoManifest {
     pub fn parse_strict(raw: &str) -> Result<Self, TrustError> {
         let parsed: Self =
             toml::from_str(raw).map_err(|e| TrustError::UnsafeManifest(e.to_string()))?;
+        parsed.validate()?;
+        Ok(parsed)
+    }
 
-        for route in &parsed.routes {
+    /// Validates all field invariants (reused for repo manifests, `[scopes]`, and `[profiles]`).
+    pub fn validate(&self) -> Result<(), TrustError> {
+        for route in &self.routes {
             RouteKey::parse(route)
                 .map_err(|e| TrustError::UnsafeManifest(format!("invalid route '{route}': {e}")))?;
         }
-        for env_name in &parsed.require_env {
+        for env_name in &self.require_env {
             if env_name.is_empty()
                 || env_name.contains('=')
                 || env_name.contains(char::is_whitespace)
@@ -233,7 +238,7 @@ impl RepoManifest {
                 )));
             }
         }
-        for rule in &parsed.gate_paths {
+        for rule in &self.gate_paths {
             let (m_raw, p_raw) = rule.split_once(' ').ok_or_else(|| {
                 TrustError::UnsafeManifest(format!(
                     "gate_paths entry must be '<METHOD> <path>': '{rule}'"
@@ -244,19 +249,19 @@ impl RepoManifest {
             CanonicalPath::parse(p_raw.trim())
                 .map_err(|e| TrustError::UnsafeManifest(format!("invalid gate path: {e}")))?;
         }
-        if let Some(raw_budget) = parsed.budget.as_deref() {
+        if let Some(raw_budget) = self.budget.as_deref() {
             parse_money_micros(raw_budget)
                 .map_err(|e| TrustError::UnsafeManifest(format!("invalid budget: {e}")))?;
         }
-        if let Some(raw_cur) = parsed.currency.as_deref() {
+        if let Some(raw_cur) = self.currency.as_deref() {
             CurrencyCode::parse(raw_cur)
                 .map_err(|e| TrustError::UnsafeManifest(format!("invalid currency: {e}")))?;
         }
-        if let Some(req) = parsed.min_version.as_deref() {
+        if let Some(req) = self.min_version.as_deref() {
             crate::compat::check_min_version(brand::REPO_MANIFEST, req)
                 .map_err(TrustError::UnsafeManifest)?;
         }
-        if let Some(usd) = parsed.budget_usd
+        if let Some(usd) = self.budget_usd
             && (!usd.is_finite() || usd < 0.0)
         {
             return Err(TrustError::UnsafeManifest(
@@ -264,7 +269,7 @@ impl RepoManifest {
             ));
         }
 
-        Ok(parsed)
+        Ok(())
     }
 
     /// Returns the effective repo budget cap in exact integer micro-units (`1.00 = 1_000_000`).
@@ -352,10 +357,10 @@ pub fn trust_repo(
     repo_dir: &Path,
     now_ms: i64,
 ) -> Result<TrustedRepoManifest, TrustError> {
-    let Some(manifest_path) = resolve_dir_manifest(repo_dir)? else {
+    let Some((found_dir, manifest_path)) = find_repo_manifest(repo_dir)? else {
         return Err(TrustError::NoManifest(repo_dir.display().to_string()));
     };
-    let canonical = std::fs::canonicalize(repo_dir)?;
+    let canonical = std::fs::canonicalize(&found_dir)?;
     let canonical_str = canonical.to_string_lossy().into_owned();
     let raw = std::fs::read_to_string(&manifest_path)?;
     let manifest = RepoManifest::parse_strict(&raw)?;
@@ -371,10 +376,10 @@ pub fn trust_repo(
 
 /// Parses and previews `repo_dir`'s manifest without writing to `repo_trust`.
 pub fn preview_repo_manifest(repo_dir: &Path) -> Result<(String, RepoManifest), TrustError> {
-    let Some(manifest_path) = resolve_dir_manifest(repo_dir)? else {
+    let Some((found_dir, manifest_path)) = find_repo_manifest(repo_dir)? else {
         return Err(TrustError::NoManifest(repo_dir.display().to_string()));
     };
-    let canonical = std::fs::canonicalize(repo_dir)?;
+    let canonical = std::fs::canonicalize(&found_dir)?;
     let canonical_str = canonical.to_string_lossy().into_owned();
     let raw = std::fs::read_to_string(&manifest_path)?;
     let manifest = RepoManifest::parse_strict(&raw)?;

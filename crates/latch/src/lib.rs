@@ -9,6 +9,7 @@ pub mod config;
 pub mod custody;
 pub mod daemon;
 pub mod gate;
+pub mod grant_bundle;
 pub mod hub;
 pub mod import;
 pub mod mcp_serve;

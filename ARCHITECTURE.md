@@ -51,7 +51,7 @@ Every HTTP proxy call and MCP tool invocation passes through the same pure autho
 ```mermaid
 flowchart LR
   R["Incoming Request\n(HTTP or MCP tool)"] --> L["Verify Lease + DPoP\n+ Live Revocation Watch"]
-  L --> P["latch-kernel::authorize\n(User ∩ Profile ∩ Repo ∩ Lease)"]
+  L --> P["latch_kernel::authorize_hop\n(User ∩ Profile ∩ Repo ∩ Lease)"]
   P -- "allow" --> W["Mint AuthorizedHop witness"]
   P -- "gate" --> G["Single-use BLAKE3 Gate\n(latch gate / hub gate)"]
   G -- "approved" --> W
@@ -125,5 +125,5 @@ All persistent state lives in one `STRICT`, WAL-mode SQLite database (`0600`) de
 | **Operational** | `repo_trust`, `upstream_sessions`, `paired_hubs`, `oauth_pending` | TOFU manifest hashes, pinned `Mcp-Session-Id`s, paired Hub metadata, PKCE verifiers |
 | **Ledger** | `events`, `budget_counters` | UUIDv7 time-ordered audit log and hourly dimensional spend buckets |
 
-- **Mechanical CI gate (`cargo xtask gate`):** Enforces `rustfmt`, `clippy -D warnings` (forbidding `unsafe`, `unwrap`/`expect`/`panic`), tracked-file size/allowlist caps (`gate-repo`), kernel/env type boundaries (`gate-types`), `EXPLAIN QUERY PLAN` with `0 SCAN` / `0 OFFSET` / `0 TEMP B-TREE` across all 40 registered queries (`gate-sql`), unit + cross-boundary E2E suites, and 80,000 kernel property tests.
+- **Mechanical CI gate (`cargo xtask gate`):** Enforces `rustfmt`, `clippy -D warnings` (forbidding `unsafe`, `unwrap`/`expect`/`panic`), tracked-file size/allowlist caps (`gate-repo`), kernel/env type boundaries (`gate-types`), `EXPLAIN QUERY PLAN` with `0 SCAN` / `0 OFFSET` / `0 TEMP B-TREE` across all 41 EXPLAIN-audited queries (56 registered in `queries.rs`), unit + cross-boundary E2E suites, and 80,000 kernel property tests.
 - **Measured benchmarks:** See [bench/_pin_/v0.md](./bench/_pin_/v0.md).

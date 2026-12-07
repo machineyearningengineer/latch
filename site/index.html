@@ -308,13 +308,13 @@
 
   <footer class="foot">
     <div class="install-row">
-      <span><span class="prompt">$ </span><span id="cmd-text">curl -fsSL https://raw.githubusercontent.com/machineyearningengineer/latch/main/scripts/install.sh | sh</span></span>
+      <span><span class="prompt">$ </span><span id="cmd-text">brew install machineyearningengineer/tap/latch</span></span>
       <button class="copy-btn" id="copy-btn" onclick="copyCmd()">Copy</button>
     </div>
     <div class="pkg-toggle">
-      <button class="active" data-pkg="sh" onclick="setPkg('sh')">Shell</button>
+      <button class="active" data-pkg="brew" onclick="setPkg('brew')">Homebrew</button>
+      <button data-pkg="sh" onclick="setPkg('sh')">Shell</button>
       <button data-pkg="cargo" onclick="setPkg('cargo')">Cargo</button>
-      <button data-pkg="source" onclick="setPkg('source')">Source</button>
     </div>
   </footer>
 </div>
@@ -322,12 +322,12 @@
 <script>
   const ORDER = ['allow', 'gate', 'cut'];
   let cur = 'allow';
-  let curPkg = 'sh';
+  let curPkg = 'brew';
 
   const CMDS = {
-    sh:     'curl -fsSL https://raw.githubusercontent.com/machineyearningengineer/latch/main/scripts/install.sh | sh',
-    cargo:  'cargo install --git https://github.com/machineyearningengineer/latch latch-cli',
-    source: 'git clone https://github.com/machineyearningengineer/latch && cargo install --path latch/crates/latch'
+    brew:  'brew install machineyearningengineer/tap/latch',
+    sh:    'curl -fsSL https://raw.githubusercontent.com/machineyearningengineer/latch/main/scripts/install.sh | sh',
+    cargo: 'cargo install --git https://github.com/machineyearningengineer/latch latch-cli'
   };
 
   const READOUTS = {

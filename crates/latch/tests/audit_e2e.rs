@@ -412,6 +412,8 @@ async fn http_proxy_oauth2_bearer_and_hub_gating_402_budget_attenuation_grant_e2
     let minted = proxy_state
         .mint_lease(MintLeaseRequest {
             routes: vec![rk],
+            hub_alias: None,
+            ephemeral_hub_session: None,
             policy,
             budget_micros: None,
             ttl_ms: 60_000,

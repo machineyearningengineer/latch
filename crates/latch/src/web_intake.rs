@@ -68,6 +68,8 @@ impl RunningWebIntake {
     /// Waits for the user to submit, cancel, or time out.
     pub async fn wait(self) -> WebIntakeOutcome {
         let outcome = self.rx.await.unwrap_or(WebIntakeOutcome::TimedOut);
+        // Allow hyper to flush the 200 JSON receipt to the browser before aborting the task.
+        tokio::time::sleep(Duration::from_millis(80)).await;
         self.handle.abort();
         outcome
     }
@@ -114,6 +116,7 @@ struct SharedIntake {
 }
 
 /// Renders the self-contained intake HTML page for the given boot config.
+#[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn render_intake_html(
     routes: &[String],
@@ -123,6 +126,7 @@ pub fn render_intake_html(
     cancel_path: &str,
     preview_only: bool,
     presets_dir: Option<&std::path::Path>,
+    url_override: Option<&str>,
 ) -> String {
     let registry = PresetRegistry::load(presets_dir, None);
     let boot_routes: Vec<BootRoute<'_>> = routes
@@ -131,7 +135,9 @@ pub fn render_intake_html(
             let p = registry.provider(r);
             BootRoute {
                 route: r.as_str(),
-                url: p.map(|x| x.base_url.clone()),
+                url: url_override
+                    .map(str::to_owned)
+                    .or_else(|| p.map(|x| x.base_url.clone())),
                 has_preset: p.is_some(),
             }
         })
@@ -184,6 +190,7 @@ pub async fn start_web_intake(
         &cancel_path,
         false,
         Some(&paths.root.join("presets")),
+        opts.url_override.as_deref(),
     );
 
     let (done_tx, done_rx) = oneshot::channel();
@@ -368,11 +375,51 @@ async fn handle_req(req: Request<Incoming>, state: Arc<SharedIntake>) -> Respons
             );
         }
 
-        let mut sealed = Vec::new();
+        // Validate all items up front so a bad item never leaves partial writes.
+        let registry = PresetRegistry::load(Some(&state.paths.root.join("presets")), None);
+        let mut validated = Vec::with_capacity(parsed.items.len());
         for item in parsed.items {
+            if let Err(e) = latch_kernel::RouteKey::parse(&item.route) {
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    &serde_json::json!({ "error": format!("invalid route '{}': {e}", item.route) }),
+                );
+            }
+            if item.secret.trim().is_empty() {
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    &serde_json::json!({ "error": format!("{}: empty secret", item.route) }),
+                );
+            }
+            let eff_url = state
+                .opts
+                .url_override
+                .clone()
+                .or(item.url)
+                .or_else(|| registry.provider(&item.route).map(|p| p.base_url.clone()));
+            let Some(ref u) = eff_url else {
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    &serde_json::json!({ "error": format!("{}: missing upstream URL", item.route) }),
+                );
+            };
+            if url::Url::parse(u)
+                .map(|p| matches!(p.scheme(), "http" | "https") && p.host_str().is_some())
+                != Ok(true)
+            {
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    &serde_json::json!({ "error": format!("{}: invalid URL '{u}'", item.route) }),
+                );
+            }
+            validated.push((item.route, item.secret, eff_url));
+        }
+
+        let mut sealed = Vec::new();
+        for (route, secret, eff_url) in validated {
             let spec = AddApiKeySpec {
-                route_key: item.route.clone(),
-                url: item.url.or_else(|| state.opts.url_override.clone()),
+                route_key: route.clone(),
+                url: eff_url,
                 preset: state.opts.preset_override.clone(),
                 header_name: state.opts.header_name.clone(),
                 header_prefix: state.opts.header_prefix.clone(),
@@ -381,14 +428,14 @@ async fn handle_req(req: Request<Incoming>, state: Arc<SharedIntake>) -> Respons
                 &state.paths,
                 &state.master_key,
                 &spec,
-                Zeroizing::new(item.secret),
+                Zeroizing::new(secret),
             ) {
                 return json_resp(
                     StatusCode::BAD_REQUEST,
-                    &serde_json::json!({ "error": format!("{}: {e}", item.route) }),
+                    &serde_json::json!({ "error": format!("{route}: {e}") }),
                 );
             }
-            sealed.push(item.route);
+            sealed.push(route);
         }
 
         if let Some(tx) = state.done_tx.lock().await.take() {

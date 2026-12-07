@@ -133,6 +133,8 @@ async fn m2_http_proxy_attacks_gate_replay_budget_burst_and_sub100ms_revoke() {
     let minted = state
         .mint_lease(MintLeaseRequest {
             routes: vec![route_key.clone()],
+            hub_alias: None,
+            ephemeral_hub_session: None,
             policy,
             budget_micros: None,
             ttl_ms: 600_000,
@@ -264,6 +266,8 @@ async fn m2_http_proxy_attacks_gate_replay_budget_burst_and_sub100ms_revoke() {
     let budgeted = state
         .mint_lease(MintLeaseRequest {
             routes: vec![route_key.clone()],
+            hub_alias: None,
+            ephemeral_hub_session: None,
             policy: budgeted_policy,
             budget_micros: Some(5_000),
             ttl_ms: 600_000,

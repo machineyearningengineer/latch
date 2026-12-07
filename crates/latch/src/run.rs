@@ -29,6 +29,9 @@ const DEFAULT_RUN_TTL_MS: u64 = 4 * 60 * 60 * 1000; // 4 hours
 pub struct RunOptions {
     pub hub: Option<String>,
     pub profile: Option<String>,
+    pub grant_file: Option<PathBuf>,
+    pub holder_key_file: Option<PathBuf>,
+    pub shred_grant: bool,
     pub routes: Vec<String>,
     pub budget_micros: Option<u64>,
     pub budget_currency: Option<CurrencyCode>,
@@ -40,9 +43,10 @@ pub struct RunOptions {
 
 /// Executes `opts.command` inside a scoped, zero-secret lease environment.
 pub async fn execute_run(paths: &StatePaths, opts: RunOptions) -> Result<ExitCode, String> {
+    crate::process::ensure_not_inside_lease().map_err(|e| e.to_string())?;
     if opts.command.is_empty() {
         return Err(format!(
-            "usage: {} run [--budget <usd>] [--route <r>] -- <cmd> [args...]",
+            "usage: {} run [--profile <name>] [--hub <alias>] [--budget <amount>] [--route <r>] [--need <ENV>] [--gate '<METHOD> <path>'] [--allow-unpriced] -- <cmd> [args...]",
             brand::APP_NAME
         ));
     }
@@ -79,22 +83,34 @@ pub async fn execute_run(paths: &StatePaths, opts: RunOptions) -> Result<ExitCod
     }
     let composed = compose_narrowing_scopes(&scope_layers, opts.hub.as_deref())?;
 
-    let target_hub = composed.hub.clone().unwrap_or_else(|| "local".to_owned());
-
-    let hub_routes: Vec<String> = if target_hub != "local" {
-        let mk = load_or_create_master_key(&paths.root, paths.master_key_override.as_deref())
-            .map_err(|e| e.to_string())?;
-        let sess = load_sealed_hub_session(&paths.root, &mk, &target_hub)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| {
-                format!(
-                    "hub '{target_hub}' is not paired (run `{} up <code>@<host> --alias {target_hub}`)",
-                    brand::APP_NAME
-                )
-            })?;
-        sess.routes
+    let (target_hub, ephemeral_grant_session, hub_routes): (
+        String,
+        Option<crate::pipe::tunnel::PairedHubSession>,
+        Vec<String>,
+    ) = if let Some(grant_path) = opts.grant_file.as_deref() {
+        let grant = crate::grant_bundle::load_grant_from_file(grant_path, opts.shred_grant)?;
+        let sess =
+            grant.into_paired_session("grant".to_owned(), opts.holder_key_file.as_deref())?;
+        let routes = sess.routes.clone();
+        ("grant".to_owned(), Some(sess), routes)
     } else {
-        Vec::new()
+        let target_hub = composed.hub.clone().unwrap_or_else(|| "local".to_owned());
+        let hub_routes: Vec<String> = if target_hub != "local" {
+            let mk = load_or_create_master_key(&paths.root, paths.master_key_override.as_deref())
+                .map_err(|e| e.to_string())?;
+            let sess = load_sealed_hub_session(&paths.root, &mk, &target_hub)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| {
+                    format!(
+                        "hub '{target_hub}' is not paired (run `{} up <code>@<host> --alias {target_hub}`)",
+                        brand::APP_NAME
+                    )
+                })?;
+            sess.routes
+        } else {
+            Vec::new()
+        };
+        (target_hub, None, hub_routes)
     };
 
     let mut effective_routes: Vec<String> = if !opts.routes.is_empty() {
@@ -117,6 +133,12 @@ pub async fn execute_run(paths: &StatePaths, opts: RunOptions) -> Result<ExitCod
 
     if let Some(scoped_routes) = &composed.routes {
         effective_routes.retain(|r| scoped_routes.contains(r));
+    }
+    if effective_routes.is_empty() && (!opts.routes.is_empty() || composed.routes.is_some()) {
+        return Err(
+            "no allowed routes after intersecting scopes, profile, repo manifest, and --route flags"
+                .to_owned(),
+        );
     }
 
     let mut route_keys = Vec::new();
@@ -159,13 +181,15 @@ pub async fn execute_run(paths: &StatePaths, opts: RunOptions) -> Result<ExitCod
     )?;
 
     // 3. Mint lease on running daemon (ctl.sock) OR spin up an ephemeral in-process HTTP pipe.
-    let (lease_id, token, http_addr, ephemeral_guard) = if is_daemon_alive(&paths.data_sock).await
+    let (lease_id, token, http_addr, ephemeral_guard) = if ephemeral_grant_session.is_none()
+        && is_daemon_alive(&paths.data_sock).await
         && std::env::var_os(brand::LEASE_ENV).is_none()
     {
         match send_ctl(
             &paths.ctl_sock,
             &CtlRequest::MintLease {
                 routes: effective_routes.clone(),
+                hub_alias: Some(target_hub.clone()),
                 budget_micros: effective_budget,
                 ttl_ms: DEFAULT_RUN_TTL_MS,
                 needs: needs.iter().cloned().collect(),
@@ -187,6 +211,8 @@ pub async fn execute_run(paths: &StatePaths, opts: RunOptions) -> Result<ExitCod
                 start_ephemeral_proxy(
                     paths,
                     route_keys,
+                    target_hub.clone(),
+                    None,
                     policy,
                     effective_budget,
                     needs,
@@ -202,6 +228,8 @@ pub async fn execute_run(paths: &StatePaths, opts: RunOptions) -> Result<ExitCod
         start_ephemeral_proxy(
             paths,
             route_keys,
+            target_hub.clone(),
+            ephemeral_grant_session,
             policy,
             effective_budget,
             needs,
@@ -282,26 +310,15 @@ pub fn build_http_policy(
     let root_path = CanonicalPath::parse("/").map_err(|e| e.to_string())?;
     let mut rules = Vec::new();
 
-    if routes.is_empty() {
+    for r in routes {
         rules.push(PolicyRule {
             matcher: RuleMatcher::Http {
-                route: RouteMatcher::Any,
+                route: RouteMatcher::Exact(r.clone()),
                 methods: MethodMatcher::Any,
-                path_prefix: root_path,
+                path_prefix: root_path.clone(),
             },
             verdict: Verdict::Allow,
         });
-    } else {
-        for r in routes {
-            rules.push(PolicyRule {
-                matcher: RuleMatcher::Http {
-                    route: RouteMatcher::Exact(r.clone()),
-                    methods: MethodMatcher::Any,
-                    path_prefix: root_path.clone(),
-                },
-                verdict: Verdict::Allow,
-            });
-        }
     }
 
     for spec in gate_paths {
@@ -353,20 +370,31 @@ pub fn format_osc7577_resume(osc_token: &str, lease_id: &str, pid: u32) -> Strin
 
 type EphemeralGuard = Option<(watch::Sender<bool>, tokio::task::JoinHandle<()>)>;
 
+#[allow(clippy::too_many_arguments)]
 async fn start_ephemeral_proxy(
     paths: &StatePaths,
     route_keys: Vec<RouteKey>,
+    hub_alias: String,
+    ephemeral_hub_session: Option<crate::pipe::tunnel::PairedHubSession>,
     policy: Policy,
     budget_micros: Option<u64>,
     needs: BTreeSet<String>,
     repo_scope_id: Option<Vec<u8>>,
     repo_budget_micros: Option<u64>,
 ) -> Result<(String, String, String, EphemeralGuard), String> {
-    let master_key = load_or_create_master_key(&paths.root, paths.master_key_override.as_deref())
-        .map_err(|e| e.to_string())?;
+    let master_key = if ephemeral_hub_session.is_some() {
+        let mut raw = [0u8; 32];
+        getrandom::fill(&mut raw).map_err(|e| format!("rng failed: {e}"))?;
+        crate::custody::crypto::MasterKey::from_bytes(raw)
+    } else {
+        load_or_create_master_key(&paths.root, paths.master_key_override.as_deref())
+            .map_err(|e| e.to_string())?
+    };
     let state = HttpProxyState::new(paths.clone(), master_key)?;
     let minted = state.mint_lease(MintLeaseRequest {
         routes: route_keys,
+        hub_alias: Some(hub_alias),
+        ephemeral_hub_session,
         policy,
         budget_micros,
         ttl_ms: DEFAULT_RUN_TTL_MS,

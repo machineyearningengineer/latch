@@ -12,6 +12,89 @@ use crate::gate::LocalUserPresence;
 use crate::hub::server::send_hub_ctl;
 use crate::hub::state::{HubCtlRequest, HubCtlResponse};
 
+/// Handles `latch up --grant-stdin | --grant-file <path> [--holder-key-file <path>] [--alias <name>] [--shred-grant]`.
+pub async fn cmd_up_grant(args: &[String]) -> ExitCode {
+    if let Err(err) = crate::process::ensure_not_inside_lease() {
+        eprintln!("error: {err}");
+        return ExitCode::from(2);
+    }
+    let shred = args.iter().any(|a| a == "--shred-grant");
+    let holder_key = flag_value(args, "--holder-key-file").map(PathBuf::from);
+    let grant = if args.iter().any(|a| a == "--grant-stdin") {
+        crate::grant_bundle::load_grant_from_stdin()
+    } else if let Some(path) = flag_value(args, "--grant-file") {
+        crate::grant_bundle::load_grant_from_file(&PathBuf::from(path), shred)
+    } else {
+        eprintln!(
+            "usage: {} up --grant-stdin | --grant-file <0600-path> [--holder-key-file <0600-path>] [--alias <name>] [--shred-grant]",
+            brand::APP_NAME
+        );
+        return ExitCode::from(2);
+    };
+    let grant = match grant {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let alias = flag_value(args, "--alias").unwrap_or_else(|| {
+        url::Url::parse(&grant.endpoint)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_owned))
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| "grant".to_owned())
+    });
+    let paired = match grant.into_paired_session(alias.clone(), holder_key.as_deref()) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let paths = match crate::config::StatePaths::resolve() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Err(e) = paths.ensure_dirs() {
+        eprintln!("error: {e}");
+        return ExitCode::from(1);
+    }
+    let mk = match crate::custody::crypto::load_or_create_master_key(
+        &paths.root,
+        paths.master_key_override.as_deref(),
+    ) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let hub_pk = crate::grant_bundle::decode_ed25519_32(&paired.hub_pk_b64, "hub_pk_b64")
+        .unwrap_or([0u8; 32]);
+    if let Ok(store) = crate::store::Store::open(&paths.db_file) {
+        let _ = store.upsert_paired_hub(
+            &alias,
+            &paired.endpoint,
+            hub_pk,
+            crate::custody::oauth::now_unix_ms(),
+        );
+    }
+    if let Err(e) = crate::pipe::tunnel::save_sealed_hub_session(&paths.root, &mk, &paired) {
+        eprintln!("error: failed sealing grant session: {e}");
+        return ExitCode::from(1);
+    }
+    println!(
+        "alias={alias}  jti={}  routes={}",
+        grant.jti,
+        paired.routes.join(",")
+    );
+    ExitCode::SUCCESS
+}
+
 /// Handles `latch hub gate [gate-id] [--deny] [--yes] [-v] [--json] [--state-dir <dir>]`.
 pub async fn cmd_hub_gate(args: &[String]) -> ExitCode {
     let state_dir = resolve_hub_state_dir(args);
@@ -28,19 +111,33 @@ pub async fn cmd_hub_gate(args: &[String]) -> ExitCode {
         } else if assume_yes {
             true
         } else {
-            // Fetch pending gate summary for interactive confirmation.
-            let card = match send_hub_ctl(&ctl_sock, &HubCtlRequest::ListGates).await {
-                Ok(HubCtlResponse::Gates { gates }) => gates
-                    .into_iter()
-                    .find(|g| g.id == id)
-                    .map(|g| ActionCard::decode_storage(&g.display_summary)),
+            // Fetch pending gate summary & digest before prompting interactively.
+            let found = match send_hub_ctl(&ctl_sock, &HubCtlRequest::ListGates).await {
+                Ok(HubCtlResponse::Gates { gates }) => gates.into_iter().find(|g| g.id == id),
+                Ok(HubCtlResponse::Error { message }) => {
+                    eprintln!("error: {message}");
+                    return ExitCode::from(1);
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(1);
+                }
                 _ => None,
             };
-            let card = card.unwrap_or_else(|| ActionCard::decode_storage(&id));
-            if verbose && let Some(raw) = &card.raw_detail {
-                eprintln!("  {raw}");
+            let Some(pending) = found else {
+                eprintln!("error: gate '{id}' is not pending or has expired");
+                return ExitCode::from(1);
+            };
+            let card = ActionCard::decode_storage(&pending.display_summary);
+            let digest_bytes = decode_hex_32(&pending.request_digest_hex);
+            if verbose {
+                if let Some(d) = digest_bytes.as_ref() {
+                    eprint!("{}", card.render_details(d, stderr_supports_color()));
+                } else if let Some(raw) = &card.raw_detail {
+                    eprintln!("  {raw}");
+                }
             }
-            match LocalUserPresence.verify_action_card(&card, None) {
+            match LocalUserPresence.verify_action_card(&card, digest_bytes.as_ref()) {
                 Ok(()) => true,
                 Err(crate::gate::GateError::Declined) => false,
                 Err(e) => {
@@ -223,19 +320,33 @@ pub fn cmd_hub_install_service(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = (bytes[i * 2] as char).to_digit(16)?;
+        let lo = (bytes[i * 2 + 1] as char).to_digit(16)?;
+        out[i] = u8::try_from((hi << 4) | lo).ok()?;
+    }
+    Some(out)
+}
+
 pub fn print_hub_usage() {
     let app = brand::APP_NAME;
     println!(
         "Usage:\n  \
-         {app} hub init [--state-dir <dir>] [--bind <addr>] [--public-url <host>] [--owner <name>]\n  \
-         {app} hub serve [--config <hub.toml>] [--state-dir <dir>] [--bind <addr>]\n  \
-         {app} hub pair --subject <name> [--role owner|admin|member] [--code NNN-NNN]\n  \
+         {app} hub init [--state-dir <dir>] [--config <hub.toml>] [--bind <addr>] [--public-url <host>] [--owner <name>] [--force]\n  \
+         {app} hub serve [--config <hub.toml>] [--state-dir <dir>] [--bind <addr>] [--master-key-file <path>]\n  \
+         {app} hub pair --subject <name> [--role owner|admin|member] [--code NNN-NNN] [--state-dir <dir>]\n  \
          {app} hub gate [gate-id] [--deny] [--yes] [-v] [--json] [--state-dir <dir>]\n  \
          {app} hub status [--state-dir <dir>]\n  \
          {app} hub reload [--state-dir <dir>]\n  \
          {app} hub revoke <subject|lease-id> [--state-dir <dir>]\n  \
          {app} hub sync-vault [--state-dir <dir>]\n  \
-         {app} hub backup --out <file> --passphrase-env <VAR> [--state-dir <dir>]\n  \
+         {app} hub backup --out <file> --passphrase-env <VAR> [--state-dir <dir>] [--master-key-file <path>]\n  \
          {app} hub restore --in <file> --state-dir <dir> --passphrase-env <VAR>\n  \
          {app} hub install-service [--state-dir <dir>] [--config <hub.toml>] [--out <file>]\n  \
          {app} hub stop [--state-dir <dir>]"

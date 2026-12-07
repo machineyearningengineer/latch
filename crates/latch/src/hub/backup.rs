@@ -102,6 +102,12 @@ pub fn create_hub_backup(
     }
 
     let db_path = state_dir.join("state.db");
+    if !db_path.is_file() {
+        return Err(BackupError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("no Hub database found at {}", db_path.display()),
+        )));
+    }
     let store = Store::open(&db_path)?;
     let hub_identity = load_or_create_hub_identity(state_dir, master_key)?;
 

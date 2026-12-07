@@ -117,7 +117,7 @@ pub(super) async fn load_route_auth_header(
     Ok(Some((hdr_name, hdr_val)))
 }
 
-pub(super) fn extract_sse_usage_incremental(
+pub(crate) fn extract_sse_usage_incremental(
     buf: &mut String,
     preset: Option<&ProviderPreset>,
     usage: &mut TokenUsage,

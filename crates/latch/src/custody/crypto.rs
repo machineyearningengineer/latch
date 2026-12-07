@@ -183,6 +183,17 @@ pub fn load_hub_master_key_with_backend(
         });
     }
 
+    let key_file_env = format!("{}_MASTER_KEY_FILE", brand::APP_NAME.to_ascii_uppercase());
+    if let Some(env_path) = std::env::var_os(&key_file_env)
+        && !env_path.is_empty()
+    {
+        let p = PathBuf::from(env_path);
+        return Ok(LoadedMasterKey {
+            key: load_or_create_file_key(&p)?,
+            backend: CustodyBackend::ExplicitKeyFile(p),
+        });
+    }
+
     let env_key_name = format!("{}_MASTER_KEY", brand::APP_NAME.to_ascii_uppercase());
     if let Ok(raw) = std::env::var(&env_key_name) {
         let z = Zeroizing::new(raw);
@@ -262,6 +273,17 @@ pub fn load_or_create_master_key_with_backend(
         return Ok(LoadedMasterKey {
             key: load_or_create_file_key(path)?,
             backend: CustodyBackend::ExplicitKeyFile(path.to_path_buf()),
+        });
+    }
+
+    let key_file_env = format!("{}_MASTER_KEY_FILE", brand::APP_NAME.to_ascii_uppercase());
+    if let Some(env_path) = std::env::var_os(&key_file_env)
+        && !env_path.is_empty()
+    {
+        let p = PathBuf::from(env_path);
+        return Ok(LoadedMasterKey {
+            key: load_or_create_file_key(&p)?,
+            backend: CustodyBackend::ExplicitKeyFile(p),
         });
     }
 

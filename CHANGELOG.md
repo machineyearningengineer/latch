@@ -4,6 +4,30 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-07
+
+### Added
+
+- Ephemeral & cloned VM bootstrapping on the exact same Ed25519 + attenuated `LeaseChain` + DPoP primitive: self-contained portable `latch grant` JSON (`version`, `jti`, `endpoint`, `hub_pk_b64`, `routes`, `ca_cert_pem`), zero-private-key-in-transit `--holder-pk`, `latch up --grant-stdin | --grant-file`, stateless `latch run --grant-file [--holder-key-file] [--shred-grant]` (enforcing `0600`, never via env/argv), and durable SQLite `revoked_jtis` tombstones so per-VM `latch hub revoke <child-jti>` survives Hub restarts.
+
+### Security
+
+- Fail closed on empty route intersections across `[scopes]`, `--profile`, repo manifests, `--route`, and Hub member/workload policies (never widen empty route sets to `RouteScope::All`).
+- Bind `hub_alias` to every minted local lease so leased children cannot pivot between `local` and paired Remote Hubs.
+- Hard-refuse `latch run`, `latch up --restart`, and `latch up --oidc` when `LATCH_LEASE` is set in the environment.
+- Restrict `handle_pair_finish` on Remote Hubs to return only the member's authorized route names.
+
+### Fixed
+
+- Remote Hub proxy now injects `stream_options.include_usage = true` and parses SSE usage frames incrementally so streaming LLM calls settle exact micro-dollar spend.
+- Offline child lease attenuation (`latch grant --save-as` and `latch run --hub <alias>`) now reads `LeaseChain::effective_bounds()` instead of root fields, fixing chained attenuation and `WideningAttempt` errors.
+- `latch revoke <route>` now cuts active HTTP streams/leases immediately while preserving sealed `api-key` secrets; stopped-daemon `latch revoke <lease-id>` now revokes leases in SQLite.
+- `LATCH_MASTER_KEY_FILE` environment variable is now honored by `latch hub serve` and `latch hub backup`.
+- Local `latch gate <id>` pressing `[n] Deny` now submits `DecideGate { approve: false }` immediately instead of exiting without deciding; `latch gate --deny <id>` accepts flags before the ID.
+- Fixed `latch add --web` route-input focus retention, preset-to-custom URL clearing, `--url` override, base64 `=` secret paste detection, pre-write batch validation, and HTTP 200 flush timing.
+- Validated `[scopes]` and `[profiles]` entries on `config.toml` load, validated `--url` and `--preset` in `latch add` while preserving existing route policy fields, allowed `latch trust` from repo subdirectories, and guarded `latch hub backup` against missing DBs.
+- Fixed `Dockerfile` runtime (`alpine:3.21` with `ca-certificates`, `libstdc++`, `libgcc` + build-time `/latch --version` smoke check), fixed `docs/hub/docker-compose.yml` `CMD` healthcheck syntax, normalized `LATCH_VERSION` in `scripts/install.sh`, and consolidated macOS CI builds onto a single `macos-15` job.
+
 ## [0.1.2] - 2026-12-07
 
 ### Added
@@ -33,13 +57,14 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - Local daemon (`latch up`, `--install-agent`) with split operator (`ctl.sock`) and agent (`data.sock`) Unix sockets, `LaunchAgent` (macOS) and `systemd --user` (Linux) autostart, and live lease/spend telemetry in `latch top` and `latch log`.
 - Strict OS Keychain custody (failing loudly on locked/denied macOS Keychain access instead of silently downgrading to plaintext `master.key`), SQLite `key_canary` mismatch detection, hidden-echo TTY secret prompts (`latch add <name>`), and safe targeted `latch add --from-env .env --shred`.
 - Three-layer narrow-only scoping: zero-repo-file `[scopes."<path-or-glob>"]` and `[profiles.<name>]` (`--profile <name>`) in `~/.latch/config.toml`, plus optional git-committed `.config/latch.toml` (preferred) or `latch.toml` with interactive TTY TOFU approval (`latch trust`, `--revoke`) and fail-closed checks on ambiguous or deleted trusted manifests.
-- Local MCP router (`latch mcp list`, `call`, `serve`, `import mcporter`) with `stdio` and Streamable HTTP transports, OAuth 2.1 single-writer refresh, repo `blocked_tools` enforcement, destructive tool gating (`destructiveHint` / `gate_tools`, opt-out via `allow_destructive = true`), and `--compact` mode (`search`, `call`, sandboxed Luau `eval`).
+- Local MCP router (`latch mcp list`, `call`, `serve`, plus top-level `latch import mcporter`) with `stdio` and Streamable HTTP transports, OAuth 2.1 single-writer refresh, repo `blocked_tools` enforcement, destructive tool gating (`destructiveHint` / `gate_tools`, opt-out via `allow_destructive = true`), and `--compact` mode (`search`, `call`, sandboxed Luau `eval`).
 - Zero-secret command runner (`latch run`) with authenticated loopback HTTP/2 proxy (`127.0.0.1:4731`), OAuth2 bearer auth forwarding, per-route `allow_unpriced` enforcement (`402 Payment Required` on unpriced budgeted calls), and exact integer decimal budget caps with ISO 4217 currency tagging.
 - Human approval gates (`latch gate`, `latch approve`, `latch hub gate`) using a unified 4-slot `ActionCard` bound to the canonical request digest.
 - Remote Hub (`latch hub`) with 6-digit SPAKE2+ pairing over TLS 1.3 (`X25519MLKEM768`), offline lease attenuation (`latch grant --save-as <alias>`, automatic `--hub --budget` child attenuation), RFC 9449 DPoP, on-behalf-of intersection, fork-safe CI OIDC (`latch up --oidc --alias <name>`), signed webhook bridge, `1Password` / `Bitwarden` / `SOPS` sync adapters, encrypted DR backups, and `<100 ms` active stream revocation (`latch revoke`).
 - Mechanical workspace gate (`cargo xtask gate`) covering formatting, clippy, tracked-file limits, type boundaries, SQL query plans, cross-boundary E2E tests, and 80,000 kernel property-test cases.
 
-[Unreleased]: https://github.com/machineyearningengineer/latch/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/machineyearningengineer/latch/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/machineyearningengineer/latch/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/machineyearningengineer/latch/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/machineyearningengineer/latch/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/machineyearningengineer/latch/releases/tag/v0.1.0

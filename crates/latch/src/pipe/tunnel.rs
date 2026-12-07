@@ -531,54 +531,20 @@ pub async fn spawn_revocation_watcher(
     Ok(handle)
 }
 
-/// Saves a paired Hub session sealed with the local master wrapping key.
-pub fn save_sealed_hub_session(
-    state_root: &Path,
-    master_key: &MasterKey,
-    session: &PairedHubSession,
-) -> Result<(), TunnelError> {
-    let hubs_dir = state_root.join("hubs");
-    std::fs::create_dir_all(&hubs_dir).map_err(|e| TunnelError::Storage(e.to_string()))?;
-    let raw = Zeroizing::new(
-        serde_json::to_vec(session).map_err(|e| TunnelError::Storage(e.to_string()))?,
-    );
-    let aad = format!("paired-hub-session:{}", session.alias);
-    let sealed = master_key
-        .seal(aad.as_bytes(), &raw)
-        .map_err(|e| TunnelError::Storage(e.to_string()))?;
-    let path = hubs_dir.join(format!("{}.sealed", session.alias));
-    std::fs::write(&path, sealed).map_err(|e| TunnelError::Storage(e.to_string()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+pub use crate::grant_bundle::{load_sealed_hub_session, save_sealed_hub_session};
+
+fn tunnel_err_resp(status: StatusCode, msg: &str) -> Response<crate::pipe::http_proxy::ProxyBody> {
+    use crate::pipe::http_proxy::ProxyBody;
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .body(ProxyBody::full(Bytes::from(
+            serde_json::json!({ "error": msg }).to_string(),
+        )))
+        .unwrap_or_else(|_| Response::new(ProxyBody::full(Bytes::from_static(b"{}"))))
 }
 
-/// Loads a paired Hub session sealed inside `~/.latch/hubs/<alias>.sealed`.
-pub fn load_sealed_hub_session(
-    state_root: &Path,
-    master_key: &MasterKey,
-    alias: &str,
-) -> Result<Option<PairedHubSession>, TunnelError> {
-    let path = state_root.join("hubs").join(format!("{alias}.sealed"));
-    if !path.is_file() {
-        return Ok(None);
-    }
-    let sealed = std::fs::read(&path).map_err(|e| TunnelError::Storage(e.to_string()))?;
-    let aad = format!("paired-hub-session:{alias}");
-    let raw = master_key
-        .unseal(aad.as_bytes(), &sealed)
-        .map_err(|e| TunnelError::Storage(e.to_string()))?;
-    let sess =
-        serde_json::from_slice(raw.as_slice()).map_err(|e| TunnelError::Storage(e.to_string()))?;
-    Ok(Some(sess))
-}
-
-/// Forwards an authorized local proxy request to a paired remote Hub over PQC TLS 1.3 HTTP/2,
-/// attenuating the paired lease chain with any local `--budget` or `--route` narrowing,
-/// signing a fresh RFC 9449 DPoP proof, and aborting mid-stream on local revocation.
+/// Forwards an authorized local proxy request to a paired remote Hub over PQC TLS 1.3 HTTP/2.
 #[allow(clippy::too_many_arguments)]
 pub async fn forward_via_paired_hub(
     state_root: &Path,
@@ -592,25 +558,45 @@ pub async fn forward_via_paired_hub(
     body_bytes: Bytes,
     narrow_routes: &latch_kernel::RouteScope,
     narrow_budget_micros: Option<u64>,
+    revoke_rx: watch::Receiver<bool>,
+) -> Response<crate::pipe::http_proxy::ProxyBody> {
+    let session = match load_sealed_hub_session(state_root, master_key, hub_alias) {
+        Ok(Some(s)) => s,
+        Ok(None) => return tunnel_err_resp(StatusCode::NOT_FOUND, "paired hub not found"),
+        Err(e) => return tunnel_err_resp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    forward_via_hub_session(
+        &session,
+        route,
+        canonical_path,
+        raw_query,
+        method_str,
+        caller_headers,
+        body_bytes,
+        narrow_routes,
+        narrow_budget_micros,
+        revoke_rx,
+    )
+    .await
+}
+
+/// Forwards a local HTTP proxy request using an already-loaded (or stateless ephemeral) [`PairedHubSession`].
+#[allow(clippy::too_many_arguments)]
+pub async fn forward_via_hub_session(
+    session: &PairedHubSession,
+    route: &str,
+    canonical_path: &str,
+    raw_query: Option<&str>,
+    method_str: &str,
+    caller_headers: &HeaderMap,
+    body_bytes: Bytes,
+    narrow_routes: &latch_kernel::RouteScope,
+    narrow_budget_micros: Option<u64>,
     mut revoke_rx: watch::Receiver<bool>,
 ) -> Response<crate::pipe::http_proxy::ProxyBody> {
     use crate::pipe::http_proxy::ProxyBody;
+    let err_resp = tunnel_err_resp;
 
-    let err_resp = |status: StatusCode, msg: &str| {
-        Response::builder()
-            .status(status)
-            .header("content-type", "application/json")
-            .body(ProxyBody::full(Bytes::from(
-                serde_json::json!({ "error": msg }).to_string(),
-            )))
-            .unwrap_or_else(|_| Response::new(ProxyBody::full(Bytes::from_static(b"{}"))))
-    };
-
-    let session = match load_sealed_hub_session(state_root, master_key, hub_alias) {
-        Ok(Some(s)) => s,
-        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "paired hub not found"),
-        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
-    };
     let Ok(seed_vec) = URL_SAFE_NO_PAD.decode(&session.device_seed_b64) else {
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "corrupted hub key");
     };
@@ -634,13 +620,17 @@ pub async fn forward_via_paired_hub(
         }
         let child_key = SigningKey::from_bytes(&child_seed);
         let child_pk = latch_kernel::PublicKeyBytes(child_key.verifying_key().to_bytes());
-        let effective_budget = match (chain.root.budget_micros, narrow_budget_micros) {
+        let Ok((eff_exp, eff_parent_budget, eff_parent_routes, eff_ro)) = chain.effective_bounds()
+        else {
+            return err_resp(StatusCode::FORBIDDEN, "invalid parent lease chain");
+        };
+        let effective_budget = match (eff_parent_budget, narrow_budget_micros) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) => Some(a),
             (None, Some(b)) => Some(b),
             (None, None) => None,
         };
-        let effective_routes = match (&chain.root.routes, narrow_routes) {
+        let effective_routes = match (&eff_parent_routes, narrow_routes) {
             (latch_kernel::RouteScope::All, other) => other.clone(),
             (mine, latch_kernel::RouteScope::All) => mine.clone(),
             (latch_kernel::RouteScope::Only(a), latch_kernel::RouteScope::Only(b)) => {
@@ -652,10 +642,10 @@ pub async fn forward_via_paired_hub(
             latch_kernel::CaveatSpec {
                 jti: latch_kernel::LeaseId(*uuid::Uuid::now_v7().as_bytes()),
                 next_holder_pk: child_pk,
-                expires_at_ms: chain.root.expires_at_ms,
+                expires_at_ms: eff_exp,
                 budget_micros: effective_budget,
                 routes: effective_routes,
-                read_only_only: chain.root.read_only_only,
+                read_only_only: eff_ro,
                 extra_needs: std::collections::BTreeSet::new(),
             },
         ) else {

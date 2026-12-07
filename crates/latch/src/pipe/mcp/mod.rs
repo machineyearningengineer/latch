@@ -614,14 +614,15 @@ impl McpRouter {
         self.stdio_pool.active_keepalive_count().await
     }
 
-    /// Revokes a route immediately: kills pooled stdio child, clears pinned session & stored OAuth secret.
+    /// Revokes a route immediately: kills pooled stdio child, clears pinned session, and clears
+    /// cached OAuth session tokens while preserving operator-sealed `api-key` secrets.
     pub async fn revoke_route(&self, route: &str) -> Result<bool, McpError> {
         let killed = self.stdio_pool.kill_route(route).await;
         let store = Store::open(&self.paths.db_file)?;
         let cleared_session = store.delete_upstream_session(route, "default")?;
         let cleared_secret = match store.get_account(self.owner_id, route)? {
-            Some(acct) => store.delete_secret(acct.id)?,
-            None => false,
+            Some(acct) if acct.kind == "oauth2" => store.delete_secret(acct.id)?,
+            _ => false,
         };
         Ok(killed || cleared_session || cleared_secret)
     }

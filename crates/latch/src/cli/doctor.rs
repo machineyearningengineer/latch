@@ -94,6 +94,23 @@ pub async fn cmd_doctor(args: &[String]) -> ExitCode {
                     println!("  {name}: missing command binary ({cmd})");
                     issues += 1;
                 }
+                if route.kind == "api-key"
+                    && let (Some(s), Some(oid)) = (store.as_ref(), owner_id)
+                {
+                    let has_key = s
+                        .get_account(oid, name)
+                        .ok()
+                        .flatten()
+                        .and_then(|a| s.get_secret(a.id).ok().flatten())
+                        .is_some();
+                    if !has_key {
+                        println!(
+                            "  {name}: API key missing (run: {} add {name} --web)",
+                            brand::APP_NAME
+                        );
+                        issues += 1;
+                    }
+                }
                 if route.kind == "oauth2"
                     && let (Some(s), Some(oid)) = (store.as_ref(), owner_id)
                 {
@@ -138,7 +155,19 @@ pub async fn cmd_doctor(args: &[String]) -> ExitCode {
                             Ok(info) => {
                                 let hv = info.version.as_deref().unwrap_or("0.1.0");
                                 let hp = info.protocol.unwrap_or(1);
-                                let skew = if info.version.as_deref() != Some(cli_ver) {
+                                let min_p = info.min_protocol.unwrap_or(hp);
+                                let max_p = info.max_protocol.unwrap_or(hp);
+                                let proto_ok =
+                                    (min_p..=max_p).contains(&crate::compat::HUB_PROTOCOL_VERSION);
+                                if !proto_ok {
+                                    issues += 1;
+                                }
+                                let skew = if !proto_ok {
+                                    format!(
+                                        "; INCOMPATIBLE protocol (cli v{}, hub supports v{min_p}..=v{max_p})",
+                                        crate::compat::HUB_PROTOCOL_VERSION
+                                    )
+                                } else if info.version.as_deref() != Some(cli_ver) {
                                     format!("; cli v{cli_ver} compatible")
                                 } else {
                                     String::new()

@@ -122,9 +122,13 @@ pub async fn cmd_up_pair(target: &str, args: &[String]) -> ExitCode {
 
 /// Handles `latch up --oidc --hub <url> [--jwt <tok> | --jwt-env <VAR>] [--ca-cert <pem>]`.
 pub async fn cmd_up_oidc(args: &[String]) -> ExitCode {
+    if let Err(err) = ensure_not_inside_lease() {
+        eprintln!("error: {err}");
+        return ExitCode::from(2);
+    }
     let Some(hub_url) = flag_value(args, "--hub") else {
         eprintln!(
-            "usage: {} up --oidc --hub <https://host> [--jwt <token> | --jwt-env <VAR>] [--ca-cert <pem>]",
+            "usage: {} up --oidc --hub <https://host> [--alias <name>] [--jwt <token> | --jwt-env <VAR>] [--ca-cert <pem>] [--json]",
             brand::APP_NAME
         );
         return ExitCode::from(2);
@@ -167,39 +171,54 @@ pub async fn cmd_up_oidc(args: &[String]) -> ExitCode {
 
     match exchange_ci_oidc(&hub_url, &jwt, ca_pem.as_deref()).await {
         Ok(sess) => {
-            if let Ok(paths) = StatePaths::resolve()
-                && paths.ensure_dirs().is_ok()
-                && let Ok(mk) =
-                    load_or_create_master_key(&paths.root, paths.master_key_override.as_deref())
-            {
-                let hub_pk_b64 = sess.hub_pk_b64.clone().unwrap_or_default();
-                let hub_pk_bytes = URL_SAFE_NO_PAD
-                    .decode(&hub_pk_b64)
-                    .ok()
-                    .and_then(|v| <[u8; 32]>::try_from(v).ok())
-                    .unwrap_or([0u8; 32]);
-                let paired = PairedHubSession {
-                    alias: alias.clone(),
-                    endpoint: hub_url.clone(),
-                    hub_pk_b64,
-                    subject: format!("workload:{}", sess.workload),
-                    role: "member".to_owned(),
-                    root_lease_id: sess.root_lease_id.clone(),
-                    lease_chain_b64: sess.lease_chain_b64.clone(),
-                    device_seed_b64: sess.device_seed_b64.clone(),
-                    expires_at_ms: sess.expires_at_ms,
-                    routes: sess.routes.clone(),
-                    ca_cert_pem: ca_pem
-                        .as_deref()
-                        .map(|b| String::from_utf8_lossy(b).into_owned()),
-                };
-                if let Ok(store) = Store::open(&paths.db_file) {
-                    let _ = store.upsert_paired_hub(&alias, &hub_url, hub_pk_bytes, now_unix_ms());
-                }
-                if let Err(e) = save_sealed_hub_session(&paths.root, &mk, &paired) {
-                    eprintln!("error: failed persisting OIDC session: {e}");
+            let paths = match StatePaths::resolve() {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("error: {e}");
                     return ExitCode::from(1);
                 }
+            };
+            if let Err(e) = paths.ensure_dirs() {
+                eprintln!("error: {e}");
+                return ExitCode::from(1);
+            }
+            let mk = match load_or_create_master_key(
+                &paths.root,
+                paths.master_key_override.as_deref(),
+            ) {
+                Ok(k) => k,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            let hub_pk_b64 = sess.hub_pk_b64.clone().unwrap_or_default();
+            let hub_pk_bytes = URL_SAFE_NO_PAD
+                .decode(&hub_pk_b64)
+                .ok()
+                .and_then(|v| <[u8; 32]>::try_from(v).ok())
+                .unwrap_or([0u8; 32]);
+            let paired = PairedHubSession {
+                alias: alias.clone(),
+                endpoint: hub_url.clone(),
+                hub_pk_b64,
+                subject: format!("workload:{}", sess.workload),
+                role: "member".to_owned(),
+                root_lease_id: sess.root_lease_id.clone(),
+                lease_chain_b64: sess.lease_chain_b64.clone(),
+                device_seed_b64: sess.device_seed_b64.clone(),
+                expires_at_ms: sess.expires_at_ms,
+                routes: sess.routes.clone(),
+                ca_cert_pem: ca_pem
+                    .as_deref()
+                    .map(|b| String::from_utf8_lossy(b).into_owned()),
+            };
+            if let Ok(store) = Store::open(&paths.db_file) {
+                let _ = store.upsert_paired_hub(&alias, &hub_url, hub_pk_bytes, now_unix_ms());
+            }
+            if let Err(e) = save_sealed_hub_session(&paths.root, &mk, &paired) {
+                eprintln!("error: failed persisting OIDC session: {e}");
+                return ExitCode::from(1);
             }
 
             if args.iter().any(|a| a == "--json") {
@@ -287,13 +306,34 @@ pub async fn cmd_grant(args: &[String]) -> ExitCode {
         }
     };
 
-    let mut child_seed = Zeroizing::new([0u8; 32]);
-    if let Err(e) = getrandom::fill(&mut *child_seed) {
-        eprintln!("error: rng failed: {e}");
-        return ExitCode::from(1);
+    let holder_pk_arg = flag_value(args, "--holder-pk");
+    let save_as_arg = flag_value(args, "--save-as");
+    if holder_pk_arg.is_some() && save_as_arg.is_some() {
+        eprintln!(
+            "error: --holder-pk cannot be combined with --save-as (private key lives in target VM)"
+        );
+        return ExitCode::from(2);
     }
-    let child_key = SigningKey::from_bytes(&child_seed);
-    let child_pk = PublicKeyBytes(child_key.verifying_key().to_bytes());
+
+    let (child_pk, holder_seed_b64): (PublicKeyBytes, Option<String>) =
+        if let Some(raw_pk) = holder_pk_arg.as_deref() {
+            match crate::grant_bundle::decode_ed25519_32(raw_pk, "--holder-pk") {
+                Ok(pk) => (PublicKeyBytes(pk), None),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            }
+        } else {
+            let mut child_seed = Zeroizing::new([0u8; 32]);
+            if let Err(e) = getrandom::fill(&mut *child_seed) {
+                eprintln!("error: rng failed: {e}");
+                return ExitCode::from(1);
+            }
+            let child_key = SigningKey::from_bytes(&child_seed);
+            let pk = PublicKeyBytes(child_key.verifying_key().to_bytes());
+            (pk, Some(URL_SAFE_NO_PAD.encode(*child_seed)))
+        };
 
     let mut routes = BTreeSet::new();
     let mut i = 0;
@@ -315,8 +355,15 @@ pub async fn cmd_grant(args: &[String]) -> ExitCode {
         }
         i += 1;
     }
+    let (parent_exp, parent_budget, parent_routes, parent_ro) = match chain.effective_bounds() {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("error: invalid parent lease chain: {e}");
+            return ExitCode::from(1);
+        }
+    };
     let route_scope = if routes.is_empty() {
-        chain.root.routes.clone()
+        parent_routes.clone()
     } else {
         RouteScope::Only(routes.clone())
     };
@@ -329,7 +376,7 @@ pub async fn cmd_grant(args: &[String]) -> ExitCode {
                 return ExitCode::from(2);
             }
         },
-        None => chain.root.budget_micros,
+        None => parent_budget,
     };
 
     let ttl_secs = flag_value(args, "--ttl")
@@ -338,13 +385,14 @@ pub async fn cmd_grant(args: &[String]) -> ExitCode {
     let now_u64 = u64::try_from(now_unix_ms()).unwrap_or(0);
     let expires_at_ms = now_u64
         .saturating_add(ttl_secs.saturating_mul(1_000))
-        .min(chain.root.expires_at_ms);
+        .min(parent_exp);
 
-    let read_only_only = args.iter().any(|a| a == "--read-only") || chain.root.read_only_only;
+    let read_only_only = args.iter().any(|a| a == "--read-only") || parent_ro;
+    let child_jti = Uuid::now_v7();
     let attenuated = match chain.attenuate(
         &parent_key,
         CaveatSpec {
-            jti: LeaseId(*Uuid::now_v7().as_bytes()),
+            jti: LeaseId(*child_jti.as_bytes()),
             next_holder_pk: child_pk,
             expires_at_ms,
             budget_micros,
@@ -361,18 +409,16 @@ pub async fn cmd_grant(args: &[String]) -> ExitCode {
     };
 
     let b64 = URL_SAFE_NO_PAD.encode(encode_lease_chain(&attenuated));
-    let child_seed_b64 = URL_SAFE_NO_PAD.encode(*child_seed);
+    let eff_child_routes = attenuated
+        .effective_bounds()
+        .map(|(_, _, rs, _)| rs)
+        .unwrap_or_else(|_| parent_routes.clone());
+    let child_routes: Vec<String> = match eff_child_routes {
+        RouteScope::All => session.routes.clone(),
+        RouteScope::Only(ref set) => set.iter().map(|r| r.as_str().to_owned()).collect(),
+    };
 
-    if let Some(save_alias) = flag_value(args, "--save-as") {
-        let narrowed_routes: Vec<String> = match attenuated.root.routes {
-            RouteScope::All => session.routes.clone(),
-            RouteScope::Only(ref set) => set.iter().map(|r| r.as_str().to_owned()).collect(),
-        };
-        let child_routes = if !routes.is_empty() {
-            routes.iter().map(|r| r.as_str().to_owned()).collect()
-        } else {
-            narrowed_routes
-        };
+    if let Some(save_alias) = save_as_arg {
         let child_session = PairedHubSession {
             alias: save_alias.clone(),
             endpoint: session.endpoint.clone(),
@@ -381,9 +427,9 @@ pub async fn cmd_grant(args: &[String]) -> ExitCode {
             role: session.role.clone(),
             root_lease_id: session.root_lease_id.clone(),
             lease_chain_b64: b64.clone(),
-            device_seed_b64: child_seed_b64.clone(),
+            device_seed_b64: holder_seed_b64.clone().unwrap_or_default(),
             expires_at_ms: i64::try_from(expires_at_ms).unwrap_or(session.expires_at_ms),
-            routes: child_routes,
+            routes: child_routes.clone(),
             ca_cert_pem: session.ca_cert_pem.clone(),
         };
         if let Ok(store) = Store::open(&paths.db_file) {
@@ -400,17 +446,23 @@ pub async fn cmd_grant(args: &[String]) -> ExitCode {
         }
     }
 
+    let grant = crate::grant_bundle::PortableGrant {
+        version: crate::grant_bundle::PORTABLE_GRANT_VERSION,
+        jti: child_jti.to_string(),
+        root_lease_id: session.root_lease_id.clone(),
+        endpoint: session.endpoint.clone(),
+        hub_pk_b64: session.hub_pk_b64.clone(),
+        subject: session.subject.clone(),
+        role: session.role.clone(),
+        lease_chain_b64: b64,
+        holder_seed_b64,
+        expires_at_ms: i64::try_from(expires_at_ms).unwrap_or(session.expires_at_ms),
+        routes: child_routes,
+        ca_cert_pem: session.ca_cert_pem.clone(),
+    };
     println!(
         "{}",
-        serde_json::to_string_pretty(&serde_json::json!({
-            "hub": alias,
-            "lease_chain_b64": b64,
-            "holder_seed_b64": child_seed_b64,
-            "expires_at_ms": expires_at_ms,
-            "read_only": read_only_only,
-            "budget_micros": budget_micros,
-        }))
-        .unwrap_or_else(|_| "{}".to_owned())
+        serde_json::to_string_pretty(&grant).unwrap_or_else(|_| "{}".to_owned())
     );
     ExitCode::SUCCESS
 }
@@ -514,20 +566,26 @@ async fn cmd_hub_pair(args: &[String]) -> ExitCode {
 }
 
 async fn cmd_hub_revoke(args: &[String]) -> ExitCode {
-    let Some(target) = args.first().filter(|a| !a.starts_with("--")) else {
+    let mut target: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--state-dir" {
+            i += 2;
+            continue;
+        }
+        if !args[i].starts_with('-') && target.is_none() {
+            target = Some(args[i].clone());
+        }
+        i += 1;
+    }
+    let Some(target) = target else {
         eprintln!(
             "usage: {} hub revoke <subject|lease-id> [--state-dir <dir>]",
             brand::APP_NAME
         );
         return ExitCode::from(2);
     };
-    cmd_hub_ctl_simple(
-        args,
-        HubCtlRequest::Revoke {
-            target: target.clone(),
-        },
-    )
-    .await
+    cmd_hub_ctl_simple(args, HubCtlRequest::Revoke { target }).await
 }
 
 async fn cmd_hub_ctl_simple(args: &[String], req: HubCtlRequest) -> ExitCode {
@@ -688,7 +746,7 @@ fn load_optional_ca_cert(args: &[String]) -> Result<Option<Vec<u8>>, String> {
 
 pub(crate) fn flag_value(args: &[String], flag: &str) -> Option<String> {
     let pos = args.iter().position(|a| a == flag)?;
-    args.get(pos + 1).cloned()
+    args.get(pos + 1).filter(|v| !v.starts_with('-')).cloned()
 }
 
 async fn wait_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {

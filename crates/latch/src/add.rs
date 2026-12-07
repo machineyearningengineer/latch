@@ -1,7 +1,7 @@
 //! Secret ingestion (`latch add <name>` and `latch add --from-env .env [--shred]`).
 
 use std::collections::HashSet;
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{BufRead, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use latch_kernel::RouteKey;
@@ -25,6 +25,10 @@ pub enum AddError {
     EmptySecret,
     #[error("missing --url or --preset for route '{0}'")]
     MissingEndpoint(String),
+    #[error("unknown preset '{0}'")]
+    UnknownPreset(String),
+    #[error("invalid URL '{0}': {1}")]
+    InvalidUrl(String, String),
     #[error("no matching environment variable for route '{0}' in {1}")]
     MissingEnvVar(String, String),
     #[error("io error: {0}")]
@@ -101,17 +105,29 @@ pub fn add_api_key_route(
 
     paths.ensure_dirs()?;
     let registry = PresetRegistry::load(Some(&paths.root.join("presets")), None);
-    let preset = spec
-        .preset
-        .as_deref()
-        .or(Some(spec.route_key.as_str()))
-        .and_then(|name| registry.provider(name));
+    let preset = if let Some(explicit) = spec.preset.as_deref() {
+        Some(
+            registry
+                .provider(explicit)
+                .ok_or_else(|| AddError::UnknownPreset(explicit.to_owned()))?,
+        )
+    } else {
+        registry.provider(&spec.route_key)
+    };
 
     let url = spec
         .url
         .clone()
         .or_else(|| preset.map(|p| p.base_url.clone()))
         .ok_or_else(|| AddError::MissingEndpoint(spec.route_key.clone()))?;
+    let parsed_url =
+        url::Url::parse(&url).map_err(|e| AddError::InvalidUrl(url.clone(), e.to_string()))?;
+    if !matches!(parsed_url.scheme(), "http" | "https") || parsed_url.host_str().is_none() {
+        return Err(AddError::InvalidUrl(
+            url,
+            "must be an http:// or https:// URL with a host".to_owned(),
+        ));
+    }
 
     let header_name = spec
         .header_name
@@ -124,7 +140,7 @@ pub fn add_api_key_route(
         .or_else(|| preset.map(|p| p.auth_prefix.clone()))
         .unwrap_or_else(|| "Bearer ".to_owned());
 
-    let route_cfg = RouteConfig {
+    let mut route_cfg = RouteConfig {
         kind: "api-key".to_owned(),
         description: preset.map(|p| format!("{} API", p.name)),
         url: Some(url),
@@ -146,6 +162,13 @@ pub fn add_api_key_route(
     let now_ms = now_unix_ms();
 
     let mut cfg = UserConfig::load(&paths.config_file)?;
+    if let Some(existing) = cfg.routes.get(&spec.route_key) {
+        route_cfg.blocked_tools = existing.blocked_tools.clone();
+        route_cfg.gate_tools = existing.gate_tools.clone();
+        route_cfg.allow_destructive = existing.allow_destructive;
+        route_cfg.require_env = existing.require_env.clone();
+        route_cfg.actions = existing.actions.clone();
+    }
     cfg.routes.insert(spec.route_key.clone(), route_cfg.clone());
     if !cfg.defaults.routes.contains(&spec.route_key) {
         cfg.defaults.routes.push(spec.route_key.clone());
@@ -173,6 +196,64 @@ pub fn add_api_key_route(
     let sealed = master_key.seal(&acct.id, &encoded)?;
     let existing_gen = store.get_secret(acct.id)?.map(|s| s.generation);
     store.put_or_cas_secret(acct.id, existing_gen, &sealed, now_ms)?;
+    Ok(())
+}
+
+/// Prompts for an API key on an interactive TTY with terminal echo disabled,
+/// unconditionally restoring echo on drop/error and zeroizing the read buffer.
+pub fn read_hidden_tty_secret(route_name: &str) -> std::io::Result<Zeroizing<String>> {
+    struct EchoGuard {
+        disabled: bool,
+    }
+
+    impl Drop for EchoGuard {
+        fn drop(&mut self) {
+            if self.disabled {
+                let _ = set_tty_echo(true);
+            }
+        }
+    }
+
+    let mut stderr = std::io::stderr();
+    write!(stderr, "API key for {route_name} (input hidden): ")?;
+    stderr.flush()?;
+
+    let disabled = set_tty_echo(false).is_ok();
+    let _guard = EchoGuard { disabled };
+
+    let mut raw = Zeroizing::new(String::new());
+    let mut reader = std::io::BufReader::new(std::io::stdin().lock());
+    reader.read_line(&mut raw)?;
+    drop(_guard);
+
+    let _ = writeln!(stderr);
+    let _ = stderr.flush();
+    Ok(raw)
+}
+
+#[cfg(unix)]
+fn set_tty_echo(enable: bool) -> std::io::Result<()> {
+    let tty = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")?;
+    let flag = if enable { "echo" } else { "-echo" };
+    let status = crate::process::scrubbed_command("stty", Vec::<(&str, &str)>::new())
+        .map_err(std::io::Error::other)?
+        .arg(flag)
+        .stdin(std::process::Stdio::from(tty))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("stty failed to toggle terminal echo"))
+    }
+}
+
+#[cfg(not(unix))]
+fn set_tty_echo(_enable: bool) -> std::io::Result<()> {
     Ok(())
 }
 

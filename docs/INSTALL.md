@@ -45,11 +45,14 @@ npm install -g @machineyearningengineer/latch
 
 ## Container (Remote Hub, multi-arch `linux/amd64` + `linux/arm64`)
 
-Pull the minimal `FROM scratch` image from GitHub Container Registry (see [HUB.md](./HUB.md) for [Docker Compose](./hub/docker-compose.yml), container-cloud requirements, and `systemd` setup):
+Pull the minimal Alpine image from GitHub Container Registry and mount `hub.toml` + a persistent state volume (see [HUB.md](./HUB.md) for [Docker Compose](./hub/docker-compose.yml), container-cloud requirements, and `systemd` setup):
 
 ```sh
 docker pull ghcr.io/machineyearningengineer/latch:latest
-docker run -d --name latch-hub -p 8443:8443 -v latch-state:/var/lib/latch \
+docker run -d --name latch-hub -p 8443:8443 \
+  -e LATCH_MASTER_KEY="$(openssl rand -hex 32)" \
+  -v ./hub.toml:/var/lib/latch/hub.toml:ro \
+  -v latch-state:/var/lib/latch \
   ghcr.io/machineyearningengineer/latch:latest
 ```
 

@@ -156,8 +156,10 @@ impl HubState {
         let hub_owner_id = store.ensure_local_owner(now).map_err(|e| e.to_string())?;
         let _ = sync_config_principals(&store, &cfg, now).map_err(|e| e.to_string())?;
 
-        if let Some(vault) = cfg.external_custody.as_ref() {
-            let _ = sync_external_vault(&mut store, &master_key, hub_owner_id, vault);
+        if let Some(vault) = cfg.external_custody.as_ref()
+            && let Err(e) = sync_external_vault(&mut store, &master_key, hub_owner_id, vault)
+        {
+            eprintln!("warning: external custody sync failed on boot: {e}");
         }
 
         let presets = PresetRegistry::load(Some(&state_dir.join("presets")), None);
@@ -352,6 +354,11 @@ impl HubState {
             {
                 return true;
             }
+            if store.is_jti_revoked(root_lease_id).unwrap_or(false)
+                || (jti != root_lease_id && store.is_jti_revoked(jti).unwrap_or(false))
+            {
+                return true;
+            }
         }
         false
     }
@@ -369,9 +376,12 @@ impl HubState {
             let single = store
                 .revoke_lease_by_id(id, now)
                 .map_err(|e| e.to_string())?;
+            let tombstoned = store
+                .insert_revoked_jti(id, now)
+                .map_err(|e| e.to_string())?;
             self.broadcast_revocations(&[id], now);
             return Ok(format!(
-                "revoked lease {target} ({} row(s))",
+                "revoked lease {target} ({} row(s), durable={tombstoned})",
                 count + usize::from(single)
             ));
         }
@@ -410,7 +420,7 @@ impl HubState {
         let now = now_unix_ms();
         let expires_at_ms = now + ttl_ms;
         let lease_id = *Uuid::now_v7().as_bytes();
-        let route_scope = if allowed_routes.is_empty() || allowed_routes.iter().any(|r| r == "*") {
+        let route_scope = if allowed_routes.iter().any(|r| r == "*") {
             RouteScope::All
         } else {
             let set: BTreeSet<RouteKey> = allowed_routes

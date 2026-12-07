@@ -79,6 +79,11 @@ CREATE INDEX IF NOT EXISTS idx_leases_root ON leases(root_lease_id) WHERE revoke
 CREATE INDEX IF NOT EXISTS idx_leases_obo ON leases(on_behalf_of_id, expires_at_ms) WHERE revoked_at_ms IS NULL;
 CREATE INDEX IF NOT EXISTS idx_leases_exp ON leases(expires_at_ms) WHERE revoked_at_ms IS NULL;
 
+CREATE TABLE IF NOT EXISTS revoked_jtis (
+  jti                BLOB PRIMARY KEY,
+  revoked_at_ms      INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS gates (
   id                 BLOB PRIMARY KEY,
   lease_id           BLOB NOT NULL REFERENCES leases(id),

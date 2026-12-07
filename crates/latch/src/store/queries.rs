@@ -17,6 +17,11 @@ pub struct RegisteredQuery {
 // --- Schema Version Guard ---
 pub const SELECT_MAX_SCHEMA_VERSION: &str = "SELECT MAX(version) FROM schema_meta";
 
+// --- Offline Revoked JTIs ---
+pub const INSERT_REVOKED_JTI: &str =
+    "INSERT OR IGNORE INTO revoked_jtis (jti, revoked_at_ms) VALUES (?1, ?2)";
+pub const SELECT_REVOKED_JTI: &str = "SELECT revoked_at_ms FROM revoked_jtis WHERE jti = ?1";
+
 // --- Master Key Canary ---
 pub const SELECT_KEY_CANARY: &str = "SELECT verifier FROM key_canary WHERE id = 1";
 
@@ -206,6 +211,16 @@ pub const REGISTERED_QUERIES: &[RegisteredQuery] = &[
     RegisteredQuery {
         name: "SELECT_MAX_SCHEMA_VERSION",
         sql: SELECT_MAX_SCHEMA_VERSION,
+        explainable: true,
+    },
+    RegisteredQuery {
+        name: "INSERT_REVOKED_JTI",
+        sql: INSERT_REVOKED_JTI,
+        explainable: false,
+    },
+    RegisteredQuery {
+        name: "SELECT_REVOKED_JTI",
+        sql: SELECT_REVOKED_JTI,
         explainable: true,
     },
     RegisteredQuery {
@@ -686,6 +701,6 @@ mod tests {
 
         conn.execute_batch("ANALYZE;").unwrap();
         let plans = audit_query_plans(&conn).unwrap();
-        assert_eq!(plans.len(), 40);
+        assert_eq!(plans.len(), 41);
     }
 }

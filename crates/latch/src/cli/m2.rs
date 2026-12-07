@@ -1,6 +1,6 @@
 //! M2 CLI handlers: `trust`, `add`, `approve`, and `run`.
 
-use std::io::{BufRead, IsTerminal, Read, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -10,6 +10,7 @@ use zeroize::Zeroizing;
 use crate::action_card::{ActionCard, stderr_supports_color};
 use crate::add::{
     AddApiKeySpec, DotenvScrubOutcome, ImportDotenvSpec, add_api_key_route, import_from_dotenv,
+    read_hidden_tty_secret,
 };
 use crate::config::StatePaths;
 use crate::custody::crypto::load_or_create_master_key_with_backend;
@@ -130,6 +131,16 @@ pub async fn cmd_trust(args: &[String]) -> ExitCode {
             manifest.blocked_tools.join(", ")
         );
     }
+    if let Some(hub) = manifest.hub.as_deref() {
+        let _ = writeln!(stderr, "  hub           {hub}");
+    }
+    if !manifest.require_env.is_empty() {
+        let _ = writeln!(
+            stderr,
+            "  require_env   {}",
+            manifest.require_env.join(", ")
+        );
+    }
     if !manifest.gate_paths.is_empty() {
         let _ = writeln!(stderr, "  gate_paths    {}", manifest.gate_paths.join(", "));
     }
@@ -222,19 +233,35 @@ pub async fn cmd_add(args: &[String]) -> ExitCode {
             "--shred" => shred = true,
             "--url" => {
                 i += 1;
-                url = args.get(i).cloned();
+                let Some(v) = args.get(i).filter(|v| !v.starts_with('-')) else {
+                    eprintln!("error: --url requires an endpoint URL");
+                    return ExitCode::from(2);
+                };
+                url = Some(v.clone());
             }
             "--preset" => {
                 i += 1;
-                preset = args.get(i).cloned();
+                let Some(v) = args.get(i).filter(|v| !v.starts_with('-')) else {
+                    eprintln!("error: --preset requires a preset name");
+                    return ExitCode::from(2);
+                };
+                preset = Some(v.clone());
             }
             "--header" => {
                 i += 1;
-                header_name = args.get(i).cloned();
+                let Some(v) = args.get(i).filter(|v| !v.starts_with('-')) else {
+                    eprintln!("error: --header requires a header name");
+                    return ExitCode::from(2);
+                };
+                header_name = Some(v.clone());
             }
             "--prefix" => {
                 i += 1;
-                header_prefix = args.get(i).cloned();
+                let Some(v) = args.get(i) else {
+                    eprintln!("error: --prefix requires a header prefix");
+                    return ExitCode::from(2);
+                };
+                header_prefix = Some(v.clone());
             }
             "--api-key-stdin" => api_key_stdin = true,
             "--web" => web_mode = true,
@@ -444,7 +471,7 @@ pub async fn cmd_gate(args: &[String]) -> ExitCode {
         eprintln!("error: {err}");
         return ExitCode::from(2);
     }
-    if args.first().is_some_and(|a| !a.starts_with('-')) {
+    if args.iter().any(|a| !a.starts_with('-')) {
         return cmd_approve(args).await;
     }
 
@@ -519,13 +546,16 @@ pub async fn cmd_approve(args: &[String]) -> ExitCode {
         eprintln!("error: {err}");
         return ExitCode::from(2);
     }
-    let Some(raw_id) = args.first() else {
-        eprintln!("usage: {} approve <gate-id> [--deny] [-v]", brand::APP_NAME);
+    let Some(raw_id) = args.iter().find(|a| !a.starts_with('-')) else {
+        eprintln!(
+            "usage: {} approve <gate-id> [--deny] [--yes] [-v]",
+            brand::APP_NAME
+        );
         return ExitCode::from(2);
     };
-    let deny = args[1..].iter().any(|a| a == "--deny");
-    let skip_prompt = args[1..].iter().any(|a| a == "--yes");
-    let verbose = args[1..].iter().any(|a| a == "-v" || a == "--verbose");
+    let mut deny = args.iter().any(|a| a == "--deny");
+    let skip_prompt = args.iter().any(|a| a == "--yes");
+    let verbose = args.iter().any(|a| a == "-v" || a == "--verbose");
 
     let gate_id = match parse_gate_id(raw_id) {
         Ok(id) => id,
@@ -565,9 +595,15 @@ pub async fn cmd_approve(args: &[String]) -> ExitCode {
 
     if !deny && !skip_prompt {
         let presence = LocalUserPresence;
-        if let Err(e) = presence.verify_action_card(&card, Some(&gate.request_digest)) {
-            eprintln!("error: {e}");
-            return ExitCode::from(1);
+        match presence.verify_action_card(&card, Some(&gate.request_digest)) {
+            Ok(()) => {}
+            Err(crate::gate::GateError::Declined) => {
+                deny = true;
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(1);
+            }
         }
     }
 
@@ -622,6 +658,10 @@ pub async fn cmd_approve(args: &[String]) -> ExitCode {
 
 /// Handles `latch run [--budget <usd>] [--route <r>] [--need <env>] [--gate "<M> <path>"] [--allow-unpriced] -- <cmd> ...`.
 pub async fn cmd_run(args: &[String]) -> ExitCode {
+    if let Err(err) = ensure_not_inside_lease() {
+        eprintln!("error: {err}");
+        return ExitCode::from(2);
+    }
     let paths = match StatePaths::resolve() {
         Ok(p) => p,
         Err(e) => {
@@ -701,9 +741,33 @@ pub async fn cmd_run(args: &[String]) -> ExitCode {
                 }
             }
             "--allow-unpriced" => opts.allow_unpriced = true,
-            other => {
+            "--grant-file" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    opts.grant_file = Some(PathBuf::from(p));
+                } else {
+                    eprintln!("error: --grant-file requires a 0600 file path");
+                    return ExitCode::from(2);
+                }
+            }
+            "--holder-key-file" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    opts.holder_key_file = Some(PathBuf::from(p));
+                } else {
+                    eprintln!("error: --holder-key-file requires a 0600 file path");
+                    return ExitCode::from(2);
+                }
+            }
+            "--shred-grant" => opts.shred_grant = true,
+            other if other.starts_with('-') => {
+                eprintln!(
+                    "error: unknown flag '{other}' (put '--' before the command if passing flags to the child)"
+                );
+                return ExitCode::from(2);
+            }
+            _ => {
                 opts.command = args[i..].to_vec();
-                let _ = other;
                 break;
             }
         }
@@ -717,62 +781,4 @@ pub async fn cmd_run(args: &[String]) -> ExitCode {
             ExitCode::from(1)
         }
     }
-}
-
-/// Prompts for an API key on an interactive TTY with terminal echo disabled,
-/// unconditionally restoring echo on drop/error and zeroizing the read buffer.
-fn read_hidden_tty_secret(route_name: &str) -> std::io::Result<Zeroizing<String>> {
-    struct EchoGuard {
-        disabled: bool,
-    }
-
-    impl Drop for EchoGuard {
-        fn drop(&mut self) {
-            if self.disabled {
-                let _ = set_tty_echo(true);
-            }
-        }
-    }
-
-    let mut stderr = std::io::stderr();
-    write!(stderr, "API key for {route_name} (input hidden): ")?;
-    stderr.flush()?;
-
-    let disabled = set_tty_echo(false).is_ok();
-    let _guard = EchoGuard { disabled };
-
-    let mut raw = Zeroizing::new(String::new());
-    let mut reader = std::io::BufReader::new(std::io::stdin().lock());
-    reader.read_line(&mut raw)?;
-    drop(_guard);
-
-    let _ = writeln!(stderr);
-    let _ = stderr.flush();
-    Ok(raw)
-}
-
-#[cfg(unix)]
-fn set_tty_echo(enable: bool) -> std::io::Result<()> {
-    let tty = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/tty")?;
-    let flag = if enable { "echo" } else { "-echo" };
-    let status = crate::process::scrubbed_command("stty", Vec::<(&str, &str)>::new())
-        .map_err(std::io::Error::other)?
-        .arg(flag)
-        .stdin(std::process::Stdio::from(tty))
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(std::io::Error::other("stty failed to toggle terminal echo"))
-    }
-}
-
-#[cfg(not(unix))]
-fn set_tty_echo(_enable: bool) -> std::io::Result<()> {
-    Ok(())
 }

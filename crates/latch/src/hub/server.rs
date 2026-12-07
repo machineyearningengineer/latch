@@ -544,15 +544,22 @@ async fn handle_pair_finish(req: Request<Incoming>, state: &HubState) -> Respons
         read_only,
         DEFAULT_PAIRED_LEASE_TTL_MS,
     ) {
-        Ok((chain, lease_chain_b64, expires_at_ms)) => json_ok(&serde_json::json!({
-            "subject": subject,
-            "role": role.as_str(),
-            "hub_pk_b64": state.hub_pk_b64(),
-            "root_lease_id": Uuid::from_bytes(chain.root.root_lease_id.0).to_string(),
-            "lease_chain_b64": lease_chain_b64,
-            "expires_at_ms": expires_at_ms,
-            "routes": cfg.routes.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(),
-        })),
+        Ok((chain, lease_chain_b64, expires_at_ms)) => {
+            let member_routes: Vec<&str> = if routes.iter().any(|r| r == "*") {
+                cfg.routes.iter().map(|r| r.key.as_str()).collect()
+            } else {
+                routes.iter().map(String::as_str).collect()
+            };
+            json_ok(&serde_json::json!({
+                "subject": subject,
+                "role": role.as_str(),
+                "hub_pk_b64": state.hub_pk_b64(),
+                "root_lease_id": Uuid::from_bytes(chain.root.root_lease_id.0).to_string(),
+                "lease_chain_b64": lease_chain_b64,
+                "expires_at_ms": expires_at_ms,
+                "routes": member_routes,
+            }))
+        }
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
     }
 }

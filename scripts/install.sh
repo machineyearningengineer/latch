@@ -32,7 +32,11 @@ esac
 if [ "$VERSION" = "latest" ]; then
   BASE_URL="https://github.com/$REPO/releases/latest/download"
 else
-  BASE_URL="https://github.com/$REPO/releases/download/$VERSION"
+  case "$VERSION" in
+    v*) TAG="$VERSION" ;;
+    *)  TAG="v$VERSION" ;;
+  esac
+  BASE_URL="https://github.com/$REPO/releases/download/$TAG"
 fi
 
 ARCHIVE="latch-${TARGET}.tar.gz"

@@ -32,6 +32,8 @@ const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(300);
 #[derive(Debug, Clone)]
 pub struct MintLeaseRequest {
     pub routes: Vec<RouteKey>,
+    pub hub_alias: Option<String>,
+    pub ephemeral_hub_session: Option<crate::pipe::tunnel::PairedHubSession>,
     pub policy: Policy,
     pub budget_micros: Option<u64>,
     pub ttl_ms: u64,
@@ -53,6 +55,8 @@ pub struct MintedLease {
 pub(super) struct ActiveLease {
     pub(super) lease_id: [u8; 16],
     pub(super) root_lease_id: [u8; 16],
+    pub(super) hub_alias: String,
+    pub(super) ephemeral_hub_session: Option<crate::pipe::tunnel::PairedHubSession>,
     pub(super) verified: VerifiedLease,
     pub(super) policy: Policy,
     pub(super) repo_scope_id: Option<Vec<u8>>,
@@ -116,11 +120,7 @@ impl HttpProxyState {
 
         let lease_id = *uuid::Uuid::now_v7().as_bytes();
         let pk = PublicKeyBytes(self.root_key.verifying_key().to_bytes());
-        let route_scope = if req.routes.is_empty() {
-            RouteScope::All
-        } else {
-            RouteScope::Only(req.routes.into_iter().collect())
-        };
+        let route_scope = RouteScope::Only(req.routes.into_iter().collect());
 
         let root = RootGrant::mint(
             &self.root_key,
@@ -166,6 +166,8 @@ impl HttpProxyState {
         let active = ActiveLease {
             lease_id,
             root_lease_id: lease_id,
+            hub_alias: req.hub_alias.unwrap_or_else(|| "local".to_owned()),
+            ephemeral_hub_session: req.ephemeral_hub_session,
             verified,
             policy: req.policy,
             repo_scope_id: req.repo_scope_id,
@@ -247,6 +249,33 @@ impl HttpProxyState {
             revoked = true;
         }
         revoked
+    }
+
+    /// Revokes every active lease whose route scope includes `route` (<100 ms stream kill).
+    pub fn revoke_leases_for_route(&self, route: &str) -> usize {
+        let Ok(rk) = RouteKey::parse(route) else {
+            return 0;
+        };
+        let matching_ids: Vec<[u8; 16]> = {
+            let map = self
+                .leases_by_token
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.values()
+                .filter(|lease| match lease.verified.routes() {
+                    RouteScope::All => true,
+                    RouteScope::Only(set) => set.contains(&rk),
+                })
+                .map(|lease| lease.lease_id)
+                .collect()
+        };
+        let mut count = 0usize;
+        for id in matching_ids {
+            if self.revoke_lease(id) {
+                count += 1;
+            }
+        }
+        count
     }
 
     pub(super) fn lookup_lease(&self, token: &str) -> Option<ActiveLease> {

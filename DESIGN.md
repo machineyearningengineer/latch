@@ -1,6 +1,6 @@
 # Design Language
 
-Core `latch` is a terminal CLI and daemon in the lineage of `uv`, `tailscale`, `gh`, `jj`, and `stripe`. It never renders a full-screen TUI or hardcoded dotfiles theme. Native surfaces (ephemeral Touch ID step-up sheet and menu-bar status icon) share the same tokens and grammar.
+Core `latch` is a terminal CLI and daemon in the lineage of `uv`, `tailscale`, `gh`, `jj`, and `stripe`. It never renders a full-screen TUI or hardcoded dotfiles theme. Planned optional native surfaces (Touch ID step-up sheet and menu-bar status icon) and the one-shot `latch add --web` intake card share the same tokens and grammar.
 
 ## 1. Dark-Cockpit Rules
 
@@ -38,7 +38,7 @@ Verified door shell paths (`viewBox="0 0 64 64"`):
 
 ## 4. Unified 4-Slot `ActionCard`
 
-Every gate prompt (`latch gate`, `latch approve`, `latch log`, and the native Touch ID sheet) renders from one `ActionCard` bound to the canonical `request_digest`:
+Every gate prompt (`latch gate`, `latch approve`, `latch hub gate`, and future native step-up sheets) renders from one `ActionCard` bound to the canonical `request_digest`:
 
 | Slot | Role | Example |
 |---|---|---|

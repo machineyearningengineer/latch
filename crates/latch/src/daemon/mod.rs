@@ -290,12 +290,13 @@ async fn handle_ctl_conn(
                     },
                 }
             } else {
+                let cut_leases = http_state.revoke_leases_for_route(&target);
                 match router.revoke_route(&target).await {
                     Ok(changed) => CtlResponse::Ok {
-                        message: if changed {
-                            format!("revoked '{target}'")
+                        message: if cut_leases > 0 || changed {
+                            format!("revoked '{target}' ({cut_leases} active lease(s) cut)")
                         } else {
-                            format!("no active session or token for '{target}'")
+                            format!("no active lease or session for '{target}'")
                         },
                     },
                     Err(e) => CtlResponse::Error {
@@ -307,6 +308,7 @@ async fn handle_ctl_conn(
         }
         Ok(CtlRequest::MintLease {
             routes,
+            hub_alias,
             budget_micros,
             ttl_ms,
             needs,
@@ -332,6 +334,8 @@ async fn handle_ctl_conn(
                 )?;
                 let minted = http_state.mint_lease(MintLeaseRequest {
                     routes: rks,
+                    hub_alias,
+                    ephemeral_hub_session: None,
                     policy,
                     budget_micros,
                     ttl_ms,

@@ -337,7 +337,7 @@ impl HubConfig {
         let mut rules = Vec::new();
         let root_path = CanonicalPath::parse("/").unwrap_or_else(|_| unreachable_root());
         let filter_set: BTreeSet<&str> = allowed_routes.iter().map(String::as_str).collect();
-        let allow_all_routes = filter_set.is_empty() || filter_set.contains("*");
+        let allow_all_routes = filter_set.contains("*");
 
         let mut blocked_tools = BTreeSet::new();
         for route in &self.routes {

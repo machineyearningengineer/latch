@@ -1,6 +1,6 @@
 //! Authenticated loopback HTTP/2 reverse proxy (`127.0.0.1:4731`) with `<100 ms` stream abort.
 
-mod helpers;
+pub(crate) mod helpers;
 mod leases;
 
 pub use helpers::ProxyBody;
@@ -261,6 +261,30 @@ async fn handle_request(req: Request<Incoming>, state: Arc<HttpProxyState>) -> R
             return error_response(StatusCode::FORBIDDEN, &e.to_string());
         }
     };
+
+    if hub_alias != active_lease.hub_alias {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "lease is not authorized for this hub target",
+        );
+    }
+
+    if let Some(sess) = active_lease.ephemeral_hub_session.as_ref() {
+        let eff_budget = hop.effective_budget_micros();
+        return crate::pipe::tunnel::forward_via_hub_session(
+            sess,
+            route_key.as_str(),
+            canonical_path.as_str(),
+            raw_query.as_deref(),
+            method.as_str(),
+            &caller_headers,
+            body_bytes.clone(),
+            active_lease.verified.routes(),
+            eff_budget,
+            active_lease.revoke_rx.clone(),
+        )
+        .await;
+    }
 
     if hub_alias != "local" {
         let eff_budget = hop.effective_budget_micros();

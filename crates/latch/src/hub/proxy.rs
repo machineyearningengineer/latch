@@ -337,7 +337,9 @@ pub async fn handle_hub_upstream_proxy(
     };
 
     // Reserve hierarchical `min()` budget across route + principal + lease.
-    let parsed_body = serde_json::from_slice::<Value>(&body_bytes).ok();
+    let preset = state.presets.provider(route_key.as_str()).cloned();
+    let mut forward_body = body_bytes.clone();
+    let mut parsed_body = serde_json::from_slice::<Value>(&forward_body).ok();
     let model_name = parsed_body
         .as_ref()
         .and_then(|v| v.get("model").and_then(Value::as_str).map(str::to_owned));
@@ -346,6 +348,23 @@ pub async fn handle_hub_upstream_proxy(
             .or_else(|| v.get("max_tokens"))
             .and_then(Value::as_u64)
     });
+    if preset
+        .as_ref()
+        .is_some_and(|p| p.inject_stream_include_usage)
+        && let Some(ref mut val) = parsed_body
+        && val.get("stream").and_then(Value::as_bool) == Some(true)
+        && let Some(obj) = val.as_object_mut()
+    {
+        let opts = obj
+            .entry("stream_options")
+            .or_insert_with(|| serde_json::json!({}));
+        if let Some(opts_obj) = opts.as_object_mut() {
+            opts_obj.insert("include_usage".to_owned(), Value::Bool(true));
+        }
+        if let Ok(rewritten) = serde_json::to_vec(val) {
+            forward_body = Bytes::from(rewritten);
+        }
+    }
     let reservation: Option<BudgetReservation> = {
         let mut scopes = Vec::new();
         if let Some(cap) = hop.effective_budget_micros() {
@@ -489,8 +508,8 @@ pub async fn handle_hub_upstream_proxy(
     if let Some((hdr_name, hdr_val)) = injected_auth {
         builder = builder.header(hdr_name, hdr_val);
     }
-    if !body_bytes.is_empty() {
-        builder = builder.body(body_bytes.clone());
+    if !forward_body.is_empty() {
+        builder = builder.body(forward_body.clone());
     }
 
     let root_id = caller.lease.root_lease_id().0;
@@ -518,6 +537,11 @@ pub async fn handle_hub_upstream_proxy(
     };
 
     let status = upstream_resp.status();
+    let is_sse = upstream_resp
+        .headers()
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.contains("text/event-stream"));
     let mut resp_builder = Response::builder().status(status);
     for (k, v) in upstream_resp.headers() {
         if *k == SET_COOKIE
@@ -541,6 +565,8 @@ pub async fn handle_hub_upstream_proxy(
     let is_err = !status.is_success();
 
     tokio::spawn(async move {
+        let mut usage = TokenUsage::default();
+        let mut sse_buf = String::new();
         let mut json_buf = Vec::new();
         let mut aborted = false;
 
@@ -554,7 +580,16 @@ pub async fn handle_hub_upstream_proxy(
             };
             match next_chunk {
                 Ok(Some(chunk)) => {
-                    if json_buf.len() + chunk.len() <= 2 * 1024 * 1024 {
+                    if is_sse {
+                        if let Ok(s) = std::str::from_utf8(&chunk) {
+                            sse_buf.push_str(s);
+                            crate::pipe::http_proxy::helpers::extract_sse_usage_incremental(
+                                &mut sse_buf,
+                                preset.as_ref(),
+                                &mut usage,
+                            );
+                        }
+                    } else if json_buf.len() + chunk.len() <= 2 * 1024 * 1024 {
                         json_buf.extend_from_slice(&chunk);
                     }
                     if tx.send(Ok(Frame::data(chunk))).await.is_err() {
@@ -578,14 +613,14 @@ pub async fn handle_hub_upstream_proxy(
                 .await;
         }
 
-        let usage = if !aborted && !json_buf.is_empty() {
-            serde_json::from_slice::<Value>(&json_buf)
+        if !aborted && !is_sse && !json_buf.is_empty() {
+            usage = serde_json::from_slice::<Value>(&json_buf)
                 .ok()
-                .map(|v| extract_usage(state_bg.presets.provider(&route_bg), &v))
-                .unwrap_or_default()
-        } else {
-            TokenUsage::default()
-        };
+                .map(|v| extract_usage(preset.as_ref(), &v))
+                .unwrap_or_default();
+        } else if aborted {
+            usage = TokenUsage::default();
+        }
         let actual_cost = model_name
             .as_deref()
             .and_then(|m| state_bg.presets.calculate_cost_micros(m, usage))

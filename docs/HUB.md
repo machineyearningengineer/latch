@@ -37,7 +37,7 @@ budget_micros = 5_000_000 # $5.00 route cap
 
 ## 2. Deploy the Hub
 
-Pick whichever fits your host — all three run the exact same binary and persist state in `/var/lib/latch`.
+Pick whichever fits your host: all three run the exact same binary and persist state in `/var/lib/latch`.
 
 ### Option A: Docker Compose (VPS, Coolify, Dokploy, or any Docker host)
 
@@ -57,7 +57,7 @@ docker exec latch-hub /latch hub status --state-dir /var/lib/latch
 
 ### Option B: Any container cloud (Railway, Fly.io, DigitalOcean, Kubernetes, etc.)
 
-`latch hub` is a single `FROM scratch` binary (~15–30 MB RAM) and runs on any container host that provides four primitives:
+`latch hub` ships as a minimal Alpine image (~15-30 MB RAM at idle) and runs on any container host that provides four primitives:
 
 - **Image:** `ghcr.io/machineyearningengineer/latch:latest`
 - **Persistent volume:** mounted at `/var/lib/latch` (holds SQLite state + `hub.toml`)
@@ -69,25 +69,25 @@ docker exec latch-hub /latch hub status --state-dir /var/lib/latch
 Install `latch` via [INSTALL.md](./INSTALL.md), initialize `/var/lib/latch/hub.toml`, and write a hardened unit file:
 
 ```sh
-latch hub install-service \
+sudo latch hub install-service \
   --state-dir /var/lib/latch \
   --config /var/lib/latch/hub.toml \
   --out /etc/systemd/system/latch-hub.service
 sudo systemctl daemon-reload && sudo systemctl enable --now latch-hub
 ```
 
-Master-key custody on headless Linux resolves in order: `LATCH_MASTER_KEY_FILE` (`--master-key-file`), `LATCH_MASTER_KEY` (hex env var, zeroized on read), or `age`-encrypted key (`LATCH_MASTER_KEY_AGE_FILE` + `LATCH_AGE_IDENTITY`).
+Master-key custody on headless Linux resolves in order: `--master-key-file` / `LATCH_MASTER_KEY_FILE`, `LATCH_MASTER_KEY` (hex env var, zeroized on read), `systemd-creds` (`$CREDENTIALS_DIRECTORY/latch-master-key`), or `age`-encrypted key (`LATCH_MASTER_KEY_AGE_FILE` + `LATCH_AGE_IDENTITY`).
 
 ## 3. Pair laptops, CI, and scoped sub-leases
 
-**Pair a developer laptop (6-digit SPAKE2+, 120 s TTL):**
+**Pair a developer laptop (6-digit SPAKE2+, 300 s TTL):**
 
 ```sh
 # On the Hub (or via docker exec latch-hub /latch ...):
 latch hub pair --subject bob --role member --state-dir /var/lib/latch
-# -> code=849-201  ttl=120s
+# -> code=849-201  ttl=300s
 
-# On Bob's laptop (pass --ca-cert hub-cert.pem if using the Hub's self-signed cert):
+# On Bob's laptop (pass --ca-cert hub-tls.crt if using the Hub's self-signed cert):
 latch up 849-201@hub.example.com:8443 --alias team
 latch doctor --hubs
 ```
@@ -111,7 +111,28 @@ latch up --oidc --hub https://hub.example.com:8443 --jwt-env LATCH_OIDC_TOKEN --
 latch run --hub ci --route openai --budget 0.50 -- ./scripts/ci-check.sh
 ```
 
+**Ephemeral & cloned VMs (Heaven, Boat, Docker, sandboxes):**
+
+Every machine (laptop, long-lived VPS, CI runner, or 5-minute cloned VM) uses the exact same primitive: an Ed25519 keypair + signed attenuated `LeaseChain` + RFC 9449 DPoP against `latch hub`. Only TTL/budget and issuance differ.
+
+Keep base VM snapshots 100% secret-free, then inject a scoped offline grant over `stdin` or a `0600` tmpfs file (never via env vars or argv):
+
+```sh
+# 1. Zero-private-key-in-transit: bind to an Ed25519 pubkey generated inside the VM
+latch grant --hub team --route openai --budget 0.50 --ttl 1800 --holder-pk "$VM_ED25519_PUB_B64" > /tmp/grant.json
+
+# 2. Stateless inside the VM (enforces 0600, shreds file on read, zero disk vault):
+latch run --grant-file /run/secrets/grant.json --holder-key-file /run/secrets/vm.key --shred-grant -- claude
+
+# Or 1-pipe SSH bootstrap (mints an ephemeral holder key and seals into the VM's local store):
+latch grant --hub team --route openai --budget 0.50 --ttl 1800 | ssh vm 'latch up --grant-stdin --alias team'
+```
+
+Revocation works at three granularities (`latch hub revoke <target>`): a single VM's `<child-jti>` (durable across Hub restarts; leaves parent & sibling VMs running), a `<root-lease-id>`, or a `<subject>`. Honest threat boundary: running `latch run` inside a guest VM bounds even guest `root` to that single child lease's budget/TTL (never upstream keys, OAuth tokens, or other VMs); running `latch` on the host/broker sidecar isolates even that child lease from guest `root`.
+
 ## 4. Day-2 operations
+
+Pass `--state-dir /var/lib/latch` (or export `LATCH_HUB_DIR=/var/lib/latch`) when administering a non-default Hub directory:
 
 | Task | Command |
 |---|---|

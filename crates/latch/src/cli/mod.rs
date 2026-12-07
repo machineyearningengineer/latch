@@ -76,8 +76,15 @@ async fn cmd_up(args: &[String]) -> ExitCode {
     if args.iter().any(|a| a == "--oidc") {
         return cmd_up_oidc(args).await;
     }
-    if let Some(target) = args.first().filter(|a| a.contains('@')) {
-        return cmd_up_pair(target, &args[1..]).await;
+    if args
+        .iter()
+        .any(|a| a == "--grant-stdin" || a == "--grant-file")
+    {
+        return crate::cli::hub_ops::cmd_up_grant(args).await;
+    }
+    if let Some(target) = args.iter().find(|a| !a.starts_with('-') && a.contains('@')) {
+        let rest: Vec<String> = args.iter().filter(|a| *a != target).cloned().collect();
+        return cmd_up_pair(target, &rest).await;
     }
 
     let paths = match StatePaths::resolve() {
@@ -194,12 +201,18 @@ async fn cmd_up(args: &[String]) -> ExitCode {
     }
 
     let restart = args.iter().any(|a| a == "--restart");
-    if restart && is_daemon_alive(&paths.data_sock).await {
-        let _ = send_ctl(&paths.ctl_sock, &CtlRequest::Shutdown).await;
-        for _ in 0..40 {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            if !is_daemon_alive(&paths.data_sock).await {
-                break;
+    if restart {
+        if let Err(err) = ensure_not_inside_lease() {
+            eprintln!("error: {err}");
+            return ExitCode::from(2);
+        }
+        if is_daemon_alive(&paths.data_sock).await {
+            let _ = send_ctl(&paths.ctl_sock, &CtlRequest::Shutdown).await;
+            for _ in 0..40 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if !is_daemon_alive(&paths.data_sock).await {
+                    break;
+                }
             }
         }
     }
@@ -446,21 +459,42 @@ async fn cmd_login(args: &[String]) -> ExitCode {
 }
 
 async fn cmd_logs(args: &[String]) -> ExitCode {
-    let Some(route) = args.first() else {
+    let mut route: Option<String> = None;
+    let mut limit = 50usize;
+    let mut stderr_only = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--stderr" => stderr_only = true,
+            "--limit" => {
+                i += 1;
+                if let Some(raw) = args.get(i)
+                    && let Ok(parsed) = raw.parse::<usize>()
+                {
+                    limit = parsed;
+                } else {
+                    eprintln!("error: --limit requires a positive integer");
+                    return ExitCode::from(2);
+                }
+            }
+            other if !other.starts_with('-') && route.is_none() => {
+                route = Some(other.to_owned());
+            }
+            other => {
+                eprintln!("error: unexpected argument '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+    let Some(route) = route else {
         eprintln!(
             "usage: {} log <route> [--limit N] [--stderr]",
             brand::APP_NAME
         );
         return ExitCode::from(2);
     };
-    let mut limit = 50usize;
-    if let Some(pos) = args.iter().position(|a| a == "--limit")
-        && let Some(raw) = args.get(pos + 1)
-        && let Ok(parsed) = raw.parse::<usize>()
-    {
-        limit = parsed;
-    }
-    let stderr_only = args.iter().any(|a| a == "--stderr");
+    let route = &route;
 
     let paths = match StatePaths::resolve() {
         Ok(p) => p,
@@ -607,7 +641,7 @@ async fn cmd_revoke(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     }
     let Some(target) = args.first() else {
-        eprintln!("usage: {} revoke <route>", brand::APP_NAME);
+        eprintln!("usage: {} revoke <route|lease-id>", brand::APP_NAME);
         return ExitCode::from(2);
     };
     let paths = match StatePaths::resolve() {
@@ -645,12 +679,24 @@ async fn cmd_revoke(args: &[String]) -> ExitCode {
 
     match Store::open(&paths.db_file) {
         Ok(store) => {
+            if let Ok(lease_uuid) = uuid::Uuid::parse_str(target.trim()) {
+                let n = store
+                    .revoke_lease_by_root(*lease_uuid.as_bytes(), now_unix_ms())
+                    .unwrap_or(0);
+                if n > 0 {
+                    println!("revoked lease '{target}'");
+                } else {
+                    println!("lease '{target}' not active");
+                }
+                return ExitCode::SUCCESS;
+            }
             let owner = store.ensure_local_owner(now_unix_ms()).ok();
             let s = store
                 .delete_upstream_session(target, "default")
                 .unwrap_or(false);
             let k = owner
                 .and_then(|o| store.get_account(o, target).ok().flatten())
+                .filter(|a| a.kind == "oauth2")
                 .and_then(|a| store.delete_secret(a.id).ok())
                 .unwrap_or(false);
             if s || k {
@@ -687,8 +733,8 @@ fn print_usage() {
            {app} log <route> [--limit N] [--stderr]\n  \
            {app} import mcporter [path]\n\n\
          Remote Hub:\n  \
-           {app} up <code>@<host> [--alias <name>] | --oidc --hub <url> [--alias <name>]\n  \
-           {app} grant --hub <alias> [--route <r>] [--budget <amount>] [--read-only] [--save-as <alias>]\n  \
+           {app} up <code>@<host> | --oidc --hub <url> | --grant-stdin | --grant-file <path>\n  \
+           {app} grant --hub <alias> [--route <r>] [--budget <amount>] [--read-only] [--holder-pk <pk> | --save-as <alias>]\n  \
            {app} hub <init|serve|pair|gate|status|reload|revoke|sync-vault|backup|restore|install-service|stop>",
         env!("CARGO_PKG_VERSION")
     );

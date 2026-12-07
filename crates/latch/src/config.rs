@@ -28,6 +28,8 @@ pub enum ConfigError {
     TomlWrite(#[from] toml::ser::Error),
     #[error("invalid route key '{0}': {1}")]
     InvalidRouteKey(String, String),
+    #[error("invalid scope/profile '{0}': {1}")]
+    InvalidScope(String, String),
     #[error("{0}")]
     UnsupportedVersion(String),
 }
@@ -278,6 +280,16 @@ impl UserConfig {
         for key in cfg.routes.keys() {
             RouteKey::parse(key)
                 .map_err(|e| ConfigError::InvalidRouteKey(key.clone(), e.to_string()))?;
+        }
+        for (pat, scope) in &cfg.scopes {
+            scope
+                .validate()
+                .map_err(|e| ConfigError::InvalidScope(format!("scopes.{pat}"), e.to_string()))?;
+        }
+        for (name, profile) in &cfg.profiles {
+            profile.validate().map_err(|e| {
+                ConfigError::InvalidScope(format!("profiles.{name}"), e.to_string())
+            })?;
         }
         Ok(cfg)
     }

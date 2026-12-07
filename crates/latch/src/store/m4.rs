@@ -382,6 +382,25 @@ impl Store {
         let affected = self.conn.execute(queries::DELETE_PAIRED_HUB, [alias])?;
         Ok(affected > 0)
     }
+
+    /// Persists a revoked offline/child `jti` tombstone so revocations survive Hub restarts.
+    pub fn insert_revoked_jti(&self, jti: [u8; 16], now_ms: i64) -> Result<bool, StoreError> {
+        let affected = self
+            .conn
+            .execute(queries::INSERT_REVOKED_JTI, params![jti.as_slice(), now_ms])?;
+        Ok(affected > 0)
+    }
+
+    /// Returns `true` if `jti` was durably tombstoned in `revoked_jtis`.
+    pub fn is_jti_revoked(&self, jti: [u8; 16]) -> Result<bool, StoreError> {
+        let found: Option<i64> = self
+            .conn
+            .query_row(queries::SELECT_REVOKED_JTI, [jti.as_slice()], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        Ok(found.is_some())
+    }
 }
 
 fn map_principal_row(

@@ -44,6 +44,8 @@ pub enum CtlRequest {
     },
     MintLease {
         routes: Vec<String>,
+        #[serde(default)]
+        hub_alias: Option<String>,
         budget_micros: Option<u64>,
         ttl_ms: u64,
         needs: Vec<String>,

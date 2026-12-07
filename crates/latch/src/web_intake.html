@@ -572,7 +572,7 @@ function isKeyValueBlob(text) {
   if (!text) return false;
   const lines = text.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
   if (lines.length === 0) return false;
-  const kvCount = lines.filter((l) => /^(export\s+)?[A-Z][A-Z0-9_]{2,}\s*=/.test(l)).length;
+  const kvCount = lines.filter((l) => /^(export\s+)?[A-Z][A-Z0-9_]{2,}\s*=\s*\S+/.test(l)).length;
   return kvCount >= 1 && (lines.length > 1 || kvCount === lines.length);
 }
 
@@ -627,14 +627,56 @@ function renderRows() {
     rIn.placeholder = "route";
     rIn.value = row.route;
     rIn.oninput = (e) => {
+      const prev = row.route;
       const next = e.target.value.trim().toLowerCase();
-      const wasCustom = needsCustomUrl(row);
       row.route = next;
-      if (CATALOG[next]) row.url = CATALOG[next].url;
-      updateSealButton();
-      if (wasCustom !== needsCustomUrl(row)) {
-        renderRows();
+      if (CATALOG[next]) {
+        row.url = CATALOG[next].url;
+      } else if (CATALOG[prev] && row.url === CATALOG[prev].url) {
+        row.url = "";
       }
+      // Update inline UI in place so typing never steals focus/caret.
+      const prevExt = routeSeg.querySelector(".key-ext");
+      const nextMeta = CATALOG[next];
+      if (nextMeta && nextMeta.keyUrl) {
+        if (prevExt) {
+          prevExt.href = nextMeta.keyUrl;
+          prevExt.title = `Open ${next} API keys`;
+        } else {
+          const a = document.createElement("a");
+          a.className = "key-ext";
+          a.href = nextMeta.keyUrl;
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+          a.title = `Open ${next} API keys`;
+          a.innerHTML = EXT_ICO;
+          routeSeg.appendChild(a);
+        }
+      } else if (prevExt) {
+        prevExt.remove();
+      }
+      sIn.placeholder = (nextMeta && nextMeta.placeholder) || "paste secret or .env";
+      const existingUrl = entry.querySelector(".url-input");
+      if (needsCustomUrl(row)) {
+        if (existingUrl) {
+          existingUrl.placeholder = `https://api.${next || "example"}.com`;
+          if (existingUrl.value !== row.url) existingUrl.value = row.url;
+        } else {
+          const uIn = document.createElement("input");
+          uIn.className = "url-input";
+          uIn.type = "url";
+          uIn.placeholder = `https://api.${next || "example"}.com`;
+          uIn.value = row.url;
+          uIn.oninput = (ev) => {
+            row.url = ev.target.value.trim();
+            updateSealButton();
+          };
+          entry.appendChild(uIn);
+        }
+      } else if (existingUrl) {
+        existingUrl.remove();
+      }
+      updateSealButton();
     };
     routeSeg.appendChild(rIn);
 
@@ -765,7 +807,12 @@ mod.addEventListener("drop", async (e) => {
   e.preventDefault();
   mod.classList.remove("drag-over");
   const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-  if (file && file.size <= 65536) {
+  if (file) {
+    if (file.size > 65536) {
+      showError("Dropped file exceeds 64 KiB limit.");
+      return;
+    }
+    showError("");
     const text = await file.text();
     ingestEnvBlock(text);
   }

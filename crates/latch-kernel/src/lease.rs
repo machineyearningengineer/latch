@@ -215,6 +215,13 @@ impl LeaseChain {
         }
     }
 
+    /// Returns the chain's terminal effective `(expires_at_ms, budget_micros, routes, read_only_only)`
+    /// across the root grant and all appended attenuation caveats.
+    pub fn effective_bounds(&self) -> Result<(u64, Option<u64>, RouteScope, bool), LeaseError> {
+        let (_, _, _, exp, budget, routes, ro) = self.terminal_state()?;
+        Ok((exp, budget, routes, ro))
+    }
+
     /// Appends a signed attenuation caveat delegating to a fresh child holder key.
     ///
     /// Fails closed if the caveat attempts to widen expiry, budget, routes, or

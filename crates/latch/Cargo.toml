@@ -35,7 +35,7 @@ http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
-latch-kernel = { version = "0.1.2", path = "../latch-kernel" }
+latch-kernel = { version = "0.1.3", path = "../latch-kernel" }
 mlua.workspace = true
 rcgen.workspace = true
 reqwest.workspace = true

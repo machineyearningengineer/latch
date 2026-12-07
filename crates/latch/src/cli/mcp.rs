@@ -17,7 +17,7 @@ use crate::pipe::mcp::{McpError, McpRouter, NamespacedTool, RouteSummary};
 pub async fn cmd_mcp(args: &[String]) -> ExitCode {
     let Some(sub) = args.first().map(String::as_str) else {
         eprintln!(
-            "usage: {} mcp <list [server] [--schema] [--json] | call <server>.<tool> [--args '<json>'] | serve [--compact]>",
+            "usage: {} mcp <list [server] [--schema] [--json] | call <server>.<tool> [--args '<json>'] [--json] | serve [--servers <a,b>] [--profile <name>] [--compact]>",
             brand::APP_NAME
         );
         return ExitCode::from(2);
