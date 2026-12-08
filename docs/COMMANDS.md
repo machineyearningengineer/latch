@@ -6,15 +6,18 @@ Run `latch --help` for concise usage from the terminal.
 |---|---|
 | `latch up [--install-agent \| --restart \| --stop]` | Manage the local daemon (`LaunchAgent` on macOS, `systemd --user` on Linux). |
 | `latch up <code>@<host>` / `--oidc --hub <url>` / `--grant-stdin \| --grant-file <path>` | Pair with a remote Hub via 6-digit code, CI OIDC, or an offline portable grant (`stdin` / `0600` file). |
-| `latch add [routes...] --web \| <name> [--api-key-stdin] \| [name] --from-env <.env> [--env-var <VAR>] [--shred]` | Seal one or many API keys via private `127.0.0.1` browser card (progressive rows + paste/drop `.env`), hidden TTY prompt, stdin, or `.env`. |
+| `latch add [routes...] --web [--hub <alias>] \| <name> [--hub <alias>] [--api-key-stdin] \| [name] --from-env <.env> [--env-var <VAR>] [--shred]` | Seal one or many API keys locally or directly into a Hub (`--hub`, zero local copy) via private `127.0.0.1` browser card, hidden TTY prompt, stdin, or `.env`. |
 | `latch run [--hub <alias>] [--grant-file <path>] [--profile <name>] [--budget <amount>] [--route <r>] -- <cmd>` | Run a command with zero raw secrets in `env` and an exact spend cap (stateless with `--grant-file` inside ephemeral VMs). |
 | `latch gate [id] [--deny] [--yes] [-v]` | Review, approve, or deny pending human-approval gates. |
 | `latch mcp <list \| call \| serve>` | Inspect tools, call tools headlessly, or serve filtered stdio MCP (`--servers`, `--profile`, `--compact`). |
 | `latch grant --hub <alias> [--route <r>] [--budget <amount>] [--read-only] [--holder-pk <pk> \| --save-as <alias>]` | Mint a portable offline child lease (zero private key in transit with `--holder-pk`, or saved under a local alias). |
+| `latch pull <alias>` / `latch push <alias> [routes...] [--dry-run] [--keep-oauth]` | Pull non-secret Hub metadata/presets, or promote local routes & credentials up to a Hub (owner-only; hands off OAuth2 custody by default). |
+| `latch backup <file> [--move-oauth]` / `latch restore <file> [--replace]` | Create or restore a passphrase-encrypted local vault snapshot (re-seals into target's Keychain; skips OAuth tokens unless `--move-oauth`). |
+| `latch send [--move-oauth]` / `latch receive <code>@<host:port> [--replace]` | Ephemeral one-shot SPAKE2+ laptop-to-laptop transfer over LAN/Tailscale (zero cloud relay; ACK-before-scrub on `--move-oauth`). |
 | `latch revoke <route \| lease-id>` | Drop active streams in `<100 ms` and revoke sessions or leases. |
-| `latch hub <init \| serve \| pair \| gate \| status \| reload \| revoke \| sync-vault \| backup \| restore \| install-service \| stop>` | Run and administer a remote Hub (`1Password`, `Bitwarden`, `SOPS`, encrypted backups). |
+| `latch hub <init \| serve \| pair \| pull \| push \| gate \| status \| reload \| revoke \| sync-vault \| backup \| restore \| install-service \| stop>` | Run and administer a remote Hub (`1Password`, `Bitwarden`, `SOPS`, encrypted backups). |
 | `latch import mcporter [path]` | Import existing MCP servers from `mcporter.json` into `~/.latch/config.toml`. |
-| `latch login <server>` | Run interactive OAuth sign-in for an upstream MCP or HTTP route. |
+| `latch login <server> [--hub <alias>] [--url <url>]` | Run interactive OAuth sign-in locally or hand the resulting token straight to a Hub (`--hub`, zero local token kept). |
 | `latch trust [--revoke] [path]` | Interactively pin or revoke a repository's optional `.config/latch.toml` (or `latch.toml`). |
 | `latch doctor [--hubs]` | Print local daemon, version skew, custody backend, route, and optional live Hub diagnostics (never prints secrets). |
 | `latch log <route> [--limit N] [--stderr]` | View recent audit events and stdio stderr logs for a route. |

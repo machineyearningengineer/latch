@@ -341,6 +341,8 @@ pub fn print_hub_usage() {
          {app} hub init [--state-dir <dir>] [--config <hub.toml>] [--bind <addr>] [--public-url <host>] [--owner <name>] [--force]\n  \
          {app} hub serve [--config <hub.toml>] [--state-dir <dir>] [--bind <addr>] [--master-key-file <path>]\n  \
          {app} hub pair --subject <name> [--role owner|admin|member] [--code NNN-NNN] [--state-dir <dir>]\n  \
+         {app} hub pull <alias> [--json]\n  \
+         {app} hub push <alias> [routes...] [--dry-run|--diff] [--keep-oauth] [--json]\n  \
          {app} hub gate [gate-id] [--deny] [--yes] [-v] [--json] [--state-dir <dir>]\n  \
          {app} hub status [--state-dir <dir>]\n  \
          {app} hub reload [--state-dir <dir>]\n  \

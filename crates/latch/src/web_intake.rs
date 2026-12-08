@@ -44,6 +44,7 @@ pub struct WebIntakeOptions {
     pub preset_override: Option<String>,
     pub header_name: Option<String>,
     pub header_prefix: Option<String>,
+    pub target_hub: Option<String>,
 }
 
 /// Outcome of a completed one-shot loopback intake session.
@@ -417,6 +418,68 @@ async fn handle_req(req: Request<Incoming>, state: Arc<SharedIntake>) -> Respons
 
         let mut sealed = Vec::new();
         for (route, secret, eff_url) in validated {
+            if let Some(ref hub_alias) = state.opts.target_hub {
+                let preset_name = state.opts.preset_override.as_deref().unwrap_or(&route);
+                let preset = registry.provider(preset_name);
+                let hdr_name = state
+                    .opts
+                    .header_name
+                    .clone()
+                    .or_else(|| preset.map(|p| p.auth_header.clone()))
+                    .unwrap_or_else(|| "authorization".to_owned());
+                let hdr_prefix = state
+                    .opts
+                    .header_prefix
+                    .clone()
+                    .or_else(|| preset.map(|p| p.auth_prefix.clone()))
+                    .unwrap_or_else(|| "Bearer ".to_owned());
+                let Some(url_str) = eff_url else {
+                    return json_resp(
+                        StatusCode::BAD_REQUEST,
+                        &serde_json::json!({ "error": format!("{route}: missing upstream URL") }),
+                    );
+                };
+                let api_json = serde_json::to_string(&crate::add::ApiKeySecret {
+                    header_name: hdr_name.clone(),
+                    header_prefix: hdr_prefix.clone(),
+                    value: secret.trim().to_owned(),
+                })
+                .unwrap_or_default();
+                let push_spec = crate::hub::custody_sync::PushRouteSpec {
+                    key: route.clone(),
+                    kind: "http".to_owned(),
+                    url: url_str.clone(),
+                    auth_header: Some(hdr_name),
+                    auth_prefix: Some(hdr_prefix),
+                    budget_micros: None,
+                    allow_unpriced: false,
+                    allow_loopback: url::Url::parse(&url_str)
+                        .ok()
+                        .and_then(|u| u.host_str().map(str::to_owned))
+                        .is_some_and(|h| matches!(h.as_str(), "127.0.0.1" | "localhost" | "::1")),
+                    blocked_tools: Vec::new(),
+                    credential_kind: "api-key".to_owned(),
+                    secret_value: Some(api_json),
+                    issuer: None,
+                    token_origin: None,
+                    config_json: "{}".to_owned(),
+                };
+                if let Err(e) = crate::hub::custody_sync::push_single_route_to_hub(
+                    &state.paths,
+                    &state.master_key,
+                    hub_alias,
+                    push_spec,
+                )
+                .await
+                {
+                    return json_resp(
+                        StatusCode::BAD_GATEWAY,
+                        &serde_json::json!({ "error": format!("{route}: {e}") }),
+                    );
+                }
+                sealed.push(route);
+                continue;
+            }
             let spec = AddApiKeySpec {
                 route_key: route.clone(),
                 url: eff_url,

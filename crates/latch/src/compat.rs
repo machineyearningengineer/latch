@@ -34,6 +34,8 @@ pub const HUB_FEATURES: &[&str] = &[
     "gates",
     "revocations_sse",
     "budget_attenuation",
+    "meta_pull",
+    "custody_push",
 ];
 
 /// Capabilities advertised by this local daemon in `Pong` / `TopSnapshot`.

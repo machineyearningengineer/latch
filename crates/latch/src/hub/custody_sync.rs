@@ -1,0 +1,598 @@
+//! Hub non-secret metadata pull (`GET /v1/meta/pull`) and owner-only write-only custody push
+//! (`POST /v1/custody/push`).
+//!
+//! Security invariants:
+//! - Raw secrets are NEVER readable or exportable from the Hub over the network (not even for owners).
+//! - `GET /v1/meta/pull` returns only route metadata, custom presets, and `has_secret: bool` flags
+//!   scoped to the caller's authorized routes.
+//! - `POST /v1/custody/push` requires `PrincipalRole::Owner` + RFC 9449 DPoP proof.
+//! - Pushing an `oauth2` route hands off custody (deletes the local refresh token once the Hub
+//!   confirms receipt) unless `--keep-oauth` is explicitly passed.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use bytes::Bytes;
+use http::{Request, Response, StatusCode};
+use http_body_util::BodyExt;
+use hyper::body::Incoming;
+use latch_kernel::{RouteKey, RouteScope};
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+use crate::custody::oauth::now_unix_ms;
+use crate::hub::config::HubRouteConfig;
+use crate::hub::proxy::{authenticate_dpop_request, json_error};
+use crate::hub::state::HubState;
+use crate::pipe::http_proxy::ProxyBody;
+use crate::store::m4::PrincipalRole;
+use crate::store::{NewEvent, Store, UpsertAccount};
+
+pub use crate::hub::custody_sync_client::{
+    pull_hub_metadata, push_routes_to_hub, push_single_route_to_hub,
+};
+
+const MAX_PUSH_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_PUSH_ROUTES: usize = 64;
+const MAX_SYNC_PRESETS: usize = 32;
+const MAX_PRESET_FILE_BYTES: usize = 64 * 1024;
+
+/// Non-secret route metadata returned by `GET /v1/meta/pull`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubRouteSummary {
+    pub key: String,
+    pub kind: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_header: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_micros: Option<u64>,
+    #[serde(default)]
+    pub allow_methods: Vec<String>,
+    #[serde(default)]
+    pub gate_methods: Vec<String>,
+    #[serde(default)]
+    pub blocked_tools: Vec<String>,
+    #[serde(default)]
+    pub allow_unpriced: bool,
+    pub has_secret: bool,
+}
+
+/// Response returned by `GET /v1/meta/pull` (strictly non-secret).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubMetaPullResponse {
+    pub version: String,
+    pub protocol: u16,
+    pub hub_pk_b64: String,
+    pub subject: String,
+    pub role: String,
+    pub routes: Vec<HubRouteSummary>,
+    #[serde(default)]
+    pub presets: BTreeMap<String, String>,
+}
+
+/// Single route + optional sealed-in-TLS credential pushed to `POST /v1/custody/push`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PushRouteSpec {
+    pub key: String,
+    #[serde(default = "default_http_kind")]
+    pub kind: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_header: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_micros: Option<u64>,
+    #[serde(default)]
+    pub allow_unpriced: bool,
+    #[serde(default)]
+    pub allow_loopback: bool,
+    #[serde(default)]
+    pub blocked_tools: Vec<String>,
+    /// `"api-key"`, `"oauth2"`, or `"none"` (metadata-only update).
+    #[serde(default = "default_cred_kind")]
+    pub credential_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_origin: Option<String>,
+    #[serde(default = "default_empty_json")]
+    pub config_json: String,
+}
+
+fn default_http_kind() -> String {
+    "http".to_owned()
+}
+
+fn default_cred_kind() -> String {
+    "none".to_owned()
+}
+
+fn default_empty_json() -> String {
+    "{}".to_owned()
+}
+
+/// Request body for `POST /v1/custody/push`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubCustodyPushRequest {
+    #[serde(default)]
+    pub dry_run: bool,
+    pub routes: Vec<PushRouteSpec>,
+}
+
+/// Per-route outcome returned by `POST /v1/custody/push`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PushRouteOutcome {
+    pub key: String,
+    pub action: String,
+    pub credential_kind: String,
+    pub secret_sealed: bool,
+}
+
+/// Response returned by `POST /v1/custody/push`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubCustodyPushResponse {
+    pub dry_run: bool,
+    pub created: usize,
+    pub updated: usize,
+    pub unchanged: usize,
+    pub results: Vec<PushRouteOutcome>,
+    pub routes: Vec<String>,
+}
+
+/// Client-side summary returned by [`pull_hub_metadata`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalPullReport {
+    pub alias: String,
+    pub endpoint: String,
+    pub hub_version: String,
+    pub added_routes: Vec<String>,
+    pub removed_routes: Vec<String>,
+    pub routes: Vec<HubRouteSummary>,
+    pub presets_synced: usize,
+}
+
+/// Client-side summary returned by [`push_routes_to_hub`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalPushReport {
+    pub alias: String,
+    pub dry_run: bool,
+    pub response: HubCustodyPushResponse,
+    pub oauth_handed_off: Vec<String>,
+    pub oauth_kept_local: Vec<String>,
+}
+
+/// Handles `GET /v1/meta/pull` on the Hub — returns ONLY non-secret metadata scoped to the caller.
+pub async fn handle_meta_pull(
+    req: Request<Incoming>,
+    state: &HubState,
+    request_url: &str,
+) -> Response<ProxyBody> {
+    let caller = match authenticate_dpop_request(state, req.headers(), "GET", request_url) {
+        Ok(c) => c,
+        Err((status, msg)) => return json_error(status, &msg),
+    };
+
+    let cfg = state.current_config();
+    let allowed_set =
+        caller_allowed_route_keys(&cfg, &caller.principal.subject, caller.lease.routes());
+
+    let store = match Store::open(&state.db_path) {
+        Ok(s) => s,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    let mut routes_with_secret = BTreeSet::new();
+    for owner in [state.hub_owner_id, caller.principal.id] {
+        if let Ok(accts) = store.list_accounts(owner) {
+            for acct in accts {
+                if store.get_secret(acct.id).ok().flatten().is_some() {
+                    routes_with_secret.insert(acct.route_key);
+                }
+            }
+        }
+    }
+
+    let mut summaries = Vec::new();
+    for r in &cfg.routes {
+        if !allowed_set.contains(r.key.as_str()) {
+            continue;
+        }
+        let has_secret = routes_with_secret.contains(&r.key)
+            || r.github_app.is_some()
+            || r.oidc_exchange.is_some()
+            || r.secret_env
+                .as_deref()
+                .is_some_and(|e| std::env::var(e).is_ok_and(|v| !v.is_empty()));
+        summaries.push(HubRouteSummary {
+            key: r.key.clone(),
+            kind: r.kind.clone(),
+            url: r.url.clone(),
+            auth_header: r.auth_header.clone(),
+            auth_prefix: r.auth_prefix.clone(),
+            budget_micros: r.budget_micros,
+            allow_methods: r.allow_methods.clone(),
+            gate_methods: r.gate_methods.clone(),
+            blocked_tools: r.blocked_tools.clone(),
+            allow_unpriced: r.allow_unpriced,
+            has_secret,
+        });
+    }
+
+    let presets = load_custom_preset_files(&state.state_dir.join("presets"));
+    let payload = HubMetaPullResponse {
+        version: crate::compat::current_version().to_owned(),
+        protocol: crate::compat::HUB_PROTOCOL_VERSION,
+        hub_pk_b64: state.hub_pk_b64(),
+        subject: caller.principal.subject,
+        role: caller.principal.role.as_str().to_owned(),
+        routes: summaries,
+        presets,
+    };
+    json_ok(&payload)
+}
+
+/// Handles `POST /v1/custody/push` on the Hub — strictly `PrincipalRole::Owner`, write-only custody.
+pub async fn handle_custody_push(
+    req: Request<Incoming>,
+    state: &HubState,
+    request_url: &str,
+) -> Response<ProxyBody> {
+    let caller = match authenticate_dpop_request(state, req.headers(), "POST", request_url) {
+        Ok(c) => c,
+        Err((status, msg)) => return json_error(status, &msg),
+    };
+    if caller.principal.role != PrincipalRole::Owner {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "custody push requires owner role on this hub",
+        );
+    }
+
+    let Ok(collected) = req.into_body().collect().await else {
+        return json_error(StatusCode::BAD_REQUEST, "failed reading body");
+    };
+    let body = collected.to_bytes();
+    if body.len() > MAX_PUSH_BODY_BYTES {
+        return json_error(StatusCode::PAYLOAD_TOO_LARGE, "push payload exceeds 2 MiB");
+    }
+    let parsed: HubCustodyPushRequest = match serde_json::from_slice(&body) {
+        Ok(p) => p,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, &format!("invalid push JSON: {e}")),
+    };
+    if parsed.routes.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "push request contains no routes");
+    }
+    if parsed.routes.len() > MAX_PUSH_ROUTES {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "push request exceeds maximum 64 routes",
+        );
+    }
+
+    let mut seen = BTreeSet::new();
+    for spec in &parsed.routes {
+        if let Err(e) = validate_push_spec(spec) {
+            return json_error(StatusCode::BAD_REQUEST, &e);
+        }
+        if !seen.insert(spec.key.as_str()) {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                &format!("duplicate route '{}' in push batch", spec.key),
+            );
+        }
+    }
+
+    let mut cfg = state.current_config();
+    let mut store = match Store::open(&state.db_path) {
+        Ok(s) => s,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+
+    let mut created = 0usize;
+    let mut updated = 0usize;
+    let mut unchanged = 0usize;
+    let mut results = Vec::with_capacity(parsed.routes.len());
+    let now = now_unix_ms();
+
+    for spec in &parsed.routes {
+        let new_route_cfg = HubRouteConfig {
+            key: spec.key.clone(),
+            kind: spec.kind.clone(),
+            url: spec.url.clone(),
+            auth_header: spec.auth_header.clone(),
+            auth_prefix: spec.auth_prefix.clone(),
+            secret_env: None,
+            budget_micros: spec.budget_micros,
+            allow_methods: Vec::new(),
+            gate_methods: Vec::new(),
+            blocked_tools: spec.blocked_tools.clone(),
+            allow_unpriced: spec.allow_unpriced,
+            allow_loopback: spec.allow_loopback,
+            github_app: None,
+            oidc_exchange: None,
+        };
+
+        let existing_idx = cfg.routes.iter().position(|r| r.key == spec.key);
+        let has_secret_input = spec.secret_value.as_deref().is_some_and(|v| !v.is_empty());
+
+        let action = match existing_idx {
+            None => {
+                created += 1;
+                if !parsed.dry_run {
+                    cfg.routes.push(new_route_cfg);
+                }
+                "create"
+            }
+            Some(idx) => {
+                let prev = &cfg.routes[idx];
+                let merged = merge_hub_route_cfg(prev, &new_route_cfg);
+                if route_cfg_differs(prev, &merged) || has_secret_input {
+                    updated += 1;
+                    if !parsed.dry_run {
+                        cfg.routes[idx] = merged;
+                    }
+                    "update"
+                } else {
+                    unchanged += 1;
+                    "unchanged"
+                }
+            }
+        };
+
+        let mut secret_sealed = false;
+        if !parsed.dry_run
+            && has_secret_input
+            && let Some(secret_val) = spec.secret_value.as_deref()
+        {
+            let dest_origin = Url::parse(&spec.url)
+                .map(|u| u.origin().ascii_serialization())
+                .unwrap_or_else(|_| spec.url.clone());
+            let acct_kind = if spec.credential_kind == "oauth2" {
+                "oauth2"
+            } else {
+                "api-key"
+            };
+            let acct = match store.upsert_account(&UpsertAccount {
+                owner_id: state.hub_owner_id,
+                route_key: &spec.key,
+                kind: acct_kind,
+                destination_origin: &dest_origin,
+                issuer: spec.issuer.as_deref(),
+                token_origin: spec.token_origin.as_deref(),
+                config_json: &spec.config_json,
+                now_ms: now,
+            }) {
+                Ok(a) => a,
+                Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+            };
+            let ct = match state.master_key.seal(&acct.id, secret_val.as_bytes()) {
+                Ok(c) => c,
+                Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+            };
+            let expected_gen = store
+                .get_secret(acct.id)
+                .ok()
+                .flatten()
+                .map(|s| s.generation);
+            if let Err(e) = store.put_or_cas_secret(acct.id, expected_gen, &ct, now) {
+                return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+            }
+            secret_sealed = true;
+        }
+
+        if !parsed.dry_run {
+            let _ = store.record_event(&NewEvent {
+                lease_id: caller.lease.jti().0,
+                principal_id: caller.principal.id,
+                on_behalf_of_id: None,
+                route: &spec.key,
+                model: None,
+                decision: 1,
+                status: 200,
+                latency_us: 0,
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                cost_micros: 0,
+                pricing_ver: None,
+            });
+        }
+
+        results.push(PushRouteOutcome {
+            key: spec.key.clone(),
+            action: action.to_owned(),
+            credential_kind: spec.credential_kind.clone(),
+            secret_sealed,
+        });
+    }
+
+    if !parsed.dry_run
+        && let Err(e) = persist_hub_config_atomic(state, cfg)
+    {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e);
+    }
+
+    let current = state.current_config();
+    let route_keys: Vec<String> = current.routes.iter().map(|r| r.key.clone()).collect();
+    json_ok(&HubCustodyPushResponse {
+        dry_run: parsed.dry_run,
+        created,
+        updated,
+        unchanged,
+        results,
+        routes: route_keys,
+    })
+}
+
+fn caller_allowed_route_keys<'a>(
+    cfg: &'a crate::hub::config::HubConfig,
+    subject: &str,
+    lease_scope: &RouteScope,
+) -> BTreeSet<&'a str> {
+    let member_routes: Vec<&str> = if let Some(m) = cfg.member(subject) {
+        m.routes.iter().map(String::as_str).collect()
+    } else if let Some(b) = cfg.bot(subject) {
+        b.routes.iter().map(String::as_str).collect()
+    } else {
+        vec!["*"]
+    };
+    let member_all = member_routes.contains(&"*");
+    let member_set: BTreeSet<&str> = member_routes.into_iter().collect();
+
+    let mut out = BTreeSet::new();
+    for r in &cfg.routes {
+        let in_member = member_all || member_set.contains(r.key.as_str());
+        let in_lease = match lease_scope {
+            RouteScope::All => true,
+            RouteScope::Only(keys) => RouteKey::parse(&r.key).is_ok_and(|rk| keys.contains(&rk)),
+        };
+        if in_member && in_lease {
+            out.insert(r.key.as_str());
+        }
+    }
+    out
+}
+
+fn validate_push_spec(spec: &PushRouteSpec) -> Result<(), String> {
+    RouteKey::parse(&spec.key).map_err(|e| format!("invalid route key '{}': {e}", spec.key))?;
+    if !matches!(spec.kind.as_str(), "http" | "mcp") {
+        return Err(format!(
+            "invalid route kind '{}' for '{}' (expected 'http' or 'mcp')",
+            spec.kind, spec.key
+        ));
+    }
+    let parsed_url =
+        Url::parse(&spec.url).map_err(|e| format!("invalid url for '{}': {e}", spec.key))?;
+    if !matches!(parsed_url.scheme(), "https" | "http") {
+        return Err(format!(
+            "unsupported url scheme '{}' for '{}'",
+            parsed_url.scheme(),
+            spec.key
+        ));
+    }
+    if !matches!(spec.credential_kind.as_str(), "api-key" | "oauth2" | "none") {
+        return Err(format!(
+            "invalid credential_kind '{}' for '{}'",
+            spec.credential_kind, spec.key
+        ));
+    }
+    Ok(())
+}
+
+fn merge_hub_route_cfg(prev: &HubRouteConfig, incoming: &HubRouteConfig) -> HubRouteConfig {
+    HubRouteConfig {
+        key: prev.key.clone(),
+        kind: incoming.kind.clone(),
+        url: incoming.url.clone(),
+        auth_header: incoming
+            .auth_header
+            .clone()
+            .or_else(|| prev.auth_header.clone()),
+        auth_prefix: incoming
+            .auth_prefix
+            .clone()
+            .or_else(|| prev.auth_prefix.clone()),
+        secret_env: prev.secret_env.clone(),
+        budget_micros: incoming.budget_micros.or(prev.budget_micros),
+        allow_methods: prev.allow_methods.clone(),
+        gate_methods: prev.gate_methods.clone(),
+        blocked_tools: if incoming.blocked_tools.is_empty() {
+            prev.blocked_tools.clone()
+        } else {
+            incoming.blocked_tools.clone()
+        },
+        allow_unpriced: incoming.allow_unpriced || prev.allow_unpriced,
+        allow_loopback: incoming.allow_loopback || prev.allow_loopback,
+        github_app: prev.github_app.clone(),
+        oidc_exchange: prev.oidc_exchange.clone(),
+    }
+}
+
+fn route_cfg_differs(a: &HubRouteConfig, b: &HubRouteConfig) -> bool {
+    a.kind != b.kind
+        || a.url != b.url
+        || a.auth_header != b.auth_header
+        || a.auth_prefix != b.auth_prefix
+        || a.budget_micros != b.budget_micros
+        || a.blocked_tools != b.blocked_tools
+        || a.allow_unpriced != b.allow_unpriced
+        || a.allow_loopback != b.allow_loopback
+}
+
+fn persist_hub_config_atomic(
+    state: &HubState,
+    cfg: crate::hub::config::HubConfig,
+) -> Result<(), String> {
+    cfg.validate().map_err(|e| e.to_string())?;
+    let toml_text = toml::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    let digest = *blake3::hash(toml_text.as_bytes()).as_bytes();
+    let tmp_path = state
+        .config_path
+        .with_extension(format!("toml.tmp.{}", uuid::Uuid::now_v7()));
+    std::fs::write(&tmp_path, toml_text.as_bytes())
+        .map_err(|e| format!("failed writing {}: {e}", tmp_path.display()))?;
+    std::fs::rename(&tmp_path, &state.config_path)
+        .map_err(|e| format!("failed replacing {}: {e}", state.config_path.display()))?;
+    *state
+        .config
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = cfg;
+    *state
+        .config_digest
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = digest;
+    Ok(())
+}
+
+fn load_custom_preset_files(dir: &Path) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= MAX_SYNC_PRESETS {
+            break;
+        }
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !is_safe_preset_filename(name) {
+            continue;
+        }
+        if let Ok(bytes) = std::fs::read(&path)
+            && bytes.len() <= MAX_PRESET_FILE_BYTES
+            && let Ok(txt) = String::from_utf8(bytes)
+        {
+            out.insert(name.to_owned(), txt);
+        }
+    }
+    out
+}
+
+pub(crate) fn is_safe_preset_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name.ends_with(".toml")
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+}
+
+fn json_ok<T: Serialize>(val: &T) -> Response<ProxyBody> {
+    let bytes = serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec());
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/json")
+        .body(ProxyBody::full(Bytes::from(bytes)))
+        .unwrap_or_else(|_| Response::new(ProxyBody::full(Bytes::from_static(b"{}"))))
+}

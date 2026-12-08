@@ -5,6 +5,8 @@
 pub mod backup;
 pub mod config;
 pub mod custody_ext;
+pub mod custody_sync;
+pub mod custody_sync_client;
 pub mod dpop;
 pub mod obo;
 pub mod oidc;

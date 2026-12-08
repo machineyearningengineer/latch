@@ -4,6 +4,18 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-08
+
+### Added
+
+- **Hub metadata pull (`latch pull <alias>` / `latch hub pull <alias>` -> `GET /v1/meta/pull`):** Paired machines pull updated authorized route metadata, `has_secret` status, and custom presets without re-pairing — strictly non-secret (raw secrets are write-only and never exportable from a Hub over the network).
+- **Owner-only custody promotion (`latch push <alias> [routes...] [--dry-run] [--keep-oauth]` -> `POST /v1/custody/push`):** Promotes local HTTP/MCP routes and credentials to a Hub over PQC TLS 1.3 + RFC 9449 DPoP with atomic `hub.toml` persistence, audit logging, and safe `N = 1` OAuth2 custody handoff (scrubs local OAuth2 refresh tokens once the Hub confirms receipt). Hub runtime (`HubState::resolve_upstream_auth`) now natively handles both sealed `ApiKeySecret` JSON and `OAuthTokenSet` with single-authority Hub-side OAuth2 refresh.
+- **Remote intake (`latch add --hub <alias>` / `latch add --web --hub <alias>` / `latch login <route> --hub <alias>`):** Enroll API keys (CLI or local Dark Cockpit browser card) or run browser OAuth 2.1 PKCE on a laptop and seal directly into a headless Hub with zero local secret copy.
+- **Local laptop-to-laptop cloning & migration:**
+  - Encrypted local snapshots (`latch backup <file> [--move-oauth]` / `latch restore <file> [--replace]`): PBKDF2-HMAC-SHA256 (210k iters) + ChaCha20-Poly1305 AEAD (`LATCH-LOCAL-V1`), re-sealing into the target machine's own Keychain/master key.
+  - Ephemeral one-shot SPAKE2+ peer transfer (`latch send [--move-oauth]` / `latch receive <code>@<host:port>`): Ristretto255 PAKE mutual authentication + ChaCha20-Poly1305 AEAD with 5-attempt rate limit, zero cloud relay, zero persistent listening port, and ACK-before-scrub on `--move-oauth`.
+  - Safe OAuth2 guard: skips OAuth2 refresh tokens by default (prompting independent `latch login` on the target machine) unless `--move-oauth` is explicitly passed for machine migration.
+
 ## [0.1.3] - 2026-12-07
 
 ### Added

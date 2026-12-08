@@ -203,6 +203,7 @@ pub async fn cmd_add(args: &[String]) -> ExitCode {
     let mut preset: Option<String> = None;
     let mut header_name: Option<String> = None;
     let mut header_prefix: Option<String> = None;
+    let mut target_hub: Option<String> = None;
     let mut api_key_stdin = false;
     let mut web_mode = false;
     let mut no_open = false;
@@ -231,29 +232,19 @@ pub async fn cmd_add(args: &[String]) -> ExitCode {
                 }
             }
             "--shred" => shred = true,
-            "--url" => {
+            "--url" | "--preset" | "--header" | "--hub" => {
+                let flag = args[i].as_str();
                 i += 1;
                 let Some(v) = args.get(i).filter(|v| !v.starts_with('-')) else {
-                    eprintln!("error: --url requires an endpoint URL");
+                    eprintln!("error: {flag} requires a value");
                     return ExitCode::from(2);
                 };
-                url = Some(v.clone());
-            }
-            "--preset" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.starts_with('-')) else {
-                    eprintln!("error: --preset requires a preset name");
-                    return ExitCode::from(2);
-                };
-                preset = Some(v.clone());
-            }
-            "--header" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.starts_with('-')) else {
-                    eprintln!("error: --header requires a header name");
-                    return ExitCode::from(2);
-                };
-                header_name = Some(v.clone());
+                match flag {
+                    "--url" => url = Some(v.clone()),
+                    "--preset" => preset = Some(v.clone()),
+                    "--header" => header_name = Some(v.clone()),
+                    _ => target_hub = Some(v.clone()),
+                }
             }
             "--prefix" => {
                 i += 1;
@@ -292,17 +283,22 @@ pub async fn cmd_add(args: &[String]) -> ExitCode {
     }
 
     if web_mode {
+        let eff_custody = match target_hub.as_deref() {
+            Some(alias) => format!("Hub '{alias}'"),
+            None => custody_label.clone(),
+        };
         let intake = match start_web_intake(
             paths.clone(),
             master_key,
             WebIntakeOptions {
                 routes: route_names,
-                custody_label: custody_label.clone(),
+                custody_label: eff_custody.clone(),
                 ttl_secs,
                 url_override: url,
                 preset_override: preset,
                 header_name,
                 header_prefix,
+                target_hub,
             },
         )
         .await
@@ -434,6 +430,22 @@ pub async fn cmd_add(args: &[String]) -> ExitCode {
         );
         return ExitCode::from(2);
     };
+
+    if let Some(hub_alias) = target_hub {
+        return crate::cli::sync::push_api_key_to_hub_cli(
+            &paths,
+            &master_key,
+            &hub_alias,
+            &name,
+            url,
+            preset,
+            header_name,
+            header_prefix,
+            secret,
+            as_json,
+        )
+        .await;
+    }
 
     match add_api_key_route(
         &paths,

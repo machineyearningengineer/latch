@@ -13,6 +13,8 @@ use latch_kernel::{
     encode_lease_chain,
 };
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
 use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
@@ -20,6 +22,7 @@ use crate::budget::BudgetManager;
 use crate::custody::crypto::{MasterKey, load_hub_master_key};
 use crate::custody::http::build_safe_client;
 use crate::custody::oauth::now_unix_ms;
+use crate::custody::refresh::RefreshCoordinator;
 use crate::gate::{GateBroker, format_gate_id, parse_gate_id};
 use crate::hub::backup::load_or_create_hub_identity;
 use crate::hub::config::HubConfig;
@@ -95,6 +98,28 @@ pub enum HubCtlResponse {
     },
 }
 
+/// Sends a control request over `hub-ctl.sock` (`0600`) to a running `latch hub serve`.
+pub async fn send_hub_ctl(ctl_sock: &Path, req: &HubCtlRequest) -> Result<HubCtlResponse, String> {
+    let stream = UnixStream::connect(ctl_sock)
+        .await
+        .map_err(|e| format!("failed connecting to {}: {e}", ctl_sock.display()))?;
+    let (read_half, mut write_half) = stream.into_split();
+    let mut payload = serde_json::to_vec(req).map_err(|e| e.to_string())?;
+    payload.push(b'\n');
+    write_half
+        .write_all(&payload)
+        .await
+        .map_err(|e| e.to_string())?;
+    write_half.flush().await.map_err(|e| e.to_string())?;
+    let mut reader = BufReader::new(read_half);
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .await
+        .map_err(|e| e.to_string())?;
+    serde_json::from_str(line.trim()).map_err(|e| format!("invalid hub-ctl response: {e}"))
+}
+
 /// Live revocation notification pushed over `/v1/leases/revocations` SSE stream.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RevocationNotice {
@@ -120,6 +145,7 @@ pub struct HubState {
     pub revocation_bus: broadcast::Sender<RevocationNotice>,
     pub budgets: BudgetManager,
     pub gates: GateBroker,
+    pub refresh: RefreshCoordinator,
     pub presets: PresetRegistry,
     pub client: reqwest::Client,
     pub ephemeral_tokens: Mutex<BTreeMap<String, MintedUpstreamToken>>,
@@ -171,6 +197,8 @@ impl HubState {
 
         let budgets = BudgetManager::new(Some(db_path.clone()));
         let gates = GateBroker::new(db_path.clone());
+        let refresh =
+            RefreshCoordinator::new(state_dir.join("locks")).map_err(|e| e.to_string())?;
 
         Ok(Arc::new(Self {
             state_dir,
@@ -189,6 +217,7 @@ impl HubState {
             revocation_bus,
             budgets,
             gates,
+            refresh,
             presets,
             client,
             ephemeral_tokens: Mutex::new(BTreeMap::new()),
@@ -475,14 +504,49 @@ impl HubState {
         let hdr_name = http::HeaderName::from_bytes(hdr_name_str.as_bytes())
             .map_err(|_| "invalid auth_header".to_owned())?;
 
-        // 1. Sealed per-user or Hub account secret in SQLite.
+        // 1. Sealed per-user or Hub account secret in SQLite (OAuth2, ApiKeySecret JSON, or raw secret).
         if let Some(acct) = account {
+            if acct.kind == "oauth2" {
+                let token = self
+                    .refresh
+                    .get_or_refresh_bearer(
+                        &self.db_path,
+                        &self.master_key,
+                        acct.id,
+                        &route_cfg.key,
+                        route_cfg.allow_loopback,
+                        false,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let tok_str = zeroize::Zeroizing::new(
+                    String::from_utf8(token.as_slice().to_vec())
+                        .map_err(|_| "non-utf8 oauth2 access token".to_owned())?,
+                );
+                let mut val = http::HeaderValue::from_str(&format!("Bearer {}", tok_str.as_str()))
+                    .map_err(|_| "invalid oauth2 header value".to_owned())?;
+                val.set_sensitive(true);
+                return Ok(Some((http::header::AUTHORIZATION, val)));
+            }
             let store = Store::open(&self.db_path).map_err(|e| e.to_string())?;
             if let Ok(Some(row)) = store.get_secret(acct.id) {
                 let raw = self
                     .master_key
                     .unseal(&acct.id, &row.ciphertext)
                     .map_err(|e| e.to_string())?;
+                if let Ok(api_key) =
+                    serde_json::from_slice::<crate::add::ApiKeySecret>(raw.as_slice())
+                {
+                    let name = http::HeaderName::from_bytes(api_key.header_name.as_bytes())
+                        .map_err(|_| "invalid api-key header name".to_owned())?;
+                    let mut val = http::HeaderValue::from_str(&format!(
+                        "{}{}",
+                        api_key.header_prefix, api_key.value
+                    ))
+                    .map_err(|_| "invalid api-key header value".to_owned())?;
+                    val.set_sensitive(true);
+                    return Ok(Some((name, val)));
+                }
                 let secret_str = std::str::from_utf8(raw.as_slice())
                     .map_err(|_| "non-utf8 secret".to_owned())?;
                 let mut val = http::HeaderValue::from_str(&format!("{prefix}{secret_str}"))

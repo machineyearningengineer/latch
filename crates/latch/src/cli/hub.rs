@@ -48,6 +48,8 @@ pub async fn cmd_hub(args: &[String]) -> ExitCode {
         "install-service" => cmd_hub_install_service(rest),
         "serve" => cmd_hub_serve(rest).await,
         "pair" => cmd_hub_pair(rest).await,
+        "pull" => crate::cli::sync::cmd_hub_pull(rest).await,
+        "push" => crate::cli::sync::cmd_hub_push(rest).await,
         "status" => cmd_hub_ctl_simple(rest, HubCtlRequest::Status).await,
         "reload" => cmd_hub_ctl_simple(rest, HubCtlRequest::Reload).await,
         "sync-vault" => cmd_hub_ctl_simple(rest, HubCtlRequest::SyncVault).await,

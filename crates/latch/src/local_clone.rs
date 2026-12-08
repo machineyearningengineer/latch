@@ -1,0 +1,512 @@
+//! Local vault cloning & migration (`laptop -> laptop`):
+//! 1. Passphrase-encrypted snapshot archives (`latch backup <file>` / `latch restore <file>`)
+//! 2. Ephemeral one-shot SPAKE2+ peer transfer (`latch send` / `latch receive <code>@<host:port>`)
+//!
+//! Safety rule for rotating OAuth2 refresh tokens:
+//! - By default (`move_oauth = false`), config, scopes, profiles, custom presets, and static
+//!   `api-key` secrets are copied, while `oauth2` tokens are intentionally omitted so the target
+//!   machine runs `latch login <route>` for its own independent provider session.
+//! - With `move_oauth = true` (old laptop -> new laptop migration), `oauth2` tokens are included
+//!   and scrubbed from the source machine only after export / authenticated receiver ACK.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU32;
+use std::path::Path;
+
+use aws_lc_rs::pbkdf2;
+use chacha20poly1305::aead::{Aead, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use crate::config::{StatePaths, UserConfig};
+use crate::custody::crypto::MasterKey;
+use crate::custody::oauth::now_unix_ms;
+use crate::store::{Store, UpsertAccount};
+
+pub use crate::peer_transfer::{
+    PeerTransferHandle, receive_peer_transfer, start_peer_transfer_server,
+};
+
+const LOCAL_MAGIC: &[u8; 16] = b"LATCH-LOCAL-V1\0\0";
+const SALT_LEN: usize = 16;
+const NONCE_LEN: usize = 12;
+const PBKDF2_ITERS: u32 = 210_000;
+const MAX_PRESETS: usize = 32;
+const MAX_PRESET_BYTES: usize = 64 * 1024;
+
+/// Portable secret entry inside a [`LocalCloneBundle`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClonedSecretEntry {
+    pub route_key: String,
+    pub kind: String,
+    pub destination_origin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_origin: Option<String>,
+    pub config_json: String,
+    pub secret_value: String,
+}
+
+/// Self-contained encrypted-in-transit local vault clone bundle (schema v1).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalCloneBundle {
+    pub version: u8,
+    pub created_at_ms: i64,
+    pub config_toml: String,
+    #[serde(default)]
+    pub presets: BTreeMap<String, String>,
+    #[serde(default)]
+    pub static_secrets: Vec<ClonedSecretEntry>,
+    #[serde(default)]
+    pub oauth_routes: Vec<String>,
+    #[serde(default)]
+    pub oauth_secrets: Vec<ClonedSecretEntry>,
+}
+
+/// Options controlling what gets included in a local backup or peer send.
+#[derive(Debug, Clone, Default)]
+pub struct LocalExportOptions {
+    pub route_filter: Vec<String>,
+    pub move_oauth: bool,
+}
+
+/// Summary returned after creating a local backup or sending via SPAKE2+.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalExportReport {
+    pub routes_exported: usize,
+    pub static_keys_exported: usize,
+    pub oauth_moved: Vec<String>,
+    pub oauth_skipped: Vec<String>,
+    pub presets_exported: usize,
+    pub bytes: usize,
+}
+
+/// Summary returned after restoring a local backup or receiving via SPAKE2+.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalRestoreReport {
+    pub routes_restored: usize,
+    pub static_keys_sealed: usize,
+    pub oauth_restored: Vec<String>,
+    pub oauth_reauth_needed: Vec<String>,
+    pub presets_restored: usize,
+}
+
+pub(crate) struct PreparedBundle {
+    pub(crate) bundle: LocalCloneBundle,
+    pub(crate) oauth_ids_to_scrub: Vec<(String, [u8; 16])>,
+    pub(crate) oauth_skipped: Vec<String>,
+}
+
+pub(crate) fn prepare_local_bundle(
+    paths: &StatePaths,
+    master_key: &MasterKey,
+    opts: &LocalExportOptions,
+) -> Result<PreparedBundle, String> {
+    let mut cfg = UserConfig::load(&paths.config_file).map_err(|e| e.to_string())?;
+    let filter: BTreeSet<&str> = opts.route_filter.iter().map(String::as_str).collect();
+    if !filter.is_empty() {
+        cfg.routes.retain(|k, _| filter.contains(k.as_str()));
+        if cfg.routes.is_empty() {
+            return Err("no matching local routes to export".to_owned());
+        }
+    }
+    let config_toml = toml::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+
+    let mut static_secrets = Vec::new();
+    let mut oauth_routes = Vec::new();
+    let mut oauth_secrets = Vec::new();
+    let mut oauth_ids_to_scrub = Vec::new();
+    let mut oauth_skipped = Vec::new();
+
+    if paths.db_file.is_file() {
+        let store = Store::open(&paths.db_file).map_err(|e| e.to_string())?;
+        let owner_id = store
+            .ensure_local_owner(now_unix_ms())
+            .map_err(|e| e.to_string())?;
+
+        for (route_key, route_cfg) in &cfg.routes {
+            if route_cfg.kind == "oauth2" {
+                oauth_routes.push(route_key.clone());
+            }
+            let Some(acct) = store
+                .get_account(owner_id, route_key)
+                .map_err(|e| e.to_string())?
+            else {
+                if route_cfg.kind == "oauth2" {
+                    oauth_skipped.push(route_key.clone());
+                }
+                continue;
+            };
+            let Some(sealed) = store.get_secret(acct.id).map_err(|e| e.to_string())? else {
+                if acct.kind == "oauth2" {
+                    oauth_skipped.push(route_key.clone());
+                }
+                continue;
+            };
+            let plain = master_key
+                .unseal(&acct.id, &sealed.ciphertext)
+                .map_err(|e| format!("failed unsealing route '{route_key}': {e}"))?;
+            let secret_str = Zeroizing::new(
+                String::from_utf8(plain.as_slice().to_vec())
+                    .map_err(|_| format!("non-UTF8 secret for '{route_key}'"))?,
+            );
+
+            let entry = ClonedSecretEntry {
+                route_key: route_key.clone(),
+                kind: acct.kind.clone(),
+                destination_origin: acct.destination_origin.clone(),
+                issuer: acct.issuer.clone(),
+                token_origin: acct.token_origin.clone(),
+                config_json: acct.config_json.clone(),
+                secret_value: secret_str.as_str().to_owned(),
+            };
+
+            if acct.kind == "oauth2" {
+                if !oauth_routes.contains(route_key) {
+                    oauth_routes.push(route_key.clone());
+                }
+                if opts.move_oauth {
+                    oauth_secrets.push(entry);
+                    oauth_ids_to_scrub.push((route_key.clone(), acct.id));
+                } else {
+                    oauth_skipped.push(route_key.clone());
+                }
+            } else {
+                static_secrets.push(entry);
+            }
+        }
+    }
+
+    let presets = load_presets_dir(&paths.root.join("presets"));
+    let bundle = LocalCloneBundle {
+        version: 1,
+        created_at_ms: now_unix_ms(),
+        config_toml,
+        presets,
+        static_secrets,
+        oauth_routes,
+        oauth_secrets,
+    };
+
+    Ok(PreparedBundle {
+        bundle,
+        oauth_ids_to_scrub,
+        oauth_skipped,
+    })
+}
+
+pub(crate) fn scrub_moved_oauth(paths: &StatePaths, ids: &[(String, [u8; 16])]) {
+    if ids.is_empty() {
+        return;
+    }
+    if let Ok(store) = Store::open(&paths.db_file) {
+        for (_, acct_id) in ids {
+            let _ = store.delete_secret(*acct_id);
+        }
+    }
+}
+
+/// Applies a decrypted [`LocalCloneBundle`] into `paths`, re-sealing all secrets under `master_key`.
+pub fn apply_local_bundle(
+    paths: &StatePaths,
+    master_key: &MasterKey,
+    bundle: &LocalCloneBundle,
+    replace_config: bool,
+) -> Result<LocalRestoreReport, String> {
+    if bundle.version != 1 {
+        return Err(format!(
+            "unsupported local clone bundle version {}",
+            bundle.version
+        ));
+    }
+    paths.ensure_dirs().map_err(|e| e.to_string())?;
+    let incoming_cfg: UserConfig =
+        toml::from_str(&bundle.config_toml).map_err(|e| format!("invalid bundle config: {e}"))?;
+
+    let merged_cfg = if replace_config || !paths.config_file.is_file() {
+        incoming_cfg.clone()
+    } else {
+        let mut current = UserConfig::load(&paths.config_file).map_err(|e| e.to_string())?;
+        for (k, v) in &incoming_cfg.routes {
+            current.routes.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &incoming_cfg.scopes {
+            current.scopes.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &incoming_cfg.profiles {
+            current.profiles.insert(k.clone(), v.clone());
+        }
+        if current.defaults.routes.is_empty() {
+            current
+                .defaults
+                .routes
+                .clone_from(&incoming_cfg.defaults.routes);
+        }
+        current
+    };
+    merged_cfg
+        .save(&paths.config_file)
+        .map_err(|e| e.to_string())?;
+
+    let mut store = Store::open(&paths.db_file).map_err(|e| e.to_string())?;
+    store
+        .verify_or_seed_master_key(master_key)
+        .map_err(|e| e.to_string())?;
+    let now = now_unix_ms();
+    let owner_id = store.ensure_local_owner(now).map_err(|e| e.to_string())?;
+
+    let mut static_keys_sealed = 0usize;
+    for entry in &bundle.static_secrets {
+        seal_cloned_entry(&mut store, master_key, owner_id, entry, now)?;
+        static_keys_sealed += 1;
+    }
+
+    let mut oauth_restored = Vec::new();
+    for entry in &bundle.oauth_secrets {
+        seal_cloned_entry(&mut store, master_key, owner_id, entry, now)?;
+        oauth_restored.push(entry.route_key.clone());
+    }
+
+    let restored_set: BTreeSet<&str> = oauth_restored.iter().map(String::as_str).collect();
+    let oauth_reauth_needed: Vec<String> = bundle
+        .oauth_routes
+        .iter()
+        .filter(|r| !restored_set.contains(r.as_str()))
+        .cloned()
+        .collect();
+
+    let presets_restored = write_presets_dir(&paths.root.join("presets"), &bundle.presets)?;
+
+    Ok(LocalRestoreReport {
+        routes_restored: incoming_cfg.routes.len(),
+        static_keys_sealed,
+        oauth_restored,
+        oauth_reauth_needed,
+        presets_restored,
+    })
+}
+
+fn seal_cloned_entry(
+    store: &mut Store,
+    master_key: &MasterKey,
+    owner_id: [u8; 16],
+    entry: &ClonedSecretEntry,
+    now: i64,
+) -> Result<(), String> {
+    let acct = store
+        .upsert_account(&UpsertAccount {
+            owner_id,
+            route_key: &entry.route_key,
+            kind: &entry.kind,
+            destination_origin: &entry.destination_origin,
+            issuer: entry.issuer.as_deref(),
+            token_origin: entry.token_origin.as_deref(),
+            config_json: &entry.config_json,
+            now_ms: now,
+        })
+        .map_err(|e| e.to_string())?;
+    let ct = master_key
+        .seal(&acct.id, entry.secret_value.as_bytes())
+        .map_err(|e| e.to_string())?;
+    let expected_gen = store
+        .get_secret(acct.id)
+        .ok()
+        .flatten()
+        .map(|s| s.generation);
+    store
+        .put_or_cas_secret(acct.id, expected_gen, &ct, now)
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Creates a passphrase-encrypted local snapshot archive (`0600`) for laptop-to-laptop migration.
+pub fn create_local_backup(
+    paths: &StatePaths,
+    master_key: &MasterKey,
+    passphrase: &str,
+    out_file: &Path,
+    opts: &LocalExportOptions,
+) -> Result<LocalExportReport, String> {
+    if passphrase.len() < 12 {
+        return Err("passphrase must be at least 12 characters".to_owned());
+    }
+    let prepared = prepare_local_bundle(paths, master_key, opts)?;
+    let plaintext = Zeroizing::new(
+        serde_json::to_vec(&prepared.bundle).map_err(|e| format!("encode failed: {e}"))?,
+    );
+
+    let mut salt = [0u8; SALT_LEN];
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    getrandom::fill(&mut salt).map_err(|e| format!("salt rng failed: {e}"))?;
+    getrandom::fill(&mut nonce_bytes).map_err(|e| format!("nonce rng failed: {e}"))?;
+
+    let derived = derive_passphrase_key(passphrase.as_bytes(), &salt)?;
+    let cipher = ChaCha20Poly1305::new_from_slice(&*derived)
+        .map_err(|_| "invalid derived key".to_owned())?;
+    let mut aad = Vec::with_capacity(LOCAL_MAGIC.len() + SALT_LEN);
+    aad.extend_from_slice(LOCAL_MAGIC);
+    aad.extend_from_slice(&salt);
+
+    let ciphertext = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: &plaintext,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| "local backup encryption failed".to_owned())?;
+
+    let mut archive =
+        Vec::with_capacity(LOCAL_MAGIC.len() + SALT_LEN + NONCE_LEN + ciphertext.len());
+    archive.extend_from_slice(LOCAL_MAGIC);
+    archive.extend_from_slice(&salt);
+    archive.extend_from_slice(&nonce_bytes);
+    archive.extend_from_slice(&ciphertext);
+
+    if let Some(parent) = out_file.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(out_file, &archive).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(out_file, std::fs::Permissions::from_mode(0o600));
+    }
+
+    if opts.move_oauth {
+        scrub_moved_oauth(paths, &prepared.oauth_ids_to_scrub);
+    }
+
+    Ok(LocalExportReport {
+        routes_exported: count_routes_in_toml(&prepared.bundle.config_toml),
+        static_keys_exported: prepared.bundle.static_secrets.len(),
+        oauth_moved: prepared
+            .oauth_ids_to_scrub
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect(),
+        oauth_skipped: prepared.oauth_skipped,
+        presets_exported: prepared.bundle.presets.len(),
+        bytes: archive.len(),
+    })
+}
+
+/// Decrypts a local snapshot archive and re-seals all secrets under `target_paths`'s own master key.
+pub fn restore_local_backup(
+    archive_file: &Path,
+    passphrase: &str,
+    target_paths: &StatePaths,
+    target_master_key: &MasterKey,
+    replace_config: bool,
+) -> Result<LocalRestoreReport, String> {
+    let raw = std::fs::read(archive_file).map_err(|e| e.to_string())?;
+    let min_len = LOCAL_MAGIC.len() + SALT_LEN + NONCE_LEN + 16;
+    if raw.len() < min_len || &raw[..LOCAL_MAGIC.len()] != LOCAL_MAGIC {
+        return Err("invalid or corrupted local backup archive".to_owned());
+    }
+
+    let salt = &raw[LOCAL_MAGIC.len()..LOCAL_MAGIC.len() + SALT_LEN];
+    let nonce_start = LOCAL_MAGIC.len() + SALT_LEN;
+    let nonce_bytes = &raw[nonce_start..nonce_start + NONCE_LEN];
+    let ciphertext = &raw[nonce_start + NONCE_LEN..];
+
+    let derived = derive_passphrase_key(passphrase.as_bytes(), salt)?;
+    let cipher = ChaCha20Poly1305::new_from_slice(&*derived)
+        .map_err(|_| "invalid derived key".to_owned())?;
+    let mut aad = Vec::with_capacity(LOCAL_MAGIC.len() + SALT_LEN);
+    aad.extend_from_slice(LOCAL_MAGIC);
+    aad.extend_from_slice(salt);
+
+    let plaintext = Zeroizing::new(
+        cipher
+            .decrypt(
+                Nonce::from_slice(nonce_bytes),
+                Payload {
+                    msg: ciphertext,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| {
+                "backup authentication failed (wrong passphrase or tampered archive)".to_owned()
+            })?,
+    );
+
+    let bundle: LocalCloneBundle =
+        serde_json::from_slice(&plaintext).map_err(|e| format!("corrupted bundle JSON: {e}"))?;
+    apply_local_bundle(target_paths, target_master_key, &bundle, replace_config)
+}
+
+fn derive_passphrase_key(passphrase: &[u8], salt: &[u8]) -> Result<Zeroizing<[u8; 32]>, String> {
+    let iters = NonZeroU32::new(PBKDF2_ITERS).ok_or_else(|| "invalid PBKDF2 iters".to_owned())?;
+    let mut out = Zeroizing::new([0u8; 32]);
+    pbkdf2::derive(
+        pbkdf2::PBKDF2_HMAC_SHA256,
+        iters,
+        salt,
+        passphrase,
+        &mut *out,
+    );
+    Ok(out)
+}
+
+pub(crate) fn count_routes_in_toml(raw: &str) -> usize {
+    toml::from_str::<UserConfig>(raw)
+        .map(|c| c.routes.len())
+        .unwrap_or(0)
+}
+
+fn load_presets_dir(dir: &Path) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= MAX_PRESETS {
+            break;
+        }
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.contains('/') || name.contains('\\') || name.contains("..") {
+            continue;
+        }
+        if let Ok(bytes) = std::fs::read(&path)
+            && bytes.len() <= MAX_PRESET_BYTES
+            && let Ok(txt) = String::from_utf8(bytes)
+        {
+            out.insert(name.to_owned(), txt);
+        }
+    }
+    out
+}
+
+fn write_presets_dir(dir: &Path, presets: &BTreeMap<String, String>) -> Result<usize, String> {
+    if presets.is_empty() {
+        return Ok(0);
+    }
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let mut written = 0usize;
+    for (name, content) in presets.iter().take(MAX_PRESETS) {
+        if !name.ends_with(".toml")
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains("..")
+            || content.len() > MAX_PRESET_BYTES
+            || toml::from_str::<toml::Value>(content).is_err()
+        {
+            continue;
+        }
+        std::fs::write(dir.join(name), content.as_bytes()).map_err(|e| e.to_string())?;
+        written += 1;
+    }
+    Ok(written)
+}

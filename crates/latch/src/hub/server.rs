@@ -198,28 +198,7 @@ pub async fn start_hub_server(
     })
 }
 
-/// Sends a control request over `hub-ctl.sock` (`0600`) to a running `latch hub serve`.
-pub async fn send_hub_ctl(ctl_sock: &Path, req: &HubCtlRequest) -> Result<HubCtlResponse, String> {
-    let stream = UnixStream::connect(ctl_sock)
-        .await
-        .map_err(|e| format!("failed connecting to {}: {e}", ctl_sock.display()))?;
-    let (read_half, mut write_half) = stream.into_split();
-    let mut payload = serde_json::to_vec(req).map_err(|e| e.to_string())?;
-    payload.push(b'\n');
-    write_half
-        .write_all(&payload)
-        .await
-        .map_err(|e| e.to_string())?;
-    write_half.flush().await.map_err(|e| e.to_string())?;
-
-    let mut reader = BufReader::new(read_half);
-    let mut line = String::new();
-    reader
-        .read_line(&mut line)
-        .await
-        .map_err(|e| e.to_string())?;
-    serde_json::from_str(line.trim()).map_err(|e| format!("invalid hub-ctl response: {e}"))
-}
+pub use crate::hub::state::send_hub_ctl;
 
 async fn handle_hub_ctl_conn(stream: UnixStream, state: Arc<HubState>) {
     let (read_half, mut write_half) = stream.into_split();
@@ -388,6 +367,12 @@ async fn handle_hub_http(
             (Method::POST, "/v1/oidc/exchange") => handle_oidc_exchange(req, &state).await,
             (Method::POST, "/v1/oidc/revoke") => {
                 handle_oidc_revoke(req, &state, &request_url).await
+            }
+            (Method::GET, "/v1/meta/pull") => {
+                crate::hub::custody_sync::handle_meta_pull(req, &state, &request_url).await
+            }
+            (Method::POST, "/v1/custody/push") => {
+                crate::hub::custody_sync::handle_custody_push(req, &state, &request_url).await
             }
             (Method::GET, "/v1/events/stream") => {
                 handle_events_stream(req, state, &request_url).await
@@ -741,12 +726,7 @@ async fn handle_events_stream(
         }
     });
 
-    Response::builder()
-        .status(StatusCode::OK)
-        .header("content-type", "text/event-stream")
-        .header("cache-control", "no-cache")
-        .body(ProxyBody::stream(rx))
-        .unwrap_or_else(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "sse build failed"))
+    sse_response(rx)
 }
 
 async fn handle_revocations_stream(
@@ -780,6 +760,10 @@ async fn handle_revocations_stream(
         }
     });
 
+    sse_response(rx)
+}
+
+fn sse_response(rx: mpsc::Receiver<Result<Frame<Bytes>, std::io::Error>>) -> Response<ProxyBody> {
     Response::builder()
         .status(StatusCode::OK)
         .header("content-type", "text/event-stream")

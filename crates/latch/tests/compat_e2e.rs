@@ -134,6 +134,7 @@ async fn web_intake_batch_seal_blocks_csrf_and_seals_multiple_routes() {
             preset_override: None,
             header_name: None,
             header_prefix: None,
+            target_hub: None,
         },
     )
     .await

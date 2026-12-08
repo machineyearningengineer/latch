@@ -5,6 +5,7 @@ mod hub;
 mod hub_ops;
 mod m2;
 mod mcp;
+mod sync;
 
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -63,6 +64,12 @@ pub async fn dispatch(args: Vec<String>) -> ExitCode {
         "approve" => cmd_approve(&args[1..]).await,
         "run" => cmd_run(&args[1..]).await,
         "grant" => cmd_grant(&args[1..]).await,
+        "pull" => sync::cmd_hub_pull(&args[1..]).await,
+        "push" => sync::cmd_hub_push(&args[1..]).await,
+        "backup" => sync::cmd_local_backup(&args[1..]),
+        "restore" => sync::cmd_local_restore(&args[1..]),
+        "send" => sync::cmd_send(&args[1..]).await,
+        "receive" => sync::cmd_receive(&args[1..]).await,
         "hub" => cmd_hub(&args[1..]).await,
         other => {
             eprintln!("{}: unknown command '{other}'", brand::APP_NAME);
@@ -342,10 +349,35 @@ async fn cmd_login(args: &[String]) -> ExitCode {
         eprintln!("error: {err}");
         return ExitCode::from(2);
     }
-    let Some(route) = args.first() else {
-        eprintln!("usage: {} login <server>", brand::APP_NAME);
+    let target_hub = crate::cli::hub::flag_value(args, "--hub");
+    let url_override = crate::cli::hub::flag_value(args, "--url");
+    let route = {
+        let mut i = 0;
+        let mut found = None;
+        while i < args.len() {
+            if matches!(args[i].as_str(), "--hub" | "--url") {
+                i += 2;
+                continue;
+            }
+            if !args[i].starts_with('-') {
+                found = Some(args[i].clone());
+                break;
+            }
+            i += 1;
+        }
+        found
+    };
+    let Some(route) = route else {
+        eprintln!(
+            "usage: {} login <server> [--hub <alias>] [--url <https://...>]",
+            brand::APP_NAME
+        );
         return ExitCode::from(2);
     };
+    if let Some(hub_alias) = target_hub {
+        return sync::cmd_login_to_hub(&route, &hub_alias, url_override.as_deref()).await;
+    }
+    let route = &route;
     let paths = match StatePaths::resolve() {
         Ok(p) => p,
         Err(e) => {
@@ -720,22 +752,22 @@ fn print_usage() {
         "{app} {}  Use credentials. Never hold them.\n\n\
          Core:\n  \
            {app} up [--install-agent | --restart | --stop | --foreground]\n  \
-           {app} add [routes...] --web | <name> [--api-key-stdin] | [name] --from-env <.env> [--shred]\n  \
+           {app} add [routes...] --web [--hub <alias>] | <name> [--hub <alias>] [--api-key-stdin] | --from-env <.env>\n  \
            {app} run [--profile <name>] [--hub <alias>] [--budget <amount>] [--route <r>] -- <cmd>\n  \
            {app} mcp <list|call|serve> [--servers <a,b>] [--profile <name>] [--compact] [--json]\n  \
-           {app} login <server>\n  \
+           {app} login <server> [--hub <alias>] [--url <url>]\n  \
            {app} gate [gate-id] [--deny] [--yes] [-v] [--json]\n  \
            {app} revoke <route|lease-id>\n  \
            {app} trust [--revoke] [path]\n\n\
-         Inspect:\n  \
-           {app} doctor [--hubs]\n  \
-           {app} top [--json]\n  \
-           {app} log <route> [--limit N] [--stderr]\n  \
-           {app} import mcporter [path]\n\n\
+         Clone & Inspect:\n  \
+           {app} backup <file> [--move-oauth] | restore <file> [--replace]\n  \
+           {app} send [--move-oauth] | receive <code>@<host:port> [--replace]\n  \
+           {app} doctor [--hubs] | top [--json] | log <route> [--limit N] [--stderr] | import mcporter\n\n\
          Remote Hub:\n  \
            {app} up <code>@<host> | --oidc --hub <url> | --grant-stdin | --grant-file <path>\n  \
+           {app} pull <alias> | push <alias> [routes...] [--dry-run] [--keep-oauth]\n  \
            {app} grant --hub <alias> [--route <r>] [--budget <amount>] [--read-only] [--holder-pk <pk> | --save-as <alias>]\n  \
-           {app} hub <init|serve|pair|gate|status|reload|revoke|sync-vault|backup|restore|install-service|stop>",
+           {app} hub <init|serve|pair|pull|push|gate|status|reload|revoke|sync-vault|backup|restore|install-service|stop>",
         env!("CARGO_PKG_VERSION")
     );
 }

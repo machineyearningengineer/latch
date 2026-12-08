@@ -292,6 +292,41 @@ impl PairingRegistry {
     }
 }
 
+/// Constant-time 32-byte equality check for SPAKE2+ confirmation tags.
+#[must_use]
+pub fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    ct_eq(a, b)
+}
+
+/// Performs one server-side SPAKE2+ response given a pre-derived [`SpakeVerifier`], domain
+/// `context`, and client `share_a`, returning `(share_b, SpakeSession)`.
+pub fn respond_spake_once(
+    verifier: &SpakeVerifier,
+    context: &[u8],
+    share_a: &[u8; 32],
+) -> Result<([u8; 32], SpakeSession), SpakeError> {
+    let p_a = CompressedRistretto(*share_a)
+        .decompress()
+        .ok_or(SpakeError::InvalidPoint)?;
+    let y = random_scalar()?;
+    let p_b = y * G + verifier.w0 * generator_n();
+    let share_b = p_b.compress().to_bytes();
+
+    let unblinded_a = p_a - verifier.w0 * generator_m();
+    let z = y * unblinded_a;
+    let v = y * verifier.l_point;
+
+    let sess = derive_schedule(
+        context,
+        share_a,
+        &share_b,
+        &z.compress().to_bytes(),
+        &v.compress().to_bytes(),
+        &verifier.w0.to_bytes(),
+    );
+    Ok((share_b, sess))
+}
+
 /// Computes the deterministic domain-separated SPAKE2+ context bound to the Hub's public key.
 #[must_use]
 pub fn pairing_context(hub_pk: &[u8; 32]) -> Vec<u8> {

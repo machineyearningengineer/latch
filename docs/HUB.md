@@ -130,7 +130,32 @@ latch grant --hub team --route openai --budget 0.50 --ttl 1800 | ssh vm 'latch u
 
 Revocation works at three granularities (`latch hub revoke <target>`): a single VM's `<child-jti>` (durable across Hub restarts; leaves parent & sibling VMs running), a `<root-lease-id>`, or a `<subject>`. Honest threat boundary: running `latch run` inside a guest VM bounds even guest `root` to that single child lease's budget/TTL (never upstream keys, OAuth tokens, or other VMs); running `latch` on the host/broker sidecar isolates even that child lease from guest `root`.
 
-## 4. Day-2 operations
+## 4. Custody Promotion, Remote Intake & Local Cloning
+
+Hub secrets are **write-only over the network**: no endpoint ever exports raw API keys or OAuth tokens out of a Hub (not even for owners). Three clean one-way flows cover every topology:
+
+```sh
+# 1. Push existing local routes & keys up to a Hub (owner-only, preview first with --dry-run)
+latch push team --dry-run
+latch push team                    # copies static API keys; hands off OAuth2 tokens (scrubbed locally)
+
+# 2. Remote intake straight from your laptop's browser/CLI (zero local secret copy)
+latch add openai stripe --web --hub team
+latch login linear --hub team --url https://mcp.linear.app/mcp
+
+# 3. Pull non-secret metadata (updated routes + custom presets) onto any paired machine
+latch pull team
+
+# 4. Laptop-to-laptop cloning (no always-on Hub needed):
+#    Static API keys + config + presets copy cleanly; OAuth routes stay per-machine unless --move-oauth
+latch backup laptop.latch                               # encrypted 0600 archive
+latch restore laptop.latch                              # re-seals under target's own Keychain
+
+latch send [--move-oauth]                               # ephemeral 1-shot SPAKE2+ peer transfer
+latch receive 482-910@192.168.1.5:54321                 # PAKE-authenticated AEAD, zero cloud relay
+```
+
+## 5. Day-2 operations
 
 Pass `--state-dir /var/lib/latch` (or export `LATCH_HUB_DIR=/var/lib/latch`) when administering a non-default Hub directory:
 
