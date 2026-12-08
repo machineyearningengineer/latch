@@ -230,7 +230,9 @@ fn encode_str(out: &mut Vec<u8>, s: &str) {
     let bytes = s.as_bytes();
     let len = u16::try_from(bytes.len()).unwrap_or(u16::MAX);
     out.extend_from_slice(&len.to_le_bytes());
-    out.extend_from_slice(&bytes[..usize::from(len)]);
+    if let Some(prefix) = bytes.get(..usize::from(len)) {
+        out.extend_from_slice(prefix);
+    }
 }
 
 fn decode_str(cur: &mut Cursor<'_>) -> Result<String, WireCodecError> {
@@ -260,10 +262,10 @@ impl<'a> Cursor<'a> {
 
     fn read_slice(&mut self, len: usize) -> Result<&'a [u8], WireCodecError> {
         let end = self.pos.checked_add(len).ok_or(WireCodecError::Truncated)?;
-        if end > self.buf.len() {
-            return Err(WireCodecError::Truncated);
-        }
-        let slice = &self.buf[self.pos..end];
+        let slice = self
+            .buf
+            .get(self.pos..end)
+            .ok_or(WireCodecError::Truncated)?;
         self.pos = end;
         Ok(slice)
     }

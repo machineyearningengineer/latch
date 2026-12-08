@@ -87,45 +87,50 @@ pub async fn cmd_doctor(args: &[String]) -> ExitCode {
                 .and_then(|s| s.ensure_local_owner(now_unix_ms()).ok());
 
             for (name, route) in &cfg.routes {
-                if route.kind == "stdio"
-                    && let Some(cmd) = route.command.as_deref()
-                    && !command_exists(cmd)
-                {
-                    println!("  {name}: missing command binary ({cmd})");
-                    issues += 1;
-                }
-                if route.kind == "api-key"
-                    && let (Some(s), Some(oid)) = (store.as_ref(), owner_id)
-                {
-                    let has_key = s
-                        .get_account(oid, name)
-                        .ok()
-                        .flatten()
-                        .and_then(|a| s.get_secret(a.id).ok().flatten())
-                        .is_some();
-                    if !has_key {
-                        println!(
-                            "  {name}: API key missing (run: {} add {name} --web)",
-                            brand::APP_NAME
-                        );
-                        issues += 1;
+                match route.parsed_kind() {
+                    Some(crate::config::RouteKind::Stdio) => {
+                        if let Some(cmd) = route.command.as_deref()
+                            && !command_exists(cmd)
+                        {
+                            println!("  {name}: missing command binary ({cmd})");
+                            issues += 1;
+                        }
                     }
-                }
-                if route.kind == "oauth2"
-                    && let (Some(s), Some(oid)) = (store.as_ref(), owner_id)
-                {
-                    let has_tok = s
-                        .get_account(oid, name)
-                        .ok()
-                        .flatten()
-                        .and_then(|a| s.get_secret(a.id).ok().flatten())
-                        .is_some();
-                    if !has_tok {
-                        println!(
-                            "  {name}: auth required (run: {} login {name})",
-                            brand::APP_NAME
-                        );
-                        issues += 1;
+                    Some(crate::config::RouteKind::ApiKey) => {
+                        if let (Some(s), Some(oid)) = (store.as_ref(), owner_id) {
+                            let has_key = s
+                                .get_account(oid, name)
+                                .ok()
+                                .flatten()
+                                .and_then(|a| s.get_secret(a.id).ok().flatten())
+                                .is_some();
+                            if !has_key {
+                                println!(
+                                    "  {name}: API key missing (run: {} add {name} --web)",
+                                    brand::APP_NAME
+                                );
+                                issues += 1;
+                            }
+                        }
+                    }
+                    Some(crate::config::RouteKind::Oauth2) => {
+                        if let (Some(s), Some(oid)) = (store.as_ref(), owner_id) {
+                            let has_tok = s
+                                .get_account(oid, name)
+                                .ok()
+                                .flatten()
+                                .and_then(|a| s.get_secret(a.id).ok().flatten())
+                                .is_some();
+                            if !has_tok {
+                                println!(
+                                    "  {name}: auth required (run: {} login {name})",
+                                    brand::APP_NAME
+                                );
+                                issues += 1;
+                            }
+                        }
+                    }
+                    Some(crate::config::RouteKind::Http | crate::config::RouteKind::Mcp) | None => {
                     }
                 }
                 for env_name in &route.require_env {

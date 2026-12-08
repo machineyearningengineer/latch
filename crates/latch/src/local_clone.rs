@@ -19,7 +19,7 @@ use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::config::{StatePaths, UserConfig};
+use crate::config::{RouteKind, StatePaths, UserConfig};
 use crate::custody::crypto::MasterKey;
 use crate::custody::oauth::now_unix_ms;
 use crate::store::{Store, UpsertAccount};
@@ -127,20 +127,22 @@ pub(crate) fn prepare_local_bundle(
             .map_err(|e| e.to_string())?;
 
         for (route_key, route_cfg) in &cfg.routes {
-            if route_cfg.kind == "oauth2" {
+            let is_route_oauth = route_cfg.parsed_kind() == Some(RouteKind::Oauth2);
+            if is_route_oauth {
                 oauth_routes.push(route_key.clone());
             }
             let Some(acct) = store
                 .get_account(owner_id, route_key)
                 .map_err(|e| e.to_string())?
             else {
-                if route_cfg.kind == "oauth2" {
+                if is_route_oauth {
                     oauth_skipped.push(route_key.clone());
                 }
                 continue;
             };
+            let is_acct_oauth = acct.parsed_kind() == Some(RouteKind::Oauth2);
             let Some(sealed) = store.get_secret(acct.id).map_err(|e| e.to_string())? else {
-                if acct.kind == "oauth2" {
+                if is_acct_oauth {
                     oauth_skipped.push(route_key.clone());
                 }
                 continue;
@@ -163,7 +165,7 @@ pub(crate) fn prepare_local_bundle(
                 secret_value: secret_str.as_str().to_owned(),
             };
 
-            if acct.kind == "oauth2" {
+            if is_acct_oauth {
                 if !oauth_routes.contains(route_key) {
                     oauth_routes.push(route_key.clone());
                 }

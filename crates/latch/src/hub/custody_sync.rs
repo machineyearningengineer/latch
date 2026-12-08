@@ -73,6 +73,26 @@ pub struct HubMetaPullResponse {
     pub presets: BTreeMap<String, String>,
 }
 
+/// Typed credential kind carried on `POST /v1/custody/push` (invalid values fail deserialization).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CredentialKind {
+    ApiKey,
+    Oauth2,
+    #[default]
+    None,
+}
+
+impl std::fmt::Display for CredentialKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::ApiKey => "api-key",
+            Self::Oauth2 => "oauth2",
+            Self::None => "none",
+        })
+    }
+}
+
 /// Single route + optional sealed-in-TLS credential pushed to `POST /v1/custody/push`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PushRouteSpec {
@@ -92,9 +112,8 @@ pub struct PushRouteSpec {
     pub allow_loopback: bool,
     #[serde(default)]
     pub blocked_tools: Vec<String>,
-    /// `"api-key"`, `"oauth2"`, or `"none"` (metadata-only update).
-    #[serde(default = "default_cred_kind")]
-    pub credential_kind: String,
+    #[serde(default)]
+    pub credential_kind: CredentialKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_value: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -107,10 +126,6 @@ pub struct PushRouteSpec {
 
 fn default_http_kind() -> String {
     "http".to_owned()
-}
-
-fn default_cred_kind() -> String {
-    "none".to_owned()
 }
 
 fn default_empty_json() -> String {
@@ -130,7 +145,7 @@ pub struct HubCustodyPushRequest {
 pub struct PushRouteOutcome {
     pub key: String,
     pub action: String,
-    pub credential_kind: String,
+    pub credential_kind: CredentialKind,
     pub secret_sealed: bool,
 }
 
@@ -352,10 +367,9 @@ pub async fn handle_custody_push(
             let dest_origin = Url::parse(&spec.url)
                 .map(|u| u.origin().ascii_serialization())
                 .unwrap_or_else(|_| spec.url.clone());
-            let acct_kind = if spec.credential_kind == "oauth2" {
-                "oauth2"
-            } else {
-                "api-key"
+            let acct_kind = match spec.credential_kind {
+                CredentialKind::Oauth2 => "oauth2",
+                CredentialKind::ApiKey | CredentialKind::None => "api-key",
             };
             let acct = match store.upsert_account(&UpsertAccount {
                 owner_id: state.hub_owner_id,
@@ -407,7 +421,7 @@ pub async fn handle_custody_push(
         results.push(PushRouteOutcome {
             key: spec.key.clone(),
             action: action.to_owned(),
-            credential_kind: spec.credential_kind.clone(),
+            credential_kind: spec.credential_kind,
             secret_sealed,
         });
     }
@@ -420,6 +434,14 @@ pub async fn handle_custody_push(
 
     let current = state.current_config();
     let route_keys: Vec<String> = current.routes.iter().map(|r| r.key.clone()).collect();
+    tracing::info!(
+        subject = %caller.principal.subject,
+        dry_run = parsed.dry_run,
+        created,
+        updated,
+        unchanged,
+        "hub custody push processed"
+    );
     json_ok(&HubCustodyPushResponse {
         dry_run: parsed.dry_run,
         created,
@@ -474,12 +496,6 @@ fn validate_push_spec(spec: &PushRouteSpec) -> Result<(), String> {
             "unsupported url scheme '{}' for '{}'",
             parsed_url.scheme(),
             spec.key
-        ));
-    }
-    if !matches!(spec.credential_kind.as_str(), "api-key" | "oauth2" | "none") {
-        return Err(format!(
-            "invalid credential_kind '{}' for '{}'",
-            spec.credential_kind, spec.key
         ));
     }
     Ok(())

@@ -13,7 +13,7 @@ RUN case "${TARGETARCH:-amd64}" in \
       arm64) TARGET="aarch64-unknown-linux-musl" ;; \
       *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
     esac && \
-    cargo build --release --locked --bin latch --target "$TARGET" && \
+    RUSTFLAGS="--remap-path-prefix=/src=." cargo build --release --locked --bin latch --target "$TARGET" && \
     cp "/src/target/${TARGET}/release/latch" /tmp/latch
 
 FROM alpine:3.21

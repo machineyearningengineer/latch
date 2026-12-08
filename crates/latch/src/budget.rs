@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use thiserror::Error;
 
+use crate::clock::{Clock, SystemClock};
 use crate::store::Store;
 use crate::store::m2::BudgetScopeKind;
 
@@ -91,6 +92,7 @@ impl TokenBucket {
 #[derive(Clone)]
 pub struct BudgetManager {
     db_path: Option<PathBuf>,
+    clock: Arc<dyn Clock>,
     state: Arc<Mutex<BudgetState>>,
 }
 
@@ -112,10 +114,27 @@ impl BudgetManager {
     /// Creates a budget manager backed by SQLite `budget_counters` at `db_path`.
     #[must_use]
     pub fn new(db_path: Option<PathBuf>) -> Self {
+        Self::new_with_clock(db_path, Arc::new(SystemClock))
+    }
+
+    /// Creates a budget manager with an injectable [`Clock`] for deterministic testing.
+    #[must_use]
+    pub fn new_with_clock(db_path: Option<PathBuf>, clock: Arc<dyn Clock>) -> Self {
         Self {
             db_path,
+            clock,
             state: Arc::new(Mutex::new(BudgetState::default())),
         }
+    }
+
+    /// Reserves budget using the manager's configured [`Clock`].
+    pub fn reserve_now(
+        &self,
+        scopes: Vec<ScopeCap>,
+        estimated_micros: u64,
+    ) -> Result<BudgetReservation, BudgetError> {
+        let now = self.clock.now_ms();
+        self.reserve(scopes, estimated_micros, now)
     }
 
     /// Returns settled + in-flight spend in micro-units for a specific scope.
@@ -274,6 +293,10 @@ impl BudgetManager {
                     id: sc.scope_id.clone(),
                 };
                 if let Some(entry) = guard.scopes.get_mut(&key) {
+                    debug_assert!(
+                        entry.in_flight_micros >= reserved_micros,
+                        "in-flight reservation accounting underflow"
+                    );
                     entry.in_flight_micros = entry.in_flight_micros.saturating_sub(reserved_micros);
                     entry.settled_micros = entry.settled_micros.saturating_add(actual_micros);
                 }
@@ -310,6 +333,10 @@ impl BudgetManager {
                 id: sc.scope_id.clone(),
             };
             if let Some(entry) = guard.scopes.get_mut(&key) {
+                debug_assert!(
+                    entry.in_flight_micros >= reserved_micros,
+                    "in-flight release accounting underflow"
+                );
                 entry.in_flight_micros = entry.in_flight_micros.saturating_sub(reserved_micros);
             }
         }

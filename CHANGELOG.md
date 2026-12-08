@@ -4,6 +4,21 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-08
+
+### Added
+
+- Contributor guidance and PR review templates: root `AGENTS.md` (judgment-only invariants) and `.github/pull_request_template.md`.
+- Supply-chain, formal, and fuzzing armor: `deny.toml` (`cargo-deny` license & advisory policy), 4 `cargo-fuzz` targets under `fuzz/` (`fuzz_lease_codec`, `fuzz_canonical_path`, `fuzz_sse_events`, `fuzz_dpop_verify`), `#[cfg(kani)]` bounded model checking harnesses in `latch-kernel`, and `.github/workflows/nightly.yml` (nightly fuzzing, `cargo-mutants` on `latch-kernel`, and `cargo kani`).
+- Immutable `v1` golden binary compatibility fixtures (`golden_compat.rs`) locking wire-format stability for `LeaseChain`, `PortableGrant`, and `LATCH-LOCAL-V1` archives.
+- Structured `tracing` support (`RUST_LOG` + `LATCH_LOG_FORMAT=json` for containerized `latch hub serve`) and injectable `Clock` abstraction (`clock.rs`) for deterministic budget/TTL tests.
+- Fast inner-loop `cargo xtask quick` target, `--locked` gate support, MSRV `1.89.0` + `shellcheck` + `cargo-deny` + PR Alpine Docker smoke checks in CI, and `--remap-path-prefix` on release builds.
+
+### Changed
+
+- Replaced dead M0 `DryRunUpstreamClient` with production `AuthorizedHttpClient` requiring `&AuthorizedHop<'_>` on both local HTTP proxy and Remote Hub upstream dispatch, enforced by `gate-types` (banning raw `reqwest::Client` in proxies and raw `reqwest::Client::new` outside `custody/http.rs`).
+- Enabled `#![deny(clippy::indexing_slicing)]` across `latch-kernel` and `clippy::mem_forget = "deny"` across the workspace, added paired `debug_assert!` invariants in `Policy::evaluate`, `AuthorizedHttpClient::build_request`, and `BudgetManager`, and replaced stringly-typed route/credential discriminants with typed `RouteKind` and `CredentialKind` enums.
+
 ## [0.1.4] - 2026-12-08
 
 ### Added

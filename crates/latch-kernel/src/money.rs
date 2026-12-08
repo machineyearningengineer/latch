@@ -244,3 +244,20 @@ mod tests {
         assert_eq!(format_money_micros(0, "EUR"), "0.00 EUR");
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn verify_money_parse_never_panics_and_rejects_negative() {
+        let raw: [u8; 8] = kani::any();
+        if let Ok(s) = std::str::from_utf8(&raw) {
+            let res = parse_money_micros(s);
+            if s.trim().starts_with('-') {
+                assert!(res.is_err());
+            }
+        }
+    }
+}

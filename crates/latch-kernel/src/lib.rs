@@ -3,6 +3,8 @@
 //! Zero network, filesystem, process, or async runtime code is permitted inside
 //! this crate (mechanically enforced by `cargo xtask gate`).
 
+#![deny(clippy::indexing_slicing)]
+
 pub mod brand;
 pub mod canonical;
 pub mod hop;

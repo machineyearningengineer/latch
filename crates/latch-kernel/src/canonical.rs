@@ -114,14 +114,13 @@ impl CanonicalPath {
             });
         }
         let bytes = raw.as_bytes();
-        if bytes[0] != b'/' {
+        if bytes.first().copied() != Some(b'/') {
             return Err(CanonicalError::MissingLeadingSlash);
         }
 
         let mut normalized = String::with_capacity(raw.len());
         let mut i = 0;
-        while i < bytes.len() {
-            let b = bytes[i];
+        while let Some(&b) = bytes.get(i) {
             if b <= 0x20 || b >= 0x7f || matches!(b, b'\\' | b'?' | b'#') {
                 return Err(CanonicalError::InvalidCharacter);
             }
@@ -155,9 +154,11 @@ impl CanonicalPath {
             normalized.pop();
         }
 
-        if normalized != "/" {
+        if let Some(tail) = normalized.strip_prefix('/')
+            && !tail.is_empty()
+        {
             let mut segment_count = 0usize;
-            for seg in normalized[1..].split('/') {
+            for seg in tail.split('/') {
                 segment_count += 1;
                 if segment_count > MAX_PATH_SEGMENTS {
                     return Err(CanonicalError::TooManySegments {
@@ -222,7 +223,7 @@ impl RouteKey {
             });
         }
         let bytes = raw.as_bytes();
-        if !bytes[0].is_ascii_alphanumeric() {
+        if !bytes.first().is_some_and(u8::is_ascii_alphanumeric) {
             return Err(CanonicalError::InvalidCharacter);
         }
         if raw.contains(TOOL_WIRE_SEPARATOR) {
@@ -265,7 +266,7 @@ impl ToolName {
             });
         }
         let bytes = raw.as_bytes();
-        if !bytes[0].is_ascii_alphanumeric() {
+        if !bytes.first().is_some_and(u8::is_ascii_alphanumeric) {
             return Err(CanonicalError::InvalidCharacter);
         }
         for &b in bytes {
@@ -355,5 +356,25 @@ const fn hex_nibble(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn verify_canonical_path_never_panics_and_blocks_traversal() {
+        let raw: [u8; 8] = kani::any();
+        if let Ok(s) = std::str::from_utf8(&raw)
+            && let Ok(parsed) = CanonicalPath::parse(s)
+        {
+            let p = parsed.as_str();
+            assert!(p.starts_with('/'));
+            assert!(!p.contains(".."));
+            assert!(!p.contains("//"));
+            assert!(!p.contains('\0'));
+        }
     }
 }

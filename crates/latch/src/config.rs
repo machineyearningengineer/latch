@@ -28,6 +28,8 @@ pub enum ConfigError {
     TomlWrite(#[from] toml::ser::Error),
     #[error("invalid route key '{0}': {1}")]
     InvalidRouteKey(String, String),
+    #[error("invalid route kind '{1}' on route '{0}' (expected stdio|http|api-key|oauth2|mcp)")]
+    InvalidRouteKind(String, String),
     #[error("invalid scope/profile '{0}': {1}")]
     InvalidScope(String, String),
     #[error("{0}")]
@@ -112,6 +114,44 @@ pub struct DefaultsConfig {
     pub routes: Vec<String>,
 }
 
+/// Typed route transport/credential discriminant (prevents stringly-typed typos).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RouteKind {
+    Stdio,
+    Http,
+    ApiKey,
+    Oauth2,
+    Mcp,
+}
+
+impl RouteKind {
+    /// Parses a wire/config route kind string, returning `None` on unknown values.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "stdio" => Some(Self::Stdio),
+            "http" => Some(Self::Http),
+            "api-key" => Some(Self::ApiKey),
+            "oauth2" => Some(Self::Oauth2),
+            "mcp" => Some(Self::Mcp),
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical wire/config string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stdio => "stdio",
+            Self::Http => "http",
+            Self::ApiKey => "api-key",
+            Self::Oauth2 => "oauth2",
+            Self::Mcp => "mcp",
+        }
+    }
+}
+
 /// Transport & lifecycle configuration for a single MCP/API route.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouteConfig {
@@ -153,6 +193,12 @@ const fn is_false(v: &bool) -> bool {
 }
 
 impl RouteConfig {
+    /// Parses the route's typed [`RouteKind`].
+    #[must_use]
+    pub fn parsed_kind(&self) -> Option<RouteKind> {
+        RouteKind::parse(&self.kind)
+    }
+
     /// Returns `true` if this route is configured for persistent `keep-alive`.
     #[must_use]
     pub fn is_keep_alive(&self) -> bool {
@@ -277,9 +323,15 @@ impl UserConfig {
             crate::compat::check_min_version(&path.display().to_string(), req)
                 .map_err(ConfigError::UnsupportedVersion)?;
         }
-        for key in cfg.routes.keys() {
+        for (key, route) in &cfg.routes {
             RouteKey::parse(key)
                 .map_err(|e| ConfigError::InvalidRouteKey(key.clone(), e.to_string()))?;
+            if route.parsed_kind().is_none() {
+                return Err(ConfigError::InvalidRouteKind(
+                    key.clone(),
+                    route.kind.clone(),
+                ));
+            }
         }
         for (pat, scope) in &cfg.scopes {
             scope

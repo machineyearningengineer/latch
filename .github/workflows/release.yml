@@ -44,6 +44,8 @@ jobs:
 
       - name: Build and package release binaries
         shell: bash
+        env:
+          RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=."
         run: |
           mkdir -p out
           for target in ${{ matrix.targets }}; do

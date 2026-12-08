@@ -16,7 +16,6 @@ use tokio::sync::watch;
 use crate::budget::BudgetManager;
 use crate::config::StatePaths;
 use crate::custody::crypto::MasterKey;
-use crate::custody::http::build_safe_client;
 use crate::custody::oauth::now_unix_ms;
 use crate::custody::refresh::RefreshCoordinator;
 use crate::daemon::ipc::ActiveLeaseSummary;
@@ -24,6 +23,7 @@ use crate::gate::GateBroker;
 use crate::presets::PresetRegistry;
 use crate::store::Store;
 use crate::store::m2::{BudgetScopeKind, NewLease};
+use crate::upstream::AuthorizedHttpClient;
 
 const GATE_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(300);
@@ -76,7 +76,7 @@ pub struct HttpProxyState {
     pub gates: GateBroker,
     pub refresh: RefreshCoordinator,
     pub presets: PresetRegistry,
-    pub client: reqwest::Client,
+    pub client: AuthorizedHttpClient,
     leases_by_token: Mutex<HashMap<String, ActiveLease>>,
     token_by_lease_id: Mutex<HashMap<[u8; 16], String>>,
 }
@@ -92,7 +92,7 @@ impl HttpProxyState {
 
         let mut seed = [0u8; 32];
         getrandom::fill(&mut seed).map_err(|e| format!("rng failed: {e}"))?;
-        let client = build_safe_client(UPSTREAM_TIMEOUT).map_err(|e| e.to_string())?;
+        let client = AuthorizedHttpClient::new(UPSTREAM_TIMEOUT).map_err(|e| e.to_string())?;
         let presets = PresetRegistry::load(Some(&paths.root.join("presets")), None);
         let refresh = RefreshCoordinator::new(paths.lock_dir.clone()).map_err(|e| e.to_string())?;
 

@@ -349,10 +349,19 @@ impl Policy {
         let mut combined: Option<Evaluation> = None;
         for layer in &self.layers {
             let eval = layer.evaluate(target, ctx);
-            combined = Some(match combined {
+            let next = match combined {
                 None => eval,
-                Some(prev) => combine_evaluations(prev, eval),
-            });
+                Some(prev) => {
+                    let merged = combine_evaluations(prev, eval);
+                    debug_assert!(
+                        (merged.verdict as u8) >= (prev.verdict as u8)
+                            && (merged.verdict as u8) >= (eval.verdict as u8),
+                        "policy layer composition must be monotonically restrictive"
+                    );
+                    merged
+                }
+            };
+            combined = Some(next);
         }
 
         combined.unwrap_or(Evaluation {
@@ -538,5 +547,38 @@ mod tests {
             combined.evaluate(&target, &EvalContext::default()).verdict,
             Verdict::Hide
         );
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    fn any_verdict() -> Verdict {
+        match kani::any::<u8>() % 4 {
+            0 => Verdict::Allow,
+            1 => Verdict::Gate,
+            2 => Verdict::Deny,
+            _ => Verdict::Hide,
+        }
+    }
+
+    #[kani::proof]
+    fn verify_combine_evaluations_monotonic_and_commutative_verdict() {
+        let va = any_verdict();
+        let vb = any_verdict();
+        let ea = Evaluation {
+            verdict: va,
+            reason: DecisionReason::MatchedRule,
+        };
+        let eb = Evaluation {
+            verdict: vb,
+            reason: DecisionReason::MatchedRule,
+        };
+        let ab = combine_evaluations(ea, eb);
+        let ba = combine_evaluations(eb, ea);
+        assert_eq!(ab.verdict, ba.verdict);
+        assert!((ab.verdict as u8) >= (va as u8));
+        assert!((ab.verdict as u8) >= (vb as u8));
     }
 }

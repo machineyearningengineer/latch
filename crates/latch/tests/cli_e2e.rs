@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::process::Command;
 
 use latch::process::{ProcessError, scrubbed_command};
-use latch::upstream::{DryRunUpstreamClient, UpstreamClient};
+use latch::upstream::AuthorizedHttpClient;
 use latch_kernel::{
     CanonicalPath, EvalContext, HttpMethod, LeaseChain, LeaseId, MethodMatcher, Policy,
     PolicyLayer, PolicyRule, PublicKeyBytes, RequestFrame, RequestTarget, RootGrant, RootGrantSpec,
@@ -125,10 +125,18 @@ fn upstream_client_accepts_kernel_authorized_hop() {
         b"",
     );
     let hop = authorize_hop(&lease, &policy, None, &frame, &EvalContext::default(), None).unwrap();
-    let receipt = DryRunUpstreamClient.send(hop).unwrap();
-    assert_eq!(receipt.lease_id, LeaseId([2u8; 16]));
-    assert_eq!(receipt.route, "vertex");
-    assert_eq!(receipt.request_digest, frame.canonical_digest());
+    let client = AuthorizedHttpClient::new(std::time::Duration::from_secs(5)).unwrap();
+    let req = client
+        .build_request(
+            &hop,
+            reqwest::Method::GET,
+            url::Url::parse("https://api.example.com/v1/models/gemini").unwrap(),
+        )
+        .build()
+        .unwrap();
+    assert_eq!(req.method(), reqwest::Method::GET);
+    assert_eq!(hop.lease_id(), LeaseId([2u8; 16]));
+    assert_eq!(hop.request_digest(), frame.canonical_digest());
 }
 
 #[test]

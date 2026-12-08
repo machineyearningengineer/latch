@@ -1,0 +1,41 @@
+[package]
+name = "latch-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+latch-kernel = { path = "../crates/latch-kernel" }
+latch-cli = { path = "../crates/latch" }
+
+[[bin]]
+name = "fuzz_lease_codec"
+path = "fuzz_targets/fuzz_lease_codec.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_canonical_path"
+path = "fuzz_targets/fuzz_canonical_path.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_sse_events"
+path = "fuzz_targets/fuzz_sse_events.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_dpop_verify"
+path = "fuzz_targets/fuzz_dpop_verify.rs"
+test = false
+doc = false
+bench = false

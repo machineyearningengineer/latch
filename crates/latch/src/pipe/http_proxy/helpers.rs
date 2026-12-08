@@ -68,7 +68,7 @@ pub(super) async fn load_route_auth_header(
     route: &str,
     route_cfg: &RouteConfig,
 ) -> Result<Option<(HeaderName, HeaderValue)>, String> {
-    if route_cfg.kind == "http" {
+    if route_cfg.parsed_kind() == Some(crate::config::RouteKind::Http) {
         return Ok(None);
     }
     let store = Store::open(&state.paths.db_file).map_err(|e| e.to_string())?;
@@ -77,7 +77,7 @@ pub(super) async fn load_route_auth_header(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("account '{route}' not configured"))?;
 
-    if route_cfg.kind == "oauth2" {
+    if route_cfg.parsed_kind() == Some(crate::config::RouteKind::Oauth2) {
         let token = state
             .refresh
             .get_or_refresh_bearer(

@@ -20,7 +20,6 @@ use uuid::Uuid;
 
 use crate::budget::BudgetManager;
 use crate::custody::crypto::{MasterKey, load_hub_master_key};
-use crate::custody::http::build_safe_client;
 use crate::custody::oauth::now_unix_ms;
 use crate::custody::refresh::RefreshCoordinator;
 use crate::gate::{GateBroker, format_gate_id, parse_gate_id};
@@ -147,7 +146,7 @@ pub struct HubState {
     pub gates: GateBroker,
     pub refresh: RefreshCoordinator,
     pub presets: PresetRegistry,
-    pub client: reqwest::Client,
+    pub client: crate::upstream::AuthorizedHttpClient,
     pub ephemeral_tokens: Mutex<BTreeMap<String, MintedUpstreamToken>>,
     pub shutdown_tx: watch::Sender<bool>,
 }
@@ -190,7 +189,8 @@ impl HubState {
 
         let presets = PresetRegistry::load(Some(&state_dir.join("presets")), None);
         let client =
-            build_safe_client(std::time::Duration::from_secs(120)).map_err(|e| e.to_string())?;
+            crate::upstream::AuthorizedHttpClient::new(std::time::Duration::from_secs(120))
+                .map_err(|e| e.to_string())?;
         let (revoke_epoch_tx, _) = watch::channel(0u64);
         let (revocation_bus, _) = broadcast::channel(256);
         let (shutdown_tx, _) = watch::channel(false);
@@ -506,7 +506,7 @@ impl HubState {
 
         // 1. Sealed per-user or Hub account secret in SQLite (OAuth2, ApiKeySecret JSON, or raw secret).
         if let Some(acct) = account {
-            if acct.kind == "oauth2" {
+            if acct.parsed_kind() == Some(crate::config::RouteKind::Oauth2) {
                 let token = self
                     .refresh
                     .get_or_refresh_bearer(

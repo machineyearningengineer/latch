@@ -1,39 +1,49 @@
-//! Upstream transport boundary requiring an unforgeable [`AuthorizedHop`].
+//! Upstream HTTP transport boundary requiring an unforgeable [`AuthorizedHop`].
+//!
+//! Both the local loopback HTTP proxy (`pipe/http_proxy`) and the Remote Hub proxy (`hub/proxy`)
+//! MUST dispatch outbound requests exclusively through [`AuthorizedHttpClient::build_request`],
+//! making unauthorized upstream HTTP requests unrepresentable at compile time.
 
-use latch_kernel::{AuthorizedHop, LeaseId};
-use thiserror::Error;
+use std::time::Duration;
 
-/// Receipt returned after an authorized hop is accepted by an upstream transport.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UpstreamReceipt {
-    pub lease_id: LeaseId,
-    pub request_digest: [u8; 32],
-    pub route: String,
+use latch_kernel::{AuthorizedHop, RequestTarget};
+use url::Url;
+
+use crate::custody::CustodyError;
+use crate::custody::http::build_safe_client;
+
+/// SSRF-hardened upstream HTTP client whose sole request builder requires a kernel-minted
+/// [`AuthorizedHop`].
+#[derive(Debug, Clone)]
+pub struct AuthorizedHttpClient {
+    inner: reqwest::Client,
 }
 
-/// Upstream send errors.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum UpstreamError {
-    #[error("upstream transport not connected yet (implemented in M1/M2)")]
-    NotConnected,
-}
-
-/// Transport boundary enforcing that no outbound request can be dispatched
-/// without a kernel-minted [`AuthorizedHop`].
-pub trait UpstreamClient {
-    fn send<'frame>(&self, hop: AuthorizedHop<'frame>) -> Result<UpstreamReceipt, UpstreamError>;
-}
-
-/// Deterministic in-memory dry-run client used for M0 boundary verification.
-#[derive(Debug, Default)]
-pub struct DryRunUpstreamClient;
-
-impl UpstreamClient for DryRunUpstreamClient {
-    fn send<'frame>(&self, hop: AuthorizedHop<'frame>) -> Result<UpstreamReceipt, UpstreamError> {
-        Ok(UpstreamReceipt {
-            lease_id: hop.lease_id(),
-            request_digest: hop.request_digest(),
-            route: hop.frame().target.route().as_str().to_owned(),
+impl AuthorizedHttpClient {
+    /// Builds an SSRF-hardened HTTP/2 client (no redirects, no ambient proxy, TLS 1.2+ rustls).
+    pub fn new(timeout: Duration) -> Result<Self, CustodyError> {
+        Ok(Self {
+            inner: build_safe_client(timeout)?,
         })
+    }
+
+    /// Constructs an outbound request strictly bound to a verified [`AuthorizedHop`].
+    pub fn build_request<'frame>(
+        &self,
+        hop: &AuthorizedHop<'frame>,
+        method: reqwest::Method,
+        url: Url,
+    ) -> reqwest::RequestBuilder {
+        if let RequestTarget::Http {
+            method: hop_method, ..
+        } = &hop.frame().target
+        {
+            debug_assert_eq!(
+                method.as_str(),
+                hop_method.as_str(),
+                "outbound HTTP method must match AuthorizedHop frame method"
+            );
+        }
+        self.inner.request(method, url)
     }
 }

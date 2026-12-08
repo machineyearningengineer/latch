@@ -18,7 +18,7 @@ use crate::custody::oauth::{now_unix_ms, run_interactive_login};
 use crate::custody::{InteractiveBrowserPrompt, OAuthStaticConfig};
 use crate::grant_bundle::ensure_private_file_mode;
 use crate::hub::custody_sync::{
-    PushRouteSpec, pull_hub_metadata, push_routes_to_hub, push_single_route_to_hub,
+    CredentialKind, PushRouteSpec, pull_hub_metadata, push_routes_to_hub, push_single_route_to_hub,
 };
 use crate::local_clone::{
     LocalExportOptions, create_local_backup, receive_peer_transfer, restore_local_backup,
@@ -222,7 +222,7 @@ pub async fn push_api_key_to_hub_cli(
         allow_unpriced: false,
         allow_loopback,
         blocked_tools: Vec::new(),
-        credential_kind: "api-key".to_owned(),
+        credential_kind: CredentialKind::ApiKey,
         secret_value: Some(api_json),
         issuer: None,
         token_origin: None,
@@ -356,7 +356,7 @@ pub async fn cmd_login_to_hub(
             allow_unpriced: false,
             allow_loopback: tmp_route.allows_loopback(),
             blocked_tools: tmp_route.blocked_tools.clone(),
-            credential_kind: "oauth2".to_owned(),
+            credential_kind: CredentialKind::Oauth2,
             secret_value: Some(token_json.as_str().to_owned()),
             issuer: updated_acct.issuer,
             token_origin: updated_acct.token_origin,

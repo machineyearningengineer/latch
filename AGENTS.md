@@ -1,0 +1,26 @@
+# Agent Contributor Guide
+
+Mechanical checks live in `cargo xtask gate` (`fmt`, `clippy`, `gate-repo`, `gate-types`, `gate-sql`, unit/E2E/proptests). Run `cargo xtask quick` while iterating and `cargo xtask gate` before finishing.
+
+This file covers only the judgment boundaries no linter can decide.
+
+## Architecture & License Boundary
+- **Dual-license split:** `crates/latch-kernel` is **Apache-2.0** (pure policy, canonicalization, Ed25519 leases, money — zero I/O, zero async, zero secret types). `crates/latch` is **AGPL-3.0-only** (CLI, daemon, proxies, custody, Remote Hub). Never pull AGPL code or I/O dependencies into `latch-kernel`.
+- **Single enforcement choke point:** Every outbound upstream request must pass through `latch_kernel::authorize_hop` and `crate::upstream::AuthorizedHttpClient`. Never bypass it with a raw `reqwest::Client`.
+- **Why `panic = "unwind"`:** `mlua` Luau propagates runtime errors across C++ FFI via unwind; release builds must never set `panic = "abort"`.
+
+## Security & Custody Invariants
+- **Zero-secret spokes:** Raw API keys and OAuth tokens never enter child `env`, stdout, stderr, audit events, or non-secret metadata endpoints (`GET /v1/meta/pull`).
+- **Write-only Hub secrets:** Never add a network API that exports raw secrets out of a Hub (not even for `owner`). Disaster recovery stays host-local (`latch hub backup`).
+- **Strict `N = 1` active OAuth custody:** Rotating OAuth2 refresh tokens self-destruct if two machines refresh concurrently. Local→Hub push must hand off (scrub local token once Hub confirms); laptop→laptop clone must skip OAuth tokens by default unless `--move-oauth` scrubs the source after ACK.
+- **No grants in env/argv:** Portable ephemeral-VM grants are accepted only via `stdin` or `0600`/`0400` files (`--grant-file`, `--holder-key-file`), never env vars or positional CLI args.
+- **Wire & storage compatibility:** Binary version skew (`0.1.x` vs `0.2.x`) must never break peers on its own. Freeze golden binary fixtures whenever adding a v1 wire/archive format and only bump major protocol versions when genuinely incompatible.
+
+## UX & Design Judgment (`DESIGN.md`)
+- **Dark Cockpit aesthetic:** 90% monochrome (`#131317` canvas), reserving Amber (`#FBBF24`) strictly for waiting/gates and Coral (`#F87171`) strictly for deny/cut.
+- **Zero decorative clutter:** No middots (`·`), no card-in-card borders, no status pills, no pulsing dots. Keep CLI output quiet and literal (`latch` never prints marketing copy).
+
+## See Also
+- [ARCHITECTURE.md](./ARCHITECTURE.md) — module map and Mermaid trust-boundary diagrams
+- [DESIGN.md](./DESIGN.md) — visual & terminal UX rules
+- [docs/AGENT-SETUP.md](./docs/AGENT-SETUP.md) — user-facing setup & 3-tier secret intake ladder

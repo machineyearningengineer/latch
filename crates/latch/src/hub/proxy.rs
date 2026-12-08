@@ -485,7 +485,7 @@ pub async fn handle_hub_upstream_proxy(
     let Ok(req_method) = reqwest::Method::from_bytes(method.as_str().as_bytes()) else {
         return json_error(StatusCode::METHOD_NOT_ALLOWED, "invalid method");
     };
-    let mut builder = state.client.request(req_method, upstream_url);
+    let mut builder = state.client.build_request(&hop, req_method, upstream_url);
     for (k, v) in &caller_headers {
         let lower = k.as_str().to_ascii_lowercase();
         if matches!(
@@ -537,6 +537,12 @@ pub async fn handle_hub_upstream_proxy(
     };
 
     let status = upstream_resp.status();
+    tracing::info!(
+        route = %route_key.as_str(),
+        subject = %resolved.principal.subject,
+        status = status.as_u16(),
+        "hub upstream response"
+    );
     let is_sse = upstream_resp
         .headers()
         .get(http::header::CONTENT_TYPE)

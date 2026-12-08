@@ -10,6 +10,7 @@ const MAX_ANY_TRACKED_BYTES: usize = 100 * 1024;
 
 const ALLOWED_ROOT_FILES: &[&str] = &[
     ".gitignore",
+    "AGENTS.md",
     "ARCHITECTURE.md",
     "CHANGELOG.md",
     "CONTRIBUTING.md",
@@ -23,10 +24,12 @@ const ALLOWED_ROOT_FILES: &[&str] = &[
     "SECURITY.md",
     "TRADEMARKS.md",
     "clippy.toml",
+    "deny.toml",
 ];
 
 const ALLOWED_ROOT_DIRS: &[&str] = &[
-    ".cargo", ".github", "assets", "bench", "crates", "docs", "npm", "scripts", "site", "xtask",
+    ".cargo", ".github", "assets", "bench", "crates", "docs", "fuzz", "npm", "scripts", "site",
+    "xtask",
 ];
 
 const BANNED_KERNEL_DEPS: &[&str] = &[
@@ -62,7 +65,13 @@ const BANNED_RAW_ENV_LITERALS: &[&str] = &["\"LATCH_LEASE\"", "\"OSC7577_TOKEN\"
 const SQL_DML_PATTERNS: &[&str] = &["SELECT ", "INSERT INTO ", "UPDATE ", "DELETE FROM "];
 
 fn main() -> ExitCode {
-    let task = std::env::args().nth(1).unwrap_or_else(|| "gate".to_owned());
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let task = args
+        .iter()
+        .find(|a| !a.starts_with('-'))
+        .cloned()
+        .unwrap_or_else(|| "gate".to_owned());
+    let locked = args.iter().any(|a| a == "--locked");
     let root = match workspace_root() {
         Ok(p) => p,
         Err(msg) => {
@@ -72,15 +81,16 @@ fn main() -> ExitCode {
     };
 
     let result = match task.as_str() {
-        "gate" => run_all(&root),
+        "gate" => run_all(&root, locked),
+        "quick" => run_quick(&root, locked),
         "fmt" => run_fmt(&root),
-        "clippy" => run_clippy(&root),
+        "clippy" => run_clippy(&root, locked),
         "gate-repo" => run_gate_repo(&root),
         "gate-types" => run_gate_types(&root),
-        "gate-sql" => run_gate_sql(&root),
-        "test" => run_tests(&root),
+        "gate-sql" => run_gate_sql(&root, locked),
+        "test" => run_tests(&root, locked),
         other => Err(format!(
-            "unknown xtask '{other}' (expected: gate | fmt | clippy | gate-repo | gate-types | gate-sql | test)"
+            "unknown xtask '{other}' (expected: gate | quick | fmt | clippy | gate-repo | gate-types | gate-sql | test)"
         )),
     };
 
@@ -96,53 +106,94 @@ fn main() -> ExitCode {
     }
 }
 
-fn run_all(root: &Path) -> Result<(), String> {
+fn run_all(root: &Path, locked: bool) -> Result<(), String> {
     run_fmt(root)?;
-    run_clippy(root)?;
+    run_clippy(root, locked)?;
     run_gate_repo(root)?;
     run_gate_types(root)?;
-    run_gate_sql(root)?;
-    run_tests(root)?;
+    run_gate_sql(root, locked)?;
+    run_optional_external_checks(root)?;
+    run_tests(root, locked)?;
     Ok(())
 }
 
-fn run_gate_sql(root: &Path) -> Result<(), String> {
-    run_cmd(
-        root,
-        "cargo",
-        &[
-            "test",
-            "-p",
-            "latch-cli",
-            "--lib",
-            "store::queries::tests::gate_sql_all_registered_queries_indexed",
-            "--",
-            "--exact",
-        ],
-    )
+/// Fast inner-loop gate: formatting, repo/type/SQL gates, and library unit tests only.
+fn run_quick(root: &Path, locked: bool) -> Result<(), String> {
+    run_fmt(root)?;
+    run_gate_repo(root)?;
+    run_gate_types(root)?;
+    run_gate_sql(root, locked)?;
+    let mut args = vec!["test", "--workspace", "--lib"];
+    if locked {
+        args.push("--locked");
+    }
+    run_cmd(root, "cargo", &args)
+}
+
+fn run_optional_external_checks(root: &Path) -> Result<(), String> {
+    if Command::new("shellcheck")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        run_cmd(
+            root,
+            "shellcheck",
+            &[
+                "scripts/install.sh",
+                "scripts/bump-version.sh",
+                "scripts/render-homebrew-formula.sh",
+            ],
+        )?;
+    }
+    if Command::new("cargo")
+        .args(["deny", "--version"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        run_cmd(
+            root,
+            "cargo",
+            &["deny", "check", "advisories", "licenses", "bans", "sources"],
+        )?;
+    }
+    Ok(())
+}
+
+fn run_gate_sql(root: &Path, locked: bool) -> Result<(), String> {
+    let mut args = vec![
+        "test",
+        "-p",
+        "latch-cli",
+        "--lib",
+        "store::queries::tests::gate_sql_all_registered_queries_indexed",
+    ];
+    if locked {
+        args.push("--locked");
+    }
+    args.extend(["--", "--exact"]);
+    run_cmd(root, "cargo", &args)
 }
 
 fn run_fmt(root: &Path) -> Result<(), String> {
     run_cmd(root, "cargo", &["fmt", "--all", "--", "--check"])
 }
 
-fn run_clippy(root: &Path) -> Result<(), String> {
-    run_cmd(
-        root,
-        "cargo",
-        &[
-            "clippy",
-            "--workspace",
-            "--all-targets",
-            "--",
-            "-D",
-            "warnings",
-        ],
-    )
+fn run_clippy(root: &Path, locked: bool) -> Result<(), String> {
+    let mut args = vec!["clippy", "--workspace", "--all-targets"];
+    if locked {
+        args.push("--locked");
+    }
+    args.extend(["--", "-D", "warnings"]);
+    run_cmd(root, "cargo", &args)
 }
 
-fn run_tests(root: &Path) -> Result<(), String> {
-    run_cmd(root, "cargo", &["test", "--workspace"])
+fn run_tests(root: &Path, locked: bool) -> Result<(), String> {
+    let mut args = vec!["test", "--workspace"];
+    if locked {
+        args.push("--locked");
+    }
+    run_cmd(root, "cargo", &args)
 }
 
 fn run_gate_repo(root: &Path) -> Result<(), String> {
@@ -271,13 +322,16 @@ fn run_gate_types(root: &Path) -> Result<(), String> {
         }
     }
 
-    // 3. Verify AuthorizedHop enforcement on UpstreamClient::send.
+    // 3. Verify AuthorizedHop enforcement on AuthorizedHttpClient::build_request (and no raw reqwest::Client in proxies).
     let upstream_rs = root.join("crates/latch/src/upstream.rs");
     let upstream_text = fs::read_to_string(&upstream_rs)
         .map_err(|e| format!("read {}: {e}", upstream_rs.display()))?;
-    if !upstream_text.contains("fn send") || !upstream_text.contains("AuthorizedHop") {
+    if !upstream_text.contains("struct AuthorizedHttpClient")
+        || !upstream_text.contains("fn build_request")
+        || !upstream_text.contains("AuthorizedHop")
+    {
         violations.push(
-            "crates/latch/src/upstream.rs: UpstreamClient::send must require AuthorizedHop"
+            "crates/latch/src/upstream.rs: AuthorizedHttpClient::build_request must require AuthorizedHop"
                 .to_owned(),
         );
     }
@@ -334,6 +388,29 @@ fn run_gate_types(root: &Path) -> Result<(), String> {
                         ));
                     }
                 }
+            }
+            if matches!(
+                rel.as_str(),
+                "crates/latch/src/pipe/http_proxy/mod.rs"
+                    | "crates/latch/src/pipe/http_proxy/leases.rs"
+                    | "crates/latch/src/hub/proxy.rs"
+                    | "crates/latch/src/hub/state.rs"
+            ) && line.contains("reqwest::Client")
+            {
+                violations.push(format!(
+                    "{rel}:{}: raw reqwest::Client forbidden in proxies; use crate::upstream::AuthorizedHttpClient",
+                    idx + 1
+                ));
+            }
+            if rel != "crates/latch/src/custody/http.rs"
+                && (line.contains("reqwest::Client::new")
+                    || line.contains("reqwest::Client::builder")
+                    || line.contains("reqwest::get("))
+            {
+                violations.push(format!(
+                    "{rel}:{}: raw reqwest client construction forbidden; use crate::custody::http::build_safe_client",
+                    idx + 1
+                ));
             }
             if rel != "crates/latch/src/pipe/mcp/eval.rs" && line.contains("mlua") {
                 violations.push(format!(

@@ -458,7 +458,7 @@ async fn handle_req(req: Request<Incoming>, state: Arc<SharedIntake>) -> Respons
                         .and_then(|u| u.host_str().map(str::to_owned))
                         .is_some_and(|h| matches!(h.as_str(), "127.0.0.1" | "localhost" | "::1")),
                     blocked_tools: Vec::new(),
-                    credential_kind: "api-key".to_owned(),
+                    credential_kind: crate::hub::custody_sync::CredentialKind::ApiKey,
                     secret_value: Some(api_json),
                     issuer: None,
                     token_origin: None,

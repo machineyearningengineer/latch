@@ -12,12 +12,12 @@ use http::{HeaderMap, Method};
 use http_body_util::BodyExt;
 use zeroize::Zeroizing;
 
-use crate::config::{StatePaths, UserConfig};
+use crate::config::{RouteKind, StatePaths, UserConfig};
 use crate::custody::crypto::MasterKey;
 use crate::custody::oauth::now_unix_ms;
 use crate::hub::custody_sync::{
-    HubCustodyPushRequest, HubCustodyPushResponse, HubMetaPullResponse, LocalPullReport,
-    LocalPushReport, PushRouteSpec, is_safe_preset_filename,
+    CredentialKind, HubCustodyPushRequest, HubCustodyPushResponse, HubMetaPullResponse,
+    LocalPullReport, LocalPushReport, PushRouteSpec, is_safe_preset_filename,
 };
 use crate::pipe::tunnel::{
     HubH2Client, PairedHubSession, load_sealed_hub_session, save_sealed_hub_session,
@@ -143,20 +143,23 @@ pub async fn push_routes_to_hub(
                 Ok(None) => None,
                 Err(e) => return Err(e.to_string()),
             };
-            if a.kind == "oauth2" && unsealed.is_some() {
+            if a.parsed_kind() == Some(RouteKind::Oauth2) && unsealed.is_some() {
                 oauth_account_ids.push((route_key.clone(), a.id));
             }
             if let Some(ref txt) = unsealed
-                && a.kind == "api-key"
+                && a.parsed_kind() == Some(RouteKind::ApiKey)
                 && let Ok(parsed_key) = serde_json::from_str::<crate::add::ApiKeySecret>(txt)
             {
                 auth_header = Some(parsed_key.header_name);
                 auth_prefix = Some(parsed_key.header_prefix);
             }
             let ck = if unsealed.is_some() {
-                a.kind.clone()
+                match a.parsed_kind() {
+                    Some(RouteKind::Oauth2) => CredentialKind::Oauth2,
+                    _ => CredentialKind::ApiKey,
+                }
             } else {
-                "none".to_owned()
+                CredentialKind::None
             };
             (
                 ck,
@@ -166,10 +169,10 @@ pub async fn push_routes_to_hub(
                 a.config_json,
             )
         } else {
-            ("none".to_owned(), None, None, None, "{}".to_owned())
+            (CredentialKind::None, None, None, None, "{}".to_owned())
         };
 
-        let hub_route_kind = if route_cfg.kind == "mcp" {
+        let hub_route_kind = if route_cfg.parsed_kind() == Some(RouteKind::Mcp) {
             "mcp".to_owned()
         } else {
             "http".to_owned()

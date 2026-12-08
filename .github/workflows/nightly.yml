@@ -1,0 +1,55 @@
+name: Nightly Security & Formal Verification
+
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+
+jobs:
+  fuzz-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@nightly
+
+      - name: Install native build dependencies and cargo-fuzz
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake build-essential
+          cargo install --locked cargo-fuzz
+
+      - name: Run 30s smoke fuzzing on untrusted wire parsers
+        working-directory: fuzz
+        run: |
+          for target in fuzz_lease_codec fuzz_canonical_path fuzz_sse_events fuzz_dpop_verify; do
+            echo "=== Fuzzing $target ==="
+            cargo +nightly fuzz run "$target" -- -max_total_time=30
+          done
+
+  mutants-kernel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-mutants
+        run: cargo install --locked cargo-mutants
+
+      - name: Run mutation tests on latch-kernel
+        run: cargo mutants -p latch-kernel --timeout 60 --in-place=false
+
+  kani-kernel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Kani
+        run: |
+          cargo install --locked kani-verifier
+          cargo kani setup
+
+      - name: Verify latch-kernel Kani harnesses
+        run: cargo kani -p latch-kernel

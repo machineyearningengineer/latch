@@ -445,7 +445,7 @@ async fn dispatch_authorized_http<'frame>(
         Err(_) => return error_response(StatusCode::METHOD_NOT_ALLOWED, "invalid method"),
     };
 
-    let mut builder = state.client.request(req_method, upstream_url);
+    let mut builder = state.client.build_request(&hop, req_method, upstream_url);
     for (k, v) in &caller_headers {
         let lower = k.as_str().to_ascii_lowercase();
         if matches!(
