@@ -221,6 +221,33 @@ for line in sys.stdin:
     let home_key = format!("{}_HOME", brand::APP_NAME.to_ascii_uppercase());
     let key_env = format!("{}_MASTER_KEY_FILE", brand::APP_NAME.to_ascii_uppercase());
 
+    struct DaemonCleanupGuard {
+        bin: &'static str,
+        home_key: String,
+        state_dir: std::path::PathBuf,
+        key_env: String,
+        key_file: std::path::PathBuf,
+        tmp: std::path::PathBuf,
+    }
+    impl Drop for DaemonCleanupGuard {
+        fn drop(&mut self) {
+            let _ = Command::new(self.bin)
+                .args(["up", "--stop"])
+                .env(&self.home_key, &self.state_dir)
+                .env(&self.key_env, &self.key_file)
+                .output();
+            let _ = std::fs::remove_dir_all(&self.tmp);
+        }
+    }
+    let _cleanup = DaemonCleanupGuard {
+        bin,
+        home_key: home_key.clone(),
+        state_dir: state_dir.clone(),
+        key_env: key_env.clone(),
+        key_file: key_file.clone(),
+        tmp: tmp.clone(),
+    };
+
     // 1. Import mcporter.json
     let imp = Command::new(bin)
         .args(["import", "mcporter"])

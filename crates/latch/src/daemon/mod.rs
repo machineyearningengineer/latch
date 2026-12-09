@@ -178,6 +178,8 @@ pub fn render_launch_agent_plist(binary_path: &Path, state_root: &Path) -> Strin
     <string>up</string>
     <string>--foreground</string>
   </array>
+  <key>WorkingDirectory</key>
+  <string>{log_dir}</string>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>

@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/latch-kernel",
+    "crates/latch-disclaim",
     "crates/latch",
     "xtask",
 ]
