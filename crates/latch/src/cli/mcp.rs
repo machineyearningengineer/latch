@@ -17,7 +17,7 @@ use crate::pipe::mcp::{McpError, McpRouter, NamespacedTool, RouteSummary};
 pub async fn cmd_mcp(args: &[String]) -> ExitCode {
     let Some(sub) = args.first().map(String::as_str) else {
         eprintln!(
-            "usage: {} mcp <list [server] [--schema] [--json] | call <server>.<tool> [--args '<json>'] [--json] | serve [--servers <a,b>] [--profile <name>] [--compact]>",
+            "usage: {} mcp <list [server] [--schema] [--json] [--refresh] | call <server>.<tool> [--args '<json>'] [--json] | serve [--servers <a,b>] [--profile <name>] [--compact]>",
             brand::APP_NAME
         );
         return ExitCode::from(2);
@@ -90,11 +90,13 @@ async fn cmd_mcp_list(paths: &StatePaths, args: &[String]) -> ExitCode {
     let mut server: Option<&str> = None;
     let mut show_schema = false;
     let mut as_json = false;
+    let mut refresh = false;
 
     for arg in args {
         match arg.as_str() {
             "--schema" => show_schema = true,
             "--json" => as_json = true,
+            "--refresh" => refresh = true,
             other if !other.starts_with('-') && server.is_none() => server = Some(other),
             other => {
                 eprintln!("error: unexpected argument '{other}'");
@@ -104,6 +106,11 @@ async fn cmd_mcp_list(paths: &StatePaths, args: &[String]) -> ExitCode {
     }
 
     if let Some(route) = server {
+        // Drop the cached `on-demand` tool list so this listing relaunches the server.
+        if refresh && latch_kernel::RouteKey::parse(route).is_ok() {
+            let _ =
+                std::fs::remove_file(paths.stdio_tool_cache_dir().join(format!("{route}.json")));
+        }
         match fetch_tools_via_daemon_or_local(paths, route).await {
             Ok(tools) => {
                 if as_json {
