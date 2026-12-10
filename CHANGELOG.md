@@ -4,6 +4,8 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-10
+
 ### Fixed
 - Security: rusqlite 0.35 → 0.43 (bundled SQLite fix for RUSTSEC-2026-0459); drop unmaintained `rustls-pemfile` for `rustls-pki-types` PEM parsing (RUSTSEC-2025-0134); serde 1.0.230 (1.0.229 yanked). RUSTSEC-2026-0620 (curve25519-dalek AVX-512, nightly-only) is ignored with justification in `deny.toml`.
 
@@ -97,7 +99,10 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - Remote Hub (`latch hub`) with 6-digit SPAKE2+ pairing over TLS 1.3 (`X25519MLKEM768`), offline lease attenuation (`latch grant --save-as <alias>`, automatic `--hub --budget` child attenuation), RFC 9449 DPoP, on-behalf-of intersection, fork-safe CI OIDC (`latch up --oidc --alias <name>`), signed webhook bridge, `1Password` / `Bitwarden` / `SOPS` sync adapters, encrypted DR backups, and `<100 ms` active stream revocation (`latch revoke`).
 - Mechanical workspace gate (`cargo xtask gate`) covering formatting, clippy, tracked-file limits, type boundaries, SQL query plans, cross-boundary E2E tests, and 80,000 kernel property-test cases.
 
-[Unreleased]: https://github.com/machineyearningengineer/latch/compare/v0.1.3...HEAD
+[Unreleased]: https://github.com/machineyearningengineer/latch/compare/v0.1.6...HEAD
+[0.1.6]: https://github.com/machineyearningengineer/latch/compare/v0.1.5...v0.1.6
+[0.1.5]: https://github.com/machineyearningengineer/latch/compare/v0.1.4...v0.1.5
+[0.1.4]: https://github.com/machineyearningengineer/latch/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/machineyearningengineer/latch/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/machineyearningengineer/latch/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/machineyearningengineer/latch/compare/v0.1.0...v0.1.1
