@@ -1,17 +1,24 @@
 //! MCP CLI subcommands (`latch mcp list | call | serve`) and quiet table formatting.
 
+use std::collections::HashSet;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use latch_kernel::brand;
 use serde_json::Value;
 
+use crate::action_card::ActionCard;
 use crate::config::StatePaths;
 use crate::custody::crypto::load_or_create_master_key;
+use crate::custody::oauth::now_unix_ms;
 use crate::custody::{AUTH_REQUIRED_EXIT_CODE, CustodyError};
 use crate::daemon::ipc::{DataRequest, DataResponse, is_daemon_alive, send_data};
+use crate::gate::{GATE_WAIT, format_gate_id};
 use crate::mcp_serve::run_mcp_stdio_server;
 use crate::pipe::mcp::protocol::McpCallResult;
 use crate::pipe::mcp::{McpError, McpRouter, NamespacedTool, RouteSummary};
+use crate::store::Store;
+use crate::store::m2::GateRow;
 
 /// Handles `latch mcp <list | call | serve>`.
 pub async fn cmd_mcp(args: &[String]) -> ExitCode {
@@ -287,17 +294,17 @@ async fn call_tool_via_daemon_or_local(
     arguments: Value,
 ) -> Result<McpCallResult, (u8, String)> {
     if is_daemon_alive(&paths.data_sock).await {
-        return match send_data(
-            &paths.data_sock,
-            &DataRequest::CallTool {
-                route: route.to_owned(),
-                tool: tool.to_owned(),
-                arguments,
-            },
-        )
-        .await
-        .map_err(|e| (1u8, e.to_string()))?
-        {
+        let request = DataRequest::CallTool {
+            route: route.to_owned(),
+            tool: tool.to_owned(),
+            arguments,
+        };
+        let call = send_data(&paths.data_sock, &request);
+        let reply = tokio::select! {
+            reply = call => reply,
+            () = announce_new_gate(paths, route) => unreachable!("announce_new_gate never returns"),
+        };
+        return match reply.map_err(|e| (1u8, e.to_string()))? {
             DataResponse::CallResult { result } => Ok(result),
             DataResponse::Error { code, message } => {
                 let exit = if code == "auth_required" {
@@ -320,6 +327,42 @@ async fn call_tool_via_daemon_or_local(
         .map_err(mcp_err_to_exit);
     router.shutdown().await;
     res
+}
+
+/// Tells the operator, once, how to approve a gate this call opens on `route`.
+/// A gated call otherwise waits in silence until `GATE_WAIT` runs out. Never returns.
+async fn announce_new_gate(paths: &StatePaths, route: &str) {
+    let pending = |store: &Store| -> Vec<GateRow> {
+        store
+            .list_pending_gates(now_unix_ms(), 200)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|g| g.route == route)
+            .collect()
+    };
+    let Ok(store) = Store::open(&paths.db_file) else {
+        return std::future::pending().await;
+    };
+    let before: HashSet<[u8; 16]> = pending(&store).iter().map(|g| g.id).collect();
+    let mut tick = tokio::time::interval(Duration::from_millis(500));
+    loop {
+        tick.tick().await;
+        if let Some(gate) = pending(&store)
+            .into_iter()
+            .find(|g| !before.contains(&g.id))
+        {
+            let card = ActionCard::decode_storage(&gate.display_summary);
+            let id = format_gate_id(gate.id);
+            eprintln!(
+                "waiting for approval ({}s): {}\n  approve: {} gate {id}\n  deny:    {} gate {id} --deny",
+                GATE_WAIT.as_secs(),
+                card.headline,
+                brand::APP_NAME,
+                brand::APP_NAME,
+            );
+            return std::future::pending().await;
+        }
+    }
 }
 
 fn mcp_err_to_exit(err: McpError) -> (u8, String) {

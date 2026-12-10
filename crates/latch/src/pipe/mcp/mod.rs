@@ -10,7 +10,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use ed25519_dalek::SigningKey;
 use latch_kernel::{
@@ -495,7 +495,7 @@ impl McpRouter {
                         route,
                         request_digest,
                         &summary,
-                        Duration::from_secs(120),
+                        crate::gate::GATE_WAIT,
                     )
                     .await
                 {

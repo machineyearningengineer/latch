@@ -4,6 +4,9 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ## [Unreleased]
 
+### Fixed
+- `latch mcp call` no longer gives up before a gate can be approved. The CLI waited 90s while a gated MCP tool call waits 120s for `latch gate`, so every gated call ended in "IPC request timed out", even when approved late. The IPC deadline now outlives the gate wait (checked at compile time), and the CLI prints the pending gate's id with the approve and deny commands as soon as the gate opens.
+
 ## [0.1.6] - 2026-12-10
 
 ### Fixed
