@@ -270,6 +270,7 @@ jobs:
             exit 1
           fi
           cargo publish -p latch-kernel --locked
+          cargo publish -p latch-disclaim --locked
           sleep 25
           cargo publish -p latch-cli --locked
 

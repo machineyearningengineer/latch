@@ -22,6 +22,10 @@ curl -fsSL https://raw.githubusercontent.com/machineyearningengineer/latch/main/
 
 Re-run the same command to upgrade. Override the install path with `LATCH_INSTALL_DIR` or pin a version with `LATCH_VERSION=v0.1.0`.
 
+### macOS privacy prompts
+
+`latch` never needs App Management, Full Disk Access or Automation itself. Each `stdio` MCP server it starts is its own macOS privacy identity, so if a server needs one of those permissions, the prompt names that server (or its interpreter, such as `node` or `python3`) and you grant it there, not to `latch`.
+
 ## Cargo / cargo-binstall
 
 Install a prebuilt binary via [`cargo-binstall`](https://github.com/cargo-bins/cargo-binstall) or compile from source (requires Rust `1.89+`, plus `cmake` and a C compiler on Linux):

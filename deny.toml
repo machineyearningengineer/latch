@@ -6,7 +6,12 @@ all-features = true
 
 [advisories]
 version = 2
-ignore = []
+ignore = [
+    # curve25519-dalek 4.x AVX-512 backend miscompute. That backend only exists on
+    # nightly with the `simd_avx512` cfg; latch builds on stable, so it is never
+    # selected. No 4.x fix exists and ed25519-dalek 2.x pins ^4.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend is nightly-only; latch builds on stable" },
+]
 
 [licenses]
 version = 2

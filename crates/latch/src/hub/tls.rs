@@ -1,10 +1,10 @@
 //! PQC TLS 1.3 (`rustls` + `aws-lc-rs` `X25519MLKEM768`) over HTTP/2 server & client builders.
 
-use std::io::BufReader;
 use std::path::Path;
 use std::sync::Arc;
 
 use rustls::crypto::CryptoProvider;
+use rustls::pki_types::pem::{self, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use thiserror::Error;
@@ -14,6 +14,8 @@ use thiserror::Error;
 pub enum TlsError {
     #[error("filesystem error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("invalid PEM: {0}")]
+    Pem(#[from] pem::Error),
     #[error("rustls error: {0}")]
     Rustls(#[from] rustls::Error),
     #[error("failed generating dev TLS certificate: {0}")]
@@ -84,12 +86,15 @@ pub fn build_hub_server_config(
     key_pem: &[u8],
 ) -> Result<Arc<ServerConfig>, TlsError> {
     let certs: Vec<CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut BufReader::new(cert_pem)).collect::<Result<Vec<_>, _>>()?;
+        CertificateDer::pem_slice_iter(cert_pem).collect::<Result<Vec<_>, _>>()?;
     if certs.is_empty() {
         return Err(TlsError::NoCerts);
     }
     let key: PrivateKeyDer<'static> =
-        rustls_pemfile::private_key(&mut BufReader::new(key_pem))?.ok_or(TlsError::NoPrivateKey)?;
+        PrivateKeyDer::from_pem_slice(key_pem).map_err(|e| match e {
+            pem::Error::NoItemsFound => TlsError::NoPrivateKey,
+            e => TlsError::Pem(e),
+        })?;
 
     let mut cfg = ServerConfig::builder_with_provider(pqc_crypto_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -106,7 +111,7 @@ pub fn build_hub_client_config(ca_cert_pem: Option<&[u8]>) -> Result<Arc<ClientC
     let mut roots = RootCertStore::empty();
     if let Some(pem) = ca_cert_pem {
         let certs: Vec<CertificateDer<'static>> =
-            rustls_pemfile::certs(&mut BufReader::new(pem)).collect::<Result<Vec<_>, _>>()?;
+            CertificateDer::pem_slice_iter(pem).collect::<Result<Vec<_>, _>>()?;
         if certs.is_empty() {
             return Err(TlsError::NoCerts);
         }
@@ -152,8 +157,7 @@ fn webpki_roots_fallback() -> Vec<rustls::pki_types::TrustAnchor<'static>> {
     ] {
         if let Ok(bytes) = std::fs::read(path) {
             let mut store = RootCertStore::empty();
-            let mut reader = BufReader::new(bytes.as_slice());
-            for cert in rustls_pemfile::certs(&mut reader).flatten() {
+            for cert in CertificateDer::pem_slice_iter(&bytes).flatten() {
                 let _ = store.add(cert);
             }
             if !store.is_empty() {

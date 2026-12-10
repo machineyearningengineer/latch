@@ -1,10 +1,23 @@
 //! Safe child-process spawning with scrubbed environment and control-plane lease guard.
 
 use std::ffi::{OsStr, OsString};
+use std::path::PathBuf;
 use std::process::Command;
+use std::sync::OnceLock;
 
 use latch_kernel::brand;
 use thiserror::Error;
+
+/// Hidden first argument that turns the `latch` binary into a TCC-disclaiming exec trampoline.
+pub const EXEC_DISCLAIMED_ARG: &str = "__exec-disclaimed";
+
+static EXEC_TRAMPOLINE: OnceLock<PathBuf> = OnceLock::new();
+
+/// Called by the `latch` binary (which handles [`EXEC_DISCLAIMED_ARG`]) so [`disclaimed_command`]
+/// can route through it. Library embedders that never call this spawn children directly.
+pub fn enable_exec_trampoline(latch_binary: PathBuf) {
+    let _ = EXEC_TRAMPOLINE.set(latch_binary);
+}
 
 const SAFE_INHERITED_ENV: &[&str] = &["PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "TMPDIR"];
 
@@ -62,6 +75,27 @@ where
     }
 
     Ok(cmd)
+}
+
+/// Builds a scrubbed [`Command`] for a long-running third-party child (`stdio` MCP servers).
+///
+/// On macOS (once [`enable_exec_trampoline`] ran) the child is launched through
+/// `latch __exec-disclaimed -- <program> <args>`, which
+/// `exec`s the program with `responsibility_spawnattrs_setdisclaim`. TCC then attributes the
+/// child's privacy/App Management requests to the child itself instead of blaming `latch`, and
+/// grants a user gives `latch` never leak to the MCP servers it hosts. Same PID, pipes and env.
+pub fn disclaimed_command(program: &str, args: &[String]) -> Result<Command, ProcessError> {
+    if cfg!(target_os = "macos")
+        && let Some(exe) = EXEC_TRAMPOLINE.get()
+    {
+        let mut cmd = scrubbed_command(exe, Vec::<(&str, &str)>::new())?;
+        cmd.args([EXEC_DISCLAIMED_ARG, "--", program]).args(args);
+        Ok(cmd)
+    } else {
+        let mut cmd = scrubbed_command(program, Vec::<(&str, &str)>::new())?;
+        cmd.args(args);
+        Ok(cmd)
+    }
 }
 
 /// Builds a child [`Command`] for `latch run` with a cleared environment,

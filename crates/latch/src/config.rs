@@ -77,6 +77,12 @@ impl StatePaths {
         }
     }
 
+    /// Cache of `on-demand` stdio tool lists (one `<route>.json` each).
+    #[must_use]
+    pub fn stdio_tool_cache_dir(&self) -> PathBuf {
+        self.root.join("cache").join("stdio-tools")
+    }
+
     /// Ensures the state directory exists with `0700` permissions on Unix.
     pub fn ensure_dirs(&self) -> Result<(), ConfigError> {
         std::fs::create_dir_all(&self.root)?;

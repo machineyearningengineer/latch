@@ -132,13 +132,14 @@ impl McpRouter {
         getrandom::fill(&mut key_seed)
             .map_err(|e| McpError::Custody(CustodyError::Crypto(format!("rng failed: {e}"))))?;
 
+        let stdio_pool = StdioMcpPool::new(paths.stdio_tool_cache_dir());
         Ok(Arc::new(Self {
             paths,
             master_key,
             owner_id,
             local_root_key: SigningKey::from_bytes(&key_seed),
             config: RwLock::new(config),
-            stdio_pool: StdioMcpPool::new(),
+            stdio_pool,
             http_client,
             extensions: McpExtensions::new(),
             eval_pool: EvalPool::new(),

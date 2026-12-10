@@ -35,6 +35,7 @@ http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
+latch-disclaim = { version = "0.1.5", path = "../latch-disclaim" }
 latch-kernel = { version = "0.1.5", path = "../latch-kernel" }
 mlua.workspace = true
 rcgen.workspace = true
@@ -42,7 +43,6 @@ reqwest.workspace = true
 rlimit.workspace = true
 rusqlite.workspace = true
 rustls.workspace = true
-rustls-pemfile.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
