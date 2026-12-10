@@ -13,7 +13,9 @@ use crate::pipe::mcp::protocol::McpCallResult;
 use crate::pipe::mcp::{NamespacedTool, RouteSummary};
 use crate::process::ensure_not_inside_lease;
 
-const IPC_TIMEOUT: Duration = Duration::from_secs(90);
+/// Outlives a gated tool call, so the caller hears the gate's outcome instead of timing out first.
+const IPC_TIMEOUT: Duration = Duration::from_secs(crate::gate::GATE_WAIT.as_secs() + 30);
+const _: () = assert!(IPC_TIMEOUT.as_secs() > crate::gate::GATE_WAIT.as_secs());
 
 /// IPC errors.
 #[derive(Debug, Error)]
