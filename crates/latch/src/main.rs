@@ -1,7 +1,44 @@
+use std::ffi::OsString;
+use std::io::Write as _;
 use std::process::ExitCode;
 
+fn main() -> ExitCode {
+    let mut argv = std::env::args_os().skip(1);
+    if argv
+        .next()
+        .is_some_and(|a| a == latch::process::EXEC_DISCLAIMED_ARG)
+    {
+        return exec_disclaimed(argv.collect());
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        latch::process::enable_exec_trampoline(exe);
+    }
+    run()
+}
+
+/// `latch __exec-disclaimed -- <program> [args...]`: replaces this process with `program`,
+/// disclaiming macOS TCC responsibility so the child is attributed to itself, not `latch`.
+fn exec_disclaimed(rest: Vec<OsString>) -> ExitCode {
+    let rest = rest.strip_prefix(&[OsString::from("--")]).unwrap_or(&rest);
+    let Some((program, args)) = rest.split_first() else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "usage: latch {} -- <program> [args...]",
+            latch::process::EXEC_DISCLAIMED_ARG
+        );
+        return ExitCode::from(2);
+    };
+    let err = latch_disclaim::exec_disclaimed(program, args);
+    let _ = writeln!(
+        std::io::stderr(),
+        "latch: failed to exec '{}': {err}",
+        program.to_string_lossy()
+    );
+    ExitCode::from(127)
+}
+
 #[tokio::main]
-async fn main() -> ExitCode {
+async fn run() -> ExitCode {
     // Prevent core dumps from leaking unsealed secrets in memory (`RLIMIT_CORE = 0`).
     #[cfg(unix)]
     {

@@ -1,11 +1,13 @@
 //! Local `stdio` MCP child pool with scrubbed env, stderr ring buffer, and keep-alive management.
 
 use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
@@ -17,7 +19,7 @@ use crate::pipe::mcp::protocol::{
     DEFAULT_INIT_PROTOCOL_VERSION, JsonRpcNotification, JsonRpcRequest, McpCallResult, McpToolDef,
     fail_closed_server_request_reply, initialize_params,
 };
-use crate::process::scrubbed_command;
+use crate::process::disclaimed_command;
 
 const STDERR_RING_CAPACITY: usize = 200;
 const STDIO_RPC_TIMEOUT: Duration = Duration::from_secs(60);
@@ -40,9 +42,8 @@ impl StdioProcess {
             McpError::Config(format!("stdio route '{route_key}' missing 'command'"))
         })?;
 
-        let mut std_cmd = scrubbed_command(program, Vec::<(&str, &str)>::new())
-            .map_err(|e| McpError::Process(e.to_string()))?;
-        std_cmd.args(&cfg.args);
+        let mut std_cmd =
+            disclaimed_command(program, &cfg.args).map_err(|e| McpError::Process(e.to_string()))?;
         if let Some(cwd) = cfg.cwd.as_deref() {
             std_cmd.current_dir(cwd);
         }
@@ -198,16 +199,21 @@ impl StdioProcess {
 }
 
 /// Manages local `stdio` MCP processes (`keep-alive` pooled vs `on-demand` ephemeral) and stderr logs.
-#[derive(Default)]
 pub struct StdioMcpPool {
     processes: Mutex<HashMap<String, Arc<Mutex<Option<StdioProcess>>>>>,
     stderr_logs: Mutex<HashMap<String, Arc<Mutex<VecDeque<String>>>>>,
+    /// Where `on-demand` tool lists are cached so listing never launches the server.
+    tool_cache_dir: PathBuf,
 }
 
 impl StdioMcpPool {
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(tool_cache_dir: PathBuf) -> Self {
+        Self {
+            processes: Mutex::default(),
+            stderr_logs: Mutex::default(),
+            tool_cache_dir,
+        }
     }
 
     async fn ring_for(&self, route_key: &str) -> Arc<Mutex<VecDeque<String>>> {
@@ -261,10 +267,19 @@ impl StdioMcpPool {
                 "stdio route '{route_key}' failed after reconnect"
             )))
         } else {
+            // `on-demand` servers only launch for a real `tools/call`: listing is served from a
+            // cache keyed on the launch spec + program binary, refreshed after `TOOL_CACHE_TTL`.
+            let cache_file = self.tool_cache_dir.join(format!("{route_key}.json"));
+            let fingerprint = launch_fingerprint(cfg);
+            if let Some(tools) = read_tool_cache(&cache_file, &fingerprint) {
+                return Ok(tools);
+            }
             let mut proc = StdioProcess::spawn_and_init(route_key, cfg, ring).await?;
             let tools = fetch_all_tools(&mut proc).await;
             let _ = proc.child.kill().await;
-            tools
+            let tools = tools?;
+            write_tool_cache(&cache_file, &fingerprint, &tools);
+            Ok(tools)
         }
     }
 
@@ -390,6 +405,68 @@ impl StdioMcpPool {
                 let _ = proc.child.kill().await;
             }
         }
+    }
+}
+
+const TOOL_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+#[derive(Serialize, Deserialize)]
+struct ToolCache {
+    fingerprint: String,
+    tools: Vec<McpToolDef>,
+}
+
+/// Identifies what an `on-demand` server would launch: version, command, args, cwd, and the
+/// resolved program's size + mtime (so upgrading the server binary invalidates the cache).
+fn launch_fingerprint(cfg: &RouteConfig) -> String {
+    let program = cfg.command.as_deref().unwrap_or_default();
+    let resolved = if program.contains('/') {
+        Some(PathBuf::from(program))
+    } else {
+        std::env::var_os("PATH").and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|dir| dir.join(program))
+                .find(|p| p.is_file())
+        })
+    };
+    let binary = resolved
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map(|m| (m.len(), m.modified().ok()));
+    let spec = format!(
+        "{}\0{program}\0{:?}\0{:?}\0{binary:?}",
+        env!("CARGO_PKG_VERSION"),
+        cfg.args,
+        cfg.cwd
+    );
+    blake3::hash(spec.as_bytes()).to_hex().to_string()
+}
+
+fn read_tool_cache(path: &Path, fingerprint: &str) -> Option<Vec<McpToolDef>> {
+    let age = std::fs::metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .elapsed()
+        .ok()?;
+    if age > TOOL_CACHE_TTL {
+        return None;
+    }
+    let cache: ToolCache = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    (cache.fingerprint == fingerprint).then_some(cache.tools)
+}
+
+/// Best-effort atomic write; a failed write only means the next list launches the server again.
+fn write_tool_cache(path: &Path, fingerprint: &str, tools: &[McpToolDef]) {
+    let Some(dir) = path.parent() else { return };
+    let Ok(bytes) = serde_json::to_vec(&ToolCache {
+        fingerprint: fingerprint.to_owned(),
+        tools: tools.to_vec(),
+    }) else {
+        return;
+    };
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    if std::fs::create_dir_all(dir).is_ok() && std::fs::write(&tmp, bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
     }
 }
 

@@ -905,6 +905,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "latch-disclaim",
  "latch-kernel",
  "mlua",
  "rcgen",
@@ -926,6 +927,10 @@ dependencies = [
  "uuid",
  "zeroize",
 ]
+
+[[package]]
+name = "latch-disclaim"
+version = "0.1.5"
 
 [[package]]
 name = "latch-kernel"

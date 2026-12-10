@@ -4,6 +4,12 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ## [Unreleased]
 
+### Fixed
+
+- macOS: `stdio` MCP servers no longer run under `latch`'s privacy identity. Each child is launched through a hidden `latch __exec-disclaimed` trampoline (`posix_spawn` + `POSIX_SPAWN_SETEXEC` + `responsibility_spawnattrs_setdisclaim`, isolated in the new `latch-disclaim` crate), so TCC prompts such as "latch was prevented from modifying apps" name the MCP server that asked, and permissions granted to `latch` never pass to the servers it hosts.
+- `on-demand` `stdio` MCP servers are no longer launched just to list tools: tool lists are cached in `~/.latch/cache/stdio-tools/` (keyed on version, command, args, cwd and the program binary's size/mtime, refreshed after 24h), so only a real `tools/call` starts the server.
+- The generated LaunchAgent plist sets `WorkingDirectory`, and `cli_e2e` always stops its test daemon, even on panic.
+
 ## [0.1.5] - 2026-12-08
 
 ### Added
