@@ -5,6 +5,7 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 ## [Unreleased]
 
 ### Fixed
+- Security: rusqlite 0.35 → 0.43 (bundled SQLite fix for RUSTSEC-2026-0459); drop unmaintained `rustls-pemfile` for `rustls-pki-types` PEM parsing (RUSTSEC-2025-0134); serde 1.0.230 (1.0.229 yanked). RUSTSEC-2026-0620 (curve25519-dalek AVX-512, nightly-only) is ignored with justification in `deny.toml`.
 
 - macOS: `stdio` MCP servers no longer run under `latch`'s privacy identity. Each child is launched through a hidden `latch __exec-disclaimed` trampoline (`posix_spawn` + `POSIX_SPAWN_SETEXEC` + `responsibility_spawnattrs_setdisclaim`, isolated in the new `latch-disclaim` crate), so TCC prompts such as "latch was prevented from modifying apps" name the MCP server that asked, and permissions granted to `latch` never pass to the servers it hosts.
 - `on-demand` `stdio` MCP servers are no longer launched just to list tools: tool lists are cached in `~/.latch/cache/stdio-tools/` (keyed on version, command, args, cwd and the program binary's size/mtime, refreshed after 24h or by `latch mcp list <route> --refresh`), so only a real `tools/call` starts the server.
