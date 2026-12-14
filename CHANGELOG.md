@@ -4,6 +4,11 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-14
+
+### Added
+- MCP routes can exempt exact `operation` names from an explicit tool gate. All other operations still require approval.
+
 ### Fixed
 - `latch mcp call` no longer gives up before a gate can be approved. The CLI waited 90s while a gated MCP tool call waits 120s for `latch gate`, so every gated call ended in "IPC request timed out", even when approved late. The IPC deadline now outlives the gate wait (checked at compile time), and the CLI prints the pending gate's id with the approve and deny commands as soon as the gate opens.
 
@@ -102,7 +107,8 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - Remote Hub (`latch hub`) with 6-digit SPAKE2+ pairing over TLS 1.3 (`X25519MLKEM768`), offline lease attenuation (`latch grant --save-as <alias>`, automatic `--hub --budget` child attenuation), RFC 9449 DPoP, on-behalf-of intersection, fork-safe CI OIDC (`latch up --oidc --alias <name>`), signed webhook bridge, `1Password` / `Bitwarden` / `SOPS` sync adapters, encrypted DR backups, and `<100 ms` active stream revocation (`latch revoke`).
 - Mechanical workspace gate (`cargo xtask gate`) covering formatting, clippy, tracked-file limits, type boundaries, SQL query plans, cross-boundary E2E tests, and 80,000 kernel property-test cases.
 
-[Unreleased]: https://github.com/machineyearningengineer/latch/compare/v0.1.6...HEAD
+[Unreleased]: https://github.com/machineyearningengineer/latch/compare/v0.1.7...HEAD
+[0.1.7]: https://github.com/machineyearningengineer/latch/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/machineyearningengineer/latch/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/machineyearningengineer/latch/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/machineyearningengineer/latch/compare/v0.1.3...v0.1.4
