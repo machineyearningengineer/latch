@@ -76,6 +76,23 @@ To expose a filtered MCP server to an agent client over stdio:
 latch mcp serve --servers github,linear --compact
 ```
 
+For a dispatcher that selects exactly one operation via a top-level string,
+gate the tool and exempt only verified read operations.
+
+```toml
+[routes.example]
+kind = "oauth2"
+url = "https://example.org/mcp"
+gate_tools = ["mail"]
+ungated_operations.mail = ["messages.list", "messages.get"]
+```
+
+The exception accepts only an exact `operation` and optional object `input`.
+Extra fields, batches, and unknown operations keep the gate. Blocked tools,
+required environment checks and destructive hints still apply. Older clients
+ignore the exception and keep the gate. Only use this with a trusted dispatcher
+whose input cannot override the operation.
+
 ### Pair with a Remote Hub (multi-machine, CI, or teams)
 
 Ask the user for their 6-digit pairing code and Hub host, then run:

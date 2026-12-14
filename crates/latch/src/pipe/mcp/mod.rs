@@ -456,7 +456,7 @@ impl McpRouter {
             },
             &payload_bytes,
         );
-        let policy = route_cfg.to_kernel_policy(&route_key);
+        let policy = route_cfg.policy_for_call(&route_key, tool, &arguments);
         let ctx = current_env_context(&route_cfg);
 
         let hop = match authorize_hop(&verified_lease, &policy, None, &frame, &ctx, None) {
