@@ -440,7 +440,11 @@ async fn handle_data_conn(
             route,
             tool,
             arguments,
-        }) => match router.call_tool(&route, &tool, arguments).await {
+            acp_session,
+        }) => match router
+            .call_with_context(&route, &tool, arguments, acp_session.as_deref())
+            .await
+        {
             Ok(result) => DataResponse::CallResult { result },
             Err(e) => map_mcp_err(e),
         },

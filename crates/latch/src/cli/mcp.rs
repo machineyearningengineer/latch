@@ -293,8 +293,10 @@ async fn call_tool_via_daemon_or_local(
     tool: &str,
     arguments: Value,
 ) -> Result<McpCallResult, (u8, String)> {
+    let acp_session = std::env::var("ACP_SESSION_TAG").ok();
     if is_daemon_alive(&paths.data_sock).await {
         let request = DataRequest::CallTool {
+            acp_session,
             route: route.to_owned(),
             tool: tool.to_owned(),
             arguments,
@@ -322,7 +324,7 @@ async fn call_tool_via_daemon_or_local(
         .map_err(|e| (1u8, e.to_string()))?;
     let router = McpRouter::new(paths.clone(), key).map_err(|e| (1u8, e.to_string()))?;
     let res = router
-        .call_tool(route, tool, arguments)
+        .call_with_context(route, tool, arguments, acp_session.as_deref())
         .await
         .map_err(mcp_err_to_exit);
     router.shutdown().await;

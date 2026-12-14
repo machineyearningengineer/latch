@@ -105,6 +105,9 @@ pub enum DataRequest {
         route: Option<String>,
     },
     CallTool {
+        /// Untrusted display context. Never part of the request sent upstream.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        acp_session: Option<String>,
         route: String,
         tool: String,
         arguments: Value,
