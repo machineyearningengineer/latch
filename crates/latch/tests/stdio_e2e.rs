@@ -65,6 +65,7 @@ for raw in sys.stdin:
                 lifecycle: "on-demand".to_owned(),
                 blocked_tools: Vec::new(),
                 gate_tools: Vec::new(),
+                ungated_operations: std::collections::BTreeMap::new(),
                 allow_destructive: false,
                 require_env: Vec::new(),
                 oauth: None,

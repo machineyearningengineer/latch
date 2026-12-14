@@ -294,6 +294,7 @@ pub async fn cmd_login_to_hub(
             lifecycle: "on-demand".to_owned(),
             blocked_tools: Vec::new(),
             gate_tools: Vec::new(),
+            ungated_operations: std::collections::BTreeMap::new(),
             allow_destructive: false,
             require_env: Vec::new(),
             oauth: None,

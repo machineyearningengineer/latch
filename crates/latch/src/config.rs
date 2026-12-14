@@ -180,6 +180,9 @@ pub struct RouteConfig {
     pub blocked_tools: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gate_tools: Vec<String>,
+    /// Exact operation names exempt from the named tool's explicit gate only.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ungated_operations: BTreeMap<String, BTreeSet<String>>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub allow_destructive: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -242,6 +245,32 @@ impl RouteConfig {
     /// `require_env`, and `Allow` for all other tools on `route_key`).
     #[must_use]
     pub fn to_kernel_policy(&self, route_key: &RouteKey) -> Policy {
+        self.compile_policy(route_key, None)
+    }
+
+    /// Bind this policy to one dispatch. Never cache it for subsequent requests.
+    pub(crate) fn policy_for_call(
+        &self,
+        route_key: &RouteKey,
+        tool: &str,
+        arguments: &serde_json::Value,
+    ) -> Policy {
+        let exempt = self.ungated_operations.get(tool).is_some_and(|allowed| {
+            let Some(args) = arguments.as_object() else {
+                return false;
+            };
+            args.keys()
+                .all(|key| matches!(key.as_str(), "operation" | "input"))
+                && args.get("input").is_none_or(serde_json::Value::is_object)
+                && args
+                    .get("operation")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|op| !op.trim().is_empty() && allowed.contains(op))
+        });
+        self.compile_policy(route_key, exempt.then_some(tool))
+    }
+
+    fn compile_policy(&self, route_key: &RouteKey, exempt: Option<&str>) -> Policy {
         let mut blocked_tools = BTreeSet::new();
         for raw_tool in &self.blocked_tools {
             if let Ok(tool_name) = ToolName::parse(raw_tool) {
@@ -271,6 +300,9 @@ impl RouteConfig {
             });
         }
         for raw_tool in &self.gate_tools {
+            if Some(raw_tool.as_str()) == exempt {
+                continue;
+            }
             if let Ok(tool_name) = ToolName::parse(raw_tool) {
                 rules.push(PolicyRule {
                     matcher: RuleMatcher::McpTool {
@@ -366,6 +398,74 @@ impl UserConfig {
             let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
         }
         std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use latch_kernel::{EvalContext, RequestTarget, ToolAnnotations};
+    use serde_json::json;
+
+    #[test]
+    fn dispatcher_exception_is_exact_and_preserves_other_rules()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut cfg: RouteConfig = toml::from_str(
+            r#"
+            kind = "stdio"
+            gate_tools = ["mail", "other"]
+            ungated_operations.mail = ["messages.list"]
+        "#,
+        )?;
+        let route = RouteKey::parse("test")?;
+        let mut target = RequestTarget::McpTool {
+            route: route.clone(),
+            tool: ToolName::parse("mail")?,
+            annotations: ToolAnnotations::default(),
+        };
+        let ctx = EvalContext {
+            satisfied_needs: BTreeSet::new(),
+        };
+        let read = json!({"operation":"messages.list", "input":{"limit":2}});
+        let allowed = cfg.policy_for_call(&route, "mail", &read);
+        assert_eq!(allowed.evaluate(&target, &ctx).verdict, Verdict::Allow);
+        for args in [
+            json!({}),
+            json!({"operation":"messages.send"}),
+            json!({"operation":"messages.list.extra"}),
+            json!({"operation":["messages.list"]}),
+            json!({"operation":"messages.list", "input":[]}),
+            json!({"operation":"messages.list","calls":[{"operation":"messages.send"}]}),
+        ] {
+            assert_eq!(
+                cfg.policy_for_call(&route, "mail", &args)
+                    .evaluate(&target, &ctx)
+                    .verdict,
+                Verdict::Gate
+            );
+        }
+        assert_eq!(
+            cfg.to_kernel_policy(&route).evaluate(&target, &ctx).verdict,
+            Verdict::Gate
+        );
+        assert_eq!(
+            cfg.policy_for_call(&route, "other", &read)
+                .evaluate(&target, &ctx)
+                .verdict,
+            Verdict::Gate
+        );
+        cfg.blocked_tools.push("mail".to_owned());
+        assert_eq!(
+            cfg.policy_for_call(&route, "mail", &read)
+                .evaluate(&target, &ctx)
+                .verdict,
+            Verdict::Hide
+        );
+        if let RequestTarget::McpTool { annotations, .. } = &mut target {
+            annotations.destructive_hint = Some(true);
+        }
+        assert_eq!(allowed.evaluate(&target, &ctx).verdict, Verdict::Gate);
         Ok(())
     }
 }
