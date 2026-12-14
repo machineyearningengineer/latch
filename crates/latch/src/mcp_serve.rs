@@ -384,6 +384,11 @@ async fn handle_tools_call(
         tool_id.route().as_str(),
         tool_id.tool().as_str(),
         call_args,
+        std::env::var("ACP_SESSION_TAG").ok().or_else(|| {
+            params["_meta"]["org.job-harness/acp-session"]
+                .as_str()
+                .map(str::to_owned)
+        }),
     )
     .await
     {
@@ -475,16 +480,18 @@ async fn call_tool(
     route: &str,
     tool: &str,
     arguments: Value,
+    acp_session: Option<String>,
 ) -> Result<crate::pipe::mcp::protocol::McpCallResult, String> {
     if let Some(router) = local_router {
         return router
-            .call_tool(route, tool, arguments)
+            .call_with_context(route, tool, arguments, acp_session.as_deref())
             .await
             .map_err(|e| e.to_string());
     }
     match send_data(
         &paths.data_sock,
         &DataRequest::CallTool {
+            acp_session,
             route: route.to_owned(),
             tool: tool.to_owned(),
             arguments,

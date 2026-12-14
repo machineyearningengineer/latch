@@ -407,6 +407,16 @@ impl McpRouter {
         tool: &str,
         arguments: Value,
     ) -> Result<McpCallResult, McpError> {
+        self.call_with_context(route, tool, arguments, None).await
+    }
+
+    pub(crate) async fn call_with_context(
+        &self,
+        route: &str,
+        tool: &str,
+        arguments: Value,
+        acp_session: Option<&str>,
+    ) -> Result<McpCallResult, McpError> {
         let start = Instant::now();
         let route_key =
             RouteKey::parse(route).map_err(|e| McpError::Config(format!("invalid route: {e}")))?;
@@ -482,7 +492,7 @@ impl McpRouter {
                     tool,
                     title: None,
                     arguments: &arguments,
-                    actor: "agent",
+                    actor: &approval_actor(acp_session),
                     annotations: cached_annotations,
                     route_actions: Some(&route_cfg.actions),
                     preset_actions: None,
@@ -751,4 +761,37 @@ fn sync_accounts(store: &Store, owner_id: [u8; 16], cfg: &UserConfig) -> Result<
         })?;
     }
     Ok(())
+}
+
+// A client-supplied UUID is only a hint to the operator. Never render arbitrary text.
+fn approval_actor(tag: Option<&str>) -> String {
+    match tag.and_then(|s| uuid::Uuid::parse_str(s).ok()) {
+        Some(id) => format!("agent (ACP {id})"),
+        None => "agent".to_owned(),
+    }
+}
+
+#[test]
+fn acp_display_context_is_optional_and_separate_from_arguments() {
+    use crate::daemon::ipc::DataRequest;
+    let mut request =
+        serde_json::json!({"op":"call_tool","route":"demo","tool":"write","arguments":{"id":42}});
+    assert!(serde_json::from_value::<DataRequest>(request.clone()).is_ok());
+    let id = "82e82a96-3f51-4c4d-af03-066261da6004";
+    request["acp_session"] = id.into();
+    let DataRequest::CallTool {
+        arguments,
+        acp_session,
+        ..
+    } = serde_json::from_value(request).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(arguments, serde_json::json!({"id":42}));
+    assert_eq!(
+        approval_actor(acp_session.as_deref()),
+        format!("agent (ACP {id})")
+    );
+    assert_eq!(approval_actor(Some("operator\nApproved")), "agent");
+    assert_eq!(approval_actor(None), "agent");
 }
