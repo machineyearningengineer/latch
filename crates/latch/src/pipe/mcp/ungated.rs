@@ -6,7 +6,10 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::config::CallCap;
+use latch_kernel::{Policy, RouteKey};
+use serde_json::Value;
+
+use crate::config::{CallCap, RouteConfig};
 
 const MINUTE: Duration = Duration::from_secs(60);
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -15,6 +18,20 @@ const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 pub(crate) struct UngatedCalls(Mutex<HashMap<(String, String), VecDeque<Instant>>>);
 
 impl UngatedCalls {
+    /// This call's policy: its ungated exemption holds only while the tool's caps allow.
+    pub(crate) fn policy(
+        &self,
+        cfg: &RouteConfig,
+        route_key: &RouteKey,
+        route: &str,
+        tool: &str,
+        arguments: &Value,
+    ) -> Policy {
+        let ungated = cfg.ungated(tool, arguments)
+            && self.take(route, tool, cfg.ungated_limits.get(tool), Instant::now());
+        cfg.compile_policy(route_key, ungated.then_some(tool))
+    }
+
     /// Records one ungated call and returns true, or returns false when a cap is spent.
     pub(crate) fn take(
         &self,

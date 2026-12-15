@@ -469,14 +469,7 @@ impl McpRouter {
             },
             &payload_bytes,
         );
-        let ungated = route_cfg.ungated(tool, &arguments)
-            && self.ungated_calls.take(
-                route,
-                tool,
-                route_cfg.ungated_limits.get(tool),
-                Instant::now(),
-            );
-        let policy = route_cfg.compile_policy(&route_key, ungated.then_some(tool));
+        let policy = (self.ungated_calls).policy(&route_cfg, &route_key, route, tool, &arguments);
         let ctx = current_env_context(&route_cfg);
 
         let hop = match authorize_hop(&verified_lease, &policy, None, &frame, &ctx, None) {
