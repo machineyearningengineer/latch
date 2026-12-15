@@ -486,7 +486,7 @@ impl McpRouter {
                         principal_id: self.owner_id,
                         policy_hash,
                         budget_micros: None,
-                        expires_at_ms: i64::try_from(now_ms.saturating_add(180_000))
+                        expires_at_ms: i64::try_from(now_ms.saturating_add(660_000))
                             .unwrap_or(i64::MAX),
                     });
                 }
