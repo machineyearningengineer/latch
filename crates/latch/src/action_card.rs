@@ -42,7 +42,19 @@ pub struct ActionCard {
     /// Progressive-disclosure detail shown only on `[d]` / `-v` / `--json`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_detail: Option<String>,
+    /// Complete MCP tool arguments, kept so an operator can read the exact request
+    /// before approving. Absent on legacy rows, HTTP cards and calls over
+    /// [`MAX_ARGUMENTS_BYTES`] (see `arguments_clipped`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<Value>,
+    /// `true` when the arguments were larger than [`MAX_ARGUMENTS_BYTES`] and so
+    /// `arguments` was not stored. The `raw_detail` preview is still shown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub arguments_clipped: bool,
 }
+
+/// Largest compact-JSON argument payload stored in a gate card (64 KiB).
+pub const MAX_ARGUMENTS_BYTES: usize = 64 * 1024;
 
 fn default_action_verb() -> String {
     "Allow".to_owned()
@@ -144,6 +156,8 @@ impl ActionCard {
             ],
             destructive,
             raw_detail: Some(raw_preview),
+            arguments: None,
+            arguments_clipped: false,
         }
     }
 
@@ -216,6 +230,8 @@ impl ActionCard {
             input.tool,
             truncate_str(&args_pretty, 512)
         );
+        let fits =
+            serde_json::to_string(input.arguments).is_ok_and(|c| c.len() <= MAX_ARGUMENTS_BYTES);
 
         Self {
             headline,
@@ -227,6 +243,8 @@ impl ActionCard {
             ],
             destructive,
             raw_detail: Some(raw_detail),
+            arguments: fits.then(|| input.arguments.clone()),
+            arguments_clipped: !fits,
         }
     }
 
@@ -258,6 +276,8 @@ impl ActionCard {
             fields: Vec::new(),
             destructive,
             raw_detail: None,
+            arguments: None,
+            arguments_clipped: false,
         }
     }
 
@@ -636,6 +656,49 @@ mod tests {
         assert!(!colored.contains('┃'));
         assert!(!colored.contains('░'));
         assert!(!colored.contains('·'));
+    }
+
+    #[test]
+    fn mcp_gate_card_keeps_full_arguments_past_the_preview() {
+        let ids: Vec<String> = (0..55)
+            .map(|i| format!("thread-{i:04}-{}", "x".repeat(30)))
+            .collect();
+        let args = serde_json::json!({"threadIds": ids, "addLabelIds": ["STARRED"]});
+        let card = ActionCard::from_mcp_tool(&McpActionInput {
+            route: "gmail",
+            tool: "modify_threads",
+            title: None,
+            annotations: ToolAnnotations::default(),
+            arguments: &args,
+            actor: "codex",
+            route_actions: None,
+            preset_actions: None,
+        });
+        // The human preview is still clipped, but the stored arguments are complete.
+        assert!(card.raw_detail.as_deref().unwrap().len() < 700);
+        let decoded = ActionCard::decode_storage(&card.encode_storage());
+        assert_eq!(decoded.arguments.as_ref(), Some(&args));
+        assert!(!decoded.arguments_clipped);
+        // The JSON gate listing serializes the card, so the field is real JSON there.
+        let listed = serde_json::to_value(&decoded).unwrap();
+        assert_eq!(listed["arguments"], args);
+
+        // Over the cap nothing is stored, and the card says so.
+        let big = serde_json::json!({"blob": "y".repeat(MAX_ARGUMENTS_BYTES)});
+        let clipped = ActionCard::from_mcp_tool(&McpActionInput {
+            route: "gmail",
+            tool: "modify_threads",
+            title: None,
+            annotations: ToolAnnotations::default(),
+            arguments: &big,
+            actor: "codex",
+            route_actions: None,
+            preset_actions: None,
+        });
+        let listed =
+            serde_json::to_value(ActionCard::decode_storage(&clipped.encode_storage())).unwrap();
+        assert!(listed.get("arguments").is_none());
+        assert_eq!(listed["arguments_clipped"], true);
     }
 
     #[test]
