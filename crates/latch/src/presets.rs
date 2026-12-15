@@ -333,6 +333,17 @@ mod tests {
             .unwrap();
         assert_eq!(cost, 750_000);
 
+        // An agent turn on Claude Sonnet 5.5 is mostly cache reads: 1M of them is $0.10.
+        let usage = TokenUsage {
+            input_tokens: 0,
+            output_tokens: 100_000,
+            cache_read_tokens: 1_000_000,
+            cache_write_tokens: 0,
+        };
+        assert_eq!(reg.calculate_cost_micros("claude-sonnet-5-5", usage), Some(1_100_000));
+        assert!(reg.calculate_cost_micros("claude-haiku-5-5", usage).is_some());
+        assert!(reg.calculate_cost_micros("claude-opus-5-5", usage).is_some());
+
         // Unknown model MUST return None (fail closed on budgeted leases).
         assert!(
             reg.calculate_cost_micros("totally-unknown-model-99", TokenUsage::default())
