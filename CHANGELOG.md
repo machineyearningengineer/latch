@@ -4,6 +4,14 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ## [Unreleased]
 
+## [0.1.9] - 2026-12-15
+
+### Changed
+- A gated call waits up to 10 minutes for a decision, up from 2, so a person away from the screen can still answer it.
+
+### Added
+- Prices for Claude Opus, Sonnet and Haiku 5.5, so budgeted Anthropic leases accept them.
+
 ## [0.1.8] - 2026-12-15
 
 ### Added
@@ -114,7 +122,9 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - Remote Hub (`latch hub`) with 6-digit SPAKE2+ pairing over TLS 1.3 (`X25519MLKEM768`), offline lease attenuation (`latch grant --save-as <alias>`, automatic `--hub --budget` child attenuation), RFC 9449 DPoP, on-behalf-of intersection, fork-safe CI OIDC (`latch up --oidc --alias <name>`), signed webhook bridge, `1Password` / `Bitwarden` / `SOPS` sync adapters, encrypted DR backups, and `<100 ms` active stream revocation (`latch revoke`).
 - Mechanical workspace gate (`cargo xtask gate`) covering formatting, clippy, tracked-file limits, type boundaries, SQL query plans, cross-boundary E2E tests, and 80,000 kernel property-test cases.
 
-[Unreleased]: https://github.com/machineyearningengineer/latch/compare/v0.1.7...HEAD
+[Unreleased]: https://github.com/machineyearningengineer/latch/compare/v0.1.9...HEAD
+[0.1.9]: https://github.com/machineyearningengineer/latch/compare/v0.1.8...v0.1.9
+[0.1.8]: https://github.com/machineyearningengineer/latch/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/machineyearningengineer/latch/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/machineyearningengineer/latch/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/machineyearningengineer/latch/compare/v0.1.4...v0.1.5

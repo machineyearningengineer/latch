@@ -340,9 +340,18 @@ mod tests {
             cache_read_tokens: 1_000_000,
             cache_write_tokens: 0,
         };
-        assert_eq!(reg.calculate_cost_micros("claude-sonnet-5-5", usage), Some(1_100_000));
-        assert!(reg.calculate_cost_micros("claude-haiku-5-5", usage).is_some());
-        assert!(reg.calculate_cost_micros("claude-opus-5-5", usage).is_some());
+        assert_eq!(
+            reg.calculate_cost_micros("claude-sonnet-5-5", usage),
+            Some(1_100_000)
+        );
+        assert!(
+            reg.calculate_cost_micros("claude-haiku-5-5", usage)
+                .is_some()
+        );
+        assert!(
+            reg.calculate_cost_micros("claude-opus-5-5", usage)
+                .is_some()
+        );
 
         // Unknown model MUST return None (fail closed on budgeted leases).
         assert!(

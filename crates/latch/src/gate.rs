@@ -14,10 +14,10 @@ use crate::custody::oauth::now_unix_ms;
 use crate::store::m2::GateStatus;
 use crate::store::{Store, StoreError};
 
-const DEFAULT_GATE_TTL_MS: i64 = 120_000;
+const DEFAULT_GATE_TTL_MS: i64 = 600_000;
 
 /// How long an MCP tool call waits for an operator to decide its gate.
-pub const GATE_WAIT: Duration = Duration::from_secs(120);
+pub const GATE_WAIT: Duration = Duration::from_secs(600);
 
 /// Errors produced during operator presence verification or gate approval.
 #[derive(Debug, Error)]
