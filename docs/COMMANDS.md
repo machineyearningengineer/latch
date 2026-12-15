@@ -4,7 +4,7 @@ Run `latch --help` for concise usage from the terminal.
 
 | Command | What it does |
 |---|---|
-| `latch up [--install-agent \| --restart \| --stop]` | Manage the local daemon (`LaunchAgent` on macOS, `systemd --user` on Linux). |
+| `latch up [--install-agent \| --restart \| --reload \| --stop]` | Manage the local daemon (`LaunchAgent` on macOS, `systemd --user` on Linux). `--reload` applies an edited `config.toml` to the running daemon; in-flight calls finish, and a config that fails to load leaves the old one in force. |
 | `latch up <code>@<host>` / `--oidc --hub <url>` / `--grant-stdin \| --grant-file <path>` | Pair with a remote Hub via 6-digit code, CI OIDC, or an offline portable grant (`stdin` / `0600` file). |
 | `latch add [routes...] --web [--hub <alias>] \| <name> [--hub <alias>] [--api-key-stdin] \| [name] --from-env <.env> [--env-var <VAR>] [--shred]` | Seal one or many API keys locally or directly into a Hub (`--hub`, zero local copy) via private `127.0.0.1` browser card, hidden TTY prompt, stdin, or `.env`. |
 | `latch run [--hub <alias>] [--grant-file <path>] [--profile <name>] [--budget <amount>] [--route <r>] -- <cmd>` | Run a command with zero raw secrets in `env` and an exact spend cap (stateless with `--grant-file` inside ephemeral VMs). |

@@ -112,8 +112,15 @@ async fn cmd_up(args: &[String]) -> ExitCode {
         };
     }
 
-    if args.iter().any(|a| a == "--stop") {
-        return match send_ctl(&paths.ctl_sock, &CtlRequest::Shutdown).await {
+    let ctl = if args.iter().any(|a| a == "--stop") {
+        Some(CtlRequest::Shutdown)
+    } else if args.iter().any(|a| a == "--reload") {
+        Some(CtlRequest::Reload)
+    } else {
+        None
+    };
+    if let Some(request) = ctl {
+        return match send_ctl(&paths.ctl_sock, &request).await {
             Ok(CtlResponse::Ok { message }) => {
                 println!("{message}");
                 ExitCode::SUCCESS
@@ -751,7 +758,7 @@ fn print_usage() {
         io::stdout(),
         "{app} {}  Use credentials. Never hold them.\n\n\
          Core:\n  \
-           {app} up [--install-agent | --restart | --stop | --foreground]\n  \
+           {app} up [--install-agent | --restart | --reload | --stop | --foreground]\n  \
            {app} add [routes...] --web [--hub <alias>] | <name> [--hub <alias>] [--api-key-stdin] | --from-env <.env>\n  \
            {app} run [--profile <name>] [--hub <alias>] [--budget <amount>] [--route <r>] -- <cmd>\n  \
            {app} mcp <list|call|serve> [--servers <a,b>] [--profile <name>] [--compact] [--json]\n  \
