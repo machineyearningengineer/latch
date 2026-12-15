@@ -76,4 +76,4 @@ git add -A && git commit -m "chore(release): v0.2.0"
 git tag -a v0.2.0 -m "latch v0.2.0" && git push origin main --follow-tags
 ```
 
-Tag pushes trigger `.github/workflows/release.yml` to build all 4 native binaries + `SHA256SUMS.txt`, publish the GitHub Release, push multi-arch `ghcr.io/machineyearningengineer/latch` images, update `machineyearningengineer/homebrew-tap` (when `HOMEBREW_TAP_TOKEN` is set), publish `latch-kernel` + `latch-cli` to crates.io (when `CARGO_REGISTRY_TOKEN` is set), and publish `@machineyearningengineer/latch` to npm with provenance (when `NPM_TOKEN` is set).
+Tag pushes trigger `.github/workflows/release.yml` to build all 4 native binaries + `SHA256SUMS.txt`, publish the GitHub Release, push multi-arch `ghcr.io/machineyearningengineer/latch` images, update `machineyearningengineer/homebrew-tap` (when `HOMEBREW_TAP_TOKEN` is set), publish `latch-kernel`, `latch-disclaim` and `latch-cli` to crates.io, and publish `@machineyearningengineer/latch` to npm with provenance. Both registries use trusted publishing: they trust this workflow through GitHub OIDC, so no registry token is stored.
