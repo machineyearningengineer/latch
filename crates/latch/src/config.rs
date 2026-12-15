@@ -183,6 +183,9 @@ pub struct RouteConfig {
     /// Exact operation names exempt from the named tool's explicit gate only.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ungated_operations: BTreeMap<String, BTreeSet<String>>,
+    /// Caps on those ungated calls per tool; past a cap, calls wait at the gate again.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ungated_limits: BTreeMap<String, CallCap>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub allow_destructive: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -191,6 +194,16 @@ pub struct RouteConfig {
     pub oauth: Option<OAuthStaticConfig>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub actions: BTreeMap<String, ActionTemplate>,
+}
+
+/// Most ungated calls one tool may make in a rolling minute and day.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallCap {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_minute: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_day: Option<u32>,
 }
 
 fn default_lifecycle() -> String {
@@ -248,14 +261,20 @@ impl RouteConfig {
         self.compile_policy(route_key, None)
     }
 
-    /// Bind this policy to one dispatch. Never cache it for subsequent requests.
+    /// Bind this policy to one dispatch, ignoring caps. Never cache it for subsequent requests.
+    #[cfg(test)]
     pub(crate) fn policy_for_call(
         &self,
         route_key: &RouteKey,
         tool: &str,
         arguments: &serde_json::Value,
     ) -> Policy {
-        let exempt = self.ungated_operations.get(tool).is_some_and(|allowed| {
+        self.compile_policy(route_key, self.ungated(tool, arguments).then_some(tool))
+    }
+
+    /// Whether this exact call is one of the tool's ungated operations.
+    pub(crate) fn ungated(&self, tool: &str, arguments: &serde_json::Value) -> bool {
+        self.ungated_operations.get(tool).is_some_and(|allowed| {
             let Some(args) = arguments.as_object() else {
                 return false;
             };
@@ -266,11 +285,10 @@ impl RouteConfig {
                     .get("operation")
                     .and_then(serde_json::Value::as_str)
                     .is_some_and(|op| !op.trim().is_empty() && allowed.contains(op))
-        });
-        self.compile_policy(route_key, exempt.then_some(tool))
+        })
     }
 
-    fn compile_policy(&self, route_key: &RouteKey, exempt: Option<&str>) -> Policy {
+    pub(crate) fn compile_policy(&self, route_key: &RouteKey, exempt: Option<&str>) -> Policy {
         let mut blocked_tools = BTreeSet::new();
         for raw_tool in &self.blocked_tools {
             if let Ok(tool_name) = ToolName::parse(raw_tool) {
@@ -416,8 +434,17 @@ mod tests {
             kind = "stdio"
             gate_tools = ["mail", "other"]
             ungated_operations.mail = ["messages.list"]
+            ungated_limits.mail = { per_minute = 30, per_day = 300 }
         "#,
         )?;
+        assert_eq!(
+            cfg.ungated_limits.get("mail"),
+            Some(&CallCap {
+                per_minute: Some(30),
+                per_day: Some(300)
+            })
+        );
+        assert!(toml::from_str::<CallCap>("per_hour = 5").is_err());
         let route = RouteKey::parse("test")?;
         let mut target = RequestTarget::McpTool {
             route: route.clone(),

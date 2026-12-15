@@ -85,6 +85,7 @@ kind = "oauth2"
 url = "https://example.org/mcp"
 gate_tools = ["mail"]
 ungated_operations.mail = ["messages.list", "messages.get"]
+ungated_limits.mail = { per_minute = 30, per_day = 300 }
 ```
 
 The exception accepts only an exact `operation` and optional object `input`.
@@ -92,6 +93,10 @@ Extra fields, batches, and unknown operations keep the gate. Blocked tools,
 required environment checks and destructive hints still apply. Older clients
 ignore the exception and keep the gate. Only use this with a trusted dispatcher
 whose input cannot override the operation.
+
+`ungated_limits` caps those exempt calls per tool over a rolling minute and
+day. Past a cap, calls wait at the gate again rather than fail, until the
+window frees up. Counts are kept in memory, so restarting the daemon resets them.
 
 ### Pair with a Remote Hub (multi-machine, CI, or teams)
 

@@ -4,6 +4,13 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-12-15
+
+### Added
+- `ungated_limits` caps a tool's ungated operations per rolling minute and day. Past a cap, calls wait at the gate again instead of running unattended. Counts are kept in memory and reset when the daemon restarts.
+- `latch up --reload` applies an edited `config.toml` to the running daemon without a restart. Calls already running finish, and a config that fails to load leaves the old one in force.
+- Approval cards from ACP sessions name the session that asked.
+
 ## [0.1.7] - 2026-12-14
 
 ### Added
