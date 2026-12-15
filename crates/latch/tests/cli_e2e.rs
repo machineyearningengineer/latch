@@ -391,7 +391,21 @@ for line in sys.stdin:
     assert!(serve_text.contains("\"chained\":\"pong:ping:sampling_denied=True\""));
     assert!(serve_text.contains("forbidden"));
 
-    // 8. Stop daemon cleanly
+    // 8. Reload the edited config without a restart
+    let reload = Command::new(bin)
+        .args(["up", "--reload"])
+        .env(&home_key, &state_dir)
+        .env(&key_env, &key_file)
+        .output()
+        .unwrap();
+    assert!(
+        reload.status.success(),
+        "reload stderr: {}",
+        String::from_utf8_lossy(&reload.stderr)
+    );
+    assert!(String::from_utf8_lossy(&reload.stdout).contains("configuration reloaded"));
+
+    // 9. Stop daemon cleanly
     let stop = Command::new(bin)
         .args(["up", "--stop"])
         .env(&home_key, &state_dir)
