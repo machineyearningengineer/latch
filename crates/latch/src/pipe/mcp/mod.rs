@@ -5,6 +5,7 @@ pub mod extensions;
 pub mod http;
 pub mod protocol;
 pub mod stdio;
+mod ungated;
 
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
@@ -100,6 +101,7 @@ pub struct McpRouter {
     gates: GateBroker,
     tool_annotations: RwLock<HashMap<(String, String), ToolAnnotations>>,
     listed_routes: RwLock<BTreeSet<String>>,
+    ungated_calls: ungated::UngatedCalls,
 }
 
 impl McpRouter {
@@ -146,6 +148,7 @@ impl McpRouter {
             gates,
             tool_annotations: RwLock::new(HashMap::new()),
             listed_routes: RwLock::new(BTreeSet::new()),
+            ungated_calls: ungated::UngatedCalls::default(),
         }))
     }
 
@@ -466,7 +469,7 @@ impl McpRouter {
             },
             &payload_bytes,
         );
-        let policy = route_cfg.policy_for_call(&route_key, tool, &arguments);
+        let policy = (self.ungated_calls).policy(&route_cfg, &route_key, route, tool, &arguments);
         let ctx = current_env_context(&route_cfg);
 
         let hop = match authorize_hop(&verified_lease, &policy, None, &frame, &ctx, None) {
