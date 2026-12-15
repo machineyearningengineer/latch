@@ -1,9 +1,13 @@
 //! Local daemon holding split `0600` Unix sockets (`ctl.sock` / `data.sock`) and authenticated HTTP/2 proxy.
 
 pub mod ipc;
+pub mod service;
 
 use std::collections::BTreeSet;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -30,6 +34,7 @@ use crate::store::Store;
 /// Runs the local daemon until shutdown is requested via `ctl.sock` or `SIGINT`/`SIGTERM`.
 pub async fn run_daemon(paths: StatePaths) -> Result<(), String> {
     paths.ensure_dirs().map_err(|e| e.to_string())?;
+    let _lock = acquire_daemon_lock(&paths.root)?;
     let master_key = load_or_create_master_key(&paths.root, paths.master_key_override.as_deref())
         .map_err(|e| e.to_string())?;
     {
@@ -44,6 +49,10 @@ pub async fn run_daemon(paths: StatePaths) -> Result<(), String> {
 
     let ctl_listener = bind_private_socket(&paths.ctl_sock)?;
     let data_listener = bind_private_socket(&paths.data_sock)?;
+    let owned_sockets = [
+        (&paths.ctl_sock, socket_identity(&paths.ctl_sock)),
+        (&paths.data_sock, socket_identity(&paths.data_sock)),
+    ];
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
@@ -146,9 +155,66 @@ pub async fn run_daemon(paths: StatePaths) -> Result<(), String> {
         let _ = ht.await;
     }
     router.shutdown().await;
-    let _ = std::fs::remove_file(&paths.ctl_sock);
-    let _ = std::fs::remove_file(&paths.data_sock);
+    for (path, ours) in owned_sockets {
+        remove_owned_socket(path, ours);
+    }
     Ok(())
+}
+
+const DAEMON_LOCK: &str = "daemon.lock";
+
+/// Takes the exclusive `daemon.lock` for the daemon's lifetime; a second daemon fails here
+/// instead of rebinding the first one's sockets.
+fn acquire_daemon_lock(root: &Path) -> Result<File, String> {
+    let path = root.join(DAEMON_LOCK);
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|e| format!("failed opening {}: {e}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let pid = running_daemon_pid(root).unwrap_or_default();
+            return Err(format!("latch daemon already running (pid {pid})"));
+        }
+        Err(std::fs::TryLockError::Error(e)) => {
+            return Err(format!("failed locking {}: {e}", path.display()));
+        }
+    }
+    file.set_len(0)
+        .and_then(|()| write!(file, "{}", std::process::id()))
+        .map_err(|e| e.to_string())?;
+    Ok(file)
+}
+
+/// Returns the pid recorded by the daemon that holds `daemon.lock`, if one is running.
+#[must_use]
+pub fn running_daemon_pid(root: &Path) -> Option<String> {
+    let mut file = File::open(root.join(DAEMON_LOCK)).ok()?;
+    match file.try_lock() {
+        Ok(()) => None,
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let mut pid = String::new();
+            file.read_to_string(&mut pid).ok()?;
+            Some(pid.trim().to_owned())
+        }
+        Err(std::fs::TryLockError::Error(_)) => None,
+    }
+}
+
+/// Device and inode of a bound socket path, so an exiting daemon can tell whether it still owns it.
+fn socket_identity(path: &Path) -> Option<(u64, u64)> {
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// Unlinks `path` only while it is still the socket this daemon bound (`ours`), never another daemon's.
+fn remove_owned_socket(path: &Path, ours: Option<(u64, u64)>) {
+    if ours.is_some() && socket_identity(path) == ours {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 fn resolve_http_port() -> u16 {
@@ -569,4 +635,54 @@ async fn wait_sigterm() {
 #[cfg(not(unix))]
 async fn wait_sigterm() {
     std::future::pending::<()>().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("latch-daemon-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn second_daemon_refuses_while_first_holds_lock() {
+        let root = temp_dir("lock");
+        let first = acquire_daemon_lock(&root).expect("first daemon takes the lock");
+        let err = acquire_daemon_lock(&root).expect_err("second daemon must refuse");
+        assert_eq!(
+            err,
+            format!("latch daemon already running (pid {})", std::process::id())
+        );
+        assert!(running_daemon_pid(&root).is_some());
+        drop(first);
+        assert!(running_daemon_pid(&root).is_none());
+        acquire_daemon_lock(&root).expect("lock is free after the first daemon exits");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn exiting_daemon_keeps_a_socket_it_no_longer_owns() {
+        let root = temp_dir("sock");
+        let path = root.join("ctl.sock");
+        let old = bind_private_socket(&path).unwrap();
+        let old_id = socket_identity(&path);
+        let successor = bind_private_socket(&path).unwrap();
+        let successor_id = socket_identity(&path);
+        assert_ne!(old_id, successor_id);
+
+        remove_owned_socket(&path, old_id);
+        assert!(
+            path.exists(),
+            "a daemon must not unlink another daemon's socket"
+        );
+
+        remove_owned_socket(&path, successor_id);
+        assert!(!path.exists());
+        drop((old, successor));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

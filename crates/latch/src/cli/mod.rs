@@ -24,7 +24,10 @@ use crate::custody::{InteractiveBrowserPrompt, OAuthStaticConfig};
 use crate::daemon::ipc::{
     CtlRequest, CtlResponse, DataRequest, DataResponse, is_daemon_alive, send_ctl, send_data,
 };
-use crate::daemon::{render_launch_agent_plist, render_systemd_user_unit, run_daemon};
+use crate::daemon::service::restart_via_manager;
+use crate::daemon::{
+    render_launch_agent_plist, render_systemd_user_unit, run_daemon, running_daemon_pid,
+};
 use crate::import::{default_mcporter_path, import_mcporter};
 use crate::process::{ensure_not_inside_lease, scrubbed_command};
 use crate::store::Store;
@@ -224,10 +227,24 @@ async fn cmd_up(args: &[String]) -> ExitCode {
             let _ = send_ctl(&paths.ctl_sock, &CtlRequest::Shutdown).await;
             for _ in 0..40 {
                 tokio::time::sleep(Duration::from_millis(50)).await;
-                if !is_daemon_alive(&paths.data_sock).await {
+                if !is_daemon_alive(&paths.data_sock).await
+                    && running_daemon_pid(&paths.root).is_none()
+                {
                     break;
                 }
             }
+        }
+        if let Some(result) = restart_via_manager(&paths.data_sock).await {
+            return match result {
+                Ok(message) => {
+                    println!("{message}");
+                    ExitCode::SUCCESS
+                }
+                Err(message) => {
+                    eprintln!("error: {message}");
+                    ExitCode::from(1)
+                }
+            };
         }
     }
 
