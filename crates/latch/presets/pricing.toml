@@ -27,6 +27,28 @@ output_micros_per_m = 15_000_000
 cache_read_micros_per_m = 300_000
 cache_write_micros_per_m = 3_750_000
 
+# Claude 5.x. One cache-write rate per model, so this uses the 1-hour write
+# price (the dearer one); caps then over-count rather than under-count.
+[models."claude-opus-5-5"]
+input_micros_per_m = 4_000_000
+output_micros_per_m = 20_000_000
+cache_read_micros_per_m = 200_000
+cache_write_micros_per_m = 8_000_000
+
+[models."claude-sonnet-5-5"]
+input_micros_per_m = 2_000_000
+output_micros_per_m = 10_000_000
+cache_read_micros_per_m = 100_000
+cache_write_micros_per_m = 4_000_000
+
+# Haiku 5.5 bills $0.10/$0.50 up to 100K prompt tokens and $0.50/$2.50 above.
+# Latch has one rate card per model, so this takes the higher one.
+[models."claude-haiku-5-5"]
+input_micros_per_m = 500_000
+output_micros_per_m = 2_500_000
+cache_read_micros_per_m = 50_000
+cache_write_micros_per_m = 1_000_000
+
 [models."claude-haiku-4-5"]
 input_micros_per_m = 800_000
 output_micros_per_m = 4_000_000
