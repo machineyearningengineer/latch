@@ -4,6 +4,9 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ## [Unreleased]
 
+### Fixed
+- A pending MCP gate keeps its complete arguments, so `latch gate -v --json` shows the exact request (up to 64 KiB) instead of a 512-byte preview.
+
 ## [0.1.9] - 2026-12-15
 
 ### Changed

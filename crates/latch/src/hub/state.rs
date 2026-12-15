@@ -66,6 +66,9 @@ pub struct HubPendingGate {
     pub route: String,
     pub display_summary: String,
     pub request_digest_hex: String,
+    /// Complete MCP arguments as real JSON when the gate stored them (see `ActionCard`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<serde_json::Value>,
 }
 
 /// Control-plane IPC response returned over `hub-ctl.sock`.
@@ -244,11 +247,15 @@ impl HubState {
                         for b in g.request_digest {
                             hex.push_str(&format!("{b:02x}"));
                         }
+                        let arguments =
+                            crate::action_card::ActionCard::decode_storage(&g.display_summary)
+                                .arguments;
                         HubPendingGate {
                             id: format_gate_id(g.id),
                             route: g.route,
                             display_summary: g.display_summary,
                             request_digest_hex: hex,
+                            arguments,
                         }
                     })
                     .collect();
