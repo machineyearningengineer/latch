@@ -4,6 +4,13 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ## [Unreleased]
 
+### Added
+- Compatible local daemon upgrades wait for idle connections, approvals, leases and evaluations. `latch --version --json` and `latch doctor` report schema support.
+- Native and npm installs stage verified binaries before replacement. The native installer supports opt-in daily updates on macOS and Linux.
+
+### Fixed
+- A newer CLI can no longer migrate an existing managed database ahead of the daemon. Migrations save a private SQLite snapshot first.
+
 ## [0.2.0] - 2026-12-16
 
 ### Added

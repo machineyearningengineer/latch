@@ -1,5 +1,38 @@
 # Install & Upgrade
 
+## Updating a running daemon
+
+Use the same installation method and executable path for upgrades. Run
+`latch --version --json` to see the installed version, supported SQLite schema
+and IPC generation. Run `latch doctor` to compare them with the running daemon.
+
+The daemon checks its executable every ten seconds. After an atomic replacement
+it checks the file owner, permissions, version, schema and IPC generation. It
+waits for open client connections, active leases, pending approvals and parked
+evaluations to clear before switching in place. A long-lived client can delay
+activation. Set `LATCH_AUTO_RESTART=0` in the daemon's environment to opt out.
+The daemon itself never downloads releases.
+
+On the first upgrade from a legacy daemon, check `latch top` for active work,
+then run `latch up --restart` when idle. A manual restart can interrupt clients.
+If the service still points at an old executable, run `latch up --install-agent`
+from the intended installation and check `latch doctor` again. Homebrew service
+installation uses the stable `opt` path when it points at the current keg.
+
+### SQLite recovery
+
+Only the daemon holding the state directory lock upgrades an existing managed
+database. A client that needs a new schema asks for a daemon upgrade, even
+when the service is stopped. The Hub and standalone stores migrate on open.
+Before migration Latch saves a private SQLite snapshot beside the database,
+including committed WAL pages, for example `state.db.before-v2-<id>`. Keep
+enough free space for a copy. Protect these files like the original database.
+
+If the database is newer than the binary, install a build that supports the
+recorded schema. Keep the database and its version markers intact. Restoring an
+old snapshot can lose newer activity and invalidate rotated OAuth tokens.
+Snapshots require the original master key.
+
 ## Homebrew (macOS and Linux)
 
 ```sh
@@ -20,7 +53,37 @@ Downloads the latest GitHub Release archive and verifies its SHA-256 checksum:
 curl -fsSL https://raw.githubusercontent.com/machineyearningengineer/latch/main/scripts/install.sh | sh
 ```
 
-Re-run the same command to upgrade. Override the install path with `LATCH_INSTALL_DIR` or pin a version with `LATCH_VERSION=v0.1.0`.
+Re-run the command to upgrade. Set `LATCH_INSTALL_DIR` for a custom path or
+`LATCH_VERSION=v0.2.0` for an exact stable release. The installer refuses
+downgrades. It verifies the archive and executable version before renaming
+the staged file into place.
+
+### Optional daily native updates
+
+From a trusted checkout, run the following as the installing user with Python
+3.8+ and the default path `~/.local/bin/latch`.
+
+```sh
+sh scripts/install.sh --check
+sh scripts/install.sh
+python3 scripts/auto-update.py enable
+```
+
+This registers a per-user LaunchAgent on macOS or a systemd user timer on Linux.
+It saves a local copy of the installer under `~/.local/share/latch/update.sh`.
+The schedule calls that copy with `--update`. Run the enable command again to
+refresh the local script. Use `python3 scripts/auto-update.py disable` to remove
+the schedule and keep the installed binary.
+
+The timer skips pins and checks the installation receipt before replacing an
+executable. It requires both builds to report their schema and IPC generation.
+It rejects a schema downgrade or IPC change. Check `~/.local/share/latch/update.log`
+on macOS or `journalctl --user -u latch-update.service` on Linux for failures.
+
+Keep Homebrew, npm and Cargo installations under their own package manager.
+For a containerized Hub, pull the desired image and redeploy with the existing
+state volume and master key. The local daemon watcher only follows its own
+executable.
 
 ### macOS privacy prompts
 

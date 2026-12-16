@@ -7,7 +7,7 @@ if [ "$#" -ne 1 ]; then
 fi
 
 VERSION="${1#v}"
-if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$'; then
+if ! grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$' <<< "$VERSION"; then
   echo "invalid semver: $VERSION" >&2
   exit 1
 fi

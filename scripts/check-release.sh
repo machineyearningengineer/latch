@@ -2,7 +2,7 @@
 # Verify every published package before a tag can start distributing artifacts.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-python3 - "${1:-}" <<'PY'
+python3 - "${1:-}" "${2:-}" <<'PY'
 import json
 from pathlib import Path
 import subprocess
@@ -25,5 +25,15 @@ if json.loads(Path("npm/latch/package.json").read_text())["version"] != version:
     raise SystemExit(f"npm wrapper must match {version}")
 if tag and f"## [{version}] - " not in Path("CHANGELOG.md").read_text():
     raise SystemExit(f"missing release notes for {version}")
+if sys.argv[2]:
+    binary = Path(sys.argv[2]).resolve()
+    try:
+        build = json.loads(subprocess.check_output([binary, "--version", "--json"], timeout=10))
+    except (ValueError, subprocess.SubprocessError) as err:
+        raise SystemExit("could not read release binary metadata") from err
+    if not isinstance(build, dict) or build.get("version") != version or any(
+        type(build.get(k)) is not int or build[k] < 1 for k in ("schema", "ipc")
+    ):
+        raise SystemExit("release binary has incompatible version metadata")
 print(f"Verified release versions for latch {version}")
 PY

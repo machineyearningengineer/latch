@@ -60,6 +60,9 @@ jobs:
             cargo build --release --locked --target "${target}" --bin latch
             rm -rf dist && mkdir -p dist
             cp "target/${target}/release/latch" dist/latch
+            if [[ "$target" == "$(rustc -vV | awk '/^host:/ {print $2}')" ]]; then
+              scripts/check-release.sh "$GITHUB_REF_NAME" dist/latch
+            fi
             cp LICENSE-AGPL-3.0 LICENSE-APACHE TRADEMARKS.md dist/
             tar -czf "out/latch-${target}.tar.gz" -C dist latch LICENSE-AGPL-3.0 LICENSE-APACHE TRADEMARKS.md
           done

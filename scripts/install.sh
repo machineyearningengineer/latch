@@ -104,14 +104,25 @@ stage="$TMP_DIR/latch"
 chmod 755 "$stage"
 [ "$("$stage" --version)" = "latch $release" ] || fail "Release version mismatch"
 if [ "$MODE" = --update ]; then
-  python3 - "$("$BIN" --version --json)" "$("$stage" --version --json)" <<'PY'
+  before=$("$BIN" --version --json)
+  after=$("$stage" --version --json)
+  python3 - "$before" "$after" "$current" "$release" <<'PY'
 import json, sys
-old, new = map(json.loads, sys.argv[1:])
+try:
+    old, new = map(json.loads, sys.argv[1:3])
+except ValueError:
+    raise SystemExit("Missing update metadata. Upgrade manually first.")
+for build, version in zip((old, new), sys.argv[3:]):
+    if not isinstance(build, dict) or build.get("version") != version or any(
+        type(build.get(k)) is not int or build[k] < 1 for k in ("schema", "ipc")
+    ):
+        raise SystemExit("Invalid release metadata")
 if old["ipc"] != new["ipc"] or old["schema"] > new["schema"]:
     raise SystemExit("Incompatible release. Review the migration instructions.")
 PY
 fi
-printf '%s %s\n' "$VERSION" "$(digest "$stage")" > "$TMP_DIR/receipt"
+hash_new=$(digest "$stage")
+printf '%s %s\n' "$VERSION" "$hash_new" > "$TMP_DIR/receipt"
 # Serialize promotion and recheck after the download. Never clobber a newer
 # installation or a pin created while a scheduled update was in flight.
 lock="$INSTALL_DIR/.latch-promoting"
