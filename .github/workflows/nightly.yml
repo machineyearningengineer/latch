@@ -28,6 +28,7 @@ jobs:
 
   mutants-kernel:
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
 
@@ -37,10 +38,29 @@ jobs:
         run: cargo install --locked cargo-mutants
 
       - name: Run mutation tests on latch-kernel
-        run: cargo mutants -p latch-kernel --timeout 60 --in-place=false
+        env:
+          PROPTEST_CASES: "256"
+          PROPTEST_RNG_SEED: "1"
+        # Exit 2 = missed mutants, 3 = timeouts (a hang the tests caught); any
+        # other failure is a broken run. The fixed seed makes the count repeatable;
+        # missed mutants may only go down: #30.
+        run: |
+          rc=0
+          cargo mutants -p latch-kernel --timeout 60 || rc=$?
+          case $rc in 0|2|3) ;; *) exit "$rc" ;; esac
+          missed=$(wc -l < mutants.out/missed.txt)
+          echo "$missed missed mutants (ratchet 139)" >> "$GITHUB_STEP_SUMMARY"
+          test "$missed" -le 139
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mutants-out
+          path: mutants.out
 
   kani-kernel:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -53,3 +73,23 @@ jobs:
 
       - name: Verify latch-kernel Kani harnesses
         run: cargo kani -p latch-kernel
+
+  report:
+    needs: [fuzz-smoke, mutants-kernel, kani-kernel]
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the nightly failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          n=$(gh issue list --label nightly --state open --json number -q '.[0].number')
+          if [ -n "$n" ]; then
+            gh issue comment "$n" --body "Failed again: $RUN_URL"
+          else
+            gh issue create --label nightly --title "Nightly verification failed" --body "$RUN_URL"
+          fi

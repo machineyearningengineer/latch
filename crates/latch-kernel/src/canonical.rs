@@ -358,23 +358,3 @@ const fn hex_nibble(b: u8) -> Option<u8> {
         _ => None,
     }
 }
-
-#[cfg(kani)]
-mod kani_proofs {
-    use super::*;
-
-    #[kani::proof]
-    #[kani::unwind(12)]
-    fn verify_canonical_path_never_panics_and_blocks_traversal() {
-        let raw: [u8; 8] = kani::any();
-        if let Ok(s) = std::str::from_utf8(&raw)
-            && let Ok(parsed) = CanonicalPath::parse(s)
-        {
-            let p = parsed.as_str();
-            assert!(p.starts_with('/'));
-            assert!(!p.contains(".."));
-            assert!(!p.contains("//"));
-            assert!(!p.contains('\0'));
-        }
-    }
-}

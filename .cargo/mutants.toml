@@ -1,0 +1,2 @@
+# Kani harnesses only compile under `cargo kani`; mutating them tests nothing.
+exclude_re = ["kani_proofs"]
