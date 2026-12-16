@@ -115,6 +115,20 @@ pub enum DataRequest {
         tool: String,
         arguments: Value,
     },
+    /// `tools/call` that returns a durable task instead of waiting on a gate.
+    StartTask {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        acp_session: Option<String>,
+        route: String,
+        tool: String,
+        arguments: Value,
+    },
+    GetTask {
+        task_id: String,
+    },
+    CancelTask {
+        task_id: String,
+    },
     EvalLuau {
         script: String,
         #[serde(default)]
@@ -197,6 +211,10 @@ pub enum DataResponse {
     },
     CallResult {
         result: McpCallResult,
+    },
+    /// A task in its `tasks/get` wire shape.
+    Task {
+        task: Value,
     },
     EvalResult {
         value: Value,

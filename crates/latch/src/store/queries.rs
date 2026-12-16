@@ -143,6 +143,28 @@ pub const DECIDE_GATE: &str = "UPDATE gates SET status = ?2, decided_by = ?3, de
 pub const CONSUME_APPROVED_GATE: &str = "UPDATE gates SET status = 3, consumed_at_ms = ?3 \
      WHERE lease_id = ?1 AND request_digest = ?2 AND status = 1 AND expires_at_ms > ?3";
 
+/// Gates of one MCP lease that an operator can still approve or that await consumption.
+pub const COUNT_LIVE_LEASE_GATES: &str =
+    "SELECT COUNT(*) FROM gates WHERE lease_id = ?1 AND status IN (0, 1) AND expires_at_ms > ?2";
+
+pub const EXPIRE_LEASE_GATES: &str =
+    "UPDATE gates SET expires_at_ms = ?2 WHERE lease_id = ?1 AND status = 0 AND expires_at_ms > ?2";
+
+// --- Durable MCP Tasks (`mcp_tasks`, see `schema::TASKS_DDL`) ---
+pub const INSERT_TASK: &str = "INSERT INTO mcp_tasks (id, route, tool, arguments, acp_session, lease_expires_at_ms, status, outcome, created_at_ms, updated_at_ms, agent_pid) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'working', NULL, ?7, ?7, ?8)";
+
+pub const SELECT_TASK: &str = "SELECT id, route, tool, arguments, acp_session, lease_expires_at_ms, status, outcome, created_at_ms, updated_at_ms, agent_pid \
+     FROM mcp_tasks WHERE id = ?1";
+
+pub const LIST_WORKING_TASKS: &str = "SELECT id, route, tool, arguments, acp_session, lease_expires_at_ms, status, outcome, created_at_ms, updated_at_ms, agent_pid \
+     FROM mcp_tasks WHERE status = 'working'";
+
+/// Settles a working task once; a cancelled or settled task keeps its outcome.
+pub const FINISH_TASK: &str = "UPDATE mcp_tasks SET status = ?2, outcome = ?3, updated_at_ms = ?4 WHERE id = ?1 AND status = 'working'";
+
+pub const DELETE_TASKS_BEFORE: &str = "DELETE FROM mcp_tasks WHERE created_at_ms < ?1";
+
 // --- Repo Trust, Sessions, Hubs & Pending OAuth ---
 pub const SELECT_REPO_TRUST: &str =
     "SELECT manifest_hash, trusted_at_ms FROM repo_trust WHERE repo_path = ?1";
@@ -559,6 +581,41 @@ pub const REGISTERED_QUERIES: &[RegisteredQuery] = &[
         sql: INSERT_KEY_CANARY_IF_ABSENT,
         explainable: false,
     },
+    RegisteredQuery {
+        name: "COUNT_LIVE_LEASE_GATES",
+        sql: COUNT_LIVE_LEASE_GATES,
+        explainable: true,
+    },
+    RegisteredQuery {
+        name: "EXPIRE_LEASE_GATES",
+        sql: EXPIRE_LEASE_GATES,
+        explainable: true,
+    },
+    RegisteredQuery {
+        name: "INSERT_TASK",
+        sql: INSERT_TASK,
+        explainable: false,
+    },
+    RegisteredQuery {
+        name: "SELECT_TASK",
+        sql: SELECT_TASK,
+        explainable: true,
+    },
+    RegisteredQuery {
+        name: "LIST_WORKING_TASKS",
+        sql: LIST_WORKING_TASKS,
+        explainable: true,
+    },
+    RegisteredQuery {
+        name: "FINISH_TASK",
+        sql: FINISH_TASK,
+        explainable: true,
+    },
+    RegisteredQuery {
+        name: "DELETE_TASKS_BEFORE",
+        sql: DELETE_TASKS_BEFORE,
+        explainable: true,
+    },
 ];
 
 /// Audits every query in [`REGISTERED_QUERIES`] with `EXPLAIN QUERY PLAN`.
@@ -623,157 +680,5 @@ pub fn audit_query_plans(conn: &Connection) -> Result<Vec<(String, Vec<String>)>
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::store::schema;
-    use uuid::Uuid;
-
-    #[test]
-    fn gate_sql_all_registered_queries_indexed() {
-        let conn = Connection::open_in_memory().unwrap();
-        schema::initialize(&conn).unwrap();
-
-        let owner_id = Uuid::now_v7().as_bytes().to_vec();
-        conn.execute(
-            INSERT_PRINCIPAL,
-            rusqlite::params![
-                owner_id,
-                1i64,
-                1i64,
-                "local-owner",
-                Option::<Vec<u8>>::None,
-                Option::<Vec<u8>>::None,
-                Option::<String>::None,
-                Option::<Vec<u8>>::None,
-                1_700_000_000_000i64
-            ],
-        )
-        .unwrap();
-
-        let policy_hash = vec![9u8; 32];
-        conn.execute(
-            INSERT_POLICY_IF_ABSENT,
-            rusqlite::params![policy_hash, b"snap".as_slice()],
-        )
-        .unwrap();
-
-        for idx in 0..64u32 {
-            let acct_id = Uuid::now_v7().as_bytes().to_vec();
-            let lease_id = Uuid::now_v7().as_bytes().to_vec();
-            let gate_id = Uuid::now_v7().as_bytes().to_vec();
-            let route = format!("route-{idx:03}");
-            let ts = 1_700_000_000_000i64 + i64::from(idx) * 3_600_000;
-
-            conn.execute(
-                UPSERT_ACCOUNT,
-                rusqlite::params![
-                    acct_id,
-                    owner_id,
-                    route,
-                    "http",
-                    format!("https://api-{idx}.example.com"),
-                    Option::<String>::None,
-                    Option::<String>::None,
-                    "{}",
-                    ts,
-                ],
-            )
-            .unwrap();
-            conn.execute(
-                INSERT_ACCOUNT_SECRET,
-                rusqlite::params![acct_id, vec![1u8; 48], ts],
-            )
-            .unwrap();
-            conn.execute(
-                INSERT_LEASE,
-                rusqlite::params![
-                    lease_id,
-                    lease_id,
-                    Option::<Vec<u8>>::None,
-                    owner_id,
-                    Option::<Vec<u8>>::None,
-                    Option::<Vec<u8>>::None,
-                    policy_hash,
-                    Some(1_000_000i64),
-                    ts + 600_000,
-                ],
-            )
-            .unwrap();
-            conn.execute(
-                INSERT_GATE_IF_ABSENT,
-                rusqlite::params![
-                    gate_id,
-                    lease_id,
-                    route,
-                    vec![u8::try_from(idx).unwrap_or(0); 32],
-                    format!("Confirm call {idx}?"),
-                    ts + 300_000,
-                    ts,
-                    64,
-                ],
-            )
-            .unwrap();
-            conn.execute(
-                UPSERT_REPO_TRUST,
-                rusqlite::params![format!("/tmp/repo-{idx}"), vec![3u8; 32], ts],
-            )
-            .unwrap();
-            conn.execute(
-                UPSERT_UPSTREAM_SESSION,
-                rusqlite::params![route, "default", format!("sess-{idx}"), "2025-11-25", ts],
-            )
-            .unwrap();
-            conn.execute(
-                UPSERT_PAIRED_HUB,
-                rusqlite::params![
-                    format!("hub-{idx}"),
-                    "https://hub.example.com",
-                    vec![4u8; 32],
-                    ts
-                ],
-            )
-            .unwrap();
-            conn.execute(
-                INSERT_OAUTH_PENDING,
-                rusqlite::params![format!("state-{idx}"), route, vec![2u8; 32], ts + 600_000],
-            )
-            .unwrap();
-            conn.execute(
-                INSERT_EVENT,
-                rusqlite::params![
-                    Uuid::now_v7().as_bytes().to_vec(),
-                    lease_id,
-                    owner_id,
-                    Option::<Vec<u8>>::None,
-                    route,
-                    Some("gpt-4o-mini"),
-                    1i64,
-                    200i64,
-                    420i64,
-                    100i64,
-                    50i64,
-                    0i64,
-                    0i64,
-                    45i64,
-                    Some("2026-12-01"),
-                ],
-            )
-            .unwrap();
-            conn.execute(
-                UPSERT_BUDGET_COUNTER,
-                rusqlite::params![2i64, route.as_bytes(), ts, 1i64, 0i64, 45i64],
-            )
-            .unwrap();
-        }
-
-        conn.execute(
-            INSERT_KEY_CANARY_IF_ABSENT,
-            rusqlite::params![vec![7u8; 40]],
-        )
-        .unwrap();
-
-        conn.execute_batch("ANALYZE;").unwrap();
-        let plans = audit_query_plans(&conn).unwrap();
-        assert_eq!(plans.len(), 51);
-    }
-}
+#[path = "queries_tests.rs"]
+mod tests;

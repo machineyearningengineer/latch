@@ -196,6 +196,26 @@ fn backup(path: &Path, old: i64) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Durable MCP Tasks, created by the daemon at start. Kept out of [`SCHEMA_DDL`]
+/// so adding it needs no version bump: older binaries ignore an extra table.
+pub(crate) const TASKS_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS mcp_tasks (
+  id                  BLOB PRIMARY KEY,
+  route               TEXT NOT NULL,
+  tool                TEXT NOT NULL,
+  arguments           TEXT NOT NULL,
+  acp_session         TEXT,
+  lease_expires_at_ms INTEGER NOT NULL,
+  status              TEXT NOT NULL,
+  outcome             TEXT,
+  created_at_ms       INTEGER NOT NULL,
+  updated_at_ms       INTEGER NOT NULL,
+  agent_pid           INTEGER
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_mcp_tasks_status ON mcp_tasks(status);
+CREATE INDEX IF NOT EXISTS idx_mcp_tasks_created ON mcp_tasks(created_at_ms);
+"#;
+
 /// Initializes a connection without granting daemon migration rights.
 pub fn initialize(conn: &Connection) -> Result<(), StoreError> {
     initialize_file(
@@ -210,6 +230,14 @@ pub(super) fn initialize_file(
     path: Option<&Path>,
     daemon_start: bool,
 ) -> Result<(), StoreError> {
+    migrate(conn, path, daemon_start)?;
+    if daemon_start {
+        conn.execute_batch(TASKS_DDL)?;
+    }
+    Ok(())
+}
+
+fn migrate(conn: &Connection, path: Option<&Path>, daemon_start: bool) -> Result<(), StoreError> {
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     let current = check(conn, path, daemon_start)?;
     conn.execute_batch(

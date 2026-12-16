@@ -114,3 +114,5 @@ latch run --hub team --route openai --budget 1.00 -- pnpm dev
 ```sh
 latch gate
 ```
+
+An MCP client speaking protocol 2026-07-28 that declares the Tasks extension gets a task for a gated call instead of a held request, while the daemon is running. The task waits for your decision and survives a daemon restart. Answers the client sends in `tasks/update` never decide a gate.

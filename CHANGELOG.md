@@ -8,6 +8,7 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - Compatible local daemon upgrades wait for idle connections, approvals, leases and evaluations. `latch --version --json` and `latch doctor` report schema support.
 - Native and npm installs stage verified binaries before replacement. The native installer supports opt-in daily updates on macOS and Linux.
 - `latch doctor` flags a paired Hub or saved grant whose lease has expired, and notes one that runs more than a week or reaches every route with no budget. `latch doctor --tools` lists each route's upstream tools and flags names in `gate_tools`, `ungated_operations`, `ungated_limits` or `[actions]` that the upstream no longer has.
+- `latch mcp serve` speaks MCP protocol 2026-07-28 alongside the older revisions: `server/discover`, the protocol version and client capabilities in each request, and the Tasks extension when the daemon is running. A gated call becomes a task stored in the state database. It waits for the operator, survives a daemon restart and calls the upstream once. Only the operator decides its gate: neither the client's `tasks/update` answers nor the agent that started the task, even after its session ends or the daemon restarts. A cancel after the decision changes nothing. Clients that call `initialize` are unchanged.
 
 ### Fixed
 - A newer CLI can no longer migrate an existing managed database ahead of the daemon. Migrations save a private SQLite snapshot first.
