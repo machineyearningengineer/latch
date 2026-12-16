@@ -15,7 +15,7 @@ use uuid::Uuid;
 fn settlement_survives_process_exit_and_cannot_be_replayed() {
     const CHILD: &str = "LATCH_TEST_RESERVATION_DIR";
     if let Some(dir) = std::env::var_os(CHILD) {
-        let db = std::path::PathBuf::from(dir).join("state.db");
+        let db = std::path::PathBuf::from(&dir).join("state.db");
         let store = Store::open(&db).unwrap();
         let now = now_unix_ms();
         let id = *Uuid::now_v7().as_bytes();
@@ -41,6 +41,15 @@ fn settlement_survives_process_exit_and_cannot_be_replayed() {
         let _reservation = BudgetManager::new(Some(db))
             .reserve_now(scopes.into(), 75)
             .unwrap();
+        // An operator cannot release an active request's budget from another process.
+        let holds = store.pending_holds().unwrap();
+        let attempt = Command::new(env!("CARGO_BIN_EXE_latch"))
+            .env("LATCH_HOME", dir)
+            .args(["spend", "--settle", &holds[0].operation, "0"])
+            .output()
+            .unwrap();
+        assert!(!attempt.status.success());
+        assert!(String::from_utf8_lossy(&attempt.stderr).contains("reservations are active"));
         // Skip Drop, including the pre-dispatch cancellation guard.
         std::process::exit(70);
     }
@@ -75,6 +84,12 @@ fn settlement_survives_process_exit_and_cannot_be_replayed() {
     let pending = json(&["--pending", "--json"]);
     assert_eq!(pending[0]["amount_micros"], 75);
     let operation = pending[0]["operation"].as_str().unwrap();
+    assert!(
+        !spend(&["--settle", operation, "0.000025 EUR"])
+            .status
+            .success()
+    );
+    assert_eq!(json(&["--pending", "--json"]), pending);
     let args = ["--settle", operation, "0.000025"];
     assert!(spend(&args).status.success());
     assert!(!spend(&args).status.success());
