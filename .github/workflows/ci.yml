@@ -102,8 +102,11 @@ jobs:
       - run: cargo install --locked wasm-bindgen-cli --version 0.2.130
       - run: scripts/wasm/check.sh
       - run: cargo test --locked -p latch-wasm
-      - run: npm pack
-        working-directory: npm/kernel
+      - name: Pack and exercise the SDK publish command
+        run: |
+          mkdir -p artifacts
+          (cd npm/kernel && npm pack --pack-destination ../../artifacts)
+          scripts/wasm/publish.sh --dry-run
       - run: npx --yes --package typescript@5.9.3 tsc --strict --noEmit --module nodenext --target es2022 test/types.ts
         working-directory: npm/kernel
       - uses: actions/upload-artifact@v4
@@ -111,5 +114,5 @@ jobs:
           name: wasm-preview
           path: |
             site/playground.html
-            npm/kernel/*.tgz
+            artifacts/*.tgz
           if-no-files-found: error
