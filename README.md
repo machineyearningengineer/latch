@@ -19,7 +19,7 @@
   <img src="./assets/demo.gif" alt="Animated terminal demo of latch run, latch gate, and latch revoke" width="100%" />
 </p>
 
-Try the [Wasm SDK and offline playground](./npm/kernel/README.md) to preview tool permissions and estimated costs locally. Only the host can authorize a call and reserve funds.
+Try the [policy playground](https://machineyearningengineer.github.io/latch/) or the [Wasm SDK](./npm/kernel/README.md) to preview tool permissions and estimated costs locally. Only the host can authorize a call and reserve funds.
 
 ## Get started
 

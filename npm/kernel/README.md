@@ -6,6 +6,12 @@ Preview an MCP tool call in a browser, Node.js or a worker with the same Rust po
 
 ## Build and try it
 
+Open the [policy playground](https://machineyearningengineer.github.io/latch/) or install the preview directly from GitHub Pages.
+
+```sh
+npm install https://machineyearningengineer.github.io/latch/latch-kernel-0.2.0-preview.1.tgz
+```
+
 From a Latch checkout with stable Rust, rustup and Node.js 22 or later, run
 
 ```sh
@@ -20,7 +26,7 @@ npm pack
 
 Open `site/playground.html` from the repository root in a modern browser. Everything runs within the file, including edits to the example policy. The HTML and Wasm bindings are generated files. For static hosting, copy the HTML as a single file.
 
-Install the generated tarball in a consuming project with `npm install /path/to/latch-kernel-0.2.0-preview.1.tgz`. This preview is distributed as a local package.
+To use your own build, install the generated tarball in a consuming project with `npm install /path/to/latch-kernel-0.2.0-preview.1.tgz`.
 
 ## Evaluate a request
 
