@@ -119,14 +119,14 @@ impl CanonicalPath {
         }
 
         let mut normalized = String::with_capacity(raw.len());
-        let mut i = 0;
-        while let Some(&b) = bytes.get(i) {
+        let mut input = raw.bytes();
+        while let Some(b) = input.next() {
             if b <= 0x20 || b >= 0x7f || matches!(b, b'\\' | b'?' | b'#') {
                 return Err(CanonicalError::InvalidCharacter);
             }
             if b == b'%' {
-                let hi = *bytes.get(i + 1).ok_or(CanonicalError::InvalidCharacter)?;
-                let lo = *bytes.get(i + 2).ok_or(CanonicalError::InvalidCharacter)?;
+                let hi = input.next().ok_or(CanonicalError::InvalidCharacter)?;
+                let lo = input.next().ok_or(CanonicalError::InvalidCharacter)?;
                 let decoded = decode_hex_pair(hi, lo).ok_or(CanonicalError::InvalidCharacter)?;
                 // Reject double-encoding, control bytes, traversal, and path delimiters.
                 if decoded <= 0x20
@@ -138,11 +138,9 @@ impl CanonicalPath {
                 normalized.push('%');
                 normalized.push(char::from(hi.to_ascii_uppercase()));
                 normalized.push(char::from(lo.to_ascii_uppercase()));
-                i += 3;
                 continue;
             }
             normalized.push(char::from(b));
-            i += 1;
         }
 
         if normalized.contains("//") {
