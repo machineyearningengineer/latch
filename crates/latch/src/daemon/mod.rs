@@ -163,9 +163,19 @@ pub async fn run_daemon(paths: StatePaths) -> Result<(), String> {
 
 const DAEMON_LOCK: &str = "daemon.lock";
 
+// A concurrently forked child may briefly hold a duplicate descriptor until
+// exec. Release ownership explicitly when the daemon finishes its cleanup.
+#[derive(Debug)]
+struct DaemonLock(File);
+impl Drop for DaemonLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Takes the exclusive `daemon.lock` for the daemon's lifetime; a second daemon fails here
 /// instead of rebinding the first one's sockets.
-fn acquire_daemon_lock(root: &Path) -> Result<File, String> {
+fn acquire_daemon_lock(root: &Path) -> Result<DaemonLock, String> {
     let path = root.join(DAEMON_LOCK);
     let mut file = OpenOptions::new()
         .read(true)
@@ -187,7 +197,7 @@ fn acquire_daemon_lock(root: &Path) -> Result<File, String> {
     file.set_len(0)
         .and_then(|()| write!(file, "{}", std::process::id()))
         .map_err(|e| e.to_string())?;
-    Ok(file)
+    Ok(DaemonLock(file))
 }
 
 /// Returns the pid recorded by the daemon that holds `daemon.lock`, if one is running.
@@ -195,7 +205,11 @@ fn acquire_daemon_lock(root: &Path) -> Result<File, String> {
 pub fn running_daemon_pid(root: &Path) -> Option<String> {
     let mut file = File::open(root.join(DAEMON_LOCK)).ok()?;
     match file.try_lock() {
-        Ok(()) => None,
+        Ok(()) => {
+            // Release the probe even when a concurrent fork inherited its descriptor.
+            let _ = file.unlock();
+            None
+        }
         Err(std::fs::TryLockError::WouldBlock) => {
             let mut pid = String::new();
             file.read_to_string(&mut pid).ok()?;
@@ -514,10 +528,15 @@ async fn handle_data_conn(
             Ok(routes) => DataResponse::Routes { routes },
             Err(e) => map_mcp_err(e),
         },
-        Ok(DataRequest::ListTools { route }) => match router.list_tools(&route).await {
-            Ok(tools) => DataResponse::Tools { tools },
-            Err(e) => map_mcp_err(e),
-        },
+        Ok(DataRequest::ListTools { route, refresh }) => {
+            if refresh {
+                router.refresh_catalog(&route).await;
+            }
+            match router.list_tools(&route).await {
+                Ok(tools) => DataResponse::Tools { tools },
+                Err(e) => map_mcp_err(e),
+            }
+        }
         Ok(DataRequest::SearchTools { query, route }) => {
             match router.search_tools(&query, route.as_deref()).await {
                 Ok(tools) => DataResponse::Tools { tools },

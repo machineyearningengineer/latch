@@ -64,7 +64,7 @@ flowchart LR
 ```
 
 - **Four verdicts:** `allow` (~99% of routine reads/inference), `gate` (irreversible writes & `destructiveHint: true` MCP tools, opt-out via `allow_destructive = true`), `hide` (strips `blocked_tools` from `tools/list`, `search`, `skills/list`), and `deny` (fail-closed default).
-- **Hierarchical `min()` budgets:** `effective_cap = min(global, route, principal, repo, worktree)`, enforced authoritatively where the secret lives using exact integer micro-units (`$1 = 1_000_000`) and declarative pricing (`crates/latch/presets/pricing.toml`). Unknown models fail closed on budgeted leases (`402`) unless `allow_unpriced = true` on that route.
+- **Hierarchical budgets** A single SQLite transaction checks settled spend, outstanding holds and the new estimate against every applicable cap. This includes the signed root, each delegated ancestor, the leaf, principals, repo, route and global limits. The ledger uses integer USD micro-units. Unknown models on budgeted leases fail closed unless explicitly allowed. See [accounting and recovery](docs/HUB.md#spend-and-recovery).
 
 ## 3. Roles & Non-Cascading Revocation (Remote Hub)
 
@@ -110,7 +110,8 @@ latch/
 - **Control/data isolation:** Operator commands hard-refuse when `LATCH_LEASE` is set. Loopback HTTP (`127.0.0.1:4731`) requires a per-lease token, enforces a strict `Host` allowlist, and rejects browser headers (`Origin`, `Sec-Fetch-*`, `Referer`).
 - **Sound crypto & transport:** Delegated Ed25519 `LeaseChain` (`LCH1` binary codec; caveats can only narrow, never strip), RFC 9449 DPoP with replay cache, SPAKE2+ 6-digit pairing, and outbound HTTP/2 over TLS 1.3 (`X25519MLKEM768` post-quantum hybrid).
 - **Single-writer OAuth 2.1 refresh:** In-process `tokio::sync::Mutex` + cross-process `flock` + SQLite `BEGIN IMMEDIATE` generation CAS. Outbound HTTP enforces `redirect::Policy::none()`, connect-time bogon-IP SSRF blocking, `HeaderValue::set_sensitive(true)`, and `RLIMIT_CORE = 0`.
-- **Sandboxed Luau `eval`:** Strictly data-plane (`pipe/mcp/eval.rs`), capped at `4 MB` RAM, `100k`-op fuel + wall-clock timeout, max `32` sub-calls, max `8` parked VMs; re-verifies lease/revocation/budget on gate resume.
+- **Tool discovery** Scope filters run before listing servers. The daemon coalesces concurrent listings per route, shares raw HTTP and keep-alive catalogs for 60 seconds and applies visibility per session. On-demand stdio uses its existing fingerprinted disk cache. A sweep every 30 seconds evicts keep-alive processes idle for five minutes, skipping busy slots.
+- **Sandboxed Luau** Each VM gets 4 MiB of memory, 100k interrupt ticks, five seconds of active time and up to ten minutes of cumulative operator wait while all outstanding host calls are gated. The daemon admits eight VMs. Each script can run at most 32 calls, with up to eight concurrent jobs per batch. Gate resume rechecks the lease and route configuration. See [examples](docs/NANOCODE.md).
 - **Non-breaking versioning & compatibility ([compat.rs](./crates/latch/src/compat.rs)):** Binary version skew (`0.1.0` <-> `0.1.x`) never breaks compatible traffic. Hub advertises capabilities on `/v1/health` and only returns `426 Upgrade Required` on an unsupported major `X-Latch-Protocol`. SQLite fails closed if a DB's `schema_meta` version exceeds the running binary (`UnsupportedSchemaVersion`).
 
 ## 6. Storage, Mechanical Gates & Performance
@@ -123,7 +124,13 @@ All persistent state lives in one `STRICT`, WAL-mode SQLite database (`0600`) de
 | **Custody** | `accounts`, `account_secrets`, `key_canary` | Pinned origins/issuers, AEAD-sealed ciphertexts with CAS `generation`, master-key mismatch canary |
 | **Authority** | `policies`, `leases`, `gates` | Content-addressed policy snapshots, delegated lease tree, single-use BLAKE3 approval gates |
 | **Operational** | `repo_trust`, `upstream_sessions`, `paired_hubs`, `oauth_pending` | TOFU manifest hashes, pinned `Mcp-Session-Id`s, paired Hub metadata, PKCE verifiers |
-| **Ledger** | `events`, `budget_counters` | UUIDv7 time-ordered audit log and hourly dimensional spend buckets |
+| **Ledger** | `events`, `budget_counters`, `budget_holds` | UUIDv7 time-ordered audit log and hourly spend buckets and durable reservations |
 
-- **Mechanical CI gate (`cargo xtask gate`):** Enforces `rustfmt`, `clippy -D warnings` (forbidding `unsafe`, `unwrap`/`expect`/`panic`), tracked-file size/allowlist caps (`gate-repo`), kernel/env type boundaries (`gate-types`), `EXPLAIN QUERY PLAN` with `0 SCAN` / `0 OFFSET` / `0 TEMP B-TREE` across all 41 EXPLAIN-audited queries (56 registered in `queries.rs`), unit + cross-boundary E2E suites, and 80,000 kernel property tests.
+- **Mechanical CI gate (`cargo xtask gate`):** Enforces `rustfmt`, `clippy -D warnings` (forbidding `unsafe`, `unwrap`/`expect`/`panic`), tracked-file size/allowlist caps (`gate-repo`), kernel/env type boundaries (`gate-types`), `EXPLAIN QUERY PLAN` with `0 SCAN` / `0 OFFSET` / `0 TEMP B-TREE` across all 49 EXPLAIN-audited queries (65 registered in `queries.rs`), unit + cross-boundary E2E suites, and 80,000 kernel property tests.
 - **Measured benchmarks:** See [bench/_pin_/v0.md](./bench/_pin_/v0.md).
+
+## WebAssembly policy experiment
+
+Run `rustup target add wasm32-unknown-unknown` and then [`scripts/wasm/check.sh`](scripts/wasm/check.sh) with Node installed. It builds a release [kernel example](crates/latch-kernel/examples/wasm_policy.rs), checks for zero host imports and executes fixed read, destructive-action and money assertions. The script prints the actual module size.
+
+A thin agent runtime could use the kernel for local policy previews before it requests a tool or a sandbox. This experiment has no public policy input ABI. It measures the linked example only. Credentials, current revocation state, reservations, approval proofs and final authorization stay on the Latch host. The experiment adds no Wasm runtime to the daemon.

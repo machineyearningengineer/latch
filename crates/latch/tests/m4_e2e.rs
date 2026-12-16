@@ -92,6 +92,7 @@ async fn spawn_mock_upstream(expected_secret: &'static str) -> std::net::SocketA
                         "method": req.method().as_str(),
                         "path": path,
                         "secret_verified": true,
+                        "usage": {"prompt_tokens": 50, "completion_tokens": 50},
                     });
                     let resp = Response::builder()
                         .status(StatusCode::OK)
@@ -346,6 +347,8 @@ secret_inline = "whsec_m4_e2e_secret"
             "dev",
             "--route",
             "dev-api",
+            "--budget",
+            "0.000050",
             "--",
             "python3",
             "-c",
@@ -353,8 +356,12 @@ secret_inline = "whsec_m4_e2e_secret"
              base = os.environ['DEV_API_BASE_URL']; \
              assert '/up/dev/dev-api' in base, base; \
              assert 'sk-hub-only-secret-999' not in str(dict(os.environ)); \
-             data = json.loads(urllib.request.urlopen(base + '/v1/run-check').read().decode()); \
-             assert data['secret_verified'] is True and data['path'] == '/v1/run-check', data",
+             body = json.dumps(dict(model='gpt-4o-mini',max_tokens=64)).encode(); \
+             data = json.loads(urllib.request.urlopen(base + '/v1/run-check', body).read()); \
+             assert data['secret_verified'] is True and data['path'] == '/v1/run-check', data\n\
+             try: urllib.request.urlopen(base + '/v1/run-check', body)\n\
+             except urllib.error.HTTPError as err: assert err.code == 402, err\n\
+             else: raise AssertionError('second request got a fresh budget')",
         ])
         .output()
         .unwrap();
@@ -406,7 +413,16 @@ secret_inline = "whsec_m4_e2e_secret"
     let grant_out = Command::new(latch_bin())
         .env("LATCH_HOME", &edge_dir)
         .env("LATCH_MASTER_KEY_FILE", &edge_mk_path)
-        .args(["grant", "--hub", "dev", "--route", "dev-api", "--read-only"])
+        .args([
+            "grant",
+            "--hub",
+            "dev",
+            "--route",
+            "dev-api",
+            "--read-only",
+            "--budget",
+            "0.25",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -447,6 +463,30 @@ secret_inline = "whsec_m4_e2e_secret"
         .await
         .unwrap();
     assert_eq!(child_post.status(), StatusCode::FORBIDDEN);
+
+    let report = Command::new(latch_bin())
+        .args([
+            "hub",
+            "spend",
+            "--tree",
+            "--json",
+            "--state-dir",
+            hub_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        report.status.success(),
+        "{}",
+        String::from_utf8_lossy(&report.stderr)
+    );
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&report.stdout).unwrap();
+    assert!(
+        rows.iter().any(|r| r["parent"] == sess.root_lease_id
+            && r["cap_micros"] == 250_000
+            && r["depth"] == 1),
+        "{rows:?}"
+    );
 
     // 5. CI OIDC (`latch up --oidc`): valid main JWT passes; fork PR is rejected!
     let now_s = now_unix_ms() / 1_000;

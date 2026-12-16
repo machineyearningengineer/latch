@@ -208,6 +208,7 @@ impl GateBroker {
             )?;
         }
 
+        let _parked = crate::pipe::mcp::eval::WaitGuard::enter(true);
         let deadline = tokio::time::Instant::now() + wait_timeout;
         loop {
             {

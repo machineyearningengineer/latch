@@ -36,6 +36,9 @@ jobs:
         if: runner.os == 'Linux'
         run: shellcheck scripts/*.sh
 
+      - name: Check release version alignment
+        run: scripts/check-release.sh
+
       - name: Run cargo xtask gate (locked)
         run: cargo xtask gate --locked
 

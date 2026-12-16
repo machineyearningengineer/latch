@@ -98,6 +98,7 @@ pub const SELECT_POLICY_BY_HASH: &str = "SELECT snapshot FROM policies WHERE has
 pub const INSERT_LEASE: &str = "INSERT INTO leases (id, root_lease_id, parent_id, principal_id, on_behalf_of_id, dpop_jkt, policy_hash, budget_micros, expires_at_ms, revoked_at_ms) \
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)";
 
+pub const BIND_LEGACY_PARENT: &str = "UPDATE leases SET parent_id=?2 WHERE id=?1 AND parent_id IS NULL AND id<>root_lease_id AND revoked_at_ms IS NULL";
 pub const SELECT_LEASE_BY_ID: &str = "SELECT id, root_lease_id, parent_id, principal_id, on_behalf_of_id, dpop_jkt, policy_hash, budget_micros, expires_at_ms, revoked_at_ms \
      FROM leases WHERE id = ?1";
 
@@ -206,8 +207,58 @@ pub const UPSERT_BUDGET_COUNTER: &str = "INSERT INTO budget_counters (scope_kind
 pub const SUM_BUDGET_WINDOW: &str = "SELECT COALESCE(SUM(calls), 0), COALESCE(SUM(errors), 0), COALESCE(SUM(cost_micros), 0) \
      FROM budget_counters WHERE scope_kind = ?1 AND scope_id = ?2 AND bucket_hour_ms >= ?3 AND bucket_hour_ms <= ?4";
 
+pub const HOLD_BUDGET: &str = "INSERT INTO budget_holds(operation,scope_kind,scope_id,amount,created_ms) VALUES (?1,?2,?3,?4,?5)";
+pub const GET_HOLDS: &str = "SELECT scope_kind,scope_id FROM budget_holds WHERE operation=?1";
+pub const DELETE_HOLDS: &str = "DELETE FROM budget_holds WHERE operation=?1";
+pub const HELD_BUDGET: &str =
+    "SELECT COALESCE(SUM(amount),0) FROM budget_holds WHERE scope_kind=?1 AND scope_id=?2";
+pub const LIST_HOLDS: &str =
+    "SELECT operation,scope_id,amount,created_ms FROM budget_holds WHERE scope_kind=?1";
+pub const LIST_SPEND: &str = "SELECT scope_id FROM budget_counters WHERE scope_kind=?1 AND bucket_hour_ms>=?2 AND bucket_hour_ms<=?3";
+pub const TOTAL_HELD: &str = "SELECT COALESCE(SUM(amount),0) FROM budget_holds WHERE scope_kind=?1";
+pub const TOTAL_SPENT: &str = "SELECT COALESCE(SUM(cost_micros),0) FROM budget_counters WHERE scope_kind=?1 AND bucket_hour_ms>=?2 AND bucket_hour_ms<=?3";
 /// Complete list of queries audited by `gate-sql`.
 pub const REGISTERED_QUERIES: &[RegisteredQuery] = &[
+    RegisteredQuery {
+        name: "HOLD_BUDGET",
+        sql: HOLD_BUDGET,
+        explainable: false,
+    },
+    RegisteredQuery {
+        name: "GET_HOLDS",
+        sql: GET_HOLDS,
+        explainable: true,
+    },
+    RegisteredQuery {
+        name: "DELETE_HOLDS",
+        sql: DELETE_HOLDS,
+        explainable: true,
+    },
+    RegisteredQuery {
+        name: "HELD_BUDGET",
+        sql: HELD_BUDGET,
+        explainable: true,
+    },
+    RegisteredQuery {
+        name: "LIST_HOLDS",
+        sql: LIST_HOLDS,
+        explainable: true,
+    },
+    RegisteredQuery {
+        name: "LIST_SPEND",
+        sql: LIST_SPEND,
+        explainable: true,
+    },
+    RegisteredQuery {
+        name: "TOTAL_HELD",
+        sql: TOTAL_HELD,
+        explainable: true,
+    },
+    RegisteredQuery {
+        name: "TOTAL_SPENT",
+        sql: TOTAL_SPENT,
+        explainable: true,
+    },
     RegisteredQuery {
         name: "SELECT_MAX_SCHEMA_VERSION",
         sql: SELECT_MAX_SCHEMA_VERSION,
@@ -322,6 +373,11 @@ pub const REGISTERED_QUERIES: &[RegisteredQuery] = &[
         name: "INSERT_LEASE",
         sql: INSERT_LEASE,
         explainable: false,
+    },
+    RegisteredQuery {
+        name: "BIND_LEGACY_PARENT",
+        sql: BIND_LEGACY_PARENT,
+        explainable: true,
     },
     RegisteredQuery {
         name: "SELECT_LEASE_BY_ID",
@@ -701,6 +757,6 @@ mod tests {
 
         conn.execute_batch("ANALYZE;").unwrap();
         let plans = audit_query_plans(&conn).unwrap();
-        assert_eq!(plans.len(), 41);
+        assert_eq!(plans.len(), 49);
     }
 }

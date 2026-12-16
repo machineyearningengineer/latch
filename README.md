@@ -1,7 +1,7 @@
 <div align="center">
   <img src="./assets/logo.svg" width="72" height="72" alt="latch" />
   <h1>latch</h1>
-  <p>Let Claude Code, Codex, Cursor, Gemini, scripts, and CI call APIs and MCP servers without holding your secrets or blowing your budget.</p>
+  <p>Latch gives agents permission to act and spend, without giving them your credentials.</p>
 </div>
 
 <p align="center">
@@ -42,6 +42,8 @@ latch add openai --from-env .env --shred
 latch run --budget 2.50 --route openai -- pnpm dev
 latch mcp serve --servers github,linear --compact
 ```
+
+For [Nanocode](./docs/NANOCODE.md), run `latch mcp nanocode --servers github,linear` to generate a compact MCP entry. Use `latch spend --tree` locally or `latch hub spend --tree` on the Hub to inspect [agent budgets and outstanding charges](./docs/HUB.md#spend-and-recovery).
 
 Scope repos and worktrees with zero committed files using `[scopes]` or `--profile` in `~/.latch/config.toml` (no `latch trust` required):
 

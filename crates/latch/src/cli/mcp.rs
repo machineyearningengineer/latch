@@ -24,7 +24,7 @@ use crate::store::m2::GateRow;
 pub async fn cmd_mcp(args: &[String]) -> ExitCode {
     let Some(sub) = args.first().map(String::as_str) else {
         eprintln!(
-            "usage: {} mcp <list [server] [--schema] [--json] [--refresh] | call <server>.<tool> [--args '<json>'] [--json] | serve [--servers <a,b>] [--profile <name>] [--compact]>",
+            "usage: {} mcp <list [server] [--schema] [--json] [--refresh] | call <server>.<tool> [--args '<json>'] [--json] | nanocode --servers <a,b> [--profile <name>] | serve [--servers <a,b>] [--profile <name>] [--compact]>",
             brand::APP_NAME
         );
         return ExitCode::from(2);
@@ -40,7 +40,7 @@ pub async fn cmd_mcp(args: &[String]) -> ExitCode {
     match sub {
         "list" => cmd_mcp_list(&paths, &args[1..]).await,
         "call" => cmd_mcp_call(&paths, &args[1..]).await,
-        "serve" => {
+        "serve" | "nanocode" => {
             let mut compact = false;
             let mut servers: Option<Vec<String>> = None;
             let mut profile: Option<String> = None;
@@ -77,6 +77,27 @@ pub async fn cmd_mcp(args: &[String]) -> ExitCode {
                     }
                 }
                 i += 1;
+            }
+            if sub == "nanocode" {
+                let Some(routes) = servers.filter(|v| {
+                    !v.is_empty() && v.iter().all(|r| latch_kernel::RouteKey::parse(r).is_ok())
+                }) else {
+                    eprintln!("error: nanocode requires --servers with valid route names");
+                    return ExitCode::from(2);
+                };
+                let mut arguments = vec![
+                    "mcp".to_owned(),
+                    "serve".to_owned(),
+                    "--compact".to_owned(),
+                    "--servers".to_owned(),
+                    routes.join(","),
+                ];
+                if let Some(name) = profile {
+                    arguments.extend(["--profile".to_owned(), name]);
+                }
+                let config = serde_json::json!({"mcpServers":{"latch":{"type":"stdio","command":brand::APP_NAME,"args":arguments}}});
+                println!("{config}");
+                return ExitCode::SUCCESS;
             }
             match run_mcp_stdio_server(paths, compact, servers, profile).await {
                 Ok(()) => ExitCode::SUCCESS,
@@ -118,7 +139,7 @@ async fn cmd_mcp_list(paths: &StatePaths, args: &[String]) -> ExitCode {
             let _ =
                 std::fs::remove_file(paths.stdio_tool_cache_dir().join(format!("{route}.json")));
         }
-        match fetch_tools_via_daemon_or_local(paths, route).await {
+        match fetch_tools_via_daemon_or_local(paths, route, refresh).await {
             Ok(tools) => {
                 if as_json {
                     println!(
@@ -255,11 +276,13 @@ pub async fn fetch_routes_via_daemon_or_local(
 async fn fetch_tools_via_daemon_or_local(
     paths: &StatePaths,
     route: &str,
+    refresh: bool,
 ) -> Result<Vec<NamespacedTool>, (u8, String)> {
     if is_daemon_alive(&paths.data_sock).await {
         return match send_data(
             &paths.data_sock,
             &DataRequest::ListTools {
+                refresh,
                 route: route.to_owned(),
             },
         )

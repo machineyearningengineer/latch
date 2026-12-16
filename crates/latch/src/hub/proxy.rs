@@ -35,6 +35,8 @@ const MAX_HUB_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// Authenticated Hub request context verified via `LeaseChain` + RFC 9449 `DPoP`.
 pub struct AuthenticatedHubCaller {
     pub lease: VerifiedLease,
+    pub(crate) lineage: Vec<[u8; 16]>,
+    lease_scopes: Vec<ScopeCap>,
     pub dpop: VerifiedDpop,
     pub lease_token: String,
     pub principal: crate::store::m4::PrincipalRow,
@@ -141,7 +143,44 @@ pub fn authenticate_dpop_request(
         return Err((StatusCode::UNAUTHORIZED, "principal revoked".to_owned()));
     }
 
+    // Only materialize lineage after signature, presenter and revocation checks.
+    // The root retains its pre-upgrade counter. Children get independent counters.
+    let root = chain.root.root_lease_id.0;
+    let mut lineage = vec![root];
+    let mut lease_scopes = vec![ScopeCap {
+        scope_kind: BudgetScopeKind::Worktree,
+        scope_id: root.to_vec(),
+        cap_micros: chain.root.budget_micros.unwrap_or(u64::MAX),
+    }];
+    let mut parent = root;
+    for c in &chain.caveats {
+        let row = crate::store::m4::NewHubLease {
+            id: c.jti.0,
+            root_lease_id: root,
+            parent_id: Some(parent),
+            principal_id: principal.id,
+            on_behalf_of_id: db_lease.on_behalf_of_id,
+            dpop_jkt: None,
+            policy_hash: db_lease.policy_hash,
+            budget_micros: c
+                .budget_micros
+                .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
+            expires_at_ms: i64::try_from(c.expires_at_ms).unwrap_or(i64::MAX),
+        };
+        store
+            .remember_child(&row)
+            .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+        lineage.push(c.jti.0);
+        lease_scopes.push(ScopeCap {
+            scope_kind: BudgetScopeKind::Descendant,
+            scope_id: c.jti.0.to_vec(),
+            cap_micros: c.budget_micros.unwrap_or(u64::MAX),
+        });
+        parent = c.jti.0;
+    }
     Ok(AuthenticatedHubCaller {
+        lineage,
+        lease_scopes,
         lease: verified_lease,
         dpop: verified_dpop,
         lease_token: lease_token.to_owned(),
@@ -229,25 +268,6 @@ pub async fn handle_hub_upstream_proxy(
     ) {
         Ok(h) => h,
         Err(latch_kernel::AuthorizeError::GateRequired { request_digest }) => {
-            // Ensure child attenuated lease jti exists in `leases` so `gates.lease_id` FK holds.
-            if caller.lease.jti().0 != caller.lease.root_lease_id().0 {
-                let ph = resolved.principal_policy.content_hash();
-                let _ = store.put_policy(ph, &ph);
-                let _ = store.insert_hub_lease(&crate::store::m4::NewHubLease {
-                    id: caller.lease.jti().0,
-                    root_lease_id: caller.lease.root_lease_id().0,
-                    parent_id: Some(caller.lease.root_lease_id().0),
-                    principal_id: resolved.principal.id,
-                    on_behalf_of_id: resolved.obo_user.as_ref().map(|u| u.id),
-                    dpop_jkt: None,
-                    policy_hash: ph,
-                    budget_micros: caller
-                        .lease
-                        .budget_micros()
-                        .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
-                    expires_at_ms: i64::try_from(caller.lease.expires_at_ms()).unwrap_or(i64::MAX),
-                });
-            }
             let preset_actions = state
                 .presets
                 .provider(route_key.as_str())
@@ -365,12 +385,22 @@ pub async fn handle_hub_upstream_proxy(
             forward_body = Bytes::from(rewritten);
         }
     }
-    let reservation: Option<BudgetReservation> = {
+    let mut reservation: Option<BudgetReservation> = {
         let mut scopes = Vec::new();
-        if let Some(cap) = hop.effective_budget_micros() {
+        if let Some(cap) = resolved.principal_policy.max_budget_micros() {
             scopes.push(ScopeCap {
-                scope_kind: BudgetScopeKind::Worktree,
-                scope_id: caller.lease.root_lease_id().0.to_vec(),
+                scope_kind: BudgetScopeKind::Principal,
+                scope_id: resolved.principal.id.to_vec(),
+                cap_micros: cap,
+            });
+        }
+        if let (Some(user), Some(policy)) = (&resolved.obo_user, &resolved.obo_policy)
+            && user.id != resolved.principal.id
+            && let Some(cap) = policy.max_budget_micros()
+        {
+            scopes.push(ScopeCap {
+                scope_kind: BudgetScopeKind::Principal,
+                scope_id: user.id.to_vec(),
                 cap_micros: cap,
             });
         }
@@ -388,9 +418,15 @@ pub async fn handle_hub_upstream_proxy(
                 cap_micros: gcap,
             });
         }
-        if scopes.is_empty() {
+        if scopes.is_empty() && hop.effective_budget_micros().is_none() {
             None
         } else {
+            scopes.extend(caller.lease_scopes);
+            scopes.push(ScopeCap {
+                scope_kind: BudgetScopeKind::Agent,
+                scope_id: caller.lease.jti().0.to_vec(),
+                cap_micros: u64::MAX,
+            });
             let allow_unpriced = route_cfg.allow_unpriced || hop.allow_unpriced();
             let est = match model_name.as_deref() {
                 Some(m) => {
@@ -514,24 +550,28 @@ pub async fn handle_hub_upstream_proxy(
 
     let root_id = caller.lease.root_lease_id().0;
     let lease_jti = hop.lease_id().0;
+    let lineage = caller.lineage;
     let mut revoke_rx = state.revoke_epoch_tx.subscribe();
 
+    if caller.lease.expires_at_ms() <= u64::try_from(now_unix_ms()).unwrap_or(u64::MAX) {
+        return json_error(StatusCode::FORBIDDEN, "lease expired");
+    }
     let send_res = tokio::select! {
-        res = builder.send() => res,
-        _ = wait_hub_revoked(&state, &mut revoke_rx, root_id, lease_jti) => {
-            if let Some(r) = reservation {
-                r.settle(0, true, now_unix_ms());
-            }
+        biased;
+        _ = wait_hub_revoked(&state, &mut revoke_rx, root_id, &lineage) => {
             return json_error(StatusCode::FORBIDDEN, "lease revoked");
         }
+        res = async {
+            if let Some(hold) = &mut reservation {
+                hold.dispatch();
+            }
+            builder.send().await
+        } => res,
     };
 
     let mut upstream_resp = match send_res {
         Ok(r) => r,
         Err(e) => {
-            if let Some(r) = reservation {
-                r.settle(0, true, now_unix_ms());
-            }
             return json_error(StatusCode::BAD_GATEWAY, &format!("upstream error: {e}"));
         }
     };
@@ -575,14 +615,18 @@ pub async fn handle_hub_upstream_proxy(
         let mut sse_buf = String::new();
         let mut json_buf = Vec::new();
         let mut aborted = false;
+        let mut complete = false;
 
+        let revoked = wait_hub_revoked(&state_bg, &mut revoke_rx, root_id, &lineage);
+        tokio::pin!(revoked);
         loop {
             let next_chunk = tokio::select! {
-                c = upstream_resp.chunk() => c,
-                _ = wait_hub_revoked(&state_bg, &mut revoke_rx, root_id, lease_jti) => {
+                biased;
+                _ = &mut revoked => {
                     aborted = true;
                     break;
                 }
+                c = upstream_resp.chunk() => c,
             };
             match next_chunk {
                 Ok(Some(chunk)) => {
@@ -602,7 +646,10 @@ pub async fn handle_hub_upstream_proxy(
                         break;
                     }
                 }
-                Ok(None) => break,
+                Ok(None) => {
+                    complete = true;
+                    break;
+                }
                 Err(e) => {
                     let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
                     break;
@@ -632,7 +679,12 @@ pub async fn handle_hub_upstream_proxy(
             .and_then(|m| state_bg.presets.calculate_cost_micros(m, usage))
             .unwrap_or(0);
         if let Some(resv) = reservation {
-            resv.settle(actual_cost, is_err || aborted, now_unix_ms());
+            resv.finish(
+                actual_cost,
+                is_err,
+                complete,
+                usage != TokenUsage::default(),
+            );
         }
         record_hub_event(
             &state_bg,
@@ -662,10 +714,13 @@ pub(crate) async fn wait_hub_revoked(
     state: &HubState,
     rx: &mut watch::Receiver<u64>,
     root_id: [u8; 16],
-    jti: [u8; 16],
+    lineage: &[[u8; 16]],
 ) {
     loop {
-        if state.is_lease_revoked(root_id, jti) {
+        if lineage
+            .iter()
+            .any(|id| state.is_lease_revoked(root_id, *id))
+        {
             return;
         }
         if rx.changed().await.is_err() {

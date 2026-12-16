@@ -76,6 +76,8 @@ To expose a filtered MCP server to an agent client over stdio:
 latch mcp serve --servers github,linear --compact
 ```
 
+For Nanocode, generate a scoped entry with `latch mcp nanocode --servers github,linear`. See [compact discovery and parallel Luau examples](NANOCODE.md). Use `latch mcp list github --refresh` when upstream tools change. Operators can inspect delegated budgets with [the spend report](HUB.md#spend-and-recovery).
+
 For a dispatcher that selects exactly one operation via a top-level string,
 gate the tool and exempt only verified read operations.
 

@@ -14,6 +14,8 @@ pub enum BudgetScopeKind {
     Principal = 3,
     Repo = 4,
     Worktree = 5,
+    Descendant = 6,
+    Agent = 7,
 }
 
 /// Gate lifecycle states (`gates.status`).

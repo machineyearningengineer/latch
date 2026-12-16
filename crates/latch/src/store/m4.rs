@@ -235,6 +235,41 @@ impl Store {
         Ok(affected == 1)
     }
 
+    /// Concurrent first uses may race. Never allow an offline ID to be
+    /// reparented or to impersonate an already registered root.
+    pub(crate) fn remember_child(&self, lease: &NewHubLease<'_>) -> Result<(), StoreError> {
+        let Some(parent) = lease.parent_id else {
+            return Err(StoreError::LeaseConflict);
+        };
+        let current = match self.get_lease(lease.id)? {
+            Some(row) => row,
+            None => match self.insert_hub_lease(lease) {
+                Ok(()) => return Ok(()),
+                Err(e) => self.get_lease(lease.id)?.ok_or(e)?,
+            },
+        };
+        if current.root_lease_id != lease.root_lease_id
+            || current.id == current.root_lease_id
+            || current.principal_id != lease.principal_id
+            || current.budget_micros != lease.budget_micros
+            || current.expires_at_ms != lease.expires_at_ms
+            || current.revoked_at_ms.is_some()
+        {
+            return Err(StoreError::LeaseConflict);
+        }
+        if current.parent_id.is_none() {
+            self.conn
+                .execute(queries::BIND_LEGACY_PARENT, params![lease.id, parent])?;
+            let bound = self.get_lease(lease.id)?.ok_or(StoreError::LeaseConflict)?;
+            if bound.parent_id != Some(parent) || bound.revoked_at_ms.is_some() {
+                return Err(StoreError::LeaseConflict);
+            }
+        } else if current.parent_id != Some(parent) {
+            return Err(StoreError::LeaseConflict);
+        }
+        Ok(())
+    }
+
     /// Inserts a Hub lease with optional OBO human principal and RFC 9449 DPoP thumbprint.
     pub fn insert_hub_lease(&self, lease: &NewHubLease<'_>) -> Result<(), StoreError> {
         self.conn.execute(

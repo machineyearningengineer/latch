@@ -4,6 +4,17 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-16
+
+### Added
+- Scoped discovery and shared MCP tool catalogs, idle stdio cleanup, bounded Luau `latch.map` and `latch.parallel`, and `latch mcp nanocode` configuration output.
+- Independent delegated budgets and per-agent reports with `latch spend --tree` and `latch hub spend --tree`. Remote runs keep the same lease across requests.
+- Durable reservations. Operators can inspect outstanding charges with `--pending` and reconcile confirmed usage with `--settle`.
+
+### Upgrading
+- Stop old daemons and back up state before upgrading. Schema v3 preserves root totals and prevents older binaries from opening the upgraded database. Restore the backup to roll back. See [spend and recovery](docs/HUB.md#spend-and-recovery).
+- Time spent waiting for operator approval no longer exhausts the Luau execution budget.
+
 ### Security
 - Gate decisions must come from the operator, not the gated agent. The daemon refuses an approval sent from within the gated agent's process tree, or from a caller it cannot identify; denials are always accepted. Without a running daemon, approving a gate needs the interactive prompt.
 
@@ -128,7 +139,8 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - Remote Hub (`latch hub`) with 6-digit SPAKE2+ pairing over TLS 1.3 (`X25519MLKEM768`), offline lease attenuation (`latch grant --save-as <alias>`, automatic `--hub --budget` child attenuation), RFC 9449 DPoP, on-behalf-of intersection, fork-safe CI OIDC (`latch up --oidc --alias <name>`), signed webhook bridge, `1Password` / `Bitwarden` / `SOPS` sync adapters, encrypted DR backups, and `<100 ms` active stream revocation (`latch revoke`).
 - Mechanical workspace gate (`cargo xtask gate`) covering formatting, clippy, tracked-file limits, type boundaries, SQL query plans, cross-boundary E2E tests, and 80,000 kernel property-test cases.
 
-[Unreleased]: https://github.com/machineyearningengineer/latch/compare/v0.1.9...HEAD
+[Unreleased]: https://github.com/machineyearningengineer/latch/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/machineyearningengineer/latch/compare/v0.1.9...v0.2.0
 [0.1.9]: https://github.com/machineyearningengineer/latch/compare/v0.1.8...v0.1.9
 [0.1.8]: https://github.com/machineyearningengineer/latch/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/machineyearningengineer/latch/compare/v0.1.6...v0.1.7

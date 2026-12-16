@@ -26,11 +26,12 @@ def replace_once(path, pattern, repl):
     p.write_text(new_text)
 
 replace_once("Cargo.toml", r'^version = "[^"]+"$', f'version = "{version}"')
-replace_once(
-    "crates/latch/Cargo.toml",
-    r'^latch-kernel = \{ version = "[^"]+", path = "\.\./latch-kernel" \}$',
-    f'latch-kernel = {{ version = "{version}", path = "../latch-kernel" }}',
-)
+for crate in ("latch-disclaim", "latch-kernel"):
+    replace_once(
+        "crates/latch/Cargo.toml",
+        rf'^{crate} = \{{ version = "[^"]+", path = "\.\./{crate}" \}}$',
+        f'{crate} = {{ version = "{version}", path = "../{crate}" }}',
+    )
 replace_once(
     "npm/latch/package.json",
     r'^  "version": "[^"]+",$',

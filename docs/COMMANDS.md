@@ -10,12 +10,17 @@ Run `latch --help` for concise usage from the terminal.
 | `latch run [--hub <alias>] [--grant-file <path>] [--profile <name>] [--budget <amount>] [--route <r>] -- <cmd>` | Run a command with zero raw secrets in `env` and an exact spend cap (stateless with `--grant-file` inside ephemeral VMs). |
 | `latch gate [id] [--deny] [--yes] [-v]` | Review, approve, or deny pending human-approval gates. |
 | `latch mcp <list \| call \| serve>` | Inspect tools, call tools headlessly, or serve filtered stdio MCP (`--servers`, `--profile`, `--compact`). A host can set `ACP_SESSION_TAG` or pass `params._meta["org.job-harness/acp-session"]` on an MCP tool call. The optional UUID appears on local approval cards as a client-supplied hint. It grants no access and stays out of tool arguments. The environment takes precedence. |
+| `latch mcp nanocode --servers <a,b> [--profile <name>]` | Print a scoped stdio entry for [Nanocode](NANOCODE.md). |
+| `latch mcp list <server> --refresh` | Invalidate the route's tool listing and fetch it again. |
+| `latch [hub] spend [--by agent] [--tree] [--json]` | Show direct and subtree spend and outstanding holds per lease. Add `--state-dir <dir>` for a custom Hub directory. |
+| `latch [hub] spend --pending [--json]` | List active and unresolved operations. |
+| `latch [hub] spend --settle <operation-id> <amount>` | [Reconcile a verified charge](HUB.md#spend-and-recovery) on the credential host. |
 | `latch grant --hub <alias> [--route <r>] [--budget <amount>] [--read-only] [--holder-pk <pk> \| --save-as <alias>]` | Mint a portable offline child lease (zero private key in transit with `--holder-pk`, or saved under a local alias). |
 | `latch pull <alias>` / `latch push <alias> [routes...] [--dry-run] [--keep-oauth]` | Pull non-secret Hub metadata/presets, or promote local routes & credentials up to a Hub (owner-only; hands off OAuth2 custody by default). |
 | `latch backup <file> [--move-oauth]` / `latch restore <file> [--replace]` | Create or restore a passphrase-encrypted local vault snapshot (re-seals into target's Keychain; skips OAuth tokens unless `--move-oauth`). |
 | `latch send [--move-oauth]` / `latch receive <code>@<host:port> [--replace]` | Ephemeral one-shot SPAKE2+ laptop-to-laptop transfer over LAN/Tailscale (zero cloud relay; ACK-before-scrub on `--move-oauth`). |
 | `latch revoke <route \| lease-id>` | Drop active streams in `<100 ms` and revoke sessions or leases. |
-| `latch hub <init \| serve \| pair \| pull \| push \| gate \| status \| reload \| revoke \| sync-vault \| backup \| restore \| install-service \| stop>` | Run and administer a remote Hub (`1Password`, `Bitwarden`, `SOPS`, encrypted backups). |
+| `latch hub <init \| serve \| pair \| pull \| push \| gate \| spend \| status \| reload \| revoke \| sync-vault \| backup \| restore \| install-service \| stop>` | Run and administer a remote Hub (`1Password`, `Bitwarden`, `SOPS`, encrypted backups). |
 | `latch import mcporter [path]` | Import existing MCP servers from `mcporter.json` into `~/.latch/config.toml`. |
 | `latch login <server> [--hub <alias>] [--url <url>]` | Run interactive OAuth sign-in locally or hand the resulting token straight to a Hub (`--hub`, zero local token kept). |
 | `latch trust [--revoke] [path]` | Interactively pin or revoke a repository's optional `.config/latch.toml` (or `latch.toml`). |

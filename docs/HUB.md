@@ -111,7 +111,7 @@ latch up --oidc --hub https://hub.example.com:8443 --jwt-env LATCH_OIDC_TOKEN --
 latch run --hub ci --route openai --budget 0.50 -- ./scripts/ci-check.sh
 ```
 
-**Ephemeral & cloned VMs (Heaven, Boat, Docker, sandboxes):**
+### Ephemeral VMs
 
 Every machine (laptop, long-lived VPS, CI runner, or 5-minute cloned VM) uses the exact same primitive: an Ed25519 keypair + signed attenuated `LeaseChain` + RFC 9449 DPoP against `latch hub`. Only TTL/budget and issuance differ.
 
@@ -119,7 +119,8 @@ Keep base VM snapshots 100% secret-free, then inject a scoped offline grant over
 
 ```sh
 # 1. Zero-private-key-in-transit: bind to an Ed25519 pubkey generated inside the VM
-latch grant --hub team --route openai --budget 0.50 --ttl 1800 --holder-pk "$VM_ED25519_PUB_B64" > /tmp/grant.json
+grant_dir=$(mktemp -d)
+(umask 077 && latch grant --hub team --route openai --budget 0.50 --ttl 1800 --holder-pk "$VM_ED25519_PUB_B64" > "$grant_dir/grant.json")
 
 # 2. Stateless inside the VM (enforces 0600, shreds file on read, zero disk vault):
 latch run --grant-file /run/secrets/grant.json --holder-key-file /run/secrets/vm.key --shred-grant -- claude
@@ -129,6 +130,30 @@ latch grant --hub team --route openai --budget 0.50 --ttl 1800 | ssh vm 'latch u
 ```
 
 Revocation works at three granularities (`latch hub revoke <target>`): a single VM's `<child-jti>` (durable across Hub restarts; leaves parent & sibling VMs running), a `<root-lease-id>`, or a `<subject>`. Honest threat boundary: running `latch run` inside a guest VM bounds even guest `root` to that single child lease's budget/TTL (never upstream keys, OAuth tokens, or other VMs); running `latch` on the host/broker sidecar isolates even that child lease from guest `root`.
+
+### Spend and recovery
+
+On the machine holding the credentials, run the following commands as the operator. Omit `hub` for local leases. For a custom Hub directory, append `--state-dir <dir>`.
+
+```sh
+latch hub spend --by agent --tree
+latch hub spend --tree --json
+latch hub spend --pending
+```
+
+An agent ID is a signed lease ID. The Hub records offline grants on first use and assigns each remote run a stable child identity. Revoking a child also stops its descendants. Siblings remain valid. For example, two children with $0.75 caps share a parent with $1 left. If the first spends $0.60, the second can reserve at most $0.40. Other limits can reduce that amount further.
+
+The report covers budgeted requests in the current UTC hour and the previous 23 hourly buckets, plus outstanding holds of any age. `direct` is settled spend by that exact agent. `subtree` includes descendants. Avoid summing parent and child rows. `held` is pending across the subtree. `lease_cap` shows the signed limit. JSON amounts are USD micro-units. Unpriced traffic allowed by policy can show zero cost.
+
+Latch reserves an estimate before dispatch and books reported usage at completion. Actual costs can exceed estimates. If a process dies, a stream breaks or a priced success lacks usage, the estimate stays reserved across restarts. Pending operations include live calls. Wait for traffic to drain and verify the final charge with the provider before settling. For example, if the confirmed charge is $0.012345, run
+
+```sh
+latch hub spend --settle <operation-id> 0.012345
+```
+
+Use zero only for a confirmed unbilled operation. Settlement books the charge in the current hour across all affected scopes, refuses duplicate operation IDs and requires exclusive access while no reservations are active. Latch never retries the original upstream action during reconciliation.
+
+**Upgrade** Back up the state directory before upgrading. Opening the database upgrades it to schema v3. Older binaries refuse that database. Existing root totals remain available. Historical counters lack the information to reconstruct direct spend by descendant.
 
 ## 4. Custody Promotion, Remote Intake & Local Cloning
 

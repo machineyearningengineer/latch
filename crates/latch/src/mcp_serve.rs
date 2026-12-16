@@ -415,25 +415,15 @@ async fn fetch_all_visible_tools(
     allowed_set: Option<&BTreeSet<String>>,
     repo_blocked: &BTreeSet<String>,
 ) -> Result<Vec<crate::pipe::mcp::NamespacedTool>, String> {
-    if let Some(allow) = allowed_set {
-        let mut all = Vec::new();
-        for r in allow {
-            if let Ok(tools) = search_tools(
-                paths,
-                local_router,
-                String::new(),
-                Some(r.clone()),
-                Some(allow),
-                repo_blocked,
-            )
-            .await
-            {
-                all.extend(tools);
-            }
-        }
-        return Ok(all);
-    }
-    search_tools(paths, local_router, String::new(), None, None, repo_blocked).await
+    search_tools(
+        paths,
+        local_router,
+        String::new(),
+        None,
+        allowed_set,
+        repo_blocked,
+    )
+    .await
 }
 
 async fn search_tools(
@@ -450,21 +440,37 @@ async fn search_tools(
     {
         return Ok(Vec::new());
     }
-    let mut tools = if let Some(router) = local_router {
-        router
-            .search_tools(&query, route.as_deref())
-            .await
-            .map_err(|e| e.to_string())?
-    } else {
-        match send_data(&paths.data_sock, &DataRequest::SearchTools { query, route })
-            .await
-            .map_err(|e| e.to_string())?
-        {
-            DataResponse::Tools { tools } => tools,
-            DataResponse::Error { message, .. } => return Err(message),
-            _ => return Err("unexpected daemon response".to_owned()),
-        }
+    // Use existing single-route IPC even with an older daemon. An empty scope
+    // performs no discovery at all.
+    let routes = match (route, allowed_set) {
+        (None, Some(allowed)) => allowed.iter().cloned().map(Some).collect(),
+        (filter, _) => vec![filter],
     };
+    let mut tools = Vec::new();
+    for route in routes {
+        let found = if let Some(router) = local_router {
+            router
+                .search_tools(&query, route.as_deref())
+                .await
+                .map_err(|e| e.to_string())?
+        } else {
+            match send_data(
+                &paths.data_sock,
+                &DataRequest::SearchTools {
+                    query: query.clone(),
+                    route,
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?
+            {
+                DataResponse::Tools { tools } => tools,
+                DataResponse::Error { message, .. } => return Err(message),
+                _ => return Err("unexpected daemon response".to_owned()),
+            }
+        };
+        tools.extend(found);
+    }
     if let Some(allow) = allowed_set {
         tools.retain(|t| allow.contains(&t.route));
     }

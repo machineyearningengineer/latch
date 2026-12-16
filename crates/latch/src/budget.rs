@@ -1,4 +1,4 @@
-//! Hierarchical `min()` budgets with atomic in-memory pre-stream reservations and token buckets.
+//! Hierarchical `min()` budgets with atomic SQLite pre-stream reservations and token buckets.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -11,12 +11,20 @@ use crate::clock::{Clock, SystemClock};
 use crate::store::Store;
 use crate::store::m2::BudgetScopeKind;
 
-const HOUR_MS: i64 = 3_600_000;
-const WINDOW_24H_MS: i64 = 24 * HOUR_MS;
+fn storage(e: impl std::fmt::Display) -> BudgetError {
+    BudgetError::Storage(e.to_string())
+}
+impl From<rusqlite::Error> for BudgetError {
+    fn from(e: rusqlite::Error) -> Self {
+        storage(e)
+    }
+}
 
 /// Budget enforcement errors.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum BudgetError {
+    #[error("budget ledger unavailable: {0}")]
+    Storage(String),
     #[error(
         "budget cap exceeded for scope ({scope_kind:?}): cap={cap_micros}us, committed={committed_micros}us, requested={requested_micros}us"
     )]
@@ -40,19 +48,6 @@ pub struct ScopeCap {
     pub scope_kind: BudgetScopeKind,
     pub scope_id: Vec<u8>,
     pub cap_micros: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct ScopeKey {
-    kind: i64,
-    id: Vec<u8>,
-}
-
-#[derive(Debug, Default)]
-struct ScopeLedger {
-    settled_micros: u64,
-    in_flight_micros: u64,
-    loaded_from_db: bool,
 }
 
 #[derive(Debug)]
@@ -98,16 +93,27 @@ pub struct BudgetManager {
 
 #[derive(Default)]
 struct BudgetState {
-    scopes: HashMap<ScopeKey, ScopeLedger>,
+    ledger: Option<Store>,
     buckets: HashMap<String, TokenBucket>,
 }
 
-/// RAII reservation guard released automatically on drop if a stream aborts before EOF.
+/// Pre-dispatch errors release the hold. After dispatch only explicit
+/// settlement can release it, including after cancellation or a crash.
 pub struct BudgetReservation {
     manager: BudgetManager,
-    scopes: Vec<ScopeCap>,
-    reserved_micros: u64,
-    settled: bool,
+    operation: uuid::Uuid,
+    dispatched: bool,
+    estimate: u64,
+    _lock: Option<std::fs::File>,
+}
+
+pub(crate) fn ledger_lock(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path.with_extension("budget.lock"))
 }
 
 impl BudgetManager {
@@ -137,37 +143,43 @@ impl BudgetManager {
         self.reserve(scopes, estimated_micros, now)
     }
 
-    /// Returns settled + in-flight spend in micro-units for a specific scope.
-    #[must_use]
-    pub fn spent_micros(&self, scope_kind: BudgetScopeKind, scope_id: &[u8]) -> u64 {
-        let guard = self
+    fn ledger<T>(
+        &self,
+        f: impl FnOnce(&mut Store) -> Result<T, BudgetError>,
+    ) -> Result<T, BudgetError> {
+        let mut guard = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = ScopeKey {
-            kind: scope_kind as i64,
-            id: scope_id.to_vec(),
-        };
-        guard
-            .scopes
-            .get(&key)
-            .map(|l| l.settled_micros.saturating_add(l.in_flight_micros))
-            .unwrap_or(0)
+        if guard.ledger.is_none() {
+            guard.ledger = Some(
+                match &self.db_path {
+                    Some(path) => Store::open(path),
+                    None => Store::open_in_memory(),
+                }
+                .map_err(storage)?,
+            );
+        }
+        f(guard
+            .ledger
+            .as_mut()
+            .ok_or_else(|| storage("missing connection"))?)
     }
 
-    /// Returns aggregate settled + in-flight spend across tracked worktree leases.
+    #[must_use]
+    pub fn spent_micros(&self, scope_kind: BudgetScopeKind, scope_id: &[u8]) -> u64 {
+        self.ledger(|s| {
+            s.budget_totals(scope_kind, scope_id, self.clock.now_ms())
+                .map(|(a, b)| a.saturating_add(b))
+                .map_err(storage)
+        })
+        .unwrap_or_default()
+    }
+
     #[must_use]
     pub fn total_worktree_spend_micros(&self) -> u64 {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard
-            .scopes
-            .iter()
-            .filter(|(k, _)| k.kind == BudgetScopeKind::Worktree as i64)
-            .map(|(_, l)| l.settled_micros.saturating_add(l.in_flight_micros))
-            .sum()
+        self.ledger(|s| s.total_roots(self.clock.now_ms()).map_err(storage))
+            .unwrap_or_default()
     }
 
     /// Checks an in-memory sub-hour `calls_per_minute` token bucket for `route`.
@@ -198,176 +210,68 @@ impl BudgetManager {
         estimated_micros: u64,
         now_ms: i64,
     ) -> Result<BudgetReservation, BudgetError> {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        // 1. Ensure each scope is hydrated from SQLite 24h window once, then verify ALL caps.
-        for sc in &scopes {
-            let key = ScopeKey {
-                kind: sc.scope_kind as i64,
-                id: sc.scope_id.clone(),
-            };
-            let entry = guard.scopes.entry(key).or_default();
-            if !entry.loaded_from_db {
-                if let Some(db) = &self.db_path
-                    && let Ok(store) = Store::open(db)
-                {
-                    let end_bucket = floor_hour_ms(now_ms);
-                    let start_bucket = end_bucket - WINDOW_24H_MS;
-                    if let Ok(totals) = store.sum_budget_window(
-                        sc.scope_kind,
-                        &sc.scope_id,
-                        start_bucket,
-                        end_bucket,
-                    ) {
-                        entry.settled_micros = u64::try_from(totals.cost_micros).unwrap_or(0);
-                    }
-                }
-                entry.loaded_from_db = true;
+        let (operation, lock) = self.ledger(|store| {
+            let lock = self
+                .db_path
+                .as_deref()
+                .map(ledger_lock)
+                .transpose()
+                .map_err(storage)?;
+            if let Some(file) = &lock {
+                file.try_lock_shared().map_err(storage)?;
             }
-            let committed = entry.settled_micros.saturating_add(entry.in_flight_micros);
-            if committed.saturating_add(estimated_micros) > sc.cap_micros {
-                return Err(BudgetError::Exceeded {
-                    scope_kind: sc.scope_kind,
-                    cap_micros: sc.cap_micros,
-                    committed_micros: committed,
-                    requested_micros: estimated_micros,
-                });
-            }
-        }
-
-        // 2. All caps fit -> commit in-flight reservation atomically.
-        for sc in &scopes {
-            let key = ScopeKey {
-                kind: sc.scope_kind as i64,
-                id: sc.scope_id.clone(),
-            };
-            if let Some(entry) = guard.scopes.get_mut(&key) {
-                entry.in_flight_micros = entry.in_flight_micros.saturating_add(estimated_micros);
-            }
-        }
-
+            Ok((
+                store.reserve_budget(&scopes, estimated_micros, now_ms)?,
+                lock,
+            ))
+        })?;
         Ok(BudgetReservation {
             manager: self.clone(),
-            scopes,
-            reserved_micros: estimated_micros,
-            settled: false,
+            operation,
+            dispatched: false,
+            estimate: estimated_micros,
+            _lock: lock,
         })
     }
 
-    /// Returns total settled + in-flight micro-dollars currently tracked for `(scope_kind, scope_id)`.
     #[must_use]
     pub fn committed_micros(&self, scope_kind: BudgetScopeKind, scope_id: &[u8]) -> u64 {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = ScopeKey {
-            kind: scope_kind as i64,
-            id: scope_id.to_vec(),
-        };
-        guard
-            .scopes
-            .get(&key)
-            .map_or(0, |e| e.settled_micros.saturating_add(e.in_flight_micros))
-    }
-
-    fn settle_internal(
-        &self,
-        scopes: &[ScopeCap],
-        reserved_micros: u64,
-        actual_micros: u64,
-        is_error: bool,
-        now_ms: i64,
-    ) {
-        {
-            let mut guard = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for sc in scopes {
-                let key = ScopeKey {
-                    kind: sc.scope_kind as i64,
-                    id: sc.scope_id.clone(),
-                };
-                if let Some(entry) = guard.scopes.get_mut(&key) {
-                    debug_assert!(
-                        entry.in_flight_micros >= reserved_micros,
-                        "in-flight reservation accounting underflow"
-                    );
-                    entry.in_flight_micros = entry.in_flight_micros.saturating_sub(reserved_micros);
-                    entry.settled_micros = entry.settled_micros.saturating_add(actual_micros);
-                }
-            }
-        }
-
-        if let Some(db) = &self.db_path
-            && let Ok(store) = Store::open(db)
-        {
-            let bucket = floor_hour_ms(now_ms);
-            let cost_i64 = i64::try_from(actual_micros).unwrap_or(i64::MAX);
-            let err_i64 = i64::from(is_error);
-            for sc in scopes {
-                let _ = store.add_budget_counter_delta(
-                    sc.scope_kind,
-                    &sc.scope_id,
-                    bucket,
-                    1,
-                    err_i64,
-                    cost_i64,
-                );
-            }
-        }
-    }
-
-    fn release_internal(&self, scopes: &[ScopeCap], reserved_micros: u64) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for sc in scopes {
-            let key = ScopeKey {
-                kind: sc.scope_kind as i64,
-                id: sc.scope_id.clone(),
-            };
-            if let Some(entry) = guard.scopes.get_mut(&key) {
-                debug_assert!(
-                    entry.in_flight_micros >= reserved_micros,
-                    "in-flight release accounting underflow"
-                );
-                entry.in_flight_micros = entry.in_flight_micros.saturating_sub(reserved_micros);
-            }
-        }
+        self.spent_micros(scope_kind, scope_id)
     }
 }
 
 impl BudgetReservation {
-    /// Settles the reservation with actual SSE EOF micro-dollar cost and flushes to SQLite.
+    pub(crate) fn dispatch(&mut self) {
+        self.dispatched = true;
+    }
+
+    fn resolve(&self, actual: Option<(u64, bool, i64)>) {
+        if let Err(error) = self
+            .manager
+            .ledger(|s| s.resolve_budget(self.operation, actual).map_err(storage))
+        {
+            tracing::error!(operation=%self.operation,%error,"budget resolution failed, hold retained");
+        }
+    }
+
     pub fn settle(mut self, actual_micros: u64, is_error: bool, now_ms: i64) {
-        self.settled = true;
-        self.manager.settle_internal(
-            &self.scopes,
-            self.reserved_micros,
-            actual_micros,
-            is_error,
-            now_ms,
-        );
+        self.dispatched = true;
+        self.resolve(Some((actual_micros, is_error, now_ms)));
+    }
+
+    pub(crate) fn finish(self, actual: u64, error: bool, complete: bool, metered: bool) {
+        if self.estimate == 0 || (complete && (metered || error)) {
+            self.settle(actual, error, crate::custody::oauth::now_unix_ms());
+        }
     }
 }
 
 impl Drop for BudgetReservation {
     fn drop(&mut self) {
-        if !self.settled {
-            self.manager
-                .release_internal(&self.scopes, self.reserved_micros);
+        if !self.dispatched {
+            self.resolve(None);
         }
     }
-}
-
-const fn floor_hour_ms(now_ms: i64) -> i64 {
-    (now_ms / HOUR_MS) * HOUR_MS
 }
 
 #[cfg(test)]
@@ -413,5 +317,81 @@ mod tests {
         }
         assert_eq!(admitted.load(Ordering::SeqCst), 2);
         assert!(mgr.committed_micros(BudgetScopeKind::Route, b"openai") <= cap_micros);
+    }
+}
+
+#[cfg(test)]
+mod durable_tests {
+    use super::*;
+    use crate::clock::FixedClock;
+    use BudgetScopeKind::{Agent, Descendant, Worktree};
+    #[test]
+    fn sibling_limits_crash_restart_reconcile_and_window_rollover() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::now_v7().to_string());
+        let path = dir.join("state.db");
+        let clock = Arc::new(FixedClock::new(1_700_000_000_000));
+        let manager = || BudgetManager::new_with_clock(Some(path.clone()), clock.clone());
+        let scopes = |child: u8| {
+            vec![
+                ScopeCap {
+                    scope_kind: Worktree,
+                    scope_id: vec![1; 16],
+                    cap_micros: 100,
+                },
+                ScopeCap {
+                    scope_kind: Descendant,
+                    scope_id: vec![2; 16],
+                    cap_micros: 90,
+                },
+                ScopeCap {
+                    scope_kind: Descendant,
+                    scope_id: vec![child; 16],
+                    cap_micros: 60,
+                },
+                ScopeCap {
+                    scope_kind: Agent,
+                    scope_id: vec![child; 16],
+                    cap_micros: u64::MAX,
+                },
+            ]
+        };
+        let first = manager();
+        let second = manager();
+        let mut hold = first.reserve_now(scopes(3), 50).unwrap();
+        hold.dispatch();
+        let id = hold.operation;
+        assert!(ledger_lock(&path).unwrap().try_lock().is_err());
+        assert!(second.reserve_now(scopes(3), 11).is_err());
+        assert!(second.reserve_now(scopes(4), 41).is_err());
+        second
+            .reserve_now(scopes(4), 40)
+            .unwrap()
+            .settle(35, false, clock.now_ms());
+        drop(hold);
+        drop(first);
+        drop(second);
+        let third = manager();
+        assert_eq!(third.spent_micros(Worktree, &[1; 16]), 85);
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(store.pending_holds().unwrap().len(), 1);
+        assert!(
+            store
+                .resolve_budget(id, Some((25, false, clock.now_ms())))
+                .unwrap()
+        );
+        assert!(
+            !store
+                .resolve_budget(id, Some((25, false, clock.now_ms())))
+                .unwrap()
+        );
+        assert_eq!(third.spent_micros(Worktree, &[1; 16]), 60);
+        assert_eq!(third.spent_micros(Agent, &[3; 16]), 25);
+        drop(third.reserve_now(scopes(4), 15).unwrap());
+        assert!(store.pending_holds().unwrap().is_empty());
+        clock.advance_ms(24 * 3_600_000);
+        assert_eq!(third.spent_micros(Worktree, &[1; 16]), 0);
+        drop(store);
+        drop(third);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

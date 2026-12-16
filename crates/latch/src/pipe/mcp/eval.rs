@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use futures_util::{StreamExt, TryStreamExt, stream};
 use mlua::{Lua, LuaOptions, LuaSerdeExt, StdLib, Value as LuaValue, VmState};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -36,6 +37,112 @@ pub const MAX_SCRIPT_BYTES: usize = 64 * 1024;
 
 /// Default wall-clock execution limit (excluding time parked waiting for operator `gate` approval).
 pub const DEFAULT_WALL_CLOCK_TIMEOUT: Duration = Duration::from_secs(5);
+
+const MAX_RESULT_BYTES: usize = 1024 * 1024;
+const MAX_PARALLEL: usize = 8;
+
+// Only time parked at the operator's gate can extend the execution deadline.
+// Overlapping waits share a single allowance, also bounded by the IPC deadline.
+#[derive(Clone, Copy)]
+struct Timer {
+    deadline: Instant,
+    allowance: Duration,
+    parked: Option<Instant>,
+    gates: usize,
+    calls: usize,
+}
+impl Timer {
+    fn remaining(&self) -> Duration {
+        let credit = self
+            .parked
+            .map_or(Duration::ZERO, |t| t.elapsed().min(self.allowance));
+        (self.deadline + credit).saturating_duration_since(Instant::now())
+    }
+
+    fn update(&mut self, gate: bool, enter: bool) {
+        let count = if gate {
+            &mut self.gates
+        } else {
+            &mut self.calls
+        };
+        if enter {
+            *count += 1;
+        } else {
+            *count -= 1;
+        }
+        if self.gates > 0 && self.gates == self.calls {
+            self.parked.get_or_insert_with(Instant::now);
+        } else if let Some(start) = self.parked.take() {
+            let delta = start.elapsed().min(self.allowance);
+            self.deadline += delta;
+            self.allowance -= delta;
+        }
+    }
+}
+tokio::task_local! { static TIMER: tokio::sync::watch::Sender<Timer>; }
+pub(crate) struct WaitGuard(bool);
+impl WaitGuard {
+    pub(crate) fn enter(gate: bool) -> Self {
+        let _ = TIMER.try_with(|tx| tx.send_modify(|t| t.update(gate, true)));
+        Self(gate)
+    }
+}
+impl Drop for WaitGuard {
+    fn drop(&mut self) {
+        let _ = TIMER.try_with(|tx| tx.send_modify(|t| t.update(self.0, false)));
+    }
+}
+
+async fn deadline(mut rx: tokio::sync::watch::Receiver<Timer>) {
+    loop {
+        let timer = *rx.borrow_and_update();
+        let remaining = timer.remaining();
+        if remaining.is_zero() {
+            return;
+        }
+        let delay = if timer.parked.is_some() {
+            remaining + timer.allowance
+        } else {
+            remaining
+        };
+        if tokio::time::timeout(delay, rx.changed())
+            .await
+            .is_ok_and(|v| v.is_err())
+        {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+#[derive(Default)]
+struct Limits {
+    calls: AtomicUsize,
+    bytes: AtomicUsize,
+}
+impl Limits {
+    fn charge(&self) -> mlua::Result<()> {
+        if self.calls.fetch_add(1, Ordering::Relaxed) >= MAX_SUB_CALLS {
+            return Err(mlua::Error::RuntimeError(format!(
+                "eval sub-call limit ({MAX_SUB_CALLS}) exceeded"
+            )));
+        }
+        Ok(())
+    }
+    fn encode(&self, lua: &Lua, v: Value) -> mlua::Result<LuaValue> {
+        let size = serde_json::to_vec(&v).map_err(mlua::Error::external)?.len();
+        if self
+            .bytes
+            .fetch_add(size, Ordering::Relaxed)
+            .saturating_add(size)
+            > MAX_RESULT_BYTES
+        {
+            return Err(mlua::Error::RuntimeError(
+                "eval aggregate result exceeds 1 MiB".into(),
+            ));
+        }
+        lua.to_value(&v)
+    }
+}
 
 const BLOCKED_META_TOOLS: &[&str] = &["eval", "call", "search"];
 
@@ -75,6 +182,54 @@ pub trait EvalHost: Send + Sync + 'static {
 pub struct EvalPool {
     permits: Arc<Semaphore>,
     active_count: Arc<AtomicUsize>,
+}
+
+// A small Luau table can reference a large string or nested table many
+// times. Bound expansion before serde allocates the corresponding Rust tree.
+fn bounded_value(lua: &Lua, input: LuaValue) -> mlua::Result<Value> {
+    fn check(value: &LuaValue, depth: usize, remaining: &mut usize) -> mlua::Result<()> {
+        let size = match value {
+            LuaValue::String(s) => s.as_bytes().len() + 2,
+            _ => 1,
+        };
+        *remaining = remaining
+            .checked_sub(size)
+            .ok_or_else(|| mlua::Error::RuntimeError("eval value exceeds 1 MiB".into()))?;
+        if let LuaValue::Table(t) = value {
+            if depth == 64 {
+                return Err(mlua::Error::RuntimeError(
+                    "eval table nesting exceeds 64".into(),
+                ));
+            }
+            for pair in t.clone().pairs::<LuaValue, LuaValue>() {
+                let (key, v) = pair?;
+                check(&key, depth + 1, remaining)?;
+                check(&v, depth + 1, remaining)?;
+            }
+        }
+        Ok(())
+    }
+    let mut remaining = MAX_RESULT_BYTES;
+    check(&input, 0, &mut remaining)?;
+    lua.from_value(input)
+}
+
+async fn evaluate(lua: &Lua, script: &str) -> Result<Value, EvalError> {
+    let chunk = lua.load(script).set_name("eval");
+    let result = chunk
+        .eval_async::<LuaValue>()
+        .await
+        .map_err(|e| EvalError::Runtime(e.to_string()))?;
+    let output = bounded_value(lua, result)
+        .map_err(|e| EvalError::Runtime(format!("result encode failed: {e}")))?;
+    if serde_json::to_vec(&output)
+        .map_err(|e| EvalError::Runtime(e.to_string()))?
+        .len()
+        > MAX_RESULT_BYTES
+    {
+        return Err(EvalError::Runtime("eval output exceeds 1 MiB".into()));
+    }
+    Ok(output)
 }
 
 impl Default for EvalPool {
@@ -119,24 +274,35 @@ impl EvalPool {
 
         let script_owned = script.to_owned();
         let rt_handle = tokio::runtime::Handle::current();
+        let (tx, rx) = tokio::sync::watch::channel(Timer {
+            deadline: Instant::now() + wall_clock_timeout,
+            allowance: crate::gate::GATE_WAIT,
+            parked: None,
+            gates: 0,
+            calls: 0,
+        });
+        let (cancel, mut cancelled) = tokio::sync::oneshot::channel::<()>();
         let join = tokio::task::spawn_blocking(move || {
+            let _active_guard = _active_guard;
             let local = tokio::task::LocalSet::new();
-            rt_handle.block_on(local.run_until(async move {
-                let lua = build_sandboxed_vm(host, wall_clock_timeout)?;
-                let chunk = lua.load(&script_owned).set_name("eval");
-                let result = chunk
-                    .eval_async::<LuaValue>()
-                    .await
-                    .map_err(|e| EvalError::Runtime(e.to_string()))?;
-                lua.from_value::<Value>(result)
-                    .map_err(|e| EvalError::Runtime(format!("result encode failed: {e}")))
-            }))
+            rt_handle.block_on(local.run_until(TIMER.scope(tx.clone(), async move {
+                let lua = build_sandboxed_vm(host, tx.subscribe())?;
+                tokio::select! {
+                    biased;
+                    _ = &mut cancelled => Err(EvalError::TimedOut),
+                    res = evaluate(&lua, &script_owned) => res,
+                }
+            })))
         });
 
-        tokio::time::timeout(wall_clock_timeout, join)
-            .await
-            .map_err(|_| EvalError::TimedOut)?
-            .map_err(|e| EvalError::Runtime(format!("eval worker panicked: {e}")))?
+        tokio::select! {
+            result = join => result,
+            () = deadline(rx) => {
+                let _ = cancel.send(());
+                return Err(EvalError::TimedOut);
+            }
+        }
+        .map_err(|e| EvalError::Runtime(format!("eval worker panicked: {e}")))?
     }
 }
 
@@ -163,7 +329,7 @@ impl Drop for ActiveVmGuard {
 
 fn build_sandboxed_vm(
     host: Arc<dyn EvalHost>,
-    wall_clock_timeout: Duration,
+    timer: tokio::sync::watch::Receiver<Timer>,
 ) -> Result<Lua, EvalError> {
     let libs = StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8;
     let lua = Lua::new_with(libs, LuaOptions::default())
@@ -175,7 +341,7 @@ fn build_sandboxed_vm(
 
     // Hard 100k-op interrupt fuel PLUS wall-clock deadline (catches regex/string.find backtracking).
     let ops_counter = Arc::new(AtomicU64::new(0));
-    let deadline = Instant::now() + wall_clock_timeout;
+
     let ops_ref = Arc::clone(&ops_counter);
     lua.set_interrupt(move |_lua| {
         let ticks = ops_ref.fetch_add(1, Ordering::Relaxed) + 1;
@@ -184,7 +350,7 @@ fn build_sandboxed_vm(
                 "eval fuel limit (100k ops) exceeded".to_owned(),
             ));
         }
-        if Instant::now() >= deadline {
+        if timer.borrow().remaining().is_zero() {
             return Err(mlua::Error::RuntimeError(
                 "eval wall-clock timeout exceeded".to_owned(),
             ));
@@ -215,7 +381,7 @@ fn build_sandboxed_vm(
         .map_err(|e| EvalError::Runtime(e.to_string()))?;
     let json_encode = lua
         .create_function(|lua, val: LuaValue| {
-            let v: Value = lua.from_value(val)?;
+            let v = bounded_value(lua, val)?;
             serde_json::to_string(&v).map_err(|e| mlua::Error::RuntimeError(e.to_string()))
         })
         .map_err(|e| EvalError::Runtime(e.to_string()))?;
@@ -237,7 +403,7 @@ fn build_sandboxed_vm(
         .map_err(|e| EvalError::Runtime(e.to_string()))?;
 
     // Expose `latch.call(tool, args)` and `latch.search(query, route?)`.
-    let sub_calls = Arc::new(AtomicUsize::new(0));
+    let sub_calls = Arc::new(Limits::default());
     let latch_tbl = lua
         .create_table()
         .map_err(|e| EvalError::Runtime(e.to_string()))?;
@@ -255,21 +421,17 @@ fn build_sandboxed_vm(
                             "recursive meta-tool call '{wire_tool}' is forbidden inside eval"
                         )));
                     }
-                    let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
-                    if n > MAX_SUB_CALLS {
-                        return Err(mlua::Error::RuntimeError(format!(
-                            "eval sub-call limit ({MAX_SUB_CALLS}) exceeded"
-                        )));
-                    }
+                    counter.charge()?;
+                    let _running = WaitGuard::enter(false);
                     let args_json = match maybe_args {
-                        Some(v) => lua.from_value::<Value>(v)?,
+                        Some(v) => bounded_value(&lua, v)?,
                         None => json!({}),
                     };
                     let res = host
                         .call_tool(wire_tool, args_json)
                         .await
                         .map_err(mlua::Error::RuntimeError)?;
-                    lua.to_value(&res)
+                    counter.encode(&lua, res)
                 }
             },
         )
@@ -279,12 +441,15 @@ fn build_sandboxed_vm(
     let search_fn = lua
         .create_async_function(move |lua, (query, route): (String, Option<String>)| {
             let host = Arc::clone(&host_search);
+            let counter = Arc::clone(&sub_calls);
             async move {
+                counter.charge()?;
+                let _running = WaitGuard::enter(false);
                 let res = host
                     .search_tools(query, route)
                     .await
                     .map_err(mlua::Error::RuntimeError)?;
-                lua.to_value(&res)
+                counter.encode(&lua, res)
             }
         })
         .map_err(|e| EvalError::Runtime(e.to_string()))?;
@@ -295,6 +460,7 @@ fn build_sandboxed_vm(
     latch_tbl
         .set("search", search_fn)
         .map_err(|e| EvalError::Runtime(e.to_string()))?;
+    install_parallel(&lua, &latch_tbl).map_err(|e| EvalError::Runtime(e.to_string()))?;
     globals
         .set(latch_kernel::brand::APP_NAME, latch_tbl)
         .map_err(|e| EvalError::Runtime(e.to_string()))?;
@@ -304,6 +470,59 @@ fn build_sandboxed_vm(
         .map_err(|e| EvalError::Runtime(format!("sandbox activation failed: {e}")))?;
 
     Ok(lua)
+}
+
+fn install_parallel(lua: &Lua, api: &mlua::Table) -> mlua::Result<()> {
+    // One batch at a time per VM. Futures are polled locally, never detached.
+    let busy = std::rc::Rc::new(tokio::sync::Semaphore::new(1));
+    let map =
+        lua.create_async_function(
+            move |lua,
+                  (items, callback, options): (
+                mlua::Table,
+                mlua::Function,
+                Option<mlua::Table>,
+            )| {
+                let busy = busy.clone();
+                async move {
+                    let _permit = busy.try_acquire().map_err(|_| {
+                        mlua::Error::RuntimeError("nested parallel batches are disabled".into())
+                    })?;
+                    let concurrency = options
+                        .map(|opts| opts.get::<Option<usize>>("concurrency"))
+                        .transpose()?
+                        .flatten()
+                        .unwrap_or(4);
+                    if !(1..=MAX_PARALLEL).contains(&concurrency) || items.raw_len() > MAX_SUB_CALLS
+                    {
+                        return Err(mlua::Error::RuntimeError(
+                            "expected at most 32 items and concurrency 1..8".into(),
+                        ));
+                    }
+                    let jobs: Vec<_> = (1..=items.raw_len())
+                        .map(|i| items.raw_get::<LuaValue>(i))
+                        .collect::<mlua::Result<_>>()?;
+                    let results: Vec<LuaValue> = stream::iter(jobs)
+                        .map(|item| callback.call_async::<LuaValue>(item))
+                        .buffered(concurrency)
+                        .try_collect()
+                        .await?;
+                    lua.create_sequence_from(results.into_iter().filter(|v| !v.is_nil()))
+                }
+            },
+        )?;
+    let parallel: mlua::Function = lua
+        .load(
+            r#"
+        local map, call = ...
+        return function(requests, options)
+            return map(requests, function(r) return call(r.tool, r.arguments) end, options)
+        end
+    "#,
+        )
+        .call((map.clone(), api.get::<mlua::Function>("call")?))?;
+    api.set("map", map)?;
+    api.set("parallel", parallel)
 }
 
 fn is_recursive_meta_tool(wire_tool: &str) -> bool {
@@ -318,406 +537,4 @@ fn is_recursive_meta_tool(wire_tool: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::BTreeSet;
-    use std::sync::atomic::AtomicBool;
-
-    use ed25519_dalek::SigningKey;
-    use latch_kernel::{
-        EvalContext, LeaseChain, LeaseId, Policy, PolicyLayer, PolicyRule, PublicKeyBytes,
-        RequestFrame, RequestTarget, RootGrant, RootGrantSpec, RouteKey, RouteMatcher, RouteScope,
-        RuleMatcher, ToolAnnotations, ToolId, ToolMatcher, ToolName, Verdict, authorize_hop,
-    };
-    use tokio::sync::Notify;
-
-    use super::*;
-    use crate::gate::GateBroker;
-    use crate::store::Store;
-    use crate::store::m2::NewLease;
-
-    struct MockHost;
-
-    impl EvalHost for MockHost {
-        fn call_tool(
-            &self,
-            wire_tool: String,
-            arguments: Value,
-        ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
-            Box::pin(async move { Ok(json!({ "tool": wire_tool, "args": arguments })) })
-        }
-
-        fn search_tools(
-            &self,
-            query: String,
-            _route: Option<String>,
-        ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
-            Box::pin(async move { Ok(json!([{ "wire_name": format!("demo__{query}") }])) })
-        }
-    }
-
-    #[tokio::test]
-    async fn sandbox_strips_dangerous_globals_and_runs_json_and_calls() {
-        let pool = EvalPool::new();
-        let res = pool
-            .run_script(
-                r#"
-                assert(io == nil, "io must be nil")
-                assert(os == nil, "os must be nil")
-                assert(package == nil, "package must be nil")
-                assert(debug == nil, "debug must be nil")
-                assert(require == nil, "require must be nil")
-                local r = latch.call("demo__ping", { n = 42 })
-                local encoded = json.encode(r)
-                return json.decode(encoded)
-                "#,
-                Arc::new(MockHost),
-                DEFAULT_WALL_CLOCK_TIMEOUT,
-            )
-            .await
-            .unwrap();
-        assert_eq!(res["tool"], "demo__ping");
-        assert_eq!(res["args"]["n"], 42);
-    }
-
-    #[tokio::test]
-    async fn infinite_loop_and_regex_backtracking_are_killed() {
-        let pool = EvalPool::new();
-
-        let inf = pool
-            .run_script(
-                "while true do end",
-                Arc::new(MockHost),
-                Duration::from_secs(2),
-            )
-            .await;
-        assert!(inf.is_err());
-
-        // Catastrophic Lua pattern backtracking (`string.find` inside C) caught by wall-clock timeout.
-        let backtrack = pool
-            .run_script(
-                r#"
-                local s = string.rep("a", 32)
-                local p = string.rep("a?", 32) .. string.rep("a", 32)
-                return string.find(s, p)
-                "#,
-                Arc::new(MockHost),
-                Duration::from_millis(300),
-            )
-            .await;
-        assert!(backtrack.is_err());
-    }
-
-    #[tokio::test]
-    async fn memory_cap_blocks_4mb_allocation_bomb() {
-        let pool = EvalPool::new();
-        let res = pool
-            .run_script(
-                r#"
-                local t = {}
-                local chunk = string.rep("x", 65536)
-                for i = 1, 200 do
-                    t[i] = chunk .. tostring(i)
-                end
-                return #t
-                "#,
-                Arc::new(MockHost),
-                DEFAULT_WALL_CLOCK_TIMEOUT,
-            )
-            .await;
-        assert!(res.is_err(), "expected 4MB memory cap error");
-    }
-
-    #[tokio::test]
-    async fn recursive_meta_tools_and_subcall_limit_are_blocked() {
-        let pool = EvalPool::new();
-        for blocked in ["eval", "call", "search", "latch__eval"] {
-            let script = format!("return latch.call(\"{blocked}\", {{}})");
-            let err = pool
-                .run_script(&script, Arc::new(MockHost), DEFAULT_WALL_CLOCK_TIMEOUT)
-                .await
-                .unwrap_err();
-            assert!(err.to_string().contains("forbidden"), "got: {err}");
-        }
-
-        // 33 sub-calls exceeds MAX_SUB_CALLS = 32.
-        let overflow = pool
-            .run_script(
-                r#"
-                for i = 1, 33 do
-                    latch.call("demo__ping", { i = i })
-                end
-                return true
-                "#,
-                Arc::new(MockHost),
-                DEFAULT_WALL_CLOCK_TIMEOUT,
-            )
-            .await;
-        assert!(overflow.is_err());
-    }
-
-    #[tokio::test]
-    async fn max_8_concurrent_parked_vms_enforced() {
-        struct ParkingHost(Arc<Notify>);
-        impl EvalHost for ParkingHost {
-            fn call_tool(
-                &self,
-                _wire_tool: String,
-                _arguments: Value,
-            ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
-                let n = Arc::clone(&self.0);
-                Box::pin(async move {
-                    n.notified().await;
-                    Ok(json!({"ok": true}))
-                })
-            }
-            fn search_tools(
-                &self,
-                _query: String,
-                _route: Option<String>,
-            ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
-                Box::pin(async { Ok(json!([])) })
-            }
-        }
-
-        let pool = EvalPool::new();
-        let notify = Arc::new(Notify::new());
-        let mut handles = Vec::new();
-        for _ in 0..MAX_PARKED_VMS {
-            let p = pool.clone();
-            let h = Arc::new(ParkingHost(Arc::clone(&notify)));
-            handles.push(tokio::spawn(async move {
-                p.run_script(
-                    "return latch.call('demo__park', {})",
-                    h,
-                    Duration::from_secs(5),
-                )
-                .await
-            }));
-        }
-
-        // Wait until all 8 permits are held.
-        for _ in 0..40 {
-            if pool.active_vms() == MAX_PARKED_VMS {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert_eq!(pool.active_vms(), MAX_PARKED_VMS);
-
-        // 9th VM must be rejected cleanly with TooManyParkedVms.
-        let ninth = pool
-            .run_script("return 1", Arc::new(MockHost), DEFAULT_WALL_CLOCK_TIMEOUT)
-            .await;
-        assert!(matches!(ninth, Err(EvalError::TooManyParkedVms)));
-
-        notify.notify_waiters();
-        for h in handles {
-            assert!(h.await.unwrap().is_ok());
-        }
-        assert_eq!(pool.active_vms(), 0);
-    }
-
-    #[tokio::test]
-    async fn gate_yield_resume_rechecks_revoked_lease_and_fails_closed() {
-        let dir = std::env::temp_dir().join(format!("latch-eval-gate-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("state.db");
-        let store = Store::open(&db_path).unwrap();
-        let owner = store.ensure_local_owner(1_000).unwrap();
-
-        let route = RouteKey::parse("gmail").unwrap();
-        let policy = Policy::from_layer(PolicyLayer {
-            rules: vec![PolicyRule {
-                matcher: RuleMatcher::McpTool {
-                    route: RouteMatcher::Exact(route.clone()),
-                    tool: ToolMatcher::Exact(ToolName::parse("send_email").unwrap()),
-                    require_read_only: false,
-                    reject_destructive: false,
-                    require_destructive: false,
-                },
-                verdict: Verdict::Gate,
-            }],
-            ..PolicyLayer::default()
-        });
-        let policy_hash = policy.content_hash();
-        store.put_policy(policy_hash, &policy_hash).unwrap();
-
-        let key = SigningKey::from_bytes(&[55u8; 32]);
-        let pk = PublicKeyBytes(key.verifying_key().to_bytes());
-        let lease_id = *uuid::Uuid::now_v7().as_bytes();
-        let now_u64 = u64::try_from(crate::custody::oauth::now_unix_ms()).unwrap_or(0);
-        let root = RootGrant::mint(
-            &key,
-            RootGrantSpec {
-                root_lease_id: LeaseId(lease_id),
-                jti: LeaseId(lease_id),
-                holder_pk: pk,
-                expires_at_ms: now_u64 + 600_000,
-                budget_micros: None,
-                routes: RouteScope::Only(BTreeSet::from([route.clone()])),
-                read_only_only: false,
-                needs: BTreeSet::new(),
-            },
-        );
-        let chain = LeaseChain::from_root(root);
-        store
-            .insert_lease(&NewLease {
-                id: lease_id,
-                root_lease_id: lease_id,
-                parent_id: None,
-                principal_id: owner,
-                policy_hash,
-                budget_micros: None,
-                expires_at_ms: i64::try_from(now_u64 + 600_000).unwrap_or(i64::MAX),
-            })
-            .unwrap();
-
-        struct GateReverifyHost {
-            chain: LeaseChain,
-            pk: PublicKeyBytes,
-            policy: Policy,
-            broker: GateBroker,
-            revoked: Arc<AtomicBool>,
-            executed: Arc<AtomicBool>,
-        }
-
-        impl EvalHost for GateReverifyHost {
-            fn call_tool(
-                &self,
-                wire_tool: String,
-                arguments: Value,
-            ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
-                Box::pin(async move {
-                    let tool_id = ToolId::parse_wire(&wire_tool).map_err(|e| e.to_string())?;
-                    let payload = serde_json::to_vec(&arguments).unwrap_or_default();
-                    let frame = RequestFrame::new(
-                        RequestTarget::McpTool {
-                            route: tool_id.route().clone(),
-                            tool: tool_id.tool().clone(),
-                            annotations: ToolAnnotations::default(),
-                        },
-                        &payload,
-                    );
-                    let now = u64::try_from(crate::custody::oauth::now_unix_ms()).unwrap_or(0);
-                    let verified = self
-                        .chain
-                        .verify(&self.pk, &self.pk, now, |_, _| {
-                            self.revoked.load(Ordering::SeqCst)
-                        })
-                        .map_err(|e| format!("lease rejected: {e}"))?;
-
-                    // Initial check yields on GateRequired -> parks VM in memory.
-                    let proof = match authorize_hop(
-                        &verified,
-                        &self.policy,
-                        None,
-                        &frame,
-                        &EvalContext::default(),
-                        None,
-                    ) {
-                        Ok(_) => None,
-                        Err(latch_kernel::AuthorizeError::GateRequired { request_digest }) => {
-                            let card = crate::action_card::ActionCard::from_mcp_tool(
-                                &crate::action_card::McpActionInput {
-                                    route: tool_id.route().as_str(),
-                                    tool: tool_id.tool().as_str(),
-                                    title: None,
-                                    annotations: ToolAnnotations::default(),
-                                    arguments: &arguments,
-                                    actor: "eval",
-                                    route_actions: None,
-                                    preset_actions: None,
-                                },
-                            );
-                            let p = self
-                                .broker
-                                .wait_for_approval(
-                                    verified.jti().0,
-                                    tool_id.route().as_str(),
-                                    request_digest,
-                                    &card.encode_storage(),
-                                    Duration::from_secs(2),
-                                )
-                                .await
-                                .map_err(|e| e.to_string())?;
-                            Some(p)
-                        }
-                        Err(e) => return Err(e.to_string()),
-                    };
-
-                    // ON RESUME: Re-verify lease & re-mint FRESH AuthorizedHop!
-                    let now2 = u64::try_from(crate::custody::oauth::now_unix_ms()).unwrap_or(0);
-                    let re_verified = self
-                        .chain
-                        .verify(&self.pk, &self.pk, now2, |_, _| {
-                            self.revoked.load(Ordering::SeqCst)
-                        })
-                        .map_err(|e| format!("resumed lease rejected: {e}"))?;
-                    let _fresh_hop = authorize_hop(
-                        &re_verified,
-                        &self.policy,
-                        None,
-                        &frame,
-                        &EvalContext::default(),
-                        proof.as_ref(),
-                    )
-                    .map_err(|e| e.to_string())?;
-
-                    self.executed.store(true, Ordering::SeqCst);
-                    Ok(json!({ "sent": true }))
-                })
-            }
-
-            fn search_tools(
-                &self,
-                _query: String,
-                _route: Option<String>,
-            ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
-                Box::pin(async { Ok(json!([])) })
-            }
-        }
-
-        let broker = GateBroker::new(db_path.clone());
-        let revoked = Arc::new(AtomicBool::new(false));
-        let executed = Arc::new(AtomicBool::new(false));
-        let host = Arc::new(GateReverifyHost {
-            chain,
-            pk,
-            policy,
-            broker: broker.clone(),
-            revoked: Arc::clone(&revoked),
-            executed: Arc::clone(&executed),
-        });
-
-        let pool = EvalPool::new();
-        let revoked_bg = Arc::clone(&revoked);
-        let db_bg = db_path.clone();
-        let broker_bg = broker.clone();
-        tokio::spawn(async move {
-            for _ in 0..40 {
-                tokio::time::sleep(Duration::from_millis(15)).await;
-                let s = Store::open(&db_bg).unwrap();
-                let pending = s.list_pending_gates(i64::MIN, 5).unwrap();
-                if let Some(g) = pending.first() {
-                    // Revoke the lease BEFORE approving the gate!
-                    revoked_bg.store(true, Ordering::SeqCst);
-                    broker_bg.decide(g.id, true, owner).unwrap();
-                    return;
-                }
-            }
-        });
-
-        let err = pool
-            .run_script(
-                "return latch.call('gmail__send_email', { to = 'a@b.com' })",
-                host,
-                Duration::from_secs(3),
-            )
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("revoked"), "got: {err}");
-        assert!(!executed.load(Ordering::SeqCst));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+mod tests;

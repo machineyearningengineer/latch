@@ -99,6 +99,8 @@ pub enum DataRequest {
     ListRoutes,
     ListTools {
         route: String,
+        #[serde(default)]
+        refresh: bool,
     },
     SearchTools {
         query: String,

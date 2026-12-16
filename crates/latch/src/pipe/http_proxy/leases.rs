@@ -58,6 +58,7 @@ pub(super) struct ActiveLease {
     pub(super) hub_alias: String,
     pub(super) ephemeral_hub_session: Option<crate::pipe::tunnel::PairedHubSession>,
     pub(super) verified: VerifiedLease,
+    pub(super) hub_run: Option<Arc<crate::pipe::tunnel::HubRun>>,
     pub(super) policy: Policy,
     pub(super) repo_scope_id: Option<Vec<u8>>,
     pub(super) repo_budget_micros: Option<u64>,
@@ -163,7 +164,18 @@ impl HttpProxyState {
         let token = format!("lt_{}", URL_SAFE_NO_PAD.encode(rand_bytes));
 
         let (revoke_tx, revoke_rx) = watch::channel(false);
+        let hub_run = if req.ephemeral_hub_session.is_some()
+            || req.hub_alias.as_deref().is_some_and(|s| s != "local")
+        {
+            Some(Arc::new(crate::pipe::tunnel::HubRun::new(
+                lease_id,
+                expires_u64,
+            )?))
+        } else {
+            None
+        };
         let active = ActiveLease {
+            hub_run,
             lease_id,
             root_lease_id: lease_id,
             hub_alias: req.hub_alias.unwrap_or_else(|| "local".to_owned()),

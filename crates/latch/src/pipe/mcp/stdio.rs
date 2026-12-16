@@ -25,6 +25,7 @@ const STDERR_RING_CAPACITY: usize = 200;
 const STDIO_RPC_TIMEOUT: Duration = Duration::from_secs(60);
 
 struct StdioProcess {
+    last_used: std::time::Instant,
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
@@ -82,6 +83,7 @@ impl StdioProcess {
         }
 
         let mut proc = Self {
+            last_used: std::time::Instant::now(),
             child,
             stdin,
             stdout: BufReader::new(stdout),
@@ -253,7 +255,9 @@ impl StdioMcpPool {
                 let Some(proc) = guard.as_mut() else {
                     return Err(McpError::Process("stdio process slot empty".to_owned()));
                 };
-                match fetch_all_tools(proc).await {
+                let result = fetch_all_tools(proc).await;
+                proc.last_used = std::time::Instant::now();
+                match result {
                     Ok(tools) => return Ok(tools),
                     Err(McpError::Process(_)) if attempt == 0 => {
                         if let Some(mut dead) = guard.take() {
@@ -315,7 +319,9 @@ impl StdioMcpPool {
                 let Some(proc) = guard.as_mut() else {
                     return Err(McpError::Process("stdio process slot empty".to_owned()));
                 };
-                match proc.rpc("tools/call", Some(params.clone())).await {
+                let result = proc.rpc("tools/call", Some(params.clone())).await;
+                proc.last_used = std::time::Instant::now();
+                match result {
                     Ok(v) => {
                         ok_val = Some(v);
                         break;
@@ -375,6 +381,21 @@ impl StdioMcpPool {
             }
         }
         count
+    }
+
+    /// Busy slots are skipped, never interrupted or waited on by the sweeper.
+    pub(super) async fn evict_idle(&self, idle: Duration) {
+        let slots: Vec<_> = self.processes.lock().await.values().cloned().collect();
+        for slot in slots {
+            if let Ok(mut guard) = slot.try_lock()
+                && guard
+                    .as_ref()
+                    .is_some_and(|p| p.last_used.elapsed() >= idle)
+                && let Some(mut process) = guard.take()
+            {
+                let _ = process.child.kill().await;
+            }
+        }
     }
 
     /// Terminates a single pooled `stdio` process (used by `latch revoke`).
