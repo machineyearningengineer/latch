@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// MCP protocol revisions `latch mcp serve` answers `initialize` with, newest first.
-/// `2026-07-28` is absent until `server/discover`, per-request `_meta` and durable Tasks exist.
+/// `2026-07-28` has no `initialize`; `server/discover` lists it ahead of these.
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
     &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 

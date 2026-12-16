@@ -5,6 +5,7 @@ pub mod m2;
 pub mod m4;
 pub mod queries;
 pub mod schema;
+pub mod tasks;
 
 use std::path::Path;
 

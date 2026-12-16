@@ -28,6 +28,7 @@ use crate::daemon::ipc::{
 };
 use crate::gate::{format_gate_id, parse_gate_id};
 use crate::pipe::http_proxy::{HttpProxyState, MintLeaseRequest, bind_http_proxy};
+use crate::pipe::mcp::tasks::CallOrTask;
 use crate::pipe::mcp::{McpError, McpRouter};
 use crate::run::build_http_policy;
 use crate::store::Store;
@@ -59,6 +60,7 @@ async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String
     http_state.gates.note_server(std::process::id());
     let router = McpRouter::new_with_gates(paths.clone(), master_key, http_state.gates.clone())
         .map_err(|e| e.to_string())?;
+    router.resume_tasks().map_err(|e| e.to_string())?;
 
     let ctl_listener = bind_private_socket(&paths.ctl_sock)?;
     let data_listener = bind_private_socket(&paths.data_sock)?;
@@ -552,8 +554,16 @@ async fn handle_data_conn(
     }
 
     let request = serde_json::from_str::<DataRequest>(line.trim());
-    if let (Ok(DataRequest::CallTool { .. } | DataRequest::EvalLuau { .. }), Some(pid)) =
-        (&request, peer)
+    if let (
+        Ok(
+            DataRequest::CallTool { .. }
+            | DataRequest::EvalLuau { .. }
+            | DataRequest::StartTask { .. }
+            | DataRequest::GetTask { .. }
+            | DataRequest::CancelTask { .. },
+        ),
+        Some(pid),
+    ) = (&request, peer)
     {
         http_state.gates.note_tool_caller(pid);
     }
@@ -595,6 +605,21 @@ async fn handle_data_conn(
             Ok(result) => DataResponse::CallResult { result },
             Err(e) => map_mcp_err(e),
         },
+        Ok(DataRequest::StartTask {
+            route,
+            tool,
+            arguments,
+            acp_session,
+        }) => match router
+            .call_or_task(&route, &tool, arguments, acp_session, peer)
+            .await
+        {
+            Ok(CallOrTask::Result(result)) => DataResponse::CallResult { result },
+            Ok(CallOrTask::Task(task)) => DataResponse::Task { task },
+            Err(e) => map_mcp_err(e),
+        },
+        Ok(DataRequest::GetTask { task_id }) => task_reply(router.get_task(&task_id)),
+        Ok(DataRequest::CancelTask { task_id }) => task_reply(router.cancel_task(&task_id)),
         Ok(DataRequest::EvalLuau {
             script,
             allowed_routes,
@@ -667,12 +692,17 @@ async fn handle_data_conn(
     let _ = write_json_line(reader.into_inner(), &resp).await;
 }
 
+fn task_reply(task: Result<serde_json::Value, McpError>) -> DataResponse {
+    task.map_or_else(map_mcp_err, |task| DataResponse::Task { task })
+}
+
 fn map_mcp_err(err: McpError) -> DataResponse {
     let code = match &err {
         McpError::Unauthorized | McpError::Custody(CustodyError::AuthRequired { .. }) => {
             "auth_required"
         }
         McpError::UnknownRoute(_) => "unknown_route",
+        McpError::UnknownTask(_) => "unknown_task",
         McpError::Authorize(_) => "denied",
         _ => "error",
     };

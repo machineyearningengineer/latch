@@ -1,0 +1,306 @@
+//! Authorizes one MCP `tools/call` under a local lease and dispatches it.
+
+use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
+
+use latch_kernel::{
+    AuthorizeError, EvalContext, LeaseChain, LeaseId, PublicKeyBytes, RequestFrame, RequestTarget,
+    RootGrant, RootGrantSpec, RouteKey, RouteScope, ToolName, Verdict, authorize_hop,
+};
+use serde_json::{Value, json};
+
+use super::{McpError, McpRouter};
+use crate::action_card::{ActionCard, McpActionInput};
+use crate::config::RouteConfig;
+use crate::custody::CustodyError;
+use crate::custody::oauth::now_unix_ms;
+use crate::gate::GATE_WAIT;
+use crate::pipe::mcp::protocol::{McpCallResult, McpToolDef};
+use crate::store::Store;
+use crate::store::m2::NewLease;
+
+/// How long an MCP call lease lives: the gate wait plus a minute to dispatch.
+pub(crate) const MCP_LEASE_MS: u64 = 660_000;
+
+/// The lease of a durable task; a restarted daemon re-mints the same chain from it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TaskLease {
+    pub id: [u8; 16],
+    pub expires_at_ms: u64,
+}
+
+/// What a call does when its policy requires the operator's approval.
+pub(crate) enum OnGate {
+    /// Wait under a fresh lease. Dropping the call abandons its gate.
+    Wait,
+    /// Open the gate under the task's lease and return `None` at once.
+    Open(TaskLease),
+    /// Wait under the task's lease. The gate outlives this call, so a restart can resume it.
+    Resume(TaskLease),
+}
+
+impl McpRouter {
+    pub(crate) async fn call_with_context(
+        &self,
+        route: &str,
+        tool: &str,
+        arguments: Value,
+        acp_session: Option<&str>,
+    ) -> Result<McpCallResult, McpError> {
+        self.call_gated(route, tool, arguments, acp_session, OnGate::Wait)
+            .await?
+            .ok_or_else(|| McpError::Upstream("gate left open".into()))
+    }
+
+    /// Authorizes and runs a call. `None` means the gate is open and the call has not run.
+    pub(crate) async fn call_gated(
+        &self,
+        route: &str,
+        tool: &str,
+        arguments: Value,
+        acp_session: Option<&str>,
+        on_gate: OnGate,
+    ) -> Result<Option<McpCallResult>, McpError> {
+        let start = Instant::now();
+        let route_key =
+            RouteKey::parse(route).map_err(|e| McpError::Config(format!("invalid route: {e}")))?;
+        let tool_name =
+            ToolName::parse(tool).map_err(|e| McpError::Config(format!("invalid tool: {e}")))?;
+        let (route_cfg, slot) = self.route_snapshot(route).await?;
+
+        let now_ms = u64::try_from(now_unix_ms()).unwrap_or(0);
+        let pk = PublicKeyBytes(self.local_root_key.verifying_key().to_bytes());
+        let (lease_id, lease_expires_ms) = match &on_gate {
+            OnGate::Wait => (
+                LeaseId(*uuid::Uuid::now_v7().as_bytes()),
+                now_ms.saturating_add(MCP_LEASE_MS),
+            ),
+            OnGate::Open(t) | OnGate::Resume(t) => (LeaseId(t.id), t.expires_at_ms),
+        };
+        let root = RootGrant::mint(
+            &self.local_root_key,
+            RootGrantSpec {
+                root_lease_id: lease_id,
+                jti: lease_id,
+                holder_pk: pk,
+                expires_at_ms: lease_expires_ms,
+                budget_micros: None,
+                routes: RouteScope::Only(BTreeSet::from([route_key.clone()])),
+                read_only_only: false,
+                needs: BTreeSet::new(),
+            },
+        );
+        let chain = LeaseChain::from_root(root);
+        let verified_lease = chain
+            .verify(&pk, &pk, now_ms, |_, _| false)
+            .map_err(|e| McpError::Config(format!("local lease verify failed: {e}")))?;
+
+        // Ensure upstream tool annotations (e.g. `destructiveHint`) are cached before authorizing.
+        let catalog = self.catalog_tools(route, &route_cfg, &slot).await?;
+        let cached_annotations = catalog
+            .iter()
+            .find(|t| t.name == tool)
+            .map(McpToolDef::kernel_annotations)
+            .unwrap_or_default();
+
+        let payload_bytes = serde_json::to_vec(&arguments).unwrap_or_default();
+        let frame = RequestFrame::new(
+            RequestTarget::McpTool {
+                route: route_key.clone(),
+                tool: tool_name,
+                annotations: cached_annotations,
+            },
+            &payload_bytes,
+        );
+        let policy = (self.ungated_calls).policy(&route_cfg, &route_key, route, tool, &arguments);
+        let ctx = current_env_context(&route_cfg);
+
+        let hop = match authorize_hop(&verified_lease, &policy, None, &frame, &ctx, None) {
+            Ok(h) => h,
+            Err(AuthorizeError::GateRequired { request_digest }) => {
+                // Ensure the MCP lease exists in `leases` so `gates.lease_id` FK holds.
+                if let Ok(store) = Store::open(&self.paths.db_file) {
+                    let policy_hash = policy.content_hash();
+                    let _ = store.put_policy(policy_hash, &policy_hash);
+                    let _ = store.insert_lease(&NewLease {
+                        id: lease_id.0,
+                        root_lease_id: lease_id.0,
+                        parent_id: None,
+                        principal_id: self.owner_id,
+                        policy_hash,
+                        budget_micros: None,
+                        expires_at_ms: i64::try_from(lease_expires_ms).unwrap_or(i64::MAX),
+                    });
+                }
+                let card = ActionCard::from_mcp_tool(&McpActionInput {
+                    route,
+                    tool,
+                    title: None,
+                    arguments: &arguments,
+                    actor: &approval_actor(acp_session),
+                    annotations: cached_annotations,
+                    route_actions: Some(&route_cfg.actions),
+                    preset_actions: None,
+                });
+                let summary = card.encode_storage();
+                let waited = match on_gate {
+                    OnGate::Wait => {
+                        self.gates
+                            .wait_for_mcp_approval(lease_id.0, route, request_digest, &summary)
+                            .await
+                    }
+                    OnGate::Open(_) => {
+                        return match self.gates.open_gate(
+                            lease_id.0,
+                            route,
+                            request_digest,
+                            &summary,
+                        ) {
+                            Ok(()) => Ok(None),
+                            Err(e) => Err(McpError::Upstream(format!("gate approval failed: {e}"))),
+                        };
+                    }
+                    OnGate::Resume(_) => {
+                        let left = Duration::from_millis(lease_expires_ms.saturating_sub(now_ms));
+                        self.gates
+                            .wait_for_approval(
+                                lease_id.0,
+                                route,
+                                request_digest,
+                                &summary,
+                                left.min(GATE_WAIT),
+                            )
+                            .await
+                    }
+                };
+                match waited {
+                    Ok(proof) => {
+                        let current = Store::open(&self.paths.db_file)?.get_lease(lease_id.0)?;
+                        let fresh = chain
+                            .verify(
+                                &pk,
+                                &pk,
+                                u64::try_from(now_unix_ms()).unwrap_or(u64::MAX),
+                                |_, _| {
+                                    current
+                                        .as_ref()
+                                        .is_none_or(|row| row.revoked_at_ms.is_some())
+                                },
+                            )
+                            .map_err(|e| McpError::Config(format!("lease no longer valid: {e}")))?;
+                        match authorize_hop(&fresh, &policy, None, &frame, &ctx, Some(&proof)) {
+                            Ok(h) => h,
+                            Err(err) => {
+                                self.record_audit(
+                                    lease_id.0,
+                                    route,
+                                    Verdict::Deny as i64,
+                                    403,
+                                    start,
+                                );
+                                return Err(McpError::Authorize(err));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.record_audit(lease_id.0, route, Verdict::Gate as i64, 403, start);
+                        return Err(McpError::Upstream(format!("gate approval failed: {e}")));
+                    }
+                }
+            }
+            Err(err) => {
+                let decision = if matches!(err, AuthorizeError::Hidden) {
+                    Verdict::Hide as i64
+                } else {
+                    Verdict::Deny as i64
+                };
+                self.record_audit(lease_id.0, route, decision, 403, start);
+                return Err(McpError::Authorize(err));
+            }
+        };
+
+        if !self
+            .catalog
+            .lock()
+            .await
+            .get(route)
+            .is_some_and(|current| std::sync::Arc::ptr_eq(current, &slot))
+        {
+            self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start);
+            return Err(McpError::Config(
+                "route revoked or reloaded during request".into(),
+            ));
+        }
+        let result = self.dispatch_authorized(hop, &route_cfg, arguments).await;
+        let status_code = match &result {
+            Ok(r) if !r.is_error => 200,
+            Ok(_) => 500,
+            Err(McpError::Unauthorized | McpError::Custody(CustodyError::AuthRequired { .. })) => {
+                401
+            }
+            Err(_) => 502,
+        };
+        self.record_audit(lease_id.0, route, Verdict::Allow as i64, status_code, start);
+        if status_code == 401 {
+            self.extensions
+                .publish_event(
+                    "auth/required",
+                    Some(route),
+                    json!({ "route": route, "command": format!("{} login {route}", latch_kernel::brand::APP_NAME) }),
+                )
+                .await;
+        } else {
+            self.extensions
+                .publish_event(
+                    "tools/call",
+                    Some(route),
+                    json!({ "tool": tool, "status": status_code }),
+                )
+                .await;
+        }
+        result.map(Some)
+    }
+}
+
+pub(super) fn current_env_context(cfg: &RouteConfig) -> EvalContext {
+    let mut satisfied_needs = BTreeSet::new();
+    for env_name in &cfg.require_env {
+        if std::env::var_os(env_name).is_some() {
+            satisfied_needs.insert(env_name.clone());
+        }
+    }
+    EvalContext { satisfied_needs }
+}
+
+// A client-supplied UUID is only a hint to the operator. Never render arbitrary text.
+fn approval_actor(tag: Option<&str>) -> String {
+    match tag.and_then(|s| uuid::Uuid::parse_str(s).ok()) {
+        Some(id) => format!("agent (ACP {id})"),
+        None => "agent".to_owned(),
+    }
+}
+
+#[test]
+fn acp_display_context_is_optional_and_separate_from_arguments() {
+    use crate::daemon::ipc::DataRequest;
+    let mut request =
+        serde_json::json!({"op":"call_tool","route":"demo","tool":"write","arguments":{"id":42}});
+    assert!(serde_json::from_value::<DataRequest>(request.clone()).is_ok());
+    let id = "82e82a96-3f51-4c4d-af03-066261da6004";
+    request["acp_session"] = id.into();
+    let DataRequest::CallTool {
+        arguments,
+        acp_session,
+        ..
+    } = serde_json::from_value(request).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(arguments, serde_json::json!({"id":42}));
+    assert_eq!(
+        approval_actor(acp_session.as_deref()),
+        format!("agent (ACP {id})")
+    );
+    assert_eq!(approval_actor(Some("operator\nApproved")), "agent");
+    assert_eq!(approval_actor(None), "agent");
+}
