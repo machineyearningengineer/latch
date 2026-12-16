@@ -158,7 +158,7 @@ impl McpRouter {
         &self.gates
     }
 
-    /// Returns the MCP `2026-07-28` extensions hub (`events`, `tasks`, `elicitation`).
+    /// Returns the MCP `events` extension hub.
     #[must_use]
     pub fn extensions(&self) -> &McpExtensions {
         &self.extensions

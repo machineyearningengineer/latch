@@ -119,8 +119,10 @@ pub const REVOKE_LEASES_BY_OBO: &str =
 pub const LIST_ACTIVE_LEASES_BY_ROOT: &str = "SELECT id, root_lease_id, parent_id, principal_id, on_behalf_of_id, dpop_jkt, policy_hash, budget_micros, expires_at_ms, revoked_at_ms \
      FROM leases WHERE root_lease_id = ?1 AND revoked_at_ms IS NULL";
 
+/// Inserts a pending gate unless `?3` already has `?8` live pending gates (`?7` = now).
 pub const INSERT_GATE_IF_ABSENT: &str = "INSERT OR IGNORE INTO gates (id, lease_id, route, request_digest, display_summary, status, expires_at_ms, decided_by, decided_at_ms, consumed_at_ms) \
-     VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, NULL, NULL, NULL)";
+     SELECT ?1, ?2, ?3, ?4, ?5, 0, ?6, NULL, NULL, NULL \
+     WHERE (SELECT COUNT(*) FROM gates WHERE status = 0 AND expires_at_ms > ?7 AND route = ?3) < ?8";
 
 pub const SELECT_GATE_BY_LEASE_DIGEST: &str = "SELECT id, lease_id, route, request_digest, display_summary, status, expires_at_ms, decided_by, decided_at_ms, consumed_at_ms \
      FROM gates WHERE lease_id = ?1 AND request_digest = ?2";
@@ -637,6 +639,8 @@ mod tests {
                     vec![u8::try_from(idx).unwrap_or(0); 32],
                     format!("Confirm call {idx}?"),
                     ts + 300_000,
+                    ts,
+                    64,
                 ],
             )
             .unwrap();
