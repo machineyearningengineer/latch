@@ -278,7 +278,7 @@ fn check_hub_lease(sess: &PairedHubSession, now_ms: u64) -> usize {
 }
 
 /// Counts as an issue the tool names a route's config uses (`gate_tools`, `ungated_operations`,
-/// `ungated_limits`, `[actions]`) that its upstream's `tools/list` does not have.
+/// `ungated_listing`, `ungated_limits`, `[actions]`) that its upstream's `tools/list` does not have.
 async fn check_tool_names(paths: &StatePaths, name: &str, route: &RouteConfig) -> usize {
     if !matches!(route.kind.as_str(), "stdio" | "http" | "oauth2") {
         return 0;
@@ -287,6 +287,7 @@ async fn check_tool_names(paths: &StatePaths, name: &str, route: &RouteConfig) -
         .gate_tools
         .iter()
         .chain(route.ungated_operations.keys())
+        .chain(route.ungated_listing.iter())
         .chain(route.ungated_limits.keys())
         .chain(route.actions.keys().filter(|k| !k.contains(' ')))
         .map(String::as_str)

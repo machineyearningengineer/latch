@@ -96,6 +96,11 @@ required environment checks and destructive hints still apply. Older clients
 ignore the exception and keep the gate. Only use this with a trusted dispatcher
 whose input cannot override the operation.
 
+Some dispatchers, such as Executor's, list their operations when called with
+`{}`. `ungated_listing = ["mail"]` lets that exactly empty call skip the gate
+for the named tools, so an agent can discover operations without a card. Leave
+a tool out if `{}` could run a default operation.
+
 `ungated_limits` caps those exempt calls per tool over a rolling minute and
 day. Past a cap, calls wait at the gate again rather than fail, until the
 window frees up. Counts are kept in memory, so restarting the daemon resets them.
