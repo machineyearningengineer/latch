@@ -319,7 +319,7 @@ for raw in sys.stdin:
 async fn http_proxy_oauth2_bearer_and_hub_gating_402_budget_attenuation_grant_e2e() {
     let tmp = std::path::PathBuf::from(format!(
         "/tmp/la-h-{}",
-        &uuid::Uuid::now_v7().simple().to_string()[..12]
+        &uuid::Uuid::now_v7().simple().to_string()[20..]
     ));
     let local_dir = tmp.join("local");
     let hub_dir = tmp.join("hub");
@@ -675,7 +675,7 @@ allow_loopback = true
 async fn dot_config_manifest_user_scopes_and_profile_monotonic_narrowing_e2e() {
     let tmp = std::path::PathBuf::from(format!(
         "/tmp/la-s-{}",
-        &uuid::Uuid::now_v7().simple().to_string()[..12]
+        &uuid::Uuid::now_v7().simple().to_string()[20..]
     ));
     let state_dir = tmp.join("state");
     let work_dir = tmp.join("work");

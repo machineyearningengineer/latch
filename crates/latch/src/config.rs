@@ -173,7 +173,7 @@ pub struct RouteConfig {
     pub args: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
-    /// `"keep-alive"` | `"on-demand"`
+    /// `"keep-alive"` | `"idle"` (pooled for five idle minutes) | `"on-demand"`
     #[serde(default = "default_lifecycle")]
     pub lifecycle: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -221,10 +221,10 @@ impl RouteConfig {
         RouteKind::parse(&self.kind)
     }
 
-    /// Returns `true` if this route is configured for persistent `keep-alive`.
+    /// Returns `true` if this route is configured to reuse a pooled process.
     #[must_use]
     pub fn is_keep_alive(&self) -> bool {
-        self.lifecycle == "keep-alive"
+        matches!(self.lifecycle.as_str(), "keep-alive" | "idle")
     }
 
     /// Returns `true` if the configured URL explicitly targets local loopback (`127.0.0.1` / `localhost`).

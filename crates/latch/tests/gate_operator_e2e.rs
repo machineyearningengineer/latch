@@ -121,7 +121,7 @@ fn assert_ok(out: &Output, what: &str) {
 }
 
 fn setup() -> Env {
-    let short_id = &uuid::Uuid::now_v7().simple().to_string()[..8];
+    let short_id = &uuid::Uuid::now_v7().simple().to_string()[24..];
     let env = Env {
         bin: env!("CARGO_BIN_EXE_latch"),
         // Unix socket paths must stay short.

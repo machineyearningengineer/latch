@@ -185,6 +185,30 @@ impl GateBroker {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// MCP mints one lease per call. Abandon its prompt when a batch or
+    /// script drops this future. HTTP retries share gates and must not do this.
+    pub(crate) async fn wait_for_mcp_approval(
+        &self,
+        lease: [u8; 16],
+        route: &str,
+        digest: [u8; 32],
+        summary: &str,
+    ) -> Result<ApprovalProof, GateError> {
+        struct Pending<'a>(&'a std::path::Path, [u8; 16], [u8; 32]);
+        impl Drop for Pending<'_> {
+            fn drop(&mut self) {
+                if let Err(error) = Store::open(self.0)
+                    .and_then(|s| s.expire_mcp_gate(self.1, self.2, now_unix_ms()))
+                {
+                    tracing::warn!(%error, "could not expire abandoned MCP gate");
+                }
+            }
+        }
+        let _pending = Pending(&self.db_path, lease, digest);
+        self.wait_for_approval(lease, route, digest, summary, GATE_WAIT)
+            .await
+    }
+
     /// Registers a pending gate (or reuses an existing one for `(lease_id, request_digest)`),
     /// then waits until approved/denied or timed out, atomically consuming `status = 1 -> 3`.
     pub async fn wait_for_approval(

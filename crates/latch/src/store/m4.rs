@@ -235,6 +235,25 @@ impl Store {
         Ok(affected == 1)
     }
 
+    /// Serialize admission of fresh offline IDs so simultaneous first uses
+    /// cannot overflow the per-root bound. Existing IDs skip the count.
+    fn insert_child(&self, lease: &NewHubLease<'_>, limit: i64) -> Result<(), StoreError> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let count: i64 =
+            tx.query_row(queries::COUNT_ROOT_CHILDREN, [lease.root_lease_id], |row| {
+                row.get(0)
+            })?;
+        if count >= limit {
+            return Err(StoreError::ChildLimit);
+        }
+        self.insert_hub_lease(lease)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Concurrent first uses may race. Never allow an offline ID to be
     /// reparented or to impersonate an already registered root.
     pub(crate) fn remember_child(&self, lease: &NewHubLease<'_>) -> Result<(), StoreError> {
@@ -243,7 +262,7 @@ impl Store {
         };
         let current = match self.get_lease(lease.id)? {
             Some(row) => row,
-            None => match self.insert_hub_lease(lease) {
+            None => match self.insert_child(lease, 4096) {
                 Ok(()) => return Ok(()),
                 Err(e) => self.get_lease(lease.id)?.ok_or(e)?,
             },
@@ -475,4 +494,40 @@ fn map_principal_row(
         })
     })();
     Ok(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_root_rejects_new_children_but_recognizes_existing_ones() -> Result<(), StoreError> {
+        let store = Store::open_in_memory()?;
+        let principal_id = store.ensure_local_owner(0)?;
+        store.put_policy([0; 32], &[0])?;
+        let mut lease = NewHubLease {
+            id: [1; 16],
+            root_lease_id: [1; 16],
+            parent_id: None,
+            principal_id,
+            on_behalf_of_id: None,
+            dpop_jkt: None,
+            policy_hash: [0; 32],
+            budget_micros: None,
+            expires_at_ms: 100,
+        };
+        store.insert_hub_lease(&lease)?;
+        lease.parent_id = Some(lease.id);
+        lease.id = [2; 16];
+        store.insert_child(&lease, 1)?;
+        lease.id = [3; 16];
+        assert!(matches!(
+            store.insert_child(&lease, 1),
+            Err(StoreError::ChildLimit)
+        ));
+        assert!(store.get_lease(lease.id)?.is_none());
+        lease.id = [2; 16];
+        store.remember_child(&lease)?;
+        Ok(())
+    }
 }

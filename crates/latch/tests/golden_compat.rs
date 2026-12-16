@@ -84,7 +84,7 @@ fn golden_v1_local_backup_archive_restores() {
     let raw = URL_SAFE_NO_PAD.decode(GOLDEN_LOCAL_V1).unwrap();
     let tmp = std::env::temp_dir().join(format!(
         "lgolden-{}",
-        &uuid::Uuid::now_v7().simple().to_string()[..8]
+        &uuid::Uuid::now_v7().simple().to_string()[24..]
     ));
     std::fs::create_dir_all(&tmp).unwrap();
     let arch_path = tmp.join("golden.latch");

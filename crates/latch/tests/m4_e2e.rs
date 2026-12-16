@@ -30,7 +30,7 @@ fn latch_bin() -> &'static str {
 }
 
 fn short_tmp_dir(prefix: &str) -> PathBuf {
-    let id = &Uuid::now_v7().simple().to_string()[..8];
+    let id = &Uuid::now_v7().simple().to_string()[24..];
     let dir = PathBuf::from(format!("/tmp/{prefix}-{id}"));
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -38,10 +38,7 @@ fn short_tmp_dir(prefix: &str) -> PathBuf {
 
 /// Spawns a mock upstream API server verifying the Hub's injected secret header,
 /// plus a `/stream` endpoint that dribbles chunks slowly for `<100 ms` remote kill testing.
-async fn spawn_mock_upstream(expected_secret: &'static str) -> std::net::SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-
+fn spawn_mock_upstream(listener: TcpListener, expected_secret: &'static str) {
     tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = listener.accept().await else {
@@ -109,7 +106,6 @@ async fn spawn_mock_upstream(expected_secret: &'static str) -> std::net::SocketA
             });
         }
     });
-    addr
 }
 
 fn pick_free_port() -> u16 {
@@ -128,7 +124,9 @@ fn sign_ci_jwt(key: &SigningKey, claims: &serde_json::Value) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn m4_real_binary_hub_swap_pake_dpop_oidc_webhooks_remote_kill_and_dr() {
-    let upstream_addr = spawn_mock_upstream("sk-hub-only-secret-999").await;
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+    let upstream_addr = socket.local_addr().unwrap();
     let hub_dir = short_tmp_dir("lh");
     let edge_dir = short_tmp_dir("le");
     let restore_dir = short_tmp_dir("lr");
@@ -318,6 +316,26 @@ secret_inline = "whsec_m4_e2e_secret"
         .try_into()
         .unwrap();
     let dev_key = SigningKey::from_bytes(&dev_seed);
+
+    // Bound but not listening. The Hub must release the estimate on refusal.
+    let refused = h2
+        .send_dpop_request(
+            &dev_key,
+            &sess.lease_chain_b64,
+            Method::POST,
+            "/v1/up/dev-api/v1/items",
+            Some(Bytes::from_static(
+                br#"{"model":"gpt-4o","max_tokens":100}"#,
+            )),
+            HeaderMap::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::BAD_GATEWAY);
+    let ledger = Store::open(&hub_dir.join("state.db")).unwrap();
+    assert!(ledger.pending_holds().unwrap().is_empty());
+    drop(ledger);
+    spawn_mock_upstream(socket.listen(128).unwrap(), "sk-hub-only-secret-999");
 
     let resp = h2
         .send_dpop_request(

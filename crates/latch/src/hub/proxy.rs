@@ -167,9 +167,14 @@ pub fn authenticate_dpop_request(
                 .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
             expires_at_ms: i64::try_from(c.expires_at_ms).unwrap_or(i64::MAX),
         };
-        store
-            .remember_child(&row)
-            .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+        store.remember_child(&row).map_err(|e| {
+            let status = if matches!(e, crate::store::StoreError::ChildLimit) {
+                StatusCode::TOO_MANY_REQUESTS
+            } else {
+                StatusCode::FORBIDDEN
+            };
+            (status, e.to_string())
+        })?;
         lineage.push(c.jti.0);
         lease_scopes.push(ScopeCap {
             scope_kind: BudgetScopeKind::Descendant,
@@ -561,12 +566,7 @@ pub async fn handle_hub_upstream_proxy(
         _ = wait_hub_revoked(&state, &mut revoke_rx, root_id, &lineage) => {
             return json_error(StatusCode::FORBIDDEN, "lease revoked");
         }
-        res = async {
-            if let Some(hold) = &mut reservation {
-                hold.dispatch();
-            }
-            builder.send().await
-        } => res,
+        res = BudgetReservation::send(reservation.as_mut(), builder) => res,
     };
 
     let mut upstream_resp = match send_res {

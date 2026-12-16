@@ -145,7 +145,7 @@ fn m1_real_binary_daemon_import_hide_sampling_compact_and_auth_required_e2e() {
     use std::process::Stdio;
 
     let bin = env!("CARGO_BIN_EXE_latch");
-    let short_id = &uuid::Uuid::now_v7().simple().to_string()[..8];
+    let short_id = &uuid::Uuid::now_v7().simple().to_string()[24..];
     let tmp = std::path::PathBuf::from(format!("/tmp/lt-{short_id}"));
     let state_dir = tmp.join("s");
     let key_file = tmp.join("k");

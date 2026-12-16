@@ -1,7 +1,7 @@
 //! Host-local attribution by signed lease ID, with explicit operator reconciliation.
 use super::hub::resolve_hub_state_dir;
 use crate::{
-    budget::ledger_lock,
+    budget::OperationLock,
     config::StatePaths,
     custody::oauth::now_unix_ms,
     process::ensure_not_inside_lease,
@@ -74,9 +74,13 @@ fn run(args: &[String], hub: bool) -> Result<(), Box<dyn std::error::Error>> {
         if pending || tree || json {
             return Err("use --settle separately".into());
         }
-        let lock = ledger_lock(&db)?;
-        lock.try_lock()
-            .map_err(|_| "cannot reconcile while reservations are active")?;
+        let _lock = OperationLock::acquire(&db, id).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::WouldBlock {
+                "cannot reconcile an active operation".to_owned()
+            } else {
+                format!("cannot lock operation: {e}")
+            }
+        })?;
         if !store.resolve_budget(id, Some((cost, false, now)))? {
             return Err("unknown or already settled operation".into());
         }

@@ -123,7 +123,7 @@ pub fn import_mcporter(
 
         let lifecycle = srv
             .lifecycle
-            .filter(|l| l == "keep-alive" || l == "on-demand")
+            .filter(|l| l == "keep-alive" || l == "idle" || l == "on-demand")
             .unwrap_or_else(|| "on-demand".to_owned());
 
         let route_cfg = RouteConfig {

@@ -436,13 +436,15 @@ async fn parallel_batches_overlap_preserve_order_and_share_limits() {
     let pool = EvalPool::new();
     let script = r#"
         local names=latch.parallel({{tool="a__first"},{tool="b__second"},{tool="c__third"}},{concurrency=2})
-        return latch.map(names,function(name) if name ~= "b__second" then return name end end)
+        local out=latch.map(names,function(name) if name ~= "b__second" then return name end end)
+        assert(#out == 3 and out[2] == json.null)
+        return out
     "#;
     let result = pool
         .run_script(script, host.clone(), DEFAULT_WALL_CLOCK_TIMEOUT)
         .await
         .unwrap();
-    assert_eq!(result, json!(["a__first", "c__third"]));
+    assert_eq!(result, json!(["a__first", null, "c__third"]));
     assert_eq!(host.1.load(Ordering::SeqCst), 2);
     for script in [
         "return latch.map({1},function(i) return i end,{concurrency=9})",

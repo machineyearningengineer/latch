@@ -494,12 +494,7 @@ async fn dispatch_authorized_http<'frame>(
             record_http_audit(state, hop.lease_id().0, route.as_str(), model_name.as_deref(), Verdict::Deny, 499, start, TokenUsage::default(), 0);
             return error_response(StatusCode::FORBIDDEN, "lease revoked");
         }
-        res = async {
-            if let Some(hold) = &mut reservation {
-                hold.dispatch();
-            }
-            builder.send().await
-        } => res,
+        res = BudgetReservation::send(reservation.as_mut(), builder) => res,
     };
 
     let mut upstream_resp = match send_res {

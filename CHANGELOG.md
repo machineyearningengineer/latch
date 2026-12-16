@@ -7,12 +7,14 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 ## [0.2.0] - 2026-12-16
 
 ### Added
-- Scoped discovery and shared MCP tool catalogs, idle stdio cleanup, bounded Luau `latch.map` and `latch.parallel`, and `latch mcp nanocode` configuration output.
+- Scoped discovery and shared MCP tool catalogs, opt-in stdio cleanup after five idle minutes with `lifecycle = "idle"`, bounded Luau `latch.map` and `latch.parallel`, and `latch mcp nanocode` configuration output.
 - Independent delegated budgets and per-agent reports with `latch spend --tree` and `latch hub spend --tree`. Remote runs keep the same lease across requests.
 - Durable reservations. Operators can inspect outstanding charges with `--pending` and reconcile confirmed usage with `--settle`.
 
 ### Upgrading
 - Stop old daemons and back up state before upgrading. Schema v3 preserves root totals and prevents older binaries from opening the upgraded database. Restore the backup to roll back. See [spend and recovery](docs/HUB.md#spend-and-recovery).
+- Existing `keep-alive` sessions retain their state during idle periods. Configuration reloads preserve unchanged launches.
+- A Hub root supports 4,096 unrevoked child IDs. See [delegation limits](docs/HUB.md#spend-and-recovery).
 - Time spent waiting for operator approval no longer exhausts the Luau execution budget.
 
 ### Security

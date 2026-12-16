@@ -49,11 +49,11 @@ impl Store {
 
     pub(crate) fn reserve_budget(
         &mut self,
+        id: Uuid,
         scopes: &[ScopeCap],
         amount: u64,
         now: i64,
-    ) -> Result<Uuid, BudgetError> {
-        let id = Uuid::now_v7();
+    ) -> Result<(), BudgetError> {
         self.conn.pragma_update(None, "synchronous", "FULL")?;
         let tx = self
             .conn
@@ -84,7 +84,7 @@ impl Store {
             )?;
         }
         tx.commit()?;
-        Ok(id)
+        Ok(())
     }
 
     // None cancels a pre-dispatch hold. A second resolution cannot double debit.

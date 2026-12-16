@@ -379,6 +379,9 @@ fn build_sandboxed_vm(
     let json_tbl = lua
         .create_table()
         .map_err(|e| EvalError::Runtime(e.to_string()))?;
+    json_tbl
+        .set("null", lua.null())
+        .map_err(|e| EvalError::Runtime(e.to_string()))?;
     let json_encode = lua
         .create_function(|lua, val: LuaValue| {
             let v = bounded_value(lua, val)?;
@@ -507,7 +510,11 @@ fn install_parallel(lua: &Lua, api: &mlua::Table) -> mlua::Result<()> {
                         .buffered(concurrency)
                         .try_collect()
                         .await?;
-                    lua.create_sequence_from(results.into_iter().filter(|v| !v.is_nil()))
+                    lua.create_sequence_from(
+                        results
+                            .into_iter()
+                            .map(|v| if v.is_nil() { lua.null() } else { v }),
+                    )
                 }
             },
         )?;

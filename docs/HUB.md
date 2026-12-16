@@ -141,17 +141,17 @@ latch hub spend --tree --json
 latch hub spend --pending
 ```
 
-An agent ID is a signed lease ID. The Hub records offline grants on first use and assigns each remote run a stable child identity. Revoking a child also stops its descendants. Siblings remain valid. For example, two children with $0.75 caps share a parent with $1 left. If the first spends $0.60, the second can reserve at most $0.40. Other limits can reduce that amount further.
+An agent ID is a signed lease ID. The Hub records offline grants on first use and assigns each remote run a stable child identity. Revoking a child also stops its descendants. Siblings remain valid. A root can register up to 4,096 unrevoked child IDs, including expired children and nested grants. At that limit, new IDs receive HTTP 429. Existing grants still work until they expire. Issue a new root for further delegation. For example, two children with $0.75 caps share a parent with $1 left. If the first spends $0.60, the second can reserve at most $0.40. Other limits can reduce that amount further.
 
 The report covers budgeted requests in the current UTC hour and the previous 23 hourly buckets, plus outstanding holds of any age. `direct` is settled spend by that exact agent. `subtree` includes descendants. Avoid summing parent and child rows. `held` is pending across the subtree. `lease_cap` shows the signed limit. JSON amounts are USD micro-units. Unpriced traffic allowed by policy can show zero cost.
 
-Latch reserves an estimate before dispatch and books reported usage at completion. Actual costs can exceed estimates. If a process dies, a stream breaks or a priced success lacks usage, the estimate stays reserved across restarts. Pending operations include live calls. Wait for traffic to drain and verify the final charge with the provider before settling. For example, if the confirmed charge is $0.012345, run
+Latch reserves an estimate before dispatch and books reported usage at completion. An unsuccessful connection or request build releases the estimate. Actual costs can exceed estimates. If a process dies, a stream breaks or a priced success lacks usage, the estimate stays reserved across restarts. Pending operations include live calls. Verify the final charge with the provider before settling. For example, if the confirmed charge is $0.012345, run
 
 ```sh
 latch hub spend --settle <operation-id> 0.012345
 ```
 
-Use zero only for a confirmed unbilled operation. Settlement books the charge in the current hour across all affected scopes, refuses duplicate operation IDs and requires exclusive access while no reservations are active. Latch never retries the original upstream action during reconciliation.
+Use zero only for a confirmed unbilled operation. Settlement books the charge in the current hour across all affected scopes, and refuses duplicate or still-active operations. Other requests can continue during reconciliation. Latch never retries the original upstream action during reconciliation.
 
 **Upgrade** Back up the state directory before upgrading. Opening the database upgrades it to schema v3. Older binaries refuse that database. Existing root totals remain available. Historical counters lack the information to reconstruct direct spend by descendant.
 

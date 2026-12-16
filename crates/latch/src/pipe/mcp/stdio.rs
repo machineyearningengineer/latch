@@ -13,7 +13,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::Mutex;
 
-use crate::config::RouteConfig;
+use crate::config::{RouteConfig, UserConfig};
 use crate::pipe::mcp::McpError;
 use crate::pipe::mcp::protocol::{
     DEFAULT_INIT_PROTOCOL_VERSION, JsonRpcNotification, JsonRpcRequest, McpCallResult, McpToolDef,
@@ -200,9 +200,24 @@ impl StdioProcess {
     }
 }
 
+struct Slot {
+    config: RouteConfig,
+    process: Arc<Mutex<Option<StdioProcess>>>,
+}
+
+impl Slot {
+    fn matches(&self, cfg: &RouteConfig) -> bool {
+        self.config.kind == cfg.kind
+            && self.config.command == cfg.command
+            && self.config.cwd == cfg.cwd
+            && self.config.args == cfg.args
+            && self.config.lifecycle == cfg.lifecycle
+    }
+}
+
 /// Manages local `stdio` MCP processes (`keep-alive` pooled vs `on-demand` ephemeral) and stderr logs.
 pub struct StdioMcpPool {
-    processes: Mutex<HashMap<String, Arc<Mutex<Option<StdioProcess>>>>>,
+    processes: Mutex<HashMap<String, Slot>>,
     stderr_logs: Mutex<HashMap<String, Arc<Mutex<VecDeque<String>>>>>,
     /// Where `on-demand` tool lists are cached so listing never launches the server.
     tool_cache_dir: PathBuf,
@@ -225,11 +240,35 @@ impl StdioMcpPool {
             .clone()
     }
 
-    async fn slot_for(&self, route_key: &str) -> Arc<Mutex<Option<StdioProcess>>> {
+    async fn slot_for(
+        &self,
+        route_key: &str,
+        cfg: &RouteConfig,
+    ) -> Arc<Mutex<Option<StdioProcess>>> {
         let mut map = self.processes.lock().await;
-        map.entry(route_key.to_owned())
-            .or_insert_with(|| Arc::new(Mutex::new(None)))
-            .clone()
+        if let Some(slot) = map.get(route_key)
+            && slot.matches(cfg)
+        {
+            return slot.process.clone();
+        }
+        let process = Arc::new(Mutex::new(None));
+        map.insert(
+            route_key.to_owned(),
+            Slot {
+                config: cfg.clone(),
+                process: process.clone(),
+            },
+        );
+        process
+    }
+
+    /// Detach changed launches without waiting on an RPC. Busy callers own an
+    /// Arc until they finish, then kill_on_drop reaps the retired process.
+    pub(super) async fn retain_unchanged(&self, cfg: &UserConfig) {
+        self.processes
+            .lock()
+            .await
+            .retain(|key, slot| cfg.routes.get(key).is_some_and(|route| slot.matches(route)));
     }
 
     /// Lists all tools exposed by a `stdio` MCP server (follows `nextCursor` pagination).
@@ -240,7 +279,7 @@ impl StdioMcpPool {
     ) -> Result<Vec<McpToolDef>, McpError> {
         let ring = self.ring_for(route_key).await;
         if cfg.is_keep_alive() {
-            let slot = self.slot_for(route_key).await;
+            let slot = self.slot_for(route_key, cfg).await;
             let mut guard = slot.lock().await;
             for attempt in 0..2 {
                 let need_spawn = match guard.as_mut() {
@@ -302,7 +341,7 @@ impl StdioMcpPool {
         });
 
         let raw = if cfg.is_keep_alive() {
-            let slot = self.slot_for(route_key).await;
+            let slot = self.slot_for(route_key, cfg).await;
             let mut guard = slot.lock().await;
             let mut last_err = None;
             let mut ok_val = None;
@@ -369,7 +408,7 @@ impl StdioMcpPool {
     pub async fn active_keepalive_count(&self) -> usize {
         let slots: Vec<Arc<Mutex<Option<StdioProcess>>>> = {
             let map = self.processes.lock().await;
-            map.values().cloned().collect()
+            map.values().map(|slot| slot.process.clone()).collect()
         };
         let mut count = 0;
         for slot in slots {
@@ -385,7 +424,14 @@ impl StdioMcpPool {
 
     /// Busy slots are skipped, never interrupted or waited on by the sweeper.
     pub(super) async fn evict_idle(&self, idle: Duration) {
-        let slots: Vec<_> = self.processes.lock().await.values().cloned().collect();
+        let slots: Vec<_> = self
+            .processes
+            .lock()
+            .await
+            .values()
+            .filter(|slot| slot.config.lifecycle == "idle")
+            .map(|slot| slot.process.clone())
+            .collect();
         for slot in slots {
             if let Ok(mut guard) = slot.try_lock()
                 && guard
@@ -402,7 +448,7 @@ impl StdioMcpPool {
     pub async fn kill_route(&self, route_key: &str) -> bool {
         let slot = {
             let map = self.processes.lock().await;
-            map.get(route_key).cloned()
+            map.get(route_key).map(|slot| slot.process.clone())
         };
         if let Some(slot) = slot {
             let mut guard = slot.lock().await;
@@ -418,7 +464,7 @@ impl StdioMcpPool {
     pub async fn shutdown_all(&self) {
         let slots: Vec<Arc<Mutex<Option<StdioProcess>>>> = {
             let mut map = self.processes.lock().await;
-            map.drain().map(|(_, v)| v).collect()
+            map.drain().map(|(_, v)| v.process).collect()
         };
         for slot in slots {
             let mut guard = slot.lock().await;

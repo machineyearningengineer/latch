@@ -104,16 +104,35 @@ pub struct BudgetReservation {
     operation: uuid::Uuid,
     dispatched: bool,
     estimate: u64,
-    _lock: Option<std::fs::File>,
+    _lock: Option<OperationLock>,
 }
 
-pub(crate) fn ledger_lock(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(path.with_extension("budget.lock"))
+/// Lock before publishing the hold. A crashed process leaves an unlocked file,
+/// which the operator can reclaim without stopping unrelated requests.
+pub(crate) struct OperationLock {
+    _file: std::fs::File,
+    path: PathBuf,
+}
+
+impl OperationLock {
+    pub(crate) fn acquire(db: &std::path::Path, id: uuid::Uuid) -> std::io::Result<Self> {
+        let path = db.with_extension(format!("budget.{id}.lock"));
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)?;
+        file.try_lock()?;
+        Ok(Self { _file: file, path })
+    }
+}
+
+impl Drop for OperationLock {
+    fn drop(&mut self) {
+        // IDs are single-use. The transaction has committed before unlinking.
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 impl BudgetManager {
@@ -210,20 +229,16 @@ impl BudgetManager {
         estimated_micros: u64,
         now_ms: i64,
     ) -> Result<BudgetReservation, BudgetError> {
-        let (operation, lock) = self.ledger(|store| {
+        let operation = uuid::Uuid::now_v7();
+        let lock = self.ledger(|store| {
             let lock = self
                 .db_path
                 .as_deref()
-                .map(ledger_lock)
+                .map(|db| OperationLock::acquire(db, operation))
                 .transpose()
                 .map_err(storage)?;
-            if let Some(file) = &lock {
-                file.try_lock_shared().map_err(storage)?;
-            }
-            Ok((
-                store.reserve_budget(&scopes, estimated_micros, now_ms)?,
-                lock,
-            ))
+            store.reserve_budget(operation, &scopes, estimated_micros, now_ms)?;
+            Ok(lock)
         })?;
         Ok(BudgetReservation {
             manager: self.clone(),
@@ -241,8 +256,23 @@ impl BudgetManager {
 }
 
 impl BudgetReservation {
-    pub(crate) fn dispatch(&mut self) {
-        self.dispatched = true;
+    /// Dropping a polled send must retain the estimate unless we know that
+    /// dispatch failed before delivery. Timeouts and broken streams are ambiguous.
+    pub(crate) async fn send(
+        mut hold: Option<&mut Self>,
+        builder: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        if let Some(reservation) = hold.as_deref_mut() {
+            reservation.dispatched = true;
+        }
+        let result = builder.send().await;
+        if let Err(err) = &result
+            && (err.is_connect() || err.is_builder())
+            && let Some(reservation) = hold
+        {
+            reservation.dispatched = false;
+        }
+        result
     }
 
     fn resolve(&self, actual: Option<(u64, bool, i64)>) {
@@ -358,9 +388,9 @@ mod durable_tests {
         let first = manager();
         let second = manager();
         let mut hold = first.reserve_now(scopes(3), 50).unwrap();
-        hold.dispatch();
+        hold.dispatched = true;
         let id = hold.operation;
-        assert!(ledger_lock(&path).unwrap().try_lock().is_err());
+        assert!(OperationLock::acquire(&path, id).is_err());
         assert!(second.reserve_now(scopes(3), 11).is_err());
         assert!(second.reserve_now(scopes(4), 41).is_err());
         second

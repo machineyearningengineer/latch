@@ -14,6 +14,8 @@ Merge the printed `mcpServers.latch` entry into [Nanocode's MCP configuration](h
 
 The client sees three tools. Use `search` to find visible tools, `call` to run one, and `eval` to combine results. Discovery only contacts enabled routes. An explicit route narrows it further. A cold search can launch a stdio process. The daemon shares listings across sessions and applies each session's filters separately. To force a fresh listing, run `latch mcp list github --refresh`.
 
+For stateful stdio servers, `lifecycle = "keep-alive"` keeps the process running between calls. Use `lifecycle = "idle"` for stateless servers that can restart after five idle minutes. The default `on-demand` launches a separate process per call and caches tool listings.
+
 ## Return only what the agent needs
 
 Pass this Luau script to `eval` to find tool names on one route without returning the entire schema catalog.
@@ -37,7 +39,7 @@ return latch.map(results, function(result)
 end)
 ```
 
-Both helpers preserve input order and omit nil results. Concurrency defaults to 4 and ranges from 1 to 8. Each batch accepts up to 32 entries. Nested batches are disabled. One script can make 32 host calls total, including searches. The combined host results and final JSON output each have a 1 MiB limit. Each tool call still goes through Latch authorization. Batch errors can leave earlier actions completed, so check their outcomes before retrying writes.
+Both helpers preserve input positions. A callback returning `nil` produces `json.null` at that index. Concurrency defaults to 4 and ranges from 1 to 8. Each batch accepts up to 32 entries. Nested batches are disabled. One script can make 32 host calls total, including searches. The combined host results and final JSON output each have a 1 MiB limit. Each tool call still goes through Latch authorization. A batch stops on the first error it observes and withdraws pending approval prompts. Dispatched calls may still have taken effect. Check their outcomes before retrying writes.
 
 ## Give remote work its own budget
 

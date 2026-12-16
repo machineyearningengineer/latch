@@ -20,6 +20,8 @@ pub const LOCAL_OWNER_SUBJECT: &str = "local-owner";
 pub enum StoreError {
     #[error("delegated lease identity conflicts with stored lineage")]
     LeaseConflict,
+    #[error("delegated lease limit reached for this root")]
+    ChildLimit,
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("filesystem error: {0}")]

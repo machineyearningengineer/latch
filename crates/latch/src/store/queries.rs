@@ -98,6 +98,9 @@ pub const SELECT_POLICY_BY_HASH: &str = "SELECT snapshot FROM policies WHERE has
 pub const INSERT_LEASE: &str = "INSERT INTO leases (id, root_lease_id, parent_id, principal_id, on_behalf_of_id, dpop_jkt, policy_hash, budget_micros, expires_at_ms, revoked_at_ms) \
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)";
 
+pub const EXPIRE_MCP_GATE: &str = "UPDATE gates SET expires_at_ms=?3 WHERE lease_id=?1 AND request_digest=?2 AND status=0 AND expires_at_ms>?3";
+pub const COUNT_ROOT_CHILDREN: &str =
+    "SELECT COUNT(*) FROM leases WHERE root_lease_id=?1 AND id<>?1 AND revoked_at_ms IS NULL";
 pub const BIND_LEGACY_PARENT: &str = "UPDATE leases SET parent_id=?2 WHERE id=?1 AND parent_id IS NULL AND id<>root_lease_id AND revoked_at_ms IS NULL";
 pub const SELECT_LEASE_BY_ID: &str = "SELECT id, root_lease_id, parent_id, principal_id, on_behalf_of_id, dpop_jkt, policy_hash, budget_micros, expires_at_ms, revoked_at_ms \
      FROM leases WHERE id = ?1";
@@ -373,6 +376,16 @@ pub const REGISTERED_QUERIES: &[RegisteredQuery] = &[
         name: "INSERT_LEASE",
         sql: INSERT_LEASE,
         explainable: false,
+    },
+    RegisteredQuery {
+        name: "EXPIRE_MCP_GATE",
+        sql: EXPIRE_MCP_GATE,
+        explainable: true,
+    },
+    RegisteredQuery {
+        name: "COUNT_ROOT_CHILDREN",
+        sql: COUNT_ROOT_CHILDREN,
+        explainable: true,
     },
     RegisteredQuery {
         name: "BIND_LEGACY_PARENT",
@@ -757,6 +770,6 @@ mod tests {
 
         conn.execute_batch("ANALYZE;").unwrap();
         let plans = audit_query_plans(&conn).unwrap();
-        assert_eq!(plans.len(), 49);
+        assert_eq!(plans.len(), 51);
     }
 }

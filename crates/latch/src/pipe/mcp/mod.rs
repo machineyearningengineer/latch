@@ -197,7 +197,7 @@ impl McpRouter {
         sync_accounts(&store, self.owner_id, &cfg)?;
         let mut current = self.config.write().await;
         self.catalog.lock().await.clear();
-        self.stdio_pool.shutdown_all().await;
+        self.stdio_pool.retain_unchanged(&cfg).await;
         *current = cfg;
         Ok(())
     }
@@ -460,13 +460,7 @@ impl McpRouter {
                 let summary = card.encode_storage();
                 match self
                     .gates
-                    .wait_for_approval(
-                        lease_id.0,
-                        route,
-                        request_digest,
-                        &summary,
-                        crate::gate::GATE_WAIT,
-                    )
+                    .wait_for_mcp_approval(lease_id.0, route, request_digest, &summary)
                     .await
                 {
                     Ok(proof) => {
@@ -667,7 +661,7 @@ impl McpRouter {
             McpToolDef {
                 name: "eval".to_owned(),
                 description: Some(format!(
-                    "Run a bounded sandboxed Luau script chaining {}.call('<route>__<tool>', args) calls. Use latch.parallel({{{{tool='route__tool', arguments={{}}}}}}, {{concurrency=4}}) or latch.map(items, fn, options). Ordered, nil omitted. Max 8 parallel, 32 calls including search, 1 MiB results, 4 MB RAM, 100k ops.",
+                    "Run a bounded sandboxed Luau script chaining {}.call('<route>__<tool>', args) calls. Use latch.parallel({{{{tool='route__tool', arguments={{}}}}}}, {{concurrency=4}}) or latch.map(items, fn, options). Ordered, nil becomes json.null. Stops on error, dispatched calls may have run. Max 8 parallel, 32 calls including search, 1 MiB results, 4 MB RAM, 100k ops.",
                     latch_kernel::brand::APP_NAME
                 )),
                 input_schema: json!({

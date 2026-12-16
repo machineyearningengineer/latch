@@ -49,7 +49,7 @@ fn settlement_survives_process_exit_and_cannot_be_replayed() {
             .output()
             .unwrap();
         assert!(!attempt.status.success());
-        assert!(String::from_utf8_lossy(&attempt.stderr).contains("reservations are active"));
+        assert!(String::from_utf8_lossy(&attempt.stderr).contains("active operation"));
         // Skip Drop, including the pre-dispatch cancellation guard.
         std::process::exit(70);
     }
@@ -91,7 +91,22 @@ fn settlement_survives_process_exit_and_cannot_be_replayed() {
     );
     assert_eq!(json(&["--pending", "--json"]), pending);
     let args = ["--settle", operation, "0.000025"];
+    let manager = BudgetManager::new(Some(dir.join("state.db")));
+    let other = manager
+        .reserve_now(
+            vec![ScopeCap {
+                scope_kind: BudgetScopeKind::Agent,
+                scope_id: Uuid::now_v7().as_bytes().to_vec(),
+                cap_micros: 100,
+            }],
+            40,
+        )
+        .unwrap();
     assert!(spend(&args).status.success());
+    let remaining = json(&["--pending", "--json"]);
+    assert_eq!(remaining.as_array().unwrap().len(), 1);
+    assert_eq!(remaining[0]["amount_micros"], 40);
+    drop(other);
     assert!(!spend(&args).status.success());
     let rows = json(&["--by", "agent", "--tree", "--json"]);
     assert_eq!(rows[0]["agent"], pending[0]["agent"]);
