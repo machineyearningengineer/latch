@@ -39,6 +39,11 @@ jobs:
       - name: Check release version alignment
         run: scripts/check-release.sh
 
+      - name: Test native and npm upgrades offline
+        run: |
+          node scripts/test-install.cjs
+          python3 scripts/test-schedule.py
+
       - name: Run cargo xtask gate (locked)
         run: cargo xtask gate --locked
 

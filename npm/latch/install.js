@@ -3,7 +3,6 @@
 
 const crypto = require("node:crypto");
 const fs = require("node:fs");
-const os = require("node:os");
 const path = require("node:path");
 const { execFileSync } = require("node:child_process");
 
@@ -33,6 +32,7 @@ async function fetchBuffer(url) {
   const res = await fetch(url, {
     headers: { "User-Agent": `latch-npm/${PKG.version}` },
     redirect: "follow",
+    signal: AbortSignal.timeout(120_000),
   });
   if (!res.ok) {
     throw new Error(`HTTP ${res.status} fetching ${url}`);
@@ -74,14 +74,22 @@ async function install() {
     );
   }
 
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "latch-npm-"));
+  fs.mkdirSync(VENDOR_DIR, { recursive: true });
+  const tmpDir = fs.mkdtempSync(path.join(VENDOR_DIR, ".stage-"));
   try {
     const tgzPath = path.join(tmpDir, archive);
     fs.writeFileSync(tgzPath, archiveBuf);
-    execFileSync("tar", ["-xzf", tgzPath, "-C", tmpDir], { stdio: "pipe" });
-    fs.mkdirSync(VENDOR_DIR, { recursive: true });
-    fs.copyFileSync(path.join(tmpDir, "latch"), BIN_PATH);
-    fs.chmodSync(BIN_PATH, 0o755);
+    execFileSync("tar", ["-xzf", tgzPath, "-C", tmpDir, "latch"], { stdio: "pipe" });
+    const staged = path.join(tmpDir, "latch");
+    if (!fs.lstatSync(staged).isFile()) throw new Error("Invalid Latch binary");
+    fs.chmodSync(staged, 0o755);
+    const actualVersion = execFileSync(staged, ["--version"], {
+      encoding: "utf8", timeout: 5000, env: {}, stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (actualVersion !== `latch ${PKG.version}`) {
+      throw new Error("Native release does not match the npm package version");
+    }
+    fs.renameSync(staged, BIN_PATH);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
