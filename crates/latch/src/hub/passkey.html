@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Latch | Operator approval</title>
+<style>
+:root{color-scheme:dark;background:#131317;color:#fafafa;font:16px/1.55 system-ui,sans-serif}
+body{margin:0 auto;max-width:35rem;padding:clamp(2rem,12vh,8rem) 1.5rem;overflow-wrap:anywhere}
+header,pre,small{font:14px/1.6 ui-monospace,monospace;color:#b2b2bd}
+header{border-bottom:1px solid #37373e;padding-bottom:1.1rem;display:flex;justify-content:space-between;gap:1rem}
+strong{color:#fff}h1{font-size:clamp(1.6rem,5vw,2rem);line-height:1.2;letter-spacing:-.03em;margin:2rem 0 1rem}
+pre{white-space:pre-wrap;margin:1.25rem 0}p{color:#ceced6}button{background:#fafafa;color:#131317;border:none;border-radius:6px;padding:.9rem 1.35rem;font:600 1rem system-ui;cursor:pointer;margin-top:1rem}
+button:disabled{opacity:.65;cursor:wait}button:focus-visible{outline:3px solid white;outline-offset:4px}
+</style>
+<header><strong>Latch</strong><span id="host"></span></header>
+<main>
+<h1 id="title">Operator approval</h1>
+<small id="route"></small><pre id="details"></pre>
+<p role="status" id="status">Checking this link…</p>
+<button id="confirm" hidden></button>
+</main>
+<script>
+const el = id => document.getElementById(id);
+const ticket = location.hash.slice(1);
+window.addEventListener("hashchange", () => { if (location.hash) location.reload(); });
+history.replaceState(null, "", location.pathname);
+el("host").textContent = location.host;
+const button = el("confirm");
+async function post(data) {
+  const reply = await fetch(location.pathname, {
+    method: "POST", credentials: "omit", redirect: "error",
+    headers: {"Content-Type": "application/json", "X-Latch-Ticket": ticket},
+    body: JSON.stringify(data)
+  });
+  if (!reply.ok) throw new Error("rejected");
+  return reply.json();
+}
+function binary(value) {
+  return Uint8Array.from(atob(value.replace(/-/g,"+").replace(/_/g,"/")), x => x.charCodeAt(0));
+}
+function encode(buffer) {
+  return btoa(String.fromCharCode(...new Uint8Array(buffer))).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");
+}
+async function prepare() {
+  if (!ticket || !window.PublicKeyCredential) throw new Error("unavailable");
+  const data = await post(null);
+  const create = Boolean(data.create);
+  const publicKey = data.create || data.get;
+  publicKey.challenge = binary(publicKey.challenge);
+  if (create) publicKey.user.id = binary(publicKey.user.id);
+  for (const item of publicKey.allowCredentials || []) item.id = binary(item.id);
+  el("title").textContent = create ? "Enroll a passkey" : data.headline;
+  el("route").textContent = create ? "" : data.route;
+  el("details").textContent = create ? "" : data.details.trim();
+  el("status").textContent = create
+    ? "This Hub will require your passkey for every approval. Choose a passkey you can access from your other devices."
+    : "Check the request before approving. This approval can be used once.";
+  button.hidden = false;
+  button.textContent = create ? "Create passkey" : "Approve with passkey";
+  button.onclick = async () => {
+    button.disabled = true;
+    try {
+      const credential = await navigator.credentials[create ? "create" : "get"]({publicKey});
+      const response = {id: encode(credential.rawId)};
+      for (const key of ["clientDataJSON","attestationObject","authenticatorData","signature","userHandle"]) {
+        if (credential.response[key]) response[key] = encode(credential.response[key]);
+      }
+      await post(response);
+      button.hidden = true;
+      el("status").textContent = create ? "Passkey enrolled. You can close this page." : "Approved. You can close this page.";
+    } catch (error) {
+      button.disabled = false;
+      el("status").textContent = error.name === "NotAllowedError"
+        ? "Cancelled. You can try again while this link is valid."
+        : "Couldn’t confirm. Check the gate and request a new link from the Hub.";
+    }
+  };
+}
+prepare().catch(() => {
+  el("status").textContent = "Open a fresh link from the Hub in a browser that supports passkeys.";
+});
+</script>
+</html>

@@ -768,6 +768,7 @@ fn print_usage() {
            {app} run [--profile <name>] [--hub <alias>] [--budget <amount>] [--route <r>] -- <cmd>\n  \
            {app} mcp <list|call|serve|nanocode> [--servers <a,b>] [--profile <name>] [--compact] [--json]\n  \
            {app} login <server> [--hub <alias>] [--url <url>]\n  \
+           {app} gate --enroll | --unenroll\n  \
            {app} gate [gate-id] [--deny] [--yes] [-v] [--json]\n  \
            {app} revoke <route|lease-id>\n  \
            {app} trust [--revoke] [path]\n\n\

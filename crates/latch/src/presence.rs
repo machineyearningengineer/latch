@@ -1,0 +1,133 @@
+//! Operator enrollment lives outside SQLite. Changing a gate status alone
+//! cannot authorize an enrolled host. Proofs are checked again at consumption.
+use crate::store::{StoreError, m2::GateRow};
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
+use passkey_auth::PasskeyCredential;
+use serde::{Deserialize, Serialize};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::{
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+
+mod local;
+pub(crate) use local::{configure, sign};
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum Enrollment {
+    Mac {
+        public: Vec<u8>,
+        wrapped: Vec<u8>,
+    },
+    Hub {
+        origin: String,
+        credential: PasskeyCredential,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum Proof {
+    Mac(Vec<u8>),
+    Hub {
+        nonce: Vec<u8>,
+        issued: u64,
+        response: serde_json::Value,
+    },
+}
+
+fn directory(db: &Path) -> PathBuf {
+    let mut name = db.as_os_str().to_owned();
+    name.push(".presence");
+    name.into()
+}
+
+pub(crate) fn load(db: &Path) -> Result<Option<Enrollment>, StoreError> {
+    let dir = directory(db);
+    match fs::symlink_metadata(&dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+        Ok(meta) if !meta.is_dir() => return Err(StoreError::Presence),
+        _ => {}
+    }
+    serde_json::from_slice(&fs::read(dir.join("operator"))?)
+        .map(Some)
+        .map_err(|_| StoreError::Presence)
+}
+
+fn write(path: &Path, data: &impl Serialize) -> Result<(), StoreError> {
+    let bytes = serde_json::to_vec(data).map_err(|_| StoreError::Presence)?;
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+pub(crate) fn enroll(db: &Path, enrollment: &Enrollment) -> Result<(), StoreError> {
+    let dir = directory(db);
+    fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    write(&dir.join("operator"), enrollment)
+}
+
+pub(crate) fn challenge(gate: &GateRow, nonce: &[u8], issued: u64) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new_derive_key("Latch approval v1");
+    hash.update(&gate.id);
+    hash.update(&gate.lease_id);
+    hash.update(&gate.request_digest);
+    hash.update(&gate.expires_at_ms.to_be_bytes());
+    hash.update(&issued.to_be_bytes());
+    hash.update(nonce);
+    *hash.finalize().as_bytes()
+}
+
+fn verify(key: &Enrollment, gate: &GateRow, proof: &Proof) -> Result<(), StoreError> {
+    match (key, proof) {
+        (Enrollment::Mac { public, .. }, Proof::Mac(sig)) => {
+            UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, public)
+                .verify(&challenge(gate, &[], 0), sig)
+                .map_err(|_| StoreError::Presence)
+        }
+        (
+            Enrollment::Hub { origin, credential },
+            Proof::Hub {
+                nonce,
+                issued,
+                response,
+            },
+        ) => crate::hub::passkey::verify(
+            origin,
+            credential,
+            challenge(gate, nonce, *issued),
+            *issued,
+            response,
+        ),
+        _ => Err(StoreError::Presence),
+    }
+}
+
+fn proof_path(db: &Path, gate: &GateRow) -> PathBuf {
+    directory(db).join(uuid::Uuid::from_bytes(gate.id).to_string())
+}
+
+pub(crate) fn save(db: &Path, gate: &GateRow, proof: &Proof) -> Result<(), StoreError> {
+    let key = load(db)?.ok_or(StoreError::Presence)?;
+    verify(&key, gate, proof)?;
+    write(&proof_path(db, gate), proof)
+}
+
+pub(crate) fn check(db: Option<&Path>, gate: &GateRow, consume: bool) -> Result<(), StoreError> {
+    let Some(db) = db else { return Ok(()) };
+    let Some(key) = load(db)? else { return Ok(()) };
+    let path = proof_path(db, gate);
+    let bytes = fs::read(&path).map_err(|_| StoreError::Presence)?;
+    let proof = serde_json::from_slice(&bytes).map_err(|_| StoreError::Presence)?;
+    verify(&key, gate, &proof)?;
+    if consume {
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}

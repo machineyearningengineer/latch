@@ -195,3 +195,31 @@ Pass `--state-dir /var/lib/latch` (or export `LATCH_HUB_DIR=/var/lib/latch`) whe
 | Encrypted backup & restore | `latch hub backup --out hub.bak --passphrase-env BACKUP_PASS` / `latch hub restore --in hub.bak --state-dir /var/lib/latch --passphrase-env BACKUP_PASS` |
 
 Roles follow strict non-cascading revocation for humans (`owner` / `admin` / `member`) and automatic cascade for owned bots: revoking a human cuts their leases and every `[[bots]]` principal with `owner = "<subject>"`, while leaving other team members they invited untouched. The last `owner` cannot be removed.
+
+## Operator approvals
+
+Enrollment is optional. Leave a headless host unenrolled to keep the existing approval flow. Denials never require a signature. Upgrade the CLI and restart the daemon, Hub and any older standalone runs before enrolling. An older process cannot enforce this check.
+
+### On this Mac
+
+Run `latch gate --enroll` once on a Mac with a Secure Enclave and the Xcode Command Line Tools. The CLI runs a bundled Swift program through the system Swift driver. macOS requests Touch ID or another system-approved user presence check. The signing key stays on that device.
+
+Review a request with `latch gate <gate-id> -v`. Even `--yes` requires the system prompt. Use `latch gate --unenroll` to remove the key after confirming with macOS. Local backups do not transfer device enrollment. Enroll again on a replacement Mac.
+
+### On a Hub
+
+Set `hub.public_url` to the exact HTTPS origin, including a non-default port. Use a DNS name and a certificate trusted by your browser. Keep the Hub on a dedicated origin. Grant access to the operator socket only to trusted administrators.
+
+1. On the Hub host, run `latch hub gate --enroll-passkey`. Open the private link on the device where you want to create a passkey. Anyone with this first link can enroll, so keep it out of logs and chats.
+2. Run `latch hub gate` to list waiting requests. Run `latch hub gate <gate-id> --passkey` and open the new link on a device with access to the passkey.
+3. Check the host, action, arguments and digest before tapping **Approve with passkey**. To decline, run `latch hub gate <gate-id> --deny` instead.
+
+Links expire after three minutes or on Hub restart. A submitted assertion uses up the link even when rejected. Request a new link if needed. Each Hub supports one enrolled credential. Choose a synced passkey for use across devices. The Hub pins its origin and refuses a second enrollment. Encrypted Hub backups include the public credential. Restore to the same origin with a current Hub binary. Pending proofs are excluded, so retry interrupted requests.
+
+[Desktop approval](approvals/after.png) and [phone layout](approvals/mobile.png)
+
+### What the check protects
+
+The signed challenge includes the gate ID, lease ID, request digest and expiry. The Hub adds a fresh nonce and issuance time. Latch checks the proof before recording approval and again inside the transaction that consumes it. A change to the approval status in SQLite alone cannot authorize a request.
+
+Protect the private `state.db.presence` directory beside the database. Removing the directory makes a host appear unenrolled. An attacker with full access to the operator account can replace files or the executable. Run untrusted agents under a separate account or sandbox. If the only Hub passkey is lost, stop the Hub, secure its state and back it up, retire outstanding leases and pending approvals, then have a trusted host administrator move the enrollment directory aside and re-enroll before allowing traffic.

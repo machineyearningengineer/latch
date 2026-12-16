@@ -19,6 +19,8 @@ pub const LOCAL_OWNER_SUBJECT: &str = "local-owner";
 /// Errors returned by the SQLite store.
 #[derive(Debug, Error)]
 pub enum StoreError {
+    #[error("gate requires valid operator presence for this request (Hub operators use --passkey)")]
+    Presence,
     #[error("delegated lease identity conflicts with stored lineage")]
     LeaseConflict,
     #[error("delegated lease limit reached for this root")]
@@ -146,6 +148,7 @@ pub struct NewEvent<'a> {
 
 /// Handle to the local `STRICT` SQLite database.
 pub struct Store {
+    path: Option<std::path::PathBuf>,
     conn: Connection,
 }
 
@@ -178,14 +181,17 @@ impl Store {
         }
 
         schema::initialize_file(&conn, Some(path), daemon_start)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            path: Some(path.canonicalize()?),
+        })
     }
 
     /// Opens an ephemeral in-memory database (used in tests and ephemeral CI runs).
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
         schema::initialize(&conn)?;
-        Ok(Self { conn })
+        Ok(Self { conn, path: None })
     }
 
     /// Runs an online SQLite backup into `dest_path` (safe under concurrent WAL readers/writers).

@@ -17,6 +17,7 @@ pub mod local_clone;
 pub mod mcp_serve;
 pub mod peer_transfer;
 pub mod pipe;
+mod presence;
 pub mod presets;
 pub mod process;
 pub mod run;

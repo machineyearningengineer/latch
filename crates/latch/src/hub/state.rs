@@ -51,6 +51,9 @@ pub enum HubCtlRequest {
         target: String,
     },
     ListGates,
+    Passkey {
+        gate_id: Option<String>,
+    },
     DecideGate {
         gate_id: String,
         approve: bool,
@@ -147,6 +150,7 @@ pub struct HubState {
     pub revocation_bus: broadcast::Sender<RevocationNotice>,
     pub budgets: BudgetManager,
     pub gates: GateBroker,
+    pub(super) ceremonies: super::passkey::Sessions,
     pub refresh: RefreshCoordinator,
     pub presets: PresetRegistry,
     pub client: crate::upstream::AuthorizedHttpClient,
@@ -220,6 +224,7 @@ impl HubState {
             revocation_bus,
             budgets,
             gates,
+            ceremonies: Default::default(),
             refresh,
             presets,
             client,

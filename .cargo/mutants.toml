@@ -1,2 +1,10 @@
-# Kani harnesses only compile under `cargo kani`; mutating them tests nothing.
-exclude_re = ["kani_proofs"]
+exclude_re = [
+    # Kani harnesses only compile under cargo kani.
+    "kani_proofs",
+    # Disjoint high and low nibbles cannot set a bit in common.
+    'replace \| with \^ in decode_hex_pair',
+    # For equal amounts choosing either operand returns exactly the same value.
+    'replace < with <= in min_budget_opt',
+    # At length two the trimmed fraction is identical to its first two bytes.
+    'replace < with <= in format_money_micros',
+]

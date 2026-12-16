@@ -37,6 +37,9 @@ replace_once(
     r'^  "version": "[^"]+",$',
     f'  "version": "{version}",',
 )
+preview = version + "-preview.1"
+replace_once("npm/kernel/package.json", r'^  "version": "[^"]+",$', f'  "version": "{preview}",')
+replace_once("npm/kernel/README.md", r'latch-kernel-[0-9][^/)]*\.tgz', f'latch-kernel-{preview}.tgz')
 PY
 
 cargo check --workspace --quiet

@@ -146,11 +146,7 @@ pub fn parse_money_micros(raw: &str) -> Result<MoneyAmount, MoneyError> {
     if whole_str.is_empty() && frac_str.is_empty() {
         return Err(MoneyError::InvalidDecimal(raw.to_owned()));
     }
-    if !whole_str.bytes().all(|b| b.is_ascii_digit())
-        || !frac_str.bytes().all(|b| b.is_ascii_digit())
-    {
-        return Err(MoneyError::InvalidDecimal(raw.to_owned()));
-    }
+    // The numeric prefix was already restricted to ASCII digits and one dot.
     if frac_str.len() > 6 {
         return Err(MoneyError::TooManyFractionalDigits);
     }

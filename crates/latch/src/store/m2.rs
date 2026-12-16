@@ -253,7 +253,8 @@ impl Store {
         } else {
             GateStatus::Denied as i64
         };
-        let affected = self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        let affected = tx.execute(
             queries::DECIDE_GATE,
             params![
                 gate_id.as_slice(),
@@ -262,6 +263,11 @@ impl Store {
                 now_ms
             ],
         )?;
+        if affected == 1 && approved {
+            let gate = self.get_gate_by_id(gate_id)?.ok_or(StoreError::Presence)?;
+            crate::presence::check(self.path.as_deref(), &gate, false)?;
+        }
+        tx.commit()?;
         Ok(affected == 1)
     }
 
@@ -274,15 +280,20 @@ impl Store {
         request_digest: [u8; 32],
         now_ms: i64,
     ) -> Result<Option<[u8; 16]>, StoreError> {
-        let affected = self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        let affected = tx.execute(
             queries::CONSUME_APPROVED_GATE,
             params![lease_id.as_slice(), request_digest.as_slice(), now_ms],
         )?;
         if affected != 1 {
             return Ok(None);
         }
-        let row = self.get_gate_by_lease_digest(lease_id, request_digest)?;
-        Ok(row.map(|g| g.id))
+        let row = self
+            .get_gate_by_lease_digest(lease_id, request_digest)?
+            .ok_or(StoreError::Presence)?;
+        crate::presence::check(self.path.as_deref(), &row, true)?;
+        tx.commit()?;
+        Ok(Some(row.id))
     }
 
     /// Reads the trusted TOFU digest for `canonical_repo_path`.

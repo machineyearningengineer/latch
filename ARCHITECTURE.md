@@ -42,7 +42,7 @@ flowchart LR
   H --> U2
 ```
 
-- **Honest threat model:** Defends against prompt-injected agents, `.env`/log/transcript secret leaks, cross-origin browser CSRF/DNS rebinding, untrusted cloned repos, concurrent OAuth refresh races, and runaway `$` spend. Does **not** defend against root or an unsandboxed same-user debugger (`ptrace`). Gate approvals are refused from the gated agent's own process tree; a same-user process outside that tree is trusted as the operator, so a deliberately hostile same-user agent needs OS-level isolation (a separate user or sandbox). App-internal strings (`DATABASE_URL`, `SESSION_SECRET`) stay outside `latch`'s scope.
+- **Honest threat model:** Defends against prompt-injected agents, `.env`/log/transcript secret leaks, cross-origin browser CSRF/DNS rebinding, untrusted cloned repos, concurrent OAuth refresh races, and runaway `$` spend. Does **not** defend against root or an unsandboxed same-user debugger (`ptrace`). Gate approvals are refused from the gated agent's own process tree; unenrolled hosts trust same-user processes outside that tree. [Enrolled hosts](docs/HUB.md#operator-approvals) also verify the signature over the gate and request at decision and consumption. Protect the enrollment directory separately from SQLite. A deliberately hostile same-user agent needs OS-level isolation (a separate user or sandbox). App-internal strings (`DATABASE_URL`, `SESSION_SECRET`) stay outside `latch`'s scope.
 
 ## 2. Request Lifecycle & Policy Verdicts
 
