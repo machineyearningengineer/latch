@@ -183,6 +183,9 @@ pub struct RouteConfig {
     /// Exact operation names exempt from the named tool's explicit gate only.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ungated_operations: BTreeMap<String, BTreeSet<String>>,
+    /// Gated dispatcher tools whose bare `{}` call only lists their operations, so it skips the gate.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub ungated_listing: BTreeSet<String>,
     /// Caps on those ungated calls per tool; past a cap, calls wait at the gate again.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ungated_limits: BTreeMap<String, CallCap>,
@@ -272,8 +275,13 @@ impl RouteConfig {
         self.compile_policy(route_key, self.ungated(tool, arguments).then_some(tool))
     }
 
-    /// Whether this exact call is one of the tool's ungated operations.
+    /// Whether this exact call is one of the tool's ungated operations, or its opted-in `{}` listing.
     pub(crate) fn ungated(&self, tool: &str, arguments: &serde_json::Value) -> bool {
+        if self.ungated_listing.contains(tool)
+            && arguments.as_object().is_some_and(serde_json::Map::is_empty)
+        {
+            return true;
+        }
         self.ungated_operations.get(tool).is_some_and(|allowed| {
             let Some(args) = arguments.as_object() else {
                 return false;
@@ -493,6 +501,49 @@ mod tests {
             annotations.destructive_hint = Some(true);
         }
         assert_eq!(allowed.evaluate(&target, &ctx).verdict, Verdict::Gate);
+        Ok(())
+    }
+
+    #[test]
+    fn listing_exception_is_opt_in_and_exactly_empty() -> Result<(), Box<dyn std::error::Error>> {
+        let cfg: RouteConfig = toml::from_str(
+            r#"
+            kind = "stdio"
+            gate_tools = ["exa", "mail"]
+            ungated_listing = ["exa"]
+        "#,
+        )?;
+        let route = RouteKey::parse("test")?;
+        let ctx = EvalContext {
+            satisfied_needs: BTreeSet::new(),
+        };
+        let verdict =
+            |tool: &str, args: serde_json::Value| -> Result<Verdict, Box<dyn std::error::Error>> {
+                let target = RequestTarget::McpTool {
+                    route: route.clone(),
+                    tool: ToolName::parse(tool)?,
+                    annotations: ToolAnnotations::default(),
+                };
+                Ok(cfg
+                    .policy_for_call(&route, tool, &args)
+                    .evaluate(&target, &ctx)
+                    .verdict)
+            };
+        assert_eq!(verdict("exa", json!({}))?, Verdict::Allow);
+        assert_eq!(
+            verdict("mail", json!({}))?,
+            Verdict::Gate,
+            "listing is per tool"
+        );
+        for args in [
+            json!({"input":{}}),
+            json!({"operation":""}),
+            json!({"operation":"custom.search"}),
+            json!(null),
+            json!([]),
+        ] {
+            assert_eq!(verdict("exa", args)?, Verdict::Gate);
+        }
         Ok(())
     }
 }

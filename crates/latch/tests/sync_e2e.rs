@@ -93,6 +93,7 @@ fn seed_local_oauth_route(
         blocked_tools: Vec::new(),
         gate_tools: Vec::new(),
         ungated_operations: std::collections::BTreeMap::new(),
+        ungated_listing: std::collections::BTreeSet::new(),
         ungated_limits: std::collections::BTreeMap::new(),
         allow_destructive: false,
         require_env: Vec::new(),
