@@ -270,6 +270,7 @@ async fn handle_hub_ctl_conn(stream: UnixStream, state: Arc<HubState>) {
             Ok(msg) => HubCtlResponse::Ok { message: msg },
             Err(e) => HubCtlResponse::Error { message: e },
         },
+        Ok(HubCtlRequest::Passkey { gate_id }) => super::passkey::start(&state, gate_id),
         Ok(HubCtlRequest::ListGates) => state.list_pending_gates_ctl(),
         Ok(HubCtlRequest::DecideGate { gate_id, approve }) => {
             state.decide_gate_ctl(&gate_id, approve)
@@ -347,6 +348,7 @@ async fn handle_hub_http(
         r
     } else {
         match (method, path.as_str()) {
+            (_, "/v1/passkey") => super::passkey::serve(req, &state).await,
             (Method::GET, "/v1/health") => {
                 let cfg = state.current_config();
                 let routes: Vec<&str> = cfg.routes.iter().map(|r| r.key.as_str()).collect();

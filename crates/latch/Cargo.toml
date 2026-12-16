@@ -39,6 +39,7 @@ hyper-util.workspace = true
 latch-disclaim = { version = "0.2.0", path = "../latch-disclaim" }
 latch-kernel = { version = "0.2.0", path = "../latch-kernel" }
 mlua.workspace = true
+passkey-auth = "0.3.2"
 rcgen.workspace = true
 reqwest.workspace = true
 rlimit.workspace = true
@@ -58,6 +59,7 @@ uuid.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+tempfile = "3"
 
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/v{ version }/latch-{ target }.tar.gz"

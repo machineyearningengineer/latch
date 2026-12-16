@@ -105,6 +105,25 @@ pub async fn cmd_hub_gate(args: &[String]) -> ExitCode {
     let verbose = args.iter().any(|a| a == "-v" || a == "--verbose");
 
     let gate_id = first_positional_arg(args);
+    let enroll = args.iter().any(|a| a == "--enroll-passkey");
+    let passkey = args.iter().any(|a| a == "--passkey");
+    if enroll || passkey {
+        if deny || assume_yes || enroll == passkey || passkey != gate_id.is_some() {
+            eprintln!("usage: latch hub gate --enroll-passkey | <gate-id> --passkey");
+            return ExitCode::from(2);
+        }
+        return match send_hub_ctl(&ctl_sock, &HubCtlRequest::Passkey { gate_id }).await {
+            Ok(HubCtlResponse::Ok { message }) => {
+                println!("{message}");
+                ExitCode::SUCCESS
+            }
+            Ok(HubCtlResponse::Error { message }) | Err(message) => {
+                eprintln!("error: {message}");
+                ExitCode::FAILURE
+            }
+            _ => ExitCode::FAILURE,
+        };
+    }
     if let Some(id) = gate_id {
         let approve = if deny {
             false
