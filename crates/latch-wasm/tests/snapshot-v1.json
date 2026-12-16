@@ -1,0 +1,5 @@
+{
+  "payload": "{\"expiresAtMs\":4102444800000,\"policy\":{\"layers\":[{\"rules\":[{\"route\":\"github\",\"tool\":\"inspect\",\"verdict\":\"allow\"}]}]}}",
+  "signature": "cNKWqYENY_gexXVR1fDOrCN5VWpOxH192Hf-xJaMhEuOBK7EGoUipx-pjj8IBbat7PXNQ7uHuNptLUX8874PBA",
+  "publicKey": "zn86xvOVXAJLQaDFcWvDX_SjHXWnR0fPoGsBNItRf6Q"
+}

@@ -19,6 +19,8 @@
   <img src="./assets/demo.gif" alt="Animated terminal demo of latch run, latch gate, and latch revoke" width="100%" />
 </p>
 
+Try the [policy playground](https://machineyearningengineer.github.io/latch/) or the [Wasm SDK](./npm/kernel/README.md) to preview tool permissions and estimated costs locally. Only the host can authorize a call and reserve funds.
+
 ## Get started
 
 Paste this into any coding agent (Claude Code, Codex, Cursor, Gemini, or OpenCode):

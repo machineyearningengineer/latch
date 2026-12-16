@@ -17,10 +17,10 @@ version = cli["version"]
 tag = sys.argv[1]
 if tag and tag != "v" + version:
     raise SystemExit(f"tag {tag} does not match latch-cli {version}")
-for name in ("latch-disclaim", "latch-kernel"):
-    dep = next(d for d in cli["dependencies"] if d["name"] == name)
+for consumer, name in (("latch-cli", "latch-disclaim"), ("latch-cli", "latch-kernel"), ("latch-wasm", "latch-kernel")):
+    dep = next(d for d in packages[consumer]["dependencies"] if d["name"] == name)
     if packages[name]["version"] != version or dep["req"] != "^" + version:
-        raise SystemExit(f"{name} and its latch-cli dependency must match {version}")
+        raise SystemExit(f"{name} and its {consumer} dependency must match {version}")
 if json.loads(Path("npm/latch/package.json").read_text())["version"] != version:
     raise SystemExit(f"npm wrapper must match {version}")
 if tag and f"## [{version}] - " not in Path("CHANGELOG.md").read_text():

@@ -26,9 +26,9 @@ def replace_once(path, pattern, repl):
     p.write_text(new_text)
 
 replace_once("Cargo.toml", r'^version = "[^"]+"$', f'version = "{version}"')
-for crate in ("latch-disclaim", "latch-kernel"):
+for consumer, crate in (("latch", "latch-disclaim"), ("latch", "latch-kernel"), ("latch-wasm", "latch-kernel")):
     replace_once(
-        "crates/latch/Cargo.toml",
+        f"crates/{consumer}/Cargo.toml",
         rf'^{crate} = \{{ version = "[^"]+", path = "\.\./{crate}" \}}$',
         f'{crate} = {{ version = "{version}", path = "../{crate}" }}',
     )
