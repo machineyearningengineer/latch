@@ -273,7 +273,7 @@ pub async fn fetch_routes_via_daemon_or_local(
     res
 }
 
-async fn fetch_tools_via_daemon_or_local(
+pub(crate) async fn fetch_tools_via_daemon_or_local(
     paths: &StatePaths,
     route: &str,
     refresh: bool,

@@ -774,7 +774,7 @@ fn print_usage() {
          Clone & Inspect:\n  \
            {app} backup <file> [--move-oauth] | restore <file> [--replace]\n  \
            {app} send [--move-oauth] | receive <code>@<host:port> [--replace]\n  \
-           {app} spend [--by agent] [--tree | --pending | --settle <operation> <amount>] [--json]\n  {app} doctor [--hubs] | top [--json] | log <route> [--limit N] [--stderr] | import mcporter\n\n\
+           {app} spend [--by agent] [--tree | --pending | --settle <operation> <amount>] [--json]\n  {app} doctor [--hubs] [--tools] | top [--json] | log <route> [--limit N] [--stderr] | import mcporter\n\n\
          Remote Hub:\n  \
            {app} up <code>@<host> | --oidc --hub <url> | --grant-stdin | --grant-file <path>\n  \
            {app} pull <alias> | push <alias> [routes...] [--dry-run] [--keep-oauth]\n  \
