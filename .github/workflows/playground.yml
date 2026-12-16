@@ -1,0 +1,37 @@
+name: Deploy Latch playground
+on:
+  push:
+    branches: [gh-pages]
+permissions:
+  contents: read
+concurrency:
+  group: playground-pages
+  cancel-in-progress: false
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify the playground and SDK
+        run: |
+          mkdir public
+          cp index.html latch-kernel-*.tgz SHA256SUMS.txt public/
+          cd public
+          sha256sum --check SHA256SUMS.txt
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: public
+  deploy:
+    needs: upload
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
