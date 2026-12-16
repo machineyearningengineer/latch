@@ -1,3 +1,4 @@
-5bccace5db8277ec099ecfe184b641dc357678ed6e160f3f5736cef4ab77581d  index.html
+8e8dcc677ed9cf6d123773ec884958d003ae829ec448da27264749e92fb544c0  index.html
 dde5b15d2eaca679429937934ed5ac958fb3974a39f088edba176779e0986dc1  latch-kernel-0.2.0-preview.1.tgz
 6abea2daf1eafeefaf927780ed3d69156084220be8e36d5fe4ca45a060cf4968  machineyearningengineer-latch-kernel-0.2.0-preview.1.tgz
+adf86304959afd8810f37deb1e4e94ff0f7edf830fb8338841c559513290eebf  machineyearningengineer-latch-kernel-0.2.1-preview.1.tgz
