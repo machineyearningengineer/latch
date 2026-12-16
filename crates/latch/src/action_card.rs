@@ -159,6 +159,7 @@ impl ActionCard {
             arguments: None,
             arguments_clipped: false,
         }
+        .escaped()
     }
 
     /// Builds a 4-slot [`ActionCard`] for a gated MCP tool call, honoring route/preset
@@ -246,6 +247,25 @@ impl ActionCard {
             arguments: fits.then(|| input.arguments.clone()),
             arguments_clipped: !fits,
         }
+        .escaped()
+    }
+
+    /// Escapes control and bidi characters in every printed string: card text carries values
+    /// the agent chose, which must not move the cursor, recolor, or fake extra card lines.
+    fn escaped(mut self) -> Self {
+        let lines = |s: &str| {
+            s.split('\n')
+                .map(escape_controls)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        self.headline = escape_controls(&self.headline);
+        self.action_verb = escape_controls(&self.action_verb);
+        for (k, v) in &mut self.fields {
+            (*k, *v) = (escape_controls(k), escape_controls(v));
+        }
+        self.raw_detail = self.raw_detail.as_deref().map(lines);
+        self
     }
 
     /// Serializes this card for persistence in `gates.display_summary`.
@@ -262,7 +282,7 @@ impl ActionCard {
             && let Ok(card) = serde_json::from_str::<Self>(raw)
             && !card.headline.trim().is_empty()
         {
-            return card;
+            return card.escaped();
         }
         let trimmed = raw.trim();
         let destructive = looks_destructive_name(trimmed);
@@ -279,6 +299,7 @@ impl ActionCard {
             arguments: None,
             arguments_clipped: false,
         }
+        .escaped()
     }
 
     /// Renders the `latch`-native interactive gate prompt: open `┌` / `└` corner ticks
@@ -362,29 +383,36 @@ impl ActionCard {
         out
     }
 
-    /// Renders progressive-disclosure details (canonical digest + raw request payload) on `[d]`.
+    /// Renders progressive-disclosure details on `[d]` / `-v`: the canonical digest
+    /// and the request itself. MCP calls show their complete stored arguments, the
+    /// exact values the upstream receives, rather than the clipped preview.
     #[must_use]
     pub fn render_details(&self, request_digest: &[u8; 32], color: bool) -> String {
         let mut hex = String::with_capacity(64);
         for b in request_digest {
             hex.push_str(&format!("{b:02x}"));
         }
-        let mut out = String::new();
-        if color {
-            out.push_str(&format!(
-                "\x1b[38;2;113;113;122m  Digest    \x1b[38;2;161;161;170m{hex}\x1b[0m\n"
-            ));
-            if let Some(raw) = &self.raw_detail {
-                for line in raw.lines() {
-                    out.push_str(&format!("\x1b[38;2;113;113;122m  {line}\x1b[0m\n"));
-                }
-            }
+        let mut out = if color {
+            format!("\x1b[38;2;113;113;122m  Digest    \x1b[38;2;161;161;170m{hex}\x1b[0m\n")
         } else {
-            out.push_str(&format!("  Digest    {hex}\n"));
-            if let Some(raw) = &self.raw_detail {
-                for line in raw.lines() {
-                    out.push_str(&format!("  {line}\n"));
-                }
+            format!("  Digest    {hex}\n")
+        };
+        let raw = self.raw_detail.clone().unwrap_or_default();
+        // `from_mcp_tool` puts the `tool:` line first; the full arguments replace the preview.
+        let text = match &self.arguments {
+            Some(args) => format!(
+                "{}\nargs: {}",
+                raw.lines().next().unwrap_or_default(),
+                serde_json::to_string_pretty(args).unwrap_or_default()
+            ),
+            None if self.arguments_clipped => format!("{raw}\nargs over 64 KiB: preview only"),
+            None => raw,
+        };
+        for line in text.lines().map(escape_controls) {
+            if color {
+                out.push_str(&format!("\x1b[38;2;113;113;122m  {line}\x1b[0m\n"));
+            } else {
+                out.push_str(&format!("  {line}\n"));
             }
         }
         out
@@ -581,6 +609,19 @@ fn default_mcp_affects(route: &str, destructive: bool) -> String {
     } else {
         format!("Calls external tool on {route}")
     }
+}
+
+/// Escapes C0/C1 control characters and bidi overrides as `\u{..}` / `\n` text.
+fn escape_controls(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+                c.escape_default().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
 }
 
 fn truncate_str(s: &str, max: usize) -> String {

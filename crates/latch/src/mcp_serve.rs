@@ -1,4 +1,4 @@
-//! Aggregated stdio MCP server (`latch mcp serve [--compact] [--servers a,b,c]`) with `2026-07-28` extensions.
+//! Aggregated stdio MCP server (`latch mcp serve [--compact] [--servers a,b,c]`).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -13,7 +13,7 @@ use crate::custody::crypto::load_or_create_master_key;
 use crate::daemon::ipc::{DataRequest, DataResponse, is_daemon_alive, send_data};
 use crate::pipe::mcp::McpRouter;
 use crate::pipe::mcp::extensions::{McpExtensions, load_lease_filtered_skills};
-use crate::pipe::mcp::protocol::DEFAULT_INIT_PROTOCOL_VERSION;
+use crate::pipe::mcp::protocol::{DEFAULT_INIT_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS};
 use crate::store::Store;
 use crate::trust::{RepoManifest, compose_narrowing_scopes, verify_repo_if_present};
 
@@ -106,6 +106,7 @@ pub async fn run_mcp_stdio_server(
                 let requested_ver = params
                     .get("protocolVersion")
                     .and_then(Value::as_str)
+                    .filter(|v| SUPPORTED_PROTOCOL_VERSIONS.contains(v))
                     .unwrap_or(DEFAULT_INIT_PROTOCOL_VERSION);
                 json!({
                     "jsonrpc": "2.0",
@@ -205,30 +206,6 @@ pub async fn run_mcp_stdio_server(
                     .map(str::to_owned);
                 let sub = ext_ref.subscribe(topic, route).await;
                 json!({ "jsonrpc": "2.0", "id": id, "result": sub })
-            }
-            "tasks/list" => {
-                let tasks = ext_ref.list_tasks().await;
-                json!({ "jsonrpc": "2.0", "id": id, "result": { "tasks": tasks } })
-            }
-            "tasks/get" => {
-                let tid = params
-                    .get("taskId")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                match ext_ref.get_task(tid).await {
-                    Some(task) => json!({ "jsonrpc": "2.0", "id": id, "result": task }),
-                    None => rpc_error(&id, -32602, &format!("task '{tid}' not found")),
-                }
-            }
-            "tasks/cancel" => {
-                let tid = params
-                    .get("taskId")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                match ext_ref.cancel_task(tid).await {
-                    Some(task) => json!({ "jsonrpc": "2.0", "id": id, "result": task }),
-                    None => rpc_error(&id, -32602, &format!("task '{tid}' not found")),
-                }
             }
             "skills/list" => {
                 let mut skills = match &local_router {

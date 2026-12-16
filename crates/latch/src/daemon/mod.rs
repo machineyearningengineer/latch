@@ -44,6 +44,7 @@ pub async fn run_daemon(paths: StatePaths) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
     }
     let http_state = HttpProxyState::new(paths.clone(), master_key.clone())?;
+    http_state.gates.note_server(std::process::id());
     let router = McpRouter::new_with_gates(paths.clone(), master_key, http_state.gates.clone())
         .map_err(|e| e.to_string())?;
 
