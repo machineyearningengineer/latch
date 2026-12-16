@@ -322,6 +322,7 @@ async fn handle_ctl_conn(
     http_addr: Option<String>,
     shutdown_tx: watch::Sender<bool>,
 ) {
+    let peer = peer_pid(&stream);
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     let Ok(n) = reader.read_line(&mut line).await else {
@@ -386,6 +387,9 @@ async fn handle_ctl_conn(
             repo_scope,
             repo_budget_micros,
         }) => {
+            if let Some(pid) = peer {
+                http_state.gates.note_lease_runner(pid);
+            }
             let parsed_routes: Result<Vec<RouteKey>, String> = routes
                 .iter()
                 .map(|r| RouteKey::parse(r).map_err(|e| format!("invalid route '{r}': {e}")))
@@ -426,7 +430,13 @@ async fn handle_ctl_conn(
             }
         }
         Ok(CtlRequest::DecideGate { gate_id, approve }) => match parse_gate_id(&gate_id) {
-            Ok(id) => match http_state.gates.decide(id, approve, http_state.owner_id) {
+            Ok(id) => match (if approve {
+                http_state.gates.ensure_operator(peer)
+            } else {
+                Ok(())
+            })
+            .and_then(|()| http_state.gates.decide(id, approve, http_state.owner_id))
+            {
                 Ok(true) => CtlResponse::Ok {
                     message: format!(
                         "{} gate {gate_id}",
@@ -466,6 +476,11 @@ async fn handle_ctl_conn(
     let _ = write_json_line(reader.into_inner(), &resp).await;
 }
 
+fn peer_pid(stream: &UnixStream) -> Option<u32> {
+    let pid = stream.peer_cred().ok()?.pid()?;
+    u32::try_from(pid).ok()
+}
+
 async fn handle_data_conn(
     stream: UnixStream,
     router: Arc<McpRouter>,
@@ -473,6 +488,7 @@ async fn handle_data_conn(
     db_path: PathBuf,
     http_addr: Option<String>,
 ) {
+    let peer = peer_pid(&stream);
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     let Ok(n) = reader.read_line(&mut line).await else {
@@ -482,7 +498,13 @@ async fn handle_data_conn(
         return;
     }
 
-    let resp = match serde_json::from_str::<DataRequest>(line.trim()) {
+    let request = serde_json::from_str::<DataRequest>(line.trim());
+    if let (Ok(DataRequest::CallTool { .. } | DataRequest::EvalLuau { .. }), Some(pid)) =
+        (&request, peer)
+    {
+        http_state.gates.note_tool_caller(pid);
+    }
+    let resp = match request {
         Ok(DataRequest::Ping) => DataResponse::Pong {
             pid: std::process::id(),
             version: Some(crate::compat::current_version().to_owned()),

@@ -605,7 +605,10 @@ pub async fn cmd_approve(args: &[String]) -> ExitCode {
         );
     }
 
-    if !deny && !skip_prompt {
+    // The daemon checks who approves. Without it, a write to the store cannot tell the operator
+    // from the gated agent, so an approval needs the interactive prompt.
+    let daemon = is_daemon_alive(&paths.data_sock).await;
+    if !deny && (!skip_prompt || !daemon) {
         let presence = LocalUserPresence;
         match presence.verify_action_card(&card, Some(&gate.request_digest)) {
             Ok(()) => {}
@@ -619,7 +622,7 @@ pub async fn cmd_approve(args: &[String]) -> ExitCode {
         }
     }
 
-    if is_daemon_alive(&paths.data_sock).await {
+    if daemon {
         return match send_ctl(
             &paths.ctl_sock,
             &CtlRequest::DecideGate {
