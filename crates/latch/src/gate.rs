@@ -1,8 +1,9 @@
 //! Cross-platform `UserPresence` trait and digest-bound single-use `GateBroker`.
 
+use std::collections::BTreeSet;
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use latch_kernel::{ApprovalProof, LeaseId};
@@ -11,6 +12,7 @@ use tokio::sync::Notify;
 
 use crate::action_card::{ActionCard, stderr_supports_color};
 use crate::custody::oauth::now_unix_ms;
+use crate::process::{descends_from, parent_pid};
 use crate::store::m2::GateStatus;
 use crate::store::{Store, StoreError};
 
@@ -22,7 +24,7 @@ pub const GATE_WAIT: Duration = Duration::from_secs(600);
 /// Errors produced during operator presence verification or gate approval.
 #[derive(Debug, Error)]
 pub enum GateError {
-    #[error("operator approval refused in non-interactive CI environment")]
+    #[error("operator approval needs an interactive terminal")]
     CiNonInteractive,
     #[error("operator declined approval")]
     Declined,
@@ -30,6 +32,10 @@ pub enum GateError {
     TimedOut,
     #[error("gate not found or already decided")]
     NotFound,
+    #[error(
+        "approval refused: it must come from the operator, not from a process running under a gated agent"
+    )]
+    NotOperator,
     #[error("store error: {0}")]
     Store(#[from] StoreError),
     #[error("io error: {0}")]
@@ -109,6 +115,16 @@ impl LocalUserPresence {
 pub struct GateBroker {
     db_path: PathBuf,
     notify: Arc<Notify>,
+    requesters: Arc<Mutex<Requesters>>,
+}
+
+/// Processes that asked the daemon for gated access. A gated agent runs beneath them.
+#[derive(Default)]
+struct Requesters {
+    /// `latch run` processes that minted a lease; the agent is their child.
+    lease_runners: BTreeSet<u32>,
+    /// Processes that called a tool on `data.sock` (`latch mcp serve`); the agent is their parent.
+    tool_callers: BTreeSet<u32>,
 }
 
 impl GateBroker {
@@ -117,7 +133,56 @@ impl GateBroker {
         Self {
             db_path,
             notify: Arc::new(Notify::new()),
+            requesters: Arc::default(),
         }
+    }
+
+    /// Records the process that minted a lease, so its agent cannot approve its own gates.
+    pub fn note_lease_runner(&self, pid: u32) {
+        self.lock_requesters().lease_runners.insert(pid);
+    }
+
+    /// Records the process that called a tool, so the agent that started it cannot approve.
+    pub fn note_tool_caller(&self, pid: u32) {
+        self.lock_requesters().tool_callers.insert(pid);
+    }
+
+    /// Accepts an approval only from a peer that is identified and does not run beneath a
+    /// gated agent. The agent shares the operator's OS user, so its environment proves nothing.
+    pub fn ensure_operator(&self, decider: Option<u32>) -> Result<(), GateError> {
+        let roots = self.gated_roots();
+        match decider.and_then(|pid| descends_from(pid, &roots)) {
+            Some(false) => Ok(()),
+            _ => Err(GateError::NotOperator),
+        }
+    }
+
+    /// Processes beneath which a gated agent may run, forgetting requesters that have exited.
+    fn gated_roots(&self) -> BTreeSet<u32> {
+        let mut requesters = self.lock_requesters();
+        requesters
+            .lease_runners
+            .retain(|&pid| parent_pid(pid).is_some());
+        let mut roots = requesters.lease_runners.clone();
+        requesters
+            .tool_callers
+            .retain(|&pid| match parent_pid(pid) {
+                Some(parent) => {
+                    // An orphaned caller's parent is init; that marks no agent.
+                    if parent > 1 {
+                        roots.insert(parent);
+                    }
+                    true
+                }
+                None => false,
+            });
+        roots
+    }
+
+    fn lock_requesters(&self) -> std::sync::MutexGuard<'_, Requesters> {
+        self.requesters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Registers a pending gate (or reuses an existing one for `(lease_id, request_digest)`),
@@ -207,4 +272,91 @@ pub fn parse_gate_id(raw: &str) -> Result<[u8; 16], GateError> {
 #[must_use]
 pub fn format_gate_id(id: [u8; 16]) -> String {
     uuid::Uuid::from_bytes(id).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    use super::*;
+
+    /// A shell standing in for a gated agent, with two child processes it started.
+    struct Agent {
+        shell: std::process::Child,
+        children: [u32; 2],
+    }
+
+    impl Agent {
+        fn spawn() -> Self {
+            let mut shell = Command::new("/bin/sh")
+                .args(["-c", "sleep 30 & echo $!; sleep 30 & echo $!; wait"])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut lines = BufReader::new(shell.stdout.take().unwrap()).lines();
+            let mut next = || lines.next().unwrap().unwrap().trim().parse().unwrap();
+            let children = [next(), next()];
+            Self { shell, children }
+        }
+
+        fn shell(&self) -> u32 {
+            self.shell.id()
+        }
+    }
+
+    impl Drop for Agent {
+        fn drop(&mut self) {
+            let _ = self.shell.kill();
+            let _ = self.shell.wait();
+            for pid in self.children {
+                let _ = Command::new("kill").arg(pid.to_string()).status();
+            }
+        }
+    }
+
+    fn broker() -> GateBroker {
+        GateBroker::new(PathBuf::from("/nonexistent/state.db"))
+    }
+
+    #[test]
+    fn approval_needs_an_identified_operator() {
+        let gates = broker();
+        assert!(gates.ensure_operator(Some(std::process::id())).is_ok());
+        assert!(matches!(
+            gates.ensure_operator(None),
+            Err(GateError::NotOperator)
+        ));
+    }
+
+    #[test]
+    fn process_under_a_lease_runner_cannot_approve() {
+        let agent = Agent::spawn();
+        let gates = broker();
+        gates.note_lease_runner(agent.shell());
+
+        for pid in [agent.shell(), agent.children[0]] {
+            assert!(matches!(
+                gates.ensure_operator(Some(pid)),
+                Err(GateError::NotOperator)
+            ));
+        }
+        assert!(gates.ensure_operator(Some(std::process::id())).is_ok());
+    }
+
+    #[test]
+    fn agent_that_started_a_tool_caller_cannot_approve() {
+        // The agent starts `latch mcp serve`; its other commands are that server's siblings.
+        let agent = Agent::spawn();
+        let gates = broker();
+        gates.note_tool_caller(agent.children[0]);
+
+        for pid in [agent.shell(), agent.children[1]] {
+            assert!(matches!(
+                gates.ensure_operator(Some(pid)),
+                Err(GateError::NotOperator)
+            ));
+        }
+        assert!(gates.ensure_operator(Some(std::process::id())).is_ok());
+    }
 }

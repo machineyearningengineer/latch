@@ -1,5 +1,6 @@
 //! Safe child-process spawning with scrubbed environment and control-plane lease guard.
 
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::process::Command;
@@ -36,6 +37,49 @@ pub fn ensure_not_inside_lease() -> Result<(), ProcessError> {
         return Err(ProcessError::RefusedInsideLease(brand::LEASE_ENV));
     }
     Ok(())
+}
+
+/// Parent of `pid`, or `None` once the process is gone or cannot be read.
+#[must_use]
+pub fn parent_pid(pid: u32) -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        // The command name may contain spaces or ')', so read the fields after its last ')'.
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        stat.rsplit_once(')')?
+            .1
+            .split_whitespace()
+            .nth(1)?
+            .parse()
+            .ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let out = Command::new("/bin/ps")
+            .args(["-o", "ppid=", "-p", &pid.to_string()])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8(out.stdout).ok()?.trim().parse().ok()
+    }
+}
+
+/// Whether `pid` is one of `roots` or runs beneath one; `None` if its ancestry cannot be read.
+#[must_use]
+pub fn descends_from(pid: u32, roots: &BTreeSet<u32>) -> Option<bool> {
+    let mut current = pid;
+    for _ in 0..1024 {
+        if roots.contains(&current) {
+            return Some(true);
+        }
+        if current <= 1 {
+            return Some(false);
+        }
+        current = parent_pid(current)?;
+    }
+    None
 }
 
 /// Builds a child [`Command`] with a cleared environment, inheriting only a minimal
