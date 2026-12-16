@@ -7,7 +7,7 @@ use latch_kernel::{
     RequestFrame, RequestTarget, RootGrant, RootGrantSpec, RouteKey, RouteMatcher, RouteScope,
     RuleMatcher, ToolAnnotations, ToolId, ToolMatcher, ToolName, Verdict, authorize_hop,
 };
-use tokio::sync::Notify;
+use tokio::sync::Barrier;
 
 use super::*;
 use crate::gate::GateBroker;
@@ -136,16 +136,19 @@ async fn recursive_meta_tools_and_subcall_limit_are_blocked() {
 
 #[tokio::test]
 async fn max_8_concurrent_parked_vms_enforced() {
-    struct ParkingHost(Arc<Notify>);
+    struct ParkingHost {
+        ready: Barrier,
+        release: Barrier,
+    }
     impl EvalHost for ParkingHost {
         fn call_tool(
             &self,
             _wire_tool: String,
             _arguments: Value,
         ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
-            let n = Arc::clone(&self.0);
             Box::pin(async move {
-                n.notified().await;
+                self.ready.wait().await;
+                self.release.wait().await;
                 Ok(json!({"ok": true}))
             })
         }
@@ -159,11 +162,14 @@ async fn max_8_concurrent_parked_vms_enforced() {
     }
 
     let pool = EvalPool::new();
-    let notify = Arc::new(Notify::new());
+    let host = Arc::new(ParkingHost {
+        ready: Barrier::new(MAX_PARKED_VMS + 1),
+        release: Barrier::new(MAX_PARKED_VMS + 1),
+    });
     let mut handles = Vec::new();
     for _ in 0..MAX_PARKED_VMS {
         let p = pool.clone();
-        let h = Arc::new(ParkingHost(Arc::clone(&notify)));
+        let h = host.clone();
         handles.push(tokio::spawn(async move {
             p.run_script(
                 "return latch.call('demo__park', {})",
@@ -174,13 +180,11 @@ async fn max_8_concurrent_parked_vms_enforced() {
         }));
     }
 
-    // Wait until all 8 permits are held.
-    for _ in 0..40 {
-        if pool.active_vms() == MAX_PARKED_VMS {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    // A permit is held before spawn_blocking starts the VM. Synchronize
+    // inside the host callback so late workers cannot miss the release.
+    tokio::time::timeout(Duration::from_secs(5), host.ready.wait())
+        .await
+        .unwrap();
     assert_eq!(pool.active_vms(), MAX_PARKED_VMS);
 
     // 9th VM must be rejected cleanly with TooManyParkedVms.
@@ -189,9 +193,11 @@ async fn max_8_concurrent_parked_vms_enforced() {
         .await;
     assert!(matches!(ninth, Err(EvalError::TooManyParkedVms)));
 
-    notify.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(5), host.release.wait())
+        .await
+        .unwrap();
     for h in handles {
-        assert!(h.await.unwrap().is_ok());
+        h.await.unwrap().unwrap();
     }
     assert_eq!(pool.active_vms(), 0);
 }

@@ -15,7 +15,7 @@ jobs:
 
       - name: Install native build dependencies and cargo-fuzz
         run: |
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake build-essential
+          scripts/ci/native-deps.sh
           cargo install --locked cargo-fuzz
 
       - name: Run 30s smoke fuzzing on untrusted wire parsers

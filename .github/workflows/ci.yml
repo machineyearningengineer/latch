@@ -28,7 +28,7 @@ jobs:
 
       - name: Install native build dependencies (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake build-essential
+        run: scripts/ci/native-deps.sh
 
       - uses: Swatinem/rust-cache@v2
 
@@ -50,7 +50,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.89.0
 
       - name: Install native build dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake build-essential
+        run: scripts/ci/native-deps.sh
 
       - uses: Swatinem/rust-cache@v2
         with:

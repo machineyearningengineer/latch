@@ -44,7 +44,7 @@ jobs:
 
       - name: Install native build dependencies (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake build-essential
+        run: scripts/ci/native-deps.sh
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -193,11 +193,20 @@ jobs:
 
       - name: Create and push multi-arch manifest list
         working-directory: /tmp/digests
+        shell: bash
+        env:
+          IMAGE: ${{ steps.repo.outputs.image }}
+          TAGS: ${{ steps.meta.outputs.tags }}
         run: |
-          IMAGE="${{ steps.repo.outputs.image }}"
-          TAGS=$(printf '%s\n' "${{ steps.meta.outputs.tags }}" | awk 'NF { printf "-t %s ", $0 }')
-          DIGESTS=$(for f in *; do printf '%s@sha256:%s ' "$IMAGE" "$f"; done)
-          docker buildx imagetools create ${TAGS} ${DIGESTS}
+          args=()
+          while IFS= read -r tag; do
+            if [[ -n "$tag" ]]; then args+=(-t "$tag"); fi
+          done <<< "$TAGS"
+          for digest in *; do
+            [[ "$digest" =~ ^[a-f0-9]{64}$ ]] || exit 1
+            args+=("$IMAGE@sha256:$digest")
+          done
+          docker buildx imagetools create "${args[@]}"
 
   homebrew:
     needs: publish
@@ -254,7 +263,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Install native build dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake build-essential
+        run: scripts/ci/native-deps.sh
 
       # crates.io trusts this workflow (trusted publishing); no stored token.
       - uses: rust-lang/crates-io-auth-action@v1
