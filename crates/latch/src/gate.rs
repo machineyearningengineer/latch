@@ -132,6 +132,8 @@ struct Requesters {
     tool_callers: BTreeSet<u32>,
     /// The daemon; its children are the upstream servers it runs for agents.
     server: Option<u32>,
+    /// Agents whose MCP task waits on a gate. A task outlives its caller and the daemon.
+    task_agents: BTreeSet<u32>,
 }
 
 /// Programs that only relay a `latch` command line to the binary: shells, npm and npx, and the
@@ -158,6 +160,16 @@ impl GateBroker {
         self.lock_requesters().tool_callers.insert(pid);
     }
 
+    /// The agent that started a tool caller: the first process above its launchers.
+    pub(crate) fn agent_of(caller: u32) -> Option<u32> {
+        parent_pid(caller).and_then(launch_host)
+    }
+
+    /// Records the agent of a durable task, so it cannot approve the task's gate later.
+    pub(crate) fn note_task_agent(&self, pid: u32) {
+        self.lock_requesters().task_agents.insert(pid);
+    }
+
     /// Records the daemon, so the upstream servers it starts cannot approve.
     pub fn note_server(&self, pid: u32) {
         self.lock_requesters().server = Some(pid);
@@ -179,7 +191,11 @@ impl GateBroker {
         requesters
             .lease_runners
             .retain(|&pid| parent_pid(pid).is_some());
+        requesters
+            .task_agents
+            .retain(|&pid| parent_pid(pid).is_some());
         let mut roots = requesters.lease_runners.clone();
+        roots.extend(&requesters.task_agents);
         roots.extend(requesters.server);
         requesters
             .tool_callers
@@ -224,6 +240,29 @@ impl GateBroker {
             .await
     }
 
+    /// Registers a pending gate, or finds the one for `(lease_id, request_digest)`.
+    pub(crate) fn open_gate(
+        &self,
+        lease_id: [u8; 16],
+        route: &str,
+        request_digest: [u8; 32],
+        display_summary: &str,
+    ) -> Result<(), GateError> {
+        let now_ms = now_unix_ms();
+        Store::open(&self.db_path)?
+            .create_or_get_gate(
+                lease_id,
+                route,
+                request_digest,
+                display_summary,
+                now_ms + DEFAULT_GATE_TTL_MS,
+                now_ms,
+                MAX_PENDING_GATES_PER_ROUTE,
+            )?
+            .ok_or(GateError::TooManyPending)?;
+        Ok(())
+    }
+
     /// Registers a pending gate (or reuses an existing one for `(lease_id, request_digest)`),
     /// then waits until approved/denied or timed out, atomically consuming `status = 1 -> 3`.
     pub async fn wait_for_approval(
@@ -234,23 +273,7 @@ impl GateBroker {
         display_summary: &str,
         wait_timeout: Duration,
     ) -> Result<ApprovalProof, GateError> {
-        let now_ms = now_unix_ms();
-        let expires_at_ms = now_ms + DEFAULT_GATE_TTL_MS;
-        {
-            let store = Store::open(&self.db_path)?;
-            store
-                .create_or_get_gate(
-                    lease_id,
-                    route,
-                    request_digest,
-                    display_summary,
-                    expires_at_ms,
-                    now_ms,
-                    MAX_PENDING_GATES_PER_ROUTE,
-                )?
-                .ok_or(GateError::TooManyPending)?;
-        }
-
+        self.open_gate(lease_id, route, request_digest, display_summary)?;
         let _parked = crate::pipe::mcp::eval::WaitGuard::enter(true);
         let deadline = tokio::time::Instant::now() + wait_timeout;
         loop {
@@ -271,6 +294,9 @@ impl GateBroker {
                     if row.status == GateStatus::Consumed as i64 {
                         // Already consumed by another caller (replay protection).
                         return Err(GateError::Declined);
+                    }
+                    if row.expires_at_ms <= now {
+                        return Err(GateError::TimedOut);
                     }
                 }
             }

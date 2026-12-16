@@ -1,0 +1,214 @@
+//! Durable MCP Tasks (`io.modelcontextprotocol/tasks`, protocol `2026-07-28`).
+//!
+//! The daemon turns a gated `tools/call` into a task: it opens the gate, records the task and
+//! starts one waiter that finishes the call after the operator decides. Polls only read the row,
+//! so the upstream call runs at most once. A client never answers or settles a task.
+
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+
+use super::call::{MCP_LEASE_MS, OnGate, TaskLease};
+use super::protocol::McpCallResult;
+use super::{McpError, McpRouter};
+use crate::custody::oauth::now_unix_ms;
+use crate::gate::GateBroker;
+use crate::store::Store;
+use crate::store::tasks::TaskRow;
+
+/// How long a task's row is kept after it is created.
+pub const TASK_TTL_MS: i64 = 86_400_000;
+const POLL_INTERVAL_MS: u64 = 1_000;
+
+/// What `tools/call` became: a finished result, or a task (`CreateTaskResult` fields).
+#[derive(Debug)]
+pub enum CallOrTask {
+    Result(McpCallResult),
+    Task(Value),
+}
+
+impl McpRouter {
+    /// Runs an ungated call to completion, or opens its gate and returns the new task.
+    pub async fn call_or_task(
+        self: &Arc<Self>,
+        route: &str,
+        tool: &str,
+        arguments: Value,
+        acp_session: Option<String>,
+        caller: Option<u32>,
+    ) -> Result<CallOrTask, McpError> {
+        let mut id = [0u8; 16];
+        getrandom::fill(&mut id).map_err(|e| McpError::Config(format!("task id: {e}")))?;
+        let now = now_unix_ms();
+        let lease = TaskLease {
+            id,
+            expires_at_ms: u64::try_from(now).unwrap_or(0) + MCP_LEASE_MS,
+        };
+        let open = OnGate::Open(lease);
+        let gated = self
+            .call_gated(route, tool, arguments.clone(), acp_session.as_deref(), open)
+            .await?;
+        if let Some(result) = gated {
+            return Ok(CallOrTask::Result(result));
+        }
+        let agent_pid = caller.and_then(GateBroker::agent_of);
+        if let Some(pid) = agent_pid {
+            self.gates.note_task_agent(pid);
+        }
+        let task = TaskRow {
+            id,
+            route: route.to_owned(),
+            tool: tool.to_owned(),
+            arguments: arguments.to_string(),
+            acp_session,
+            lease_expires_at_ms: i64::try_from(lease.expires_at_ms).unwrap_or(i64::MAX),
+            status: "working".to_owned(),
+            outcome: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+            agent_pid,
+        };
+        let store = Store::open(&self.paths.db_file)?;
+        store.delete_tasks_before(now - TASK_TTL_MS)?;
+        store.insert_task(&task)?;
+        self.spawn_task(task.clone());
+        Ok(CallOrTask::Task(task_json(&task)))
+    }
+
+    /// Restarts the waiter of each working task whose gate can still be decided or used.
+    /// A task with no such gate (its call may have run) fails; it never runs twice.
+    pub fn resume_tasks(self: &Arc<Self>) -> Result<(), McpError> {
+        let store = Store::open(&self.paths.db_file)?;
+        let now = now_unix_ms();
+        store.delete_tasks_before(now - TASK_TTL_MS)?;
+        for task in store.list_working_tasks()? {
+            if store.lease_has_live_gate(task.id, now)? {
+                if let Some(pid) = task.agent_pid {
+                    self.gates.note_task_agent(pid);
+                }
+                self.spawn_task(task);
+            } else {
+                let error = rpc_error("interrupted when the daemon stopped");
+                store.finish_task(task.id, "failed", Some(&error), now)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The task as `tasks/get` reports it.
+    pub fn get_task(&self, task_id: &str) -> Result<Value, McpError> {
+        let id = parse_task_id(task_id)?;
+        Store::open(&self.paths.db_file)?
+            .get_task(id)?
+            .filter(|t| t.created_at_ms > now_unix_ms() - TASK_TTL_MS)
+            .map(|t| task_json(&t))
+            .ok_or_else(|| McpError::UnknownTask(task_id.to_owned()))
+    }
+
+    /// Cancels a task still waiting for the operator and ends its gate. After a decision the
+    /// task runs on and the cancel changes nothing.
+    pub fn cancel_task(&self, task_id: &str) -> Result<Value, McpError> {
+        let id = parse_task_id(task_id)?;
+        if Store::open(&self.paths.db_file)?.cancel_task(id, now_unix_ms())? {
+            self.gates.notify_update();
+        }
+        self.get_task(task_id)
+    }
+
+    fn spawn_task(self: &Arc<Self>, task: TaskRow) {
+        let router = Arc::clone(self);
+        tokio::spawn(async move {
+            let lease = TaskLease {
+                id: task.id,
+                expires_at_ms: u64::try_from(task.lease_expires_at_ms).unwrap_or(0),
+            };
+            let arguments = serde_json::from_str(&task.arguments).unwrap_or(Value::Null);
+            let acp = task.acp_session.as_deref();
+            let resume = OnGate::Resume(lease);
+            let outcome = router
+                .call_gated(&task.route, &task.tool, arguments, acp, resume)
+                .await;
+            let (status, body) = match outcome {
+                Ok(Some(result)) => {
+                    let mut result = serde_json::to_value(result).unwrap_or_default();
+                    result["resultType"] = "complete".into();
+                    ("completed", result.to_string())
+                }
+                Ok(None) => ("failed", rpc_error("gate left open")),
+                Err(e) => ("failed", rpc_error(&e.to_string())),
+            };
+            let finished = Store::open(&router.paths.db_file)
+                .and_then(|s| s.finish_task(task.id, status, Some(&body), now_unix_ms()));
+            if let Err(error) = finished {
+                tracing::warn!(%error, "could not record MCP task outcome");
+            }
+        });
+    }
+}
+
+fn parse_task_id(task_id: &str) -> Result<[u8; 16], McpError> {
+    uuid::Uuid::parse_str(task_id)
+        .map(|u| *u.as_bytes())
+        .map_err(|_| McpError::UnknownTask(task_id.to_owned()))
+}
+
+fn rpc_error(message: &str) -> String {
+    json!({ "code": -32000, "message": message }).to_string()
+}
+
+/// A stored task in the wire shape of `Task` plus `result` or `error` once settled.
+fn task_json(task: &TaskRow) -> Value {
+    let mut out = json!({
+        "taskId": uuid::Uuid::from_bytes(task.id).to_string(),
+        "status": task.status,
+        "createdAt": iso8601(task.created_at_ms),
+        "lastUpdatedAt": iso8601(task.updated_at_ms),
+        "ttlMs": TASK_TTL_MS,
+        "pollIntervalMs": POLL_INTERVAL_MS,
+    });
+    let outcome = task
+        .outcome
+        .as_deref()
+        .and_then(|o| serde_json::from_str(o).ok());
+    match (task.status.as_str(), outcome) {
+        ("completed", Some(result)) => out["result"] = result,
+        ("failed", Some(error)) => out["error"] = error,
+        _ => {}
+    }
+    out
+}
+
+/// Formats Unix milliseconds as an RFC 3339 UTC timestamp.
+fn iso8601(ms: i64) -> String {
+    let secs = ms.div_euclid(1000);
+    let (days, sod) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Days to civil date, after Howard Hinnant's `civil_from_days`.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        sod / 3_600,
+        sod % 3_600 / 60,
+        sod % 60,
+        ms.rem_euclid(1000)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::iso8601;
+
+    #[test]
+    fn timestamps_are_rfc3339_utc() {
+        assert_eq!(iso8601(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(iso8601(951_782_400_000), "2000-02-29T00:00:00.000Z");
+        assert_eq!(iso8601(1_797_465_599_999), "2026-12-16T23:59:59.999Z");
+    }
+}

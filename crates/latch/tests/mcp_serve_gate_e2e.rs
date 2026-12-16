@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used)]
-//! Real-binary checks that `latch mcp serve` negotiates only the protocol versions it implements
-//! and that a gated call waits for the operator whatever the client sends.
+//! Real-binary checks that `latch mcp serve` negotiates only the protocol versions it implements,
+//! that a gated call waits for the operator whatever the client sends, and that a `2026-07-28`
+//! task outlives a daemon restart and runs the upstream call once.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -255,4 +256,234 @@ fn mcp_serve_negotiates_legacy_versions_and_ignores_client_input_responses() {
 
     drop(stdin);
     assert!(serve.wait().unwrap().success());
+}
+
+/// One `latch mcp serve` under its own agent host, with replies read on a thread.
+struct Serve {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    rx: std::sync::mpsc::Receiver<serde_json::Value>,
+    next_id: u64,
+}
+
+impl Serve {
+    /// `after` runs in the agent host once `mcp serve` exits.
+    fn spawn(env: &Env, after: &str) -> Self {
+        use std::io::BufRead;
+        use std::process::Stdio;
+        let mut child = env
+            .sh(&format!(r#""$BIN" mcp serve; {after} true"#))
+            .current_dir(&env.tmp)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stdout)
+                .lines()
+                .map_while(Result::ok)
+            {
+                if let Ok(v) = serde_json::from_str(&line) {
+                    let _ = tx.send(v);
+                }
+            }
+        });
+        Self {
+            child,
+            stdin,
+            rx,
+            next_id: 0,
+        }
+    }
+
+    /// Sends a request with `2026-07-28` metadata (or the given `_meta`) and returns its reply.
+    fn modern(&mut self, method: &str, mut params: serde_json::Value) -> serde_json::Value {
+        use std::io::Write;
+        if params.get("_meta").is_none() {
+            params["_meta"] = serde_json::json!({
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities":
+                    {"extensions": {"io.modelcontextprotocol/tasks": {}}},
+            });
+        }
+        self.next_id += 1;
+        let id = self.next_id;
+        writeln!(
+            self.stdin,
+            "{}",
+            serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+        )
+        .unwrap();
+        let reply = self.rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert_eq!(reply["id"], id, "{reply}");
+        reply
+    }
+
+    fn task(&mut self, task_id: &str) -> serde_json::Value {
+        let reply = self.modern("tasks/get", serde_json::json!({"taskId": task_id}));
+        reply["result"].clone()
+    }
+
+    /// Ends the session; the agent host runs on.
+    fn hang_up(self) -> std::process::Child {
+        drop(self.stdin);
+        self.child
+    }
+
+    fn close(self) {
+        assert!(self.hang_up().wait().unwrap().success());
+    }
+}
+
+#[test]
+fn mcp_serve_2026_07_28_tasks_wait_for_the_operator_across_a_daemon_restart() {
+    let env = Env::new();
+    env.up_with_gated_tool();
+    // After its session ends, the agent waits for the restart and tries to approve its own gate.
+    let mut serve = Serve::spawn(
+        &env,
+        r#"while [ ! -f "$T/gate" ]; do sleep 0.1; done;
+        "$BIN" approve "$(cat "$T/gate")" --yes > "$T/self.out" 2>&1; echo $? > "$T/self.rc";"#,
+    );
+
+    let discover = serve.modern("server/discover", serde_json::json!({"_meta": {}}));
+    let result = &discover["result"];
+    assert_eq!(result["resultType"], "complete", "{discover}");
+    assert_eq!(result["supportedVersions"][0], "2026-07-28", "{discover}");
+    assert!(result["capabilities"]["extensions"]["io.modelcontextprotocol/tasks"].is_object());
+    assert_eq!(
+        result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        brand::APP_NAME
+    );
+
+    let no_caps =
+        serde_json::json!({"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}});
+    assert_eq!(serve.modern("tools/list", no_caps)["error"]["code"], -32602);
+    let old = serde_json::json!({"_meta": {"io.modelcontextprotocol/protocolVersion": "2099-01-01",
+        "io.modelcontextprotocol/clientCapabilities": {}}});
+    let unsupported = serve.modern("tools/list", old);
+    assert_eq!(unsupported["error"]["code"], -32022, "{unsupported}");
+    assert_eq!(unsupported["error"]["data"]["supported"][0], "2026-07-28");
+    for removed in ["ping", "tasks/list"] {
+        assert_eq!(
+            serve.modern(removed, serde_json::json!({}))["error"]["code"],
+            -32601
+        );
+    }
+    let unknown = uuid::Uuid::now_v7().to_string();
+    assert_eq!(
+        serve.modern("tasks/get", serde_json::json!({"taskId": unknown}))["error"]["code"],
+        -32602
+    );
+
+    let call = serve.modern(
+        "tools/call",
+        serde_json::json!({"name": "mock__write_thing", "arguments": {"x": 1}}),
+    );
+    let created = &call["result"];
+    assert_eq!(created["resultType"], "task", "{call}");
+    assert_eq!(created["status"], "working", "{call}");
+    let task_id = created["taskId"].as_str().unwrap().to_owned();
+    let gate = env.wait_pending(1).remove(0);
+
+    // Client answers never settle the task.
+    let accept = serde_json::json!({"gate": {"action": "accept", "content": {"approved": true}}});
+    let update = serve.modern(
+        "tasks/update",
+        serde_json::json!({"taskId": task_id, "inputResponses": accept}),
+    );
+    assert_eq!(update["result"]["resultType"], "complete", "{update}");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(env.gate_status(gate.id), GateStatus::Pending as i64);
+    assert!(
+        !env.upstream_calls().exists(),
+        "upstream called before a decision"
+    );
+    let mut agent = serve.hang_up();
+
+    for args in [&["up", "--stop"][..], &["up"]] {
+        let out = env.run(args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let gate_id = uuid::Uuid::from_bytes(gate.id).to_string();
+    std::fs::write(env.tmp.join("gate"), &gate_id).unwrap();
+    assert!(agent.wait().unwrap().success());
+    let self_out = std::fs::read_to_string(env.tmp.join("self.out")).unwrap();
+    assert_ne!(
+        std::fs::read_to_string(env.tmp.join("self.rc"))
+            .unwrap()
+            .trim(),
+        "0",
+        "the agent approved its own task: {self_out}"
+    );
+    assert_eq!(env.gate_status(gate.id), GateStatus::Pending as i64);
+
+    let mut serve = Serve::spawn(&env, "");
+    assert_eq!(serve.task(&task_id)["status"], "working");
+    let approve = env.run(&[
+        "approve",
+        &uuid::Uuid::from_bytes(gate.id).to_string(),
+        "--yes",
+    ]);
+    assert!(
+        approve.status.success(),
+        "{}",
+        String::from_utf8_lossy(&approve.stderr)
+    );
+    let start = Instant::now();
+    let done = loop {
+        let task = serve.task(&task_id);
+        if task["status"] != "working" {
+            break task;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "task never finished"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(done["resultType"], "complete", "{done}");
+    assert_eq!(
+        done["result"]["content"][0]["text"], "wrote:{\"x\": 1}",
+        "{done}"
+    );
+    let upstream = std::fs::read_to_string(env.upstream_calls()).unwrap();
+    assert_eq!(upstream.lines().count(), 1, "upstream ran {upstream:?}");
+
+    // A cancelled task closes its gate and never reaches the upstream.
+    let call = serve.modern(
+        "tools/call",
+        serde_json::json!({"name": "mock__write_thing", "arguments": {"x": 2}}),
+    );
+    let task_id = call["result"]["taskId"].as_str().unwrap().to_owned();
+    let cancel = serve.modern("tasks/cancel", serde_json::json!({"taskId": task_id}));
+    assert_eq!(cancel["result"]["resultType"], "complete", "{cancel}");
+    assert_eq!(serve.task(&task_id)["status"], "cancelled");
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    assert!(
+        env.pending_gates()
+            .iter()
+            .all(|g| i128::from(g.expires_at_ms) <= now_ms as i128)
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        std::fs::read_to_string(env.upstream_calls())
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    serve.close();
 }

@@ -1,0 +1,124 @@
+//! Durable MCP Tasks: a gated `tools/call` the daemon finishes after the operator decides.
+
+use rusqlite::{OptionalExtension, params};
+
+use crate::store::{Store, StoreError, decode_uuid, queries};
+
+/// One `mcp_tasks` row. `status` holds the wire name (`working`, `completed`, ...).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskRow {
+    pub id: [u8; 16],
+    pub route: String,
+    pub tool: String,
+    pub arguments: String,
+    pub acp_session: Option<String>,
+    pub lease_expires_at_ms: i64,
+    pub status: String,
+    /// Result JSON when `completed`, JSON-RPC error JSON when `failed`.
+    pub outcome: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    /// The agent that started the task. It may not approve the task's gate.
+    pub agent_pid: Option<u32>,
+}
+
+fn map_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<TaskRow, StoreError>> {
+    let id: Vec<u8> = row.get(0)?;
+    let task = TaskRow {
+        id: [0; 16],
+        route: row.get(1)?,
+        tool: row.get(2)?,
+        arguments: row.get(3)?,
+        acp_session: row.get(4)?,
+        lease_expires_at_ms: row.get(5)?,
+        status: row.get(6)?,
+        outcome: row.get(7)?,
+        created_at_ms: row.get(8)?,
+        updated_at_ms: row.get(9)?,
+        agent_pid: row.get(10)?,
+    };
+    Ok(decode_uuid(&id, "mcp_tasks.id").map(|id| TaskRow { id, ..task }))
+}
+
+impl Store {
+    pub(crate) fn insert_task(&self, task: &TaskRow) -> Result<(), StoreError> {
+        self.conn.execute(
+            queries::INSERT_TASK,
+            params![
+                task.id.as_slice(),
+                task.route,
+                task.tool,
+                task.arguments,
+                task.acp_session,
+                task.lease_expires_at_ms,
+                task.created_at_ms,
+                task.agent_pid,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn get_task(&self, id: [u8; 16]) -> Result<Option<TaskRow>, StoreError> {
+        self.conn
+            .query_row(queries::SELECT_TASK, params![id.as_slice()], map_task_row)
+            .optional()?
+            .transpose()
+    }
+
+    pub(crate) fn list_working_tasks(&self) -> Result<Vec<TaskRow>, StoreError> {
+        let mut stmt = self.conn.prepare(queries::LIST_WORKING_TASKS)?;
+        let rows = stmt.query_map([], map_task_row)?;
+        rows.map(|r| r?).collect()
+    }
+
+    /// Settles a working task; returns false if it was already settled or cancelled.
+    pub(crate) fn finish_task(
+        &self,
+        id: [u8; 16],
+        status: &str,
+        outcome: Option<&str>,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let n = self.conn.execute(
+            queries::FINISH_TASK,
+            params![id.as_slice(), status, outcome, now_ms],
+        )?;
+        Ok(n == 1)
+    }
+
+    pub(crate) fn delete_tasks_before(&self, cutoff_ms: i64) -> Result<(), StoreError> {
+        self.conn
+            .execute(queries::DELETE_TASKS_BEFORE, params![cutoff_ms])?;
+        Ok(())
+    }
+
+    /// Whether a gate of this lease is pending, or approved and not yet consumed.
+    pub(crate) fn lease_has_live_gate(
+        &self,
+        lease: [u8; 16],
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let n: i64 = self.conn.query_row(
+            queries::COUNT_LIVE_LEASE_GATES,
+            params![lease.as_slice(), now_ms],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Cancels a working task whose gate is still pending, and ends that gate, in one
+    /// transaction. Returns false once the operator has decided: the decision stands.
+    pub(crate) fn cancel_task(&self, id: [u8; 16], now_ms: i64) -> Result<bool, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let expired = tx.execute(queries::EXPIRE_LEASE_GATES, params![id.as_slice(), now_ms])?;
+        let cancelled = expired > 0
+            && tx.execute(
+                queries::FINISH_TASK,
+                params![id.as_slice(), "cancelled", Option::<&str>::None, now_ms],
+            )? == 1;
+        if cancelled {
+            tx.commit()?;
+        }
+        Ok(cancelled)
+    }
+}
