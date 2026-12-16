@@ -36,6 +36,10 @@ pub enum StoreError {
         "database schema v{db_ver} is newer than this latch binary (supports up to v{supported}) — upgrade latch or restore an older backup"
     )]
     UnsupportedSchemaVersion { db_ver: i64, supported: i64 },
+    #[error(
+        "database schema v{db_ver} needs v{required}. Upgrade the installed daemon and run 'latch up --restart' when idle. The database has not been upgraded."
+    )]
+    DaemonUpgradeRequired { db_ver: i64, required: i64 },
 }
 
 /// Account row describing a configured local or remote upstream route.
@@ -145,6 +149,15 @@ pub struct Store {
 impl Store {
     /// Opens or creates the SQLite database at `path` with `0600` permissions on Unix.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
+        Self::open_file(path, false)
+    }
+
+    /// Only the daemon holding the directory's exclusive lock may upgrade its store.
+    pub(crate) fn open_at_daemon_start(path: &Path) -> Result<Self, StoreError> {
+        Self::open_file(path, true)
+    }
+
+    fn open_file(path: &Path, daemon_start: bool) -> Result<Self, StoreError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
             #[cfg(unix)]
@@ -161,7 +174,7 @@ impl Store {
             let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
         }
 
-        schema::initialize(&conn)?;
+        schema::initialize_file(&conn, Some(path), daemon_start)?;
         Ok(Self { conn })
     }
 

@@ -699,3 +699,96 @@ fn sqlite_forward_schema_guard_and_manifest_min_version_fail_closed() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn managed_upgrade_waits_for_daemon_and_preserves_a_wal_snapshot() {
+    use latch::store::schema::SCHEMA_VERSION;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    let tmp = short_tmp_dir("migrate");
+    let path = tmp.join("state.db");
+    let old = SCHEMA_VERSION - 1;
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL; CREATE TABLE schema_meta(version INTEGER PRIMARY KEY) STRICT;",
+    )
+    .unwrap();
+    conn.execute("INSERT INTO schema_meta VALUES (?)", [old])
+        .unwrap();
+    let marker = std::fs::File::create(tmp.join("daemon.lock")).unwrap();
+    marker.try_lock().unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_latch"))
+            .env("LATCH_HOME", &tmp)
+            .env("LATCH_MASTER_KEY_FILE", tmp.join("key"))
+            .env("LATCH_HTTP_PORT", "0")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let doctor = run(&["doctor"]);
+    assert!(!doctor.status.success());
+    assert!(String::from_utf8_lossy(&doctor.stdout).contains("Upgrade the installed daemon"));
+    assert!(!conn.table_exists(None, "accounts").unwrap());
+    marker.unlock().unwrap();
+    assert!(matches!(
+        Store::open(&path),
+        Err(StoreError::DaemonUpgradeRequired { .. })
+    ));
+    let start = run(&["up"]);
+    assert!(
+        start.status.success(),
+        "{}",
+        String::from_utf8_lossy(&start.stderr)
+    );
+    let reload = run(&["up", "--reload"]);
+    let stop = run(&["up", "--stop"]);
+    assert!(reload.status.success() && stop.status.success());
+    let ver = |c: &rusqlite::Connection| {
+        c.query_row("SELECT MAX(version) FROM schema_meta", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(ver(&conn), SCHEMA_VERSION);
+    assert!(conn.table_exists(None, "accounts").unwrap());
+    let backup = std::fs::read_dir(&tmp)
+        .unwrap()
+        .flatten()
+        .find(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("state.db.before-")
+        })
+        .unwrap()
+        .path();
+    assert_eq!(
+        std::fs::metadata(&backup).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let saved = rusqlite::Connection::open(backup).unwrap();
+    assert_eq!(ver(&saved), old);
+    assert!(!saved.table_exists(None, "accounts").unwrap());
+    drop((saved, conn));
+    std::fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn refuses_future_schema_before_applying_any_ddl() {
+    let tmp = short_tmp_dir("future");
+    let path = tmp.join("state.db");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("CREATE TABLE schema_meta(version INTEGER PRIMARY KEY); INSERT INTO schema_meta VALUES(999);").unwrap();
+    assert!(matches!(
+        Store::open(&path),
+        Err(StoreError::UnsupportedSchemaVersion { .. })
+    ));
+    assert!(!conn.table_exists(None, "accounts").unwrap());
+    assert_eq!(
+        conn.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))
+            .unwrap(),
+        "delete"
+    );
+    drop(conn);
+    std::fs::remove_dir_all(tmp).unwrap();
+}

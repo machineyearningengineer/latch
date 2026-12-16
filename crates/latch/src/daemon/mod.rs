@@ -38,7 +38,7 @@ pub async fn run_daemon(paths: StatePaths) -> Result<(), String> {
     let master_key = load_or_create_master_key(&paths.root, paths.master_key_override.as_deref())
         .map_err(|e| e.to_string())?;
     {
-        let store = Store::open(&paths.db_file).map_err(|e| e.to_string())?;
+        let store = Store::open_at_daemon_start(&paths.db_file).map_err(|e| e.to_string())?;
         store
             .verify_or_seed_master_key(&master_key)
             .map_err(|e| e.to_string())?;
@@ -161,7 +161,7 @@ pub async fn run_daemon(paths: StatePaths) -> Result<(), String> {
     Ok(())
 }
 
-const DAEMON_LOCK: &str = "daemon.lock";
+pub(crate) const DAEMON_LOCK: &str = "daemon.lock";
 
 // A concurrently forked child may briefly hold a duplicate descriptor until
 // exec. Release ownership explicitly when the daemon finishes its cleanup.

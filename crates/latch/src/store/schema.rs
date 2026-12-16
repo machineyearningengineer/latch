@@ -1,6 +1,8 @@
 //! STRICT SQLite DDL and migration bootstrapper.
 
+use super::StoreError;
 use rusqlite::Connection;
+use std::path::Path;
 
 /// Current schema version recorded in `schema_meta`.
 pub const SCHEMA_VERSION: i64 = 3;
@@ -174,25 +176,59 @@ CREATE TABLE IF NOT EXISTS budget_counters (
 CREATE INDEX IF NOT EXISTS idx_budget_window ON budget_counters(scope_kind, bucket_hour_ms, scope_id, cost_micros);
 "#;
 
-/// Applies connection pragmas and initializes/migrates the schema.
-///
-/// Fails closed if the database already contains a schema version newer than [`SCHEMA_VERSION`].
-pub fn initialize(conn: &Connection) -> Result<(), crate::store::StoreError> {
+/// SQLite backup includes committed WAL pages. The caller holds BEGIN IMMEDIATE
+/// on another connection, excluding writers until the migration commits.
+fn backup(path: &Path, old: i64) -> Result<(), StoreError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let backup = path.with_extension(format!("db.before-v{old}-{}", uuid::Uuid::now_v7()));
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&backup)?;
+    let source = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    if let Err(e) = source.backup("main", &backup, None::<fn(rusqlite::backup::Progress)>) {
+        let _ = std::fs::remove_file(&backup);
+        return Err(e.into());
+    }
+    file.sync_all()?;
+    eprintln!("Saved pre-upgrade database at {}", backup.display());
+    Ok(())
+}
+
+/// Initializes a connection without granting daemon migration rights.
+pub fn initialize(conn: &Connection) -> Result<(), StoreError> {
+    initialize_file(
+        conn,
+        conn.path().filter(|s| !s.is_empty()).map(Path::new),
+        false,
+    )
+}
+
+pub(super) fn initialize_file(
+    conn: &Connection,
+    path: Option<&Path>,
+    daemon_start: bool,
+) -> Result<(), StoreError> {
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    let current = check(conn, path, daemon_start)?;
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA foreign_keys = ON;
-         PRAGMA busy_timeout = 5000;
          PRAGMA synchronous = NORMAL;",
     )?;
     // Recheck under the writer lock. Two clients can start against the same
     // old database, and a second migration must never unbind verified parents.
-    if schema_version(conn)? == Some(SCHEMA_VERSION) {
+    if current == Some(SCHEMA_VERSION) {
         return Ok(());
     }
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-    let version = schema_version(&tx)?;
+    let version = check(&tx, path, daemon_start)?;
     if version == Some(SCHEMA_VERSION) {
         return Ok(());
+    }
+    if let (Some(old), Some(path)) = (version, path) {
+        backup(path, old)?;
     }
     tx.execute_batch(SCHEMA_DDL)?;
     if version.is_some() {
@@ -210,6 +246,31 @@ pub fn initialize(conn: &Connection) -> Result<(), crate::store::StoreError> {
     )?;
     tx.commit()?;
     Ok(())
+}
+
+fn check(
+    conn: &Connection,
+    path: Option<&Path>,
+    daemon_start: bool,
+) -> Result<Option<i64>, StoreError> {
+    let Some(db_ver) = schema_version(conn)? else {
+        return Ok(None);
+    };
+    // The lock file persists when stopped. A newer client must not strand the
+    // binary the service manager will start on the next login.
+    if db_ver < SCHEMA_VERSION
+        && !daemon_start
+        && let Some(path) = path
+        && path
+            .with_file_name(crate::daemon::DAEMON_LOCK)
+            .try_exists()?
+    {
+        return Err(StoreError::DaemonUpgradeRequired {
+            db_ver,
+            required: SCHEMA_VERSION,
+        });
+    }
+    Ok(Some(db_ver))
 }
 
 fn schema_version(conn: &Connection) -> Result<Option<i64>, crate::store::StoreError> {
