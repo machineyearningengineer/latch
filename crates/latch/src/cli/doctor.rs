@@ -1,20 +1,26 @@
-//! `latch doctor [--hubs]`: local daemon, custody, route, and optional remote Hub health checks.
+//! `latch doctor [--hubs] [--tools]`: local daemon, custody, route, Hub lease, and optional live
+//! Hub and upstream tool checks.
 
+use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use latch_kernel::brand;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use latch_kernel::{RouteScope, brand, decode_lease_chain};
 
+use super::mcp::fetch_tools_via_daemon_or_local;
 use crate::compat::{IPC_PROTOCOL_VERSION, current_version, probe_hub_health};
-use crate::config::{StatePaths, UserConfig};
+use crate::config::{RouteConfig, StatePaths, UserConfig};
 use crate::custody::crypto::load_or_create_master_key_with_backend;
 use crate::custody::oauth::now_unix_ms;
 use crate::daemon::ipc::{DataRequest, DataResponse, send_data};
-use crate::pipe::tunnel::load_sealed_hub_session;
+use crate::pipe::tunnel::{PairedHubSession, load_sealed_hub_session};
 use crate::store::Store;
 
 pub async fn cmd_doctor(args: &[String]) -> ExitCode {
     let check_hubs = args.iter().any(|a| a == "--hubs");
+    let check_tools = args.iter().any(|a| a == "--tools");
     let paths = match StatePaths::resolve() {
         Ok(p) => p,
         Err(e) => {
@@ -165,22 +171,26 @@ pub async fn cmd_doctor(args: &[String]) -> ExitCode {
                         issues += 1;
                     }
                 }
+                if check_tools {
+                    issues += check_tool_names(&paths, name, route).await;
+                }
             }
             if let Some(s) = store.as_ref()
                 && let Ok(hubs) = s.list_paired_hubs(64)
                 && !hubs.is_empty()
             {
                 println!("hubs:    {}", hubs.len());
+                let now_ms = u64::try_from(now_unix_ms()).unwrap_or(0);
                 for h in hubs {
+                    let session = loaded_key.as_ref().and_then(|lk| {
+                        load_sealed_hub_session(&paths.root, &lk.key, &h.alias)
+                            .ok()
+                            .flatten()
+                    });
                     if check_hubs {
-                        let ca_pem = loaded_key
+                        let ca_pem = session
                             .as_ref()
-                            .and_then(|lk| {
-                                load_sealed_hub_session(&paths.root, &lk.key, &h.alias)
-                                    .ok()
-                                    .flatten()
-                            })
-                            .and_then(|sess| sess.ca_cert_pem)
+                            .and_then(|sess| sess.ca_cert_pem.clone())
                             .map(String::into_bytes);
                         match probe_hub_health(&h.endpoint, ca_pem.as_deref()).await {
                             Ok(info) => {
@@ -219,6 +229,9 @@ pub async fn cmd_doctor(args: &[String]) -> ExitCode {
                     } else {
                         println!("  {} -> {}", h.alias, h.endpoint);
                     }
+                    if let Some(sess) = &session {
+                        issues += check_hub_lease(sess, now_ms);
+                    }
                 }
             }
         }
@@ -232,6 +245,73 @@ pub async fn cmd_doctor(args: &[String]) -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)
+    }
+}
+
+/// A Hub lease lasting longer than this is reported as wide.
+const WIDE_LEASE_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
+
+/// Counts an expired or unreadable Hub session lease as an issue, and notes one that is wide: it
+/// runs longer than a week, or reaches every route with no budget and is not read-only.
+fn check_hub_lease(sess: &PairedHubSession, now_ms: u64) -> usize {
+    let alias = &sess.alias;
+    let bounds = URL_SAFE_NO_PAD
+        .decode(&sess.lease_chain_b64)
+        .ok()
+        .and_then(|raw| decode_lease_chain(&raw).ok())
+        .and_then(|chain| chain.effective_bounds().ok());
+    let Some((expires_ms, budget, routes, read_only)) = bounds else {
+        println!("  {alias}: lease unreadable");
+        return 1;
+    };
+    if expires_ms <= now_ms {
+        println!("  {alias}: lease expired (pair again or load a new grant)");
+        return 1;
+    }
+    if expires_ms - now_ms > WIDE_LEASE_MS {
+        let days = (expires_ms - now_ms) / (24 * 60 * 60 * 1_000);
+        println!("  note: {alias} lease runs {days} more days");
+    } else if matches!(routes, RouteScope::All) && budget.is_none() && !read_only {
+        println!("  note: {alias} lease reaches every route with no budget");
+    }
+    0
+}
+
+/// Counts as an issue the tool names a route's config uses (`gate_tools`, `ungated_operations`,
+/// `ungated_limits`, `[actions]`) that its upstream's `tools/list` does not have.
+async fn check_tool_names(paths: &StatePaths, name: &str, route: &RouteConfig) -> usize {
+    if !matches!(route.kind.as_str(), "stdio" | "http" | "oauth2") {
+        return 0;
+    }
+    let mut named: BTreeSet<&str> = route
+        .gate_tools
+        .iter()
+        .chain(route.ungated_operations.keys())
+        .chain(route.ungated_limits.keys())
+        .chain(route.actions.keys().filter(|k| !k.contains(' ')))
+        .map(String::as_str)
+        .collect();
+    // Blocked tools are hidden from the listing, so they cannot be checked against it.
+    for blocked in &route.blocked_tools {
+        named.remove(blocked.as_str());
+    }
+    if named.is_empty() {
+        return 0;
+    }
+    match fetch_tools_via_daemon_or_local(paths, name, false).await {
+        Ok(tools) => {
+            let listed: HashSet<&str> = tools.iter().map(|t| t.tool.as_str()).collect();
+            let missing: Vec<&str> = named.into_iter().filter(|n| !listed.contains(n)).collect();
+            if missing.is_empty() {
+                return 0;
+            }
+            println!("  {name}: not in tools/list: {}", missing.join(", "));
+            1
+        }
+        Err((_, e)) => {
+            println!("  {name}: tools/list failed ({e})");
+            1
+        }
     }
 }
 
