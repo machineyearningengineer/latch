@@ -1,2 +1,3 @@
-1733be5900b3662c50dff41368af046db8460129d9410e31d4a0f3b9549e2f5f  index.html
+5bccace5db8277ec099ecfe184b641dc357678ed6e160f3f5736cef4ab77581d  index.html
 dde5b15d2eaca679429937934ed5ac958fb3974a39f088edba176779e0986dc1  latch-kernel-0.2.0-preview.1.tgz
+6abea2daf1eafeefaf927780ed3d69156084220be8e36d5fe4ca45a060cf4968  machineyearningengineer-latch-kernel-0.2.0-preview.1.tgz

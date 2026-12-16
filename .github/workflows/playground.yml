@@ -17,7 +17,7 @@ jobs:
       - name: Verify the playground and SDK
         run: |
           mkdir public
-          cp index.html latch-kernel-*.tgz SHA256SUMS.txt public/
+          cp index.html latch-kernel-*.tgz machineyearningengineer-latch-kernel-*.tgz SHA256SUMS.txt public/
           cd public
           sha256sum --check SHA256SUMS.txt
       - uses: actions/upload-pages-artifact@v4
