@@ -1,0 +1,27 @@
+{
+  "policy": {
+    "layers": [
+      {
+        "rules": [
+          {"route":"github","tool":"read","verdict":"allow","requireReadOnly":true,"rejectDestructive":true},
+          {"route":"github","tool":"delete_repository","verdict":"gate"},
+          {"route":"github","tool":"billing","verdict":"deny"}
+        ],
+        "blockedTools":["github__private"],
+        "budget":"1.20"
+      },
+      {"rules":[{"route":"*","tool":"*","verdict":"allow"}],"needs":["review"],"budget":"0.05"}
+    ]
+  },
+  "cases": [
+    [{"route":"github","tool":"read","readOnlyHint":true,"satisfiedNeeds":["review"],"estimatedCost":"0.05"},"allow","ruleMatch","50000"],
+    [{"route":"github","tool":"read","readOnlyHint":true,"destructiveHint":true,"satisfiedNeeds":["review"]},"deny","defaultDeny",null],
+    [{"route":"github","tool":"delete_repository","satisfiedNeeds":["review"],"estimatedCost":"0.02"},"gate","ruleMatch","20000"],
+    [{"route":"github","tool":"delete_repository","satisfiedNeeds":["review"],"estimatedCost":"0.050001"},"deny","overBudget","50001"],
+    [{"route":"github","tool":"delete_repository","estimatedCost":"0"},"deny","unsatisfiedNeed","0"],
+    [{"route":"github","tool":"delete_repository","satisfiedNeeds":["review"]},"deny","missingEstimate",null],
+    [{"route":"github","tool":"billing","satisfiedNeeds":["review"]},"deny","ruleMatch",null],
+    [{"route":"github","tool":"private","estimatedCost":"1"},"hide","blockedTool","1000000"],
+    [{"route":"other","tool":"read","satisfiedNeeds":["review"]},"deny","defaultDeny",null]
+  ]
+}

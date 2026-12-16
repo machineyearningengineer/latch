@@ -85,3 +85,31 @@ jobs:
           push: false
           cache-from: type=gha,scope=docker-amd64
           cache-to: type=gha,mode=max,scope=docker-amd64
+
+  wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm
+      - run: cargo install --locked wasm-bindgen-cli --version 0.2.130
+      - run: scripts/wasm/check.sh
+      - run: cargo test --locked -p latch-wasm
+      - run: npm pack
+        working-directory: npm/kernel
+      - run: npx --yes --package typescript@5.9.3 tsc --strict --noEmit --module nodenext --target es2022 test/types.ts
+        working-directory: npm/kernel
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wasm-preview
+          path: |
+            site/playground.html
+            npm/kernel/*.tgz
+          if-no-files-found: error

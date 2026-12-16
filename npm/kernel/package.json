@@ -1,0 +1,22 @@
+{
+  "name": "@latch/kernel",
+  "version": "0.2.0-preview.1",
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "Local MCP policy and budget previews using the Latch Rust kernel",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/machineyearningengineer/latch.git",
+    "directory": "npm/kernel"
+  },
+  "files": ["index.js", "index.d.ts", "dist"],
+  "exports": {
+    ".": { "types": "./index.d.ts", "import": "./index.js" },
+    "./kernel.wasm": "./dist/latch_wasm_bg.wasm"
+  },
+  "scripts": {
+    "build": "../../scripts/wasm/build.sh",
+    "test": "node --test test/*.test.js",
+    "prepack": "npm run build && npm test"
+  }
+}

@@ -4,3 +4,6 @@
 *.db-wal
 .DS_Store
 /npm/latch/vendor
+/npm/kernel/dist/
+/npm/kernel/*.tgz
+/site/playground.html

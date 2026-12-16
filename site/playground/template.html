@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Policy playground — Latch</title>
+<style>/* CSS */</style>
+</head>
+<body>
+<header>
+  <strong>latch</strong>
+  <a href="#sdk" id="show">View SDK example</a>
+</header>
+<main>
+  <h1>Policy playground</h1>
+  <p>Try a tool call against a policy. WebAssembly runs the check locally. No tool runs and no money moves.</p>
+  <div class="layout">
+    <section aria-labelledby="request">
+      <h2 id="request">Tool call</h2>
+      <label for="example">Example</label>
+      <select id="example">
+        <option value="delete_repository">Delete a repository</option>
+        <option value="read_issue">Read an issue</option>
+        <option value="change_billing">Change billing details</option>
+        <option value="export_keys">Export keys</option>
+        <option value="over">Exceed the budget</option>
+      </select>
+      <div class="pair">
+        <div><label for="route">Route</label><input id="route" value="github" spellcheck="false"></div>
+        <div><label for="tool">Tool</label><input id="tool" value="delete_repository" spellcheck="false"></div>
+      </div>
+      <label for="cost">Estimated cost in USD</label>
+      <input id="cost" type="text" inputmode="decimal" value="0.02" placeholder="Unknown">
+      <label for="needs">Satisfied needs</label>
+      <input id="needs" placeholder="Comma-separated names" spellcheck="false">
+      <div class="flags">
+        <label><input type="checkbox" id="read"> Read-only hint</label>
+        <label><input type="checkbox" id="destructive" checked> Destructive hint</label>
+      </div>
+    </section>
+    <section class="result" aria-labelledby="decision" aria-live="polite" aria-atomic="true">
+      <h2 id="decision">Decision</h2>
+      <div class="signal">
+        <svg viewBox="0 0 64 64" aria-hidden="true" fill="currentColor">
+          <g id="shell">
+            <path d="M22 8H25V17H22C19.239 17 17 19.239 17 22V42C17 44.761 19.239 47 22 47H25V56H22C14.268 56 8 49.732 8 42V22C8 14.268 14.268 8 22 8Z"/>
+            <path d="M42 8H39V17H42C44.761 17 47 19.239 47 22V42C47 44.761 44.761 47 42 47H39V56H42C49.732 56 56 49.732 56 42V22C56 14.268 49.732 8 42 8Z"/>
+          </g>
+          <rect id="cam" x="15" y="27" width="34" height="10" rx="5"/>
+        </svg>
+        <output id="verdict">Loading</output>
+      </div>
+      <p id="why">The local policy module is starting.</p>
+      <div class="meter"><div id="bar"></div></div>
+      <div class="amounts"><span id="estimate"></span><span id="cap"></span></div>
+    </section>
+  </div>
+  <section>
+    <div class="toolbar">
+      <h2><label for="policy">Policy JSON</label></h2>
+      <button id="reset">Reset example</button>
+    </div>
+    <textarea id="policy" spellcheck="false" rows="12" aria-describedby="hint"></textarea>
+    <p id="hint">Edits apply immediately. Each layer must allow the call. The strictest matching rule and lowest budget win.</p>
+  </section>
+  <details id="sdk">
+    <summary>SDK request and result</summary>
+    <pre id="code"></pre>
+  </details>
+  <noscript>This playground requires JavaScript and WebAssembly.</noscript>
+</main>
+<footer>Only the host can verify a lease, approve a call and reserve funds.</footer>
+<script type="module">/* APP */</script>
+</body>
+</html>
