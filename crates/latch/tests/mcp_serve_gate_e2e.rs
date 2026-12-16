@@ -253,7 +253,6 @@ fn mcp_serve_negotiates_legacy_versions_and_ignores_client_input_responses() {
         "upstream called after a deny"
     );
 
-    drop(send);
     drop(stdin);
     assert!(serve.wait().unwrap().success());
 }
