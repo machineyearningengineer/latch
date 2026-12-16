@@ -79,8 +79,10 @@ pub async fn bind_http_proxy(
                     let Ok((stream, _peer)) = accepted else {
                         continue;
                     };
+                    let Some(active) = state.admit(&mut shutdown_rx).await else { break };
                     let st = Arc::clone(&state);
                     tokio::spawn(async move {
+                        let _active = active;
                         let io = TokioIo::new(stream);
                         let svc = service_fn(move |req| {
                             let st = Arc::clone(&st);

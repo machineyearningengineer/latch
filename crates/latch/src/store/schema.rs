@@ -273,6 +273,15 @@ fn check(
     Ok(Some(db_ver))
 }
 
+/// Check the on-disk version before stopping a daemon. Never migrate here.
+pub(crate) fn preflight(path: &Path) -> Result<(), StoreError> {
+    if path.try_exists()? {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        schema_version(&conn)?;
+    }
+    Ok(())
+}
+
 fn schema_version(conn: &Connection) -> Result<Option<i64>, crate::store::StoreError> {
     if !conn.table_exists(None, "schema_meta")? {
         return Ok(None);

@@ -69,6 +69,7 @@ pub(super) struct ActiveLease {
 
 /// Shared state for the authenticated loopback HTTP/2 reverse proxy.
 pub struct HttpProxyState {
+    pub(crate) activity: Arc<tokio::sync::RwLock<()>>,
     pub paths: StatePaths,
     pub master_key: MasterKey,
     pub owner_id: [u8; 16],
@@ -83,6 +84,17 @@ pub struct HttpProxyState {
 }
 
 impl HttpProxyState {
+    /// Wait out a failed idle check, but never wait on a completed handover.
+    pub(crate) async fn admit(
+        &self,
+        stop: &mut watch::Receiver<bool>,
+    ) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
+        tokio::select! {
+            _ = stop.changed() => None,
+            active = self.activity.clone().read_owned() => Some(active),
+        }
+    }
+
     /// Initializes proxy state with master key, budget manager, gate broker, and presets.
     pub fn new(paths: StatePaths, master_key: MasterKey) -> Result<Arc<Self>, String> {
         paths.ensure_dirs().map_err(|e| e.to_string())?;
@@ -98,6 +110,7 @@ impl HttpProxyState {
         let refresh = RefreshCoordinator::new(paths.lock_dir.clone()).map_err(|e| e.to_string())?;
 
         Ok(Arc::new(Self {
+            activity: Arc::default(),
             budgets: BudgetManager::new(Some(paths.db_file.clone())),
             gates: GateBroker::new(paths.db_file.clone()),
             refresh,

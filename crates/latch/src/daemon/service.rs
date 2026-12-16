@@ -67,6 +67,10 @@ pub fn installed_service_manager(
 /// `None` when the daemon is not managed; otherwise the outcome, with a message for the operator.
 pub async fn restart_via_manager(data_sock: &Path) -> Option<Result<String, String>> {
     let home = PathBuf::from(std::env::var_os("HOME")?);
+    // The generated service runs against the default home only.
+    if data_sock != home.join(brand::CONFIG_DIR).join(brand::DATA_SOCKET) {
+        return None;
+    }
     let uid = std::fs::metadata(&home).ok()?.uid();
     let manager = installed_service_manager(std::env::consts::OS, &home, uid, brand::APP_NAME)?;
     let (program, args) = manager.restart_command();
@@ -85,7 +89,7 @@ pub async fn restart_via_manager(data_sock: &Path) -> Option<Result<String, Stri
     if !status.is_some_and(|s| s.success()) {
         return Some(Err(format!("{program} {} failed", args.join(" "))));
     }
-    for _ in 0..40 {
+    for _ in 0..300 {
         tokio::time::sleep(Duration::from_millis(50)).await;
         if is_daemon_alive(data_sock).await {
             return Some(Ok(format!("daemon restarted via {program}")));

@@ -2,6 +2,7 @@
 
 pub mod ipc;
 pub mod service;
+pub mod update;
 
 use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
@@ -92,11 +93,13 @@ pub async fn run_daemon(paths: StatePaths) -> Result<(), String> {
                 }
                 accepted = ctl_listener.accept() => {
                     if let Ok((stream, _)) = accepted {
+                        let Some(active) = ctl_http.admit(&mut ctl_rx).await else { break };
                         let r = Arc::clone(&ctl_router);
                         let hs = Arc::clone(&ctl_http);
                         let ha = ctl_http_addr.clone();
                         let tx = ctl_shutdown.clone();
                         tokio::spawn(async move {
+                            let _active = active;
                             handle_ctl_conn(stream, r, hs, ha, tx).await;
                         });
                     }
@@ -120,11 +123,13 @@ pub async fn run_daemon(paths: StatePaths) -> Result<(), String> {
                 }
                 accepted = data_listener.accept() => {
                     if let Ok((stream, _)) = accepted {
+                        let Some(active) = data_http.admit(&mut data_rx).await else { break };
                         let r = Arc::clone(&data_router);
                         let hs = Arc::clone(&data_http);
                         let db = data_db.clone();
                         let ha = data_http_addr.clone();
                         tokio::spawn(async move {
+                            let _active = active;
                             handle_data_conn(stream, r, hs, db, ha).await;
                         });
                     }
@@ -133,7 +138,12 @@ pub async fn run_daemon(paths: StatePaths) -> Result<(), String> {
         }
     });
 
+    let mut replacement = None;
     tokio::select! {
+        next = update::when_idle(http_state, &router) => {
+            replacement = Some(next);
+            let _ = shutdown_tx.send(true);
+        }
         _ = tokio::signal::ctrl_c() => {
             let _ = shutdown_tx.send(true);
         }
@@ -157,6 +167,9 @@ pub async fn run_daemon(paths: StatePaths) -> Result<(), String> {
     router.shutdown().await;
     for (path, ours) in owned_sockets {
         remove_owned_socket(path, ours);
+    }
+    if let Some(next) = replacement {
+        return next.exec();
     }
     Ok(())
 }
@@ -520,6 +533,7 @@ async fn handle_data_conn(
     }
     let resp = match request {
         Ok(DataRequest::Ping) => DataResponse::Pong {
+            schema: Some(crate::store::schema::SCHEMA_VERSION),
             pid: std::process::id(),
             version: Some(crate::compat::current_version().to_owned()),
             ipc_protocol: Some(crate::compat::IPC_PROTOCOL_VERSION),
