@@ -23,6 +23,7 @@ use crate::store::{NewEvent, Store};
 /// Streaming response body that aborts immediately when the sender drops on revocation.
 pub struct ProxyBody {
     inner: ProxyBodyInner,
+    pub(super) activity: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
 }
 
 enum ProxyBodyInner {
@@ -33,6 +34,7 @@ enum ProxyBodyInner {
 impl ProxyBody {
     pub fn full(msg: impl Into<Bytes>) -> Self {
         Self {
+            activity: None,
             inner: ProxyBodyInner::Full(Full::new(msg.into())),
         }
     }
@@ -43,6 +45,7 @@ impl ProxyBody {
 
     pub fn stream(rx: mpsc::Receiver<Result<Frame<Bytes>, std::io::Error>>) -> Self {
         Self {
+            activity: None,
             inner: ProxyBodyInner::Stream(rx),
         }
     }

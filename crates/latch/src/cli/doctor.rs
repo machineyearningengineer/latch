@@ -61,8 +61,16 @@ pub async fn cmd_doctor(args: &[String]) -> ExitCode {
                 );
             }
         }
-        _ => {
-            println!("daemon:  stopped");
+        Err(crate::daemon::ipc::IpcError::DaemonUnavailable) => {
+            println!("daemon:  stopped or unreachable")
+        }
+        Err(err) => {
+            println!("daemon:  failed to query ({err})");
+            issues += 1;
+        }
+        Ok(_) => {
+            println!("daemon:  unexpected reply to ping");
+            issues += 1;
         }
     }
     println!("cli:     v{cli_ver}");

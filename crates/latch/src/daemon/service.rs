@@ -73,6 +73,14 @@ pub async fn restart_via_manager(data_sock: &Path) -> Option<Result<String, Stri
     }
     let uid = std::fs::metadata(&home).ok()?.uid();
     let manager = installed_service_manager(std::env::consts::OS, &home, uid, brand::APP_NAME)?;
+    let previous = tokio::time::timeout(
+        Duration::from_secs(1),
+        crate::daemon::ipc::ping_daemon(data_sock),
+    )
+    .await
+    .ok()
+    .flatten()
+    .map(|p| p.0);
     let (program, args) = manager.restart_command();
     let extra_env: Vec<(&str, String)> = std::env::var("XDG_RUNTIME_DIR")
         .ok()
@@ -91,12 +99,20 @@ pub async fn restart_via_manager(data_sock: &Path) -> Option<Result<String, Stri
     }
     for _ in 0..300 {
         tokio::time::sleep(Duration::from_millis(50)).await;
-        if let Ok(DataResponse::Pong {
+        if let Ok(Ok(DataResponse::Pong {
+            pid,
             schema,
             ipc_protocol,
             ..
-        }) = send_data(data_sock, &DataRequest::Ping).await
+        })) = tokio::time::timeout(
+            Duration::from_secs(1),
+            send_data(data_sock, &DataRequest::Ping),
+        )
+        .await
         {
+            if Some(pid) == previous {
+                continue;
+            }
             if schema != Some(crate::store::schema::SCHEMA_VERSION)
                 || ipc_protocol.unwrap_or(1) != crate::compat::IPC_PROTOCOL_VERSION
             {

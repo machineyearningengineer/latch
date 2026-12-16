@@ -147,7 +147,7 @@ pub(super) struct Replacement {
 impl Replacement {
     pub(super) fn exec(self) -> Result<(), String> {
         if !trusted_path(&self.path, self.id.2) || identity(&self.path) != Some(self.id) {
-            return Err("Latch changed again during handover. Restart the daemon.".into());
+            return Err("Latch changed again during handover".into());
         }
         let err = daemon_command(&self.path)
             .map_err(|e| e.to_string())?
@@ -171,17 +171,21 @@ pub(super) async fn when_idle(
     else {
         return std::future::pending().await;
     };
-    let mut checked = None;
+    let mut checked: Option<(Identity, bool)> = None;
+    let mut retry_at = tokio::time::Instant::now();
     loop {
         tokio::time::sleep(Duration::from_secs(10)).await;
         let Some(id) = identity(&path) else { continue };
         if id == original || id.2 != original.2 {
             continue;
         }
-        if checked.is_none_or(|(last, _)| last != id) {
+        if checked
+            .is_none_or(|(last, ok)| last != id || (!ok && tokio::time::Instant::now() >= retry_at))
+        {
             let ok = trusted_path(&path, original.2)
                 && probe(&path).await.is_some_and(|build| build.compatible());
             if !ok {
+                retry_at = tokio::time::Instant::now() + Duration::from_secs(60);
                 eprintln!("Installed Latch failed update checks. Keeping the running daemon.");
             }
             checked = Some((id, ok));
@@ -189,8 +193,8 @@ pub(super) async fn when_idle(
         if checked != Some((id, true)) {
             continue;
         }
-        // Admission and idle check must be indivisible. Connection handlers
-        // hold the read side until their last response, including HTTP streams.
+        // Admission and idle check must be indivisible. IPC connections,
+        // HTTP bodies and upstream settlement tasks hold the read side.
         let Ok(idle) = state.activity.clone().try_write_owned() else {
             continue;
         };

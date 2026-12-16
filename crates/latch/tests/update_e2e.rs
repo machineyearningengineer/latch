@@ -47,6 +47,24 @@ fn replacement_waits_for_connection_and_execs_in_place() {
     connection
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
+    connection.write_all(b"{\"op\":\"top\"}\n").unwrap();
+    let mut line = String::new();
+    BufReader::new(&connection).read_line(&mut line).unwrap();
+    let top: serde_json::Value = serde_json::from_str(&line).unwrap();
+    let addr = top["snapshot"]["http_addr"].as_str().unwrap();
+    let mut idle = std::net::TcpStream::connect(addr).unwrap();
+    idle.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    write!(idle, "GET / HTTP/1.1\r\nHost: {addr}\r\n\r\n").unwrap();
+    line.clear();
+    BufReader::new(&idle).read_line(&mut line).unwrap();
+    assert!(line.starts_with("HTTP/1.1"));
+    // The data socket handles one RPC per connection. Hold a new one
+    // across the first update check, alongside the idle HTTP pool.
+    drop(connection);
+    let mut connection = UnixStream::connect(&socket).unwrap();
+    connection
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
     let identity = |m: fs::Metadata| (m.ino(), m.ctime(), m.ctime_nsec());
     let old = identity(socket.metadata().unwrap());
     fs::copy(&bin, root.join("new")).unwrap();

@@ -64,11 +64,10 @@ cp "$src" "$dest"
   run(["--update"], false, "1.1.0");
   assert.equal(fs.statSync(bin).ino, old);
   release("1.1.0");
-  const lock = file("bin/.latch-promoting");
-  fs.mkdirSync(lock);
-  run(["--update"], false, "1.1.0");
-  assert.equal(fs.statSync(bin).ino, old);
-  fs.rmdirSync(lock);
+  // Simulate an interruption between updating the receipt and replacing the binary.
+  const receipt = file("bin/.latch-release");
+  const prior = fs.readFileSync(receipt, "utf8").trim().split(" ")[1];
+  fs.writeFileSync(receipt, `latest pending ${prior}\n`);
   run(["--update"], true, "1.1.0");
   assert.notEqual(fs.statSync(bin).ino, old);
   assert.equal(execFileSync(bin, ["--version"], {encoding:"utf8"}).trim(), "latch 1.1.0");
@@ -81,6 +80,10 @@ cp "$src" "$dest"
   run([], true, "1.2.0");
   fs.appendFileSync(bin, "# replaced externally");
   run(["--update"], false, "1.3.0");
+
+  fs.writeFileSync(bin, "#!/bin/sh\nexit 1\n");
+  run([], false, "1.2.0");
+  run(["--repair"], true, "1.2.0");
 
   fs.copyFileSync(path.join(__dirname, "../npm/latch/install.js"), file("install.js"));
   write("package.json", JSON.stringify(pkg));

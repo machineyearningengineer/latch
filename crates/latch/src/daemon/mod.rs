@@ -36,6 +36,17 @@ use crate::store::Store;
 pub async fn run_daemon(paths: StatePaths) -> Result<(), String> {
     paths.ensure_dirs().map_err(|e| e.to_string())?;
     let _lock = acquire_daemon_lock(&paths.root)?;
+    // Keep ownership even if a replacement disappears after draining. Reopen
+    // the listeners with the loaded image, without trusting a different file.
+    while let Some(next) = serve(&paths).await? {
+        if let Err(err) = next.exec() {
+            eprintln!("{err}. Resuming the running Latch build.");
+        }
+    }
+    Ok(())
+}
+
+async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String> {
     let master_key = load_or_create_master_key(&paths.root, paths.master_key_override.as_deref())
         .map_err(|e| e.to_string())?;
     {
@@ -168,10 +179,7 @@ pub async fn run_daemon(paths: StatePaths) -> Result<(), String> {
     for (path, ours) in owned_sockets {
         remove_owned_socket(path, ours);
     }
-    if let Some(next) = replacement {
-        return next.exec();
-    }
-    Ok(())
+    Ok(replacement)
 }
 
 pub(crate) const DAEMON_LOCK: &str = "daemon.lock";

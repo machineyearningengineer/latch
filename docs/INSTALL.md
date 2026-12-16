@@ -8,9 +8,9 @@ and IPC generation. Run `latch doctor` to compare them with the running daemon.
 
 The daemon checks its executable every ten seconds. After an atomic replacement
 it checks the file owner, permissions, version, schema and IPC generation. It
-waits for open client connections, active leases, pending approvals and parked
-evaluations to clear before switching in place. A long-lived client can delay
-activation. Set `LATCH_AUTO_RESTART=0` in the daemon's environment to opt out.
+waits for IPC requests, HTTP streams, active leases, pending approvals and
+parked evaluations to finish before switching in place. Idle HTTP connections
+can reconnect to the new daemon. Set `LATCH_AUTO_RESTART=0` in the daemon's environment to opt out.
 The daemon itself never downloads releases.
 
 On the first upgrade from a legacy daemon, check `latch top` for active work,
@@ -31,7 +31,8 @@ enough free space for a copy. Protect these files like the original database.
 If the database is newer than the binary, install a build that supports the
 recorded schema. Keep the database and its version markers intact. Restoring an
 old snapshot can lose newer activity and invalidate rotated OAuth tokens.
-Snapshots require the original master key.
+Snapshots require the original master key. Remove outdated snapshots once
+you have verified the upgrade and your regular backups.
 
 ## Homebrew (macOS and Linux)
 
@@ -56,7 +57,10 @@ curl -fsSL https://raw.githubusercontent.com/machineyearningengineer/latch/main/
 Re-run the command to upgrade. Set `LATCH_INSTALL_DIR` for a custom path or
 `LATCH_VERSION=v0.2.0` for an exact stable release. The installer refuses
 downgrades. It verifies the archive and executable version before renaming
-the staged file into place.
+the staged file into place. Upgrading an existing installation uses Python 3
+for crash-safe file locking. If an installer-managed executable can no longer
+run, use `sh scripts/install.sh --repair` after checking the target release.
+Repair cannot check the version of a broken executable.
 
 ### Optional daily native updates
 

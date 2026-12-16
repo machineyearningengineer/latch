@@ -23,6 +23,8 @@ class Schedule(unittest.TestCase):
 
                 def run(cmd, check):
                     calls.append(cmd)
+                    if "bootout" in cmd:
+                        self.assertFalse(check)
 
                 with self.assertRaises(SystemExit):
                     schedule(home, system, True, run)

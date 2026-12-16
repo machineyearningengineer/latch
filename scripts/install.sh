@@ -43,8 +43,8 @@ digest() {
 }
 
 case "${1:-}" in
-  ""|--update|--check) MODE=${1:-install} ;;
-  *) fail "Usage: install.sh [--check | --update]" ;;
+  ""|--update|--check|--repair) MODE=${1:-install} ;;
+  *) fail "Usage: install.sh [--check | --update | --repair]" ;;
 esac
 BIN="$INSTALL_DIR/latch"
 RECEIPT="$INSTALL_DIR/.latch-release"
@@ -53,9 +53,10 @@ if [ "$MODE" = --update ]; then
   # A scheduled job may only manage our own, unpinned, unchanged install.
   [ "$VERSION" = latest ] || exit 0
   [ -f "$BIN" ] && [ -f "$RECEIPT" ] || fail "Run the native installer manually first"
-  read -r channel hash < "$RECEIPT"
+  read -r channel expected previous < "$RECEIPT"
   [ "$channel" = latest ] || exit 0
-  [ "$(digest "$BIN")" = "$hash" ] || fail "Installed binary changed outside this installer"
+  hash=$(digest "$BIN")
+  [ "$hash" = "$expected" ] || [ "$hash" = "$previous" ] || fail "Installed binary changed outside this installer"
 fi
 
 if [ "$VERSION" = latest ]; then
@@ -70,8 +71,13 @@ fi
 valid() { printf '%s\n' "$1" | awk 'NR != 1 || !/^[0-9]+\.[0-9]+\.[0-9]+$/ {exit 1}'; }
 valid "$release" || fail "Expected a stable MAJOR.MINOR.PATCH release"
 current=none
+original=none
 if [ -f "$BIN" ]; then
-  info=$("$BIN" --version)
+  original=$(digest "$BIN")
+  if ! info=$("$BIN" --version); then
+    [ "$MODE" = --repair ] && [ -f "$RECEIPT" ] || fail "Broken native install. Use --repair to replace it"
+    info="latch 0.0.0"
+  fi
   current=${info#latch }
   valid "$current" && [ "$info" = "latch $current" ] || fail "Unrecognized installed binary"
   if ! awk -v a="$release" -v b="$current" 'BEGIN {
@@ -123,22 +129,38 @@ PY
 fi
 hash_new=$(digest "$stage")
 printf '%s %s\n' "$VERSION" "$hash_new" > "$TMP_DIR/receipt"
-# Serialize promotion and recheck after the download. Never clobber a newer
-# installation or a pin created while a scheduled update was in flight.
-lock="$INSTALL_DIR/.latch-promoting"
-mkdir "$lock" || fail "Another installation is in progress"
-trap 'rmdir "$lock"; rm -rf "$TMP_DIR"' EXIT
-[ ! -L "$BIN" ] || fail "Installation changed"
-if [ "$current" = none ]; then
+if [ "$original" = none ]; then
+  # A hard link never replaces an installation created during our download.
   [ ! -e "$BIN" ] || fail "Installation changed"
+  ln "$stage" "$BIN" || fail "Installation changed"
+  mv -f "$TMP_DIR/receipt" "$RECEIPT"
 else
-  [ "$("$BIN" --version)" = "latch $current" ] || fail "Installation changed"
+  # Kernel locks disappear even after SIGKILL. Check the installed bytes again
+  # under the lock. A transitional receipt covers both sides of the rename.
+  python3 - "$stage" "$BIN" "$original" "$VERSION" "$hash_new" "$MODE" <<'PY'
+from pathlib import Path
+import fcntl, hashlib, os, sys
+stage, binary = map(Path, sys.argv[1:3])
+original, version, digest, mode = sys.argv[3:]
+receipt = binary.with_name(".latch-release")
+lock = os.open(binary.parent, os.O_RDONLY)
+try:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    raise SystemExit("Another installation is in progress")
+if binary.is_symlink() or hashlib.sha256(binary.read_bytes()).hexdigest() != original:
+    raise SystemExit("Installation changed")
+if mode == "--update":
+    channel, *hashes = receipt.read_text().split()
+    if channel != "latest" or original not in hashes:
+        raise SystemExit("Installation changed")
+pending = stage.with_name("pending")
+pending.write_text(f"{version} {digest} {original}\n")
+os.replace(pending, receipt)
+os.replace(stage, binary)
+os.replace(stage.with_name("receipt"), receipt)
+PY
 fi
-if [ "$MODE" = --update ]; then
-  [ "$(cat "$RECEIPT")" = "latest $hash" ] && [ "$(digest "$BIN")" = "$hash" ] || fail "Installation changed"
-fi
-mv -f "$stage" "$BIN"
-mv -f "$TMP_DIR/receipt" "$RECEIPT"
 echo "Installed latch $release to $BIN"
 case ":$PATH:" in
   *":$INSTALL_DIR:"*) ;;

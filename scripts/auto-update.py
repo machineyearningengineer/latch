@@ -62,8 +62,8 @@ WantedBy=timers.target
         receipt = binary.with_name(".latch-release")
         if binary.is_symlink() or not binary.is_file() or not receipt.is_file():
             raise SystemExit("Install with scripts/install.sh in ~/.local/bin first")
-        expected = "latest " + hashlib.sha256(binary.read_bytes()).hexdigest()
-        if receipt.read_text().strip() != expected:
+        channel, *hashes = receipt.read_text().split()
+        if channel != "latest" or hashlib.sha256(binary.read_bytes()).hexdigest() not in hashes:
             raise SystemExit("Pinned or externally modified installation")
         source = Path(__file__).with_name("install.sh").read_bytes()
         if system == "Darwin" and agent.exists():
@@ -74,7 +74,7 @@ WantedBy=timers.target
     else:
         if not any(p.exists() for p in files):
             return
-        run(stop, check=True)
+        run(stop, check=system != "Darwin")
         for path in [*files, updater]:
             path.unlink(missing_ok=True)
     if system == "Linux":
