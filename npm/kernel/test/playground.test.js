@@ -7,7 +7,11 @@ import {readFileSync} from 'node:fs';
 test('standalone playground updates, clears stale decisions and resets', async () => {
   const html = readFileSync(new URL('../../../site/playground.html', import.meta.url), 'utf8');
   const source = html.match(/<script type="module">([\s\S]*?)<\/script>/)[1];
-  assert.doesNotMatch(source, /WASM_BASE64|@latch\/kernel/);
+  const { name, version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url)));
+  assert.ok(!source.includes(name));
+  assert.doesNotMatch(source, /WASM_BASE64/);
+  const archive = name.slice(1).replace('/', '-') + '-' + version + '.tgz';
+  assert.ok(html.includes('/' + archive + '" download'));
   class Element extends EventTarget {
     style = {};
     dataset = {};

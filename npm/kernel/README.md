@@ -1,4 +1,4 @@
-# @latch/kernel
+# @machineyearningengineer/latch-kernel
 
 Preview an MCP tool call in a browser, Node.js or a worker with the same Rust policy evaluator as Latch. The package has no runtime npm dependencies. The host supplies the Wasm module. No credentials, tool sessions or sandbox are needed.
 
@@ -6,11 +6,13 @@ Preview an MCP tool call in a browser, Node.js or a worker with the same Rust po
 
 ## Build and try it
 
-Open the [policy playground](https://machineyearningengineer.github.io/latch/) or install the preview directly from GitHub Pages.
+Open the [policy playground](https://machineyearningengineer.github.io/latch/) or install the SDK preview from npm.
 
 ```sh
-npm install https://machineyearningengineer.github.io/latch/latch-kernel-0.2.0-preview.1.tgz
+npm install @machineyearningengineer/latch-kernel@preview
 ```
+
+You can also [download the preview tarball](https://machineyearningengineer.github.io/latch/machineyearningengineer-latch-kernel-0.2.0-preview.1.tgz) and install it locally.
 
 From a Latch checkout with stable Rust, rustup and Node.js 22 or later, run
 
@@ -26,15 +28,15 @@ npm pack
 
 Open `site/playground.html` from the repository root in a modern browser. Everything runs within the file, including edits to the example policy. The HTML and Wasm bindings are generated files. For static hosting, copy the HTML as a single file.
 
-To use your own build, install the generated tarball in a consuming project with `npm install /path/to/latch-kernel-0.2.0-preview.1.tgz`.
+To use your own build, install the generated tarball in a consuming project with `npm install /path/to/machineyearningengineer-latch-kernel-0.2.0-preview.1.tgz`.
 
 ## Evaluate a request
 
 ```js
 import { readFile } from 'node:fs/promises';
-import { init, createLatch } from '@latch/kernel';
+import { init, createLatch } from '@machineyearningengineer/latch-kernel';
 
-init(await readFile(new URL(import.meta.resolve('@latch/kernel/kernel.wasm'))));
+init(await readFile(new URL(import.meta.resolve('@machineyearningengineer/latch-kernel/kernel.wasm'))));
 
 const latch = createLatch({
   layers: [{
@@ -61,7 +63,7 @@ Use decimal USD strings with up to six fractional digits. Missing estimates unde
 ## Verify a signed snapshot
 
 ```js
-import { verifySnapshot } from '@latch/kernel';
+import { verifySnapshot } from '@machineyearningengineer/latch-kernel';
 
 const latch = verifySnapshot({payload, signature}, pinnedPublicKey);
 try {

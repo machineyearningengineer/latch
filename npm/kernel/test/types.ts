@@ -1,4 +1,4 @@
-import { init, createLatch, verifySnapshot, type Verdict } from '@latch/kernel';
+import { init, createLatch, verifySnapshot, type Verdict } from '@machineyearningengineer/latch-kernel';
 init(new Uint8Array());
 const policy = createLatch({ layers: [{rules: [{route:'github',tool:'read',verdict:'allow'}]}] });
 const verdict: Verdict = policy.evaluate({route:'github',tool:'read', estimatedCost:'0.01'}).verdict;

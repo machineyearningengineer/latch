@@ -1,4 +1,4 @@
-import { init, createLatch } from '@latch/kernel';
+import { init, createLatch } from '@machineyearningengineer/latch-kernel';
 
 const $ = id => document.getElementById(id);
 const panel = document.querySelector('.result');

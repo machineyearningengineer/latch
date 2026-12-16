@@ -3,11 +3,11 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { Worker } from 'node:worker_threads';
 import { once } from 'node:events';
-import { init, createLatch, verifySnapshot } from '@latch/kernel';
+import { init, createLatch, verifySnapshot } from '@machineyearningengineer/latch-kernel';
 
 const fixture = name => JSON.parse(readFileSync(new URL(
   '../../../crates/latch-wasm/tests/' + name + '.json', import.meta.url)));
-const module = new WebAssembly.Module(readFileSync(new URL(import.meta.resolve('@latch/kernel/kernel.wasm'))));
+const module = new WebAssembly.Module(readFileSync(new URL(import.meta.resolve('@machineyearningengineer/latch-kernel/kernel.wasm'))));
 init(module);
 
 test('module imports only binding glue', () => {

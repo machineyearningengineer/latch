@@ -1,7 +1,9 @@
 {
-  "name": "@latch/kernel",
+  "name": "@machineyearningengineer/latch-kernel",
   "version": "0.2.0-preview.1",
   "type": "module",
+  "publishConfig": { "access": "public", "tag": "preview" },
+  "homepage": "https://machineyearningengineer.github.io/latch/",
   "license": "Apache-2.0",
   "description": "Local MCP policy and budget previews using the Latch Rust kernel",
   "repository": {
