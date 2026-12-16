@@ -58,6 +58,7 @@ impl Env {
         )
         .env_remove(brand::LEASE_ENV)
         .env("LATCH_BIN", self.bin)
+        .env("RELAY", self.tmp.join(brand::APP_NAME))
         .env("DIR", &self.tmp);
         cmd
     }
@@ -207,7 +208,30 @@ fn gated_agent_cannot_approve_its_own_gate_but_the_operator_can() {
     assert!(!agent.wait().unwrap().success());
     assert!(!env.read("call.out").contains("pong"));
 
+    // An agent that reaches latch through a relay (the npm package's shim, npx, a tool shell)
+    // cannot approve from a sibling process either: the relay is not taken for the agent.
+    let shim = env.tmp.join(brand::APP_NAME);
+    std::fs::write(&shim, "#!/bin/sh\n\"$LATCH_BIN\" \"$@\"\n").unwrap();
+    std::fs::set_permissions(&shim, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let through_shim = AGENT_DECIDES.replacen("\"$LATCH_BIN\" mcp call", "\"$RELAY\" mcp call", 1);
+    let (mut agent, id) = env.agent(&through_shim, "");
+    assert_ne!(
+        env.wait_for("decide.code"),
+        "0",
+        "{}",
+        env.read("decide.out")
+    );
+    assert!(
+        env.read("decide.out")
+            .contains("must come from the operator")
+    );
+    assert!(env.pending().contains(&id), "gate must stay pending");
+    assert_ok(&env.latch(&["approve", &id, "--yes"]), "operator approve");
+    assert!(agent.wait().unwrap().success());
+
     // A process beneath `latch run` cannot approve the operator's pending gate either.
+    // (The shell making that call names the binary only as `$LATCH_BIN`, so it is not a relay:
+    // it stands in for an agent, and the test process approving it is the operator.)
     let mut caller = env
         .cmd("/bin/sh")
         .args([

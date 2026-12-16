@@ -1,5 +1,5 @@
-//! MCP `2026-07-28` additive extensions: `io.modelcontextprotocol/events`, Tasks (`SEP-2663`),
-//! Elicitation (`SEP-1036`) bound to `gates`, and lease-filtered Skills passthrough.
+//! Latch MCP server extensions: an in-memory `io.modelcontextprotocol/events` ring and
+//! lease-filtered Skills passthrough. Gated tool calls block until decided; there are no Tasks.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
@@ -16,7 +16,6 @@ use crate::config::UserConfig;
 use crate::custody::oauth::now_unix_ms;
 
 const MAX_EVENT_RING: usize = 1024;
-const MAX_TASKS: usize = 256;
 
 /// Event item emitted on `io.modelcontextprotocol/events`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,32 +36,6 @@ pub struct EventSubscription {
     pub created_at_ms: i64,
 }
 
-/// Lifecycle state for an MCP `SEP-2663` Task.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TaskStatus {
-    Working,
-    InputRequired,
-    Completed,
-    Failed,
-    Cancelled,
-}
-
-/// Tracked MCP `SEP-2663` Task, optionally bound to a single-use `gates` row (`SEP-1036`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct McpTask {
-    pub task_id: String,
-    pub route: String,
-    pub tool: String,
-    pub status: TaskStatus,
-    pub gate_id: Option<String>,
-    pub elicitation_prompt: Option<String>,
-    pub result: Option<Value>,
-    pub error: Option<String>,
-    pub created_at_ms: i64,
-    pub updated_at_ms: i64,
-}
-
 /// Lease-filtered MCP Skill descriptor.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SkillEntry {
@@ -74,14 +47,13 @@ pub struct SkillEntry {
     pub instructions: String,
 }
 
-/// In-memory hub for MCP `2026-07-28` extensions (`events`, `tasks`/`elicitation`, `skills`).
+/// In-memory hub for the `events` extension.
 #[derive(Clone)]
 pub struct McpExtensions {
     next_cursor: Arc<AtomicU64>,
     events: Arc<Mutex<VecDeque<McpEvent>>>,
     event_tx: broadcast::Sender<McpEvent>,
     subscriptions: Arc<Mutex<BTreeMap<String, EventSubscription>>>,
-    tasks: Arc<Mutex<BTreeMap<String, McpTask>>>,
 }
 
 impl Default for McpExtensions {
@@ -99,11 +71,10 @@ impl McpExtensions {
             events: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_EVENT_RING))),
             event_tx,
             subscriptions: Arc::new(Mutex::new(BTreeMap::new())),
-            tasks: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
-    /// Capabilities JSON advertised on MCP `initialize` for `2026-07-28` clients.
+    /// Capabilities JSON advertised on MCP `initialize`.
     #[must_use]
     pub fn capabilities_json() -> Value {
         json!({
@@ -113,14 +84,6 @@ impl McpExtensions {
                     "list": true,
                     "poll": true,
                     "subscriptions": true
-                },
-                "io.modelcontextprotocol/tasks": {
-                    "version": "SEP-2663",
-                    "cancel": true
-                },
-                "io.modelcontextprotocol/elicitation": {
-                    "version": "SEP-1036",
-                    "gateBound": true
                 },
                 "io.modelcontextprotocol/skills": {
                     "leaseFiltered": true
@@ -228,105 +191,6 @@ impl McpExtensions {
         sub
     }
 
-    /// Creates a tracked `SEP-2663` Task (optionally in `InputRequired` state bound to a `gate_id`).
-    pub async fn create_task(
-        &self,
-        route: &str,
-        tool: &str,
-        gate_id: Option<String>,
-        elicitation_prompt: Option<String>,
-    ) -> McpTask {
-        let now = now_unix_ms();
-        let status = if gate_id.is_some() {
-            TaskStatus::InputRequired
-        } else {
-            TaskStatus::Working
-        };
-        let task = McpTask {
-            task_id: uuid::Uuid::now_v7().to_string(),
-            route: route.to_owned(),
-            tool: tool.to_owned(),
-            status,
-            gate_id,
-            elicitation_prompt,
-            result: None,
-            error: None,
-            created_at_ms: now,
-            updated_at_ms: now,
-        };
-        {
-            let mut guard = self.tasks.lock().await;
-            if guard.len() >= MAX_TASKS
-                && let Some(oldest) = guard.keys().next().cloned()
-            {
-                guard.remove(&oldest);
-            }
-            guard.insert(task.task_id.clone(), task.clone());
-        }
-        self.publish_event(
-            "tasks/created",
-            Some(route),
-            json!({
-                "task_id": task.task_id,
-                "tool": task.tool,
-                "status": task.status,
-                "gate_id": task.gate_id,
-            }),
-        )
-        .await;
-        task
-    }
-
-    /// Transitions a task to `Completed`, `Failed`, or `Cancelled`.
-    pub async fn finish_task(
-        &self,
-        task_id: &str,
-        status: TaskStatus,
-        result: Option<Value>,
-        error: Option<String>,
-    ) -> Option<McpTask> {
-        let updated = {
-            let mut guard = self.tasks.lock().await;
-            let task = guard.get_mut(task_id)?;
-            task.status = status;
-            task.result = result;
-            task.error = error;
-            task.updated_at_ms = now_unix_ms();
-            task.clone()
-        };
-        self.publish_event(
-            "tasks/updated",
-            Some(&updated.route),
-            json!({
-                "task_id": updated.task_id,
-                "status": updated.status,
-            }),
-        )
-        .await;
-        Some(updated)
-    }
-
-    /// Fetches a task by ID (`tasks/get`).
-    pub async fn get_task(&self, task_id: &str) -> Option<McpTask> {
-        self.tasks.lock().await.get(task_id).cloned()
-    }
-
-    /// Lists tracked tasks (`tasks/list`).
-    pub async fn list_tasks(&self) -> Vec<McpTask> {
-        self.tasks.lock().await.values().cloned().collect()
-    }
-
-    /// Cancels a non-terminal task (`tasks/cancel`).
-    pub async fn cancel_task(&self, task_id: &str) -> Option<McpTask> {
-        self.finish_task(
-            task_id,
-            TaskStatus::Cancelled,
-            None,
-            Some("cancelled by caller".to_owned()),
-        )
-        .await
-    }
-
     async fn events_after(&self, after_cursor: u64, route_filter: Option<&str>) -> Vec<McpEvent> {
         let ring = self.events.lock().await;
         ring.iter()
@@ -425,7 +289,7 @@ mod tests {
     use crate::config::RouteConfig;
 
     #[tokio::test]
-    async fn events_publish_poll_and_tasks_bound_to_gate() {
+    async fn events_publish_and_poll() {
         let ext = McpExtensions::new();
         let e1 = ext
             .publish_event("tool/called", Some("systems-learning"), json!({"ok": true}))
@@ -435,28 +299,13 @@ mod tests {
             .await;
         assert_eq!(polled.len(), 1);
         assert_eq!(polled[0].cursor, e1.cursor);
+    }
 
-        let task = ext
-            .create_task(
-                "porkbun",
-                "update_dns",
-                Some("gate-123".to_owned()),
-                Some("Update DNS A record?".to_owned()),
-            )
-            .await;
-        assert_eq!(task.status, TaskStatus::InputRequired);
-        assert_eq!(task.gate_id.as_deref(), Some("gate-123"));
-
-        let done = ext
-            .finish_task(
-                &task.task_id,
-                TaskStatus::Completed,
-                Some(json!({"ok": true})),
-                None,
-            )
-            .await
-            .unwrap();
-        assert_eq!(done.status, TaskStatus::Completed);
+    #[test]
+    fn capabilities_claim_no_tasks_or_elicitation() {
+        let caps = McpExtensions::capabilities_json().to_string();
+        assert!(!caps.contains("tasks"), "{caps}");
+        assert!(!caps.contains("elicitation"), "{caps}");
     }
 
     #[test]

@@ -6,13 +6,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use latch_kernel::{ApprovalProof, LeaseId};
+use latch_kernel::{ApprovalProof, LeaseId, brand};
 use thiserror::Error;
 use tokio::sync::Notify;
 
 use crate::action_card::{ActionCard, stderr_supports_color};
 use crate::custody::oauth::now_unix_ms;
-use crate::process::{descends_from, parent_pid};
+use crate::process::{command_line, descends_from, parent_pid};
 use crate::store::m2::GateStatus;
 use crate::store::{Store, StoreError};
 
@@ -30,6 +30,8 @@ pub enum GateError {
     Declined,
     #[error("approval timed out")]
     TimedOut,
+    #[error("too many approvals already pending on this route")]
+    TooManyPending,
     #[error("gate not found or already decided")]
     NotFound,
     #[error(
@@ -110,6 +112,9 @@ impl LocalUserPresence {
     }
 }
 
+/// Live pending gates allowed per route; further gated calls fail until some are decided or expire.
+pub const MAX_PENDING_GATES_PER_ROUTE: i64 = 8;
+
 /// Coordinates pending single-use digest-bound gates and live wakeups.
 #[derive(Clone)]
 pub struct GateBroker {
@@ -123,9 +128,15 @@ pub struct GateBroker {
 struct Requesters {
     /// `latch run` processes that minted a lease; the agent is their child.
     lease_runners: BTreeSet<u32>,
-    /// Processes that called a tool on `data.sock` (`latch mcp serve`); the agent is their parent.
+    /// Processes that called a tool on `data.sock` (`latch mcp serve`); the agent started them.
     tool_callers: BTreeSet<u32>,
+    /// The daemon; its children are the upstream servers it runs for agents.
+    server: Option<u32>,
 }
+
+/// Programs that only relay a `latch` command line to the binary: shells, npm and npx, and the
+/// npm package's `latch.js` shim. The agent is the first process above them.
+const LAUNCHERS: &[&str] = &["sh", "bash", "zsh", "dash", "fish", "npm", "npx"];
 
 impl GateBroker {
     #[must_use]
@@ -147,6 +158,11 @@ impl GateBroker {
         self.lock_requesters().tool_callers.insert(pid);
     }
 
+    /// Records the daemon, so the upstream servers it starts cannot approve.
+    pub fn note_server(&self, pid: u32) {
+        self.lock_requesters().server = Some(pid);
+    }
+
     /// Accepts an approval only from a peer that is identified and does not run beneath a
     /// gated agent. The agent shares the operator's OS user, so its environment proves nothing.
     pub fn ensure_operator(&self, decider: Option<u32>) -> Result<(), GateError> {
@@ -164,14 +180,13 @@ impl GateBroker {
             .lease_runners
             .retain(|&pid| parent_pid(pid).is_some());
         let mut roots = requesters.lease_runners.clone();
+        roots.extend(requesters.server);
         requesters
             .tool_callers
             .retain(|&pid| match parent_pid(pid) {
                 Some(parent) => {
                     // An orphaned caller's parent is init; that marks no agent.
-                    if parent > 1 {
-                        roots.insert(parent);
-                    }
+                    roots.extend(launch_host(parent));
                     true
                 }
                 None => false,
@@ -223,13 +238,17 @@ impl GateBroker {
         let expires_at_ms = now_ms + DEFAULT_GATE_TTL_MS;
         {
             let store = Store::open(&self.db_path)?;
-            let _ = store.create_or_get_gate(
-                lease_id,
-                route,
-                request_digest,
-                display_summary,
-                expires_at_ms,
-            )?;
+            store
+                .create_or_get_gate(
+                    lease_id,
+                    route,
+                    request_digest,
+                    display_summary,
+                    expires_at_ms,
+                    now_ms,
+                    MAX_PENDING_GATES_PER_ROUTE,
+                )?
+                .ok_or(GateError::TooManyPending)?;
         }
 
         let _parked = crate::pipe::mcp::eval::WaitGuard::enter(true);
@@ -284,6 +303,37 @@ impl GateBroker {
     pub fn notify_update(&self) {
         self.notify.notify_waiters();
     }
+}
+
+/// The first process at or above `pid` that is not a launcher; `None` at init.
+fn launch_host(mut pid: u32) -> Option<u32> {
+    for _ in 0..64 {
+        if pid <= 1 {
+            return None;
+        }
+        match command_line(pid) {
+            Some(cmd) if is_launcher(&cmd) => pid = parent_pid(pid)?,
+            _ => return Some(pid),
+        }
+    }
+    None
+}
+
+/// Whether a command line only relays a `latch` command (see [`LAUNCHERS`]).
+fn is_launcher(cmd: &str) -> bool {
+    let mut words = cmd
+        .split_whitespace()
+        .map(|w| w.rsplit('/').next().unwrap_or(w).trim_start_matches('-'));
+    let first = words.next().unwrap_or_default();
+    // `node /path/to/npx-cli.js ...` or `node /usr/local/bin/latch ...` (the npm shim).
+    let prog = if first.starts_with("node") {
+        words.next().unwrap_or_default()
+    } else {
+        first
+    };
+    let prog = prog.strip_suffix(".js").unwrap_or(prog);
+    let prog = prog.strip_suffix("-cli").unwrap_or(prog);
+    cmd.contains(brand::APP_NAME) && (prog == brand::APP_NAME || LAUNCHERS.contains(&prog))
 }
 
 /// Parses a UUID string (hyphenated or 32-char hex) into a 16-byte gate ID.
@@ -383,5 +433,42 @@ mod tests {
             ));
         }
         assert!(gates.ensure_operator(Some(std::process::id())).is_ok());
+    }
+
+    #[test]
+    fn upstream_servers_started_by_the_daemon_cannot_approve() {
+        let daemon = Agent::spawn();
+        let gates = broker();
+        gates.note_server(daemon.shell());
+        assert!(matches!(
+            gates.ensure_operator(Some(daemon.children[0])),
+            Err(GateError::NotOperator)
+        ));
+        assert!(gates.ensure_operator(Some(std::process::id())).is_ok());
+    }
+
+    #[test]
+    fn launchers_are_the_shells_and_package_runners_that_relay_latch() {
+        for relay in [
+            "/bin/zsh -c -l source snap.sh && eval 'latch mcp call gmail.send' && pwd -P",
+            "bash -c latch mcp serve",
+            "node /usr/local/bin/latch mcp serve",
+            "node /opt/lib/node_modules/@scope/latch/bin/latch.js mcp serve",
+            "npm exec @scope/latch mcp serve",
+            "node /opt/lib/node_modules/npm/bin/npx-cli.js -y @scope/latch mcp serve",
+            "/bin/sh /tmp/x/latch mcp call mock.ping",
+        ] {
+            assert!(is_launcher(relay), "{relay}");
+        }
+        for host in [
+            "-zsh",
+            "/bin/zsh -c cargo test",
+            "claude",
+            "node /opt/agent/cli.js --resume",
+            "/usr/bin/python3 server.py",
+            "tmux new -s latch",
+        ] {
+            assert!(!is_launcher(host), "{host}");
+        }
     }
 }

@@ -159,6 +159,9 @@ impl Store {
     }
 
     /// Creates a pending gate for `(lease_id, request_digest)` if absent, returning the row.
+    /// Returns `None` when the gate is new and `route` already has `max_pending` live pending
+    /// gates.
+    #[allow(clippy::too_many_arguments)]
     pub fn create_or_get_gate(
         &self,
         lease_id: [u8; 16],
@@ -166,7 +169,9 @@ impl Store {
         request_digest: [u8; 32],
         display_summary: &str,
         expires_at_ms: i64,
-    ) -> Result<GateRow, StoreError> {
+        now_ms: i64,
+        max_pending: i64,
+    ) -> Result<Option<GateRow>, StoreError> {
         let gate_id = *Uuid::now_v7().as_bytes();
         self.conn.execute(
             queries::INSERT_GATE_IF_ABSENT,
@@ -177,10 +182,11 @@ impl Store {
                 request_digest.as_slice(),
                 display_summary,
                 expires_at_ms,
+                now_ms,
+                max_pending,
             ],
         )?;
-        self.get_gate_by_lease_digest(lease_id, request_digest)?
-            .ok_or_else(|| StoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows))
+        self.get_gate_by_lease_digest(lease_id, request_digest)
     }
 
     /// Fetches a gate by `(lease_id, request_digest)`.
@@ -463,7 +469,16 @@ mod tests {
 
         let digest = [7u8; 32];
         let gate = store
-            .create_or_get_gate(lease_id, "gmail", digest, "Send email to alice?", 20_000)
+            .create_or_get_gate(
+                lease_id,
+                "gmail",
+                digest,
+                "Send email to alice?",
+                20_000,
+                0,
+                8,
+            )
+            .unwrap()
             .unwrap();
         assert_eq!(gate.status, GateStatus::Pending as i64);
 
@@ -493,6 +508,52 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn pending_gates_are_capped_per_route() {
+        let store = Store::open_in_memory().unwrap();
+        let owner = store.ensure_local_owner(1_000).unwrap();
+        let policy_hash = [5u8; 32];
+        store.put_policy(policy_hash, b"snap").unwrap();
+        let lease = |n: u8| {
+            let id = [n; 16];
+            store
+                .insert_lease(&NewLease {
+                    id,
+                    root_lease_id: id,
+                    parent_id: None,
+                    principal_id: owner,
+                    policy_hash,
+                    budget_micros: None,
+                    expires_at_ms: 50_000,
+                })
+                .unwrap();
+            id
+        };
+        let gate = |lease_id, route: &str, d: u8, expires, now| {
+            store
+                .create_or_get_gate(lease_id, route, [d; 32], "x", expires, now, 2)
+                .unwrap()
+        };
+        // One ephemeral lease per call, as MCP calls use.
+        let (a, b, c, d) = (lease(1), lease(2), lease(3), lease(4));
+        let first = gate(a, "mail", 1, 20_000, 1_000).unwrap();
+        assert!(gate(b, "mail", 2, 20_000, 1_000).is_some());
+        assert!(
+            gate(c, "mail", 3, 20_000, 1_000).is_none(),
+            "third pending gate on route"
+        );
+        assert_eq!(gate(a, "mail", 1, 20_000, 1_000), Some(first.clone()));
+        assert!(
+            gate(c, "drive", 3, 20_000, 1_000).is_some(),
+            "other route unaffected"
+        );
+        // Decided and expired gates free their slot.
+        assert!(store.decide_gate(first.id, false, owner, 2_000).unwrap());
+        assert!(gate(c, "mail", 4, 20_000, 2_000).is_some());
+        assert!(gate(d, "mail", 5, 20_000, 2_000).is_none());
+        assert!(gate(d, "mail", 5, 30_000, 20_000).is_some());
     }
 
     #[test]

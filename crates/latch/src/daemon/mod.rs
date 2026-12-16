@@ -56,6 +56,7 @@ async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String
             .map_err(|e| e.to_string())?;
     }
     let http_state = HttpProxyState::new(paths.clone(), master_key.clone())?;
+    http_state.gates.note_server(std::process::id());
     let router = McpRouter::new_with_gates(paths.clone(), master_key, http_state.gates.clone())
         .map_err(|e| e.to_string())?;
 

@@ -27,10 +27,17 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ### Security
 - Gate decisions must come from the operator, not the gated agent. The daemon refuses an approval sent from within the gated agent's process tree, or from a caller it cannot identify; denials are always accepted. Without a running daemon, approving a gate needs the interactive prompt.
+- The gated agent is found past the programs that only relay a `latch` command (the npm package's `latch.js` shim, npx, npm and shells); before, the relay was taken for the agent. Processes the daemon starts (stdio upstream servers) cannot approve either.
+
+### Changed
+- At most 8 gates can be pending on one route at a time. Further gated calls on that route fail at once with "too many approvals already pending on this route" until one is decided or expires.
+- `latch mcp serve` no longer offers MCP protocol 2026-07-28 or the experimental `tasks` capability. A client asking for 2026-07-28 is answered with 2025-11-25, and `tasks/*` methods return "method not found". The in-memory task list is gone: a gated call waits on its gate, and the gate row in the state database is the record.
 
 ### Fixed
 - Model lookups, token counting and failed connections leave no outstanding estimates. Storage failures return HTTP 503.
 - A pending MCP gate keeps its complete arguments, so `latch gate -v --json` shows the exact request (up to 64 KiB) instead of a 512-byte preview.
+- `latch gate -v`, `latch approve -v` and `[d]` at the gate prompt print the call's complete arguments, not the 512-byte preview.
+- Control characters and bidi overrides in gate card text are shown escaped, so a tool argument cannot move the cursor, recolor the card or add lines to it.
 
 ## [0.1.9] - 2026-12-15
 

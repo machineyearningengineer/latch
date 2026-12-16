@@ -1,17 +1,13 @@
-//! Multi-version MCP JSON-RPC 2.0 wire types (`2024-11-05` .. `2026-07-28`) and SSE parsing.
+//! Multi-version MCP JSON-RPC 2.0 wire types (`2024-11-05` .. `2025-11-25`) and SSE parsing.
 
 use latch_kernel::ToolAnnotations;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-/// Supported MCP protocol revisions ordered newest-first for negotiation.
-pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
-    "2026-07-28",
-    "2025-11-25",
-    "2025-06-18",
-    "2025-03-26",
-    "2024-11-05",
-];
+/// MCP protocol revisions `latch mcp serve` answers `initialize` with, newest first.
+/// `2026-07-28` is absent until `server/discover`, per-request `_meta` and durable Tasks exist.
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
+    &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 /// Default protocol version sent on first `initialize` handshake (broadest live compatibility).
 pub const DEFAULT_INIT_PROTOCOL_VERSION: &str = "2025-11-25";

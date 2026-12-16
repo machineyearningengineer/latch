@@ -66,6 +66,32 @@ pub fn parent_pid(pid: u32) -> Option<u32> {
     }
 }
 
+/// Command line of `pid`, its arguments joined by spaces, or `None` once it cannot be read.
+#[must_use]
+pub fn command_line(pid: u32) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        let words: Vec<_> = raw
+            .split(|b| *b == 0)
+            .filter(|w| !w.is_empty())
+            .map(String::from_utf8_lossy)
+            .collect();
+        Some(words.join(" "))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let out = Command::new("/bin/ps")
+            .args(["-ww", "-o", "args=", "-p", &pid.to_string()])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+}
+
 /// Whether `pid` is one of `roots` or runs beneath one; `None` if its ancestry cannot be read.
 #[must_use]
 pub fn descends_from(pid: u32, roots: &BTreeSet<u32>) -> Option<bool> {
