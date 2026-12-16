@@ -181,6 +181,8 @@ pub struct TopEventRow {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum DataResponse {
     Pong {
+        #[serde(default)]
+        schema: Option<i64>,
         pid: u32,
         #[serde(default)]
         version: Option<String>,
@@ -229,6 +231,7 @@ pub async fn ping_daemon(data_sock: &Path) -> Option<(u32, Option<String>, Optio
             pid,
             version,
             ipc_protocol,
+            ..
         }) => Some((pid, version, ipc_protocol)),
         _ => None,
     }

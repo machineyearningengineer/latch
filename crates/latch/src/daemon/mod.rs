@@ -2,6 +2,7 @@
 
 pub mod ipc;
 pub mod service;
+pub mod update;
 
 use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
@@ -34,16 +35,26 @@ use crate::store::Store;
 /// Runs the local daemon until shutdown is requested via `ctl.sock` or `SIGINT`/`SIGTERM`.
 pub async fn run_daemon(paths: StatePaths) -> Result<(), String> {
     paths.ensure_dirs().map_err(|e| e.to_string())?;
-    // A schema upgrade takes the same exclusive lock as a running daemon.
-    // Open first, then keep ownership for the lifetime of this daemon.
-    let store = Store::open(&paths.db_file).map_err(|e| e.to_string())?;
     let _lock = acquire_daemon_lock(&paths.root)?;
+    // Keep ownership even if a replacement disappears after draining. Reopen
+    // the listeners with the loaded image, without trusting a different file.
+    while let Some(next) = serve(&paths).await? {
+        if let Err(err) = next.exec() {
+            eprintln!("{err}. Resuming the running Latch build.");
+        }
+    }
+    Ok(())
+}
+
+async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String> {
     let master_key = load_or_create_master_key(&paths.root, paths.master_key_override.as_deref())
         .map_err(|e| e.to_string())?;
-    store
-        .verify_or_seed_master_key(&master_key)
-        .map_err(|e| e.to_string())?;
-    drop(store);
+    {
+        let store = Store::open_at_daemon_start(&paths.db_file).map_err(|e| e.to_string())?;
+        store
+            .verify_or_seed_master_key(&master_key)
+            .map_err(|e| e.to_string())?;
+    }
     let http_state = HttpProxyState::new(paths.clone(), master_key.clone())?;
     http_state.gates.note_server(std::process::id());
     let router = McpRouter::new_with_gates(paths.clone(), master_key, http_state.gates.clone())
@@ -94,11 +105,13 @@ pub async fn run_daemon(paths: StatePaths) -> Result<(), String> {
                 }
                 accepted = ctl_listener.accept() => {
                     if let Ok((stream, _)) = accepted {
+                        let Some(active) = ctl_http.admit(&mut ctl_rx).await else { break };
                         let r = Arc::clone(&ctl_router);
                         let hs = Arc::clone(&ctl_http);
                         let ha = ctl_http_addr.clone();
                         let tx = ctl_shutdown.clone();
                         tokio::spawn(async move {
+                            let _active = active;
                             handle_ctl_conn(stream, r, hs, ha, tx).await;
                         });
                     }
@@ -122,11 +135,13 @@ pub async fn run_daemon(paths: StatePaths) -> Result<(), String> {
                 }
                 accepted = data_listener.accept() => {
                     if let Ok((stream, _)) = accepted {
+                        let Some(active) = data_http.admit(&mut data_rx).await else { break };
                         let r = Arc::clone(&data_router);
                         let hs = Arc::clone(&data_http);
                         let db = data_db.clone();
                         let ha = data_http_addr.clone();
                         tokio::spawn(async move {
+                            let _active = active;
                             handle_data_conn(stream, r, hs, db, ha).await;
                         });
                     }
@@ -135,7 +150,12 @@ pub async fn run_daemon(paths: StatePaths) -> Result<(), String> {
         }
     });
 
+    let mut replacement = None;
     tokio::select! {
+        next = update::when_idle(http_state, &router) => {
+            replacement = Some(next);
+            let _ = shutdown_tx.send(true);
+        }
         _ = tokio::signal::ctrl_c() => {
             let _ = shutdown_tx.send(true);
         }
@@ -160,10 +180,10 @@ pub async fn run_daemon(paths: StatePaths) -> Result<(), String> {
     for (path, ours) in owned_sockets {
         remove_owned_socket(path, ours);
     }
-    Ok(())
+    Ok(replacement)
 }
 
-const DAEMON_LOCK: &str = "daemon.lock";
+pub(crate) const DAEMON_LOCK: &str = "daemon.lock";
 
 // A concurrently forked child may briefly hold a duplicate descriptor until
 // exec. Release ownership explicitly when the daemon finishes its cleanup.
@@ -178,8 +198,19 @@ impl Drop for DaemonLock {
 /// Takes the exclusive `daemon.lock` for the daemon's lifetime; a second daemon fails here
 /// instead of rebinding the first one's sockets.
 pub(crate) fn acquire_daemon_lock(root: &Path) -> Result<DaemonLock, String> {
+    let mut lock = acquire_migration_lock(root)?;
+    lock.0
+        .set_len(0)
+        .and_then(|()| write!(lock.0, "{}", std::process::id()))
+        .map_err(|e| e.to_string())?;
+    Ok(lock)
+}
+
+/// Standalone upgrades use the same lock without stamping a daemon PID.
+/// This leaves a never-managed Hub eligible for future standalone upgrades.
+pub(crate) fn acquire_migration_lock(root: &Path) -> Result<DaemonLock, String> {
     let path = root.join(DAEMON_LOCK);
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
@@ -196,9 +227,6 @@ pub(crate) fn acquire_daemon_lock(root: &Path) -> Result<DaemonLock, String> {
             return Err(format!("failed locking {}: {e}", path.display()));
         }
     }
-    file.set_len(0)
-        .and_then(|()| write!(file, "{}", std::process::id()))
-        .map_err(|e| e.to_string())?;
     Ok(DaemonLock(file))
 }
 
@@ -531,6 +559,7 @@ async fn handle_data_conn(
     }
     let resp = match request {
         Ok(DataRequest::Ping) => DataResponse::Pong {
+            schema: Some(crate::store::schema::SCHEMA_VERSION),
             pid: std::process::id(),
             version: Some(crate::compat::current_version().to_owned()),
             ipc_protocol: Some(crate::compat::IPC_PROTOCOL_VERSION),

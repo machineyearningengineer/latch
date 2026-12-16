@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use latch_kernel::brand;
 
-use crate::daemon::ipc::is_daemon_alive;
+use crate::daemon::ipc::{DataRequest, DataResponse, send_data};
 use crate::process::scrubbed_command;
 
 /// A service manager that `latch up --install-agent` set up for the daemon.
@@ -67,8 +67,20 @@ pub fn installed_service_manager(
 /// `None` when the daemon is not managed; otherwise the outcome, with a message for the operator.
 pub async fn restart_via_manager(data_sock: &Path) -> Option<Result<String, String>> {
     let home = PathBuf::from(std::env::var_os("HOME")?);
+    // The generated service runs against the default home only.
+    if data_sock != home.join(brand::CONFIG_DIR).join(brand::DATA_SOCKET) {
+        return None;
+    }
     let uid = std::fs::metadata(&home).ok()?.uid();
     let manager = installed_service_manager(std::env::consts::OS, &home, uid, brand::APP_NAME)?;
+    let previous = tokio::time::timeout(
+        Duration::from_secs(1),
+        crate::daemon::ipc::ping_daemon(data_sock),
+    )
+    .await
+    .ok()
+    .flatten()
+    .map(|p| p.0);
     let (program, args) = manager.restart_command();
     let extra_env: Vec<(&str, String)> = std::env::var("XDG_RUNTIME_DIR")
         .ok()
@@ -85,9 +97,29 @@ pub async fn restart_via_manager(data_sock: &Path) -> Option<Result<String, Stri
     if !status.is_some_and(|s| s.success()) {
         return Some(Err(format!("{program} {} failed", args.join(" "))));
     }
-    for _ in 0..40 {
+    for _ in 0..300 {
         tokio::time::sleep(Duration::from_millis(50)).await;
-        if is_daemon_alive(data_sock).await {
+        if let Ok(Ok(DataResponse::Pong {
+            pid,
+            schema,
+            ipc_protocol,
+            ..
+        })) = tokio::time::timeout(
+            Duration::from_secs(1),
+            send_data(data_sock, &DataRequest::Ping),
+        )
+        .await
+        {
+            if Some(pid) == previous {
+                continue;
+            }
+            if schema != Some(crate::store::schema::SCHEMA_VERSION)
+                || ipc_protocol.unwrap_or(1) != crate::compat::IPC_PROTOCOL_VERSION
+            {
+                return Some(Err(format!(
+                    "{program} started a different or legacy daemon. Check its executable path and run 'latch doctor'."
+                )));
+            }
             return Some(Ok(format!("daemon restarted via {program}")));
         }
     }

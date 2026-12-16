@@ -9,7 +9,7 @@ use crate::compat::{IPC_PROTOCOL_VERSION, current_version, probe_hub_health};
 use crate::config::{StatePaths, UserConfig};
 use crate::custody::crypto::load_or_create_master_key_with_backend;
 use crate::custody::oauth::now_unix_ms;
-use crate::daemon::ipc::ping_daemon;
+use crate::daemon::ipc::{DataRequest, DataResponse, send_data};
 use crate::pipe::tunnel::load_sealed_hub_session;
 use crate::store::Store;
 
@@ -25,8 +25,26 @@ pub async fn cmd_doctor(args: &[String]) -> ExitCode {
 
     let mut issues = 0usize;
     let cli_ver = current_version();
-    match ping_daemon(&paths.data_sock).await {
-        Some((_pid, ver, ipc_proto)) => {
+    match send_data(&paths.data_sock, &DataRequest::Ping).await {
+        Ok(DataResponse::Pong {
+            version: ver,
+            ipc_protocol: ipc_proto,
+            schema,
+            ..
+        }) => {
+            if let Some(daemon) = schema {
+                let cli = crate::store::schema::SCHEMA_VERSION;
+                if daemon != cli {
+                    println!(
+                        "schema:  daemon v{daemon}, CLI v{cli}. Check both installed builds before restarting."
+                    );
+                    issues += 1;
+                } else {
+                    println!("schema:  v{cli} (daemon and CLI)");
+                }
+            } else {
+                println!("schema:  daemon does not report schema support");
+            }
             let ver_label = ver.as_deref().unwrap_or("unknown");
             let proto = ipc_proto.unwrap_or(1);
             println!("daemon:  running (v{ver_label}, ipc v{proto})");
@@ -43,8 +61,16 @@ pub async fn cmd_doctor(args: &[String]) -> ExitCode {
                 );
             }
         }
-        None => {
-            println!("daemon:  stopped");
+        Err(crate::daemon::ipc::IpcError::DaemonUnavailable) => {
+            println!("daemon:  stopped or unreachable")
+        }
+        Err(err) => {
+            println!("daemon:  failed to query ({err})");
+            issues += 1;
+        }
+        Ok(_) => {
+            println!("daemon:  unexpected reply to ping");
+            issues += 1;
         }
     }
     println!("cli:     v{cli_ver}");

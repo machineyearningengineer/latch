@@ -80,15 +80,28 @@ pub async fn bind_http_proxy(
                         continue;
                     };
                     let st = Arc::clone(&state);
+                    let mut stop = shutdown_rx.clone();
                     tokio::spawn(async move {
                         let io = TokioIo::new(stream);
+                        let closing = stop.clone();
                         let svc = service_fn(move |req| {
                             let st = Arc::clone(&st);
-                            async move { Ok::<_, std::convert::Infallible>(handle_request(req, st).await) }
+                            let mut closing = closing.clone();
+                            async move {
+                                let Some(active) = st.admit(&mut closing).await else {
+                                    return Ok::<_, std::convert::Infallible>(error_response(
+                                        StatusCode::SERVICE_UNAVAILABLE, "daemon restarting"));
+                                };
+                                let mut response = handle_request(req, st).await;
+                                response.body_mut().activity = Some(active);
+                                Ok(response)
+                            }
                         });
-                        let _ = AutoServerBuilder::new(TokioExecutor::new())
-                            .serve_connection(io, svc)
-                            .await;
+                        let builder = AutoServerBuilder::new(TokioExecutor::new());
+                        tokio::select! {
+                            _ = stop.changed() => {}
+                            _ = builder.serve_connection(io, svc) => {}
+                        }
                     });
                 }
             }
@@ -551,7 +564,10 @@ async fn dispatch_authorized_http<'frame>(
     let status_u16 = i64::from(status.as_u16());
     let is_err = !status.is_success();
 
+    // A client can disconnect before the final upstream charge is recorded.
+    let settlement = state.activity.clone().read_owned().await;
     tokio::spawn(async move {
+        let _settlement = settlement;
         let mut usage = TokenUsage::default();
         let mut sse_buf = String::new();
         let mut json_buf = Vec::new();

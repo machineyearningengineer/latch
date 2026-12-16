@@ -42,12 +42,7 @@ pub async fn dispatch(args: Vec<String>) -> ExitCode {
 
     match cmd {
         "-V" | "--version" | "version" => {
-            let _ = writeln!(
-                io::stdout(),
-                "{} {}",
-                brand::APP_NAME,
-                env!("CARGO_PKG_VERSION")
-            );
+            crate::daemon::update::print_version(args.get(1).is_some_and(|arg| arg == "--json"));
             ExitCode::SUCCESS
         }
         "-h" | "--help" | "help" => {
@@ -155,6 +150,7 @@ async fn cmd_up(args: &[String]) -> ExitCode {
             eprintln!("error: HOME is not set");
             return ExitCode::from(1);
         };
+        let exe = crate::daemon::update::install_path(&exe);
         if cfg!(target_os = "macos") {
             let agent_dir = PathBuf::from(home).join("Library/LaunchAgents");
             if let Err(e) = std::fs::create_dir_all(&agent_dir) {
@@ -225,16 +221,9 @@ async fn cmd_up(args: &[String]) -> ExitCode {
             eprintln!("error: {err}");
             return ExitCode::from(2);
         }
-        if is_daemon_alive(&paths.data_sock).await {
-            let _ = send_ctl(&paths.ctl_sock, &CtlRequest::Shutdown).await;
-            for _ in 0..40 {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                if !is_daemon_alive(&paths.data_sock).await
-                    && running_daemon_pid(&paths.root).is_none()
-                {
-                    break;
-                }
-            }
+        if let Err(err) = crate::store::schema::preflight(&paths.db_file) {
+            eprintln!("error: {err}");
+            return ExitCode::from(1);
         }
         if let Some(result) = restart_via_manager(&paths.data_sock).await {
             return match result {
@@ -248,6 +237,17 @@ async fn cmd_up(args: &[String]) -> ExitCode {
                 }
             };
         }
+        if is_daemon_alive(&paths.data_sock).await {
+            let _ = send_ctl(&paths.ctl_sock, &CtlRequest::Shutdown).await;
+            for _ in 0..40 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if !is_daemon_alive(&paths.data_sock).await
+                    && running_daemon_pid(&paths.root).is_none()
+                {
+                    break;
+                }
+            }
+        }
     }
 
     if !restart && is_daemon_alive(&paths.data_sock).await {
@@ -259,20 +259,6 @@ async fn cmd_up(args: &[String]) -> ExitCode {
         eprintln!("error: cannot locate current binary path");
         return ExitCode::from(1);
     };
-    let mut extra_env = Vec::new();
-    let home_key = format!("{}_HOME", brand::APP_NAME.to_ascii_uppercase());
-    if let Some(val) = std::env::var_os(&home_key) {
-        extra_env.push((home_key, val.to_string_lossy().into_owned()));
-    }
-    let key_env = format!("{}_MASTER_KEY_FILE", brand::APP_NAME.to_ascii_uppercase());
-    if let Some(val) = std::env::var_os(&key_env) {
-        extra_env.push((key_env, val.to_string_lossy().into_owned()));
-    }
-    let http_port_env = format!("{}_HTTP_PORT", brand::APP_NAME.to_ascii_uppercase());
-    if let Some(val) = std::env::var_os(&http_port_env) {
-        extra_env.push((http_port_env, val.to_string_lossy().into_owned()));
-    }
-
     if let Err(e) = paths.ensure_dirs() {
         eprintln!("error: {e}");
         return ExitCode::from(1);
@@ -282,7 +268,7 @@ async fn cmd_up(args: &[String]) -> ExitCode {
         .map(Stdio::from)
         .unwrap_or_else(|_| Stdio::null());
 
-    let mut cmd = match scrubbed_command(&exe, extra_env) {
+    let mut cmd = match crate::daemon::update::daemon_command(&exe) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("error: {e}");
