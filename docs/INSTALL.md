@@ -62,29 +62,74 @@ for crash-safe file locking. If an installer-managed executable can no longer
 run, use `sh scripts/install.sh --repair` after checking the target release.
 Repair cannot check the version of a broken executable.
 
-### Optional daily native updates
+### Automatic updates on macOS and Linux
 
-From a trusted checkout, run the following as the installing user with Python
-3.8+ and the default path `~/.local/bin/latch`.
+Choose one channel per user. The scheduler uses launchd on macOS or the
+systemd user manager on Linux. Run setup from a trusted checkout as the
+installing user. Both channels require Python 3.8+ at `/usr/bin/python3`.
+
+**Stable** is the default. It checks daily for a newer GitHub release, verifies
+the archive SHA-256 and checks the version of the extracted executable.
+Start with a native install in `~/.local/bin/latch`.
 
 ```sh
 sh scripts/install.sh --check
 sh scripts/install.sh
-python3 scripts/auto-update.py enable
+python3 scripts/auto-update.py enable --channel stable
 ```
 
-This registers a per-user LaunchAgent on macOS or a systemd user timer on Linux.
-It saves a local copy of the installer under `~/.local/share/latch/update.sh`.
-The schedule calls that copy with `--update`. Run the enable command again to
-refresh the local script. Use `python3 scripts/auto-update.py disable` to remove
-the schedule and keep the installed binary.
+**Edge** checks every 15 minutes. It downloads source for the tip of
+`machineyearningengineer/latch` on `main` after that exact commit passes the
+repository's push CI workflow. Pending, failed and missing runs leave the
+current executable in place. The updater builds locally with
+`cargo build --locked --release` and rechecks the branch and CI before installing.
+Switch an existing native install with the following command.
 
-The timer skips pins and checks the installation receipt before replacing an
-executable. It requires both builds to report their schema and IPC generation.
-It rejects a schema downgrade or IPC change. Check `~/.local/share/latch/update.log`
-on macOS or `journalctl --user -u latch-update.service` on Linux for failures.
+```sh
+python3 scripts/auto-update.py enable --channel edge
+```
 
-Keep Homebrew, npm and Cargo installations under their own package manager.
+Edge requires Git, Rust and the [native build dependencies](#cargo--cargo-binstall).
+Allow disk space for a release build under `~/.cache/latch/edge`. The first
+build can take several minutes. Edge trusts code merged into the repository,
+including Cargo build scripts, to run as your user. It uses public GitHub access
+and needs no GitHub token. Each update must descend from the last installed Edge
+commit. A new commit can have the same package version.
+
+To explicitly hand over a standalone source build without an installer receipt,
+add `--adopt` on first use. For a source build at `~/.cargo/bin/latch`, use
+the following command. Keep the same `--bin` argument when changing channels.
+Choose one installation owner to avoid conflicting updates.
+
+```sh
+python3 scripts/auto-update.py enable --channel edge --adopt --bin .cargo/bin/latch
+```
+
+Re-run `enable` from a trusted checkout to refresh the installed updater.
+Selecting Stable again waits for a release with a higher version. Both channels
+refuse pins, symlinks, unrecognized binary changes, version or schema downgrades
+and IPC changes. The updater stages the executable beside the installed file
+and replaces it atomically. The daemon switches when idle.
+
+```sh
+python3 scripts/auto-update.py status
+python3 scripts/auto-update.py run
+python3 scripts/auto-update.py disable
+```
+
+`status` shows the configured channel, executable and receipt. `run` checks
+immediately. `disable` removes the schedule and keeps the executable.
+Check `~/.local/share/latch/update.log` on macOS or
+`journalctl --user -u latch-update.service` on Linux for errors.
+
+If an update reports `Pinned or externally modified installation`, check
+whether another installer replaced the executable or pinned a version.
+For an unintended replacement, restore the last trusted executable whose
+SHA-256 matches the adjacent `.latch-release` receipt, then run the updater
+again. Keep the receipt intact. The updater will verify the installed bytes
+before switching to a newer build.
+
+Keep Homebrew and npm installations under their own package manager.
 For a containerized Hub, pull the desired image and redeploy with the existing
 state volume and master key. The local daemon watcher only follows its own
 executable.
