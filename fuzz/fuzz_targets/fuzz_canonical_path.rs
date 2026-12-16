@@ -9,7 +9,7 @@ fuzz_target!(|data: &[u8]| {
     {
         let s = parsed.as_str();
         assert!(s.starts_with('/'));
-        assert!(!s.contains(".."));
+        assert!(s.split('/').all(|seg| seg != "." && seg != ".."));
         assert!(!s.contains("//"));
         assert!(!s.contains('\0'));
         assert_eq!(CanonicalPath::parse(s), Ok(parsed));

@@ -372,7 +372,7 @@ mod kani_proofs {
         {
             let p = parsed.as_str();
             assert!(p.starts_with('/'));
-            assert!(!p.contains(".."));
+            assert!(p.split('/').all(|seg| seg != "." && seg != ".."));
             assert!(!p.contains("//"));
             assert!(!p.contains('\0'));
         }

@@ -569,11 +569,11 @@ mod kani_proofs {
         let vb = any_verdict();
         let ea = Evaluation {
             verdict: va,
-            reason: DecisionReason::MatchedRule,
+            reason: DecisionReason::RuleMatch,
         };
         let eb = Evaluation {
             verdict: vb,
-            reason: DecisionReason::MatchedRule,
+            reason: DecisionReason::RuleMatch,
         };
         let ab = combine_evaluations(ea, eb);
         let ba = combine_evaluations(eb, ea);

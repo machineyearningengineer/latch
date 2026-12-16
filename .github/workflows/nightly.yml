@@ -37,7 +37,7 @@ jobs:
         run: cargo install --locked cargo-mutants
 
       - name: Run mutation tests on latch-kernel
-        run: cargo mutants -p latch-kernel --timeout 60 --in-place=false
+        run: cargo mutants -p latch-kernel --timeout 60
 
   kani-kernel:
     runs-on: ubuntu-latest
@@ -53,3 +53,23 @@ jobs:
 
       - name: Verify latch-kernel Kani harnesses
         run: cargo kani -p latch-kernel
+
+  report:
+    needs: [fuzz-smoke, mutants-kernel, kani-kernel]
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the nightly failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          n=$(gh issue list --label nightly --state open --json number -q '.[0].number')
+          if [ -n "$n" ]; then
+            gh issue comment "$n" --body "Failed again: $RUN_URL"
+          else
+            gh issue create --label nightly --title "Nightly verification failed" --body "$RUN_URL"
+          fi
