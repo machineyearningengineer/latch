@@ -141,6 +141,9 @@ fn run_optional_external_checks(root: &Path) -> Result<(), String> {
             "shellcheck",
             &[
                 "scripts/install.sh",
+                "scripts/check-release.sh",
+                "scripts/nanocode/check.sh",
+                "scripts/wasm/check.sh",
                 "scripts/bump-version.sh",
                 "scripts/render-homebrew-formula.sh",
             ],

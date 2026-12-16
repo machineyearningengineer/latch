@@ -34,7 +34,7 @@ jobs:
 
       - name: Lint shell scripts
         if: runner.os == 'Linux'
-        run: shellcheck scripts/*.sh
+        run: shellcheck scripts/*.sh scripts/*/*.sh
 
       - name: Check release version alignment
         run: scripts/check-release.sh

@@ -2,7 +2,8 @@
 # Requires rustup target add wasm32-unknown-unknown and Node.js.
 set -eu
 cd "$(dirname "$0")/../.."
-export RUSTC="$(rustup which rustc)"
+RUSTC="$(rustup which rustc)"
+export RUSTC
 target=wasm32-unknown-unknown
 out="target/$target/release"
 cargo build --locked --release --target-dir target --target "$target" -p latch-kernel --example wasm_policy
