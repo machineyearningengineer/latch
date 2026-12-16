@@ -49,6 +49,9 @@ async fn spawn_mock_upstream() -> (SocketAddr, Arc<AtomicUsize>, tokio::task::Jo
                     .to_ascii_lowercase()
                     .contains("authorization: bearer sk-real-secret-never-in-child");
 
+                if path == "/v1/drop-response" {
+                    return;
+                }
                 if path == "/v1/slow-sse" {
                     let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
                     let _ = sock.write_all(hdr.as_bytes()).await;
@@ -76,6 +79,12 @@ async fn spawn_mock_upstream() -> (SocketAddr, Arc<AtomicUsize>, tokio::task::Jo
                 let body = format!(
                     r#"{{"ok":true,"path":"{path}","secret_injected":{has_secret},"usage":{{"prompt_tokens":10,"completion_tokens":20}}}}"#
                 );
+                let body = match path {
+                    "/v1/models" | "/v1/models/example" => r#"{"data":[]}"#.to_owned(),
+                    "/v1/messages/count_tokens" => r#"{"input_tokens":42}"#.to_owned(),
+                    "/v1/messages" => r#"{"content":"missing usage"}"#.to_owned(),
+                    _ => body,
+                };
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: sid=should-strip\r\nWWW-Authenticate: Bearer realm=\"strip\"\r\nContent-Length: {}\r\n\r\n{body}",
                     body.len()
@@ -90,7 +99,7 @@ async fn spawn_mock_upstream() -> (SocketAddr, Arc<AtomicUsize>, tokio::task::Jo
 
 #[tokio::test]
 async fn m2_http_proxy_attacks_gate_replay_budget_burst_and_sub100ms_revoke() {
-    let short_id = &uuid::Uuid::now_v7().simple().to_string()[..8];
+    let short_id = &uuid::Uuid::now_v7().simple().to_string()[24..];
     let tmp = PathBuf::from(format!("/tmp/lt-m2-{short_id}"));
     let paths = StatePaths::from_root(tmp.join("s"), Some(tmp.join("k")));
     let master_key = MasterKey::generate().unwrap();
@@ -263,20 +272,37 @@ async fn m2_http_proxy_attacks_gate_replay_budget_burst_and_sub100ms_revoke() {
         false,       // fail-closed on unpriced models
     )
     .unwrap();
-    let budgeted = state
-        .mint_lease(MintLeaseRequest {
-            routes: vec![route_key.clone()],
-            hub_alias: None,
-            ephemeral_hub_session: None,
-            policy: budgeted_policy,
-            budget_micros: Some(5_000),
-            ttl_ms: 600_000,
-            needs: BTreeSet::new(),
-            repo_scope_id: None,
-            repo_budget_micros: None,
-            gate_wait_timeout: None,
-        })
-        .unwrap();
+    let budget_request = MintLeaseRequest {
+        routes: vec![route_key.clone()],
+        hub_alias: None,
+        ephemeral_hub_session: None,
+        policy: budgeted_policy,
+        budget_micros: Some(5_000),
+        ttl_ms: 600_000,
+        needs: BTreeSet::new(),
+        repo_scope_id: None,
+        repo_budget_micros: None,
+        gate_wait_timeout: None,
+    };
+    let budgeted = state.mint_lease(budget_request.clone()).unwrap();
+    let delivery = state.mint_lease(budget_request).unwrap();
+
+    let base = format!("http://{proxy_addr}/l/{}/up/local/myapi/v1", delivery.token);
+    let ledger = Store::open(&paths.db_file).unwrap();
+    for _ in 0..6 {
+        for request in [
+            client.get(format!("{base}/models")),
+            client.get(format!("{base}/models/example")),
+            client
+                .post(format!("{base}/messages/count_tokens"))
+                .body(r#"{"model":"gpt-4o"}"#),
+        ] {
+            let reply = request.send().await.unwrap();
+            assert_eq!(reply.status(), reqwest::StatusCode::OK);
+            reply.bytes().await.unwrap();
+        }
+    }
+    assert!(ledger.pending_holds().unwrap().is_empty());
 
     let hits_before_unpriced = upstream_hits.load(Ordering::SeqCst);
     let unpriced_resp = client
@@ -293,6 +319,21 @@ async fn m2_http_proxy_attacks_gate_replay_budget_burst_and_sub100ms_revoke() {
         reqwest::StatusCode::PAYMENT_REQUIRED
     );
     assert_eq!(upstream_hits.load(Ordering::SeqCst), hits_before_unpriced);
+
+    // The server reads this request but sends no response. Delivery is ambiguous.
+    let uncertain = client
+        .post(format!(
+            "http://{proxy_addr}/l/{}/up/local/myapi/v1/drop-response",
+            delivery.token
+        ))
+        .body(r#"{"model":"gpt-4o","max_tokens":10}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(uncertain.status(), reqwest::StatusCode::BAD_GATEWAY);
+    let pending = ledger.pending_holds().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(pending[0].amount_micros > 0);
 
     // 8 parallel SSE burst calls (each gpt-4o max_tokens=200 reserves >= 2_040 micros -> max 2 fit in 5_000).
     let mut burst_tasks = Vec::new();
@@ -355,16 +396,44 @@ async fn m2_http_proxy_attacks_gate_replay_budget_burst_and_sub100ms_revoke() {
         elapsed
     );
 
+    let incomplete = client
+        .post(format!("{base}/messages"))
+        .body(r#"{"model":"gpt-4o","max_tokens":1}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(incomplete.status(), reqwest::StatusCode::OK);
+    incomplete.bytes().await.unwrap();
+    assert_eq!(ledger.pending_holds().unwrap().len(), 2);
+
+    // Refused connections cannot have reached the provider. Retries must
+    // leave only the two ambiguous requests above, even after the burst.
+    upstream_task.abort();
+    let _ = upstream_task.await;
+    for _ in 0..5 {
+        let refused = client
+            .post(format!(
+                "http://{proxy_addr}/l/{}/up/local/myapi/v1/chat",
+                delivery.token
+            ))
+            .body(r#"{"model":"gpt-4o","max_tokens":1}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), reqwest::StatusCode::BAD_GATEWAY);
+        let holds = ledger.pending_holds().unwrap();
+        assert_eq!(holds.len(), 2);
+        assert!(holds.iter().any(|h| h.operation == pending[0].operation));
+    }
     let _ = shutdown_tx.send(true);
     let _ = proxy_task.await;
-    upstream_task.abort();
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn m2_real_binary_run_zero_secret_child_osc7577_and_repo_trust_e2e() {
     let bin = env!("CARGO_BIN_EXE_latch");
-    let short_id = &uuid::Uuid::now_v7().simple().to_string()[..8];
+    let short_id = &uuid::Uuid::now_v7().simple().to_string()[24..];
     let tmp = PathBuf::from(format!("/tmp/lt-run-{short_id}"));
     let state_dir = tmp.join("s");
     let key_file = tmp.join("k");

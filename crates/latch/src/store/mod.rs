@@ -1,5 +1,6 @@
 //! Local SQLite persistence layer backed by STRICT tables and centralized queries.
 
+pub mod ledger;
 pub mod m2;
 pub mod m4;
 pub mod queries;
@@ -17,6 +18,12 @@ pub const LOCAL_OWNER_SUBJECT: &str = "local-owner";
 /// Errors returned by the SQLite store.
 #[derive(Debug, Error)]
 pub enum StoreError {
+    #[error("delegated lease identity conflicts with stored lineage")]
+    LeaseConflict,
+    #[error("delegated lease limit reached for this root")]
+    ChildLimit,
+    #[error("stop the running daemon or Hub before upgrading the database: {0}")]
+    MigrationBusy(String),
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("filesystem error: {0}")]

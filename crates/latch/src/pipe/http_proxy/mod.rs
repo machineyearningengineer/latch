@@ -262,6 +262,11 @@ async fn handle_request(req: Request<Incoming>, state: Arc<HttpProxyState>) -> R
         }
     };
 
+    if *active_lease.revoke_rx.borrow()
+        || active_lease.verified.expires_at_ms() <= u64::try_from(now_unix_ms()).unwrap_or(u64::MAX)
+    {
+        return error_response(StatusCode::FORBIDDEN, "lease expired or revoked");
+    }
     if hub_alias != active_lease.hub_alias {
         return error_response(
             StatusCode::FORBIDDEN,
@@ -270,6 +275,9 @@ async fn handle_request(req: Request<Incoming>, state: Arc<HttpProxyState>) -> R
     }
 
     if let Some(sess) = active_lease.ephemeral_hub_session.as_ref() {
+        let Some(run) = active_lease.hub_run.as_deref() else {
+            return error_response(StatusCode::FORBIDDEN, "missing run identity");
+        };
         let eff_budget = hop.effective_budget_micros();
         return crate::pipe::tunnel::forward_via_hub_session(
             sess,
@@ -281,12 +289,16 @@ async fn handle_request(req: Request<Incoming>, state: Arc<HttpProxyState>) -> R
             body_bytes.clone(),
             active_lease.verified.routes(),
             eff_budget,
+            run,
             active_lease.revoke_rx.clone(),
         )
         .await;
     }
 
     if hub_alias != "local" {
+        let Some(run) = active_lease.hub_run.as_deref() else {
+            return error_response(StatusCode::FORBIDDEN, "missing run identity");
+        };
         let eff_budget = hop.effective_budget_micros();
         return crate::pipe::tunnel::forward_via_paired_hub(
             &state.paths.root,
@@ -300,6 +312,7 @@ async fn handle_request(req: Request<Incoming>, state: Arc<HttpProxyState>) -> R
             body_bytes.clone(),
             active_lease.verified.routes(),
             eff_budget,
+            run,
             active_lease.revoke_rx.clone(),
         )
         .await;
@@ -380,14 +393,16 @@ async fn dispatch_authorized_http<'frame>(
         }
     }
 
-    let reservation: Option<BudgetReservation> = match reserve_pre_stream_budget(
+    let mut reservation: Option<BudgetReservation> = match reserve_pre_stream_budget(
         state,
         &hop,
         active_lease,
         model_name.as_deref(),
         body_bytes.len(),
         max_tokens,
-    ) {
+    )
+    .await
+    {
         Ok(r) => r,
         Err(BudgetError::UnpricedModel { model }) => {
             record_http_audit(
@@ -413,12 +428,12 @@ async fn dispatch_authorized_http<'frame>(
                 route.as_str(),
                 model_name.as_deref(),
                 Verdict::Deny,
-                402,
+                i64::from(e.status().as_u16()),
                 start,
                 TokenUsage::default(),
                 0,
             );
-            return error_response(StatusCode::PAYMENT_REQUIRED, &e.to_string());
+            return error_response(e.status(), &e.to_string());
         }
     };
 
@@ -476,19 +491,17 @@ async fn dispatch_authorized_http<'frame>(
 
     let mut revoke_rx = active_lease.revoke_rx.clone();
     let send_res = tokio::select! {
-        res = builder.send() => res,
+        biased;
         _ = wait_revoked(&mut revoke_rx) => {
             record_http_audit(state, hop.lease_id().0, route.as_str(), model_name.as_deref(), Verdict::Deny, 499, start, TokenUsage::default(), 0);
             return error_response(StatusCode::FORBIDDEN, "lease revoked");
         }
+        res = BudgetReservation::send(reservation.as_mut(), builder) => res,
     };
 
     let mut upstream_resp = match send_res {
         Ok(r) => r,
         Err(e) => {
-            if let Some(resv) = reservation {
-                resv.settle(0, true, now_unix_ms());
-            }
             record_http_audit(
                 state,
                 hop.lease_id().0,
@@ -514,7 +527,10 @@ async fn dispatch_authorized_http<'frame>(
 
     let mut resp_builder = Response::builder().status(status);
     for (k, v) in upstream_resp.headers() {
-        if *k == SET_COOKIE
+        // A fixed length lets a client observe EOF and retry before settlement.
+        // Let the downstream transport signal EOF when the sender drops instead.
+        if (reservation.is_some() && *k == http::header::CONTENT_LENGTH)
+            || *k == SET_COOKIE
             || *k == WWW_AUTHENTICATE
             || *k == AUTHORIZATION
             || *k == COOKIE
@@ -540,6 +556,7 @@ async fn dispatch_authorized_http<'frame>(
         let mut sse_buf = String::new();
         let mut json_buf = Vec::new();
         let mut aborted = false;
+        let mut complete = false;
 
         loop {
             let next_chunk = tokio::select! {
@@ -569,7 +586,10 @@ async fn dispatch_authorized_http<'frame>(
                         break;
                     }
                 }
-                Ok(None) => break,
+                Ok(None) => {
+                    complete = true;
+                    break;
+                }
                 Err(e) => {
                     let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
                     break;
@@ -597,7 +617,13 @@ async fn dispatch_authorized_http<'frame>(
             .unwrap_or(0);
 
         if let Some(resv) = reservation {
-            resv.settle(actual_cost, is_err || aborted, now_unix_ms());
+            resv.finish(
+                actual_cost,
+                is_err,
+                complete,
+                usage != TokenUsage::default(),
+            )
+            .await;
         }
         record_http_audit(
             &state_bg,
@@ -623,7 +649,7 @@ async fn dispatch_authorized_http<'frame>(
         })
 }
 
-fn reserve_pre_stream_budget(
+async fn reserve_pre_stream_budget(
     state: &HttpProxyState,
     hop: &AuthorizedHop<'_>,
     active_lease: &ActiveLease,
@@ -652,7 +678,25 @@ fn reserve_pre_stream_budget(
         return Ok(None);
     }
 
+    if !scopes
+        .iter()
+        .any(|s| s.scope_kind == BudgetScopeKind::Worktree)
+    {
+        scopes.push(ScopeCap {
+            scope_kind: BudgetScopeKind::Worktree,
+            scope_id: active_lease.root_lease_id.to_vec(),
+            cap_micros: u64::MAX,
+        });
+    }
+    scopes.push(ScopeCap {
+        scope_kind: BudgetScopeKind::Agent,
+        scope_id: active_lease.root_lease_id.to_vec(),
+        cap_micros: u64::MAX,
+    });
+    let metadata = matches!(&hop.frame().target, RequestTarget::Http {method, path, ..}
+        if crate::budget::metadata_request(method.as_str(), path.as_str()));
     let est_micros = match model {
+        _ if metadata => 0,
         Some(m) => match state
             .presets
             .estimate_pre_stream_micros(m, body_len, max_tokens)
@@ -669,7 +713,7 @@ fn reserve_pre_stream_budget(
         None => 1_000,
     };
 
-    let resv = state.budgets.reserve(scopes, est_micros, now_unix_ms())?;
+    let resv = state.budgets.reserve_async(scopes, est_micros).await?;
     Ok(Some(resv))
 }
 

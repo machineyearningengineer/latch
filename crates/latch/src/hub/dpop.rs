@@ -61,6 +61,9 @@ struct DpopClaims {
     htu: String,
     iat: i64,
     ath: String,
+    // Optional signed capability. Pre-0.2 peers silently ignore this claim.
+    #[serde(default)]
+    latch_stable_lease: bool,
 }
 
 /// Verified DPoP proof details returned after signature, claim, and replay checks pass.
@@ -69,6 +72,7 @@ pub struct VerifiedDpop {
     pub public_key: [u8; 32],
     pub jkt: [u8; 32],
     pub jti: String,
+    pub stable_lease: bool,
 }
 
 /// Computes the RFC 7638 SHA-256 JWK thumbprint (`dpop_jkt`) for an Ed25519 public key.
@@ -125,6 +129,7 @@ pub fn create_dpop_proof(
         htu,
         iat: now_secs,
         ath: compute_ath(access_token),
+        latch_stable_lease: true,
     };
 
     let h_json = serde_json::to_vec(&header).map_err(|_| DpopError::MalformedJwt)?;
@@ -253,6 +258,7 @@ impl DpopVerifier {
             public_key: pk_bytes,
             jkt,
             jti: claims.jti,
+            stable_lease: claims.latch_stable_lease,
         })
     }
 }

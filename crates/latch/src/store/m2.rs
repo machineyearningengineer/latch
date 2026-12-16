@@ -14,6 +14,8 @@ pub enum BudgetScopeKind {
     Principal = 3,
     Repo = 4,
     Worktree = 5,
+    Descendant = 6,
+    Agent = 7,
 }
 
 /// Gate lifecycle states (`gates.status`).
@@ -224,6 +226,18 @@ impl Store {
             out.push(row??);
         }
         Ok(out)
+    }
+
+    /// Only used for a unique, single-call MCP lease. HTTP callers can share a gate.
+    pub(crate) fn expire_mcp_gate(
+        &self,
+        lease: [u8; 16],
+        digest: [u8; 32],
+        now: i64,
+    ) -> Result<(), StoreError> {
+        self.conn
+            .execute(queries::EXPIRE_MCP_GATE, params![lease, digest, now])?;
+        Ok(())
     }
 
     /// Records an operator's approve/deny decision on a pending unexpired gate.

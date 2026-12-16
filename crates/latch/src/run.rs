@@ -52,6 +52,10 @@ pub async fn execute_run(paths: &StatePaths, opts: RunOptions) -> Result<ExitCod
     }
 
     paths.ensure_dirs().map_err(|e| e.to_string())?;
+    // An ephemeral proxy has no daemon to identify the runner to an
+    // operator command. Leave a process-bound marker while this run is live.
+    let _runner =
+        crate::process::RunnerLock::acquire(&paths.lock_dir).map_err(|e| e.to_string())?;
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
 
     // 1. Verify repo latch.toml (if present) via TOFU `repo_trust` — fails closed if untrusted.

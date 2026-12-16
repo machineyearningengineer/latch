@@ -33,7 +33,7 @@ use zeroize::Zeroizing;
 fn short_tmp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "lsync-{tag}-{}",
-        &uuid::Uuid::now_v7().simple().to_string()[..8]
+        &uuid::Uuid::now_v7().simple().to_string()[24..]
     ));
     std::fs::create_dir_all(&dir).unwrap();
     dir

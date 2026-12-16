@@ -319,7 +319,7 @@ for raw in sys.stdin:
 async fn http_proxy_oauth2_bearer_and_hub_gating_402_budget_attenuation_grant_e2e() {
     let tmp = std::path::PathBuf::from(format!(
         "/tmp/la-h-{}",
-        &uuid::Uuid::now_v7().simple().to_string()[..12]
+        &uuid::Uuid::now_v7().simple().to_string()[20..]
     ));
     let local_dir = tmp.join("local");
     let hub_dir = tmp.join("hub");
@@ -528,6 +528,8 @@ allow_loopback = true
 
     let (_rev_tx, rev_rx) = watch::channel(false);
 
+    let run =
+        || latch::pipe::tunnel::HubRun::new(*uuid::Uuid::now_v7().as_bytes(), u64::MAX).unwrap();
     // (b) Unpriced model on `openai` (budgeted, allow_unpriced = false) must return 402 even though `github` has allow_unpriced = true!
     let unpriced_resp = forward_via_paired_hub(
         &local_paths.root,
@@ -541,6 +543,7 @@ allow_loopback = true
         Bytes::from(r#"{"model":"totally-unknown-model-xyz"}"#),
         &RouteScope::All,
         None,
+        &run(),
         rev_rx.clone(),
     )
     .await;
@@ -559,6 +562,7 @@ allow_loopback = true
         Bytes::from(r#"{"model":"gpt-4o-mini","max_tokens":500}"#),
         &RouteScope::Only(BTreeSet::from([RouteKey::parse("openai").unwrap()])),
         Some(1),
+        &run(),
         rev_rx.clone(),
     )
     .await;
@@ -581,6 +585,7 @@ allow_loopback = true
             Bytes::from(r#"{"model":"gpt-4o-mini"}"#),
             &RouteScope::All,
             None,
+            &run(),
             rev_rx_clone,
         )
         .await
@@ -654,6 +659,7 @@ allow_loopback = true
         Bytes::from("{}"),
         &RouteScope::All,
         None,
+        &run(),
         rev_rx,
     )
     .await;
@@ -669,7 +675,7 @@ allow_loopback = true
 async fn dot_config_manifest_user_scopes_and_profile_monotonic_narrowing_e2e() {
     let tmp = std::path::PathBuf::from(format!(
         "/tmp/la-s-{}",
-        &uuid::Uuid::now_v7().simple().to_string()[..12]
+        &uuid::Uuid::now_v7().simple().to_string()[20..]
     ));
     let state_dir = tmp.join("state");
     let work_dir = tmp.join("work");

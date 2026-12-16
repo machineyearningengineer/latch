@@ -39,6 +39,7 @@ pub enum IpcError {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum CtlRequest {
+    CheckOperator,
     Ping,
     Reload,
     Revoke {
@@ -99,6 +100,8 @@ pub enum DataRequest {
     ListRoutes,
     ListTools {
         route: String,
+        #[serde(default)]
+        refresh: bool,
     },
     SearchTools {
         query: String,

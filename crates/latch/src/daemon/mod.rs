@@ -34,15 +34,16 @@ use crate::store::Store;
 /// Runs the local daemon until shutdown is requested via `ctl.sock` or `SIGINT`/`SIGTERM`.
 pub async fn run_daemon(paths: StatePaths) -> Result<(), String> {
     paths.ensure_dirs().map_err(|e| e.to_string())?;
+    // A schema upgrade takes the same exclusive lock as a running daemon.
+    // Open first, then keep ownership for the lifetime of this daemon.
+    let store = Store::open(&paths.db_file).map_err(|e| e.to_string())?;
     let _lock = acquire_daemon_lock(&paths.root)?;
     let master_key = load_or_create_master_key(&paths.root, paths.master_key_override.as_deref())
         .map_err(|e| e.to_string())?;
-    {
-        let store = Store::open(&paths.db_file).map_err(|e| e.to_string())?;
-        store
-            .verify_or_seed_master_key(&master_key)
-            .map_err(|e| e.to_string())?;
-    }
+    store
+        .verify_or_seed_master_key(&master_key)
+        .map_err(|e| e.to_string())?;
+    drop(store);
     let http_state = HttpProxyState::new(paths.clone(), master_key.clone())?;
     http_state.gates.note_server(std::process::id());
     let router = McpRouter::new_with_gates(paths.clone(), master_key, http_state.gates.clone())
@@ -164,9 +165,19 @@ pub async fn run_daemon(paths: StatePaths) -> Result<(), String> {
 
 const DAEMON_LOCK: &str = "daemon.lock";
 
+// A concurrently forked child may briefly hold a duplicate descriptor until
+// exec. Release ownership explicitly when the daemon finishes its cleanup.
+#[derive(Debug)]
+pub(crate) struct DaemonLock(File);
+impl Drop for DaemonLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Takes the exclusive `daemon.lock` for the daemon's lifetime; a second daemon fails here
 /// instead of rebinding the first one's sockets.
-fn acquire_daemon_lock(root: &Path) -> Result<File, String> {
+pub(crate) fn acquire_daemon_lock(root: &Path) -> Result<DaemonLock, String> {
     let path = root.join(DAEMON_LOCK);
     let mut file = OpenOptions::new()
         .read(true)
@@ -188,7 +199,7 @@ fn acquire_daemon_lock(root: &Path) -> Result<File, String> {
     file.set_len(0)
         .and_then(|()| write!(file, "{}", std::process::id()))
         .map_err(|e| e.to_string())?;
-    Ok(file)
+    Ok(DaemonLock(file))
 }
 
 /// Returns the pid recorded by the daemon that holds `daemon.lock`, if one is running.
@@ -196,7 +207,11 @@ fn acquire_daemon_lock(root: &Path) -> Result<File, String> {
 pub fn running_daemon_pid(root: &Path) -> Option<String> {
     let mut file = File::open(root.join(DAEMON_LOCK)).ok()?;
     match file.try_lock() {
-        Ok(()) => None,
+        Ok(()) => {
+            // Release the probe even when a concurrent fork inherited its descriptor.
+            let _ = file.unlock();
+            None
+        }
         Err(std::fs::TryLockError::WouldBlock) => {
             let mut pid = String::new();
             file.read_to_string(&mut pid).ok()?;
@@ -430,6 +445,15 @@ async fn handle_ctl_conn(
                 },
             }
         }
+        Ok(CtlRequest::CheckOperator) => match http_state.gates.ensure_operator(peer) {
+            Ok(()) => CtlResponse::Ok {
+                message: String::new(),
+            },
+            Err(e) => CtlResponse::Error {
+                code: "not_operator".into(),
+                message: e.to_string(),
+            },
+        },
         Ok(CtlRequest::DecideGate { gate_id, approve }) => match parse_gate_id(&gate_id) {
             Ok(id) => match (if approve {
                 http_state.gates.ensure_operator(peer)
@@ -515,10 +539,15 @@ async fn handle_data_conn(
             Ok(routes) => DataResponse::Routes { routes },
             Err(e) => map_mcp_err(e),
         },
-        Ok(DataRequest::ListTools { route }) => match router.list_tools(&route).await {
-            Ok(tools) => DataResponse::Tools { tools },
-            Err(e) => map_mcp_err(e),
-        },
+        Ok(DataRequest::ListTools { route, refresh }) => {
+            if refresh {
+                router.refresh_catalog(&route).await;
+            }
+            match router.list_tools(&route).await {
+                Ok(tools) => DataResponse::Tools { tools },
+                Err(e) => map_mcp_err(e),
+            }
+        }
         Ok(DataRequest::SearchTools { query, route }) => {
             match router.search_tools(&query, route.as_deref()).await {
                 Ok(tools) => DataResponse::Tools { tools },

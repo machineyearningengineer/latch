@@ -30,7 +30,7 @@ fn latch_bin() -> &'static str {
 }
 
 fn short_tmp_dir(prefix: &str) -> PathBuf {
-    let id = &Uuid::now_v7().simple().to_string()[..8];
+    let id = &Uuid::now_v7().simple().to_string()[24..];
     let dir = PathBuf::from(format!("/tmp/{prefix}-{id}"));
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -38,78 +38,9 @@ fn short_tmp_dir(prefix: &str) -> PathBuf {
 
 /// Spawns a mock upstream API server verifying the Hub's injected secret header,
 /// plus a `/stream` endpoint that dribbles chunks slowly for `<100 ms` remote kill testing.
-async fn spawn_mock_upstream(expected_secret: &'static str) -> std::net::SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-
-    tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let io = TokioIo::new(stream);
-                let svc = service_fn(move |req: Request<Incoming>| async move {
-                    let path = req.uri().path().to_owned();
-                    let auth = req
-                        .headers()
-                        .get(http::header::AUTHORIZATION)
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or_default()
-                        .to_owned();
-
-                    if auth != format!("Bearer {expected_secret}") {
-                        let resp = Response::builder()
-                            .status(StatusCode::UNAUTHORIZED)
-                            .body(latch::pipe::http_proxy::ProxyBody::full(Bytes::from(
-                                "missing expected secret",
-                            )))
-                            .unwrap();
-                        return Ok::<_, std::convert::Infallible>(resp);
-                    }
-
-                    if path == "/stream" {
-                        let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(8);
-                        tokio::spawn(async move {
-                            for i in 0..40 {
-                                let msg = format!("data: chunk-{i}\n\n");
-                                if tx.send(Ok(Frame::data(Bytes::from(msg)))).await.is_err() {
-                                    break;
-                                }
-                                tokio::time::sleep(Duration::from_millis(50)).await;
-                            }
-                        });
-                        let resp = Response::builder()
-                            .status(StatusCode::OK)
-                            .header("content-type", "text/event-stream")
-                            .body(latch::pipe::http_proxy::ProxyBody::stream(rx))
-                            .unwrap();
-                        return Ok(resp);
-                    }
-
-                    let payload = serde_json::json!({
-                        "ok": true,
-                        "method": req.method().as_str(),
-                        "path": path,
-                        "secret_verified": true,
-                    });
-                    let resp = Response::builder()
-                        .status(StatusCode::OK)
-                        .header("content-type", "application/json")
-                        .body(latch::pipe::http_proxy::ProxyBody::full(Bytes::from(
-                            payload.to_string(),
-                        )))
-                        .unwrap();
-                    Ok(resp)
-                });
-                let _ = AutoServerBuilder::new(TokioExecutor::new())
-                    .serve_connection(io, svc)
-                    .await;
-            });
-        }
-    });
-    addr
-}
+#[path = "support/hub.rs"]
+mod support;
+use support::spawn_mock_upstream;
 
 fn pick_free_port() -> u16 {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -127,7 +58,9 @@ fn sign_ci_jwt(key: &SigningKey, claims: &serde_json::Value) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn m4_real_binary_hub_swap_pake_dpop_oidc_webhooks_remote_kill_and_dr() {
-    let upstream_addr = spawn_mock_upstream("sk-hub-only-secret-999").await;
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+    let upstream_addr = socket.local_addr().unwrap();
     let hub_dir = short_tmp_dir("lh");
     let edge_dir = short_tmp_dir("le");
     let restore_dir = short_tmp_dir("lr");
@@ -318,6 +251,52 @@ secret_inline = "whsec_m4_e2e_secret"
         .unwrap();
     let dev_key = SigningKey::from_bytes(&dev_seed);
 
+    // Bound but not listening. The Hub must release the estimate on refusal.
+    let refused = h2
+        .send_dpop_request(
+            &dev_key,
+            &sess.lease_chain_b64,
+            Method::POST,
+            "/v1/up/dev-api/v1/items",
+            Some(Bytes::from_static(
+                br#"{"model":"gpt-4o","max_tokens":100}"#,
+            )),
+            HeaderMap::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::BAD_GATEWAY);
+    let ledger = Store::open(&hub_dir.join("state.db")).unwrap();
+    assert!(ledger.pending_holds().unwrap().is_empty());
+    spawn_mock_upstream(socket.listen(128).unwrap(), "sk-hub-only-secret-999");
+    for _ in 0..3 {
+        for (method, path, body) in [
+            (Method::GET, "/v1/up/dev-api/v1/models", None),
+            (
+                Method::POST,
+                "/v1/up/dev-api/v1/messages/count_tokens",
+                Some(Bytes::from_static(br#"{"model":"gpt-4o"}"#)),
+            ),
+        ] {
+            let response = h2
+                .send_dpop_request(
+                    &dev_key,
+                    &sess.lease_chain_b64,
+                    method,
+                    path,
+                    body,
+                    HeaderMap::new(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            response.into_body().collect().await.unwrap();
+        }
+    }
+    assert!(ledger.pending_holds().unwrap().is_empty());
+    drop(ledger);
+    support::legacy_budget(&mut h2, &sess.lease_chain_b64, &dev_key).await;
+
     let resp = h2
         .send_dpop_request(
             &dev_key,
@@ -346,6 +325,8 @@ secret_inline = "whsec_m4_e2e_secret"
             "dev",
             "--route",
             "dev-api",
+            "--budget",
+            "0.000050",
             "--",
             "python3",
             "-c",
@@ -353,8 +334,12 @@ secret_inline = "whsec_m4_e2e_secret"
              base = os.environ['DEV_API_BASE_URL']; \
              assert '/up/dev/dev-api' in base, base; \
              assert 'sk-hub-only-secret-999' not in str(dict(os.environ)); \
-             data = json.loads(urllib.request.urlopen(base + '/v1/run-check').read().decode()); \
-             assert data['secret_verified'] is True and data['path'] == '/v1/run-check', data",
+             body = json.dumps(dict(model='gpt-4o-mini',max_tokens=64)).encode(); \
+             data = json.loads(urllib.request.urlopen(base + '/v1/run-check', body).read()); \
+             assert data['secret_verified'] is True and data['path'] == '/v1/run-check', data\n\
+             try: urllib.request.urlopen(base + '/v1/run-check', body)\n\
+             except urllib.error.HTTPError as err: assert err.code == 402, err\n\
+             else: raise AssertionError('second request got a fresh budget')",
         ])
         .output()
         .unwrap();
@@ -406,7 +391,16 @@ secret_inline = "whsec_m4_e2e_secret"
     let grant_out = Command::new(latch_bin())
         .env("LATCH_HOME", &edge_dir)
         .env("LATCH_MASTER_KEY_FILE", &edge_mk_path)
-        .args(["grant", "--hub", "dev", "--route", "dev-api", "--read-only"])
+        .args([
+            "grant",
+            "--hub",
+            "dev",
+            "--route",
+            "dev-api",
+            "--read-only",
+            "--budget",
+            "0.25",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -447,6 +441,30 @@ secret_inline = "whsec_m4_e2e_secret"
         .await
         .unwrap();
     assert_eq!(child_post.status(), StatusCode::FORBIDDEN);
+
+    let report = Command::new(latch_bin())
+        .args([
+            "hub",
+            "spend",
+            "--tree",
+            "--json",
+            "--state-dir",
+            hub_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        report.status.success(),
+        "{}",
+        String::from_utf8_lossy(&report.stderr)
+    );
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&report.stdout).unwrap();
+    assert!(
+        rows.iter().any(|r| r["parent"] == sess.root_lease_id
+            && r["cap_micros"] == 250_000
+            && r["depth"] == 1),
+        "{rows:?}"
+    );
 
     // 5. CI OIDC (`latch up --oidc`): valid main JWT passes; fork PR is rejected!
     let now_s = now_unix_ms() / 1_000;

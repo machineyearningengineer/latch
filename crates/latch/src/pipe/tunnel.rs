@@ -544,6 +544,26 @@ fn tunnel_err_resp(status: StatusCode, msg: &str) -> Response<crate::pipe::http_
         .unwrap_or_else(|_| Response::new(ProxyBody::full(Bytes::from_static(b"{}"))))
 }
 
+/// Stable delegated identity for every request of one remote run.
+/// The holder key stays in the local proxy, separate from the paired key.
+pub struct HubRun {
+    id: latch_kernel::LeaseId,
+    expires: u64,
+    holder: SigningKey,
+}
+
+impl HubRun {
+    pub fn new(id: [u8; 16], expires: u64) -> Result<Self, String> {
+        let mut seed = Zeroizing::new([0; 32]);
+        getrandom::fill(&mut *seed).map_err(|e| e.to_string())?;
+        Ok(Self {
+            id: latch_kernel::LeaseId(id),
+            expires,
+            holder: SigningKey::from_bytes(&seed),
+        })
+    }
+}
+
 /// Forwards an authorized local proxy request to a paired remote Hub over PQC TLS 1.3 HTTP/2.
 #[allow(clippy::too_many_arguments)]
 pub async fn forward_via_paired_hub(
@@ -558,6 +578,7 @@ pub async fn forward_via_paired_hub(
     body_bytes: Bytes,
     narrow_routes: &latch_kernel::RouteScope,
     narrow_budget_micros: Option<u64>,
+    run: &HubRun,
     revoke_rx: watch::Receiver<bool>,
 ) -> Response<crate::pipe::http_proxy::ProxyBody> {
     let session = match load_sealed_hub_session(state_root, master_key, hub_alias) {
@@ -575,6 +596,7 @@ pub async fn forward_via_paired_hub(
         body_bytes,
         narrow_routes,
         narrow_budget_micros,
+        run,
         revoke_rx,
     )
     .await
@@ -592,6 +614,7 @@ pub async fn forward_via_hub_session(
     body_bytes: Bytes,
     narrow_routes: &latch_kernel::RouteScope,
     narrow_budget_micros: Option<u64>,
+    run: &HubRun,
     mut revoke_rx: watch::Receiver<bool>,
 ) -> Response<crate::pipe::http_proxy::ProxyBody> {
     use crate::pipe::http_proxy::ProxyBody;
@@ -605,21 +628,14 @@ pub async fn forward_via_hub_session(
     };
     let parent_key = SigningKey::from_bytes(&seed);
 
-    let (signing_key, lease_chain_b64) = if narrow_budget_micros.is_some()
-        || !matches!(narrow_routes, latch_kernel::RouteScope::All)
-    {
+    let lease_chain_b64 = {
         let Ok(chain_bytes) = URL_SAFE_NO_PAD.decode(&session.lease_chain_b64) else {
             return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "corrupted lease chain");
         };
         let Ok(chain) = latch_kernel::decode_lease_chain(&chain_bytes) else {
             return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "invalid lease chain");
         };
-        let mut child_seed = Zeroizing::new([0u8; 32]);
-        if getrandom::fill(&mut *child_seed).is_err() {
-            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "rng failed");
-        }
-        let child_key = SigningKey::from_bytes(&child_seed);
-        let child_pk = latch_kernel::PublicKeyBytes(child_key.verifying_key().to_bytes());
+        let child_pk = latch_kernel::PublicKeyBytes(run.holder.verifying_key().to_bytes());
         let Ok((eff_exp, eff_parent_budget, eff_parent_routes, eff_ro)) = chain.effective_bounds()
         else {
             return err_resp(StatusCode::FORBIDDEN, "invalid parent lease chain");
@@ -640,9 +656,9 @@ pub async fn forward_via_hub_session(
         let Ok(attenuated) = chain.attenuate(
             &parent_key,
             latch_kernel::CaveatSpec {
-                jti: latch_kernel::LeaseId(*uuid::Uuid::now_v7().as_bytes()),
+                jti: run.id,
                 next_holder_pk: child_pk,
-                expires_at_ms: eff_exp,
+                expires_at_ms: eff_exp.min(run.expires),
                 budget_micros: effective_budget,
                 routes: effective_routes,
                 read_only_only: eff_ro,
@@ -651,10 +667,7 @@ pub async fn forward_via_hub_session(
         ) else {
             return err_resp(StatusCode::FORBIDDEN, "failed attenuating remote hub lease");
         };
-        let encoded = URL_SAFE_NO_PAD.encode(latch_kernel::encode_lease_chain(&attenuated));
-        (child_key, encoded)
-    } else {
-        (parent_key, session.lease_chain_b64.clone())
+        URL_SAFE_NO_PAD.encode(latch_kernel::encode_lease_chain(&attenuated))
     };
 
     let ca_pem = session
@@ -698,7 +711,7 @@ pub async fn forward_via_hub_session(
 
     let resp = match client
         .send_dpop_request(
-            &signing_key,
+            &run.holder,
             &lease_chain_b64,
             method,
             &path_and_query,

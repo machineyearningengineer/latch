@@ -1,11 +1,11 @@
-//! STRICT SQLite DDL and migration bootstrapper (complete 13-table v0 schema).
+//! STRICT SQLite DDL and migration bootstrapper.
 
 use rusqlite::Connection;
 
 /// Current schema version recorded in `schema_meta`.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
-/// Exact STRICT DDL matching `ARCHITECTURE.md` section 5 (all 13 tables).
+/// Exact STRICT DDL matching `ARCHITECTURE.md` section 5.
 pub const SCHEMA_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
   version INTEGER PRIMARY KEY
@@ -151,6 +151,17 @@ CREATE INDEX IF NOT EXISTS idx_events_lease ON events(lease_id, id);
 CREATE INDEX IF NOT EXISTS idx_events_principal ON events(principal_id, id);
 CREATE INDEX IF NOT EXISTS idx_events_route ON events(route, id);
 
+-- One durable hold per affected scope, removed atomically with settlement.
+CREATE TABLE IF NOT EXISTS budget_holds (
+  operation BLOB NOT NULL,
+  scope_kind INTEGER NOT NULL,
+  scope_id BLOB NOT NULL,
+  amount INTEGER NOT NULL CHECK(amount >= 0),
+  created_ms INTEGER NOT NULL,
+  PRIMARY KEY(operation, scope_kind, scope_id)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_hold_scope ON budget_holds(scope_kind,scope_id,amount);
+
 CREATE TABLE IF NOT EXISTS budget_counters (
   scope_kind         INTEGER NOT NULL,
   scope_id           BLOB NOT NULL,
@@ -160,6 +171,7 @@ CREATE TABLE IF NOT EXISTS budget_counters (
   cost_micros        INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (scope_kind, scope_id, bucket_hour_ms)
 ) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_budget_window ON budget_counters(scope_kind, bucket_hour_ms, scope_id, cost_micros);
 "#;
 
 /// Applies connection pragmas and initializes/migrates the schema.
@@ -172,13 +184,81 @@ pub fn initialize(conn: &Connection) -> Result<(), crate::store::StoreError> {
          PRAGMA busy_timeout = 5000;
          PRAGMA synchronous = NORMAL;",
     )?;
-    conn.execute_batch(SCHEMA_DDL)?;
-    let max_ver: Option<i64> = conn.query_row(
+    // Recheck under the writer lock. Two clients can start against the same
+    // old database, and a second migration must never unbind verified parents.
+    if schema_version(conn)? == Some(SCHEMA_VERSION) {
+        return Ok(());
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let version = schema_version(&tx)?;
+    if version == Some(SCHEMA_VERSION) {
+        return Ok(());
+    }
+    // Older processes cannot reopen schema v3 to account for spend. Keep
+    // their startup lock through COMMIT, even for a read-only CLI command.
+    let _guard = if version.is_some() {
+        Some(guard_upgrade(conn)?)
+    } else {
+        None
+    };
+    tx.execute_batch(SCHEMA_DDL)?;
+    if version.is_some() {
+        // Before v3 the only recorded children were gated leaves, whose parent
+        // was always set to the root, even for a nested grant. Preserve the root,
+        // revocation and gate rows. Bind the true parent on first verified use.
+        tx.execute(
+            "UPDATE leases SET parent_id=NULL WHERE id<>root_lease_id AND parent_id=root_lease_id",
+            [],
+        )?;
+    }
+    tx.execute(
+        "INSERT INTO schema_meta (version) VALUES (?1)",
+        [SCHEMA_VERSION],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn guard_upgrade(conn: &Connection) -> Result<crate::daemon::DaemonLock, crate::store::StoreError> {
+    use crate::store::StoreError;
+    let root = conn
+        .path()
+        .and_then(|p| std::path::Path::new(p).parent())
+        .ok_or_else(|| StoreError::MigrationBusy("cannot locate database owner".into()))?;
+    let lock = crate::daemon::acquire_daemon_lock(root).map_err(StoreError::MigrationBusy)?;
+    // v0.1.9 predates daemon.lock. Probe the old daemon and Hub too.
+    for name in [
+        latch_kernel::brand::CTL_SOCKET,
+        latch_kernel::brand::DATA_SOCKET,
+        "hub-ctl.sock",
+    ] {
+        let socket = root.join(name);
+        if !socket.try_exists()? {
+            continue;
+        }
+        match std::os::unix::net::UnixStream::connect(socket) {
+            Ok(_) => return Err(StoreError::MigrationBusy(format!("{name} active"))),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(lock)
+}
+
+fn schema_version(conn: &Connection) -> Result<Option<i64>, crate::store::StoreError> {
+    if !conn.table_exists(None, "schema_meta")? {
+        return Ok(None);
+    }
+    let version: Option<i64> = conn.query_row(
         crate::store::queries::SELECT_MAX_SCHEMA_VERSION,
         [],
         |row| row.get(0),
     )?;
-    if let Some(db_ver) = max_ver
+    if let Some(db_ver) = version
         && db_ver > SCHEMA_VERSION
     {
         return Err(crate::store::StoreError::UnsupportedSchemaVersion {
@@ -186,9 +266,99 @@ pub fn initialize(conn: &Connection) -> Result<(), crate::store::StoreError> {
             supported: SCHEMA_VERSION,
         });
     }
-    conn.execute(
-        "INSERT OR IGNORE INTO schema_meta (version) VALUES (?1)",
-        [SCHEMA_VERSION],
-    )?;
-    Ok(())
+    Ok(version)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{Store, StoreError, m2::BudgetScopeKind, m4::NewHubLease};
+
+    #[test]
+    fn v2_upgrade_preserves_custody_spend_and_revocation_and_binds_lineage_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::path::Path::new("/tmp").join(uuid::Uuid::now_v7().to_string());
+        std::fs::create_dir_all(&dir)?;
+        let db = dir.join("state.db");
+        let backup = dir.join("before.db");
+        let conn = Connection::open(&db)?;
+        // Frozen from the v0.1.9 release, independent of current DDL.
+        conn.execute_batch(include_str!("../../tests/fixtures/schema-v2.sql"))?;
+        conn.execute_batch(
+            "INSERT INTO schema_meta VALUES(2);
+            INSERT INTO principals(id,kind,subject,created_at_ms) VALUES(zeroblob(16),1,'owner',0);
+            INSERT INTO policies VALUES(zeroblob(32),zeroblob(32));
+            INSERT INTO key_canary VALUES(1,x'1234');",
+        )?;
+        let root = [1u8; 16];
+        let leaf = [3u8; 16];
+        conn.execute("INSERT INTO leases VALUES(?1,?1,NULL,zeroblob(16),NULL,NULL,zeroblob(32),100,999,NULL)",[root])?;
+        conn.execute(
+            "INSERT INTO leases VALUES(?1,?2,?2,zeroblob(16),NULL,NULL,zeroblob(32),50,900,NULL)",
+            [leaf, root],
+        )?;
+        conn.execute("INSERT INTO revoked_jtis VALUES(?1,1)", [[4u8; 16]])?;
+        conn.execute("INSERT INTO budget_counters VALUES(5,?1,0,1,0,37)", [root])?;
+        drop(conn);
+        std::fs::copy(&db, &backup)?;
+        let daemon = crate::daemon::acquire_daemon_lock(&dir)?;
+        assert!(matches!(
+            Store::open(&db),
+            Err(StoreError::MigrationBusy(_))
+        ));
+        drop(daemon);
+        for name in ["ctl.sock", "data.sock", "hub-ctl.sock"] {
+            let _listener = std::os::unix::net::UnixListener::bind(dir.join(name))?;
+            assert!(matches!(
+                Store::open(&db),
+                Err(StoreError::MigrationBusy(_))
+            ));
+        }
+        assert_eq!(schema_version(&Connection::open(&db)?)?, Some(2));
+        let store = Store::open(&db)?;
+        assert_eq!(
+            store.budget_totals(BudgetScopeKind::Worktree, &root, 0)?,
+            (37, 0)
+        );
+        assert!(store.is_jti_revoked([4; 16])?);
+        assert!(store.pending_holds()?.is_empty());
+        let mut grant = NewHubLease {
+            id: [2; 16],
+            root_lease_id: root,
+            parent_id: Some(root),
+            principal_id: [0; 16],
+            on_behalf_of_id: None,
+            dpop_jkt: None,
+            policy_hash: [0; 32],
+            budget_micros: Some(50),
+            expires_at_ms: 900,
+        };
+        store.remember_child(&grant)?;
+        grant.id = leaf;
+        grant.parent_id = Some([2; 16]);
+        store.remember_child(&grant)?;
+        drop(store);
+        let reopened = Store::open(&db)?;
+        reopened.remember_child(&grant)?;
+        grant.parent_id = Some(root);
+        assert!(matches!(
+            reopened.remember_child(&grant),
+            Err(StoreError::LeaseConflict)
+        ));
+        assert_eq!(schema_version(&reopened.conn)?, Some(3));
+        let verifier: Vec<u8> =
+            reopened
+                .conn
+                .query_row("SELECT verifier FROM key_canary WHERE id=1", [], |r| {
+                    r.get(0)
+                })?;
+        assert_eq!(verifier, [0x12, 0x34]);
+        drop(reopened);
+        let restored = Connection::open(backup)?;
+        assert_eq!(schema_version(&restored)?, Some(2));
+        assert!(!restored.table_exists(None, "budget_holds")?);
+        drop(restored);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 }

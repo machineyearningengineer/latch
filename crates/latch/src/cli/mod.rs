@@ -5,6 +5,7 @@ mod hub;
 mod hub_ops;
 mod m2;
 mod mcp;
+mod spend;
 mod sync;
 
 use std::io::{self, Write};
@@ -59,6 +60,7 @@ pub async fn dispatch(args: Vec<String>) -> ExitCode {
         "login" => cmd_login(&args[1..]).await,
         "doctor" => doctor::cmd_doctor(&args[1..]).await,
         "logs" | "log" => cmd_logs(&args[1..]).await,
+        "spend" => spend::command(&args[1..], false).await,
         "top" => cmd_top(&args[1..]).await,
         "revoke" => cmd_revoke(&args[1..]).await,
         "trust" => cmd_trust(&args[1..]).await,
@@ -778,7 +780,7 @@ fn print_usage() {
            {app} up [--install-agent | --restart | --reload | --stop | --foreground]\n  \
            {app} add [routes...] --web [--hub <alias>] | <name> [--hub <alias>] [--api-key-stdin] | --from-env <.env>\n  \
            {app} run [--profile <name>] [--hub <alias>] [--budget <amount>] [--route <r>] -- <cmd>\n  \
-           {app} mcp <list|call|serve> [--servers <a,b>] [--profile <name>] [--compact] [--json]\n  \
+           {app} mcp <list|call|serve|nanocode> [--servers <a,b>] [--profile <name>] [--compact] [--json]\n  \
            {app} login <server> [--hub <alias>] [--url <url>]\n  \
            {app} gate [gate-id] [--deny] [--yes] [-v] [--json]\n  \
            {app} revoke <route|lease-id>\n  \
@@ -786,12 +788,12 @@ fn print_usage() {
          Clone & Inspect:\n  \
            {app} backup <file> [--move-oauth] | restore <file> [--replace]\n  \
            {app} send [--move-oauth] | receive <code>@<host:port> [--replace]\n  \
-           {app} doctor [--hubs] | top [--json] | log <route> [--limit N] [--stderr] | import mcporter\n\n\
+           {app} spend [--by agent] [--tree | --pending | --settle <operation> <amount>] [--json]\n  {app} doctor [--hubs] | top [--json] | log <route> [--limit N] [--stderr] | import mcporter\n\n\
          Remote Hub:\n  \
            {app} up <code>@<host> | --oidc --hub <url> | --grant-stdin | --grant-file <path>\n  \
            {app} pull <alias> | push <alias> [routes...] [--dry-run] [--keep-oauth]\n  \
            {app} grant --hub <alias> [--route <r>] [--budget <amount>] [--read-only] [--holder-pk <pk> | --save-as <alias>]\n  \
-           {app} hub <init|serve|pair|pull|push|gate|status|reload|revoke|sync-vault|backup|restore|install-service|stop>",
+           {app} hub <init|serve|pair|pull|push|spend|gate|status|reload|revoke|sync-vault|backup|restore|install-service|stop>",
         env!("CARGO_PKG_VERSION")
     );
 }

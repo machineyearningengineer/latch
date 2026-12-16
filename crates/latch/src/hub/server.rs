@@ -694,7 +694,7 @@ async fn handle_events_stream(
     let mut sub = state.events.subscribe();
     let mut revoke_rx = state.revoke_epoch_tx.subscribe();
     let root_id = caller.lease.root_lease_id().0;
-    let jti = caller.lease.jti().0;
+    let lineage = caller.lineage;
 
     tokio::spawn(async move {
         let _ = tx
@@ -702,7 +702,7 @@ async fn handle_events_stream(
             .await;
         loop {
             tokio::select! {
-                _ = wait_hub_revoked(&state, &mut revoke_rx, root_id, jti) => {
+                _ = wait_hub_revoked(&state, &mut revoke_rx, root_id, &lineage) => {
                     break;
                 }
                 msg = sub.recv() => {
@@ -741,7 +741,7 @@ async fn handle_revocations_stream(
     let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(32);
     let mut sub = state.revocation_bus.subscribe();
     let root_id = caller.lease.root_lease_id().0;
-    let jti = caller.lease.jti().0;
+    let lineage = caller.lineage;
 
     tokio::spawn(async move {
         let _ = tx
@@ -754,7 +754,10 @@ async fn handle_revocations_stream(
                     break;
                 }
             }
-            if state.is_lease_revoked(root_id, jti) {
+            if lineage
+                .iter()
+                .any(|id| state.is_lease_revoked(root_id, *id))
+            {
                 break;
             }
         }

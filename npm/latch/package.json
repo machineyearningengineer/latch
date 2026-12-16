@@ -1,12 +1,12 @@
 {
   "name": "@machineyearningengineer/latch",
-  "version": "0.1.5",
+  "version": "0.2.0",
   "description": "Use credentials. Never hold them. Zero-secret proxy, MCP gateway, and Remote Hub.",
   "license": "AGPL-3.0-only",
   "homepage": "https://github.com/machineyearningengineer/latch",
   "repository": {
     "type": "git",
-    "url": "https://github.com/machineyearningengineer/latch.git",
+    "url": "git+https://github.com/machineyearningengineer/latch.git",
     "directory": "npm/latch"
   },
   "bugs": {

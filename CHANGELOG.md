@@ -4,6 +4,20 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-16
+
+### Added
+- Scoped discovery and shared MCP tool catalogs, opt-in stdio cleanup after five idle minutes with `lifecycle = "idle"`, bounded Luau `latch.map` and `latch.parallel`, and `latch mcp nanocode` configuration output.
+- Independent delegated budgets and per-agent reports with `latch spend --tree` and `latch hub spend --tree`. Remote runs keep the same lease across requests.
+- Durable reservations. Operators can inspect outstanding charges with `--pending` and reconcile confirmed usage with `--settle`.
+
+### Upgrading
+- Stop old daemons, Hub processes and local runs and back up state before upgrading. Migration refuses a live daemon or Hub. Schema v3 preserves root totals and prevents older binaries from opening the upgraded database. Restore the backup to roll back. See [spend and recovery](docs/HUB.md#spend-and-recovery).
+- Existing `keep-alive` sessions retain their state during idle periods. Configuration reloads preserve unchanged launches.
+- Hub principal caps now pool spend across all leases in the current UTC hour and the previous 23 hourly buckets. Older clients retain their root-wide narrowed budget.
+- A Hub root supports 4,096 unrevoked child IDs. See [delegation limits](docs/HUB.md#spend-and-recovery).
+- Time spent waiting for operator approval no longer exhausts the Luau execution budget.
+
 ### Security
 - Gate decisions must come from the operator, not the gated agent. The daemon refuses an approval sent from within the gated agent's process tree, or from a caller it cannot identify; denials are always accepted. Without a running daemon, approving a gate needs the interactive prompt.
 - The gated agent is found past the programs that only relay a `latch` command (the npm package's `latch.js` shim, npx, npm and shells); before, the relay was taken for the agent. Processes the daemon starts (stdio upstream servers) cannot approve either.
@@ -13,6 +27,7 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - `latch mcp serve` no longer offers MCP protocol 2026-07-28 or the experimental `tasks` capability. A client asking for 2026-07-28 is answered with 2025-11-25, and `tasks/*` methods return "method not found". The in-memory task list is gone: a gated call waits on its gate, and the gate row in the state database is the record.
 
 ### Fixed
+- Model lookups, token counting and failed connections leave no outstanding estimates. Storage failures return HTTP 503.
 - A pending MCP gate keeps its complete arguments, so `latch gate -v --json` shows the exact request (up to 64 KiB) instead of a 512-byte preview.
 - `latch gate -v`, `latch approve -v` and `[d]` at the gate prompt print the call's complete arguments, not the 512-byte preview.
 - Control characters and bidi overrides in gate card text are shown escaped, so a tool argument cannot move the cursor, recolor the card or add lines to it.
@@ -135,7 +150,8 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - Remote Hub (`latch hub`) with 6-digit SPAKE2+ pairing over TLS 1.3 (`X25519MLKEM768`), offline lease attenuation (`latch grant --save-as <alias>`, automatic `--hub --budget` child attenuation), RFC 9449 DPoP, on-behalf-of intersection, fork-safe CI OIDC (`latch up --oidc --alias <name>`), signed webhook bridge, `1Password` / `Bitwarden` / `SOPS` sync adapters, encrypted DR backups, and `<100 ms` active stream revocation (`latch revoke`).
 - Mechanical workspace gate (`cargo xtask gate`) covering formatting, clippy, tracked-file limits, type boundaries, SQL query plans, cross-boundary E2E tests, and 80,000 kernel property-test cases.
 
-[Unreleased]: https://github.com/machineyearningengineer/latch/compare/v0.1.9...HEAD
+[Unreleased]: https://github.com/machineyearningengineer/latch/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/machineyearningengineer/latch/compare/v0.1.9...v0.2.0
 [0.1.9]: https://github.com/machineyearningengineer/latch/compare/v0.1.8...v0.1.9
 [0.1.8]: https://github.com/machineyearningengineer/latch/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/machineyearningengineer/latch/compare/v0.1.6...v0.1.7

@@ -344,6 +344,7 @@ pub fn print_hub_usage() {
          {app} hub pull <alias> [--json]\n  \
          {app} hub push <alias> [routes...] [--dry-run|--diff] [--keep-oauth] [--json]\n  \
          {app} hub gate [gate-id] [--deny] [--yes] [-v] [--json] [--state-dir <dir>]\n  \
+         {app} hub spend [--by agent] [--tree | --pending | --settle <operation> <amount>] [--json] [--state-dir <dir>]\n  \
          {app} hub status [--state-dir <dir>]\n  \
          {app} hub reload [--state-dir <dir>]\n  \
          {app} hub revoke <subject|lease-id> [--state-dir <dir>]\n  \

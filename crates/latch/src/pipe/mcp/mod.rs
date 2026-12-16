@@ -1,6 +1,9 @@
 //! Unified multi-version MCP router enforcing `AuthorizedHop`, `hide` filtering, and compact mode.
 
+#[cfg(test)]
+mod catalog_tests;
 pub mod eval;
+mod eval_host;
 pub mod extensions;
 pub mod http;
 pub mod protocol;
@@ -8,16 +11,14 @@ pub mod stdio;
 mod ungated;
 
 use std::collections::{BTreeSet, HashMap};
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ed25519_dalek::SigningKey;
 use latch_kernel::{
     AuthorizeError, AuthorizedHop, EvalContext, LeaseChain, LeaseId, PublicKeyBytes, RequestFrame,
-    RequestTarget, RootGrant, RootGrantSpec, RouteKey, RouteScope, ToolAnnotations, ToolId,
-    ToolName, Verdict, authorize_hop,
+    RequestTarget, RootGrant, RootGrantSpec, RouteKey, RouteScope, ToolId, ToolName, Verdict,
+    authorize_hop,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -31,7 +32,7 @@ use crate::custody::crypto::MasterKey;
 use crate::custody::oauth::now_unix_ms;
 use crate::custody::refresh::RefreshCoordinator;
 use crate::gate::GateBroker;
-use crate::pipe::mcp::eval::{DEFAULT_WALL_CLOCK_TIMEOUT, EvalHost, EvalPool};
+use crate::pipe::mcp::eval::EvalPool;
 use crate::pipe::mcp::extensions::{McpExtensions, SkillEntry, load_lease_filtered_skills};
 use crate::pipe::mcp::http::HttpMcpClient;
 use crate::pipe::mcp::protocol::{McpCallResult, McpToolDef};
@@ -87,6 +88,9 @@ pub struct NamespacedTool {
     pub input_schema: Value,
 }
 
+type CatalogSlot = Arc<tokio::sync::Mutex<Option<(Instant, Arc<Vec<McpToolDef>>)>>>;
+const CATALOG_TTL: Duration = Duration::from_secs(60);
+
 /// Core local MCP router holding pooled `stdio` servers, HTTP client, and kernel lease key.
 pub struct McpRouter {
     paths: StatePaths,
@@ -99,8 +103,7 @@ pub struct McpRouter {
     extensions: McpExtensions,
     eval_pool: EvalPool,
     gates: GateBroker,
-    tool_annotations: RwLock<HashMap<(String, String), ToolAnnotations>>,
-    listed_routes: RwLock<BTreeSet<String>>,
+    catalog: tokio::sync::Mutex<HashMap<String, CatalogSlot>>,
     ungated_calls: ungated::UngatedCalls,
 }
 
@@ -135,7 +138,7 @@ impl McpRouter {
             .map_err(|e| McpError::Custody(CustodyError::Crypto(format!("rng failed: {e}"))))?;
 
         let stdio_pool = StdioMcpPool::new(paths.stdio_tool_cache_dir());
-        Ok(Arc::new(Self {
+        let router = Arc::new(Self {
             paths,
             master_key,
             owner_id,
@@ -146,10 +149,20 @@ impl McpRouter {
             extensions: McpExtensions::new(),
             eval_pool: EvalPool::new(),
             gates,
-            tool_annotations: RwLock::new(HashMap::new()),
-            listed_routes: RwLock::new(BTreeSet::new()),
+            catalog: Default::default(),
             ungated_calls: ungated::UngatedCalls::default(),
-        }))
+        });
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let weak = Arc::downgrade(&router);
+            handle.spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    let Some(router) = weak.upgrade() else { break };
+                    router.stdio_pool.evict_idle(Duration::from_secs(300)).await;
+                }
+            });
+        }
+        Ok(router)
     }
 
     /// Returns the shared [`GateBroker`] for operator gate approvals.
@@ -176,102 +189,16 @@ impl McpRouter {
         load_lease_filtered_skills(&self.paths.root.join("skills"), &cfg, lease_routes)
     }
 
-    /// Runs a sandboxed Luau `eval` script against this router.
-    ///
-    /// Every `latch.call(...)` inside the script re-runs full lease/policy verification
-    /// and mints a fresh `AuthorizedHop`. If `allowed_routes` is `Some`, calls outside
-    /// that allowlist are denied fail-closed; `blocked_tools` are hidden and denied.
-    pub async fn eval_luau(
-        self: &Arc<Self>,
-        script: &str,
-        allowed_routes: Option<Vec<String>>,
-        blocked_tools: Vec<String>,
-    ) -> Result<Value, McpError> {
-        struct RouterEvalHost {
-            router: Arc<McpRouter>,
-            allowed_routes: Option<BTreeSet<String>>,
-            blocked_tools: BTreeSet<String>,
-        }
-
-        impl RouterEvalHost {
-            fn is_blocked(&self, wire: &str, tool: &str) -> bool {
-                self.blocked_tools.contains(wire) || self.blocked_tools.contains(tool)
-            }
-        }
-
-        impl EvalHost for RouterEvalHost {
-            fn call_tool(
-                &self,
-                wire_tool: String,
-                arguments: Value,
-            ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
-                Box::pin(async move {
-                    let tool_id = ToolId::parse_wire(&wire_tool).map_err(|e| e.to_string())?;
-                    if let Some(allow) = &self.allowed_routes
-                        && !allow.contains(tool_id.route().as_str())
-                    {
-                        return Err(format!(
-                            "route '{}' is not enabled in this server session",
-                            tool_id.route()
-                        ));
-                    }
-                    if self.is_blocked(&tool_id.wire_name(), tool_id.tool().as_str()) {
-                        return Err(format!(
-                            "tool '{}' is blocked by policy",
-                            tool_id.wire_name()
-                        ));
-                    }
-                    let res = self
-                        .router
-                        .call_tool(tool_id.route().as_str(), tool_id.tool().as_str(), arguments)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    serde_json::to_value(res).map_err(|e| e.to_string())
-                })
-            }
-
-            fn search_tools(
-                &self,
-                query: String,
-                route: Option<String>,
-            ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
-                Box::pin(async move {
-                    let mut tools = self
-                        .router
-                        .search_tools(&query, route.as_deref())
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    if let Some(allow) = &self.allowed_routes {
-                        tools.retain(|t| allow.contains(&t.route));
-                    }
-                    if !self.blocked_tools.is_empty() {
-                        tools.retain(|t| !self.is_blocked(&t.wire_name, &t.tool));
-                    }
-                    serde_json::to_value(tools).map_err(|e| e.to_string())
-                })
-            }
-        }
-
-        let allowed_set = allowed_routes.map(|v| v.into_iter().collect());
-        let blocked_set = blocked_tools.into_iter().collect();
-        let host: Arc<dyn EvalHost> = Arc::new(RouterEvalHost {
-            router: Arc::clone(self),
-            allowed_routes: allowed_set,
-            blocked_tools: blocked_set,
-        });
-        self.eval_pool
-            .run_script(script, host, DEFAULT_WALL_CLOCK_TIMEOUT)
-            .await
-            .map_err(|e| McpError::Upstream(e.to_string()))
-    }
-
     /// Reloads `~/.latch/config.toml` and syncs account rows into SQLite.
     pub async fn reload_config(&self) -> Result<(), McpError> {
         let cfg = UserConfig::load(&self.paths.config_file)
             .map_err(|e| McpError::Config(e.to_string()))?;
         let store = Store::open(&self.paths.db_file)?;
         sync_accounts(&store, self.owner_id, &cfg)?;
-        *self.config.write().await = cfg;
+        let mut current = self.config.write().await;
+        self.catalog.lock().await.clear();
+        self.stdio_pool.retain_unchanged(&cfg).await;
+        *current = cfg;
         Ok(())
     }
 
@@ -305,12 +232,29 @@ impl McpRouter {
     pub async fn list_tools(&self, route: &str) -> Result<Vec<NamespacedTool>, McpError> {
         let route_key =
             RouteKey::parse(route).map_err(|e| McpError::Config(format!("invalid route: {e}")))?;
-        let route_cfg = self.get_route_cfg(route).await?;
+        let (route_cfg, slot) = self.route_snapshot(route).await?;
         let policy = route_cfg.to_kernel_policy(&route_key);
         let ctx = current_env_context(&route_cfg);
 
+        let raw_tools = self.catalog_tools(route, &route_cfg, &slot).await?;
+        self.visible_tools(route, route_key, policy, ctx, raw_tools.as_ref())
+    }
+
+    async fn catalog_tools(
+        &self,
+        route: &str,
+        route_cfg: &RouteConfig,
+        slot: &CatalogSlot,
+    ) -> Result<Arc<Vec<McpToolDef>>, McpError> {
+        let mut cached = slot.lock().await;
+        if let Some((at, tools)) = cached.as_ref()
+            && at.elapsed() < CATALOG_TTL
+            && (route_cfg.kind != "stdio" || route_cfg.is_keep_alive())
+        {
+            return Ok(Arc::clone(tools));
+        }
         let raw_tools = match route_cfg.kind.as_str() {
-            "stdio" => self.stdio_pool.list_tools(route, &route_cfg).await?,
+            "stdio" => self.stdio_pool.list_tools(route, route_cfg).await?,
             "http" | "oauth2" => {
                 match self
                     .http_client
@@ -319,7 +263,7 @@ impl McpRouter {
                         &self.master_key,
                         self.owner_id,
                         route,
-                        &route_cfg,
+                        route_cfg,
                     )
                     .await
                 {
@@ -339,15 +283,20 @@ impl McpRouter {
             }
         };
 
-        let mut visible = Vec::with_capacity(raw_tools.len());
-        {
-            let mut ann_cache = self.tool_annotations.write().await;
-            for t in &raw_tools {
-                ann_cache.insert((route.to_owned(), t.name.clone()), t.kernel_annotations());
-            }
-        }
-        self.listed_routes.write().await.insert(route.to_owned());
+        let tools = Arc::new(raw_tools);
+        *cached = Some((Instant::now(), Arc::clone(&tools)));
+        Ok(tools)
+    }
 
+    fn visible_tools(
+        &self,
+        route: &str,
+        route_key: RouteKey,
+        policy: latch_kernel::Policy,
+        ctx: EvalContext,
+        raw_tools: &[McpToolDef],
+    ) -> Result<Vec<NamespacedTool>, McpError> {
+        let mut visible = Vec::with_capacity(raw_tools.len());
         for t in raw_tools {
             let Ok(tool_name) = ToolName::parse(&t.name) else {
                 continue;
@@ -363,10 +312,10 @@ impl McpRouter {
             let wire_name = ToolId::new(route_key.clone(), tool_name).wire_name();
             visible.push(NamespacedTool {
                 route: route.to_owned(),
-                tool: t.name,
+                tool: t.name.clone(),
                 wire_name,
-                description: t.description,
-                input_schema: t.input_schema,
+                description: t.description.clone(),
+                input_schema: t.input_schema.clone(),
             });
         }
         Ok(visible)
@@ -378,6 +327,15 @@ impl McpRouter {
         query: &str,
         route_filter: Option<&str>,
     ) -> Result<Vec<NamespacedTool>, McpError> {
+        self.search_scoped(query, route_filter, None).await
+    }
+
+    async fn search_scoped(
+        &self,
+        query: &str,
+        route_filter: Option<&str>,
+        allowed: Option<&BTreeSet<String>>,
+    ) -> Result<Vec<NamespacedTool>, McpError> {
         let routes: Vec<String> = match route_filter {
             Some(r) => vec![r.to_owned()],
             None => self.config.read().await.routes.keys().cloned().collect(),
@@ -385,6 +343,9 @@ impl McpRouter {
         let needle = query.to_ascii_lowercase();
         let mut matches = Vec::new();
         for r in routes {
+            if allowed.is_some_and(|a| !a.contains(&r)) {
+                continue;
+            }
             let Ok(tools) = self.list_tools(&r).await else {
                 continue;
             };
@@ -425,7 +386,7 @@ impl McpRouter {
             RouteKey::parse(route).map_err(|e| McpError::Config(format!("invalid route: {e}")))?;
         let tool_name =
             ToolName::parse(tool).map_err(|e| McpError::Config(format!("invalid tool: {e}")))?;
-        let route_cfg = self.get_route_cfg(route).await?;
+        let (route_cfg, slot) = self.route_snapshot(route).await?;
 
         let now_ms = u64::try_from(now_unix_ms()).unwrap_or(0);
         let pk = PublicKeyBytes(self.local_root_key.verifying_key().to_bytes());
@@ -436,28 +397,24 @@ impl McpRouter {
                 root_lease_id: lease_id,
                 jti: lease_id,
                 holder_pk: pk,
-                expires_at_ms: now_ms.saturating_add(60_000),
+                expires_at_ms: now_ms.saturating_add(660_000),
                 budget_micros: None,
                 routes: RouteScope::Only(BTreeSet::from([route_key.clone()])),
                 read_only_only: false,
                 needs: BTreeSet::new(),
             },
         );
-        let verified_lease = LeaseChain::from_root(root)
+        let chain = LeaseChain::from_root(root);
+        let verified_lease = chain
             .verify(&pk, &pk, now_ms, |_, _| false)
             .map_err(|e| McpError::Config(format!("local lease verify failed: {e}")))?;
 
         // Ensure upstream tool annotations (e.g. `destructiveHint`) are cached before authorizing.
-        let is_listed = self.listed_routes.read().await.contains(route);
-        if !is_listed {
-            let _ = self.list_tools(route).await;
-        }
-        let cached_annotations = self
-            .tool_annotations
-            .read()
-            .await
-            .get(&(route.to_owned(), tool.to_owned()))
-            .copied()
+        let catalog = self.catalog_tools(route, &route_cfg, &slot).await?;
+        let cached_annotations = catalog
+            .iter()
+            .find(|t| t.name == tool)
+            .map(McpToolDef::kernel_annotations)
             .unwrap_or_default();
 
         let payload_bytes = serde_json::to_vec(&arguments).unwrap_or_default();
@@ -503,29 +460,37 @@ impl McpRouter {
                 let summary = card.encode_storage();
                 match self
                     .gates
-                    .wait_for_approval(
-                        lease_id.0,
-                        route,
-                        request_digest,
-                        &summary,
-                        crate::gate::GATE_WAIT,
-                    )
+                    .wait_for_mcp_approval(lease_id.0, route, request_digest, &summary)
                     .await
                 {
-                    Ok(proof) => match authorize_hop(
-                        &verified_lease,
-                        &policy,
-                        None,
-                        &frame,
-                        &ctx,
-                        Some(&proof),
-                    ) {
-                        Ok(h) => h,
-                        Err(err) => {
-                            self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start);
-                            return Err(McpError::Authorize(err));
+                    Ok(proof) => {
+                        let current = Store::open(&self.paths.db_file)?.get_lease(lease_id.0)?;
+                        let fresh = chain
+                            .verify(
+                                &pk,
+                                &pk,
+                                u64::try_from(now_unix_ms()).unwrap_or(u64::MAX),
+                                |_, _| {
+                                    current
+                                        .as_ref()
+                                        .is_none_or(|row| row.revoked_at_ms.is_some())
+                                },
+                            )
+                            .map_err(|e| McpError::Config(format!("lease no longer valid: {e}")))?;
+                        match authorize_hop(&fresh, &policy, None, &frame, &ctx, Some(&proof)) {
+                            Ok(h) => h,
+                            Err(err) => {
+                                self.record_audit(
+                                    lease_id.0,
+                                    route,
+                                    Verdict::Deny as i64,
+                                    403,
+                                    start,
+                                );
+                                return Err(McpError::Authorize(err));
+                            }
                         }
-                    },
+                    }
                     Err(e) => {
                         self.record_audit(lease_id.0, route, Verdict::Gate as i64, 403, start);
                         return Err(McpError::Upstream(format!("gate approval failed: {e}")));
@@ -543,6 +508,18 @@ impl McpRouter {
             }
         };
 
+        if !self
+            .catalog
+            .lock()
+            .await
+            .get(route)
+            .is_some_and(|current| Arc::ptr_eq(current, &slot))
+        {
+            self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start);
+            return Err(McpError::Config(
+                "route revoked or reloaded during request".into(),
+            ));
+        }
         let result = self.dispatch_authorized(hop, &route_cfg, arguments).await;
         let status_code = match &result {
             Ok(r) if !r.is_error => 200,
@@ -631,6 +608,7 @@ impl McpRouter {
     /// Revokes a route immediately: kills pooled stdio child, clears pinned session, and clears
     /// cached OAuth session tokens while preserving operator-sealed `api-key` secrets.
     pub async fn revoke_route(&self, route: &str) -> Result<bool, McpError> {
+        self.catalog.lock().await.remove(route);
         let killed = self.stdio_pool.kill_route(route).await;
         let store = Store::open(&self.paths.db_file)?;
         let cleared_session = store.delete_upstream_session(route, "default")?;
@@ -683,7 +661,7 @@ impl McpRouter {
             McpToolDef {
                 name: "eval".to_owned(),
                 description: Some(format!(
-                    "Run a bounded sandboxed Luau script chaining {}.call('<route>__<tool>', args) calls (4 MB RAM, 100k ops, max 32 sub-calls).",
+                    "Run a bounded sandboxed Luau script chaining {}.call('<route>__<tool>', args) calls. Use latch.parallel({{{{tool='route__tool', arguments={{}}}}}}, {{concurrency=4}}) or latch.map(items, fn, options). Ordered, nil becomes json.null. Stops on error, dispatched calls may have run. Max 8 parallel, 32 calls including search, 1 MiB results, 4 MB RAM, 100k ops.",
                     latch_kernel::brand::APP_NAME
                 )),
                 input_schema: json!({
@@ -698,13 +676,28 @@ impl McpRouter {
         ]
     }
 
-    async fn get_route_cfg(&self, route: &str) -> Result<RouteConfig, McpError> {
-        let guard = self.config.read().await;
-        guard
+    async fn route_snapshot(&self, route: &str) -> Result<(RouteConfig, CatalogSlot), McpError> {
+        let cfg = self.config.read().await;
+        let route_cfg = cfg
             .routes
             .get(route)
             .cloned()
-            .ok_or_else(|| McpError::UnknownRoute(route.to_owned()))
+            .ok_or_else(|| McpError::UnknownRoute(route.to_owned()))?;
+        let slot = self
+            .catalog
+            .lock()
+            .await
+            .entry(route.to_owned())
+            .or_default()
+            .clone();
+        Ok((route_cfg, slot))
+    }
+
+    pub(crate) async fn refresh_catalog(&self, route: &str) {
+        let entry = self.catalog.lock().await.get(route).cloned();
+        if let Some(entry) = entry {
+            *entry.lock().await = None;
+        }
     }
 
     fn record_audit(

@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Verify every published package before a tag can start distributing artifacts.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+python3 - "${1:-}" <<'PY'
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+metadata = json.loads(subprocess.check_output(
+    ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"]
+))
+packages = {p["name"]: p for p in metadata["packages"]}
+cli = packages["latch-cli"]
+version = cli["version"]
+tag = sys.argv[1]
+if tag and tag != "v" + version:
+    raise SystemExit(f"tag {tag} does not match latch-cli {version}")
+for name in ("latch-disclaim", "latch-kernel"):
+    dep = next(d for d in cli["dependencies"] if d["name"] == name)
+    if packages[name]["version"] != version or dep["req"] != "^" + version:
+        raise SystemExit(f"{name} and its latch-cli dependency must match {version}")
+if json.loads(Path("npm/latch/package.json").read_text())["version"] != version:
+    raise SystemExit(f"npm wrapper must match {version}")
+if tag and f"## [{version}] - " not in Path("CHANGELOG.md").read_text():
+    raise SystemExit(f"missing release notes for {version}")
+print(f"Verified release versions for latch {version}")
+PY

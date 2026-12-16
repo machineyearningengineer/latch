@@ -18,7 +18,7 @@ use latch::trust::RepoManifest;
 fn short_tmp_dir(tag: &str) -> PathBuf {
     let dir = PathBuf::from(format!(
         "/tmp/la-{tag}-{}",
-        &uuid::Uuid::now_v7().simple().to_string()[..12]
+        &uuid::Uuid::now_v7().simple().to_string()[20..]
     ));
     std::fs::create_dir_all(&dir).unwrap();
     dir

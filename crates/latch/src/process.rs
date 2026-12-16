@@ -108,6 +108,56 @@ pub fn descends_from(pid: u32, roots: &BTreeSet<u32>) -> Option<bool> {
     None
 }
 
+/// Records a local runner without relying on the child's environment.
+pub(crate) struct RunnerLock {
+    path: PathBuf,
+    _lock: std::fs::File,
+}
+
+impl RunnerLock {
+    pub(crate) fn acquire(dir: &std::path::Path) -> std::io::Result<Self> {
+        let path = dir.join(format!("run-{}", std::process::id()));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+        file.try_lock()?;
+        Ok(Self { path, _lock: file })
+    }
+
+    pub(crate) fn ensure_operator(dir: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+        let mut pid = std::process::id();
+        for _ in 0..1024 {
+            if pid <= 1 {
+                return Ok(());
+            }
+            pid = parent_pid(pid).ok_or("cannot verify operator ancestry")?;
+            match std::fs::File::open(dir.join(format!("run-{pid}"))) {
+                Ok(file) => match file.try_lock() {
+                    Ok(()) => {} // stale marker after a crash
+                    Err(std::fs::TryLockError::WouldBlock) => {
+                        return Err(
+                            "settlement must come from the operator outside latch run".into()
+                        );
+                    }
+                    Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err("cannot verify operator ancestry".into())
+    }
+}
+
+impl Drop for RunnerLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 /// Builds a child [`Command`] with a cleared environment, inheriting only a minimal
 /// baseline and stripping every key in [`brand::SCRUBBED_ENV_KEYS`].
 pub fn scrubbed_command<S, K, V>(
