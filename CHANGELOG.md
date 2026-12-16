@@ -4,6 +4,12 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-16
+
+### Operator approvals
+- Opt in to a device-bound Secure Enclave key with `latch gate --enroll` on macOS or a passkey with `latch hub gate --enroll-passkey` on an HTTPS Hub. Enrolled hosts verify approvals again when consuming a gate. Denials and unenrolled hosts keep their existing behavior.
+- Upgrade and restart all local services before enrollment. Older services cannot enforce the new proof. See [operator approvals](docs/HUB.md#operator-approvals) for prerequisites, backup and recovery.
+
 ### Added
 - Preview MCP policy decisions, signed snapshots and estimated USD costs with the [Wasm SDK and offline playground](npm/kernel/README.md).
 - Compatible local daemon upgrades wait for idle connections, approvals, leases and evaluations. `latch --version --json` and `latch doctor` report schema support.

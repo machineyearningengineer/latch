@@ -12,7 +12,7 @@ Open the [policy playground](https://machineyearningengineer.github.io/latch/) o
 npm install @machineyearningengineer/latch-kernel@preview
 ```
 
-You can also [download the preview tarball](https://machineyearningengineer.github.io/latch/machineyearningengineer-latch-kernel-0.2.0-preview.1.tgz) and install it locally.
+You can also [download the preview tarball](https://machineyearningengineer.github.io/latch/machineyearningengineer-latch-kernel-0.2.1-preview.1.tgz) and install it locally.
 
 From a Latch checkout with stable Rust, rustup and Node.js 22 or later, run
 

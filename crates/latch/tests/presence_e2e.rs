@@ -60,7 +60,7 @@ fn enclave_signature_is_bound_and_checked_again_at_consumption() {
     let gate = pending(&store, 1);
     let other = pending(&store, 2);
     let key = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING).unwrap();
-    let dir = db.with_added_extension("presence");
+    let dir = temp.path().join("state.db.presence");
     std::fs::create_dir(&dir).unwrap();
     std::fs::write(
         dir.join("operator"),
@@ -69,21 +69,24 @@ fn enclave_signature_is_bound_and_checked_again_at_consumption() {
     .unwrap();
     assert!(store.decide_gate(gate.id, true, owner, now).is_err());
     assert!(store.decide_gate(other.id, false, owner, now).unwrap());
-    let mut challenge = blake3::Hasher::new_derive_key("Latch approval v1");
-    challenge
-        .update(&gate.id)
-        .update(&gate.lease_id)
-        .update(&gate.request_digest)
-        .update(&gate.expires_at_ms.to_be_bytes())
-        .update(&0u64.to_be_bytes());
-    let signature = key
-        .sign(&SystemRandom::new(), challenge.finalize().as_bytes())
-        .unwrap();
+    let sign = |digest: &[u8; 32]| {
+        let mut challenge = blake3::Hasher::new_derive_key("Latch approval v1");
+        challenge
+            .update(&gate.id)
+            .update(&gate.lease_id)
+            .update(digest)
+            .update(&gate.expires_at_ms.to_be_bytes())
+            .update(&0u64.to_be_bytes());
+        let signature = key
+            .sign(&SystemRandom::new(), challenge.finalize().as_bytes())
+            .unwrap();
+        json!({"Mac":signature.as_ref()}).to_string()
+    };
     let proof = dir.join(Uuid::from_bytes(gate.id).to_string());
-    std::fs::write(&proof, json!({"Mac":signature.as_ref()}).to_string()).unwrap();
+    std::fs::write(&proof, sign(&gate.request_digest)).unwrap();
     assert!(store.decide_gate(gate.id, true, owner, now).unwrap());
     let saved = std::fs::read(&proof).unwrap();
-    std::fs::write(&proof, b"{\"Mac\":[0]}").unwrap();
+    std::fs::write(&proof, sign(&other.request_digest)).unwrap();
     assert!(
         store
             .consume_approved_gate(gate.lease_id, gate.request_digest, now)
@@ -266,4 +269,25 @@ async fn passkey_enrollment_and_digest_bound_hub_approval() {
             .is_none()
     );
     hub.kill().await.unwrap();
+    drop(store);
+    let backup = home.join("backup");
+    let restored = home.join("restore");
+    let master =
+        latch::custody::crypto::load_hub_master_key(home, Some(&home.join("master.key"))).unwrap();
+    latch::hub::backup::create_hub_backup(home, &master, "temporary test passphrase", &backup)
+        .unwrap();
+    latch::hub::backup::restore_hub_backup(&backup, "temporary test passphrase", &restored)
+        .unwrap();
+    let recovered = Store::open(&restored.join("state.db")).unwrap();
+    let owner = recovered.ensure_local_owner(now_unix_ms()).unwrap();
+    assert!(
+        recovered
+            .decide_gate(other.id, true, owner, now_unix_ms())
+            .is_err()
+    );
+    assert!(
+        recovered
+            .decide_gate(other.id, false, owner, now_unix_ms())
+            .unwrap()
+    );
 }

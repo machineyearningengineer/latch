@@ -15,7 +15,7 @@ workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-latch-kernel = { version = "0.2.0", path = "../latch-kernel" }
+latch-kernel = { version = "0.2.1", path = "../latch-kernel" }
 base64.workspace = true
 ed25519-dalek.workspace = true
 serde.workspace = true

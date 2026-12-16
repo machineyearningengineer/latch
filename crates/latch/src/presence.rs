@@ -37,7 +37,9 @@ pub(crate) enum Proof {
 }
 
 fn directory(db: &Path) -> PathBuf {
-    db.with_added_extension("presence")
+    let mut name = db.as_os_str().to_owned();
+    name.push(".presence");
+    name.into()
 }
 
 pub(crate) fn load(db: &Path) -> Result<Option<Enrollment>, StoreError> {

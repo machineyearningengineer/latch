@@ -12,7 +12,7 @@
 
 1. **Seal.** Store API keys, OAuth tokens, and MCP configs once in your OS Keychain or an encrypted store.
 2. **Scope.** Run any agent, IDE, worktree, or dev server under `latch run` with allowed routes and an exact decimal spend cap.
-3. **Gate.** Every request and MCP tool resolves to `allow`, `gate`, `deny`, or `hide`; sensitive writes pause for `latch gate`.
+3. **Gate.** Every request and MCP tool resolves to `allow`, `gate`, `deny`, or `hide`; sensitive writes pause for `latch gate`. [Require Touch ID or a Hub passkey](docs/HUB.md#operator-approvals) for approvals.
 4. **Cut.** Run `latch revoke` to drop active streams in under 100 ms without rotating upstream keys.
 
 <p align="center">

@@ -115,7 +115,7 @@ fn begin(state: &HubState, id: Option<String>) -> Result<String, StoreError> {
             let card = ActionCard::decode_storage(&gate.display_summary);
             let details = card.render_details(&gate.request_digest, false);
             (
-                json!({"get":options,"route":gate.route,"headline":card.headline,"details":details,"digest":blake3::Hash::from(gate.request_digest).to_hex().as_str()}),
+                json!({"get":options,"route":gate.route,"headline":card.headline,"details":details}),
                 Operation::Approve {
                     gate,
                     nonce,

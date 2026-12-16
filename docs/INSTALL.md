@@ -180,12 +180,8 @@ docker build -t latch .
 
 ## Maintainer release pipeline
 
-Bumping a release updates every channel from a single annotated git tag:
+Run `./scripts/bump-version.sh 0.2.1`, update the changelog, run `scripts/check-release.sh v0.2.1` and `cargo xtask gate --locked`, and merge the reviewed change. Tag the verified main commit with an annotated tag and push only that tag.
 
-```sh
-./scripts/bump-version.sh 0.2.0
-git add -A && git commit -m "chore(release): v0.2.0"
-git tag -a v0.2.0 -m "latch v0.2.0" && git push origin main --follow-tags
-```
+The release workflow builds four native binaries, both npm archives and the offline playground. It uploads them to GitHub Releases with SHA256SUMS.txt and publishes multi-architecture images to GHCR. The crates.io job publishes latch-kernel, latch-disclaim and latch-cli in order. Both npm packages need separate GitHub Actions trusted publishers for this repository and release.yml, without an environment. The CLI uses the default tag. The Wasm SDK stays on `preview` at the release version with `-preview.1` appended. For the hosted playground, use the matching release HTML and SDK archive on the gh-pages branch, keeping previous download links intact.
 
-Tag pushes trigger `.github/workflows/release.yml` to build all 4 native binaries + `SHA256SUMS.txt`, publish the GitHub Release, push multi-arch `ghcr.io/machineyearningengineer/latch` images, update `machineyearningengineer/homebrew-tap` (when `HOMEBREW_TAP_TOKEN` is set), publish `latch-kernel`, `latch-disclaim` and `latch-cli` to crates.io, and publish `@machineyearningengineer/latch` to npm with provenance. Both registries use trusted publishing: they trust this workflow through GitHub OIDC, so no registry token is stored.
+The [Homebrew tap workflow](https://github.com/machineyearningengineer/homebrew-tap/actions/workflows/update-latch.yml) checks the latest stable GitHub release every four hours and on manual dispatch. It uses the tap's own workflow token and only updates the formula version and four SHA-256 digests. It refuses a downgrade or a changed binary for the same version.

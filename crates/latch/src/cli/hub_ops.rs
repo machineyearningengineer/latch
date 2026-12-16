@@ -362,6 +362,7 @@ pub fn print_hub_usage() {
          {app} hub pair --subject <name> [--role owner|admin|member] [--code NNN-NNN] [--state-dir <dir>]\n  \
          {app} hub pull <alias> [--json]\n  \
          {app} hub push <alias> [routes...] [--dry-run|--diff] [--keep-oauth] [--json]\n  \
+         {app} hub gate --enroll-passkey | <gate-id> --passkey\n  \
          {app} hub gate [gate-id] [--deny] [--yes] [-v] [--json] [--state-dir <dir>]\n  \
          {app} hub spend [--by agent] [--tree | --pending | --settle <operation> <amount>] [--json] [--state-dir <dir>]\n  \
          {app} hub status [--state-dir <dir>]\n  \

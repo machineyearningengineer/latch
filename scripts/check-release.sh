@@ -23,6 +23,11 @@ for consumer, name in (("latch-cli", "latch-disclaim"), ("latch-cli", "latch-ker
         raise SystemExit(f"{name} and its {consumer} dependency must match {version}")
 if json.loads(Path("npm/latch/package.json").read_text())["version"] != version:
     raise SystemExit(f"npm wrapper must match {version}")
+preview = version + "-preview.1"
+if json.loads(Path("npm/kernel/package.json").read_text())["version"] != preview:
+    raise SystemExit(f"npm SDK must match {preview}")
+if f"latch-kernel-{preview}.tgz" not in Path("npm/kernel/README.md").read_text():
+    raise SystemExit("update the preview download link")
 if tag and f"## [{version}] - " not in Path("CHANGELOG.md").read_text():
     raise SystemExit(f"missing release notes for {version}")
 if sys.argv[2]:
