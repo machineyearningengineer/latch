@@ -128,24 +128,12 @@ for raw in sys.stdin:
     let mut cfg = UserConfig::default();
     cfg.routes.insert(
         "demo".to_owned(),
-        RouteConfig {
-            kind: "stdio".to_owned(),
-            description: Some("Mock MCP".to_owned()),
-            url: None,
-            command: Some("python3".to_owned()),
-            args: vec![mock_py.to_string_lossy().into_owned()],
-            cwd: None,
-            lifecycle: "on-demand".to_owned(),
-            blocked_tools: Vec::new(),
-            gate_tools: Vec::new(),
-            ungated_operations: std::collections::BTreeMap::new(),
-            ungated_listing: std::collections::BTreeSet::new(),
-            ungated_limits: std::collections::BTreeMap::new(),
-            allow_destructive: false,
-            require_env: Vec::new(),
-            oauth: None,
-            actions: BTreeMap::new(),
-        },
+        route(
+            "stdio",
+            Some("Mock MCP"),
+            None,
+            vec![mock_py.to_string_lossy().into_owned()],
+        ),
     );
     cfg.save(&paths.config_file).unwrap();
 
@@ -339,24 +327,12 @@ async fn http_proxy_oauth2_bearer_and_hub_gating_402_budget_attenuation_grant_e2
     let mut local_cfg = UserConfig::default();
     local_cfg.routes.insert(
         "oauthapi".to_owned(),
-        RouteConfig {
-            kind: "oauth2".to_owned(),
-            description: Some("OAuth HTTP API".to_owned()),
-            url: Some(format!("http://{upstream_addr}")),
-            command: None,
-            args: Vec::new(),
-            cwd: None,
-            lifecycle: "on-demand".to_owned(),
-            blocked_tools: Vec::new(),
-            gate_tools: Vec::new(),
-            ungated_operations: std::collections::BTreeMap::new(),
-            ungated_listing: std::collections::BTreeSet::new(),
-            ungated_limits: std::collections::BTreeMap::new(),
-            allow_destructive: false,
-            require_env: Vec::new(),
-            oauth: None,
-            actions: BTreeMap::new(),
-        },
+        route(
+            "oauth2",
+            Some("OAuth HTTP API"),
+            Some(format!("http://{upstream_addr}")),
+            Vec::new(),
+        ),
     );
     local_cfg.save(&local_paths.config_file).unwrap();
 
@@ -698,24 +674,12 @@ async fn dot_config_manifest_user_scopes_and_profile_monotonic_narrowing_e2e() {
     for r in ["openai", "github"] {
         cfg.routes.insert(
             r.to_owned(),
-            RouteConfig {
-                kind: "http".to_owned(),
-                description: None,
-                url: Some("http://127.0.0.1:9".to_owned()),
-                command: None,
-                args: Vec::new(),
-                cwd: None,
-                lifecycle: "on-demand".to_owned(),
-                blocked_tools: Vec::new(),
-                gate_tools: Vec::new(),
-                ungated_operations: std::collections::BTreeMap::new(),
-                ungated_listing: std::collections::BTreeSet::new(),
-                ungated_limits: std::collections::BTreeMap::new(),
-                allow_destructive: false,
-                require_env: Vec::new(),
-                oauth: None,
-                actions: BTreeMap::new(),
-            },
+            route(
+                "http",
+                None,
+                Some("http://127.0.0.1:9".to_owned()),
+                Vec::new(),
+            ),
         );
     }
     cfg.scopes.insert(
@@ -800,4 +764,31 @@ async fn dot_config_manifest_user_scopes_and_profile_monotonic_narrowing_e2e() {
     );
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// An on-demand route with no gates; stdio routes run `python3` with `args`.
+fn route(
+    kind: &str,
+    description: Option<&str>,
+    url: Option<String>,
+    args: Vec<String>,
+) -> RouteConfig {
+    RouteConfig {
+        kind: kind.to_owned(),
+        description: description.map(str::to_owned),
+        url,
+        command: (kind == "stdio").then(|| "python3".to_owned()),
+        args,
+        cwd: None,
+        lifecycle: "on-demand".to_owned(),
+        blocked_tools: Vec::new(),
+        gate_tools: Vec::new(),
+        ungated_operations: BTreeMap::new(),
+        ungated_listing: std::collections::BTreeSet::new(),
+        ungated_limits: BTreeMap::new(),
+        allow_destructive: false,
+        require_env: Vec::new(),
+        oauth: None,
+        actions: BTreeMap::new(),
+    }
 }
