@@ -227,9 +227,16 @@ pub(super) fn initialize_file(
     if version == Some(SCHEMA_VERSION) {
         return Ok(());
     }
-    if let (Some(old), Some(path)) = (version, path) {
+    // Keep the daemon's lock through COMMIT. Check legacy sockets before
+    // backing up, including when the daemon already holds its startup lock.
+    let _guard = if let (Some(old), Some(path)) = (version, path) {
+        let guard = guard_upgrade(conn, daemon_start)?;
+        check(&tx, Some(path), daemon_start)?;
         backup(path, old)?;
-    }
+        guard
+    } else {
+        None
+    };
     tx.execute_batch(SCHEMA_DDL)?;
     if version.is_some() {
         // Before v3 the only recorded children were gated leaves, whose parent
@@ -261,9 +268,9 @@ fn check(
     if db_ver < SCHEMA_VERSION
         && !daemon_start
         && let Some(path) = path
-        && path
-            .with_file_name(crate::daemon::DAEMON_LOCK)
-            .try_exists()?
+        && let marker = path.with_file_name(crate::daemon::DAEMON_LOCK)
+        && marker.try_exists()?
+        && marker.metadata()?.len() > 0
     {
         return Err(StoreError::DaemonUpgradeRequired {
             db_ver,
@@ -280,6 +287,43 @@ pub(crate) fn preflight(path: &Path) -> Result<(), StoreError> {
         schema_version(&conn)?;
     }
     Ok(())
+}
+
+fn guard_upgrade(
+    conn: &Connection,
+    daemon_start: bool,
+) -> Result<Option<crate::daemon::DaemonLock>, StoreError> {
+    use crate::store::StoreError;
+    let root = conn
+        .path()
+        .and_then(|p| std::path::Path::new(p).parent())
+        .ok_or_else(|| StoreError::MigrationBusy("cannot locate database owner".into()))?;
+    let lock = if daemon_start {
+        None
+    } else {
+        Some(crate::daemon::acquire_migration_lock(root).map_err(StoreError::MigrationBusy)?)
+    };
+    // v0.1.9 predates daemon.lock. Probe the old daemon and Hub too.
+    for name in [
+        latch_kernel::brand::CTL_SOCKET,
+        latch_kernel::brand::DATA_SOCKET,
+        "hub-ctl.sock",
+    ] {
+        let socket = root.join(name);
+        if !socket.try_exists()? {
+            continue;
+        }
+        match std::os::unix::net::UnixStream::connect(socket) {
+            Ok(_) => return Err(StoreError::MigrationBusy(format!("{name} active"))),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(lock)
 }
 
 fn schema_version(conn: &Connection) -> Result<Option<i64>, crate::store::StoreError> {
@@ -310,7 +354,7 @@ mod tests {
     #[test]
     fn v2_upgrade_preserves_custody_spend_and_revocation_and_binds_lineage_once()
     -> Result<(), Box<dyn std::error::Error>> {
-        let dir = std::env::temp_dir().join(uuid::Uuid::now_v7().to_string());
+        let dir = std::path::Path::new("/tmp").join(uuid::Uuid::now_v7().to_string());
         std::fs::create_dir_all(&dir)?;
         let db = dir.join("state.db");
         let backup = dir.join("before.db");
@@ -334,6 +378,20 @@ mod tests {
         conn.execute("INSERT INTO budget_counters VALUES(5,?1,0,1,0,37)", [root])?;
         drop(conn);
         std::fs::copy(&db, &backup)?;
+        let daemon = crate::daemon::acquire_migration_lock(&dir)?;
+        assert!(matches!(
+            Store::open(&db),
+            Err(StoreError::MigrationBusy(_))
+        ));
+        drop(daemon);
+        for name in ["ctl.sock", "data.sock", "hub-ctl.sock"] {
+            let _listener = std::os::unix::net::UnixListener::bind(dir.join(name))?;
+            assert!(matches!(
+                Store::open(&db),
+                Err(StoreError::MigrationBusy(_))
+            ));
+        }
+        assert_eq!(schema_version(&Connection::open(&db)?)?, Some(2));
         let store = Store::open(&db)?;
         assert_eq!(
             store.budget_totals(BudgetScopeKind::Worktree, &root, 0)?,

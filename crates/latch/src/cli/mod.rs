@@ -55,7 +55,7 @@ pub async fn dispatch(args: Vec<String>) -> ExitCode {
         "login" => cmd_login(&args[1..]).await,
         "doctor" => doctor::cmd_doctor(&args[1..]).await,
         "logs" | "log" => cmd_logs(&args[1..]).await,
-        "spend" => spend::command(&args[1..], false),
+        "spend" => spend::command(&args[1..], false).await,
         "top" => cmd_top(&args[1..]).await,
         "revoke" => cmd_revoke(&args[1..]).await,
         "trust" => cmd_trust(&args[1..]).await,

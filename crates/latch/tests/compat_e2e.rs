@@ -716,6 +716,7 @@ fn managed_upgrade_waits_for_daemon_and_preserves_a_wal_snapshot() {
     conn.execute("INSERT INTO schema_meta VALUES (?)", [old])
         .unwrap();
     let marker = std::fs::File::create(tmp.join("daemon.lock")).unwrap();
+    marker.set_len(1).unwrap();
     marker.try_lock().unwrap();
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_latch"))

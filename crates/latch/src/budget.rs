@@ -42,6 +42,34 @@ pub enum BudgetError {
     UnpricedModel { model: String },
 }
 
+impl BudgetError {
+    pub(crate) fn status(&self) -> http::StatusCode {
+        match self {
+            Self::Storage(_) => http::StatusCode::SERVICE_UNAVAILABLE,
+            Self::RateLimited { .. } => http::StatusCode::TOO_MANY_REQUESTS,
+            _ => http::StatusCode::PAYMENT_REQUIRED,
+        }
+    }
+}
+
+// Only these canonical metadata requests are known to be unmetered.
+// In particular, missing usage on a generation response is ambiguous.
+pub(crate) fn metadata_request(method: &str, path: &str) -> bool {
+    let path = path
+        .strip_prefix("/v1/")
+        .unwrap_or_else(|| path.trim_start_matches('/'));
+    match method {
+        "GET" => {
+            path == "models"
+                || path
+                    .strip_prefix("models/")
+                    .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+        }
+        "POST" => path == "messages/count_tokens",
+        _ => false,
+    }
+}
+
 /// A single dimensional budget cap (one tier in `min(global, route, principal, repo, worktree)`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopeCap {
@@ -88,13 +116,8 @@ impl TokenBucket {
 pub struct BudgetManager {
     db_path: Option<PathBuf>,
     clock: Arc<dyn Clock>,
-    state: Arc<Mutex<BudgetState>>,
-}
-
-#[derive(Default)]
-struct BudgetState {
-    ledger: Option<Store>,
-    buckets: HashMap<String, TokenBucket>,
+    connection: Arc<Mutex<Option<Store>>>,
+    buckets: Arc<Mutex<HashMap<String, TokenBucket>>>,
 }
 
 /// Pre-dispatch errors release the hold. After dispatch only explicit
@@ -148,8 +171,20 @@ impl BudgetManager {
         Self {
             db_path,
             clock,
-            state: Arc::new(Mutex::new(BudgetState::default())),
+            connection: Arc::default(),
+            buckets: Arc::default(),
         }
+    }
+
+    pub(crate) async fn reserve_async(
+        &self,
+        scopes: Vec<ScopeCap>,
+        estimate: u64,
+    ) -> Result<BudgetReservation, BudgetError> {
+        let manager = self.clone();
+        tokio::task::spawn_blocking(move || manager.reserve_now(scopes, estimate))
+            .await
+            .map_err(storage)?
     }
 
     /// Reserves budget using the manager's configured [`Clock`].
@@ -167,11 +202,11 @@ impl BudgetManager {
         f: impl FnOnce(&mut Store) -> Result<T, BudgetError>,
     ) -> Result<T, BudgetError> {
         let mut guard = self
-            .state
+            .connection
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.ledger.is_none() {
-            guard.ledger = Some(
+        if guard.is_none() {
+            *guard = Some(
                 match &self.db_path {
                     Some(path) => Store::open(path),
                     None => Store::open_in_memory(),
@@ -180,7 +215,6 @@ impl BudgetManager {
             );
         }
         f(guard
-            .ledger
             .as_mut()
             .ok_or_else(|| storage("missing connection"))?)
     }
@@ -204,11 +238,10 @@ impl BudgetManager {
     /// Checks an in-memory sub-hour `calls_per_minute` token bucket for `route`.
     pub fn check_rate_limit(&self, route: &str, calls_per_minute: u32) -> Result<(), BudgetError> {
         let mut guard = self
-            .state
+            .buckets
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let bucket = guard
-            .buckets
             .entry(route.to_owned())
             .or_insert_with(|| TokenBucket::new(calls_per_minute));
         if bucket.try_take() {
@@ -289,9 +322,16 @@ impl BudgetReservation {
         self.resolve(Some((actual_micros, is_error, now_ms)));
     }
 
-    pub(crate) fn finish(self, actual: u64, error: bool, complete: bool, metered: bool) {
-        if self.estimate == 0 || (complete && (metered || error)) {
-            self.settle(actual, error, crate::custody::oauth::now_unix_ms());
+    pub(crate) async fn finish(self, actual: u64, error: bool, complete: bool, metered: bool) {
+        if self.estimate != 0 && !(complete && (metered || error)) {
+            return;
+        }
+        if let Err(e) = tokio::task::spawn_blocking(move || {
+            self.settle(actual, error, crate::custody::oauth::now_unix_ms())
+        })
+        .await
+        {
+            tracing::error!(%e, "budget settlement worker failed");
         }
     }
 }
@@ -309,6 +349,25 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+
+    #[tokio::test]
+    async fn unavailable_ledger_is_a_service_error() {
+        let manager = BudgetManager::new(Some(std::env::temp_dir()));
+        let Err(err) = manager.reserve_async(vec![], 1).await else {
+            panic!("a directory cannot be a ledger");
+        };
+        assert_eq!(err.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn metadata_is_method_and_path_specific() {
+        assert!(metadata_request("GET", "/models"));
+        assert!(metadata_request("POST", "/messages/count_tokens"));
+        assert!(!metadata_request("POST", "/v1/models"));
+        assert!(!metadata_request("GET", "/v1/models/abc/infer"));
+        assert!(!metadata_request("POST", "/v1/messages/count_tokens/extra"));
+        assert!(!metadata_request("POST", "/v1/messages"));
+    }
 
     #[tokio::test]
     async fn parallel_burst_cannot_overrun_hierarchical_min_cap() {

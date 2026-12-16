@@ -25,8 +25,8 @@ struct Row {
     held_micros: u64,
 }
 
-pub(super) fn command(args: &[String], hub: bool) -> ExitCode {
-    match run(args, hub) {
+pub(super) async fn command(args: &[String], hub: bool) -> ExitCode {
+    match run(args, hub).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");
@@ -35,7 +35,7 @@ pub(super) fn command(args: &[String], hub: bool) -> ExitCode {
     }
 }
 
-fn run(args: &[String], hub: bool) -> Result<(), Box<dyn std::error::Error>> {
+async fn run(args: &[String], hub: bool) -> Result<(), Box<dyn std::error::Error>> {
     ensure_not_inside_lease()?;
     let mut pending = false;
     let mut json = false;
@@ -67,6 +67,18 @@ fn run(args: &[String], hub: bool) -> Result<(), Box<dyn std::error::Error>> {
     };
     if !db.is_file() {
         return Err("no spending database at this location".into());
+    }
+    if settlement.is_some() {
+        use crate::daemon::ipc::{CtlRequest, CtlResponse, send_ctl};
+        let paths = StatePaths::resolve()?;
+        if crate::daemon::running_daemon_pid(&paths.root).is_some() {
+            match send_ctl(&paths.ctl_sock, &CtlRequest::CheckOperator).await? {
+                CtlResponse::Ok { .. } => {}
+                CtlResponse::Error { message, .. } => return Err(message.into()),
+                _ => return Err("cannot verify operator with daemon".into()),
+            }
+        }
+        crate::process::RunnerLock::ensure_operator(&paths.lock_dir)?;
     }
     let mut store = Store::open(&db)?;
     let now = now_unix_ms();
@@ -140,13 +152,16 @@ fn report(store: &Store, now: i64) -> Result<Vec<Row>, crate::store::StoreError>
         let Some(l) = store.get_lease(id)? else {
             continue;
         };
-        let parent = l.parent_id.filter(|id| ids.contains(id));
+        let parent = l
+            .parent_id
+            .or_else(|| (id != l.root_lease_id).then_some(l.root_lease_id))
+            .filter(|id| ids.contains(id));
         children.entry(parent).or_insert_with(Vec::new).push(id);
         let principal = store.get_principal_by_id(l.principal_id)?.map_or_else(
             || Uuid::from_bytes(l.principal_id).to_string(),
             |p| p.subject.escape_default().to_string(),
         );
-        let kind = if l.parent_id.is_some() {
+        let kind = if id != l.root_lease_id {
             BudgetScopeKind::Descendant
         } else {
             BudgetScopeKind::Worktree

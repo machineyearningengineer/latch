@@ -413,7 +413,9 @@ async fn dispatch_authorized_http<'frame>(
         model_name.as_deref(),
         body_bytes.len(),
         max_tokens,
-    ) {
+    )
+    .await
+    {
         Ok(r) => r,
         Err(BudgetError::UnpricedModel { model }) => {
             record_http_audit(
@@ -439,12 +441,12 @@ async fn dispatch_authorized_http<'frame>(
                 route.as_str(),
                 model_name.as_deref(),
                 Verdict::Deny,
-                402,
+                i64::from(e.status().as_u16()),
                 start,
                 TokenUsage::default(),
                 0,
             );
-            return error_response(StatusCode::PAYMENT_REQUIRED, &e.to_string());
+            return error_response(e.status(), &e.to_string());
         }
     };
 
@@ -538,7 +540,10 @@ async fn dispatch_authorized_http<'frame>(
 
     let mut resp_builder = Response::builder().status(status);
     for (k, v) in upstream_resp.headers() {
-        if *k == SET_COOKIE
+        // A fixed length lets a client observe EOF and retry before settlement.
+        // Let the downstream transport signal EOF when the sender drops instead.
+        if (reservation.is_some() && *k == http::header::CONTENT_LENGTH)
+            || *k == SET_COOKIE
             || *k == WWW_AUTHENTICATE
             || *k == AUTHORIZATION
             || *k == COOKIE
@@ -633,7 +638,8 @@ async fn dispatch_authorized_http<'frame>(
                 is_err,
                 complete,
                 usage != TokenUsage::default(),
-            );
+            )
+            .await;
         }
         record_http_audit(
             &state_bg,
@@ -659,7 +665,7 @@ async fn dispatch_authorized_http<'frame>(
         })
 }
 
-fn reserve_pre_stream_budget(
+async fn reserve_pre_stream_budget(
     state: &HttpProxyState,
     hop: &AuthorizedHop<'_>,
     active_lease: &ActiveLease,
@@ -703,7 +709,10 @@ fn reserve_pre_stream_budget(
         scope_id: active_lease.root_lease_id.to_vec(),
         cap_micros: u64::MAX,
     });
+    let metadata = matches!(&hop.frame().target, RequestTarget::Http {method, path, ..}
+        if crate::budget::metadata_request(method.as_str(), path.as_str()));
     let est_micros = match model {
+        _ if metadata => 0,
         Some(m) => match state
             .presets
             .estimate_pre_stream_micros(m, body_len, max_tokens)
@@ -720,7 +729,7 @@ fn reserve_pre_stream_budget(
         None => 1_000,
     };
 
-    let resv = state.budgets.reserve(scopes, est_micros, now_unix_ms())?;
+    let resv = state.budgets.reserve_async(scopes, est_micros).await?;
     Ok(Some(resv))
 }
 

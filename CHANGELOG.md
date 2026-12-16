@@ -19,8 +19,9 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - Durable reservations. Operators can inspect outstanding charges with `--pending` and reconcile confirmed usage with `--settle`.
 
 ### Upgrading
-- Stop old daemons and back up state before upgrading. Schema v3 preserves root totals and prevents older binaries from opening the upgraded database. Restore the backup to roll back. See [spend and recovery](docs/HUB.md#spend-and-recovery).
+- Stop old daemons, Hub processes and local runs and back up state before upgrading. Migration refuses a live daemon or Hub. Schema v3 preserves root totals and prevents older binaries from opening the upgraded database. Restore the backup to roll back. See [spend and recovery](docs/HUB.md#spend-and-recovery).
 - Existing `keep-alive` sessions retain their state during idle periods. Configuration reloads preserve unchanged launches.
+- Hub principal caps now pool spend across all leases in the current UTC hour and the previous 23 hourly buckets. Older clients retain their root-wide narrowed budget.
 - A Hub root supports 4,096 unrevoked child IDs. See [delegation limits](docs/HUB.md#spend-and-recovery).
 - Time spent waiting for operator approval no longer exhausts the Luau execution budget.
 
@@ -28,6 +29,7 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - Gate decisions must come from the operator, not the gated agent. The daemon refuses an approval sent from within the gated agent's process tree, or from a caller it cannot identify; denials are always accepted. Without a running daemon, approving a gate needs the interactive prompt.
 
 ### Fixed
+- Model lookups, token counting and failed connections leave no outstanding estimates. Storage failures return HTTP 503.
 - A pending MCP gate keeps its complete arguments, so `latch gate -v --json` shows the exact request (up to 64 KiB) instead of a 512-byte preview.
 
 ## [0.1.9] - 2026-12-15
