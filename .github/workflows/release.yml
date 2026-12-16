@@ -86,9 +86,17 @@ jobs:
           pattern: binaries-*
           merge-multiple: true
 
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Pack the npm CLI for direct installs from GitHub
+        run: npm pack ./npm/latch --ignore-scripts --pack-destination artifacts
+
       - name: Generate SHA256SUMS.txt
         working-directory: artifacts
-        run: sha256sum latch-*.tar.gz > SHA256SUMS.txt
+        run: sha256sum latch-*.tar.gz machineyearningengineer-latch-*.tgz > SHA256SUMS.txt
 
       - uses: actions/upload-artifact@v4
         with:
@@ -99,10 +107,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          assets=(artifacts/latch-*.tar.gz artifacts/machineyearningengineer-latch-*.tgz artifacts/SHA256SUMS.txt)
           if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
-            gh release upload "${GITHUB_REF_NAME}" artifacts/latch-*.tar.gz artifacts/SHA256SUMS.txt --clobber
+            gh release upload "${GITHUB_REF_NAME}" "${assets[@]}" --clobber
           else
-            gh release create "${GITHUB_REF_NAME}" artifacts/latch-*.tar.gz artifacts/SHA256SUMS.txt \
+            gh release create "${GITHUB_REF_NAME}" "${assets[@]}" \
               --title "${GITHUB_REF_NAME}" \
               --generate-notes
           fi
@@ -237,7 +246,8 @@ jobs:
           TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
           if [ -z "${TAP_TOKEN}" ]; then
-            echo "::notice::HOMEBREW_TAP_TOKEN not set; skipping automatic tap push (Formula uploaded as workflow artifact)."
+            echo "::warning::HOMEBREW_TAP_TOKEN is unset. Update the tap manually with the homebrew-formula artifact."
+            echo "Homebrew upload skipped. Copy the homebrew-formula artifact to the tap before announcing this release." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           git clone "https://x-access-token:${TAP_TOKEN}@github.com/${{ github.repository_owner }}/homebrew-tap.git" tap
@@ -310,9 +320,12 @@ jobs:
           npm install -g npm@11
           # Some npm trust relationships allow staging but require a maintainer
           # to approve the final publish. Never report a staged build as live.
-          if ! npm publish --access public --provenance 2>&1 | tee "$RUNNER_TEMP/npm-publish.log"; then
+          if ! npm publish --access public --provenance --loglevel=verbose 2>&1 | tee "$RUNNER_TEMP/npm-publish.log"; then
             grep -Eq 'npm error code E(401|403|404)' "$RUNNER_TEMP/npm-publish.log" || exit 1
-            npm stage publish . --access public --provenance
+            if ! npm stage publish . --access public --provenance; then
+              echo "::error::npm publish and staging both failed. Check Trusted Publisher settings for $GITHUB_REPOSITORY, workflow release.yml, no environment. The CLI tarball is available on the GitHub release."
+              exit 1
+            fi
             echo "::error::npm staged $GITHUB_REF_NAME. A maintainer must approve it on npm before it is live."
             exit 1
           fi
