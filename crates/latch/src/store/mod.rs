@@ -22,6 +22,8 @@ pub enum StoreError {
     LeaseConflict,
     #[error("delegated lease limit reached for this root")]
     ChildLimit,
+    #[error("stop the running daemon or Hub before upgrading the database: {0}")]
+    MigrationBusy(String),
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("filesystem error: {0}")]

@@ -143,17 +143,19 @@ latch hub spend --pending
 
 An agent ID is a signed lease ID. The Hub records offline grants on first use and assigns each remote run a stable child identity. Revoking a child also stops its descendants. Siblings remain valid. A root can register up to 4,096 unrevoked child IDs, including expired children and nested grants. At that limit, new IDs receive HTTP 429. Existing grants still work until they expire. Issue a new root for further delegation. For example, two children with $0.75 caps share a parent with $1 left. If the first spends $0.60, the second can reserve at most $0.40. Other limits can reduce that amount further.
 
+The Hub pools each principal's policy cap across that principal's leases. For requests on behalf of another user, both principals' limits apply. The signed lease and every ancestor limit also apply. Clients before v0.2 create a fresh ID per narrowed request. When the signed DPoP proof lacks the optional `latch_stable_lease` claim, the Hub also applies the narrowed cap to the root total and attributes one-off calls to the nearest registered parent. An HTTP version header cannot change this behavior.
+
 The report covers budgeted requests in the current UTC hour and the previous 23 hourly buckets, plus outstanding holds of any age. `direct` is settled spend by that exact agent. `subtree` includes descendants. Avoid summing parent and child rows. `held` is pending across the subtree. `lease_cap` shows the signed limit. JSON amounts are USD micro-units. Unpriced traffic allowed by policy can show zero cost.
 
-Latch reserves an estimate before dispatch and books reported usage at completion. An unsuccessful connection or request build releases the estimate. Actual costs can exceed estimates. If a process dies, a stream breaks or a priced success lacks usage, the estimate stays reserved across restarts. Pending operations include live calls. Verify the final charge with the provider before settling. For example, if the confirmed charge is $0.012345, run
+Latch reserves an estimate before dispatch and books reported usage at completion. Model lookups (`GET /models` and `GET /models/{id}`) and `POST /messages/count_tokens` reserve zero, including the `/v1` forms. An unsuccessful connection or request build releases the estimate. A ledger failure returns HTTP 503. Exceeding a cap returns HTTP 402. Actual costs can exceed estimates. If a process dies, a stream breaks or a priced success lacks usage, the estimate stays reserved across restarts. Pending operations include live calls. Verify the final charge with the provider before settling. For example, if the confirmed charge is $0.012345, run
 
 ```sh
 latch hub spend --settle <operation-id> 0.012345
 ```
 
-Use zero only for a confirmed unbilled operation. Settlement books the charge in the current hour across all affected scopes, and refuses duplicate or still-active operations. Other requests can continue during reconciliation. Latch never retries the original upstream action during reconciliation.
+Run settlement outside the agent's process tree. Use zero only for a confirmed unbilled operation. Settlement books the charge in the current hour across all affected scopes, and refuses duplicate or still-active operations. Other requests can continue during reconciliation. Latch never retries the original upstream action during reconciliation.
 
-**Upgrade** Back up the state directory before upgrading. Opening the database upgrades it to schema v3. Older binaries refuse that database. Existing root totals remain available. Historical counters lack the information to reconstruct direct spend by descendant.
+**Upgrade** Stop old daemons, Hub processes and local runs, then back up the state directory. Opening the database upgrades it to schema v3. The upgrade refuses to proceed if it detects a live daemon or Hub. Keep them stopped until migration finishes. Older binaries refuse that database. Existing root totals remain available. Historical counters lack the information to reconstruct direct spend by descendant.
 
 ## 4. Custody Promotion, Remote Intake & Local Cloning
 

@@ -1,6 +1,8 @@
 //! Hub authenticated `/v1/up/{route}/{path}` proxy with Ed25519 `LeaseChain` verification,
 //! RFC 9449 DPoP (`jti` replay protection), OBO (`bot ∩ user`), `min()` budgets, and `<100 ms` revoke.
 
+mod lineage;
+
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -36,7 +38,7 @@ const MAX_HUB_BODY_BYTES: usize = 16 * 1024 * 1024;
 pub struct AuthenticatedHubCaller {
     pub lease: VerifiedLease,
     pub(crate) lineage: Vec<[u8; 16]>,
-    lease_scopes: Vec<ScopeCap>,
+    accounting: lineage::Accounting,
     pub dpop: VerifiedDpop,
     pub lease_token: String,
     pub principal: crate::store::m4::PrincipalRow,
@@ -143,49 +145,16 @@ pub fn authenticate_dpop_request(
         return Err((StatusCode::UNAUTHORIZED, "principal revoked".to_owned()));
     }
 
-    // Only materialize lineage after signature, presenter and revocation checks.
-    // The root retains its pre-upgrade counter. Children get independent counters.
-    let root = chain.root.root_lease_id.0;
-    let mut lineage = vec![root];
-    let mut lease_scopes = vec![ScopeCap {
-        scope_kind: BudgetScopeKind::Worktree,
-        scope_id: root.to_vec(),
-        cap_micros: chain.root.budget_micros.unwrap_or(u64::MAX),
-    }];
-    let mut parent = root;
-    for c in &chain.caveats {
-        let row = crate::store::m4::NewHubLease {
-            id: c.jti.0,
-            root_lease_id: root,
-            parent_id: Some(parent),
-            principal_id: principal.id,
-            on_behalf_of_id: db_lease.on_behalf_of_id,
-            dpop_jkt: None,
-            policy_hash: db_lease.policy_hash,
-            budget_micros: c
-                .budget_micros
-                .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
-            expires_at_ms: i64::try_from(c.expires_at_ms).unwrap_or(i64::MAX),
-        };
-        store.remember_child(&row).map_err(|e| {
-            let status = if matches!(e, crate::store::StoreError::ChildLimit) {
-                StatusCode::TOO_MANY_REQUESTS
-            } else {
-                StatusCode::FORBIDDEN
-            };
-            (status, e.to_string())
-        })?;
-        lineage.push(c.jti.0);
-        lease_scopes.push(ScopeCap {
-            scope_kind: BudgetScopeKind::Descendant,
-            scope_id: c.jti.0.to_vec(),
-            cap_micros: c.budget_micros.unwrap_or(u64::MAX),
-        });
-        parent = c.jti.0;
-    }
+    let (lineage, accounting) = lineage::register(
+        &store,
+        &chain,
+        &verified_lease,
+        &db_lease,
+        verified_dpop.stable_lease,
+    )?;
     Ok(AuthenticatedHubCaller {
         lineage,
-        lease_scopes,
+        accounting,
         lease: verified_lease,
         dpop: verified_dpop,
         lease_token: lease_token.to_owned(),
@@ -273,6 +242,11 @@ pub async fn handle_hub_upstream_proxy(
     ) {
         Ok(h) => h,
         Err(latch_kernel::AuthorizeError::GateRequired { request_digest }) => {
+            if let Some(row) = &caller.accounting.transient
+                && let Err((status, message)) = lineage::remember(&store, row)
+            {
+                return json_error(status, &message);
+            }
             let preset_actions = state
                 .presets
                 .provider(route_key.as_str())
@@ -426,14 +400,15 @@ pub async fn handle_hub_upstream_proxy(
         if scopes.is_empty() && hop.effective_budget_micros().is_none() {
             None
         } else {
-            scopes.extend(caller.lease_scopes);
+            scopes.extend(caller.accounting.scopes);
             scopes.push(ScopeCap {
                 scope_kind: BudgetScopeKind::Agent,
-                scope_id: caller.lease.jti().0.to_vec(),
+                scope_id: caller.accounting.agent.to_vec(),
                 cap_micros: u64::MAX,
             });
             let allow_unpriced = route_cfg.allow_unpriced || hop.allow_unpriced();
             let est = match model_name.as_deref() {
+                _ if crate::budget::metadata_request(method.as_str(), canonical_path.as_str()) => 0,
                 Some(m) => {
                     match state
                         .presets
@@ -485,9 +460,9 @@ pub async fn handle_hub_upstream_proxy(
                     );
                 }
             };
-            match state.budgets.reserve(scopes, est, now_unix_ms()) {
+            match state.budgets.reserve_async(scopes, est).await {
                 Ok(r) => Some(r),
-                Err(e) => return json_error(StatusCode::PAYMENT_REQUIRED, &e.to_string()),
+                Err(e) => return json_error(e.status(), &e.to_string()),
             }
         }
     };
@@ -590,7 +565,10 @@ pub async fn handle_hub_upstream_proxy(
         .is_some_and(|ct| ct.contains("text/event-stream"));
     let mut resp_builder = Response::builder().status(status);
     for (k, v) in upstream_resp.headers() {
-        if *k == SET_COOKIE
+        // A fixed length lets a client observe EOF and retry before settlement.
+        // Let the downstream transport signal EOF when the sender drops instead.
+        if (reservation.is_some() && *k == http::header::CONTENT_LENGTH)
+            || *k == SET_COOKIE
             || *k == WWW_AUTHENTICATE
             || *k == AUTHORIZATION
             || *k == COOKIE
@@ -684,7 +662,8 @@ pub async fn handle_hub_upstream_proxy(
                 is_err,
                 complete,
                 usage != TokenUsage::default(),
-            );
+            )
+            .await;
         }
         record_hub_event(
             &state_bg,

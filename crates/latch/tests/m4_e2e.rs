@@ -38,75 +38,9 @@ fn short_tmp_dir(prefix: &str) -> PathBuf {
 
 /// Spawns a mock upstream API server verifying the Hub's injected secret header,
 /// plus a `/stream` endpoint that dribbles chunks slowly for `<100 ms` remote kill testing.
-fn spawn_mock_upstream(listener: TcpListener, expected_secret: &'static str) {
-    tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let io = TokioIo::new(stream);
-                let svc = service_fn(move |req: Request<Incoming>| async move {
-                    let path = req.uri().path().to_owned();
-                    let auth = req
-                        .headers()
-                        .get(http::header::AUTHORIZATION)
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or_default()
-                        .to_owned();
-
-                    if auth != format!("Bearer {expected_secret}") {
-                        let resp = Response::builder()
-                            .status(StatusCode::UNAUTHORIZED)
-                            .body(latch::pipe::http_proxy::ProxyBody::full(Bytes::from(
-                                "missing expected secret",
-                            )))
-                            .unwrap();
-                        return Ok::<_, std::convert::Infallible>(resp);
-                    }
-
-                    if path == "/stream" {
-                        let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(8);
-                        tokio::spawn(async move {
-                            for i in 0..40 {
-                                let msg = format!("data: chunk-{i}\n\n");
-                                if tx.send(Ok(Frame::data(Bytes::from(msg)))).await.is_err() {
-                                    break;
-                                }
-                                tokio::time::sleep(Duration::from_millis(50)).await;
-                            }
-                        });
-                        let resp = Response::builder()
-                            .status(StatusCode::OK)
-                            .header("content-type", "text/event-stream")
-                            .body(latch::pipe::http_proxy::ProxyBody::stream(rx))
-                            .unwrap();
-                        return Ok(resp);
-                    }
-
-                    let payload = serde_json::json!({
-                        "ok": true,
-                        "method": req.method().as_str(),
-                        "path": path,
-                        "secret_verified": true,
-                        "usage": {"prompt_tokens": 50, "completion_tokens": 50},
-                    });
-                    let resp = Response::builder()
-                        .status(StatusCode::OK)
-                        .header("content-type", "application/json")
-                        .body(latch::pipe::http_proxy::ProxyBody::full(Bytes::from(
-                            payload.to_string(),
-                        )))
-                        .unwrap();
-                    Ok(resp)
-                });
-                let _ = AutoServerBuilder::new(TokioExecutor::new())
-                    .serve_connection(io, svc)
-                    .await;
-            });
-        }
-    });
-}
+#[path = "support/hub.rs"]
+mod support;
+use support::spawn_mock_upstream;
 
 fn pick_free_port() -> u16 {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -334,8 +268,34 @@ secret_inline = "whsec_m4_e2e_secret"
     assert_eq!(refused.status(), StatusCode::BAD_GATEWAY);
     let ledger = Store::open(&hub_dir.join("state.db")).unwrap();
     assert!(ledger.pending_holds().unwrap().is_empty());
-    drop(ledger);
     spawn_mock_upstream(socket.listen(128).unwrap(), "sk-hub-only-secret-999");
+    for _ in 0..3 {
+        for (method, path, body) in [
+            (Method::GET, "/v1/up/dev-api/v1/models", None),
+            (
+                Method::POST,
+                "/v1/up/dev-api/v1/messages/count_tokens",
+                Some(Bytes::from_static(br#"{"model":"gpt-4o"}"#)),
+            ),
+        ] {
+            let response = h2
+                .send_dpop_request(
+                    &dev_key,
+                    &sess.lease_chain_b64,
+                    method,
+                    path,
+                    body,
+                    HeaderMap::new(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            response.into_body().collect().await.unwrap();
+        }
+    }
+    assert!(ledger.pending_holds().unwrap().is_empty());
+    drop(ledger);
+    support::legacy_budget(&mut h2, &sess.lease_chain_b64, &dev_key).await;
 
     let resp = h2
         .send_dpop_request(

@@ -34,15 +34,16 @@ use crate::store::Store;
 /// Runs the local daemon until shutdown is requested via `ctl.sock` or `SIGINT`/`SIGTERM`.
 pub async fn run_daemon(paths: StatePaths) -> Result<(), String> {
     paths.ensure_dirs().map_err(|e| e.to_string())?;
+    // A schema upgrade takes the same exclusive lock as a running daemon.
+    // Open first, then keep ownership for the lifetime of this daemon.
+    let store = Store::open(&paths.db_file).map_err(|e| e.to_string())?;
     let _lock = acquire_daemon_lock(&paths.root)?;
     let master_key = load_or_create_master_key(&paths.root, paths.master_key_override.as_deref())
         .map_err(|e| e.to_string())?;
-    {
-        let store = Store::open(&paths.db_file).map_err(|e| e.to_string())?;
-        store
-            .verify_or_seed_master_key(&master_key)
-            .map_err(|e| e.to_string())?;
-    }
+    store
+        .verify_or_seed_master_key(&master_key)
+        .map_err(|e| e.to_string())?;
+    drop(store);
     let http_state = HttpProxyState::new(paths.clone(), master_key.clone())?;
     let router = McpRouter::new_with_gates(paths.clone(), master_key, http_state.gates.clone())
         .map_err(|e| e.to_string())?;
@@ -166,7 +167,7 @@ const DAEMON_LOCK: &str = "daemon.lock";
 // A concurrently forked child may briefly hold a duplicate descriptor until
 // exec. Release ownership explicitly when the daemon finishes its cleanup.
 #[derive(Debug)]
-struct DaemonLock(File);
+pub(crate) struct DaemonLock(File);
 impl Drop for DaemonLock {
     fn drop(&mut self) {
         let _ = self.0.unlock();
@@ -175,7 +176,7 @@ impl Drop for DaemonLock {
 
 /// Takes the exclusive `daemon.lock` for the daemon's lifetime; a second daemon fails here
 /// instead of rebinding the first one's sockets.
-fn acquire_daemon_lock(root: &Path) -> Result<DaemonLock, String> {
+pub(crate) fn acquire_daemon_lock(root: &Path) -> Result<DaemonLock, String> {
     let path = root.join(DAEMON_LOCK);
     let mut file = OpenOptions::new()
         .read(true)
@@ -443,6 +444,15 @@ async fn handle_ctl_conn(
                 },
             }
         }
+        Ok(CtlRequest::CheckOperator) => match http_state.gates.ensure_operator(peer) {
+            Ok(()) => CtlResponse::Ok {
+                message: String::new(),
+            },
+            Err(e) => CtlResponse::Error {
+                code: "not_operator".into(),
+                message: e.to_string(),
+            },
+        },
         Ok(CtlRequest::DecideGate { gate_id, approve }) => match parse_gate_id(&gate_id) {
             Ok(id) => match (if approve {
                 http_state.gates.ensure_operator(peer)

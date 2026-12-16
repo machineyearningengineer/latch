@@ -44,7 +44,7 @@ pub async fn cmd_hub(args: &[String]) -> ExitCode {
     let rest = &args[1..];
 
     match sub {
-        "spend" => super::spend::command(rest, true),
+        "spend" => super::spend::command(rest, true).await,
         "init" => cmd_hub_init(rest),
         "install-service" => cmd_hub_install_service(rest),
         "serve" => cmd_hub_serve(rest).await,

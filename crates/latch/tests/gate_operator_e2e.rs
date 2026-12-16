@@ -257,3 +257,21 @@ fn gated_agent_cannot_approve_its_own_gate_but_the_operator_can() {
     assert!(caller.wait().unwrap().success());
     assert!(env.read("call.out").contains("pong"));
 }
+
+#[test]
+fn settlement_rejects_a_runner_after_it_removes_lease_env() {
+    let env = setup();
+    for daemon in [true, false] {
+        if !daemon {
+            assert_ok(&env.latch(&["up", "--stop"]), "stop daemon");
+        }
+        let run = env.latch(&["run","--route","myapi","--","/bin/sh","-c",&format!(
+            "env -u {lease} {app}_HOME={state} {bin} spend --settle 00000000-0000-0000-0000-000000000000 0",
+            lease=brand::LEASE_ENV,app=brand::APP_NAME.to_ascii_uppercase(),
+            state=env.tmp.join("s").display(),bin=env.bin,
+        )]);
+        assert!(!run.status.success());
+        let error = String::from_utf8_lossy(&run.stderr);
+        assert!(error.contains("must come from the operator"), "{error}");
+    }
+}

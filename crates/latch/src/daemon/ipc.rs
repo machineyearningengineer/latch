@@ -39,6 +39,7 @@ pub enum IpcError {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum CtlRequest {
+    CheckOperator,
     Ping,
     Reload,
     Revoke {

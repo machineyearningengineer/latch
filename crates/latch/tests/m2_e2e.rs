@@ -79,6 +79,12 @@ async fn spawn_mock_upstream() -> (SocketAddr, Arc<AtomicUsize>, tokio::task::Jo
                 let body = format!(
                     r#"{{"ok":true,"path":"{path}","secret_injected":{has_secret},"usage":{{"prompt_tokens":10,"completion_tokens":20}}}}"#
                 );
+                let body = match path {
+                    "/v1/models" | "/v1/models/example" => r#"{"data":[]}"#.to_owned(),
+                    "/v1/messages/count_tokens" => r#"{"input_tokens":42}"#.to_owned(),
+                    "/v1/messages" => r#"{"content":"missing usage"}"#.to_owned(),
+                    _ => body,
+                };
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: sid=should-strip\r\nWWW-Authenticate: Bearer realm=\"strip\"\r\nContent-Length: {}\r\n\r\n{body}",
                     body.len()
@@ -281,6 +287,23 @@ async fn m2_http_proxy_attacks_gate_replay_budget_burst_and_sub100ms_revoke() {
     let budgeted = state.mint_lease(budget_request.clone()).unwrap();
     let delivery = state.mint_lease(budget_request).unwrap();
 
+    let base = format!("http://{proxy_addr}/l/{}/up/local/myapi/v1", delivery.token);
+    let ledger = Store::open(&paths.db_file).unwrap();
+    for _ in 0..6 {
+        for request in [
+            client.get(format!("{base}/models")),
+            client.get(format!("{base}/models/example")),
+            client
+                .post(format!("{base}/messages/count_tokens"))
+                .body(r#"{"model":"gpt-4o"}"#),
+        ] {
+            let reply = request.send().await.unwrap();
+            assert_eq!(reply.status(), reqwest::StatusCode::OK);
+            reply.bytes().await.unwrap();
+        }
+    }
+    assert!(ledger.pending_holds().unwrap().is_empty());
+
     let hits_before_unpriced = upstream_hits.load(Ordering::SeqCst);
     let unpriced_resp = client
         .post(format!(
@@ -308,7 +331,6 @@ async fn m2_http_proxy_attacks_gate_replay_budget_burst_and_sub100ms_revoke() {
         .await
         .unwrap();
     assert_eq!(uncertain.status(), reqwest::StatusCode::BAD_GATEWAY);
-    let ledger = Store::open(&paths.db_file).unwrap();
     let pending = ledger.pending_holds().unwrap();
     assert_eq!(pending.len(), 1);
     assert!(pending[0].amount_micros > 0);
@@ -374,8 +396,18 @@ async fn m2_http_proxy_attacks_gate_replay_budget_burst_and_sub100ms_revoke() {
         elapsed
     );
 
+    let incomplete = client
+        .post(format!("{base}/messages"))
+        .body(r#"{"model":"gpt-4o","max_tokens":1}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(incomplete.status(), reqwest::StatusCode::OK);
+    incomplete.bytes().await.unwrap();
+    assert_eq!(ledger.pending_holds().unwrap().len(), 2);
+
     // Refused connections cannot have reached the provider. Retries must
-    // leave only the ambiguous request above, even after the burst.
+    // leave only the two ambiguous requests above, even after the burst.
     upstream_task.abort();
     let _ = upstream_task.await;
     for _ in 0..5 {
@@ -390,8 +422,8 @@ async fn m2_http_proxy_attacks_gate_replay_budget_burst_and_sub100ms_revoke() {
             .unwrap();
         assert_eq!(refused.status(), reqwest::StatusCode::BAD_GATEWAY);
         let holds = ledger.pending_holds().unwrap();
-        assert_eq!(holds.len(), 1);
-        assert_eq!(holds[0].operation, pending[0].operation);
+        assert_eq!(holds.len(), 2);
+        assert!(holds.iter().any(|h| h.operation == pending[0].operation));
     }
     let _ = shutdown_tx.send(true);
     let _ = proxy_task.await;
