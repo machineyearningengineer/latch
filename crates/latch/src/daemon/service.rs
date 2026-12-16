@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use latch_kernel::brand;
 
-use crate::daemon::ipc::is_daemon_alive;
+use crate::daemon::ipc::{DataRequest, DataResponse, send_data};
 use crate::process::scrubbed_command;
 
 /// A service manager that `latch up --install-agent` set up for the daemon.
@@ -91,7 +91,19 @@ pub async fn restart_via_manager(data_sock: &Path) -> Option<Result<String, Stri
     }
     for _ in 0..300 {
         tokio::time::sleep(Duration::from_millis(50)).await;
-        if is_daemon_alive(data_sock).await {
+        if let Ok(DataResponse::Pong {
+            schema,
+            ipc_protocol,
+            ..
+        }) = send_data(data_sock, &DataRequest::Ping).await
+        {
+            if schema != Some(crate::store::schema::SCHEMA_VERSION)
+                || ipc_protocol.unwrap_or(1) != crate::compat::IPC_PROTOCOL_VERSION
+            {
+                return Some(Err(format!(
+                    "{program} started a different or legacy daemon. Check its executable path and run 'latch doctor'."
+                )));
+            }
             return Some(Ok(format!("daemon restarted via {program}")));
         }
     }

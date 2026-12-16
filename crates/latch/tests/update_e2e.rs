@@ -3,7 +3,10 @@
 #![allow(clippy::unwrap_used)]
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::{fs::MetadataExt, net::UnixStream};
+use std::os::unix::{
+    fs::{DirBuilderExt, MetadataExt},
+    net::UnixStream,
+};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
@@ -18,7 +21,7 @@ impl Drop for Daemon {
 #[test]
 fn replacement_waits_for_connection_and_execs_in_place() {
     let root = std::path::Path::new("/tmp").join(format!("la-{}", uuid::Uuid::now_v7()));
-    fs::create_dir(&root).unwrap();
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
     let bin = root.join("latch");
     fs::copy(env!("CARGO_BIN_EXE_latch"), &bin).unwrap();
     let socket = root.join("data.sock");
@@ -56,6 +59,7 @@ fn replacement_waits_for_connection_and_execs_in_place() {
         BufReader::new(stream).read_line(&mut line).unwrap();
         let response: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(response["pid"], daemon.0.id());
+        assert_eq!(response["schema"], latch::store::schema::SCHEMA_VERSION);
     };
     ping(&mut connection);
     drop(connection);

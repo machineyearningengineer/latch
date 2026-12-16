@@ -33,7 +33,7 @@ pub enum StoreError {
     )]
     MasterKeyMismatch,
     #[error(
-        "database schema v{db_ver} is newer than this latch binary (supports up to v{supported}) — upgrade latch or restore an older backup"
+        "database schema v{db_ver} is newer than this latch binary (supports up to v{supported}) — upgrade the installed latch executable and restart the daemon"
     )]
     UnsupportedSchemaVersion { db_ver: i64, supported: i64 },
     #[error(
