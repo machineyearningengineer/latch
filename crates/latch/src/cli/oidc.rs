@@ -11,6 +11,7 @@ use url::Url;
 
 use super::hub::{flag_value, resolve_hub_state_dir};
 use crate::config::StatePaths;
+use crate::custody::CustodyError;
 use crate::custody::crypto::{MasterKey, load_hub_master_key, load_or_create_master_key};
 use crate::custody::http::{build_safe_client, validate_outbound_url};
 use crate::oidc::{Issuer, IssuerKey, KeyBackend, KeyState, OidcError, validate_issuer_url};
@@ -48,61 +49,76 @@ pub(super) async fn cmd_oidc(args: &[String]) -> ExitCode {
     }
 }
 
-/// Where the issuer state lives and the master key that seals it.
-struct Custody {
+/// Where the issuer state lives, and where its master key comes from. The
+/// master key is loaded only by commands that create or use a private key.
+struct Target {
     state_dir: PathBuf,
-    master: MasterKey,
+    hub: bool,
+    key_file: Option<PathBuf>,
 }
 
-fn custody(args: &[String]) -> Result<Custody, Box<dyn std::error::Error>> {
-    ensure_not_inside_lease()?;
-    if args.iter().any(|a| a == "--hub") {
-        let state_dir = resolve_hub_state_dir(args);
-        let key_file = flag_value(args, "--master-key-file").map(PathBuf::from);
-        let master = load_hub_master_key(&state_dir, key_file.as_deref())?;
-        return Ok(Custody { state_dir, master });
+impl Target {
+    fn resolve(args: &[String]) -> Result<Self, Box<dyn std::error::Error>> {
+        ensure_not_inside_lease()?;
+        if args.iter().any(|a| a == "--hub") {
+            return Ok(Self {
+                state_dir: resolve_hub_state_dir(args),
+                hub: true,
+                key_file: flag_value(args, "--master-key-file").map(PathBuf::from),
+            });
+        }
+        let paths = StatePaths::resolve()?;
+        Ok(Self {
+            state_dir: paths.root,
+            hub: false,
+            key_file: paths.master_key_override,
+        })
     }
-    let paths = StatePaths::resolve()?;
-    let master = load_or_create_master_key(&paths.root, paths.master_key_override.as_deref())?;
-    Ok(Custody {
-        state_dir: paths.root,
-        master,
-    })
+
+    fn master(&self) -> Result<MasterKey, CustodyError> {
+        if self.hub {
+            load_hub_master_key(&self.state_dir, self.key_file.as_deref())
+        } else {
+            load_or_create_master_key(&self.state_dir, self.key_file.as_deref())
+        }
+    }
 }
 
-fn load(custody: &Custody) -> Result<Issuer, OidcError> {
-    Issuer::load(&custody.state_dir)?.ok_or(OidcError::NotInitialized)
+fn loaded(issuer: Option<Issuer>) -> Result<Issuer, OidcError> {
+    issuer.ok_or(OidcError::NotInitialized)
 }
 
 fn init(args: &[String]) -> CliResult {
     let issuer_url = flag_value(args, "--issuer").ok_or("provide --issuer <https-url>")?;
     validate_issuer_url(&issuer_url)?;
-    let custody = custody(args)?;
-    if Issuer::load(&custody.state_dir)?.is_some() {
+    let target = Target::resolve(args)?;
+    let lock = Issuer::lock(&target.state_dir)?;
+    if lock.load()?.is_some() {
         return Err(OidcError::AlreadyInitialized.into());
     }
     let instance = match flag_value(args, "--id") {
         Some(id) => id,
         None => new_instance_id()?,
     };
-    let key = new_key(args, &custody.master)?;
+    let key = new_key(args, &target.master()?)?;
     let issuer = Issuer::new(&issuer_url, &instance, key, now())?;
-    issuer.save(&custody.state_dir)?;
+    lock.save(&issuer)?;
     print_status(&issuer);
     println!(
-        "next: {} oidc publish --out <dir>, then host <dir> at {}",
-        brand::APP_NAME,
-        issuer.issuer()
+        "next: {app} oidc publish --out <dir>, host <dir> at {url}, then {app} oidc rotate --activate",
+        app = brand::APP_NAME,
+        url = issuer.issuer()
     );
     Ok(())
 }
 
 fn publish(args: &[String]) -> CliResult {
     let out = flag_value(args, "--out").ok_or("provide --out <dir>")?;
-    let custody = custody(args)?;
-    let mut issuer = load(&custody)?;
+    let target = Target::resolve(args)?;
+    let lock = Issuer::lock(&target.state_dir)?;
+    let mut issuer = loaded(lock.load()?)?;
     let written = issuer.publish(std::path::Path::new(&out), now())?;
-    issuer.save(&custody.state_dir)?;
+    lock.save(&issuer)?;
     for path in written {
         println!("wrote {}", path.display());
     }
@@ -115,13 +131,14 @@ async fn rotate(args: &[String]) -> CliResult {
     if prepare == activate {
         return Err("provide one of --prepare or --activate".into());
     }
-    let custody = custody(args)?;
-    let mut issuer = load(&custody)?;
+    let target = Target::resolve(args)?;
     if prepare {
-        let key = new_key(args, &custody.master)?;
+        let lock = Issuer::lock(&target.state_dir)?;
+        let mut issuer = loaded(lock.load()?)?;
+        let key = new_key(args, &target.master()?)?;
         let kid = key.kid().to_owned();
         issuer.prepare(key, now())?;
-        issuer.save(&custody.state_dir)?;
+        lock.save(&issuer)?;
         println!("prepared {kid}");
         println!(
             "next: {app} oidc publish, upload the files, then {app} oidc rotate --activate",
@@ -129,20 +146,31 @@ async fn rotate(args: &[String]) -> CliResult {
         );
         return Ok(());
     }
-    let live = fetch_jwks(&issuer.jwks_uri()).await?;
-    let kid = issuer.activate(&live, now())?;
-    issuer.save(&custody.state_dir)?;
+    // Fetch before locking; the live JWKS is checked against the state
+    // re-read under the lock.
+    let jwks_uri = loaded(Issuer::load(&target.state_dir)?)?.jwks_uri();
+    let live = fetch_jwks(&jwks_uri).await?;
+    let master = target.master()?;
+    let lock = Issuer::lock(&target.state_dir)?;
+    let mut issuer = loaded(lock.load()?)?;
+    let kid = issuer.activate(&master, &live, now())?;
+    lock.save(&issuer)?;
     println!("signing with {kid}");
-    println!(
-        "next: {} oidc publish after the old key retires, to drop it",
-        brand::APP_NAME
-    );
+    if issuer
+        .keys()
+        .any(|(_, s)| matches!(s, KeyState::Retired { .. }))
+    {
+        println!(
+            "next: {} oidc publish after the old key retires, to drop it",
+            brand::APP_NAME
+        );
+    }
     Ok(())
 }
 
 fn status(args: &[String]) -> CliResult {
-    let custody = custody(args)?;
-    print_status(&load(&custody)?);
+    let target = Target::resolve(args)?;
+    print_status(&loaded(Issuer::load(&target.state_dir)?)?);
     Ok(())
 }
 

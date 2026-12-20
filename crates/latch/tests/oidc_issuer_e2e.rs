@@ -200,6 +200,19 @@ fn kid_of(token: &str) -> String {
     header["kid"].as_str().unwrap().to_owned()
 }
 
+/// One CLI-style step: lock the state, load it, change it, save it.
+fn step<T>(state: &Path, f: impl FnOnce(&mut Issuer) -> T) -> T {
+    let lock = Issuer::lock(state).unwrap();
+    let mut issuer = lock.load().unwrap().unwrap();
+    let out = f(&mut issuer);
+    lock.save(&issuer).unwrap();
+    out
+}
+
+fn load(state: &Path) -> Issuer {
+    Issuer::load(state).unwrap().unwrap()
+}
+
 #[tokio::test]
 async fn provider_trusts_the_hosted_issuer_through_a_full_rotation() {
     let dir = tempfile::tempdir().unwrap();
@@ -207,74 +220,111 @@ async fn provider_trusts_the_hosted_issuer_through_a_full_rotation() {
     let state = dir.path().join("state");
     let (issuer_url, ca) = serve_site(site.clone(), &dir.path().join("tls")).await;
     let master = MasterKey::generate().unwrap();
+    let mut provider = MockProvider::new(&issuer_url, &ca);
+    let jwks_url = format!("{issuer_url}/.well-known/jwks.json");
 
+    // The first key signs nothing until the host serves it.
     let first = IssuerKey::create(KeyBackend::Software, &master).unwrap();
     let first_kid = first.kid().to_owned();
-    let mut issuer = Issuer::new(&issuer_url, "e2e", first, NOW).unwrap();
-    issuer.publish(&site, NOW).unwrap();
-    issuer.save(&state).unwrap();
-
-    let mut provider = MockProvider::new(&issuer_url, &ca);
+    let lock = Issuer::lock(&state).unwrap();
+    lock.save(&Issuer::new(&issuer_url, "e2e", first, NOW).unwrap())
+        .unwrap();
+    drop(lock);
+    let request = TokenRequest {
+        grant: "ci-deploy",
+        audience: AUDIENCE,
+        lease_id: "lease-0000",
+    };
+    assert!(load(&state).mint(&master, &request, NOW).is_err());
+    step(&state, |i| i.publish(&site, NOW).unwrap());
+    let live = provider.get(&jwks_url).await;
+    let other = MasterKey::generate().unwrap();
+    assert!(step(&state, |i| i.activate(&other, &live, NOW)).is_err());
+    assert_eq!(
+        step(&state, |i| i.activate(&master, &live, NOW)).unwrap(),
+        first_kid
+    );
     provider.refresh().await;
 
     // A token verifies from the hosted files alone and carries the plan's claims.
-    let token = mint(&issuer, &master, "lease-0001", NOW);
+    let token = mint(&load(&state), &master, "lease-0001", NOW);
     let claims = provider.verify(&token, NOW + 1).await.unwrap();
     assert_eq!(claims["sub"], "latch:e2e:grant:ci-deploy");
     assert_eq!(claims["latch_lease"], "lease-0001");
     assert!(provider.verify(&token, NOW + TOKEN_TTL_SECS).await.is_err());
 
     // A prepared key signs nothing and cannot activate before it is live.
-    let mut issuer = Issuer::load(&state).unwrap().unwrap();
     let second = IssuerKey::create(KeyBackend::Software, &master).unwrap();
     let second_kid = second.kid().to_owned();
-    issuer.prepare(second, NOW + 10).unwrap();
+    step(&state, |i| i.prepare(second, NOW + 10).unwrap());
     assert_eq!(
-        kid_of(&mint(&issuer, &master, "lease-0002", NOW + 10)),
+        kid_of(&mint(&load(&state), &master, "lease-0002", NOW + 10)),
         first_kid
     );
-    assert!(issuer.activate(&provider.jwks, NOW + 10).is_err());
+    let jwks = provider.jwks.clone();
+    assert!(step(&state, |i| i.activate(&master, &jwks, NOW + 10)).is_err());
 
     // Published but not yet uploaded: the live JWKS still lacks it.
     let staging = dir.path().join("staging");
-    issuer.publish(&staging, NOW + 20).unwrap();
-    let live = provider
-        .get(&format!("{issuer_url}/.well-known/jwks.json"))
-        .await;
-    assert!(issuer.activate(&live, NOW + 20).is_err());
+    step(&state, |i| i.publish(&staging, NOW + 20).unwrap());
+    let live = provider.get(&jwks_url).await;
+    assert!(step(&state, |i| i.activate(&master, &live, NOW + 20)).is_err());
 
-    // Uploaded: activation succeeds against what the host serves.
-    issuer.publish(&site, NOW + 30).unwrap();
-    let live = provider
-        .get(&format!("{issuer_url}/.well-known/jwks.json"))
-        .await;
-    let old_token = mint(&issuer, &master, "lease-0003", NOW + 30);
-    assert_eq!(issuer.activate(&live, NOW + 40).unwrap(), second_kid);
-    issuer.save(&state).unwrap();
+    // A host serving a tampered JWKS (the new key marked for encryption)
+    // cannot complete the rotation.
+    step(&state, |i| i.publish(&site, NOW + 25).unwrap());
+    let jwks_path = site.join(".well-known/jwks.json");
+    let good = std::fs::read(&jwks_path).unwrap();
+    let tampered = String::from_utf8(good.clone())
+        .unwrap()
+        .replace(r#""use": "sig""#, r#""use": "enc""#);
+    std::fs::write(&jwks_path, tampered).unwrap();
+    let live = provider.get(&jwks_url).await;
+    assert!(step(&state, |i| i.activate(&master, &live, NOW + 25)).is_err());
+    std::fs::write(&jwks_path, good).unwrap();
+
+    // Uploaded intact: activation succeeds against what the host serves.
+    step(&state, |i| i.publish(&site, NOW + 30).unwrap());
+    let live = provider.get(&jwks_url).await;
+    let old_token = mint(&load(&state), &master, "lease-0003", NOW + 30);
+    assert_eq!(
+        step(&state, |i| i.activate(&master, &live, NOW + 40)).unwrap(),
+        second_kid
+    );
 
     // The provider learns the new key by refetching on an unknown kid, and
     // the old key's last token still verifies until it expires.
-    let new_token = mint(&issuer, &master, "lease-0004", NOW + 40);
+    let new_token = mint(&load(&state), &master, "lease-0004", NOW + 40);
     assert_eq!(kid_of(&new_token), second_kid);
     let before = provider.fetches;
     provider.verify(&new_token, NOW + 41).await.unwrap();
     assert_eq!(provider.fetches, before + 1);
-    issuer.publish(&site, NOW + 42).unwrap();
+    step(&state, |i| i.publish(&site, NOW + 42).unwrap());
     provider.refresh().await;
     provider.verify(&old_token, NOW + 42).await.unwrap();
 
     // Once every old token has expired, the next publish drops the old key.
     let retired = NOW + 40 + TOKEN_TTL_SECS + CLOCK_SKEW_SECS;
-    issuer.publish(&site, retired).unwrap();
+    step(&state, |i| i.publish(&site, retired).unwrap());
     provider.refresh().await;
     assert!(provider.find_key(&first_kid).is_none());
     assert!(provider.find_key(&second_kid).is_some());
     let err = provider.verify(&old_token, NOW + 42).await.unwrap_err();
     assert_eq!(err, format!("unknown kid {first_kid}"));
     provider
-        .verify(&mint(&issuer, &master, "lease-0005", retired), retired + 1)
+        .verify(
+            &mint(&load(&state), &master, "lease-0005", retired),
+            retired + 1,
+        )
         .await
         .unwrap();
+}
+
+/// Publishes and activates `issuer`'s first key against its own JWKS.
+fn activate_first(issuer: &mut Issuer, master: &MasterKey, site: &Path) {
+    issuer.publish(site, NOW).unwrap();
+    let live = issuer.jwks(NOW).unwrap();
+    issuer.activate(master, &live, NOW).unwrap();
 }
 
 #[tokio::test]
@@ -286,7 +336,7 @@ async fn provider_refuses_tokens_for_another_audience_or_issuer() {
     let key = IssuerKey::create(KeyBackend::Software, &master).unwrap();
     let same_key = key.clone();
     let mut issuer = Issuer::new(&issuer_url, "e2e", key, NOW).unwrap();
-    issuer.publish(&site, NOW).unwrap();
+    activate_first(&mut issuer, &master, &site);
 
     let mut provider = MockProvider::new(&issuer_url, &ca);
     provider.refresh().await;
@@ -308,7 +358,8 @@ async fn provider_refuses_tokens_for_another_audience_or_issuer() {
 
     // The same key behind another issuer URL: kid and signature match, so
     // only the issuer check can refuse it.
-    let impostor = Issuer::new("https://localhost:1", "e2e", same_key, NOW).unwrap();
+    let mut impostor = Issuer::new("https://localhost:1", "e2e", same_key, NOW).unwrap();
+    activate_first(&mut impostor, &master, &dir.path().join("elsewhere"));
     let foreign = mint(&impostor, &master, "lease-0001", NOW);
     assert_eq!(
         provider.verify(&foreign, NOW + 1).await.unwrap_err(),

@@ -1,14 +1,13 @@
 //! Issuer state: identity, keys and their rotation, token minting, and the
 //! static discovery files.
 //!
-//! Rotation publishes before it signs. `prepare` adds a next key that appears
-//! in the JWKS but signs nothing; `activate` switches signing to it only once
-//! the live JWKS already lists it. The old key stays published until every
-//! token it signed has expired, plus clock skew.
+//! Every key is published before it signs, the first one included. `new`
+//! and `prepare` add a next key that appears in the JWKS but signs nothing;
+//! `activate` switches signing to it only once the live JWKS lists it and it
+//! has signed with this machine's custody. The old key stays published until
+//! every token it signed has expired, plus clock skew.
 
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
@@ -20,6 +19,7 @@ use zeroize::Zeroizing;
 
 use super::OidcError;
 use super::key::IssuerKey;
+use super::store::write_atomic;
 use crate::custody::crypto::MasterKey;
 
 /// Lifetime of a minted token. Tokens are exchanged at once, never stored.
@@ -32,7 +32,7 @@ pub const CLOCK_SKEW_SECS: u64 = 60;
 pub const MAX_NAME_LEN: usize = 64;
 
 const STATE_VERSION: u32 = 1;
-const STATE_DIR: &str = "oidc";
+pub(super) const STATE_DIR: &str = "oidc";
 const STATE_FILE: &str = "issuer.json";
 const WELL_KNOWN: &str = ".well-known";
 const DISCOVERY_FILE: &str = "openid-configuration";
@@ -82,8 +82,9 @@ pub struct Issuer {
 }
 
 impl Issuer {
-    /// A new issuer whose first key signs at once. Publish before the first
-    /// exchange: a provider cannot verify a key it has not fetched.
+    /// A new issuer whose first key is next, not yet signing: publish it,
+    /// upload the files, then `activate` it, so no provider ever sees a token
+    /// from a key it cannot fetch.
     pub fn new(issuer: &str, instance: &str, key: IssuerKey, now: u64) -> Result<Self, OidcError> {
         validate_name(instance)?;
         Ok(Self {
@@ -92,7 +93,7 @@ impl Issuer {
             instance: instance.to_owned(),
             keys: vec![KeyEntry {
                 key,
-                state: KeyState::Active,
+                state: KeyState::Next,
                 created: now,
                 published: None,
             }],
@@ -115,27 +116,6 @@ impl Issuer {
             )));
         }
         Ok(Some(issuer))
-    }
-
-    /// Writes the issuer under `state_dir` (`0700` directory, `0600` file),
-    /// replacing the previous state atomically.
-    pub fn save(&self, state_dir: &Path) -> Result<(), OidcError> {
-        let dir = state_dir.join(STATE_DIR);
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&dir)?;
-        let tmp = dir.join(format!("{STATE_FILE}.tmp"));
-        let _ = fs::remove_file(&tmp);
-        let mut file = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        file.write_all(&serde_json::to_vec_pretty(self)?)?;
-        file.sync_all()?;
-        fs::rename(&tmp, state_path(state_dir))?;
-        Ok(())
     }
 
     /// The `iss` value and discovery `issuer`, byte-identical.
@@ -192,7 +172,12 @@ impl Issuer {
             .iter()
             .find(|e| e.state == KeyState::Active)
             .map(|e| &e.key)
-            .ok_or_else(|| OidcError::Key("no active issuer key".to_owned()))?;
+            .ok_or_else(|| {
+                OidcError::Key(
+                    "no active issuer key; publish, upload the files, then rotate --activate"
+                        .to_owned(),
+                )
+            })?;
         let header = json!({ "alg": "ES256", "kid": key.kid(), "typ": "JWT" });
         let claims = json!({
             "iss": self.issuer,
@@ -242,7 +227,8 @@ impl Issuer {
 
     /// Writes `.well-known/openid-configuration`, `.well-known/jwks.json`
     /// and `.nojekyll` (so GitHub Pages serves the dot-directory) under
-    /// `out`, then drops expired retired keys and records what was published.
+    /// `out`, each atomically, after dropping expired retired keys. Records
+    /// what was published; save the issuer afterwards under the same lock.
     pub fn publish(&mut self, out: &Path, now: u64) -> Result<Vec<PathBuf>, OidcError> {
         self.prune(now);
         let well_known = out.join(WELL_KNOWN);
@@ -250,9 +236,9 @@ impl Issuer {
         let discovery = well_known.join(DISCOVERY_FILE);
         let jwks = well_known.join(JWKS_FILE);
         let nojekyll = out.join(".nojekyll");
-        fs::write(&discovery, pretty(&self.discovery())?)?;
-        fs::write(&jwks, pretty(&self.jwks(now)?)?)?;
-        fs::write(&nojekyll, b"")?;
+        write_atomic(&discovery, &pretty(&self.discovery())?, 0o644)?;
+        write_atomic(&jwks, &pretty(&self.jwks(now)?)?, 0o644)?;
+        write_atomic(&nojekyll, b"", 0o644)?;
         for entry in &mut self.keys {
             entry.published = Some(now);
         }
@@ -277,11 +263,17 @@ impl Issuer {
         Ok(())
     }
 
-    /// Switches signing to the next key, but only when it has been published
-    /// and `live_jwks` (fetched from the public `jwks_uri`) already lists it
-    /// unchanged. The old key retires and stays published until its last
-    /// token has expired.
-    pub fn activate(&mut self, live_jwks: &Value, now: u64) -> Result<String, OidcError> {
+    /// Switches signing to the next key, but only when it has been
+    /// published, `live_jwks` (fetched from the public `jwks_uri`) lists every
+    /// key this issuer publishes exactly once and unchanged, and the next key
+    /// signs with `master`. The old key retires and stays published until its
+    /// last token has expired.
+    pub fn activate(
+        &mut self,
+        master: &MasterKey,
+        live_jwks: &Value,
+        now: u64,
+    ) -> Result<String, OidcError> {
         let next = self
             .keys
             .iter()
@@ -297,17 +289,16 @@ impl Issuer {
                     .to_owned(),
             ));
         }
-        let want = entry.key.jwk()?;
-        let live = live_jwks
-            .get("keys")
-            .and_then(Value::as_array)
-            .is_some_and(|keys| keys.iter().any(|k| same_key(k, &want)));
-        if !live {
-            return Err(OidcError::Rotation(format!(
-                "the live JWKS does not list key {} yet; upload the published files first",
-                entry.key.kid()
-            )));
-        }
+        self.check_live(live_jwks, now)?;
+        entry
+            .key
+            .sign(master, b"latch oidc issuer key activation probe")
+            .map_err(|e| {
+                OidcError::Rotation(format!(
+                    "key {} cannot sign here, so it stays next: {e}",
+                    entry.key.kid()
+                ))
+            })?;
         let kid = entry.key.kid().to_owned();
         let until = now + TOKEN_TTL_SECS + CLOCK_SKEW_SECS;
         for (i, e) in self.keys.iter_mut().enumerate() {
@@ -318,6 +309,27 @@ impl Issuer {
             }
         }
         Ok(kid)
+    }
+
+    /// Every key published now must appear in `live` once, with the same
+    /// public point and signing metadata.
+    fn check_live(&self, live: &Value, now: u64) -> Result<(), OidcError> {
+        let listed = live
+            .get("keys")
+            .and_then(Value::as_array)
+            .ok_or_else(|| OidcError::Rotation("the live JWKS has no keys list".to_owned()))?;
+        for entry in self.keys.iter().filter(|e| is_published(e.state, now)) {
+            let want = entry.key.jwk()?;
+            let mut matches = listed.iter().filter(|k| k.get("kid") == want.get("kid"));
+            let ok = matches.next().is_some_and(|k| same_key(k, &want)) && matches.next().is_none();
+            if !ok {
+                return Err(OidcError::Rotation(format!(
+                    "the live JWKS does not list key {} exactly once as published; upload the published files first",
+                    entry.key.kid()
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn prune(&mut self, now: u64) {
@@ -407,12 +419,12 @@ fn is_published(state: KeyState, now: u64) -> bool {
 }
 
 fn same_key(live: &Value, want: &Value) -> bool {
-    ["kty", "crv", "x", "y", "kid"]
+    ["kty", "crv", "x", "y", "kid", "use", "alg"]
         .iter()
         .all(|f| live.get(f).is_some() && live.get(f) == want.get(f))
 }
 
-fn state_path(state_dir: &Path) -> PathBuf {
+pub(super) fn state_path(state_dir: &Path) -> PathBuf {
     state_dir.join(STATE_DIR).join(STATE_FILE)
 }
 

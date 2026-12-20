@@ -8,12 +8,14 @@
 
 mod issuer;
 mod key;
+mod store;
 
 pub use issuer::{
     CLOCK_SKEW_SECS, Issuer, KeyState, MAX_NAME_LEN, TOKEN_TTL_SECS, TokenRequest,
     validate_issuer_url, validate_name,
 };
 pub use key::{IssuerKey, KeyBackend, SIGNATURE_LEN};
+pub use store::IssuerLock;
 
 use thiserror::Error;
 

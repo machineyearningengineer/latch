@@ -7,8 +7,9 @@ import Security
 
 do {
     guard SecureEnclave.isAvailable,
-          let wrapped = Data(base64Encoded: readLine() ?? ""),
-          let message = Data(base64Encoded: readLine() ?? "")
+          let wrappedLine = readLine(), let messageLine = readLine(),
+          let wrapped = Data(base64Encoded: wrappedLine),
+          let message = Data(base64Encoded: messageLine)
     else { exit(1) }
 
     let key: SecureEnclave.P256.Signing.PrivateKey

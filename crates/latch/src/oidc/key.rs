@@ -93,6 +93,11 @@ impl IssuerKey {
                 let probe = b"latch oidc issuer key probe";
                 let (public, wrapped, sig) = enclave(&[], probe)?;
                 verify(&public, probe, &sig)?;
+                if wrapped.is_empty() {
+                    return Err(OidcError::Key(
+                        "Secure Enclave returned no wrapped key".to_owned(),
+                    ));
+                }
                 Ok(Self {
                     kid: thumbprint(&public)?,
                     backend,
@@ -229,7 +234,7 @@ fn enclave(wrapped: &[u8], message: &[u8]) -> Result<crate::presence::Signed, Oi
 }
 
 #[cfg(not(target_os = "macos"))]
-fn enclave(_: &[u8], _: &[u8]) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), OidcError> {
+fn enclave(_: &[u8], _: &[u8]) -> Result<crate::presence::Signed, OidcError> {
     Err(OidcError::Key(
         "Secure Enclave keys need macOS; use --key software".to_owned(),
     ))
