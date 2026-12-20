@@ -5,6 +5,11 @@ xhigh review of v4 (D1, D6, D7 and D8 reworded; passkeys rewritten). Owner: the 
 repository. One named seam editor (the seam thread) edits this file; lane
 threads propose changes to it and never edit it directly.
 
+**This file explains the seam; it is not the contract.** The contract is
+what machines check: the schemas and golden fixtures in `seam/v1/` (see
+[Wire](#wire)) and the Quint models P1-P5. If this prose disagrees with
+them, they win and this file is fixed.
+
 Latch and Browser Relay are separate primitives. Each must install, run and be
 documented on its own. This file defines the only places they touch, so both
 can be built in parallel without inventing the interface twice.
@@ -216,8 +221,20 @@ Owners before any lane starts: these three files merged to each repository's
 `main`; the seam thread owns schemas, fixtures, P5 and the shared pairing
 mechanism; lane B owns relay's standalone pairing and recovery; latch owns
 its own recovery. Before lanes D, E and F start, the seam editor publishes:
-- JSON Schemas and golden fixtures for every message, checked in beside this
-  file and run as tests in both repositories;
+- JSON Schemas and golden fixtures for every message in `seam/v1/` in this
+  repository, the only home, run as tests in both repositories. Fixtures
+  include messages each side must reject;
+- message types generated from those schemas, never written by hand: Rust
+  for latch (for example with `typify`), TypeScript for Relay. A schema
+  change breaks both builds until both sides follow;
+- Relay's pinned copy: Relay vendors `seam/v1/` at a recorded latch commit
+  and content hash, and its CI fails if the copy differs from that pin.
+  Moving the pin is a reviewed change in Relay;
+- decoding at the boundary: each side validates every incoming message
+  against the schema before using it, and errors are a closed set of tagged
+  variants defined in the schema, so both sides handle the same failures.
+  These are patterns, not a framework: neither side adds Effect or a
+  similar runtime library for the seam;
 - authentication (C1), failure and downgrade rules: version negotiation at
   connect; a mismatch fails closed and tells the person which tool to update;
   no silent fallback from latch to built-in mode;
@@ -234,7 +251,9 @@ its own recovery. Before lanes D, E and F start, the seam editor publishes:
 | P4 handoff | relay | Epoch, ticket; takeover changes ownership at once but waits for admitted actions before human input; handback grants inspect only; `done`/`refused`/`unknown` receipts; fairness or timeout for liveness |
 | P5 login custody | seam | Pairing, membership epochs, device removal, key rotation, stale offline copies, replay, deletion tombstones, concurrent session rotation, logout propagation, the strict sync-off switch, the agent passkey's one-assertion window |
 
-Each model states its bounds. Counterexamples are replayed against real
+Ordering and race rules (revoke, handoff, one driver per epoch, sync) live
+in these models; the prose sections summarise them and point here. Each
+model states its bounds. Counterexamples are replayed against real
 integration tests with Quint Connect. Bounded checks do not prove arbitrary
 sizes or that the Rust code refines the spec; the plans say so where they
 make claims.
