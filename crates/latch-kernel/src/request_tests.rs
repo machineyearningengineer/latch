@@ -234,6 +234,7 @@ fn host_parses_names_ports_and_literals() {
         "[2001:DB8::1]x",
         "host:443",
         "host:80",
+        "xn--a.example",
         "",
         "user@host",
         "host:",
@@ -307,6 +308,12 @@ fn headers_reject_invalid_names_values_and_floods() {
     }
     let tab: Vec<(&str, &[u8])> = vec![("x", b"a\tb")];
     assert!(AllowedHeaders::from_caller(tab).is_ok());
+    let nominations = "x,".repeat(MAX_HEADERS + 1);
+    let v: Vec<(&str, &[u8])> = vec![("connection", nominations.as_bytes())];
+    assert_eq!(
+        AllowedHeaders::from_caller(v),
+        Err(RequestError::TooManyHeaders)
+    );
     let flood: Vec<(&str, &[u8])> = (0..=MAX_HEADERS).map(|_| ("x", &b"v"[..])).collect();
     assert_eq!(
         AllowedHeaders::from_caller(flood),

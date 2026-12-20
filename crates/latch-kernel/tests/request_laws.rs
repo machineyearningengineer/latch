@@ -48,7 +48,7 @@ fn arb_host() -> impl Strategy<Value = String> {
     prop::collection::vec(
         prop::sample::select(vec![
             "a", "B", "0", "1", "127", "255", "256", "0x7f", "00", ".", "-", "_", ":", "443",
-            "8080", "[", "]", "::", "ffff", "db8", "@",
+            "8080", "[", "]", "::", "ffff", "db8", "@", "xn--",
         ]),
         1..9,
     )

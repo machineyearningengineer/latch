@@ -346,8 +346,10 @@ impl UpstreamHost {
     ///
     /// Only the form a URL parser serializes unchanged is accepted: IP
     /// literals must be canonical (`127.0.0.1`, not `127.1` or `0x7f.0.0.1`;
-    /// `[::1]`, not `[0:0:0:0:0:0:0:1]`), and the default ports 80 and 443 are
-    /// refused because serialization drops them for their scheme.
+    /// `[::1]`, not `[0:0:0:0:0:0:0:1]`), the default ports 80 and 443 are
+    /// refused because serialization drops them for their scheme, and
+    /// punycode (`xn--`) labels are refused because URL parsing may reject or
+    /// rewrite them.
     pub fn parse(raw: &str) -> Result<Self, RequestError> {
         if raw.is_empty() || raw.len() > MAX_HOST_BYTES {
             return Err(RequestError::Host);
@@ -371,6 +373,7 @@ impl UpstreamHost {
                     !label.is_empty()
                         && label.len() <= 63
                         && !label.starts_with('-')
+                        && !label.starts_with("xn--")
                         && !label.ends_with('-')
                         && label
                             .bytes()
@@ -440,11 +443,13 @@ impl AllowedHeaders {
             }
             let lower = name.to_ascii_lowercase();
             if lower == "connection" {
-                nominated.extend(
-                    value
-                        .split(|&b| b == b',')
-                        .map(|t| String::from_utf8_lossy(t.trim_ascii()).to_ascii_lowercase()),
-                );
+                for token in value.split(|&b| b == b',') {
+                    if nominated.len() >= MAX_HEADERS {
+                        return Err(RequestError::TooManyHeaders);
+                    }
+                    nominated
+                        .push(String::from_utf8_lossy(token.trim_ascii()).to_ascii_lowercase());
+                }
             }
             seen.push((lower, value));
         }
