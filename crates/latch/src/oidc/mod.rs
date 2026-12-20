@@ -15,8 +15,8 @@ mod store;
 mod sts_xml;
 
 pub use exchange::{
-    AWS_SESSION_SECS, AwsCredentials, Credentials, Exchanger, LeaseContext, Provider, Target,
-    sts_endpoint, validate_region,
+    AWS_SESSION_SECS, AwsCredentials, Credentials, Exchanger, LeaseContext, Provider, Subject,
+    Target, sts_endpoint, validate_region,
 };
 pub use issuer::{
     CLOCK_SKEW_SECS, Issuer, KeyState, MAX_NAME_LEN, TOKEN_TTL_SECS, TokenRequest,

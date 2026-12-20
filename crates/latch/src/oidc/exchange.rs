@@ -159,11 +159,22 @@ impl LeaseContext {
     }
 }
 
+/// The token a route exchanges.
+#[derive(Debug, Clone, Copy)]
+pub enum Subject<'a> {
+    /// A token latch signs for this grant and lease.
+    Grant(&'a str),
+    /// GCP only, the older form: a workload token from this environment
+    /// variable of the Hub. It names no lease, but the result is still
+    /// cached per lease and dropped on revoke.
+    Env(&'a str),
+}
+
 /// Where and as whom one route exchanges.
 #[derive(Debug, Clone)]
 pub struct Target<'a> {
     pub provider: Provider,
-    pub grant: &'a str,
+    pub subject: Subject<'a>,
     /// AWS: the token audience (`sts.amazonaws.com`). GCP: the workload
     /// identity provider, `//iam.googleapis.com/projects/.../providers/...`.
     pub audience: &'a str,
@@ -176,9 +187,11 @@ pub struct Target<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CacheKey {
-    lease: [u8; 16],
+    /// Root, then every lease down to this one: a lease ID alone can repeat
+    /// under another root.
+    chain: Vec<[u8; 16]>,
     provider: Provider,
-    grant: String,
+    subject: String,
     role: String,
     audience: String,
     endpoint: String,
@@ -228,14 +241,24 @@ impl Exchanger {
         revoked: &(dyn Fn() -> bool + Sync),
         now_ms: u64,
     ) -> Result<Arc<Credentials>, OidcError> {
+        let mut chain = vec![lease.root_id];
+        chain.extend_from_slice(&lease.lineage);
+        chain.push(lease.lease_id);
         if revoked() {
-            self.purge(&[lease.lease_id]);
+            // This lease's entries only: its ID may repeat under another root.
+            self.cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|_, c| c.lineage != chain);
             return Err(OidcError::Revoked);
         }
         let key = CacheKey {
-            lease: lease.lease_id,
+            chain: chain.clone(),
             provider: target.provider,
-            grant: target.grant.to_owned(),
+            subject: match target.subject {
+                Subject::Grant(grant) => format!("grant:{grant}"),
+                Subject::Env(name) => format!("env:{name}"),
+            },
             role: target.role_arn.unwrap_or_default().to_owned(),
             audience: target.audience.to_owned(),
             endpoint: target.endpoint.to_string(),
@@ -244,6 +267,9 @@ impl Exchanger {
         {
             let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
             cache.retain(|_, c| c.expires_at_ms > now_ms);
+            if lease.expires_at_ms <= now_ms {
+                return Err(OidcError::Exchange("the lease has expired".to_owned()));
+            }
             if let Some(hit) = cache.get(&key) {
                 return Ok(Arc::clone(&hit.credentials));
             }
@@ -251,32 +277,44 @@ impl Exchanger {
         validate_outbound_url(&target.endpoint, target.allow_loopback)
             .await
             .map_err(|e| OidcError::Exchange(e.to_string()))?;
-        let token = self.mint(master, lease, target, now_ms).await?;
+        let token = match target.subject {
+            Subject::Grant(grant) => self.mint(master, lease, grant, target, now_ms).await?,
+            Subject::Env(_) if target.provider != Provider::Gcp => {
+                return Err(OidcError::Invalid(
+                    "only gcp routes take a token from the environment".to_owned(),
+                ));
+            }
+            Subject::Env(name) => Zeroizing::new(
+                std::env::var(name)
+                    .ok()
+                    .filter(|t| !t.is_empty())
+                    .ok_or_else(|| OidcError::Exchange(format!("{name} is not set")))?,
+            ),
+        };
         let (credentials, lifetime_ms) = match target.provider {
             Provider::Aws => aws_exchange(client, lease, target, &token).await?,
             Provider::Gcp => gcp_exchange(client, target, &token).await?,
         };
-        if revoked() {
-            return Err(OidcError::Revoked);
-        }
         let credentials = Arc::new(credentials);
         let expires_at_ms = (now_ms + lifetime_ms)
             .saturating_sub(REFRESH_MARGIN_MS)
             .min(lease.expires_at_ms);
+        // A revoke marks the lease before it purges, and the purge takes
+        // this lock: asking again under the lock means a purge that already
+        // ran is seen here, and one still to run finds the entry.
+        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if revoked() {
+            return Err(OidcError::Revoked);
+        }
         if expires_at_ms > now_ms {
-            let mut lineage = lease.lineage.clone();
-            lineage.extend([lease.root_id, lease.lease_id]);
-            self.cache
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(
-                    key,
-                    Cached {
-                        credentials: Arc::clone(&credentials),
-                        expires_at_ms,
-                        lineage,
-                    },
-                );
+            cache.insert(
+                key,
+                Cached {
+                    credentials: Arc::clone(&credentials),
+                    expires_at_ms,
+                    lineage: chain,
+                },
+            );
         }
         Ok(credentials)
     }
@@ -302,12 +340,13 @@ impl Exchanger {
         &self,
         master: &MasterKey,
         lease: &LeaseContext,
+        grant: &str,
         target: &Target<'_>,
         now_ms: u64,
     ) -> Result<Zeroizing<String>, OidcError> {
         let state_dir = self.state_dir.clone();
         let master = master.clone();
-        let grant = target.grant.to_owned();
+        let grant = grant.to_owned();
         let audience = token_audience(target);
         let lease_id = lease.rendered_id();
         tokio::task::spawn_blocking(move || {

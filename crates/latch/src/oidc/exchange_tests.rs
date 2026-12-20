@@ -104,7 +104,7 @@ fn lease(n: u8, scope: &str) -> LeaseContext {
 fn aws(endpoint: &Url) -> Target<'static> {
     Target {
         provider: Provider::Aws,
-        grant: "s3-reports",
+        subject: Subject::Grant("s3-reports"),
         audience: "sts.amazonaws.com",
         role_arn: Some(ROLE),
         endpoint: endpoint.clone(),
@@ -232,19 +232,72 @@ async fn the_cache_never_outlives_the_lease() {
     .await
     .unwrap();
     assert_eq!(sts.calls(), 1);
-    ex.credentials(
-        &master,
-        &client(),
-        &short,
-        &aws(&sts.url),
-        &never(),
-        T0_MS + 120_000,
-    )
-    .await
-    .unwrap();
-    assert_eq!(sts.calls(), 2);
-    // Already expired: nothing is cached.
+    // Once the lease ends nothing is exchanged for it.
+    let err = ex
+        .credentials(
+            &master,
+            &client(),
+            &short,
+            &aws(&sts.url),
+            &never(),
+            T0_MS + 120_000,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.to_string(), "the lease has expired");
+    assert_eq!(sts.calls(), 1);
     assert_eq!(ex.cached(), 0);
+}
+
+#[tokio::test]
+async fn a_lease_id_seen_under_another_root_is_another_lease() {
+    let master = MasterKey::generate().unwrap();
+    let (home, _) = issuer_home(&master);
+    let sts = MockSts::start("/", |_, n| (200, aws_reply(n))).await;
+    let ex = Exchanger::new(home.path().to_path_buf());
+    let first = lease(9, "*");
+    let mut other = lease(9, "*");
+    other.root_id = [0xCC; 16];
+    other.lineage = vec![[0xCC; 16]];
+
+    let a = ex
+        .credentials(&master, &client(), &first, &aws(&sts.url), &never(), T0_MS)
+        .await
+        .unwrap();
+    let b = ex
+        .credentials(&master, &client(), &other, &aws(&sts.url), &never(), T0_MS)
+        .await
+        .unwrap();
+    assert_eq!(sts.calls(), 2);
+    assert_ne!(aws_creds(&a).access_key_id, aws_creds(&b).access_key_id);
+    // Revoking one root leaves the other's entry.
+    ex.purge(&[[0xAA; 16]]);
+    assert_eq!(ex.cached(), 1);
+}
+
+#[tokio::test]
+async fn only_gcp_takes_a_token_from_the_environment() {
+    let master = MasterKey::generate().unwrap();
+    let (home, _) = issuer_home(&master);
+    let sts = MockSts::start("/", |_, n| (200, aws_reply(n))).await;
+    let ex = Exchanger::new(home.path().to_path_buf());
+    let target = Target {
+        subject: Subject::Env("CARGO_PKG_NAME"),
+        ..aws(&sts.url)
+    };
+    let err = ex
+        .credentials(
+            &master,
+            &client(),
+            &lease(11, "*"),
+            &target,
+            &never(),
+            T0_MS,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("only gcp"), "{err}");
+    assert_eq!(sts.calls(), 0);
 }
 
 #[tokio::test]
@@ -388,7 +441,7 @@ async fn gcp_exchange_sends_an_rfc8693_form() {
         "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/latch";
     let target = Target {
         provider: Provider::Gcp,
-        grant: "bq-reader",
+        subject: Subject::Grant("bq-reader"),
         audience: provider,
         role_arn: None,
         endpoint: sts.url.clone(),
@@ -529,6 +582,15 @@ fn the_xml_reader_takes_the_documented_shape_only() {
         format!("{good}trailing"),
         good.replace("AssumeRoleWithWebIdentityResponse", "AssumeRoleResponse"),
         "<a>".repeat(17) + &"</a>".repeat(17),
+        // End tags repeat the start tag's prefix; attributes are pairs.
+        good.replace("</AccessKeyId>", "</x:AccessKeyId>"),
+        good.replace("<Credentials>", "<Credentials junk>"),
+        good.replace("<Credentials>", "<Credentials a=\"1\"b=\"2\">"),
+        good.replace("<Credentials>", "<Credentials a=\"<\">"),
+        good.replace("<Credentials>", "<:Credentials>")
+            .replace("</Credentials>", "</:Credentials>"),
+        // No control characters by reference.
+        good.replace("ASIAFAKE1", "ASIA&#0;FAKE1"),
         String::new(),
     ];
     for (i, body) in bad.iter().enumerate() {

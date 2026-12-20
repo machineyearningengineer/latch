@@ -20,6 +20,8 @@ pub(super) struct StsCredentials {
 }
 
 struct Node {
+    /// As written, prefix included: the end tag must repeat it exactly.
+    qname: String,
     name: String,
     text: Zeroizing<String>,
     children: Vec<Node>,
@@ -100,7 +102,7 @@ fn parse(body: &str) -> Result<Node, OidcError> {
         rest = tag.get(close + 1..).ok_or_else(malformed)?;
         if let Some(name) = inner.strip_prefix('/') {
             let node = stack.pop().ok_or_else(malformed)?;
-            if local(name.trim())? != node.name {
+            if name.trim_end() != node.qname {
                 return Err(malformed());
             }
             attach(&mut stack, &mut root, node)?;
@@ -111,11 +113,13 @@ fn parse(body: &str) -> Result<Node, OidcError> {
             None => (inner, false),
         };
         let name = inner.split(char::is_whitespace).next().unwrap_or_default();
+        attributes(&inner[name.len()..])?;
         nodes += 1;
         if nodes > MAX_NODES || stack.len() >= MAX_DEPTH {
             return Err(malformed());
         }
         let node = Node {
+            qname: name.to_owned(),
             name: local(name)?,
             text: Zeroizing::new(String::new()),
             children: Vec::new(),
@@ -150,10 +154,40 @@ fn push_text(stack: &mut [Node], raw: &str) -> Result<(), OidcError> {
     Ok(())
 }
 
+/// Checks a start tag's attributes are well-formed `name="value"` pairs.
+/// Their values are not used.
+fn attributes(mut rest: &str) -> Result<(), OidcError> {
+    loop {
+        let trimmed = rest.trim_start();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        if trimmed.len() == rest.len() {
+            return Err(malformed());
+        }
+        let (name, value) = trimmed.split_once('=').ok_or_else(malformed)?;
+        local(name)?;
+        let quote = value.chars().next().filter(|q| *q == '"' || *q == '\'');
+        let quote = quote.ok_or_else(malformed)?;
+        let body = &value[1..];
+        let end = body.find(quote).ok_or_else(malformed)?;
+        let text = &body[..end];
+        if text.contains('<') {
+            return Err(malformed());
+        }
+        unescape(text)?;
+        rest = &body[end + 1..];
+    }
+}
+
 /// The element name without any namespace prefix.
 fn local(name: &str) -> Result<String, OidcError> {
-    let local = name.rsplit(':').next().unwrap_or_default();
+    let (prefix, local) = name.split_once(':').unwrap_or(("", name));
     if local.is_empty()
+        || (name.contains(':') && prefix.is_empty())
+        || !prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
         || !local
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -191,5 +225,5 @@ fn numeric(name: &str) -> Option<char> {
         Some(hex) => u32::from_str_radix(hex, 16).ok()?,
         None => digits.parse().ok()?,
     };
-    char::from_u32(code)
+    char::from_u32(code).filter(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r'))
 }

@@ -604,7 +604,7 @@ impl HubState {
         Ok(None)
     }
 
-    pub(super) async fn get_or_mint_ephemeral<F, Fut>(
+    async fn get_or_mint_ephemeral<F, Fut>(
         &self,
         route_key: &str,
         mint_fn: F,

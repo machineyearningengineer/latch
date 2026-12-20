@@ -29,10 +29,18 @@ fn hub(dir: &std::path::Path, route: &str) -> Arc<HubState> {
     HubState::init(state, config, Some(&key_file)).unwrap()
 }
 
+/// The older form takes the token from `CARGO_PKG_NAME`, which cargo sets
+/// for every test run.
+const OLD_FORM: &str = "subject_token_env = \"CARGO_PKG_NAME\"";
+
 fn gcp_route(sts: &MockSts) -> String {
+    gcp_route_with(sts, "grant = \"bq\"")
+}
+
+fn gcp_route_with(sts: &MockSts, subject: &str) -> String {
     format!(
         "[[routes]]\nkey = \"cloud\"\nurl = \"https://storage.googleapis.com\"\nallow_loopback = true\n\
-         [routes.oidc_exchange]\nprovider = \"gcp\"\naudience = \"{GCP_PROVIDER}\"\ngrant = \"bq\"\n\
+         [routes.oidc_exchange]\nprovider = \"gcp\"\naudience = \"{GCP_PROVIDER}\"\n{subject}\n\
          token_endpoint = \"{}\"\n",
         sts.url
     )
@@ -59,6 +67,15 @@ async fn resolve(state: &HubState, l: &LeaseContext) -> Result<String, String> {
 
 #[tokio::test]
 async fn a_gcp_grant_route_exchanges_per_lease_and_stops_on_revoke() {
+    gcp_route_is_per_lease("grant = \"bq\"").await;
+}
+
+#[tokio::test]
+async fn the_older_gcp_form_is_per_lease_and_stops_on_revoke() {
+    gcp_route_is_per_lease(OLD_FORM).await;
+}
+
+async fn gcp_route_is_per_lease(subject: &str) {
     let dir = tempfile::tempdir().unwrap();
     let sts = MockSts::start("/v1/token", |_, n| {
         (
@@ -67,7 +84,7 @@ async fn a_gcp_grant_route_exchanges_per_lease_and_stops_on_revoke() {
         )
     })
     .await;
-    let state = hub(dir.path(), &gcp_route(&sts));
+    let state = hub(dir.path(), &gcp_route_with(&sts, subject));
 
     assert_eq!(
         resolve(&state, &lease(1)).await.unwrap(),
@@ -83,12 +100,21 @@ async fn a_gcp_grant_route_exchanges_per_lease_and_stops_on_revoke() {
     );
     assert_eq!(sts.calls(), 2);
     assert_eq!(sts.form(0)["audience"], GCP_PROVIDER);
+    if subject == OLD_FORM {
+        assert_eq!(sts.form(0)["subject_token"], env!("CARGO_PKG_NAME"));
+    }
+    // The same lease ID under another root is another lease.
+    let mut other = lease(1);
+    other.root_id = [0xCC; 16];
+    other.lineage[0] = [0xCC; 16];
+    assert_eq!(resolve(&state, &other).await.unwrap(), "Bearer ya29.fake3");
 
     state.broadcast_revocations(&[[0xAA; 16]], now_unix_ms());
-    assert_eq!(state.oidc.cached(), 0);
+    assert_eq!(state.oidc.cached(), 1);
     let err = resolve(&state, &lease(1)).await.unwrap_err();
     assert_eq!(err, "the lease was revoked");
-    assert_eq!(sts.calls(), 2);
+    assert_eq!(sts.calls(), 3);
+    assert_eq!(resolve(&state, &other).await.unwrap(), "Bearer ya29.fake3");
 }
 
 #[tokio::test]
