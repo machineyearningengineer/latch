@@ -7,7 +7,17 @@ use latch_seam::validate::Target::{self, Approval, Descriptor, Envelope, Handsha
 use serde_json::{Value, json};
 
 use super::build::{self, Auth};
-use super::{Case, Input, NOW_MS, bytes32};
+use super::{CLOSED, Case, Input, MESSAGE_REFUSED, NOW_MS, OPERATION_REFUSED, bytes32};
+
+/// A message checked on its own: a handshake reject closes the connection,
+/// anything else is refused alone.
+pub fn alone(message: Target) -> &'static str {
+    if message == Handshake {
+        CLOSED
+    } else {
+        MESSAGE_REFUSED
+    }
+}
 
 fn text(
     name: &'static str,
@@ -22,48 +32,54 @@ fn text(
         description,
         input: Input::Text(input.into()),
         context: None,
-        reject: Some(tag),
+        reject: Some((tag, alone(message))),
     }
 }
 
-fn value(name: &'static str, message: Target, tag: E, description: &'static str, v: Value) -> Case {
+pub fn value(
+    name: &'static str,
+    message: Target,
+    tag: E,
+    description: &'static str,
+    v: Value,
+) -> Case {
     Case {
         name,
         message,
         description,
         input: Input::json(&v),
         context: None,
-        reject: Some(tag),
+        reject: Some((tag, alone(message))),
     }
 }
 
-fn auth(name: &'static str, tag: E, description: &'static str, a: &Auth) -> Case {
+pub fn auth(name: &'static str, tag: E, description: &'static str, a: &Auth) -> Case {
     auth_msg(name, tag, description, a, a.message())
 }
 
-fn auth_msg(name: &'static str, tag: E, description: &'static str, a: &Auth, m: Value) -> Case {
+pub fn auth_msg(name: &'static str, tag: E, description: &'static str, a: &Auth, m: Value) -> Case {
     Case {
         name,
         message: Handshake,
         description,
         input: Input::json(&m),
         context: Some(a.context()),
-        reject: Some(tag),
+        reject: Some((tag, CLOSED)),
     }
 }
 
-fn env(name: &'static str, tag: E, description: &'static str, m: Value, ctx: Value) -> Case {
+pub fn env(name: &'static str, tag: E, description: &'static str, m: Value, ctx: Value) -> Case {
     Case {
         name,
         message: Envelope,
         description,
         input: Input::json(&m),
         context: Some(ctx),
-        reject: Some(tag),
+        reject: Some((tag, OPERATION_REFUSED)),
     }
 }
 
-fn with(mut v: Value, path: &[&str], x: Value) -> Value {
+pub fn with(mut v: Value, path: &[&str], x: Value) -> Value {
     let mut at = &mut v;
     for (i, key) in path.iter().enumerate() {
         if i + 1 == path.len() {
@@ -75,7 +91,7 @@ fn with(mut v: Value, path: &[&str], x: Value) -> Value {
     v
 }
 
-fn without(mut v: Value, key: &str) -> Value {
+pub fn without(mut v: Value, key: &str) -> Value {
     if let Some(m) = v.as_object_mut() {
         m.remove(key);
     }
@@ -120,7 +136,7 @@ fn parse_cases() -> Vec<Case> {
             description: "A UTF-8 byte order mark before the value.",
             input: Input::Bytes(bom),
             context: None,
-            reject: Some(E::ParseMalformed),
+            reject: Some((E::ParseMalformed, CLOSED)),
         },
         Case {
             name: "parse-invalid-utf8",
@@ -128,7 +144,7 @@ fn parse_cases() -> Vec<Case> {
             description: "Bytes that are not UTF-8.",
             input: Input::Bytes(bad_utf8),
             context: None,
-            reject: Some(E::ParseMalformed),
+            reject: Some((E::ParseMalformed, CLOSED)),
         },
         text(
             "parse-lone-surrogate",
@@ -206,7 +222,7 @@ fn parse_cases() -> Vec<Case> {
             description: "One byte over 1 MiB.",
             input: Input::Oversize(1024 * 1024 + 1),
             context: None,
-            reject: Some(E::ParseTooLarge),
+            reject: Some((E::ParseTooLarge, CLOSED)),
         },
     ]
 }
@@ -429,6 +445,8 @@ fn handshake_cases() -> Vec<Case> {
     let mut other_payload = base.lease.clone();
     other_payload["identities"] = json!(["work", "personal"]);
     tampered["payload"] = json!(b64url_encode(other_payload.to_string().as_bytes()));
+    let mut widened = Auth::new("unix");
+    widened.lease = other_payload;
     let mut relabelled = build::envelope("provider", PayloadType::Decision, &base.payload());
     relabelled["payload_type"] = json!("session_lease");
     let bare = build::envelope_without_context("provider", "session_lease", &base.payload());
@@ -449,9 +467,16 @@ fn handshake_cases() -> Vec<Case> {
         auth_msg(
             "auth-lease-payload-changed",
             E::AuthBadSignature,
-            "The lease payload widened after signing.",
+            "The lease payload widened after the provider signed it; the session key's proof covers the widened lease, so only the provider signature fails.",
             &base,
-            base.message_with(tampered, base.proof()),
+            base.message_with(tampered, widened.proof()),
+        ),
+        auth_msg(
+            "auth-proof-other-lease",
+            E::AuthBadSignature,
+            "The provider's lease is intact, but the proof was made over another lease.",
+            &base,
+            base.message_with(lease_env(&base), widened.proof()),
         ),
         auth_msg(
             "auth-lease-payload-type-relabelled",
@@ -664,7 +689,7 @@ fn envelope_cases() -> Vec<Case> {
 }
 
 /// Flips the lowest bit of the first character's 6-bit value.
-fn flip_first(b64: &str) -> String {
+pub fn flip_first(b64: &str) -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut bytes = b64.as_bytes().to_vec();
     if let Some(i) = ALPHABET.iter().position(|c| Some(c) == bytes.first()) {

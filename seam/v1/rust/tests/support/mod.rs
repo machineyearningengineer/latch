@@ -17,7 +17,9 @@
 
 pub mod accept;
 pub mod build;
+pub mod ed25519;
 pub mod reject;
+pub mod reject_more;
 
 use std::collections::BTreeMap;
 
@@ -66,14 +68,22 @@ pub fn keys_json() -> Value {
     })
 }
 
-/// A fixture file under construction.
+/// The receiver's state after a reject, as each builder states it.
+pub const CLOSED: &str = "connection_closed_no_operation";
+/// A message refused alone; the connection stays open.
+pub const MESSAGE_REFUSED: &str = "message_refused";
+/// The held operation the message was for is refused.
+pub const OPERATION_REFUSED: &str = "operation_refused";
+
+/// A fixture file under construction. A reject names its error and the
+/// state the receiver is left in.
 pub struct Case {
     pub name: &'static str,
     pub message: Target,
     pub description: &'static str,
     pub input: Input,
     pub context: Option<Value>,
-    pub reject: Option<ErrorTag>,
+    pub reject: Option<(ErrorTag, &'static str)>,
 }
 
 /// A fixture's input bytes.
@@ -89,15 +99,17 @@ impl Input {
     }
 }
 
-/// What the receiver is left with after a reject, by message.
-pub fn state_after_reject(target: Target) -> &'static str {
-    match target {
-        // Before negotiation, any reject closes the connection.
-        Target::Handshake => "connection_closed_no_operation",
-        // A decision or approval that fails refuses the operation it was for.
-        Target::Envelope => "operation_refused",
-        // Anything else is refused alone; the connection stays open.
-        _ => "message_refused",
+/// The runner's own reading of the state a reject leaves, from the receiver's
+/// situation rather than the builder's label: a handshake reject closes the
+/// connection; a reject for an operation the receiver holds refuses that
+/// operation; anything else refuses the message alone.
+pub fn disposition(fixture: &Value) -> &'static str {
+    if fixture["message"] == "Handshake" {
+        CLOSED
+    } else if fixture["context"].get("held").is_some() {
+        OPERATION_REFUSED
+    } else {
+        MESSAGE_REFUSED
     }
 }
 
@@ -125,10 +137,10 @@ impl Case {
         }
         let expect = match self.reject {
             None => json!({ "accept": true }),
-            Some(tag) => json!({
+            Some((tag, state)) => json!({
                 "stage": latch_seam::decode::Stage::of(tag).name(),
                 "error": tag.to_string(),
-                "state": state_after_reject(self.message),
+                "state": state,
             }),
         };
         out.insert("expect".into(), expect);
@@ -185,6 +197,7 @@ pub fn run(fixture: &Value, keys: &BTreeMap<String, VerifyingKey>) -> Result<(),
                 return Ok(());
             };
             let hello = &ctx["hello"];
+            let host: Vec<Capability> = from(&hello["capabilities"]);
             let nonce = b64url_decode(hello["nonce"].as_str().expect("nonce")).expect("nonce");
             let binding_value = b64url_decode(hello["binding_value"].as_str().expect("binding"))
                 .expect("binding_value");
@@ -194,10 +207,10 @@ pub fn run(fixture: &Value, keys: &BTreeMap<String, VerifyingKey>) -> Result<(),
                 nonce: &nonce,
                 binding,
                 binding_value: &binding_value,
+                hello_capabilities: &host,
                 now_ms,
             };
-            verify_auth(&auth, &generation, &lease, &proof, scope)?;
-            let host: Vec<Capability> = from(&hello["capabilities"]);
+            verify_auth(&auth, &generation, &capabilities.0, &lease, &proof, scope)?;
             let host_generation = hello["generation"].as_str().expect("generation");
             negotiate(host_generation, &host, &generation, &capabilities.0)?;
         }

@@ -223,7 +223,40 @@ const sha256 = (bytes) => createHash('sha256').update(bytes).digest()
 /** The key ID of a raw 32-byte Ed25519 public key. */
 export const keyId = (publicKey) => b64urlEncode(sha256(publicKey))
 
-function ed25519Verify(publicKey, data, sig) {
+const P = (1n << 255n) - 19n
+const L = (1n << 252n) + 27742317777372353535851937790883648493n
+// The canonical encodings of the eight points of small order.
+const SMALL_ORDER = new Set([
+  '0000000000000000000000000000000000000000000000000000000000000000',
+  '0000000000000000000000000000000000000000000000000000000000000080',
+  '0100000000000000000000000000000000000000000000000000000000000000',
+  '26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05',
+  '26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85',
+  'c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a',
+  'c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa',
+  'ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f',
+])
+
+const littleEndian = (bytes) => bytes.reduceRight((n, b) => (n << 8n) | BigInt(b), 0n)
+
+// A canonical point encoding (y below p; no sign bit when x is 0) outside the
+// small-order subgroup. Encodings that are not on the curve fail verify().
+function strictPoint(bytes) {
+  if (bytes.length !== 32) return false
+  const y = littleEndian(bytes) & ((1n << 255n) - 1n)
+  if (y >= P) return false
+  if (bytes[31] & 0x80 && (y === 1n || y === P - 1n)) return false
+  return !SMALL_ORDER.has(Buffer.from(bytes).toString('hex'))
+}
+
+/**
+ * Strict Ed25519 verification, identical to latch-seam's on every Node
+ * version: canonical key and R outside the small-order subgroup, S below the
+ * group order, then the cofactorless check.
+ */
+export function ed25519Verify(publicKey, data, sig) {
+  if (sig.length !== 64 || !strictPoint(publicKey) || !strictPoint(sig.subarray(0, 32))) return false
+  if (littleEndian(sig.subarray(32)) >= L) return false
   try {
     const key = createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: b64urlEncode(publicKey) }, format: 'jwk' })
     return verify(null, data, key, sig)
@@ -254,19 +287,34 @@ export function openEnvelope(envelope, keys, want) {
 export const openAs = (envelope, keys, want, message) => decodeBytes(message, openEnvelope(envelope, keys, want))
 
 /** The bytes the session key signs in `auth`. */
-export function transcriptBytes({ generation, nonce, leaseSha256, binding, bindingValue, scope }) {
-  const parts = [HANDSHAKE_CONTEXT]
-  for (const field of [Buffer.from(generation), nonce, leaseSha256, Buffer.from(binding), bindingValue, Buffer.from(scope)]) {
-    const len = Buffer.alloc(4)
-    len.writeUInt32BE(field.length)
-    parts.push(len, Buffer.from(field))
-  }
-  return Buffer.concat(parts)
+export function transcriptBytes({ generation, nonce, leaseSha256, binding, bindingValue, scope, helloCapabilities, authCapabilities }) {
+  const capabilities = (list) => Buffer.concat(list.map((c) => field(Buffer.from(c))))
+  return Buffer.concat([
+    HANDSHAKE_CONTEXT,
+    ...[
+      Buffer.from(generation),
+      nonce,
+      leaseSha256,
+      Buffer.from(binding),
+      bindingValue,
+      Buffer.from(scope),
+      capabilities(helloCapabilities),
+      capabilities(authCapabilities),
+    ].map(field),
+  ])
+}
+
+// A 4-byte big-endian length, then the bytes.
+function field(bytes) {
+  const len = Buffer.alloc(4)
+  len.writeUInt32BE(bytes.length)
+  return Buffer.concat([len, bytes])
 }
 
 /**
  * The authentication stage for an `auth` frame. `ctx` holds providerKeys
- * (raw public keys), nonce and bindingValue (bytes), binding and nowMs.
+ * (raw public keys), nonce and bindingValue (bytes), binding,
+ * helloCapabilities and nowMs.
  * Returns the session lease.
  */
 export function verifyAuth(ctx, auth) {
@@ -281,6 +329,8 @@ export function verifyAuth(ctx, auth) {
     binding: ctx.binding,
     bindingValue: ctx.bindingValue,
     scope: auth.scope,
+    helloCapabilities: ctx.helloCapabilities,
+    authCapabilities: auth.capabilities,
   })
   if (!ed25519Verify(b64urlDecode(lease.session_key), transcript, b64urlDecode(auth.proof))) fail('auth.bad_signature')
   if (!lease.scopes.includes(auth.scope)) fail('auth.scope')

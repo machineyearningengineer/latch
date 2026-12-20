@@ -10,12 +10,21 @@
 //!
 //! A key ID is the unpadded base64url of SHA-256 over the raw 32-byte public
 //! key.
+//!
+//! Verification is strict and spelled out, so every runtime accepts exactly
+//! the same signatures: the public key and the signature's `R` must be
+//! canonical encodings of points that are not of small order, `S` must be
+//! below the group order, and the equation is the cofactorless one.
 
+use curve25519_dalek::edwards::CompressedEdwardsY;
+use curve25519_dalek::scalar::Scalar;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
 
 use crate::decode::{b64url_decode, b64url_encode, decode_bytes};
-use crate::types::{ChannelBinding, Envelope, ErrorTag, PayloadType, Scope, SessionLease};
+use crate::types::{
+    Capability, ChannelBinding, Envelope, ErrorTag, PayloadType, Scope, SessionLease,
+};
 use crate::validate::Target;
 
 /// The context every envelope signature starts with.
@@ -71,11 +80,11 @@ pub fn open_envelope(
         .ok_or(ErrorTag::AuthUnknownKey)?;
     let payload = b64url_decode(&envelope.payload)?;
     let sig = signature(&envelope.sig)?;
-    key.verify_strict(
+    verify(
+        key,
         &envelope_signing_input(envelope.payload_type, &payload),
         &sig,
-    )
-    .map_err(|_| ErrorTag::AuthBadSignature)?;
+    )?;
     if envelope.payload_type != want {
         return Err(ErrorTag::AuthWrongPayloadType);
     }
@@ -113,6 +122,10 @@ pub struct Transcript<'a> {
     pub binding_value: &'a [u8],
     /// The scope the client asks for in `auth`.
     pub scope: Scope,
+    /// The capabilities the relay host offered in `hello`.
+    pub hello_capabilities: &'a [Capability],
+    /// The capabilities the client offers in `auth`.
+    pub auth_capabilities: &'a [Capability],
 }
 
 impl Transcript<'_> {
@@ -120,23 +133,42 @@ impl Transcript<'_> {
     pub fn bytes(&self) -> Vec<u8> {
         let binding = self.binding.to_string();
         let scope = self.scope.to_string();
-        let fields: [&[u8]; 6] = [
+        let hello = capability_list(self.hello_capabilities);
+        let auth = capability_list(self.auth_capabilities);
+        let fields: [&[u8]; 8] = [
             self.generation.as_bytes(),
             self.nonce,
             &self.lease_sha256,
             binding.as_bytes(),
             self.binding_value,
             scope.as_bytes(),
+            &hello,
+            &auth,
         ];
         let mut out = HANDSHAKE_CONTEXT.to_vec();
         for field in fields {
-            // Every field is bounded by the schema far below 4 GiB.
-            let len = u32::try_from(field.len()).unwrap_or(u32::MAX);
-            out.extend_from_slice(&len.to_be_bytes());
-            out.extend_from_slice(field);
+            push_field(&mut out, field);
         }
         out
     }
+}
+
+/// A 4-byte big-endian length, then the bytes. Every field is bounded by the
+/// schema far below 4 GiB.
+fn push_field(out: &mut Vec<u8>, field: &[u8]) {
+    let len = u32::try_from(field.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(field);
+}
+
+/// A capability list as one transcript field: each capability as its own
+/// length-prefixed field, in the order sent.
+fn capability_list(capabilities: &[Capability]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for capability in capabilities {
+        push_field(&mut out, capability.as_bytes());
+    }
+    out
 }
 
 /// Signs a handshake transcript with the session key.
@@ -155,16 +187,20 @@ pub struct AuthContext<'a> {
     pub binding: ChannelBinding,
     /// The binding's value on this connection.
     pub binding_value: &'a [u8],
+    /// The capabilities offered in `hello`.
+    pub hello_capabilities: &'a [Capability],
     /// The relay host's clock, in Unix milliseconds.
     pub now_ms: u64,
 }
 
 /// The authentication stage for an `auth` frame: the lease envelope, its
 /// validity window, the session key's proof over this connection's
-/// transcript, and the requested scope. Returns the lease.
+/// transcript, and the requested scope. Returns the lease. `generation`,
+/// `capabilities` and `scope` are the ones the `auth` frame carries.
 pub fn verify_auth(
     ctx: &AuthContext<'_>,
     generation: &str,
+    capabilities: &[Capability],
     lease: &Envelope,
     proof: &str,
     scope: Scope,
@@ -185,23 +221,53 @@ pub fn verify_auth(
         binding: ctx.binding,
         binding_value: ctx.binding_value,
         scope,
+        hello_capabilities: ctx.hello_capabilities,
+        auth_capabilities: capabilities,
     };
-    session_key
-        .verify_strict(&transcript.bytes(), &signature(proof)?)
-        .map_err(|_| ErrorTag::AuthBadSignature)?;
+    verify(&session_key, &transcript.bytes(), &signature(proof)?)?;
     if !decoded.scopes.0.contains(&scope) {
         return Err(ErrorTag::AuthScope);
     }
     Ok(decoded)
 }
 
-/// Decodes a base64url Ed25519 public key. A schema-valid key that is not a
-/// curve point fails authentication.
+/// Decodes a base64url Ed25519 public key. A schema-valid key that is not
+/// the canonical encoding of a point outside the small-order subgroup fails
+/// authentication.
 pub fn public_key(text: &str) -> Result<VerifyingKey, ErrorTag> {
     let bytes: [u8; 32] = b64url_decode(text)?
         .try_into()
         .map_err(|_| ErrorTag::SchemaInvalid)?;
+    if !strict_point(&bytes) {
+        return Err(ErrorTag::AuthBadSignature);
+    }
     VerifyingKey::from_bytes(&bytes).map_err(|_| ErrorTag::AuthBadSignature)
+}
+
+/// Strict Ed25519 verification, as the module documentation describes.
+pub fn verify(key: &VerifyingKey, message: &[u8], sig: &Signature) -> Result<(), ErrorTag> {
+    let s_canonical: bool = Scalar::from_canonical_bytes(*sig.s_bytes())
+        .is_some()
+        .into();
+    if !strict_point(key.as_bytes()) || !strict_point(sig.r_bytes()) || !s_canonical {
+        return Err(ErrorTag::AuthBadSignature);
+    }
+    key.verify_strict(message, sig)
+        .map_err(|_| ErrorTag::AuthBadSignature)
+}
+
+/// Verifies raw bytes: a 32-byte public key and a 64-byte signature.
+pub fn verify_raw(key: &[u8; 32], message: &[u8], sig: &[u8; 64]) -> Result<(), ErrorTag> {
+    let key = VerifyingKey::from_bytes(key).map_err(|_| ErrorTag::AuthBadSignature)?;
+    verify(&key, message, &Signature::from_bytes(sig))
+}
+
+/// The canonical encoding of a curve point that is not of small order.
+fn strict_point(bytes: &[u8; 32]) -> bool {
+    let compressed = CompressedEdwardsY(*bytes);
+    compressed
+        .decompress()
+        .is_some_and(|point| point.compress() == compressed && !point.is_small_order())
 }
 
 fn signature(text: &str) -> Result<Signature, ErrorTag> {

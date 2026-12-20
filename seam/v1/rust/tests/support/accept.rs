@@ -156,6 +156,30 @@ pub fn cases() -> Vec<Case> {
             )),
             reject: None,
         },
+        Case {
+            name: "envelope-decision-page",
+            message: Target::Envelope,
+            description: "A gate for a page-initiated request, bound to the current driver's ticket.",
+            input: Input::json(&build::signed(
+                "provider",
+                PayloadType::Decision,
+                &build::page_decision(),
+            )),
+            context: Some(build::envelope_context("decision", build::page_held(), &[])),
+            reject: None,
+        },
+        Case {
+            name: "envelope-approval-page",
+            message: Target::Envelope,
+            description: "The person's approval of a page-initiated request; no adapter evidence.",
+            input: Input::json(&build::signed(
+                "provider",
+                PayloadType::Approval,
+                &build::page_approval(),
+            )),
+            context: Some(build::envelope_context("approval", build::page_held(), &[])),
+            reject: None,
+        },
         ok(
             "descriptor-action",
             Target::Descriptor,
@@ -185,11 +209,12 @@ pub fn cases() -> Vec<Case> {
         ok(
             "descriptor-page",
             Target::Descriptor,
-            "A page-initiated request.",
+            "A page-initiated request, carrying the ticket of the epoch's current driver.",
             json!({
                 "type": "page", "operation_id": "op-8", "identity": "work", "op": "request", "class": "submit",
                 "origin": "https://api.shop.example", "url": "https://api.shop.example/v1/cart",
-                "method": "POST", "initiator": build::ORIGIN, "epoch": build::EPOCH, "at_ms": NOW_MS,
+                "method": "POST", "initiator": build::ORIGIN, "epoch": build::EPOCH, "ticket": build::TICKET,
+                "at_ms": NOW_MS,
             }),
         ),
         ok(

@@ -200,6 +200,7 @@ export type Descriptor =
       method?: HttpMethod;
       initiator?: Origin;
       epoch: Uint53;
+      ticket: Ticket;
       at_ms: Uint53;
     }
   | {
@@ -219,7 +220,7 @@ export type Descriptor =
  */
 export type IdentityName = string;
 /**
- * A URL with credentials, query tokens and fragments stripped by the relay host; printable ASCII only.
+ * The sanitized URL a descriptor reports: scheme, lowercase host, optional port and path only. No userinfo, query or fragment, so credentials and tokens in them never reach policy; printable ASCII only.
  *
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "Url".

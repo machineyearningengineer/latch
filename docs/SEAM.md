@@ -171,13 +171,16 @@ Hub, the Hub is the provider and its key is the one pinned.
 - Relay sends a **descriptor** for everything that happens, in four
   variants, each attributed differently:
   - `action`: input the driver dispatches (click, key, type, fill, upload,
-    navigate). Carries op, Identity, origin, URL (tokens stripped), target
+    navigate). Carries op, Identity, origin, URL (scheme, host, port and
+    path only: no userinfo, query or fragment), target
     role and accessible name, field names (never values), consequence class,
     epoch, ticket and `operation_id`. Sent before dispatch.
   - `observe`: reads, screenshots, snapshots and status. No ticket;
     attributed to the connection.
   - `page`: requests and navigations the page makes by itself, seen through
-    Fetch. No ticket; attributed to the epoch's current driver.
+    Fetch. Attributed to the epoch's current driver and carries that
+    driver's ticket, so a decision or approval for it is void once the
+    driver changes.
   - `human`: what a person does in the viewer. Attributed to the person and
     never sent for agent policy.
   When a site adapter applies, an `action` adds **adapter evidence**:
@@ -406,7 +409,11 @@ own context string, so one made for another purpose never verifies: an
 envelope signs `latch-seam/v1/envelope\0`, its payload type, `\0` and the
 payload; the handshake proof signs `latch-seam/v1/handshake\0` and a
 length-prefixed transcript of generation, nonce, lease hash, channel
-binding and scope ([`seam/README.md`](../seam/README.md)).
+binding, scope and both capability lists, the one `hello` offered and the
+one `auth` asks for ([`seam/README.md`](../seam/README.md)). Verification
+is strict on both sides, whatever the platform library does: canonical key
+and R encodings outside the small-order subgroup, S below the group order,
+then the cofactorless equation; `fixtures/ed25519.json` pins each edge.
 
 **Generated code.** Types are generated with pinned generators, never
 written by hand: Rust with `typify` for latch and for Relay's Rust core,
@@ -448,8 +455,8 @@ fallback from latch to built-in mode. Supported window: the current and
 previous release of each tool. A capability is retired only when no
 release in that window needs it.
 
-**Relay's pin.** `cargo xtask seam export` copies the committed `seam/`
-tree, LF only, with a `SHA256SUMS` manifest of every file; the digest is
+**Relay's pin.** `cargo xtask seam export` copies the `seam/` tree of
+`HEAD` from its committed blobs, regular files only, LF only, with a `SHA256SUMS` manifest of every file; the digest is
 the SHA-256 of that manifest. Relay's `seam.lock` records the latch
 commit and digest, and Relay vendors the export. Relay's CI rebuilds the export from that
 commit, compares the bytes, regenerates the types and fails on any

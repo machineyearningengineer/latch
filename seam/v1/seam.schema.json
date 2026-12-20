@@ -325,7 +325,7 @@
           }
         },
         {
-          "description": "A request or navigation the page makes by itself. No ticket; attributed to the epoch's current driver.",
+          "description": "A request or navigation the page makes by itself. Attributed to the epoch's current driver and carries that driver's ticket, so a decision or approval for it is void once the driver changes.",
           "type": "object",
           "additionalProperties": false,
           "required": [
@@ -337,6 +337,7 @@
             "origin",
             "url",
             "epoch",
+            "ticket",
             "at_ms"
           ],
           "properties": {
@@ -369,6 +370,9 @@
             },
             "epoch": {
               "$ref": "#/$defs/Uint53"
+            },
+            "ticket": {
+              "$ref": "#/$defs/Ticket"
             },
             "at_ms": {
               "$ref": "#/$defs/Uint53"
@@ -979,8 +983,8 @@
     "Url": {
       "type": "string",
       "maxLength": 4096,
-      "pattern": "^(https?://[!-~]{1,4088}|about:blank)$",
-      "description": "A URL with credentials, query tokens and fragments stripped by the relay host; printable ASCII only."
+      "pattern": "^(https?://([a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?|\\[[0-9a-f:.]{2,45}\\])(:[0-9]{1,5})?(/[!\"$->@-~]*)?|about:blank)$",
+      "description": "The sanitized URL a descriptor reports: scheme, lowercase host, optional port and path only. No userinfo, query or fragment, so credentials and tokens in them never reach policy; printable ASCII only."
     },
     "Verdict": {
       "description": "The provider's answer for one operation.",

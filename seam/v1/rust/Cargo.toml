@@ -1,5 +1,5 @@
-# Self-contained on purpose (no workspace inheritance): Browser Relay vendors
-# this directory and builds it inside its own workspace.
+# Self-contained on purpose (no workspace inheritance), so the copy Browser
+# Relay vendors builds without latch's workspace.
 [package]
 name = "latch-seam"
 version = "1.0.0"
@@ -23,6 +23,7 @@ dbg_macro = "deny"
 
 [dependencies]
 base64 = "0.22"
+curve25519-dalek = { version = "4.1", default-features = false }
 ed25519-dalek = { version = "2.1", default-features = false, features = ["fast", "zeroize"] }
 json-serde = "1.1.1"
 jsonschema = { version = "=0.67.0", default-features = false, features = ["macros"] }

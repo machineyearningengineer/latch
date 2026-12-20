@@ -4,7 +4,7 @@
 use ed25519_dalek::Signer;
 use latch_seam::decode::b64url_encode;
 use latch_seam::sign::{Transcript, sign_envelope, sign_transcript};
-use latch_seam::types::{ChannelBinding, PayloadType, Scope};
+use latch_seam::types::{Capability, ChannelBinding, PayloadType, Scope};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -14,6 +14,8 @@ pub const ORIGIN: &str = "https://shop.example";
 pub const OPERATION: &str = "op-7";
 pub const EPOCH: u64 = 4;
 pub const TICKET: &str = "t-4-19";
+/// The capabilities every `hello` offers.
+pub const HELLO_CAPABILITIES: [&str; 2] = ["seam.core", "seam.money"];
 
 pub fn tool() -> Value {
     json!({ "name": "browser-relay", "version": "0.4.0" })
@@ -24,7 +26,7 @@ pub fn hello(binding: &str) -> Value {
         "type": "hello",
         "generation": "seam/v1",
         "tool": tool(),
-        "capabilities": ["seam.core", "seam.money"],
+        "capabilities": HELLO_CAPABILITIES,
         "nonce": b64url_encode(&bytes32("nonce")),
         "binding": binding,
     })
@@ -105,6 +107,10 @@ impl Auth {
 
     pub fn proof(&self) -> String {
         let binding: ChannelBinding = serde_json::from_value(json!(self.binding)).expect("binding");
+        let hello_capabilities: Vec<Capability> =
+            serde_json::from_value(json!(HELLO_CAPABILITIES)).expect("capabilities");
+        let auth_capabilities: Vec<Capability> =
+            serde_json::from_value(json!(self.capabilities)).expect("capabilities");
         let transcript = Transcript {
             generation: self.generation,
             nonce: &self.proof_nonce,
@@ -112,6 +118,8 @@ impl Auth {
             binding,
             binding_value: &self.proof_binding_value,
             scope: self.scope,
+            hello_capabilities: &hello_capabilities,
+            auth_capabilities: &auth_capabilities,
         };
         sign_transcript(&key(self.session), &transcript)
     }
@@ -233,7 +241,7 @@ pub fn action() -> Value {
         "op": "click",
         "class": "pay",
         "origin": ORIGIN,
-        "url": "https://shop.example/checkout?step=pay",
+        "url": "https://shop.example/checkout/pay",
         "target": { "role": "button", "name": "Place order" },
         "field_names": ["card-number", "email"],
         "epoch": EPOCH,
@@ -252,4 +260,42 @@ pub fn receipt(outcome: Value) -> Value {
         "approval_id": "apr-1",
         "at_ms": NOW_MS + 2_000,
     })
+}
+
+/// The page-initiated operation the relay host holds: attributed to the
+/// epoch's current driver, so it carries that driver's ticket.
+pub fn page_held() -> Value {
+    json!({
+        "operation_id": "op-8",
+        "origin": "https://api.shop.example",
+        "class": "submit",
+        "epoch": EPOCH,
+        "ticket": TICKET,
+        "request_id": "req-2",
+        "decision_id": "dec-2",
+    })
+}
+
+/// A gate decision for the page-initiated operation.
+pub fn page_decision() -> Value {
+    let mut d = decision(json!({ "type": "gate", "request_id": "req-2", "kind": "ask" }));
+    d["decision_id"] = json!("dec-2");
+    d["operation_id"] = json!("op-8");
+    d["origin"] = json!("https://api.shop.example");
+    d["class"] = json!("submit");
+    d
+}
+
+/// The person's approval of the page-initiated operation; no adapter read it.
+pub fn page_approval() -> Value {
+    let mut a = approval();
+    a["approval_id"] = json!("apr-2");
+    a["request_id"] = json!("req-2");
+    a["decision_id"] = json!("dec-2");
+    a["operation_id"] = json!("op-8");
+    a["origin"] = json!("https://api.shop.example");
+    if let Some(m) = a.as_object_mut() {
+        m.remove("evidence");
+    }
+    a
 }

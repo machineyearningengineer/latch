@@ -28,9 +28,14 @@ fn pretty(value: &Value) -> String {
 fn generated() -> BTreeMap<String, String> {
     let mut files = BTreeMap::new();
     files.insert("keys.json".to_string(), pretty(&support::keys_json()));
+    files.insert(
+        "ed25519.json".to_string(),
+        pretty(&support::ed25519::vectors()),
+    );
     let cases = support::accept::cases()
         .into_iter()
-        .chain(support::reject::cases());
+        .chain(support::reject::cases())
+        .chain(support::reject_more::cases());
     for case in cases {
         let previous = files.insert(case.file_name(), pretty(&case.to_json()));
         assert!(previous.is_none(), "duplicate fixture {}", case.name);
@@ -69,6 +74,25 @@ fn committed() -> BTreeMap<String, String> {
 fn fixtures() {
     committed_fixtures_match_the_builders();
     every_fixture_decodes_as_it_says();
+    ed25519_vectors_verify_as_they_say();
+}
+
+fn ed25519_vectors_verify_as_they_say() {
+    let text = fs::read_to_string(root().join("ed25519.json")).expect("ed25519.json");
+    let file: Value = serde_json::from_str(&text).expect("vectors");
+    let vectors = file["vectors"].as_array().expect("vectors");
+    assert!(!vectors.is_empty(), "no vectors");
+    let mut failures = Vec::new();
+    for v in vectors {
+        let hex = |k: &str| support::ed25519::unhex(v[k].as_str().expect(k));
+        let key: [u8; 32] = hex("key").try_into().expect("32-byte key");
+        let sig: [u8; 64] = hex("sig").try_into().expect("64-byte signature");
+        let got = latch_seam::sign::verify_raw(&key, &hex("msg"), &sig).is_ok();
+        if Some(got) != v["valid"].as_bool() {
+            failures.push(format!("{}: verified {got}", v["name"]));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 fn committed_fixtures_match_the_builders() {
@@ -118,7 +142,7 @@ fn every_fixture_decodes_as_it_says() {
     let mut failures = Vec::new();
     let mut count = 0;
     for (rel, text) in committed() {
-        if rel == "keys.json" {
+        if !rel.contains('/') {
             continue;
         }
         count += 1;
@@ -130,7 +154,7 @@ fn every_fixture_decodes_as_it_says() {
             (Err(tag), None) => {
                 expect["error"] == tag.to_string()
                     && expect["stage"] == Stage::of(*tag).name()
-                    && expect["state"] == support::state_after_reject(support::target(&fixture))
+                    && expect["state"] == support::disposition(&fixture)
             }
             _ => false,
         };

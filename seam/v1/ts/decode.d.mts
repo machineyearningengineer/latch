@@ -32,6 +32,7 @@ export function b64urlEncode(bytes: Uint8Array): string
 export function b64urlDecode(text: string): Buffer
 
 export function keyId(publicKey: Uint8Array): string
+export function ed25519Verify(publicKey: Uint8Array, data: Uint8Array, sig: Uint8Array): boolean
 export function envelopeSigningInput(payloadType: PayloadType, payload: Uint8Array): Buffer
 export function openEnvelope(envelope: Envelope, keys: Uint8Array[], want: PayloadType): Buffer
 export function openAs(envelope: Envelope, keys: Uint8Array[], want: PayloadType, message: Message): unknown
@@ -42,9 +43,18 @@ export function transcriptBytes(t: {
   binding: ChannelBinding
   bindingValue: Uint8Array
   scope: string
+  helloCapabilities: string[]
+  authCapabilities: string[]
 }): Buffer
 export function verifyAuth(
-  ctx: { providerKeys: Uint8Array[]; nonce: Uint8Array; binding: ChannelBinding; bindingValue: Uint8Array; nowMs: number },
+  ctx: {
+    providerKeys: Uint8Array[]
+    nonce: Uint8Array
+    binding: ChannelBinding
+    bindingValue: Uint8Array
+    helloCapabilities: Capability[]
+    nowMs: number
+  },
   auth: Extract<Handshake, { type: 'auth' }>,
 ): SessionLease
 

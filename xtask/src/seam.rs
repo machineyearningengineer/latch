@@ -5,7 +5,7 @@
 //!   `scripts/seam`, and the fixtures from their Rust builders;
 //! - `check`: fail if the generated TypeScript differs from what is
 //!   committed, then run the fixtures through both decoders;
-//! - `export --out DIR`: copy the committed `seam/` tree to DIR with a
+//! - `export --out DIR`: copy the `seam/` tree of `HEAD` to DIR with a
 //!   `SHA256SUMS` manifest, and print the manifest's SHA-256 (the digest
 //!   Relay's `seam.lock` records).
 
@@ -133,54 +133,46 @@ fn check_fixtures(root: &Path, locked: bool) -> Result<(), String> {
     run_cmd(root, "cargo", &args)
 }
 
-/// Installs the pinned generators from `scripts/seam/package-lock.json` if
-/// they are not installed yet.
+/// Installs the pinned generators from `scripts/seam/package-lock.json`
+/// unless the installed ones came from this exact lockfile.
 fn ensure_codegen(root: &Path) -> Result<(), String> {
-    if root.join(CODEGEN_DIR).join("node_modules").is_dir() {
+    let dir = root.join(CODEGEN_DIR);
+    let lock = fs::read(dir.join("package-lock.json"))
+        .map_err(|e| format!("read {CODEGEN_DIR}/package-lock.json: {e}"))?;
+    let want = hex(&Sha256::digest(&lock));
+    let stamp = dir.join("node_modules").join(".latch-seam-lock");
+    if fs::read_to_string(&stamp).is_ok_and(|have| have == want) {
         return Ok(());
     }
     run_cmd(
-        &root.join(CODEGEN_DIR),
+        &dir,
         "npm",
         &["ci", "--ignore-scripts", "--no-audit", "--no-fund"],
-    )
+    )?;
+    fs::write(&stamp, want).map_err(|e| format!("write {}: {e}", stamp.display()))
 }
 
-/// Copies every committed file under `seam/` to `out`, writes the
-/// `SHA256SUMS` manifest and returns its SHA-256 in hex.
+fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let out = Command::new("git")
+        .current_dir(root)
+        .args(args)
+        .output()
+        .map_err(|e| format!("git {}: {e}", args.join(" ")))?;
+    if out.status.success() {
+        Ok(out.stdout)
+    } else {
+        Err(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+/// Copies every file under `seam/` in `HEAD` to `out`, from the committed
+/// blobs rather than the working tree, writes the `SHA256SUMS` manifest and
+/// returns its SHA-256 in hex. Only regular files are exported.
 fn export(root: &Path, out: &Path) -> Result<String, String> {
-    let dirty = Command::new("git")
-        .current_dir(root)
-        .args([
-            "status",
-            "--porcelain",
-            "--untracked-files=all",
-            "--",
-            "seam",
-        ])
-        .output()
-        .map_err(|e| format!("git status: {e}"))?;
-    if !dirty.status.success() || !dirty.stdout.is_empty() {
-        return Err(
-            "seam/ has uncommitted changes; the export is made from committed files only"
-                .to_owned(),
-        );
-    }
-    let listed = Command::new("git")
-        .current_dir(root)
-        .args(["ls-files", "-z", "--", "seam"])
-        .output()
-        .map_err(|e| format!("git ls-files: {e}"))?;
-    if !listed.status.success() {
-        return Err("git ls-files failed".to_owned());
-    }
-    let mut paths: Vec<String> = listed
-        .stdout
-        .split(|b| *b == 0)
-        .filter(|p| !p.is_empty())
-        .map(|p| String::from_utf8(p.to_vec()).map_err(|e| format!("non-UTF-8 path: {e}")))
-        .collect::<Result<_, _>>()?;
-    paths.sort();
     if out.exists()
         && fs::read_dir(out)
             .map_err(|e| format!("read {}: {e}", out.display()))?
@@ -189,15 +181,40 @@ fn export(root: &Path, out: &Path) -> Result<String, String> {
     {
         return Err(format!("{} is not empty", out.display()));
     }
+    let listed = git(
+        root,
+        &["ls-tree", "-r", "-z", "--full-tree", "HEAD", "--", "seam"],
+    )?;
+    // Each entry: "<mode> <type> <object>\t<path>".
+    let mut entries: Vec<(String, String)> = Vec::new();
+    for entry in listed.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let entry =
+            String::from_utf8(entry.to_vec()).map_err(|e| format!("non-UTF-8 path: {e}"))?;
+        let (meta, path) = entry
+            .split_once('\t')
+            .ok_or_else(|| format!("unexpected ls-tree entry {entry}"))?;
+        let mut meta = meta.split(' ');
+        let (mode, object) = (meta.next().unwrap_or(""), meta.nth(1).unwrap_or(""));
+        if mode != "100644" && mode != "100755" {
+            return Err(format!(
+                "{path} has mode {mode}; the export holds regular files only"
+            ));
+        }
+        entries.push((path.to_owned(), object.to_owned()));
+    }
+    entries.sort();
+    if entries.is_empty() {
+        return Err("HEAD has no seam/ tree".to_owned());
+    }
     let mut manifest = String::new();
-    for path in &paths {
+    for (path, object) in &entries {
         let rel = path
             .strip_prefix("seam/")
             .ok_or_else(|| format!("unexpected path {path}"))?;
         if rel == MANIFEST {
             return Err(format!("seam/{MANIFEST} is reserved for the export"));
         }
-        let bytes = fs::read(root.join(path)).map_err(|e| format!("read {path}: {e}"))?;
+        let bytes = git(root, &["cat-file", "blob", object])?;
         if bytes.contains(&b'\r') {
             return Err(format!(
                 "{path} has a carriage return; the export is LF only"

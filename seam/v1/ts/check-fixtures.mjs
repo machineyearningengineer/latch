@@ -11,9 +11,13 @@ const dir = process.argv[2] ?? join(dirname(fileURLToPath(import.meta.url)), '..
 const keysJson = JSON.parse(readFileSync(join(dir, 'keys.json'), 'utf8'))
 const keys = Object.fromEntries(Object.entries(keysJson.keys).map(([label, k]) => [label, seam.b64urlDecode(k.public_key)]))
 
-/** What the receiver is left with after a reject, by message. */
-export const stateAfterReject = (message) =>
-  message === 'Handshake' ? 'connection_closed_no_operation' : message === 'Envelope' ? 'operation_refused' : 'message_refused'
+/**
+ * What the receiver is left with after a reject, from its situation: a
+ * handshake reject closes the connection; a reject for an operation it holds
+ * refuses that operation; anything else refuses the message alone.
+ */
+const disposition = (f) =>
+  f.message === 'Handshake' ? 'connection_closed_no_operation' : f.context?.held ? 'operation_refused' : 'message_refused'
 
 function inputBytes(f) {
   if (typeof f.input === 'string') return Buffer.from(f.input, 'utf8')
@@ -37,6 +41,7 @@ function run(f) {
         nonce: seam.b64urlDecode(hello.nonce),
         binding: hello.binding,
         bindingValue: seam.b64urlDecode(hello.binding_value),
+        helloCapabilities: hello.capabilities,
         nowMs: ctx.now_ms,
       },
       value,
@@ -72,10 +77,17 @@ for (const sub of ['accept', 'reject']) {
       : f.expect.error
     const ok = f.expect.accept
       ? got === 'accept'
-      : got === f.expect.error && seam.stageOf(got) === f.expect.stage && stateAfterReject(f.message) === f.expect.state
+      : got === f.expect.error && seam.stageOf(got) === f.expect.stage && disposition(f) === f.expect.state
     if (!ok) failures.push(`${sub}/${name}: got ${got}, expected ${want}`)
   }
 }
+const vectors = JSON.parse(readFileSync(join(dir, 'ed25519.json'), 'utf8')).vectors
+for (const v of vectors) {
+  const hex = (text) => Buffer.from(text, 'hex')
+  const got = seam.ed25519Verify(hex(v.key), hex(v.msg), hex(v.sig))
+  if (got !== v.valid) failures.push(`ed25519.json ${v.name}: verified ${got}`)
+}
+if (vectors.length === 0) failures.push('ed25519.json: no vectors')
 if (failures.length > 0) {
   console.error(failures.join('\n'))
   process.exit(1)
@@ -84,4 +96,4 @@ if (count === 0) {
   console.error('no fixtures found')
   process.exit(1)
 }
-console.log(`seam fixtures: ${count} passed`)
+console.log(`seam fixtures: ${count} passed; ed25519 vectors: ${vectors.length} passed`)
