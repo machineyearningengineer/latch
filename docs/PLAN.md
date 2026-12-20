@@ -1,9 +1,10 @@
 # Latch plan (draft)
 
-Status: draft v5, 2026-12-20. v4 added Owen's power and control decisions
-(D6-D9 in SEAM.md); v5 folds in Astra's xhigh review of v4. Companion files:
-[SEAM.md](SEAM.md) for everything shared with Browser Relay, and Browser
-Relay's `docs/PLAN.md`.
+Status: draft v6, 2026-12-20. v4 added Owen's power and control decisions
+(D6-D9 in SEAM.md); v5 folded in Astra's xhigh review of v4; v6 folds in
+Astra's review of plan readiness. Companion files: [SEAM.md](SEAM.md) for
+everything shared with Browser Relay, [LANES.md](LANES.md) for who builds
+what and in what order, and Browser Relay's `docs/PLAN.md`.
 
 ## What latch is
 
@@ -60,16 +61,17 @@ browser, which reaches the many sites that have no API.
   lease signed by the router's own key (`pipe/mcp/call.rs:71-95`). Its events
   are `events/list` and `events/poll` (`mcp_serve.rs:195-228`); Job Harness
   needs a live event stream. L3 fixes both.
-- README compares latch with Cloudflare `federated_credentials`
-  (uncommitted, on branch `fix/sdk-release-tarball`; README matches `main`).
-  Its "Exact decimal caps" row now says caps are enforced on estimates and
-  settled on actual cost, matching `docs/HUB.md`.
+- The README comparison with Cloudflare `federated_credentials` is in #36.
+- Daemon IPC opens one connection per request with a fixed total deadline
+  (`daemon/ipc.rs:16-18, 263-283`); the HTTP MCP pipe keeps sessions under a
+  default client key and has retry paths (`pipe/mcp/http.rs:149-251`). L3
+  covers both.
 
 ## Workstreams
 
-Lanes match SEAM.md: A can start now; D, E and F wait for the seam contract.
+Lanes, order and file ownership: [LANES.md](LANES.md).
 
-### L1. OIDC upstream (lane A, start now)
+### L1. OIDC upstream (lane A)
 
 Remove stored cloud keys. Latch holds an identity and exchanges it for
 short-lived credentials, the same idea as Cloudflare's binding, for any
@@ -82,16 +84,20 @@ machine.
    name (AWS `RoleSessionName`), so cloud audit logs show which lease acted.
    `aud` per provider.
 2. Issuer discovery: serve `/.well-known/openid-configuration` and a JWKS over
-   public HTTPS (AWS requires both). The Hub serves them; a laptop-only latch
-   publishes static files (for example on GitHub Pages or an R2 bucket). The
-   signing key stays in the Keychain or Hub. It is a new ES256 (P-256) key,
+   public HTTPS (AWS requires both). Both a laptop-only latch and a Hub
+   publish them as static files to a public host (for example GitHub Pages
+   or an R2 bucket); the Hub's private endpoint (self-signed, port 8443)
+   does not meet AWS's issuer requirements, so discovery is never served
+   from it. The signing key stays in the Keychain or Hub. It is a new ES256 (P-256) key,
    separate from the Hub's Ed25519 keys: AWS accepts RS256-512 and ES256-512
    OIDC signatures, not EdDSA. Where it lives: the Secure Enclave on a Mac
    that has one (P-256 is the only curve it supports, and the key can never
    be extracted), the Keychain otherwise, and a software key on a Linux
    Hub. Lane A first proves an ad-hoc-signed latch can create and use an
-   Enclave key without an Apple Developer account (D3); if it cannot, the
-   Keychain is the Mac default. The JWKS can also publish an RS256 key if a
+   Enclave key without an Apple Developer account (D3), and that it signs
+   unattended, with no Touch ID prompt: a separate key from the approval
+   key in `presence/enclave.swift:14-21`, which requires user presence. If
+   it cannot, the Keychain is the Mac default. The JWKS can also publish an RS256 key if a
    future provider needs one.
 3. Key rotation: publish the next key before using it, keep the old key
    until every token it signed has expired, and test a rotation with a mock
@@ -107,31 +113,49 @@ machine.
 6. Destination limits: each OIDC route lists the services, regions and hosts
    it may reach. Latch strips any credentials the caller sent before signing,
    as Cloudflare does.
-7. Revoke: latch stops forwarding at once and refuses new exchanges. The AWS
+7. Request shape: lane A's first PR adds one authorized-request type in the
+   kernel (method, raw path, ordered query, host, allowed headers) that both
+   authorization and signing use, and E2 builds L9 on it. AWS routes keep
+   the raw path: `canonical.rs:146-153` rejects `//` and strips a trailing
+   slash, which can change which S3 object a path names. Policy matches
+   path segments without collapsing them, and a path the kernel cannot
+   represent unchanged is denied, never rewritten. SigV4 signs the final
+   request through a hook in `hub/proxy.rs` after the request is built
+   (today Hub custody resolves to one header first, 480-529).
+8. Where routes live: OIDC routes work on a laptop-only latch as well as on
+   a Hub. Existing GCP OIDC configuration migrates to the new form with a
+   test. Precedence when a route has several credential sources: OIDC, then
+   stored secret, never both. A grant name used in `sub` is never reused
+   after deletion; a tombstone keeps it reserved.
+9. Revoke: latch stops forwarding at once and refuses new exchanges. The AWS
    session itself lives at least 15 minutes, but only latch holds it. AWS's
    "revoke active sessions" kills **every** older session on the role, so it
    is a separate emergency command (`latch oidc revoke-role-sessions`) that
    says so and asks first, never part of an ordinary revoke.
-8. `latch oidc trust aws --role …` prints the trust policy, pinning `iss`,
+10. `latch oidc trust aws --role …` prints the trust policy, pinning `iss`,
    `aud` and `sub`. It never edits IAM by itself. Prerequisites the person
    does once: a public HTTPS place for the issuer files, and creating the IAM
    identity provider and role.
-9. No raw-token export. Unlike Cloudflare's `oidc_tokens`, latch never hands an
+11. No raw-token export. Unlike Cloudflare's `oidc_tokens`, latch never hands an
    OIDC token to code.
 
-Done when: an agent under `latch run` reads an S3 object with no AWS key
-stored anywhere; revoke stops it at once; tests cover a mock STS and mock S3,
-SigV4 signing, key rotation and revoke racing an exchange; one manual
-authorized real-AWS smoke test is recorded.
+Engineering done: tests cover a mock STS (AWS's XML responses) and mock
+S3, SigV4 signing, raw S3 paths, key rotation, revoke racing an exchange and
+a local HTTPS issuer; an agent under `latch run` reads a mock S3 object with
+no AWS key stored anywhere, and revoke stops it at once. Live check (Owen,
+LANES.md): host the issuer, create the IAM provider and role, run the
+recorded real-AWS smoke test.
 
-### L2. Custody provider for Relay (lane D/F)
+### L2. Custody provider for Relay (lane D1; sync policy F2)
 
-Implements SEAM.md C1, C2, C5: lease identity with proof of possession on
-Relay's socket, policy and revoke for login jars and generated passwords per
-Identity. Jars stay on the relay host (decision D2); the Hub never exports
-secrets.
+Implements SEAM.md C1, C2, C5 and the latch side of the Action lifecycle:
+the provider channel, session leases for both topologies, signed decisions,
+revoke push with heartbeat and revocation-log sync, dispatch-intent acks,
+receipt intake with de-duplication and `receipt/query`. Policy and revoke
+for login jars and generated passwords per Identity (F2). Jars stay on the
+relay host (decision D2); the Hub never exports secrets.
 
-### L3. Agent sessions and safe MCP passthrough (lane E, first)
+### L3. Agent sessions and safe MCP passthrough (lane E1)
 
 Prerequisite for putting latch in front of Relay or any stateful MCP server.
 - Session principal (SEAM C0): each `latch mcp serve` session gets its own
@@ -146,23 +170,35 @@ Prerequisite for putting latch in front of Relay or any stateful MCP server.
   while a person is acting, and support cancellation.
 - Forward Relay's event stream concurrently, with cursor recovery after a
   reconnect, using the methods Job Harness reads (`events/stream`).
-- Forward caller metadata (Job Harness ACP correlation tags) unchanged. Tags
-  correlate; they never grant authority.
-- Integration test: drop the reply after the upstream acts; assert no second
-  call and an `unknown` result.
+- Forward caller metadata: only the allowlisted `org.job-harness/*` keys
+  defined in `seam/v1/` (SEAM C6), bounded in size. Tags correlate; they
+  never grant authority.
+- Fronted topology (SEAM C1): when latch starts Relay's adapter, it hands
+  the adapter a provider channel on an inherited file descriptor, never
+  argv or env.
+- The other paths that can lose or repeat a call: `mcp_serve.rs:88-99,
+  180-194` serializes input and drops notifications without IDs;
+  `daemon/ipc.rs` opens a connection per request with a fixed deadline;
+  `pipe/mcp/http.rs` keys sessions by a default client and retries. Each
+  gets per-session state, no fixed deadline on a call that may wait for a
+  person, and no retry after a call may have acted.
+- Tests: two simultaneous sessions never share state; with and without the
+  daemon; a long approval; cancellation; event cursor truncation and
+  recovery; a process restart; drop the reply after the upstream acts and
+  assert no second call and an `unknown` result.
 
-### L4. Browser action policy (lane E)
+### L4. Browser action policy (lane E2)
 
 Implements SEAM.md C3.
 - One route per Identity (for example `browser-mac-chrome`); route keys allow
-  only `[A-Za-z0-9_-]` (`canonical.rs:214`). The origin is a policy field, not
-  part of the route key.
-- Defaults by consequence: `read` and `navigate` within an already granted
-  site are silent; first `submit` or a new site asks once and becomes a
-  standing grant; `login` restoring a known session is routine; `pay`,
-  `send`, `delete` ask every time; `unknown` becomes a human step.
+  only `[A-Za-z0-9_-]` and forbid `__` (`canonical.rs:214-235`). Relay
+  rejects `__` in Identity names (lane B1), so `browser-<name>` never
+  collides. The origin is a policy field, not part of the route key.
+- Defaults by consequence: SEAM C3's policy matrix, the same table Relay's
+  built-in provider uses. S2 publishes it as test vectors both sides run.
 - Anything uncertain is `unknown`: typing that could auto-submit, a navigation
-  to a URL that acts, a Luau script, uploads, redirects across origins.
+  to a URL that acts, uploads, redirects across origins. A Luau script is
+  not a decision of its own; each operation inside it is authorized.
 - Gate approvals are single-use and signed. They bind epoch, ticket, expiry
   and, through site adapters, operation, account, amount and destination.
   Relay revalidates right before dispatch.
@@ -176,10 +212,10 @@ Implements SEAM.md C3.
   gates, denies, hides and caps, and still records receipts. It never
   relaxes latch's invariants (zero-secret spokes, the Hub never exports a
   secret, N=1 OAuth, grants never in env or argv, authority and budget
-  intersection in `hop.rs`) or the two safety rules. Raising a level needs a
-  person's approval, never an agent's request.
+  intersection in `hop.rs`) or the safety rules in SEAM C3. Raising a level
+  needs a person's approval, never an agent's request.
 
-### L5. One approval inbox
+### L5. One approval inbox (lane N)
 
 Implements SEAM.md C4. Today a Hub passkey approval needs a fresh private link
 per request, and Touch ID enrollment needs the Xcode Command Line Tools.
@@ -191,7 +227,7 @@ opens live sign-in. A passkey sign-in by an agent passkey (Relay R10) is an
 inbox item naming agent, Identity, origin and action; approving it allows
 exactly one assertion.
 
-### L6. Setup: nothing to configure
+### L6. Setup: nothing to configure (lane U)
 
 - `latch up` detects Browser Relay and offers one MCP entry that includes the
   browser. Running it twice changes nothing.
@@ -206,12 +242,13 @@ exactly one assertion.
   from the service manager's credential store, or held by the Hub.
 - Lost-device recovery: revoke the device from any other paired device, or
   with a recovery code shown at first pairing.
-- Fresh-VM CI jobs, one each for latch alone, Relay alone, and both together.
-  Each fails if a human decision is added beyond: paste one line, pair a
-  phone, sign in once, approve the first risky step. (Playbook lesson L002: a
-  promise counts only when a check runs it.)
+- Fresh-VM CI jobs for latch alone and both together (Relay alone is lane
+  B2). Each fails if a human decision is added beyond: paste one line, pair
+  a phone, sign in once, approve the first risky step. CI uses a software
+  authenticator and a mock push service; the real phone is a live check.
+  (Playbook lesson L002: a promise counts only when a check runs it.)
 
-### L7. Assurance
+### L7. Assurance (lane M)
 
 Why Quint over TLA+: the same temporal logic and the same checkers (TLC and
 Apalache), plus Quint Connect, which drives the real Rust code from model
@@ -222,10 +259,13 @@ spec-to-spec refinement (one spec implementing another) and machine-checked
 proofs (TLAPS); we need neither yet, and Lean through Veil covers proofs if
 ever needed.
 
-- Quint models P1, P2, P3 (definitions in SEAM.md), with these corrections:
+- Quint models P1, P2, P3 (definitions in SEAM.md), each with the five
+  requirements in SEAM's Formal models section, written before D1 so they
+  can govern it, with these corrections:
   - P1: define when revoke takes effect; bytes already sent cannot be
-    recalled; the time bound holds only under stated scheduling and network
-    assumptions; include refusing token exchange after revoke.
+    recalled; the time bound holds only while the provider channel is up,
+    with SEAM C5's heartbeat bound under a partition; include refusing token
+    exchange after revoke.
   - P2: a lost ACK after the destination activates makes custody ambiguous.
     Model fencing, durable transfer IDs, recovery and provider-side rotation.
     Separate recoverable possession from active refresh authority.
@@ -245,7 +285,7 @@ ever needed.
 
 ### L8. Docs
 
-- Commit the README comparison on its own branch.
+- Each lane updates the docs its change makes stale (LANES.md rule).
 - Keep the "what latch is" sentence identical across README, site and
   AGENT-SETUP.
 - Once the pattern above is proven, add an assurance-ladder template to
@@ -253,7 +293,7 @@ ever needed.
   on parsers, mutants, Kani or Verus for the laws, Quint models with Connect
   for protocols, nightly CI, and a fresh-VM first-run test.
 
-### L9. Tool surfaces per job (lane E)
+### L9. Tool surfaces per job (lane E2)
 
 Port's "virtual MCP" pattern (one endpoint per job, exposing only its tools)
 is mostly here: `--profile`, `[scopes]` and `--servers` pick the endpoint,
@@ -274,33 +314,17 @@ lacks. Two gaps:
   `Hide` decision, which denies dispatch; both are tested. For HTTP routes,
   query parameters are part of what rules check and what approval digests
   bind. Today `hub/proxy.rs` authorizes the path alone (226-233) and appends
-  the query afterwards (490-493).
+  the query afterwards (490-493); E2 moves both to lane A's authorized-request
+  type.
 
 Done when a `cve-patching` profile exposes only read tools plus `open_pr`,
 cannot reach `merge_pull_request`, and a call with a forbidden argument value
 is denied with a test.
 
-## Order
+## Order and lanes
 
-1. L1 OIDC upstream now (lane A), in parallel with Relay's lanes B and C.
-2. SEAM.md v1 agreed with schemas and fixtures, then L3 before anything puts
-   latch in front of Relay.
-3. L2, L4, L5, L9.
-4. L6 fresh-VM tests as each piece lands.
-5. L7 throughout; P1 to P3 after the seam lands.
-
-## Lane A brief (for a parallel thread)
-
-Repository: latch, worktree from `origin/main`. Read AGENTS.md invariants,
-`hub/custody_ext.rs`, `hub/state.rs`, `hub/oidc.rs`, this file and SEAM.md.
-Own L1 only: issuer discovery, key rotation, STS exchange, SigV4 forwarding,
-per-lease cache, revoke refusing exchange, `latch oidc trust aws`. Migrate
-the existing exchange path rather than adding a second. Tests: mock STS and
-S3, rotation, revoke racing exchange; STS fixtures in AWS's XML response
-format; a new ES256 signing key, not the Hub's Ed25519 keys, in the
-Secure Enclave if the spike in L1 step 2 passes. Do not touch
-MCP, Relay or SEAM.md.
-Real AWS only with Owen's authorization. Done-when as in L1.
+[LANES.md](LANES.md) is the only order: lanes A, E1, E2, M, N, D1, F2 and U
+here; S1-S3 own the contract. Lane A's brief is its row there plus L1.
 
 ## Not doing
 
