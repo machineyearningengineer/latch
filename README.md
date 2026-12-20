@@ -45,6 +45,13 @@ latch run --budget 2.50 --route openai -- pnpm dev
 latch mcp serve --servers github,linear --compact
 ```
 
+For [MCP Skills](https://skills.extensions.modelcontextprotocol.io/), put a standalone
+`SKILL.md` in `~/.latch/skills/<name>/`. This publishes it to **all local stdio clients**.
+Only single-file directories with matching names are supported. Keep private files
+outside this directory. For route-specific instructions use a TOML skill with
+`required_routes` and `required_tools`. Its ID is the skill name. Visibility is
+checked on each list, lookup and read. Loading instructions grants no tool access.
+
 For [Nanocode](./docs/NANOCODE.md), run `latch mcp nanocode --servers github,linear` to generate a compact MCP entry. Use `latch spend --tree` locally or `latch hub spend --tree` on the Hub to inspect [agent budgets and outstanding charges](./docs/HUB.md#spend-and-recovery).
 
 Scope repos and worktrees with zero committed files using `[scopes]` or `--profile` in `~/.latch/config.toml` (no `latch trust` required):

@@ -487,3 +487,91 @@ fn mcp_serve_2026_07_28_tasks_wait_for_the_operator_across_a_daemon_restart() {
     );
     serve.close();
 }
+
+#[test]
+fn skills_round_trip_only_visible_entrypoints() {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    let env = Env::new();
+    let root = env.state.join("skills");
+    let dir = root.join("example");
+    std::fs::create_dir_all(&dir).unwrap();
+    let text = "---\nname: example\ndescription: >-\n  Use for examples: café.\n---\n# Example\n";
+    std::fs::write(dir.join("SKILL.md"), text).unwrap();
+    std::fs::write(
+        root.join("legacy.toml"),
+        r#"id="reader"
+name="Book Reader"
+description="Read: a book"
+required_routes=[]
+required_tools=[]
+instructions="Read a book.""#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("hidden.toml"),
+        r#"id="hidden"
+name="Hidden"
+description="Hidden skill"
+required_routes=["absent"]
+required_tools=[]
+instructions="Unavailable""#,
+    )
+    .unwrap();
+    let mut serve = Serve::spawn(&env, "");
+    let discover = serve.modern("server/discover", json!({}));
+    assert!(discover["result"]["capabilities"]["resources"].is_object());
+    let resources = serve.modern("resources/list", json!({}));
+    assert_eq!(
+        resources["result"]["resources"].as_array().unwrap().len(),
+        2
+    );
+    let listed = serve.modern("skills/list", json!({}));
+    let entries = listed["result"]["skills"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    for entry in entries {
+        let uri = &entry["uri"];
+        let get = serve.modern("skills/get", json!({"uri":uri}));
+        assert_eq!(&get["result"]["skill"], entry);
+        let read = serve.modern("resources/read", json!({"uri":uri}));
+        let body = read["result"]["contents"][0]["text"].as_str().unwrap();
+        let resource = &entry["resources"][0];
+        assert_eq!(&resource["uri"], uri);
+        assert_eq!(resource["size"], body.len());
+        assert_eq!(
+            resource["digest"],
+            format!("sha256:{:x}", Sha256::digest(body))
+        );
+        if entry["frontmatter"]["name"] == "example" {
+            assert_eq!(body, text);
+            assert_eq!(
+                entry["frontmatter"]["description"],
+                "Use for examples: café."
+            );
+        } else {
+            assert_eq!(entry["frontmatter"]["name"], "reader");
+            assert!(body.ends_with("Read a book."));
+        }
+    }
+    // Missing, malformed, multi-file and symlinked entries are never disclosed.
+    std::fs::write(dir.join("private.txt"), "private").unwrap();
+    let wrong = root.join("wrong");
+    std::fs::create_dir_all(&wrong).unwrap();
+    std::fs::write(wrong.join("SKILL.md"), text).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join("legacy.toml"), root.join("copy.toml")).unwrap();
+    let listed = serve.modern("skills/list", json!({}));
+    assert_eq!(listed["result"]["skills"].as_array().unwrap().len(), 1);
+    for method in ["skills/get", "resources/read"] {
+        for uri in [
+            "skill://example/SKILL.md",
+            "skill://hidden/SKILL.md",
+            "skill://example/../config.toml",
+        ] {
+            assert_eq!(
+                serve.modern(method, json!({"uri":uri}))["error"]["code"],
+                -32602
+            );
+        }
+    }
+}
