@@ -1,7 +1,7 @@
 # Latch plan (draft)
 
-Status: draft v4, 2026-12-20, after Astra's xhigh review and a blind review; v4 adds
-Owen's power and control decisions (D6-D9 in SEAM.md). Companion files:
+Status: draft v5, 2026-12-20. v4 added Owen's power and control decisions
+(D6-D9 in SEAM.md); v5 folds in Astra's xhigh review of v4. Companion files:
 [SEAM.md](SEAM.md) for everything shared with Browser Relay, and Browser
 Relay's `docs/PLAN.md`.
 
@@ -84,7 +84,9 @@ machine.
 2. Issuer discovery: serve `/.well-known/openid-configuration` and a JWKS over
    public HTTPS (AWS requires both). The Hub serves them; a laptop-only latch
    publishes static files (for example on GitHub Pages or an R2 bucket). The
-   signing key stays in the Keychain or Hub.
+   signing key stays in the Keychain or Hub. It is a new ES256 (P-256) key,
+   separate from the Hub's Ed25519 keys: AWS accepts RS256-512 and ES256-512
+   OIDC signatures, not EdDSA.
 3. Key rotation: publish the next key before using it, keep the old key
    until every token it signed has expired, and test a rotation with a mock
    provider.
@@ -163,10 +165,13 @@ Implements SEAM.md C3.
 - Site adapters start with the few sites where money moves. Without one, a
   consequential step is a human step, not a guaranteed approval.
 - Three policy levels (SEAM C3, D7): `strict`, `default` and `trusted`.
-  `trusted` turns every gate, deny, hide and cap off for the routes and
-  Identities it names, and still records receipts. The two safety rules
-  (never replay a lost reply; one driver per epoch) cannot be turned off.
-  Raising a level needs a person's approval, never an agent's request.
+  `trusted` is a scoped, expiring relaxation a person approves for named
+  routes and Identities, inside that person's own authority: it can turn off
+  gates, denies, hides and caps, and still records receipts. It never
+  relaxes latch's invariants (zero-secret spokes, the Hub never exports a
+  secret, N=1 OAuth, grants never in env or argv, authority and budget
+  intersection in `hop.rs`) or the two safety rules. Raising a level needs a
+  person's approval, never an agent's request.
 
 ### L5. One approval inbox
 
@@ -205,7 +210,8 @@ exactly one assertion.
 Why Quint over TLA+: the same temporal logic and the same checkers (TLC and
 Apalache), plus Quint Connect, which drives the real Rust code from model
 traces. Closer to the source of truth means "checked against the code that
-runs", and Connect does that; TLA+ has no equivalent. TLA+ is stronger at
+runs", and Connect does that natively; TLA+ needs extra tools such as
+Modelator for the same, which are less maintained. TLA+ is stronger at
 spec-to-spec refinement (one spec implementing another) and machine-checked
 proofs (TLAPS); we need neither yet, and Lean through Veil covers proofs if
 ever needed.
@@ -256,6 +262,13 @@ lacks. Two gaps:
 - **Virtual tools**: a profile can expose a tool under a new name with
   hidden fixed arguments and its own description. The underlying tool stays
   hidden. Receipts record both names.
+- Order of checks: expand the virtual tool to the real tool and arguments
+  first, then authorize. A caller that supplies a fixed argument is denied,
+  not merged. Leaving a tool out of a profile's catalog is not the kernel's
+  `Hide` decision, which denies dispatch; both are tested. For HTTP routes,
+  query parameters are part of what rules check and what approval digests
+  bind. Today `hub/proxy.rs` authorizes the path alone (226-233) and appends
+  the query afterwards (490-493).
 
 Done when a `cve-patching` profile exposes only read tools plus `open_pr`,
 cannot reach `merge_pull_request`, and a call with a forbidden argument value
@@ -277,7 +290,9 @@ Repository: latch, worktree from `origin/main`. Read AGENTS.md invariants,
 Own L1 only: issuer discovery, key rotation, STS exchange, SigV4 forwarding,
 per-lease cache, revoke refusing exchange, `latch oidc trust aws`. Migrate
 the existing exchange path rather than adding a second. Tests: mock STS and
-S3, rotation, revoke racing exchange. Do not touch MCP, Relay or SEAM.md.
+S3, rotation, revoke racing exchange; STS fixtures in AWS's XML response
+format; a new ES256 signing key, not the Hub's Ed25519 keys. Do not touch
+MCP, Relay or SEAM.md.
 Real AWS only with Owen's authorization. Done-when as in L1.
 
 ## Not doing

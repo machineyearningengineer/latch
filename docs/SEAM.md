@@ -1,7 +1,7 @@
-# Latch and Browser Relay seam (draft v4)
+# Latch and Browser Relay seam (draft v5)
 
-Status: draft v4, 2026-12-20, after Astra's xhigh review and a blind review; v4 adds
-decisions D6-D9. Owner: the latch
+Status: draft v5, 2026-12-20. v4 added decisions D6-D9; v5 folds in Astra's
+xhigh review of v4 (D1, D6, D7 and D8 reworded; passkeys rewritten). Owner: the latch
 repository. One named seam editor (the seam thread) edits this file; lane
 threads propose changes to it and never edit it directly.
 
@@ -93,6 +93,14 @@ Every request names one authenticated agent session, alone or together.
 - Every recipient of a jar is a credential custodian: dedicated profile,
   isolated browser process under its own OS user where possible,
   authenticated pairing, narrow extension permissions.
+- Cookie scope is domain, path and partition, not just origin. Opaque cookies
+  can hold rotating refresh credentials, so sites known to do that need a
+  recipe that names which cookies may move. Rollback restores bytes, not a
+  session the site has already invalidated.
+- Third-party browsers (Relay R6) are an exception to D1's recipients and
+  need their own grant: a person approves provider, site and Identity
+  together, sees the provider's retention terms, and gets a deletion step.
+  Off by default.
 
 ### C3. Authorizing browser actions
 
@@ -102,7 +110,11 @@ Every request names one authenticated agent session, alone or together.
 - Policy also covers what the page does by itself: relay intercepts
   navigations and requests through CDP's Fetch domain, so a JavaScript-
   triggered POST to a new origin is checked like a click. Today relay
-  enforces at the input layer only (`pipe.ts:142-169`).
+  enforces at the input layer only (`pipe.ts:142-169`). Fetch does not see
+  everything: service and shared workers, new targets before they are
+  attached, and WebSocket frames need their own handling (auto-attach every
+  target; WebSockets limited by origin), and the docs list what stays
+  uncovered.
 - Before dispatch, relay sends an **action descriptor**: op, Identity, origin,
   URL (tokens stripped), target role and accessible name, field names (never
   values), consequence class, epoch and ticket. When a site adapter applies,
@@ -129,13 +141,24 @@ Every request names one authenticated agent session, alone or together.
   irreversible actions.
 - **Policy levels** (D7), the same names and meaning in both tools:
   `strict` (every guard on, sync and solver locked off), `default` (the
-  consequence defaults above) and `trusted` (gates, denies, hides, caps,
-  copy and navigation guards off for the routes and Identities named).
-  Receipts are kept at every level. Two safety rules hold at every level:
-  a lost reply is never replayed, and only one driver holds an epoch. Only a
-  person raises a level; an agent's request to do so is refused.
+  consequence defaults above) and `trusted`.
+  `trusted` is a relaxation a person approves for named routes or
+  Identities, with an expiry, inside the authority that person already
+  holds. It can turn off gates, denies, hides, caps, navigation limits and
+  inspect-only handback. Password powers are separate switches, each
+  approved on its own: type passwords (on at every level today), copy out
+  of password fields, and reveal a password Relay stores for that Identity.
+  Revealing a password puts it in the agent's transcript, where it cannot be
+  recalled; the approval says so. Forwarding, sync and the CAPTCHA solver
+  keep their own switches and are not implied by `trusted`.
+  Never relaxed at any level: authentication and revoke, a lost reply is
+  never replayed, one driver per epoch with ticket checks, receipts, and
+  latch's invariants (zero-secret spokes, the Hub never exports a secret,
+  N=1 OAuth, grants never in env or argv, an agent's authority and budget
+  never exceed its caller's). Only a person raises a level; an agent's
+  request to do so is refused.
 - Argument rules (latch PLAN L9) apply to browser tools too: for example
-  `browser_navigate.url` limited to listed origins.
+  `browser_goto.url` limited to listed origins.
 - Without a site adapter, generic clicks and keys cannot prove what they buy.
   Those steps are human steps ("you do this"), never guaranteed transaction
   approval.
@@ -217,18 +240,36 @@ make claims.
 
 ## Passkeys and WebAuthn
 
-Shipped: sites that accept an approval or sign-in on the person's own device
-(handoff), and Chrome running on the same machine as the authenticator.
-Planned (Relay R10, D6):
-- An **agent passkey** per Identity and site, created by Relay and added to
+The person chooses where each passkey lives; the plans make the custody of
+each choice explicit (Relay R10).
+- **Defaults (shipped):** A, Chrome on the machine with the authenticator,
+  and B, the site's own approval on the person's device.
+- **Platform and hardware keys** (iCloud Keychain, Google Password Manager,
+  Windows Hello, security keys) never leave the person's devices. Reach them
+  through A or forwarding.
+- **A password manager in the Identity's profile** (Bitwarden, 1Password):
+  installed and unlocked by the person in that profile, scoped to a vault
+  for that Identity. The vault signs; no key is exported. Relay profiles
+  start with no extensions (`HANDOFF.md:83`), so this is a deliberate step.
+- **Agent passkey (experimental, opt-in):** a separate passkey per Identity
+  and site, created by Relay through CDP's virtual authenticator and added to
   the person's account once. Its private key is custody like a password
-  (C2): encrypted on the relay host, never sent to the agent or the Hub, and
-  loaded into the browser only for one approved assertion. The approval is
-  a C4 inbox item naming agent, Identity, origin and action, so the approver
-  always sees who asked.
+  (C2): encrypted on the relay host, never sent to the agent, the Hub or a
+  third-party browser. Each use is a C4 inbox item naming agent, Identity,
+  origin and action. Receipts record only an opaque credential reference,
+  RP ID, approval ID and outcome: CDP's `credentialAsserted` event carries
+  the private key, so raw CDP traffic never reaches receipts, diagnostics or
+  recordings. It stays opt-in until tests show one approval allows exactly
+  one assertion (below).
+- **Export** (Bitwarden JSON or CLI, FIDO CXF files) discloses the private
+  key. It is a one-off migration a person runs, never a routine signing path.
 - **Forwarding** to the person's own Chrome through `webAuthenticationProxy`
-  and `remoteDesktopClientOverride`, only where enterprise policy allows the
-  viewer's origin, after a spike, and only at the `trusted` level.
+  and `remoteDesktopClientOverride`: a separate spike, its own switch.
+Approval for any agent assertion binds the challenge, RP ID, origin,
+account, agent, epoch and expiry. Ceremonies are serialized and the
+signature counter persisted. Tests cover concurrent requests, cancellation,
+a crash mid-ceremony and revoke. CDP has no single-assertion primitive, so
+this is proved by test, and P5 models it.
 We do not fork Chromium for WebAuthn, as Executor Browse does.
 
 ## Decisions (Owen, 2026-12-20)
@@ -243,6 +284,8 @@ We do not fork Chromium for WebAuthn, as Executor Browse does.
   stored jars and offers to delete them. A strict install can lock it off so
   a later prompt or config change cannot turn it on.
   `browser-relay doctor` and `browser_status` show the setting.
+  v5: loading a jar into a third-party browser (Relay R6) is an explicit
+  exception, granted per provider, site and Identity (C2), off by default.
 - **D2. Where synced logins live: on the relay host, never in the Hub.**
   latch's rule that the Hub never exports secrets stays intact. The extension
   encrypts each jar to that Identity's relay host key. The jar is stored
@@ -263,11 +306,18 @@ We do not fork Chromium for WebAuthn, as Executor Browse does.
 - **D5. Chrome Web Store: yes.** Pay the one-off $5 developer registration
   when lane F ships the extension, so nobody loads it in developer mode.
 - **D6. Match Browser Use per agent.** Fold in: a proxy per Identity,
-  attaching to any cloud browser over CDP, standby, an agent passkey per
-  Identity, and the forwarding spike (Relay R6, R9, R10).
-- **D7. As open as the person wants.** Three policy levels (C3). `trusted`
-  removes every restriction except the two safety rules.
-- **D8. CAPTCHA: a plug-in, off by default.** No in-house solver.
+  attaching to any cloud browser over CDP, standby, passkey choice with an
+  opt-in agent passkey, and the forwarding spike (Relay R6, R9, R10).
+- **D7. As open as the person wants, within what they hold.** Three policy
+  levels (C3). `trusted` is a scoped, expiring relaxation a person approves;
+  password powers are separate switches; the safety rules and latch's
+  invariants never relax. (v5 narrows v4's "removes every restriction",
+  which would have broken latch's invariants.)
+- **D8. CAPTCHA: avoid, click, then a vendor plug-in that is off by
+  default.** Relay avoids challenges (clean IP, real Chrome) and clicks a
+  checkbox challenge itself. Adding a vendor key is the opt-in; Relay
+  enforces the setting at cloud providers that solve by default. No
+  in-house puzzle solver.
 - **D9. No Chromium fork for stealth.** Real headed Chrome, a small CDP
   footprint and a proxy per Identity; attach a cloud browser for fork-grade
   stealth.
