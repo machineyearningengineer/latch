@@ -25,9 +25,7 @@ use crate::custody::refresh::RefreshCoordinator;
 use crate::gate::{GateBroker, format_gate_id, parse_gate_id};
 use crate::hub::backup::load_or_create_hub_identity;
 use crate::hub::config::HubConfig;
-use crate::hub::custody_ext::{
-    MintedUpstreamToken, exchange_cloud_oidc_token, mint_github_app_token, sync_external_vault,
-};
+use crate::hub::custody_ext::{MintedUpstreamToken, mint_github_app_token, sync_external_vault};
 use crate::hub::dpop::DpopVerifier;
 use crate::hub::roles::{RevokeReport, revoke_principal_cascade, sync_config_principals};
 use crate::hub::spake2::PairingRegistry;
@@ -155,6 +153,8 @@ pub struct HubState {
     pub presets: PresetRegistry,
     pub client: crate::upstream::AuthorizedHttpClient,
     pub ephemeral_tokens: Mutex<BTreeMap<String, MintedUpstreamToken>>,
+    /// Cloud credentials from OIDC exchanges, one set per lease.
+    pub oidc: crate::oidc::Exchanger,
     pub shutdown_tx: watch::Sender<bool>,
 }
 
@@ -208,6 +208,7 @@ impl HubState {
             RefreshCoordinator::new(state_dir.join("locks")).map_err(|e| e.to_string())?;
 
         Ok(Arc::new(Self {
+            oidc: crate::oidc::Exchanger::new(state_dir.clone()),
             state_dir,
             db_path,
             config_path,
@@ -361,6 +362,7 @@ impl HubState {
                 set.insert(id);
             }
         }
+        self.oidc.purge(root_ids);
         let next = self.revoke_epoch_tx.borrow().wrapping_add(1);
         let _ = self.revoke_epoch_tx.send(next);
         for &id in root_ids {
@@ -506,11 +508,18 @@ impl HubState {
 
     /// Resolves upstream auth header `(name, value)` for a Hub route, supporting
     /// per-user/Hub sealed secrets, `secret_env`, `github-app`, and `oidc` STS exchange.
+    /// An OIDC route is resolved for `lease` and never also uses a stored secret.
     pub async fn resolve_upstream_auth(
         &self,
         route_cfg: &crate::hub::config::HubRouteConfig,
         account: Option<&crate::store::AccountRow>,
+        lease: &crate::oidc::LeaseContext,
     ) -> Result<Option<(http::HeaderName, http::HeaderValue)>, String> {
+        if let Some(oidc_cfg) = route_cfg.oidc_exchange.as_ref() {
+            return self
+                .oidc_upstream_auth(route_cfg, oidc_cfg, account, lease)
+                .await;
+        }
         let hdr_name_str = route_cfg.auth_header.as_deref().unwrap_or("authorization");
         let prefix = route_cfg.auth_prefix.as_deref().unwrap_or("Bearer ");
         let hdr_name = http::HeaderName::from_bytes(hdr_name_str.as_bytes())
@@ -581,20 +590,7 @@ impl HubState {
             return Ok(Some((hdr_name, val)));
         }
 
-        // 3. GCP / AWS OIDC STS token exchange.
-        if let Some(oidc_cfg) = route_cfg.oidc_exchange.as_ref() {
-            let tok = self
-                .get_or_mint_ephemeral(&route_cfg.key, || {
-                    exchange_cloud_oidc_token(oidc_cfg, route_cfg.allow_loopback)
-                })
-                .await?;
-            let mut val = http::HeaderValue::from_str(&format!("{prefix}{tok}"))
-                .map_err(|_| "invalid header value".to_owned())?;
-            val.set_sensitive(true);
-            return Ok(Some((hdr_name, val)));
-        }
-
-        // 4. Optional Hub server-side `secret_env` (never exposed to Edge or agents).
+        // 3. Optional Hub server-side `secret_env` (never exposed to Edge or agents).
         if let Some(env_name) = route_cfg.secret_env.as_deref()
             && let Ok(val_str) = std::env::var(env_name)
             && !val_str.is_empty()
@@ -608,7 +604,7 @@ impl HubState {
         Ok(None)
     }
 
-    async fn get_or_mint_ephemeral<F, Fut>(
+    pub(super) async fn get_or_mint_ephemeral<F, Fut>(
         &self,
         route_key: &str,
         mint_fn: F,

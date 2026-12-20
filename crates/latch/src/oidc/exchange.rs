@@ -1,0 +1,447 @@
+//! Exchanging a latch-signed token for short-lived cloud credentials.
+//!
+//! Each exchange is for one lease: the token names the lease, AWS records it
+//! as the role session name, and the result is cached for that lease alone
+//! and never past its expiry. The token goes only to a pinned provider
+//! endpoint. Credentials stay inside latch; nothing here returns a token.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use serde_json::Value;
+use url::Url;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use super::sts_xml::parse_assume_role;
+use super::{Issuer, OidcError, TokenRequest};
+use crate::custody::crypto::MasterKey;
+use crate::custody::http::validate_outbound_url;
+
+/// Requested AWS session length: the STS minimum, so a session latch has
+/// stopped using dies soonest.
+pub const AWS_SESSION_SECS: u64 = 900;
+
+/// Credentials are refreshed this long before they expire.
+const REFRESH_MARGIN_MS: u64 = 60_000;
+
+/// Largest provider reply read.
+const MAX_REPLY_BYTES: usize = 64 * 1024;
+
+const AWS_STS_GLOBAL: &str = "https://sts.amazonaws.com/";
+const GCP_STS: &str = "https://sts.googleapis.com/v1/token";
+const GCP_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
+
+/// A cloud that trusts latch's issuer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Provider {
+    /// AWS STS `AssumeRoleWithWebIdentity`.
+    Aws,
+    /// Google Cloud workload identity federation (STS token exchange).
+    Gcp,
+}
+
+impl Provider {
+    /// Parses `aws` or `gcp`.
+    pub fn parse(raw: &str) -> Result<Self, OidcError> {
+        match raw.to_ascii_lowercase().as_str() {
+            "aws" => Ok(Self::Aws),
+            "gcp" => Ok(Self::Gcp),
+            other => Err(OidcError::Invalid(format!(
+                "OIDC provider must be aws or gcp, not '{other}'"
+            ))),
+        }
+    }
+}
+
+/// The provider's token endpoint. Only the pinned endpoint receives a
+/// token; a configured endpoint must name it, except a loopback endpoint
+/// on a route that allows loopback (a local mock).
+pub fn sts_endpoint(
+    provider: Provider,
+    region: Option<&str>,
+    configured: Option<&str>,
+    allow_loopback: bool,
+) -> Result<Url, OidcError> {
+    let pinned = match (provider, region) {
+        (Provider::Aws, None) => AWS_STS_GLOBAL.to_owned(),
+        (Provider::Aws, Some(region)) => {
+            validate_region(region)?;
+            format!("https://sts.{region}.amazonaws.com/")
+        }
+        (Provider::Gcp, None) => GCP_STS.to_owned(),
+        (Provider::Gcp, Some(_)) => {
+            return Err(OidcError::Invalid(
+                "region applies only to aws OIDC routes".to_owned(),
+            ));
+        }
+    };
+    let pinned = Url::parse(&pinned).map_err(|_| OidcError::Invalid("bad STS URL".to_owned()))?;
+    let Some(raw) = configured.filter(|c| !c.is_empty()) else {
+        return Ok(pinned);
+    };
+    let url = Url::parse(raw)
+        .map_err(|_| OidcError::Invalid(format!("token_endpoint '{raw}' is not a URL")))?;
+    if url == pinned {
+        return Ok(pinned);
+    }
+    let loopback = matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"));
+    if allow_loopback && loopback {
+        return Ok(url);
+    }
+    Err(OidcError::Invalid(format!(
+        "token_endpoint must be {pinned} (or omitted); no other host may receive the token"
+    )))
+}
+
+/// An AWS region name such as `eu-west-2`.
+pub fn validate_region(region: &str) -> Result<(), OidcError> {
+    let ok = (2..=32).contains(&region.len())
+        && region
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !region.starts_with('-')
+        && !region.ends_with('-');
+    if ok {
+        Ok(())
+    } else {
+        Err(OidcError::Invalid(format!(
+            "'{region}' is not an AWS region"
+        )))
+    }
+}
+
+/// Temporary AWS credentials. Only SigV4 signing reads them.
+pub struct AwsCredentials {
+    pub access_key_id: Zeroizing<String>,
+    pub secret_access_key: Zeroizing<String>,
+    pub session_token: Zeroizing<String>,
+}
+
+/// What an exchange yields.
+pub enum Credentials {
+    /// Signs each AWS request.
+    Aws(AwsCredentials),
+    /// Sent as `Authorization: Bearer`.
+    Bearer(Zeroizing<String>),
+}
+
+impl fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Aws(_) => "Credentials::Aws(..)",
+            Self::Bearer(_) => "Credentials::Bearer(..)",
+        })
+    }
+}
+
+/// The lease an exchange acts for.
+#[derive(Debug, Clone)]
+pub struct LeaseContext {
+    /// The hop's own lease (not its root).
+    pub lease_id: [u8; 16],
+    pub root_id: [u8; 16],
+    /// Every lease from the root to this one; revoking any purges the entry.
+    pub lineage: Vec<[u8; 16]>,
+    pub expires_at_ms: u64,
+    /// The lease's effective route scope, rendered stably.
+    pub scope: String,
+}
+
+impl LeaseContext {
+    /// The lease ID as written in audit and revocation notices; also the
+    /// `latch_lease` claim and the AWS `RoleSessionName`.
+    #[must_use]
+    pub fn rendered_id(&self) -> String {
+        Uuid::from_bytes(self.lease_id).to_string()
+    }
+}
+
+/// Where and as whom one route exchanges.
+#[derive(Debug, Clone)]
+pub struct Target<'a> {
+    pub provider: Provider,
+    pub grant: &'a str,
+    /// AWS: the token audience (`sts.amazonaws.com`). GCP: the workload
+    /// identity provider, `//iam.googleapis.com/projects/.../providers/...`.
+    pub audience: &'a str,
+    pub role_arn: Option<&'a str>,
+    /// From [`sts_endpoint`].
+    pub endpoint: Url,
+    /// Lets a loopback endpoint through the outbound check (local mocks).
+    pub allow_loopback: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CacheKey {
+    lease: [u8; 16],
+    provider: Provider,
+    grant: String,
+    role: String,
+    audience: String,
+    endpoint: String,
+    scope: String,
+}
+
+struct Cached {
+    credentials: Arc<Credentials>,
+    expires_at_ms: u64,
+    lineage: Vec<[u8; 16]>,
+}
+
+/// Exchanges and caches credentials per lease.
+pub struct Exchanger {
+    state_dir: PathBuf,
+    cache: Mutex<HashMap<CacheKey, Cached>>,
+}
+
+impl fmt::Debug for Exchanger {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Exchanger")
+            .field("state_dir", &self.state_dir)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Exchanger {
+    /// An exchanger signing with the issuer kept under `state_dir`. The
+    /// issuer is read at each exchange, so a rotation needs no restart.
+    #[must_use]
+    pub fn new(state_dir: PathBuf) -> Self {
+        Self {
+            state_dir,
+            cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Credentials for `lease` at `target`, from the cache or a fresh
+    /// exchange. `revoked` is asked before a cached value is used and again
+    /// after the provider answers, so a revoke racing an exchange wins.
+    pub async fn credentials(
+        &self,
+        master: &MasterKey,
+        client: &reqwest::Client,
+        lease: &LeaseContext,
+        target: &Target<'_>,
+        revoked: &(dyn Fn() -> bool + Sync),
+        now_ms: u64,
+    ) -> Result<Arc<Credentials>, OidcError> {
+        if revoked() {
+            self.purge(&[lease.lease_id]);
+            return Err(OidcError::Revoked);
+        }
+        let key = CacheKey {
+            lease: lease.lease_id,
+            provider: target.provider,
+            grant: target.grant.to_owned(),
+            role: target.role_arn.unwrap_or_default().to_owned(),
+            audience: target.audience.to_owned(),
+            endpoint: target.endpoint.to_string(),
+            scope: lease.scope.clone(),
+        };
+        {
+            let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+            cache.retain(|_, c| c.expires_at_ms > now_ms);
+            if let Some(hit) = cache.get(&key) {
+                return Ok(Arc::clone(&hit.credentials));
+            }
+        }
+        validate_outbound_url(&target.endpoint, target.allow_loopback)
+            .await
+            .map_err(|e| OidcError::Exchange(e.to_string()))?;
+        let token = self.mint(master, lease, target, now_ms).await?;
+        let (credentials, lifetime_ms) = match target.provider {
+            Provider::Aws => aws_exchange(client, lease, target, &token).await?,
+            Provider::Gcp => gcp_exchange(client, target, &token).await?,
+        };
+        if revoked() {
+            return Err(OidcError::Revoked);
+        }
+        let credentials = Arc::new(credentials);
+        let expires_at_ms = (now_ms + lifetime_ms)
+            .saturating_sub(REFRESH_MARGIN_MS)
+            .min(lease.expires_at_ms);
+        if expires_at_ms > now_ms {
+            let mut lineage = lease.lineage.clone();
+            lineage.extend([lease.root_id, lease.lease_id]);
+            self.cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(
+                    key,
+                    Cached {
+                        credentials: Arc::clone(&credentials),
+                        expires_at_ms,
+                        lineage,
+                    },
+                );
+        }
+        Ok(credentials)
+    }
+
+    /// Drops every cached credential of a lease in `revoked` or below one.
+    pub fn purge(&self, revoked: &[[u8; 16]]) {
+        self.cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|_, c| !c.lineage.iter().any(|id| revoked.contains(id)));
+    }
+
+    /// Number of cached credentials (for tests and status).
+    #[must_use]
+    pub fn cached(&self) -> usize {
+        self.cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    async fn mint(
+        &self,
+        master: &MasterKey,
+        lease: &LeaseContext,
+        target: &Target<'_>,
+        now_ms: u64,
+    ) -> Result<Zeroizing<String>, OidcError> {
+        let state_dir = self.state_dir.clone();
+        let master = master.clone();
+        let grant = target.grant.to_owned();
+        let audience = token_audience(target);
+        let lease_id = lease.rendered_id();
+        tokio::task::spawn_blocking(move || {
+            let issuer = Issuer::load(&state_dir)?.ok_or(OidcError::NotInitialized)?;
+            let request = TokenRequest {
+                grant: &grant,
+                audience: &audience,
+                lease_id: &lease_id,
+            };
+            issuer.mint(&master, &request, now_ms / 1_000)
+        })
+        .await
+        .map_err(|_| OidcError::Key("token signing stopped".to_owned()))?
+    }
+}
+
+/// The JWT `aud`. GCP expects the provider's resource name as an https URL.
+fn token_audience(target: &Target<'_>) -> String {
+    match target.provider {
+        Provider::Gcp if target.audience.starts_with("//") => format!("https:{}", target.audience),
+        _ => target.audience.to_owned(),
+    }
+}
+
+async fn aws_exchange(
+    client: &reqwest::Client,
+    lease: &LeaseContext,
+    target: &Target<'_>,
+    token: &str,
+) -> Result<(Credentials, u64), OidcError> {
+    let role = target
+        .role_arn
+        .ok_or_else(|| OidcError::Invalid("aws OIDC routes need role_arn".to_owned()))?;
+    let session = lease.rendered_id();
+    let duration = AWS_SESSION_SECS.to_string();
+    let form = [
+        ("Action", "AssumeRoleWithWebIdentity"),
+        ("Version", "2011-06-15"),
+        ("RoleArn", role),
+        ("RoleSessionName", session.as_str()),
+        ("DurationSeconds", duration.as_str()),
+        ("WebIdentityToken", token),
+    ];
+    let (status, body) = post(client, &target.endpoint, &form).await?;
+    let parsed = parse_assume_role(&body);
+    if !status.is_success() {
+        return Err(match parsed {
+            Err(e) => e,
+            Ok(_) => OidcError::Exchange(format!("AWS STS returned {status}")),
+        });
+    }
+    let parsed = parsed?;
+    let credentials = Credentials::Aws(AwsCredentials {
+        access_key_id: parsed.access_key_id,
+        secret_access_key: parsed.secret_access_key,
+        session_token: parsed.session_token,
+    });
+    Ok((credentials, AWS_SESSION_SECS * 1_000))
+}
+
+async fn gcp_exchange(
+    client: &reqwest::Client,
+    target: &Target<'_>,
+    token: &str,
+) -> Result<(Credentials, u64), OidcError> {
+    let form = [
+        (
+            "grant_type",
+            "urn:ietf:params:oauth:grant-type:token-exchange",
+        ),
+        ("audience", target.audience),
+        ("scope", GCP_SCOPE),
+        (
+            "requested_token_type",
+            "urn:ietf:params:oauth:token-type:access_token",
+        ),
+        ("subject_token_type", "urn:ietf:params:oauth:token-type:jwt"),
+        ("subject_token", token),
+    ];
+    let (status, body) = post(client, &target.endpoint, &form).await?;
+    let reply: Value = serde_json::from_str(&body)
+        .map_err(|_| OidcError::Exchange("Google STS reply is not JSON".to_owned()))?;
+    if !status.is_success() {
+        let code = reply
+            .get("error")
+            .and_then(Value::as_str)
+            .filter(|c| c.len() <= 64 && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+            .unwrap_or("unknown");
+        return Err(OidcError::Exchange(format!("Google STS refused: {code}")));
+    }
+    let access = reply
+        .get("access_token")
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_graphic()))
+        .ok_or_else(|| OidcError::Exchange("Google STS reply has no access_token".to_owned()))?;
+    let lifetime = reply
+        .get("expires_in")
+        .and_then(Value::as_u64)
+        .unwrap_or(3_600)
+        .min(3_600);
+    Ok((
+        Credentials::Bearer(Zeroizing::new(access.to_owned())),
+        lifetime * 1_000,
+    ))
+}
+
+/// POSTs a form and reads at most [`MAX_REPLY_BYTES`] of the reply.
+async fn post(
+    client: &reqwest::Client,
+    endpoint: &Url,
+    form: &[(&str, &str)],
+) -> Result<(reqwest::StatusCode, Zeroizing<String>), OidcError> {
+    let unreachable = |_| OidcError::Exchange(format!("cannot reach {endpoint}"));
+    let mut response = client
+        .post(endpoint.clone())
+        .form(form)
+        .send()
+        .await
+        .map_err(unreachable)?;
+    let status = response.status();
+    let mut body = Zeroizing::new(Vec::new());
+    while let Some(chunk) = response.chunk().await.map_err(unreachable)? {
+        if body.len() + chunk.len() > MAX_REPLY_BYTES {
+            return Err(OidcError::Exchange(format!(
+                "{endpoint} replied with more than {MAX_REPLY_BYTES} bytes"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let text = std::str::from_utf8(&body)
+        .map_err(|_| OidcError::Exchange(format!("{endpoint} replied with non-UTF-8")))?;
+    Ok((status, Zeroizing::new(text.to_owned())))
+}
+
+#[cfg(test)]
+#[path = "exchange_tests.rs"]
+mod tests;

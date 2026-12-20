@@ -107,11 +107,18 @@ pub async fn mint_github_app_token(
     })
 }
 
-/// Exchanges a workload subject token for a short-lived GCP STS (RFC 8693) or AWS STS token.
+/// Exchanges a workload token from the Hub's environment for a short-lived
+/// Google access token (the older GCP form; routes with a `grant` use
+/// [`crate::oidc::Exchanger`]). Only Google's STS receives the token.
 pub async fn exchange_cloud_oidc_token(
     cfg: &OidcUpstreamConfig,
     allow_loopback: bool,
 ) -> Result<MintedUpstreamToken, CustodyExtError> {
+    if crate::oidc::Provider::parse(&cfg.provider).ok() != Some(crate::oidc::Provider::Gcp) {
+        return Err(CustodyExtError::Exchange(
+            "only gcp routes take a token from the environment".to_owned(),
+        ));
+    }
     let env_name = cfg
         .subject_token_env
         .as_deref()
@@ -120,47 +127,32 @@ pub async fn exchange_cloud_oidc_token(
         CustodyExtError::Exchange(format!("subject token env '{env_name}' not set"))
     })?);
 
-    let url =
-        Url::parse(&cfg.token_endpoint).map_err(|e| CustodyExtError::Exchange(e.to_string()))?;
+    let url = crate::oidc::sts_endpoint(
+        crate::oidc::Provider::Gcp,
+        None,
+        cfg.token_endpoint.as_deref(),
+        allow_loopback,
+    )
+    .map_err(|e| CustodyExtError::Exchange(e.to_string()))?;
     validate_outbound_url(&url, allow_loopback)
         .await
         .map_err(|e| CustodyExtError::Exchange(e.to_string()))?;
     let client = build_safe_client(std::time::Duration::from_secs(30))
         .map_err(|e| CustodyExtError::Exchange(e.to_string()))?;
 
-    let form = match cfg.provider.to_ascii_lowercase().as_str() {
-        "aws" => {
-            let role_arn = cfg.role_arn.as_deref().ok_or_else(|| {
-                CustodyExtError::Exchange("aws oidc requires role_arn".to_owned())
-            })?;
-            vec![
-                ("Action", "AssumeRoleWithWebIdentity".to_owned()),
-                ("Version", "2011-06-15".to_owned()),
-                ("RoleArn", role_arn.to_owned()),
-                ("RoleSessionName", "latch-hub".to_owned()),
-                ("WebIdentityToken", subject_token.as_str().to_owned()),
-            ]
-        }
-        _ => {
-            // Default: RFC 8693 / GCP Security Token Service.
-            vec![
-                (
-                    "grant_type",
-                    "urn:ietf:params:oauth:grant-type:token-exchange".to_owned(),
-                ),
-                ("audience", cfg.audience.clone()),
-                (
-                    "requested_token_type",
-                    "urn:ietf:params:oauth:token-type:access_token".to_owned(),
-                ),
-                (
-                    "subject_token_type",
-                    "urn:ietf:params:oauth:token-type:jwt".to_owned(),
-                ),
-                ("subject_token", subject_token.as_str().to_owned()),
-            ]
-        }
-    };
+    let form = [
+        (
+            "grant_type",
+            "urn:ietf:params:oauth:grant-type:token-exchange",
+        ),
+        ("audience", cfg.audience.as_str()),
+        (
+            "requested_token_type",
+            "urn:ietf:params:oauth:token-type:access_token",
+        ),
+        ("subject_token_type", "urn:ietf:params:oauth:token-type:jwt"),
+        ("subject_token", subject_token.as_str()),
+    ];
 
     let resp = client
         .post(url)
@@ -181,7 +173,6 @@ pub async fn exchange_cloud_oidc_token(
         .map_err(|e| CustodyExtError::Exchange(e.to_string()))?;
     let token = body
         .get("access_token")
-        .or_else(|| body.get("SessionToken"))
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| {
             CustodyExtError::Exchange("missing access_token in STS response".to_owned())
