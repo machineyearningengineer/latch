@@ -46,7 +46,9 @@ names the stage that produced it.
 1. **parse**: at most 1 MiB of UTF-8 with no byte order mark; no duplicate
    keys, lone surrogates, unescaped control characters, fractions,
    exponents, `-0` or integers above 2^53 - 1; at most 32 levels deep.
-2. **schema**: the validator for the message.
+2. **schema**: the validator for the message, then the one cross-field
+   rule a schema cannot state: a descriptor's `url` (unless `about:blank`)
+   has exactly its `origin` as scheme and authority.
 3. **auth**: envelopes and the handshake proof (below).
 4. **meaning**: checks against the receiver's state: generation and
    capabilities, then for decisions and approvals expiry, operation,
@@ -65,10 +67,12 @@ another purpose never verifies:
 - handshake proof, by the session key named in the lease:
   `latch-seam/v1/handshake\0`, then each of these as a 4-byte big-endian
   length and its bytes: generation, nonce, SHA-256 of the lease payload,
-  binding name, binding value (empty for `unix`), scope, the capabilities
+  binding name, binding value, scope, the capabilities
   `hello` offered, the capabilities `auth` asks for. Each capability list
   is one field: each capability as its own length-prefixed field, in the
-  order sent.
+  order sent. The binding value is empty for `unix`; for `tls-exporter` it
+  is the RFC 9266 exporter (label `EXPORTER-Channel-Binding`, empty
+  context, 32 bytes). Any other length is `auth.bad_signature`.
 
 Verification is strict and identical on both sides: the key and R must be
 canonical encodings (y below p; no sign bit when x is 0) of points outside

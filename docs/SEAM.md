@@ -83,7 +83,8 @@ never sees, so latch cannot sign each one. Instead:
    delegated to it.
 2. On connect, the relay host sends a fresh nonce. The client answers with
    the lease and a signature over the nonce, the lease hash and the
-   transport's channel binding: the TLS exporter on pinned TLS; the nonce
+   transport's channel binding: the TLS exporter on pinned TLS (RFC 9266:
+   label `EXPORTER-Channel-Binding`, empty context, 32 bytes); the nonce
    alone on a local or SSH-forwarded Unix socket, where the OS and SSH
    already authenticate the user.
 3. The relay host verifies the lease against its provider's key, pinned at
@@ -171,18 +172,28 @@ Hub, the Hub is the provider and its key is the one pinned.
 - Relay sends a **descriptor** for everything that happens, in four
   variants, each attributed differently:
   - `action`: input the driver dispatches (click, key, type, fill, upload,
-    navigate). Carries op, Identity, origin, URL (scheme, host, port and
-    path only: no userinfo, query or fragment), target
+    navigate). Carries op, Identity, origin, URL (see below), target
     role and accessible name, field names (never values), consequence class,
     epoch, ticket and `operation_id`. Sent before dispatch.
   - `observe`: reads, screenshots, snapshots and status. No ticket;
     attributed to the connection.
-  - `page`: requests and navigations the page makes by itself, seen through
-    Fetch. Attributed to the epoch's current driver and carries that
+  - `page`: requests, navigations and WebSockets the page makes by itself,
+    seen through Fetch. Its origin is the destination's; `initiator` is
+    the origin that made it. A WebSocket is reported by its handshake URL,
+    `wss` as `https` and `ws` as `http`, so standing grants by origin apply
+    unchanged. Attributed to the epoch's current driver and carries that
     driver's ticket, so a decision or approval for it is void once the
     driver changes.
   - `human`: what a person does in the viewer. Attributed to the person and
     never sent for agent policy.
+  A descriptor's URL is at exactly its origin (default ports omitted on
+  both), which both decoders check. It has no userinfo, path parameters,
+  query or fragment, and its path is the one a site recipe or adapter
+  template allows (`/products/*/buy`); without one, Relay reports `/`, so
+  a token in a path never leaves Relay by default. Relay applies the same
+  URL redaction to accessible names and field labels before truncating
+  them. The decoders can refuse only the URL shapes; redacting paths and
+  names is Relay's duty, tested in Relay.
   When a site adapter applies, an `action` adds **adapter evidence**:
   amount, currency, destination and account, read from the page.
 - Anything relay cannot classify with confidence is `unknown`, which becomes

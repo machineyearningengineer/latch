@@ -117,8 +117,9 @@ pub struct Transcript<'a> {
     pub lease_sha256: [u8; 32],
     /// The binding the relay host announced in `hello`.
     pub binding: ChannelBinding,
-    /// The binding's value: empty for `unix`, the TLS exporter output for
-    /// `tls-exporter`.
+    /// The binding's value: empty for `unix`; for `tls-exporter`, the RFC 9266
+    /// exporter: label `EXPORTER-Channel-Binding`, empty context, 32 bytes.
+    /// `verify_auth` refuses any other length.
     pub binding_value: &'a [u8],
     /// The scope the client asks for in `auth`.
     pub scope: Scope,
@@ -212,6 +213,13 @@ pub fn verify_auth(
     }
     if ctx.now_ms >= *decoded.expires_at_ms {
         return Err(ErrorTag::AuthExpired);
+    }
+    let binding_length = match ctx.binding {
+        ChannelBinding::Unix => 0,
+        ChannelBinding::TlsExporter => 32,
+    };
+    if ctx.binding_value.len() != binding_length {
+        return Err(ErrorTag::AuthBadSignature);
     }
     let session_key = public_key(&decoded.session_key)?;
     let transcript = Transcript {

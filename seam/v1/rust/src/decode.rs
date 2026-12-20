@@ -50,12 +50,35 @@ impl Stage {
 }
 
 /// Runs the parse and schema stages and returns the checked JSON value.
+/// The schema stage is the validator, then the one cross-field rule a JSON
+/// Schema cannot state: a descriptor's `url` is at its `origin`.
 pub fn decode_value(target: Target, bytes: &[u8]) -> Result<Value, ErrorTag> {
     let value = crate::json::parse(bytes)?;
     if !target.is_valid(&value) {
         return Err(ErrorTag::SchemaInvalid);
     }
+    if target == Target::Descriptor && !url_at_origin(&value) {
+        return Err(ErrorTag::SchemaInvalid);
+    }
     Ok(value)
+}
+
+/// Whether a schema-valid descriptor's `url`, unless absent or
+/// `about:blank`, has exactly the descriptor's `origin` as its scheme and
+/// authority. Both omit default ports, so `:443` on one side only fails.
+fn url_at_origin(descriptor: &Value) -> bool {
+    let (Some(url), Some(origin)) = (descriptor["url"].as_str(), descriptor["origin"].as_str())
+    else {
+        return true;
+    };
+    if url == "about:blank" {
+        return true;
+    }
+    let authority_start = url.find("://").map_or(0, |i| i + 3);
+    let end = url[authority_start..]
+        .find('/')
+        .map_or(url.len(), |i| authority_start + i);
+    url[..end] == *origin
 }
 
 /// Runs the parse and schema stages and returns the typed message.

@@ -5,18 +5,15 @@ use latch_seam::types::{ErrorTag as E, PayloadType};
 use latch_seam::validate::Target::{Descriptor, Handshake, SessionLease};
 use serde_json::json;
 
-use super::Case;
+use latch_seam::decode::b64url_encode;
+
 use super::build::{self, Auth};
 use super::reject::{auth, auth_msg, env, value, with, without};
+use super::{CLOSED, Case, Input, bytes32};
 
 pub fn cases() -> Vec<Case> {
     let action = build::action();
-    let page = json!({
-        "type": "page", "operation_id": "op-8", "identity": "work", "op": "request", "class": "submit",
-        "origin": "https://api.shop.example", "url": "https://api.shop.example/v1/cart",
-        "method": "POST", "initiator": build::ORIGIN, "epoch": build::EPOCH, "ticket": build::TICKET,
-        "at_ms": super::NOW_MS,
-    });
+    let page = build::page();
     let url = |u: &str| with(action.clone(), &["url"], json!(u));
 
     let base = Auth::new("unix");
@@ -27,6 +24,22 @@ pub fn cases() -> Vec<Case> {
     let driver_changed = with(build::page_held(), &["ticket"], json!("t-4-20"));
     let sd = |d: &serde_json::Value| build::signed("provider", PayloadType::Decision, d);
     let sa = |a: &serde_json::Value| build::signed("provider", PayloadType::Approval, a);
+    let mut unix_valued = Auth::new("unix");
+    unix_valued.proof_binding_value = bytes32("exporter").to_vec();
+    let mut unix_valued_ctx = unix_valued.context();
+    unix_valued_ctx["hello"]["binding_value"] = json!(b64url_encode(&bytes32("exporter")));
+    let mut tls_empty = Auth::new("tls-exporter");
+    tls_empty.proof_binding_value = vec![];
+    let mut tls_empty_ctx = tls_empty.context();
+    tls_empty_ctx["hello"]["binding_value"] = json!("");
+    let handshake = |name, description, a: &Auth, ctx| Case {
+        name,
+        message: Handshake,
+        description,
+        input: Input::json(&a.message()),
+        context: Some(ctx),
+        reject: Some((E::AuthBadSignature, CLOSED)),
+    };
 
     vec![
         value(
@@ -49,6 +62,56 @@ pub fn cases() -> Vec<Case> {
             E::SchemaInvalid,
             "A URL with a fragment: the relay strips it before reporting.",
             url("https://shop.example/callback#access_token=TEST"),
+        ),
+        value(
+            "descriptor-url-path-parameter",
+            Descriptor,
+            E::SchemaInvalid,
+            "A URL with a path parameter, where session IDs travel.",
+            url("https://shop.example/checkout;jsessionid=TEST"),
+        ),
+        value(
+            "descriptor-action-url-other-origin",
+            Descriptor,
+            E::SchemaInvalid,
+            "An action whose URL is not at its origin: policy would judge the wrong site.",
+            url("https://elsewhere.example/checkout"),
+        ),
+        value(
+            "descriptor-url-origin-prefix",
+            Descriptor,
+            E::SchemaInvalid,
+            "A host that merely starts with the origin's host is another origin.",
+            url("https://shop.example.evil/checkout"),
+        ),
+        value(
+            "descriptor-url-default-port",
+            Descriptor,
+            E::SchemaInvalid,
+            "Default ports are omitted on both sides, so one spelling of the same origin fails closed.",
+            url("https://shop.example:443/checkout"),
+        ),
+        value(
+            "descriptor-page-url-other-origin",
+            Descriptor,
+            E::SchemaInvalid,
+            "A page request whose destination is not its origin, as after a redirect the producer missed.",
+            with(
+                page.clone(),
+                &["url"],
+                json!("https://elsewhere.example/submit"),
+            ),
+        ),
+        value(
+            "descriptor-page-websocket-wss",
+            Descriptor,
+            E::SchemaInvalid,
+            "A WebSocket is reported by its handshake URL: https, not wss.",
+            with(
+                with(page.clone(), &["op"], json!("websocket")),
+                &["url"],
+                json!("wss://api.shop.example/live"),
+            ),
         ),
         value(
             "descriptor-url-uppercase-host",
@@ -75,10 +138,22 @@ pub fn cases() -> Vec<Case> {
             name: "auth-hello-capabilities-stripped",
             message: Handshake,
             description: "The relay host offered fewer capabilities than the client saw in hello: the proof covers the hello the client answered.",
-            input: super::Input::json(&base.message()),
+            input: Input::json(&base.message()),
             context: Some(stripped),
-            reject: Some((E::AuthBadSignature, super::CLOSED)),
+            reject: Some((E::AuthBadSignature, CLOSED)),
         },
+        handshake(
+            "auth-binding-unix-with-value",
+            "A Unix-socket binding carries no value, even when the proof signs one.",
+            &unix_valued,
+            unix_valued_ctx,
+        ),
+        handshake(
+            "auth-binding-tls-exporter-empty",
+            "A TLS exporter binding is 32 bytes; an empty one would bind nothing.",
+            &tls_empty,
+            tls_empty_ctx,
+        ),
         auth(
             "auth-lease-schema-invalid",
             E::SchemaInvalid,

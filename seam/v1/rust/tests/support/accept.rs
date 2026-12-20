@@ -23,6 +23,15 @@ fn ok(
     }
 }
 
+fn websocket(scheme: &str) -> serde_json::Value {
+    let mut page = build::page();
+    page["op"] = json!("websocket");
+    page["method"] = json!("GET");
+    page["origin"] = json!(format!("{scheme}://api.shop.example"));
+    page["url"] = json!(format!("{scheme}://api.shop.example/live"));
+    page
+}
+
 pub fn cases() -> Vec<Case> {
     let unix = Auth::new("unix");
     let mut tls = Auth::new("tls-exporter");
@@ -210,12 +219,19 @@ pub fn cases() -> Vec<Case> {
             "descriptor-page",
             Target::Descriptor,
             "A page-initiated request, carrying the ticket of the epoch's current driver.",
-            json!({
-                "type": "page", "operation_id": "op-8", "identity": "work", "op": "request", "class": "submit",
-                "origin": "https://api.shop.example", "url": "https://api.shop.example/v1/cart",
-                "method": "POST", "initiator": build::ORIGIN, "epoch": build::EPOCH, "ticket": build::TICKET,
-                "at_ms": NOW_MS,
-            }),
+            build::page(),
+        ),
+        ok(
+            "descriptor-page-websocket",
+            Target::Descriptor,
+            "A WebSocket the page opens, reported by its handshake URL: wss as https.",
+            websocket("https"),
+        ),
+        ok(
+            "descriptor-page-websocket-insecure",
+            Target::Descriptor,
+            "An insecure WebSocket: ws as http.",
+            websocket("http"),
         ),
         ok(
             "descriptor-human",

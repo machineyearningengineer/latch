@@ -200,7 +200,18 @@ export function decodeBytes(message, bytes) {
   if (!check) throw new Error(`unknown message ${message}`)
   const value = parse(bytes)
   if (!check(value)) fail('schema.invalid')
+  if (message === 'Descriptor' && !urlAtOrigin(value)) fail('schema.invalid')
   return value
+}
+
+// Whether a schema-valid descriptor's url, unless absent or about:blank, has
+// exactly the descriptor's origin as its scheme and authority. Both omit
+// default ports, so :443 on one side only fails.
+function urlAtOrigin({ url, origin }) {
+  if (typeof url !== 'string' || typeof origin !== 'string' || url === 'about:blank') return true
+  const start = url.indexOf('://') + 3
+  const slash = url.indexOf('/', start)
+  return url.slice(0, slash === -1 ? url.length : slash) === origin
 }
 
 export const b64urlEncode = (bytes) => Buffer.from(bytes).toString('base64url')
@@ -304,6 +315,10 @@ export function transcriptBytes({ generation, nonce, leaseSha256, binding, bindi
   ])
 }
 
+// The binding value's length: nothing for unix; for tls-exporter, the RFC 9266
+// exporter (label EXPORTER-Channel-Binding, empty context, 32 bytes).
+const BINDING_LENGTH = { unix: 0, 'tls-exporter': 32 }
+
 // A 4-byte big-endian length, then the bytes.
 function field(bytes) {
   const len = Buffer.alloc(4)
@@ -322,6 +337,7 @@ export function verifyAuth(ctx, auth) {
   const lease = decodeBytes('SessionLease', payload)
   if (ctx.nowMs < lease.issued_at_ms) fail('auth.not_yet_valid')
   if (ctx.nowMs >= lease.expires_at_ms) fail('auth.expired')
+  if (ctx.bindingValue.length !== BINDING_LENGTH[ctx.binding]) fail('auth.bad_signature')
   const transcript = transcriptBytes({
     generation: auth.generation,
     nonce: ctx.nonce,

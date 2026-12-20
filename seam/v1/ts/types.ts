@@ -220,7 +220,7 @@ export type Descriptor =
  */
 export type IdentityName = string;
 /**
- * The sanitized URL a descriptor reports: scheme, lowercase host, optional port and path only. No userinfo, query or fragment, so credentials and tokens in them never reach policy; printable ASCII only.
+ * The sanitized URL a descriptor reports: its origin (exactly the descriptor's origin, default port omitted) and a path, or about:blank. No userinfo, path parameters, query or fragment; printable ASCII only. The path is the one a site recipe or adapter template allows; otherwise only "/". A WebSocket reports its handshake URL, wss as https and ws as http.
  *
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "Url".

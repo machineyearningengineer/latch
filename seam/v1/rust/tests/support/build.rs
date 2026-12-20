@@ -299,3 +299,12 @@ pub fn page_approval() -> Value {
     }
     a
 }
+
+/// A page-initiated request descriptor.
+pub fn page() -> Value {
+    json!({
+        "type": "page", "operation_id": "op-8", "identity": "work", "op": "request", "class": "submit",
+        "origin": "https://api.shop.example", "url": "https://api.shop.example/v1/cart",
+        "method": "POST", "initiator": ORIGIN, "epoch": EPOCH, "ticket": TICKET, "at_ms": NOW_MS,
+    })
+}
