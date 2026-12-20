@@ -30,6 +30,13 @@ wording about order disagrees with this file, this file wins.
 - A lane installs and pins the tools it needs (Quint, Apalache, typify,
   cargo-fuzz) through repository scripts, not by hand.
 - A lane updates the docs its change makes stale, in the same PR.
+- "Starts after X" means X's PRs are merged to `origin/main`, not just
+  open. A lane branches from `origin/main` after that merge.
+- Who merges a lane's PR is listed under "Still Owen's". Until Owen says
+  otherwise, a lane opens its PR, gets CI green and an Astra 6.3 xHigh
+  review, and waits for his merge.
+- Relay's known #15 failure (the device-approval fixture) does not block
+  another Relay PR until lane J lands. Any other CI failure does.
 - Stop and ask Owen only for a live check or a decision listed under
   "Still Owen's". Everything else is decided in the plans or by the lane.
 
@@ -48,9 +55,10 @@ Stage 5  I2 (after I1 passes, N, D2)   F1 (after B2, D2, S3)
 Stage 6  Live checks
 ```
 
-Relay's CI is red on `main` and on #38 from the #15 approval fixture
-(runs 49781529394, 50649366675). #38 changes only docs, so merging it over
-that failure is safe; lane J fixes the cause.
+Relay's CI fails intermittently on `main` and on #38 in the #15
+device-approval fixture ("Fixture evaluation failed", run 49781529394 on
+`main`; 50649366675 on #38), and the latest #38 run (50654306785) passed.
+#38 changes only docs, so merging it is safe; lane J fixes the cause.
 
 ## Lane register
 
@@ -59,10 +67,10 @@ that failure is safe; lane J fixes the cause.
 | **A** OIDC upstream | latch | Stage 0 | New issuer and AWS signing modules; `hub/custody_ext.rs`; exchange cache in `hub/state.rs`; signing hook in `hub/proxy.rs`; new `crates/latch-kernel/src/request.rs` | PLAN L1. First PR: the shared authorized-request type (method, raw path, ordered query, host, allowed headers) that E2 builds on | L1's tests with mock STS, mock S3 and a local HTTPS issuer; written Enclave result: unattended signing with no prompt, or Keychain as the Mac default |
 | **B1** Relay install | browser-relay; homebrew-tap PR | Stage 0 | Release workflow, `scripts/package.sh`, install script, `up` and `doctor` in `cli.ts`, Identity provisioning, multi-device QR pairing in `view.ts` and `auth/` | Relay PLAN R1, R2 and R8, except the items for B2 and G | Fresh-VM CI: install from a locally built tarball, pair a software device, sign in once on a synthetic site; offline pin fails closed; Identity names reject `__` |
 | **C** P4 and actor tests | browser-relay | Stage 0 | New `spec/p4/`, its Quint Connect adapter, socket fuzz target, actor property tests | Relay PLAN R7, except #15 | Bounded P4 checks and trace replay against the Rust actor in CI; mismatches filed as issues, production code unchanged |
-| **S1** Contract bootstrap | latch; Relay pin PR | Stage 0 | `seam/`, `xtask` seam export and root allowlist, `docs/SEAM.md`, `docs/LANES.md`; Relay `seam.lock`, vendored copy and CI checks | SEAM Wire: codegen spike, schema profile, signed envelope, handshake, session lease, descriptor variants, decisions, receipts, errors; fixtures including rejects; export and pin; licence files | Fixtures run in both repositories' CI; Relay CI fails on a changed vendored byte; packaged artifacts pass without either source checkout |
-| **S2** Provider contract | latch; Relay PR | S1 | As S1, plus Relay's shared acceptance suite and TypeScript reference provider under its test tree | Provider channel, dispatch intent, receipt ack and query, heartbeat and revoke messages; shared SPAKE2+ pairing contract; P6 action-lifecycle model | Relay's shared suite passes against the reference provider; P6 bounded checks pass |
+| **S1** Contract bootstrap | latch; Relay pin PR | Stage 0 | `seam/`, `xtask` seam export and root allowlist, `docs/SEAM.md`, `docs/LANES.md`; Relay `seam.lock`, vendored copy and a new `.github/workflows/seam.yml` (not `scripts/package.sh`) | SEAM Wire: codegen spike, schema profile, signed envelope, handshake, session lease, descriptor variants, decisions, receipts, errors; fixtures including rejects; export and pin; licence files | Fixtures run in both repositories' CI; Relay CI fails on a changed vendored byte |
+| **S2** Provider contract | latch; Relay PR | S1 | As S1, plus Relay's shared acceptance suite and TypeScript reference provider under its test tree | Provider channel, dispatch intent, receipt ack and query, heartbeat and revoke messages; shared SPAKE2+ pairing contract; P6 action-lifecycle model | Relay's shared suite passes against the reference provider; P6 bounded checks pass; packaged validators pass without either source checkout (added to `scripts/package.sh` after B1 lands) |
 | **S3** Sync contract | latch | S2 | As S1 | P5 model; extension-to-host messages; site recipe schema | P5 bounded checks; fixtures for sync messages and recipes |
-| **J** Approval flake #15 | browser-relay | Stage 0 | `approval.test.ts` and whatever the root cause needs | Root cause written on #15, then the fix | 20 consecutive green CI runs |
+| **J** Approval flake #15 | browser-relay | Stage 0 | `approval.test.ts` and whatever the root cause needs (see shared files for `auth/`) | Root cause written on #15, then the fix | 20 consecutive green CI runs |
 | **X** Forwarding spike | browser-relay | Stage 0 | `docs/spikes/webauthn-forwarding.md` and a throwaway branch | Relay PLAN R10, forwarding | Written result from a disposable Linux Chrome with the policy file and a software authenticator, with its success criteria. A negative result is a valid finish |
 | **H1** Transport split | browser-relay | B1 | `pipe.ts`, new transport module | `pipe.ts` split into transport (pipe or WebSocket) and browser lifecycle; no behaviour change | All existing tests pass; the transport interface is documented |
 | **E1** Agent sessions | latch | S1 | `mcp_serve.rs`, `pipe/mcp/*`, `daemon/ipc.rs` | PLAN L3, including its extra paths and the metadata allowlist | L3's listed tests, including reply loss, restart and long approvals |
@@ -80,6 +88,22 @@ that failure is safe; lane J fixes the cause.
 | **F1** Login sync, Relay | browser-relay | B2, D2, S3 | Extension, host import, recipes | Relay PLAN R5. First milestone: atomic replace with rollback | Unpacked test extension, disposable sites, storage parity per type, rollback after logout, offline queue, strict off |
 | **F2** Login sync, latch | latch | D1, S3 | Sync policy, membership epochs | Device removal and revoke propagated to the relay host | P5 traces replayed against latch |
 | **U** Combined setup | latch | D1, D2, B2 | `latch up` and `doctor`, fresh-VM jobs | PLAN L6 | Fresh-VM CI for latch alone and for both together |
+
+## Lane notes
+
+- **A.** Read AGENTS.md invariants, `hub/custody_ext.rs`, `hub/state.rs` and
+  `hub/oidc.rs` first. Migrate the existing exchange path rather than adding
+  a second. Do not touch MCP, Relay or SEAM.md. STS fixtures use AWS's XML
+  response format.
+- **B1.** Read DESIGN.md, PROTOCOL.md, INSTALL.md and SECURITY.md first.
+  Defer the shared SPAKE2+ mechanism to S2. Coordinate with C before
+  changing actor behaviour.
+- **C.** Read PROTOCOL.md, HANDOFF.md and the actor in `src/main.rs` (about
+  lines 366-398 and 510) first. Model current behaviour. Hand B1, or G
+  after it starts, any change the model shows is needed.
+- **J.** Write the root cause on #15 before changing code. If it lies in
+  `auth/`, land the fix before B1's pairing changes there, or rebase onto
+  them.
 
 ## Live checks (Owen)
 
@@ -101,6 +125,9 @@ not part of engineering done.
 - Which real sites get payment adapters, and when.
 - Which cloud browser providers to test live, and their spend limits.
 - When to publish releases and the Web Store extension.
+- Who merges lane PRs. Recommended: a lane merges its own PR once CI is
+  green and an Astra 6.3 xHigh review has no open P0 or P1 finding, with
+  Owen merging only Stage 0 and anything that publishes or spends.
 
 Decided in v6, so lanes do not wait: shared contract files (`seam/v1/`
 schemas, fixtures and generated code) are licensed MIT OR Apache-2.0, so
@@ -116,6 +143,6 @@ them. Owen can override.
 | latch `hub/state.rs`, `hub/server.rs`, daemon IPC, revoke paths | A, D1, E1, N | A owns the exchange cache; E1 owns sessions and IPC; D1 owns the provider channel; N owns the inbox. One owner per module, and integration changes go in order. |
 | Relay `src/main.rs`, `protocol.ts`, `client.ts`, `sdk.ts`, Luau runner | B1, C, D2, G | C owns the test adapter; G owns agent admission and the handshake; D2 adds the provider client; B1 touches only CLI wiring. |
 | Relay `pipe.ts`, `cdp.ts`, browser lifecycle, Fetch handlers | H1, G, H2, I1, F1 | H1 lands the split first. G is the only owner of Fetch interception, and other lanes add handlers through its extension point. |
-| Relay `view.ts`, `viewer.ts`, `viewer.html`, `auth/` | B1, G, D2, I1 | B1 owns device pairing; G and D2 share the approval interface defined by S2. |
-| Relay `cli.ts`, `scripts/package.sh`, CI, install tests | B1, S1, G, H2, I1, F1 | B1 sets up packaging and its extension points before later lanes add to it. |
+| Relay `view.ts`, `viewer.ts`, `viewer.html`, `auth/` | B1, J, G, D2, I1 | B1 owns device pairing; J changes only what #15's root cause needs and lands first or rebases; G and D2 share the approval interface defined by S2. |
+| Relay `cli.ts`, `scripts/package.sh`, CI, install tests | B1, S1, S2, G, H2, I1, F1 | B1 sets up packaging and its extension points before later lanes add to it. S1 uses its own workflow file and does not touch `package.sh`; S2 adds the packaged-validator check after B1. |
 | `seam/v1/`, Relay's pin, fixtures, models | S1–S3, C, M, D1, D2, F1 | S owns the export and pin. P1–P3: M. P4: C. P5 and P6: S. |

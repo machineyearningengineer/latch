@@ -443,7 +443,7 @@ and latch's provider tests against Relay `main` and Relay's last release. A
 failure opens an issue for lane S.
 
 **Packaging.** Relay's `scripts/package.sh` includes the generated
-validators. A CI test runs packaged artifacts of both tools with no source
+validators (lane S2, after B1 sets up packaging). A CI test runs packaged artifacts of both tools with no source
 checkout present.
 
 **Shared acceptance suite, in stages.** S2 writes scenarios as data, with a
