@@ -54,7 +54,7 @@ pub(crate) fn sign(db: &Path, gate: &GateRow) -> Result<(), StoreError> {
     }
 }
 
-type Signed = (Vec<u8>, Vec<u8>, Vec<u8>);
+pub(crate) type Signed = (Vec<u8>, Vec<u8>, Vec<u8>);
 
 #[cfg(not(target_os = "macos"))]
 fn invoke(_: &[u8], _: &[u8]) -> Result<Signed, StoreError> {
@@ -63,6 +63,23 @@ fn invoke(_: &[u8], _: &[u8]) -> Result<Signed, StoreError> {
 
 #[cfg(target_os = "macos")]
 fn invoke(wrapped: &[u8], message: &[u8]) -> Result<Signed, StoreError> {
+    run_enclave_script(include_str!("enclave.swift"), wrapped, message)?.ok_or_else(|| {
+        io::Error::other(
+            "Secure Enclave verification failed. Check Touch ID and the Xcode Command Line Tools.",
+        )
+        .into()
+    })
+}
+
+/// Runs a CryptoKit helper script that reads a base64 wrapped key (empty to
+/// create one) and a base64 message on stdin, and prints the base64 public
+/// key, wrapped key and signature. `None` when the helper exits non-zero.
+#[cfg(target_os = "macos")]
+pub(crate) fn run_enclave_script(
+    script: &str,
+    wrapped: &[u8],
+    message: &[u8],
+) -> io::Result<Option<Signed>> {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use std::process::Stdio;
     let mut child =
@@ -70,26 +87,27 @@ fn invoke(wrapped: &[u8], message: &[u8]) -> Result<Signed, StoreError> {
             .map_err(io::Error::other)?
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
-            .args(["-e", include_str!("enclave.swift")])
+            .args(["-e", script])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
-    let mut input = child.stdin.take().ok_or(StoreError::Presence)?;
+    let mut input = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("Secure Enclave helper has no stdin"))?;
     writeln!(input, "{}", STANDARD.encode(wrapped))?;
     writeln!(input, "{}", STANDARD.encode(message))?;
     drop(input);
     let output = child.wait_with_output()?;
     if !output.status.success() {
-        return Err(io::Error::other(
-            "Secure Enclave verification failed. Check Touch ID and the Xcode Command Line Tools.",
-        )
-        .into());
+        return Ok(None);
     }
     let mut lines = output.stdout.split(|b| *b == b'\n');
     let mut next = || {
-        STANDARD
-            .decode(lines.next().ok_or(StoreError::Presence)?)
-            .map_err(|_| StoreError::Presence)
+        lines
+            .next()
+            .and_then(|line| STANDARD.decode(line).ok())
+            .ok_or_else(|| io::Error::other("malformed Secure Enclave helper output"))
     };
-    Ok((next()?, next()?, next()?))
+    Ok(Some((next()?, next()?, next()?)))
 }

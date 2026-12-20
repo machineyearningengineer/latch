@@ -12,6 +12,8 @@ use std::{
 };
 
 mod local;
+#[cfg(target_os = "macos")]
+pub(crate) use local::{Signed, run_enclave_script};
 pub(crate) use local::{configure, sign};
 
 #[derive(Serialize, Deserialize)]
