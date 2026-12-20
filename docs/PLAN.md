@@ -86,7 +86,13 @@ machine.
    publishes static files (for example on GitHub Pages or an R2 bucket). The
    signing key stays in the Keychain or Hub. It is a new ES256 (P-256) key,
    separate from the Hub's Ed25519 keys: AWS accepts RS256-512 and ES256-512
-   OIDC signatures, not EdDSA.
+   OIDC signatures, not EdDSA. Where it lives: the Secure Enclave on a Mac
+   that has one (P-256 is the only curve it supports, and the key can never
+   be extracted), the Keychain otherwise, and a software key on a Linux
+   Hub. Lane A first proves an ad-hoc-signed latch can create and use an
+   Enclave key without an Apple Developer account (D3); if it cannot, the
+   Keychain is the Mac default. The JWKS can also publish an RS256 key if a
+   future provider needs one.
 3. Key rotation: publish the next key before using it, keep the old key
    until every token it signed has expired, and test a rotation with a mock
    provider.
@@ -291,7 +297,8 @@ Own L1 only: issuer discovery, key rotation, STS exchange, SigV4 forwarding,
 per-lease cache, revoke refusing exchange, `latch oidc trust aws`. Migrate
 the existing exchange path rather than adding a second. Tests: mock STS and
 S3, rotation, revoke racing exchange; STS fixtures in AWS's XML response
-format; a new ES256 signing key, not the Hub's Ed25519 keys. Do not touch
+format; a new ES256 signing key, not the Hub's Ed25519 keys, in the
+Secure Enclave if the spike in L1 step 2 passes. Do not touch
 MCP, Relay or SEAM.md.
 Real AWS only with Owen's authorization. Done-when as in L1.
 
