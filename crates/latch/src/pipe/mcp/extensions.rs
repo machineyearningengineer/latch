@@ -79,6 +79,7 @@ impl McpExtensions {
     pub fn capabilities_json() -> Value {
         json!({
             "tools": {},
+            "resources": {},
             "extensions": {
                 "io.modelcontextprotocol/events": {
                     "list": true,
@@ -201,7 +202,7 @@ impl McpExtensions {
     }
 }
 
-/// Loads skill definitions from `skills_dir` (`*.toml` or `*/SKILL.md`) and filters
+/// Loads legacy TOML definitions and filters
 /// strictly against the active lease's `RouteScope` and each route's `blocked_tools` (`Hide`).
 #[must_use]
 pub fn load_lease_filtered_skills(
@@ -219,7 +220,9 @@ pub fn load_lease_filtered_skills(
     let mut out = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+        if !entry.file_type().is_ok_and(|kind| kind.is_file())
+            || path.extension().and_then(|e| e.to_str()) != Some("toml")
+        {
             continue;
         }
         let Ok(raw) = std::fs::read_to_string(&path) else {
