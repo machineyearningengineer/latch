@@ -1,6 +1,7 @@
-# Latch and Browser Relay seam (draft v2)
+# Latch and Browser Relay seam (draft v4)
 
-Status: draft v3, 2026-12-20, after Astra's xhigh review and a blind review. Owner: the latch
+Status: draft v4, 2026-12-20, after Astra's xhigh review and a blind review; v4 adds
+decisions D6-D9. Owner: the latch
 repository. One named seam editor (the seam thread) edits this file; lane
 threads propose changes to it and never edit it directly.
 
@@ -126,6 +127,15 @@ Every request names one authenticated agent session, alone or together.
   adapter there is no browser spend cap, only the human step.
 - Restoring a known login (loading a jar) is routine and separate from
   irreversible actions.
+- **Policy levels** (D7), the same names and meaning in both tools:
+  `strict` (every guard on, sync and solver locked off), `default` (the
+  consequence defaults above) and `trusted` (gates, denies, hides, caps,
+  copy and navigation guards off for the routes and Identities named).
+  Receipts are kept at every level. Two safety rules hold at every level:
+  a lost reply is never replayed, and only one driver holds an epoch. Only a
+  person raises a level; an agent's request to do so is refused.
+- Argument rules (latch PLAN L9) apply to browser tools too: for example
+  `browser_navigate.url` limited to listed origins.
 - Without a site adapter, generic clicks and keys cannot prove what they buy.
   Those steps are human steps ("you do this"), never guaranteed transaction
   approval.
@@ -198,7 +208,7 @@ its own recovery. Before lanes D, E and F start, the seam editor publishes:
 | P2 OAuth custody | latch | N=1 refresh authority, fencing, durable transfer IDs, lost ACK, recovery, provider rotation |
 | P3 budget | latch | Reservation vs settlement, estimate bound, window rollover, unresolved holds |
 | P4 handoff | relay | Epoch, ticket; takeover changes ownership at once but waits for admitted actions before human input; handback grants inspect only; `done`/`refused`/`unknown` receipts; fairness or timeout for liveness |
-| P5 login custody | seam | Pairing, membership epochs, device removal, key rotation, stale offline copies, replay, deletion tombstones, concurrent session rotation, logout propagation, the strict sync-off switch |
+| P5 login custody | seam | Pairing, membership epochs, device removal, key rotation, stale offline copies, replay, deletion tombstones, concurrent session rotation, logout propagation, the strict sync-off switch, the agent passkey's one-assertion window |
 
 Each model states its bounds. Counterexamples are replayed against real
 integration tests with Quint Connect. Bounded checks do not prove arbitrary
@@ -207,11 +217,19 @@ make claims.
 
 ## Passkeys and WebAuthn
 
-Relay supports two cases: sites that accept an approval or sign-in performed
-on the person's own device (handoff), and Chrome running on the same machine
-as the authenticator. It does not forward arbitrary WebAuthn ceremonies from
-a remote browser to a phone. Executor Browse patches Chromium's WebAuthn for
-its own browser; we do not fork Chromium.
+Shipped: sites that accept an approval or sign-in on the person's own device
+(handoff), and Chrome running on the same machine as the authenticator.
+Planned (Relay R10, D6):
+- An **agent passkey** per Identity and site, created by Relay and added to
+  the person's account once. Its private key is custody like a password
+  (C2): encrypted on the relay host, never sent to the agent or the Hub, and
+  loaded into the browser only for one approved assertion. The approval is
+  a C4 inbox item naming agent, Identity, origin and action, so the approver
+  always sees who asked.
+- **Forwarding** to the person's own Chrome through `webAuthenticationProxy`
+  and `remoteDesktopClientOverride`, only where enterprise policy allows the
+  viewer's origin, after a spike, and only at the `trusted` level.
+We do not fork Chromium for WebAuthn, as Executor Browse does.
 
 ## Decisions (Owen, 2026-12-20)
 
@@ -244,3 +262,12 @@ its own browser; we do not fork Chromium.
   hosts.
 - **D5. Chrome Web Store: yes.** Pay the one-off $5 developer registration
   when lane F ships the extension, so nobody loads it in developer mode.
+- **D6. Match Browser Use per agent.** Fold in: a proxy per Identity,
+  attaching to any cloud browser over CDP, standby, an agent passkey per
+  Identity, and the forwarding spike (Relay R6, R9, R10).
+- **D7. As open as the person wants.** Three policy levels (C3). `trusted`
+  removes every restriction except the two safety rules.
+- **D8. CAPTCHA: a plug-in, off by default.** No in-house solver.
+- **D9. No Chromium fork for stealth.** Real headed Chrome, a small CDP
+  footprint and a proxy per Identity; attach a cloud browser for fork-grade
+  stealth.

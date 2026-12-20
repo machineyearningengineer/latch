@@ -1,6 +1,7 @@
 # Latch plan (draft)
 
-Status: draft v3, 2026-12-20, after Astra's xhigh review and a blind review. Companion files:
+Status: draft v4, 2026-12-20, after Astra's xhigh review and a blind review; v4 adds
+Owen's power and control decisions (D6-D9 in SEAM.md). Companion files:
 [SEAM.md](SEAM.md) for everything shared with Browser Relay, and Browser
 Relay's `docs/PLAN.md`.
 
@@ -161,6 +162,11 @@ Implements SEAM.md C3.
   expire (default 30 days). Visible and revocable in the inbox.
 - Site adapters start with the few sites where money moves. Without one, a
   consequential step is a human step, not a guaranteed approval.
+- Three policy levels (SEAM C3, D7): `strict`, `default` and `trusted`.
+  `trusted` turns every gate, deny, hide and cap off for the routes and
+  Identities it names, and still records receipts. The two safety rules
+  (never replay a lost reply; one driver per epoch) cannot be turned off.
+  Raising a level needs a person's approval, never an agent's request.
 
 ### L5. One approval inbox
 
@@ -170,7 +176,9 @@ Target: a paired phone gets a notification and approves with a passkey in one
 tap, no app install; permission requests and human steps in one list;
 standing grants visible and revocable there. A missing login follows one
 path: load a synced jar if one exists; otherwise one private notification
-opens live sign-in.
+opens live sign-in. A passkey sign-in by an agent passkey (Relay R10) is an
+inbox item naming agent, Identity, origin and action; approving it allows
+exactly one assertion.
 
 ### L6. Setup: nothing to configure
 
@@ -233,12 +241,32 @@ ever needed.
   on parsers, mutants, Kani or Verus for the laws, Quint models with Connect
   for protocols, nightly CI, and a fresh-VM first-run test.
 
+### L9. Tool surfaces per job (lane E)
+
+Port's "virtual MCP" pattern (one endpoint per job, exposing only its tools)
+is mostly here: `--profile`, `[scopes]` and `--servers` pick the endpoint,
+`--compact` keeps tool lists out of context, `hide` and `deny` drop tools,
+custody runs each tool as its caller, and `gate` adds the human approval Port
+lacks. Two gaps:
+- **Argument rules** on any MCP tool or HTTP route: fixed values, allowed
+  values and patterns per argument, checked in the kernel before dispatch
+  (for example `deploy.env in [test, staging]`). A violation is a `deny`
+  with the rule named, never a silent rewrite. Add a kernel law: a call that
+  passes its rules is never widened by them.
+- **Virtual tools**: a profile can expose a tool under a new name with
+  hidden fixed arguments and its own description. The underlying tool stays
+  hidden. Receipts record both names.
+
+Done when a `cve-patching` profile exposes only read tools plus `open_pr`,
+cannot reach `merge_pull_request`, and a call with a forbidden argument value
+is denied with a test.
+
 ## Order
 
 1. L1 OIDC upstream now (lane A), in parallel with Relay's lanes B and C.
 2. SEAM.md v1 agreed with schemas and fixtures, then L3 before anything puts
    latch in front of Relay.
-3. L2, L4, L5.
+3. L2, L4, L5, L9.
 4. L6 fresh-VM tests as each piece lands.
 5. L7 throughout; P1 to P3 after the seam lands.
 
