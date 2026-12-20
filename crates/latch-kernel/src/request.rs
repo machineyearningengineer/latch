@@ -37,8 +37,10 @@ pub const STRIPPED_HEADERS: &[&str] = &[
     "x-api-key",
     "x-goog-api-key",
     "x-amz-security-token",
+    "x-amz-s3session-token",
     "x-amz-date",
     "x-amz-content-sha256",
+    "x-amz-region-set",
     "dpop",
     "host",
     "content-length",
@@ -55,6 +57,17 @@ pub const STRIPPED_HEADERS: &[&str] = &[
 
 /// Header-name prefixes never forwarded from a caller (latch control headers).
 pub const STRIPPED_HEADER_PREFIXES: &[&str] = &["x-latch-"];
+
+/// Query parameter names (compared decoded, case-insensitively) that carry
+/// AWS request authentication. A caller's presigned or SigV2 credentials must
+/// never ride along with the signature latch adds, so any request carrying
+/// one is refused, on every route.
+pub const RESERVED_QUERY_PARAMS: &[&str] = &["awsaccesskeyid"];
+
+/// Reserved query-name prefixes, compared like [`RESERVED_QUERY_PARAMS`]:
+/// every `X-Amz-*` presign parameter (`X-Amz-Signature`,
+/// `X-Amz-Credential`, `X-Amz-Security-Token` and the rest).
+pub const RESERVED_QUERY_PREFIXES: &[&str] = &["x-amz-"];
 
 /// Why a request could not be represented unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -83,6 +96,8 @@ pub enum RequestError {
     QueryCharacter,
     #[error("query contains an empty parameter or name")]
     EmptyQueryParam,
+    #[error("query carries request-authentication parameters")]
+    ReservedQueryParam,
     #[error("upstream host is invalid")]
     Host,
     #[error("header name is invalid")]
@@ -100,7 +115,9 @@ pub struct RawPath(String);
 impl RawPath {
     /// Validates a path without changing a byte of it.
     ///
-    /// Accepts RFC 3986 path characters and well-formed `%HH` escapes. Rejects
+    /// Accepts RFC 3986 path characters except `+`, and well-formed `%HH`
+    /// escapes. `+` is refused because some upstreams (S3 among them) can read
+    /// it as a space while policy would read it as a plus; send `%2B`. Rejects
     /// whitespace, controls, non-ASCII, `?`, `#`, `\`, characters a URL parser
     /// would percent-encode (`"`, `<`, `>`, `` ` ``, `{`, `}`), other
     /// non-RFC 3986 characters (`[`, `]`, `^`, `|`), escapes that decode to a
@@ -129,7 +146,7 @@ impl RawPath {
                 i += 3;
                 continue;
             }
-            if !is_path_byte(b) {
+            if b == b'+' || !is_path_byte(b) {
                 return Err(RequestError::PathCharacter);
             }
             i += 1;
@@ -177,24 +194,41 @@ impl RawPath {
 
     /// Segment-wise prefix match on decoded segments, never collapsing empty
     /// ones: `/b/a` does not match `/b//a`, and `/v1/users` does not match
-    /// `/v1/users_admin`. A trailing `/` on `prefix` is ignored, so `/b/` and
-    /// `/b` both match `/b/key`; `/` matches every path.
+    /// `/v1/users_admin`.
+    ///
+    /// A prefix ending in `/` (or `%2F`) covers only what lies below that
+    /// separator: `/b/team/` matches `/b/team/` and `/b/team/k`, never
+    /// `/b/team`, and `/b/team//` never matches `/b/team/`. A prefix without
+    /// one also matches the path itself: `/b/team` matches `/b/team` and
+    /// `/b/team/k`. `/` matches every path.
     #[must_use]
     pub fn matches_prefix(&self, prefix: &Self) -> bool {
         let mut want = prefix.segments();
-        if want.last().is_some_and(Vec::is_empty) {
+        let below = want.last().is_some_and(Vec::is_empty);
+        if below {
             want.pop();
         }
         let have = self.segments();
-        have.len() >= want.len() && have.iter().zip(&want).all(|(h, w)| h == w)
+        let deep_enough = if below {
+            have.len() > want.len()
+        } else {
+            have.len() >= want.len()
+        };
+        deep_enough && have.iter().zip(&want).all(|(h, w)| h == w)
     }
 
-    /// The equivalent [`CanonicalPath`], only when canonicalization would not
-    /// change a byte. Paths with `//`, a trailing slash, lowercase escapes or
-    /// escapes `CanonicalPath` refuses return `None`, so policy written against
-    /// `CanonicalPath` denies them rather than matching a rewritten path.
+    /// The equivalent [`CanonicalPath`], only for a path with no
+    /// percent-escapes that canonicalization leaves byte-identical. Paths with
+    /// `//`, a trailing slash or any escape return `None`, so policy written
+    /// against `CanonicalPath` denies them rather than matching a rewritten
+    /// path. Escapes are refused because `CanonicalPath` policy compares
+    /// encoded bytes: `/b/%61dmin` would miss a rule on `/b/admin` that
+    /// [`Self::matches_prefix`] applies.
     #[must_use]
     pub fn to_canonical(&self) -> Option<CanonicalPath> {
+        if self.0.contains('%') {
+            return None;
+        }
         CanonicalPath::parse(&self.0)
             .ok()
             .filter(|c| c.as_str() == self.0)
@@ -259,6 +293,21 @@ impl RawQuery {
         Ok(Self(raw.to_owned()))
     }
 
+    /// `true` when a parameter name, decoded and compared case-insensitively,
+    /// is in [`RESERVED_QUERY_PARAMS`] or starts with a
+    /// [`RESERVED_QUERY_PREFIXES`] entry.
+    #[must_use]
+    pub fn has_reserved_param(&self) -> bool {
+        self.params().any(|p| {
+            let mut name = decode(p.name);
+            name.make_ascii_lowercase();
+            RESERVED_QUERY_PARAMS.iter().any(|r| name == r.as_bytes())
+                || RESERVED_QUERY_PREFIXES
+                    .iter()
+                    .any(|r| name.starts_with(r.as_bytes()))
+        })
+    }
+
     /// The query exactly as received, without the leading `?`.
     #[must_use]
     pub fn as_str(&self) -> &str {
@@ -294,19 +343,28 @@ pub struct UpstreamHost {
 impl UpstreamHost {
     /// Parses `name`, `name:port`, an IPv4 literal or a bracketed IPv6 literal.
     /// ASCII letters are lowercased, as URL parsing does; userinfo is refused.
+    ///
+    /// Only the form a URL parser serializes unchanged is accepted: IP
+    /// literals must be canonical (`127.0.0.1`, not `127.1` or `0x7f.0.0.1`;
+    /// `[::1]`, not `[0:0:0:0:0:0:0:1]`), and the default ports 80 and 443 are
+    /// refused because serialization drops them for their scheme.
     pub fn parse(raw: &str) -> Result<Self, RequestError> {
         if raw.is_empty() || raw.len() > MAX_HOST_BYTES {
             return Err(RequestError::Host);
         }
         let lower = raw.to_ascii_lowercase();
         let (name, port) = split_port(&lower)?;
+        if matches!(port, Some(80 | 443)) {
+            return Err(RequestError::Host);
+        }
         let valid = if let Some(inner) = name.strip_prefix('[') {
             inner.strip_suffix(']').is_some_and(|v6| {
-                v6.contains(':')
-                    && v6
-                        .bytes()
-                        .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+                v6.parse::<core::net::Ipv6Addr>()
+                    .is_ok_and(|a| !v6.contains('.') && a.to_string() == v6)
             })
+        } else if ends_in_number(name) {
+            name.parse::<core::net::Ipv4Addr>()
+                .is_ok_and(|a| a.to_string() == name)
         } else {
             name.len() <= 253
                 && name.split('.').all(|label| {
@@ -360,16 +418,20 @@ impl UpstreamHost {
 pub struct AllowedHeaders(Vec<(String, Vec<u8>)>);
 
 impl AllowedHeaders {
-    /// Filters and validates caller headers. A stripped header is dropped; an
-    /// invalid name or a value with a control byte other than tab rejects the
-    /// whole request.
+    /// Filters and validates caller headers. A stripped header is dropped, as
+    /// is any header a `Connection` header nominates (RFC 9110 section 7.6.1);
+    /// an invalid name or a value with a control byte other than tab rejects
+    /// the whole request.
     pub fn from_caller<'a, I>(headers: I) -> Result<Self, RequestError>
     where
         I: IntoIterator<Item = (&'a str, &'a [u8])>,
     {
-        let mut kept = Vec::new();
-        let mut total = 0usize;
+        let mut seen = Vec::new();
+        let mut nominated: Vec<String> = Vec::new();
         for (name, value) in headers {
+            if seen.len() > MAX_HEADERS.saturating_mul(2) {
+                return Err(RequestError::TooManyHeaders);
+            }
             if name.is_empty() || !name.bytes().all(is_token_byte) {
                 return Err(RequestError::HeaderName);
             }
@@ -377,7 +439,19 @@ impl AllowedHeaders {
                 return Err(RequestError::HeaderValue);
             }
             let lower = name.to_ascii_lowercase();
-            if is_stripped_header(&lower) {
+            if lower == "connection" {
+                nominated.extend(
+                    value
+                        .split(|&b| b == b',')
+                        .map(|t| String::from_utf8_lossy(t.trim_ascii()).to_ascii_lowercase()),
+                );
+            }
+            seen.push((lower, value));
+        }
+        let mut kept = Vec::new();
+        let mut total = 0usize;
+        for (lower, value) in seen {
+            if is_stripped_header(&lower) || nominated.contains(&lower) {
                 continue;
             }
             total = total
@@ -433,7 +507,9 @@ pub struct UpstreamRequest {
 
 impl UpstreamRequest {
     /// Assembles a request. `base_path` is the route's configured path prefix:
-    /// empty, or a [`RawPath`]-valid path without a trailing `/`.
+    /// empty, or a [`RawPath`]-valid path without a trailing `/`. The joined
+    /// path must itself be a valid [`RawPath`] (length and segment limits),
+    /// and a query carrying request-authentication parameters is refused.
     pub fn new(
         method: HttpMethod,
         host: UpstreamHost,
@@ -446,11 +522,9 @@ impl UpstreamRequest {
         {
             return Err(RequestError::BasePath);
         }
-        let joined = base_path.len().saturating_add(path.as_str().len());
-        if joined > MAX_PATH_BYTES {
-            return Err(RequestError::PathTooLong {
-                max: MAX_PATH_BYTES,
-            });
+        RawPath::parse(&format!("{base_path}{}", path.as_str()))?;
+        if query.as_ref().is_some_and(RawQuery::has_reserved_param) {
+            return Err(RequestError::ReservedQueryParam);
         }
         Ok(Self {
             method,
@@ -502,6 +576,16 @@ impl UpstreamRequest {
             None => self.upstream_path(),
         }
     }
+}
+
+/// WHATWG URL "ends in a number": the last label is all digits or `0x` hex,
+/// so a URL parser reads the whole host as an IPv4 address.
+fn ends_in_number(name: &str) -> bool {
+    let last = name.rsplit('.').next().unwrap_or(name);
+    (!last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()))
+        || last
+            .strip_prefix("0x")
+            .is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 fn split_port(lower: &str) -> Result<(&str, Option<u16>), RequestError> {

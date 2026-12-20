@@ -2,7 +2,7 @@
 //! signed is what is sent.
 #![allow(clippy::unwrap_used)]
 
-use latch_kernel::{RawPath, RawQuery};
+use latch_kernel::{AllowedHeaders, HttpMethod, RawPath, RawQuery, UpstreamHost, UpstreamRequest};
 use proptest::prelude::*;
 
 /// Path segments mixing ordinary text, escapes in both cases, an encoded `/`,
@@ -21,7 +21,7 @@ fn arb_segment() -> impl Strategy<Value = String> {
             "%7e",
             "%2F",
             "%e2%82%ac",
-            "+",
+            "%2B",
             "=",
             "@",
             ":",
@@ -41,6 +41,18 @@ fn arb_segment() -> impl Strategy<Value = String> {
 
 fn arb_path() -> impl Strategy<Value = String> {
     prop::collection::vec(arb_segment(), 1..6).prop_map(|segs| format!("/{}", segs.join("/")))
+}
+
+/// Authority-shaped strings: names, numeric labels, hex, IPv6 pieces, ports.
+fn arb_host() -> impl Strategy<Value = String> {
+    prop::collection::vec(
+        prop::sample::select(vec![
+            "a", "B", "0", "1", "127", "255", "256", "0x7f", "00", ".", "-", "_", ":", "443",
+            "8080", "[", "]", "::", "ffff", "db8", "@",
+        ]),
+        1..9,
+    )
+    .prop_map(|parts| parts.concat())
 }
 
 fn arb_query() -> impl Strategy<Value = String> {
@@ -100,8 +112,8 @@ proptest! {
     }
 
     /// Collapsing a `//` never yields a path that matches the uncollapsed one,
-    /// in either direction. (`b` must not decode to a trailing empty segment,
-    /// which a prefix ignores.)
+    /// in either direction. (`b` must name a non-empty last segment: when it
+    /// does not, `/a/` is a directory prefix and rightly covers `/a//`.)
     #[test]
     fn collapsed_and_uncollapsed_paths_never_match(a in arb_segment(), b in arb_segment()) {
         prop_assume!(!b.is_empty() && !b.to_ascii_lowercase().ends_with("%2f"));
@@ -142,5 +154,41 @@ proptest! {
             }
             cut = head;
         }
+    }
+
+    /// Every accepted authority survives URL parsing unchanged.
+    #[test]
+    fn accepted_hosts_survive_url_parsing_unchanged(h in arb_host()) {
+        if let Ok(host) = UpstreamHost::parse(&h) {
+            let url = url::Url::parse(&format!("https://{}/", host.as_str()));
+            prop_assert!(url.is_ok(), "{} rejected by URL parsing", h);
+            let url = url.unwrap();
+            let port = url.port().map(|p| format!(":{p}")).unwrap_or_default();
+            prop_assert_eq!(format!("{}{port}", url.host_str().unwrap()), host.as_str());
+        }
+    }
+
+    /// The assembled request is exactly what a URL parser sends: joined path,
+    /// and an empty query kept distinct from no query.
+    #[test]
+    fn assembled_requests_survive_url_parsing_unchanged(
+        h in prop::sample::select(vec!["s3.us-east-1.amazonaws.com", "127.0.0.1:9000", "[::1]:8443"]),
+        base in prop::sample::select(vec!["", "/v1", "/a//b"]),
+        p in arb_path(),
+        q in prop::option::of(arb_query()),
+    ) {
+        let (Ok(path), Ok(host)) = (RawPath::parse(&p), UpstreamHost::parse(h)) else {
+            return Ok(());
+        };
+        let query = q.as_deref().map(|q| RawQuery::parse(q).unwrap());
+        let Ok(req) = UpstreamRequest::new(
+            HttpMethod::Get, host, base, path, query, AllowedHeaders::default(),
+        ) else {
+            return Ok(());
+        };
+        let url = url::Url::parse(&format!("https://{h}{}", req.path_and_query())).unwrap();
+        prop_assert_eq!(url.path(), req.upstream_path());
+        prop_assert_eq!(url.query(), q.as_deref());
+        prop_assert!(RawPath::parse(url.path()).is_ok());
     }
 }

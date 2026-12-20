@@ -14,7 +14,7 @@ fn raw_path_keeps_every_byte() {
         "/bucket/key/",
         "/bucket/a%2fb",
         "/bucket/%e2%82%AC",
-        "/b/it's+(1),a=b;c:d@e!$*~",
+        "/b/it's%2B(1),a=b;c:d@e!$*~",
         "/b/...",
         "/b/.hidden",
         "/b/a..b",
@@ -51,6 +51,7 @@ fn raw_path_rejects_what_a_url_parser_would_rewrite() {
         "/a#b",
         "/é",
         "/a\tb",
+        "/b/team+red/k",
     ] {
         assert!(RawPath::parse(raw).is_err(), "{raw} should be rejected");
     }
@@ -105,6 +106,16 @@ fn prefix_matching_is_segment_wise_and_never_collapses() {
     assert!(m("/b//a", "/b//a"));
     assert!(!m("/v1/users_admin", "/v1/users"));
     assert!(!m("/b", "/b/a"));
+    // A trailing separator on the prefix covers only what lies below it.
+    assert!(m("/b/team/", "/b/team/"));
+    assert!(m("/b/team/k", "/b/team/"));
+    assert!(m("/b/team//", "/b/team/"));
+    assert!(!m("/b/team", "/b/team/"));
+    assert!(!m("/b/team/", "/b/team//"));
+    assert!(!m("/b/team", "/b/team%2F"));
+    assert!(m("/b/team/k", "/b/team%2f"));
+    assert!(m("/b/team", "/b/team"));
+    assert!(m("/b/team/", "/b/team"));
     // Escapes match their decoded form, and an encoded slash cannot dodge a rule.
     assert!(m("/b/%61", "/b/a"));
     assert!(m("/b/a%2Fsecret", "/b/a"));
@@ -125,7 +136,17 @@ fn to_canonical_only_when_unchanged() {
     assert!(path("/b/k/").to_canonical().is_none());
     assert!(path("/b/%e2%82%ac").to_canonical().is_none());
     assert!(path("/b/a%2Fb").to_canonical().is_none());
-    assert!(path("/b/%41").to_canonical().is_some());
+    assert!(path("/b/%41").to_canonical().is_none());
+}
+
+#[test]
+fn to_canonical_never_hides_an_escaped_rule_match() {
+    // Raw matching sees through the escape; the canonical bridge must not
+    // hand policy a path that would miss the same rule.
+    let rule = path("/bucket/admin");
+    let escaped = path("/bucket/%61dmin/item");
+    assert!(escaped.matches_prefix(&rule));
+    assert!(escaped.to_canonical().is_none());
 }
 
 #[test]
@@ -167,6 +188,22 @@ fn query_rejects_rewritable_or_ambiguous_input() {
         );
     }
     let many = vec!["a=1"; MAX_QUERY_PARAMS + 1].join("&");
+    assert!(
+        !RawQuery::parse("prefix=x&x-id=GetObject")
+            .unwrap()
+            .has_reserved_param()
+    );
+    for raw in [
+        "X-Amz-Signature=fake",
+        "a=1&X-Amz-Security-Token=caller",
+        "x-amz-credential=k",
+        "%58-Amz-Signature=fake",
+        "X%2dAMZ%2dDate=1",
+        "AWSAccessKeyId=k&Signature=s",
+        "X-Amz-S3session-Token",
+    ] {
+        assert!(RawQuery::parse(raw).unwrap().has_reserved_param(), "{raw}");
+    }
     assert!(matches!(
         RawQuery::parse(&many),
         Err(RequestError::TooManyQueryParams { .. })
@@ -183,7 +220,20 @@ fn host_parses_names_ports_and_literals() {
     let h = UpstreamHost::parse("[::1]:8443").unwrap();
     assert_eq!((h.name(), h.port()), ("[::1]", Some(8443)));
     assert_eq!(UpstreamHost::parse("[::1]").unwrap().name(), "[::1]");
+    assert!(UpstreamHost::parse("[2001:db8::1]").is_ok());
+    assert!(UpstreamHost::parse("my_host.internal").is_ok());
     for bad in [
+        "127.1",
+        "0x7f.0.0.1",
+        "127.000.0.1",
+        "foo.0x1",
+        "foo.123",
+        "[0:0:0:0:0:0:0:1]",
+        "[:::]",
+        "[::ffff:1.2.3.4]",
+        "[2001:DB8::1]x",
+        "host:443",
+        "host:80",
         "",
         "user@host",
         "host:",
@@ -211,6 +261,10 @@ fn headers_strip_credentials_and_keep_order() {
         ("x-amz-date", b"d"),
         ("X-Amz-Content-Sha256", b"UNSIGNED-PAYLOAD"),
         ("X-Latch-Obo-User", b"u"),
+        ("X-Amz-S3session-Token", b"s"),
+        ("X-Amz-Region-Set", b"*"),
+        ("Connection", b"keep-alive, X-Local"),
+        ("x-local", b"example"),
         ("DPoP", b"p"),
         ("x-api-key", b"k"),
         ("Cookie", b"c"),
@@ -285,6 +339,25 @@ fn request_joins_base_path_without_rewriting() {
     )
     .unwrap();
     assert_eq!(bare.path_and_query(), "/bucket/key");
+
+    let deep = UpstreamRequest::new(
+        HttpMethod::Get,
+        UpstreamHost::parse("h").unwrap(),
+        "/v1",
+        path(&"/a".repeat(MAX_PATH_SEGMENTS)),
+        None,
+        AllowedHeaders::default(),
+    );
+    assert!(matches!(deep, Err(RequestError::TooManySegments { .. })));
+    let presigned = UpstreamRequest::new(
+        HttpMethod::Get,
+        UpstreamHost::parse("s3.amazonaws.com").unwrap(),
+        "",
+        path("/b/k"),
+        Some(RawQuery::parse("X-Amz-Security-Token=caller&X-Amz-Signature=fake").unwrap()),
+        AllowedHeaders::default(),
+    );
+    assert_eq!(presigned, Err(RequestError::ReservedQueryParam));
 
     for base in ["/v1/", "v1", "/a/../b", "/a b"] {
         assert_eq!(
