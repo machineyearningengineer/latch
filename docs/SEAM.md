@@ -140,7 +140,8 @@ Every request names one authenticated agent session, alone or together.
 - Restoring a known login (loading a jar) is routine and separate from
   irreversible actions.
 - **Policy levels** (D7), the same names and meaning in both tools:
-  `strict` (every guard on, sync and solver locked off), `default` (the
+  `strict` (every guard on, sync locked off, CAPTCHAs go straight to the
+  person), `default` (the
   consequence defaults above) and `trusted`.
   `trusted` is a relaxation a person approves for named routes or
   Identities, with an expiry, inside the authority that person already
@@ -149,7 +150,7 @@ Every request names one authenticated agent session, alone or together.
   approved on its own: type passwords (on at every level today), copy out
   of password fields, and reveal a password Relay stores for that Identity.
   Revealing a password puts it in the agent's transcript, where it cannot be
-  recalled; the approval says so. Forwarding, sync and the CAPTCHA solver
+  recalled; the approval says so. Forwarding, sync and CAPTCHA handling
   keep their own switches and are not implied by `trusted`.
   Never relaxed at any level: authentication and revoke, a lost reply is
   never replayed, one driver per epoch with ticket checks, receipts, and
@@ -313,11 +314,12 @@ We do not fork Chromium for WebAuthn, as Executor Browse does.
   password powers are separate switches; the safety rules and latch's
   invariants never relax. (v5 narrows v4's "removes every restriction",
   which would have broken latch's invariants.)
-- **D8. CAPTCHA: avoid, click, then a vendor plug-in that is off by
-  default.** Relay avoids challenges (clean IP, real Chrome) and clicks a
-  checkbox challenge itself. Adding a vendor key is the opt-in; Relay
-  enforces the setting at cloud providers that solve by default. No
-  in-house puzzle solver.
+- **D8. CAPTCHA: our own, no external services.** Relay avoids challenges
+  (clean IP, real Chrome), clicks checkbox challenges itself, and lets the
+  agent's own model try a puzzle, all on by default; then the person takes
+  over in the viewer (shipped). No paid solving service, ever. Cloud
+  providers' built-in solving is off unless the person turns it on for
+  that backend.
 - **D9. No Chromium fork for stealth.** Real headed Chrome, a small CDP
   footprint and a proxy per Identity; attach a cloud browser for fork-grade
   stealth.
