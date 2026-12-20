@@ -4,6 +4,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+mod seam;
+
 const MAX_RS_LINES: usize = 800;
 const MAX_RS_BYTES: usize = 36 * 1024;
 const MAX_ANY_TRACKED_BYTES: usize = 100 * 1024;
@@ -28,8 +30,8 @@ const ALLOWED_ROOT_FILES: &[&str] = &[
 ];
 
 const ALLOWED_ROOT_DIRS: &[&str] = &[
-    ".cargo", ".github", "assets", "bench", "crates", "docs", "fuzz", "npm", "scripts", "site",
-    "xtask",
+    ".cargo", ".github", "assets", "bench", "crates", "docs", "fuzz", "npm", "scripts", "seam",
+    "site", "xtask",
 ];
 
 const BANNED_KERNEL_DEPS: &[&str] = &[
@@ -89,8 +91,9 @@ fn main() -> ExitCode {
         "gate-types" => run_gate_types(&root),
         "gate-sql" => run_gate_sql(&root, locked),
         "test" => run_tests(&root, locked),
+        "seam" => seam::run(&root, &args, locked),
         other => Err(format!(
-            "unknown xtask '{other}' (expected: gate | quick | fmt | clippy | gate-repo | gate-types | gate-sql | test)"
+            "unknown xtask '{other}' (expected: gate | quick | fmt | clippy | gate-repo | gate-types | gate-sql | test | seam)"
         )),
     };
 
@@ -112,6 +115,7 @@ fn run_all(root: &Path, locked: bool) -> Result<(), String> {
     run_gate_repo(root)?;
     run_gate_types(root)?;
     run_gate_sql(root, locked)?;
+    seam::gate(root)?;
     run_optional_external_checks(root)?;
     run_tests(root, locked)?;
     Ok(())
