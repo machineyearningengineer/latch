@@ -58,13 +58,40 @@ pub(super) fn parse_assume_role(body: &str) -> Result<StsCredentials, OidcError>
         }
         Ok(Zeroizing::new(text.to_owned()))
     };
-    // Latch keeps its own, shorter expiry; the element must still be there.
-    field("Expiration")?;
+    // Latch keeps its own, shorter expiry; the element must still be a time.
+    if !is_timestamp(&field("Expiration")?) {
+        return Err(malformed());
+    }
     Ok(StsCredentials {
         access_key_id: field("AccessKeyId")?,
         secret_access_key: field("SecretAccessKey")?,
         session_token: field("SessionToken")?,
     })
+}
+
+/// `2026-12-20T12:15:00Z`, with optional fractional seconds.
+fn is_timestamp(t: &str) -> bool {
+    let b = t.as_bytes();
+    let digits =
+        |r: std::ops::Range<usize>| b.get(r).is_some_and(|d| d.iter().all(u8::is_ascii_digit));
+    let fraction = b.get(19..b.len().saturating_sub(1)).is_some_and(|f| {
+        f.is_empty()
+            || (f.len() >= 2 && f.first() == Some(&b'.') && f[1..].iter().all(u8::is_ascii_digit))
+    });
+    b.len() >= 20
+        && digits(0..4)
+        && b.get(4) == Some(&b'-')
+        && digits(5..7)
+        && b.get(7) == Some(&b'-')
+        && digits(8..10)
+        && b.get(10) == Some(&b'T')
+        && digits(11..13)
+        && b.get(13) == Some(&b':')
+        && digits(14..16)
+        && b.get(16) == Some(&b':')
+        && digits(17..19)
+        && b.last() == Some(&b'Z')
+        && fraction
 }
 
 fn malformed() -> OidcError {
@@ -80,7 +107,7 @@ fn one<'a>(node: &'a Node, name: &str) -> Option<&'a Node> {
 
 fn parse(body: &str) -> Result<Node, OidcError> {
     let mut rest = body.trim_start_matches('\u{feff}');
-    if rest.starts_with("<?xml") {
+    if rest.starts_with("<?xml ") || rest.starts_with("<?xml?>") {
         let end = rest.find("?>").ok_or_else(malformed)?;
         rest = rest.get(end + 2..).ok_or_else(malformed)?;
     }

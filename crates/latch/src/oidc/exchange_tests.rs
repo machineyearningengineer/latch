@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
@@ -344,6 +345,38 @@ async fn a_revoke_during_the_exchange_wins() {
     assert_eq!(sts.calls(), 1);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoke_landing_after_the_last_check_still_purges() {
+    let master = MasterKey::generate().unwrap();
+    let (home, _) = issuer_home(&master);
+    let sts = MockSts::start("/", |_, n| (200, aws_reply(n))).await;
+    let ex = Arc::new(Exchanger::new(home.path().to_path_buf()));
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let purger = Mutex::new(None);
+    // On the last check, a revoke starts on another thread: it marks the
+    // lease and purges, as `broadcast_revocations` does.
+    let revoked = || {
+        if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+            let ex = Arc::clone(&ex);
+            *purger.lock().unwrap() = Some(std::thread::spawn(move || ex.purge(&[[0xAA; 16]])));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        false
+    };
+    ex.credentials(
+        &master,
+        &client(),
+        &lease(12, "*"),
+        &aws(&sts.url),
+        &revoked,
+        T0_MS,
+    )
+    .await
+    .unwrap();
+    purger.lock().unwrap().take().unwrap().join().unwrap();
+    assert_eq!(ex.cached(), 0);
+}
+
 #[tokio::test]
 async fn revoking_any_ancestor_purges_the_entry() {
     let master = MasterKey::generate().unwrap();
@@ -528,7 +561,17 @@ fn only_the_pinned_endpoint_receives_a_token() {
         assert!(aws(None, Some(bad), true).is_err(), "{bad}");
     }
     assert!(aws(None, Some("http://127.0.0.1:9/"), false).is_err());
-    for region in ["EU-WEST-2", "eu_west_2", "-eu", "a", "eu.west"] {
+    assert!(aws(Some("us-gov-west-1"), None, false).is_ok());
+    for region in [
+        "EU-WEST-2",
+        "eu_west_2",
+        "-eu",
+        "a",
+        "eu.west",
+        "s3",
+        "eu-west",
+        "eu--2",
+    ] {
         assert!(aws(Some(region), None, false).is_err(), "{region}");
     }
     assert_eq!(
@@ -550,7 +593,7 @@ fn the_xml_reader_takes_the_documented_shape_only() {
     // Namespace prefixes, character references and a BOM are fine.
     let prefixed = "\u{feff}<a:AssumeRoleWithWebIdentityResponse xmlns:a=\"x\"><a:AssumeRoleWithWebIdentityResult><a:Credentials>\
         <a:AccessKeyId>AS&#73;A</a:AccessKeyId><a:SecretAccessKey>s&#x2F;k</a:SecretAccessKey>\
-        <a:SessionToken>t&lt;</a:SessionToken><a:Expiration>e</a:Expiration>\
+        <a:SessionToken>t&lt;</a:SessionToken><a:Expiration>2026-12-20T12:15:00.123Z</a:Expiration>\
         </a:Credentials></a:AssumeRoleWithWebIdentityResult></a:AssumeRoleWithWebIdentityResponse>";
     let p = parse_assume_role(prefixed).unwrap();
     assert_eq!(p.access_key_id.as_str(), "ASIA");
@@ -591,6 +634,10 @@ fn the_xml_reader_takes_the_documented_shape_only() {
             .replace("</Credentials>", "</:Credentials>"),
         // No control characters by reference.
         good.replace("ASIAFAKE1", "ASIA&#0;FAKE1"),
+        format!("<?xml-stylesheet href='x'?>{good}"),
+        good.replace("<Credentials>", "<Credentials a=\"&unknown;\">"),
+        good.replace("<Credentials>", "<Credentials broken=>"),
+        good.replace("2026-12-20T12:15:00Z", "e"),
         String::new(),
     ];
     for (i, body) in bad.iter().enumerate() {

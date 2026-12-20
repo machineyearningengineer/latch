@@ -98,12 +98,18 @@ pub fn sts_endpoint(
 
 /// An AWS region name such as `eu-west-2`.
 pub fn validate_region(region: &str) -> Result<(), OidcError> {
-    let ok = (2..=32).contains(&region.len())
-        && region
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        && !region.starts_with('-')
-        && !region.ends_with('-');
+    // `us-east-1`, `us-gov-west-1`: a two-letter area, words, a number.
+    let parts: Vec<&str> = region.split('-').collect();
+    let letters = |p: &&str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_lowercase());
+    let ok = region.len() <= 32
+        && parts.len() >= 3
+        && parts.first().is_some_and(|p| p.len() == 2 && letters(p))
+        && parts
+            .last()
+            .is_some_and(|p| (1..=2).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
+        && parts
+            .get(1..parts.len() - 1)
+            .is_some_and(|m| m.iter().all(letters));
     if ok {
         Ok(())
     } else {
