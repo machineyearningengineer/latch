@@ -665,6 +665,9 @@ fn cmd_hub_backup(args: &[String]) -> ExitCode {
                 rep.archive_bytes,
                 rep.hub_public_key_hex
             );
+            if rep.oidc_issuer {
+                println!("included the OIDC issuer and its retired grant names");
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -698,6 +701,17 @@ fn cmd_hub_restore(args: &[String]) -> ExitCode {
                 rep.sqlite_bytes,
                 rep.hub_public_key_hex
             );
+            if rep.oidc_issuer {
+                println!("restored the OIDC issuer and its retired grant names");
+            }
+            for kid in &rep.enclave_keys {
+                println!(
+                    "issuer key {kid} lives in the Secure Enclave of the Mac that made this backup; \
+                     on any other machine it cannot sign. There, run `{app} oidc rotate --prepare --hub`, \
+                     publish, then `{app} oidc rotate --activate --hub`",
+                    app = brand::APP_NAME
+                );
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {

@@ -3,6 +3,12 @@
 //! Packages an online SQLite WAL snapshot + Hub master wrapping key + Hub Ed25519
 //! identity key into a single ChaCha20-Poly1305 AEAD archive encrypted with a
 //! PBKDF2-HMAC-SHA256 key derived from an operator passphrase.
+//!
+//! The archive also carries the Hub's OIDC issuer state (`oidc/issuer.json`):
+//! its keys and every grant name it has used or retired, so a restored Hub
+//! never signs for a retired name again. Old archives without it still
+//! restore. A Secure Enclave issuer key cannot leave the Mac that made it: on
+//! any other machine it refuses to sign until `oidc rotate` replaces it.
 
 use std::num::NonZeroU32;
 use std::path::Path;
@@ -16,6 +22,7 @@ use thiserror::Error;
 use zeroize::Zeroizing;
 
 use crate::custody::crypto::MasterKey;
+use crate::oidc::{Issuer, KeyBackend, KeyState};
 use crate::store::Store;
 
 const DR_MAGIC: &[u8; 16] = b"LATCH-HUB-DR-V1\0";
@@ -38,6 +45,10 @@ pub enum BackupError {
     AuthFailed,
     #[error("crypto error: {0}")]
     Crypto(String),
+    #[error("OIDC issuer state: {0}")]
+    Oidc(#[from] crate::oidc::OidcError),
+    #[error("{0} already holds a different OIDC issuer; restore into an empty state directory")]
+    IssuerConflict(String),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -48,6 +59,9 @@ struct BackupPayload {
     sqlite_db_bytes: Vec<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     enrollment: Option<crate::presence::Enrollment>,
+    /// Added after v1 shipped; absent in older archives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    oidc_issuer: Option<Issuer>,
 }
 
 /// Summary returned after creating or restoring a DR backup.
@@ -56,6 +70,11 @@ pub struct BackupReport {
     pub archive_bytes: usize,
     pub sqlite_bytes: usize,
     pub hub_public_key_hex: String,
+    /// Whether the archive carries an OIDC issuer.
+    pub oidc_issuer: bool,
+    /// Issuer keys that sign or will sign and live in a Secure Enclave: they
+    /// work only on the Mac that created them.
+    pub enclave_keys: Vec<String>,
 }
 
 /// Loads or creates the Hub's persistent 32-byte Ed25519 identity signing key inside `state_dir`.
@@ -126,6 +145,7 @@ pub fn create_hub_backup(
         hub_identity_seed: seed.to_vec(),
         sqlite_db_bytes: sqlite_db_bytes.clone(),
         enrollment: crate::presence::load(&db_path)?,
+        oidc_issuer: Issuer::load(state_dir)?,
     };
     let plaintext = Zeroizing::new(
         serde_json::to_vec(&payload).map_err(|e| BackupError::Crypto(e.to_string()))?,
@@ -174,6 +194,8 @@ pub fn create_hub_backup(
         archive_bytes: archive.len(),
         sqlite_bytes: sqlite_db_bytes.len(),
         hub_public_key_hex: hex_encode(&hub_identity.verifying_key().to_bytes()),
+        oidc_issuer: payload.oidc_issuer.is_some(),
+        enclave_keys: enclave_keys(payload.oidc_issuer.as_ref()),
     })
 }
 
@@ -237,6 +259,23 @@ pub fn restore_hub_backup(
         let _ = std::fs::set_permissions(target_state_dir, std::fs::Permissions::from_mode(0o700));
     }
 
+    // Refuse before writing anything if the target already has another
+    // issuer; replacing it could drop retired grant names.
+    let issuer_lock = match &payload.oidc_issuer {
+        Some(issuer) => {
+            let lock = Issuer::lock(target_state_dir)?;
+            if let Some(existing) = lock.load()?
+                && !same_issuer(&existing, issuer)?
+            {
+                return Err(BackupError::IssuerConflict(
+                    target_state_dir.display().to_string(),
+                ));
+            }
+            Some(lock)
+        }
+        None => None,
+    };
+
     let db_path = target_state_dir.join("state.db");
     // Install the pin before replacing the database. Never import live assertions.
     if let Some(enrollment) = payload.enrollment {
@@ -271,6 +310,10 @@ pub fn restore_hub_backup(
         }
     }
 
+    if let (Some(lock), Some(issuer)) = (&issuer_lock, &payload.oidc_issuer) {
+        lock.save(issuer)?;
+    }
+
     // Verify restored SQLite DB opens cleanly.
     let _verified_store = Store::open(&db_path)?;
 
@@ -278,7 +321,26 @@ pub fn restore_hub_backup(
         archive_bytes: raw.len(),
         sqlite_bytes: payload.sqlite_db_bytes.len(),
         hub_public_key_hex: hex_encode(&hub_identity.verifying_key().to_bytes()),
+        oidc_issuer: payload.oidc_issuer.is_some(),
+        enclave_keys: enclave_keys(payload.oidc_issuer.as_ref()),
     })
+}
+
+fn same_issuer(a: &Issuer, b: &Issuer) -> Result<bool, BackupError> {
+    let json = |i: &Issuer| serde_json::to_vec(i).map_err(|e| BackupError::Crypto(e.to_string()));
+    Ok(json(a)? == json(b)?)
+}
+
+/// The kids of active or next issuer keys held by a Secure Enclave.
+fn enclave_keys(issuer: Option<&Issuer>) -> Vec<String> {
+    issuer
+        .into_iter()
+        .flat_map(Issuer::keys)
+        .filter(|(key, state)| {
+            key.backend() == KeyBackend::Enclave && !matches!(state, KeyState::Retired { .. })
+        })
+        .map(|(key, _)| key.kid().to_owned())
+        .collect()
 }
 
 fn derive_passphrase_key(
@@ -368,5 +430,114 @@ mod tests {
         assert_eq!(plain.as_slice(), b"sk-dr-secret-value");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A Hub with a database and an issuer whose `ci` grant is retired.
+    fn hub_with_retired_grant(dir: &Path) -> MasterKey {
+        let mk = MasterKey::generate().unwrap();
+        Store::open(&dir.join("state.db"))
+            .unwrap()
+            .ensure_local_owner(1_000)
+            .unwrap();
+        let key = crate::oidc::IssuerKey::create(KeyBackend::Software, &mk).unwrap();
+        let mut issuer = Issuer::new("https://issuer.example.com/latch", "hub-1", key, 1).unwrap();
+        issuer
+            .bind_grant("ci", "aws:arn:aws:iam::123456789012:role/ci", 2)
+            .unwrap();
+        issuer.retire_grant("ci", 3).unwrap();
+        Issuer::lock(dir).unwrap().save(&issuer).unwrap();
+        mk
+    }
+
+    #[test]
+    fn restore_keeps_retired_grant_names() {
+        let base = tempfile::tempdir().unwrap();
+        let (src, dst) = (base.path().join("src"), base.path().join("dst"));
+        let archive = base.path().join("hub.dr");
+        std::fs::create_dir_all(&src).unwrap();
+        let mk = hub_with_retired_grant(&src);
+
+        let rep = create_hub_backup(&src, &mk, "correct-horse-battery-staple", &archive).unwrap();
+        assert!(rep.oidc_issuer);
+        assert!(rep.enclave_keys.is_empty());
+        let restored = restore_hub_backup(&archive, "correct-horse-battery-staple", &dst).unwrap();
+        assert!(restored.oidc_issuer);
+
+        let issuer = Issuer::load(&dst).unwrap().unwrap();
+        assert_eq!(issuer.instance(), "hub-1");
+        let (_, record) = issuer.grants().find(|(n, _)| *n == "ci").unwrap();
+        assert_eq!(record.retired, Some(3));
+        let err = issuer.check_grant("ci", "aws:arn:aws:iam::123456789012:role/ci");
+        assert!(err.unwrap_err().to_string().contains("retired"));
+        // The software key still unseals under the restored master key.
+        let restored_mk =
+            MasterKey::parse_hex(&std::fs::read_to_string(dst.join("master.key")).unwrap())
+                .unwrap();
+        let (key, _) = issuer.keys().next().unwrap();
+        key.sign(&restored_mk, b"probe").unwrap();
+        // `oidc init` refuses an issuer that already exists, so the retired
+        // name cannot come back under a fresh issuer with the same id.
+        assert!(Issuer::lock(&dst).unwrap().load().unwrap().is_some());
+
+        // Restoring the same archive again is a no-op for the issuer.
+        restore_hub_backup(&archive, "correct-horse-battery-staple", &dst).unwrap();
+    }
+
+    #[test]
+    fn restore_refuses_to_replace_a_different_issuer() {
+        let base = tempfile::tempdir().unwrap();
+        let (src, dst) = (base.path().join("src"), base.path().join("dst"));
+        let archive = base.path().join("hub.dr");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        let mk = hub_with_retired_grant(&src);
+        create_hub_backup(&src, &mk, "correct-horse-battery-staple", &archive).unwrap();
+
+        let other = MasterKey::generate().unwrap();
+        let key = crate::oidc::IssuerKey::create(KeyBackend::Software, &other).unwrap();
+        let theirs = Issuer::new("https://issuer.example.com/latch", "hub-1", key, 9).unwrap();
+        Issuer::lock(&dst).unwrap().save(&theirs).unwrap();
+
+        let err = restore_hub_backup(&archive, "correct-horse-battery-staple", &dst).unwrap_err();
+        assert!(matches!(err, BackupError::IssuerConflict(_)), "{err}");
+        assert!(!dst.join("state.db").exists());
+        assert!(!dst.join("master.key").exists());
+        let kept = Issuer::load(&dst).unwrap().unwrap();
+        assert_eq!(kept.grants().count(), 0);
+    }
+
+    #[test]
+    fn enclave_issuer_keys_are_reported_and_never_sign_elsewhere() {
+        let base = tempfile::tempdir().unwrap();
+        let (src, dst) = (base.path().join("src"), base.path().join("dst"));
+        let archive = base.path().join("hub.dr");
+        std::fs::create_dir_all(&src).unwrap();
+        let mk = hub_with_retired_grant(&src);
+        // Mark the key as Enclave-held, the way a Mac Hub writes it. Its
+        // material is then a wrapped blob only that Enclave can open.
+        let path = src.join("oidc").join("issuer.json");
+        let mut state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        state["keys"][0]["key"]["backend"] = "enclave".into();
+        state["keys"][0]["key"]["material"] = "bm90LWEtd3JhcHBlZC1rZXk=".into();
+        state["keys"][0]["state"] = "active".into();
+        std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+
+        let rep = create_hub_backup(&src, &mk, "correct-horse-battery-staple", &archive).unwrap();
+        assert_eq!(rep.enclave_keys.len(), 1);
+        let restored = restore_hub_backup(&archive, "correct-horse-battery-staple", &dst).unwrap();
+        assert_eq!(restored.enclave_keys, rep.enclave_keys);
+        let issuer = Issuer::load(&dst).unwrap().unwrap();
+        assert!(
+            issuer
+                .grants()
+                .any(|(n, r)| n == "ci" && r.retired.is_some())
+        );
+        #[cfg(not(target_os = "macos"))]
+        {
+            let (key, _) = issuer.keys().next().unwrap();
+            let err = key.sign(&mk, b"probe").unwrap_err().to_string();
+            assert!(err.contains("rotate the issuer key"), "{err}");
+        }
     }
 }

@@ -2,7 +2,7 @@
 //!
 //! These tests decode immutable, checked-in `v1` byte fixtures so future releases can never
 //! silently break existing delegated `LeaseChain`s, `PortableGrant`s, or encrypted
-//! `LATCH-LOCAL-V1` backup archives.
+//! `LATCH-LOCAL-V1` backup archives, or `LATCH-HUB-DR-V1` Hub backups.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use base64::Engine as _;
@@ -20,6 +20,10 @@ const GOLDEN_LEASE_CHAIN_V1: &str = "TENIMQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE
 
 /// Immutable `LATCH-LOCAL-V1` encrypted archive (passphrase: `"golden-passphrase-v1"`).
 const GOLDEN_LOCAL_V1: &str = "TEFUQ0gtTE9DQUwtVjEAAFpaWlpaWlpaWlpaWlpaWlqlpaWlpaWlpaWlpaWKsQXHWUkJ_P-f__Ww3iA_ATDxcrdokq6mR2I9nrQS9a8kuz2JgtsvLV2DAtFdmMsu2ey2LHFuZTuK7kk7GgE5zRGRZ1ZUAd3T7sKySTkx9Y46voVOhq_lq2LFJU9Q_mDLud4GDKA9adkob6epHBLH6u9RBEJj2qaKzfJDkarILHz_9c9VMg14xaN-nZh9untX5SHBu7QvRi1aLoyx1Q6bUbcUrp9jPvO_UhjoKjhHZsIOjl5YJtLEWHpR6pGDgSm0hZvAQv6CDHHp1R8myGwVK5KhmkyPe9n9KEEp_dxUw3YXX8HNG1WFL7PBU6azs8A4S8PSygC7IKdSJmDvC5VRZWwMG5UhP7OoCPePifvtccY0dBRUYauc6Q-XTTyuiJRYegv6ydyqlB1EJUgxvyn4RisGcC6Qx7DJfUGGgBt9RS_SrsyVxD36fSVLZrmkX6yqrh54wu-Mni3wkNLEcPk8ombd1vGXJobJjji4FtXKQp-jYbNSDLky7CQK1eZKHkFgDLTrw7IUVrLFSvpMVwbgLU_s_TvT9RKeoGo4jcKK4UWY5p5N3rb_yITKtdp1flTd-RGHEhBf5w";
+
+/// Immutable `LATCH-HUB-DR-V1` archive written before it carried the OIDC
+/// issuer (passphrase: `"golden-hub-passphrase-v1"`, empty database).
+const GOLDEN_HUB_DR_V1: &str = "TEFUQ0gtSFVCLURSLVYxAFpaWlpaWlpaWlpaWlpaWlqlpaWlpaWlpaWlpaU-2iSRo8v5lN6csWuQl1j6gtv3mDBprIvsK06kVZyr38bN_V3czIg7CMMbW0rtmYKRjbvsZ4e9JnTuzwoEcTwF6EPbfbRLoIFMkjQeNI1vP4NvaT-hRwZm4pk4eMI2NyxpIaVL5NLyN_VPhwfofLSwybvZDMCEtc-TZnqNu3YHusF5Kjhb5h-NC1yoHtOM5kpx1nKqCS50nbAkhedfnJNBJfVBNyyRn3wSvz8v5CO_xfAHcTj4AkAqQxRrGMXwhm1ilcitxhFN0VlAXpsWUur0XjEaI3hzXcS-hhUaZHE16pj9Ug1JX1bFI3BOUWIrZXoifNowXznid0e_kIDBm9gppez7SJgZQWgHa-a6SoTjJxKoJQPYsbiNfOQ5kN0";
 
 #[test]
 fn golden_v1_lease_chain_wire_format_is_immutable() {
@@ -104,4 +108,24 @@ fn golden_v1_local_backup_archive_restores() {
     let plain = mk.unseal(&acct.id, &sec.ciphertext).unwrap();
     assert!(String::from_utf8_lossy(plain.as_slice()).contains("sk-golden-123"));
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn golden_v1_hub_backup_without_an_issuer_restores() {
+    let tmp = tempfile::tempdir().unwrap();
+    let archive = tmp.path().join("hub.dr");
+    std::fs::write(&archive, URL_SAFE_NO_PAD.decode(GOLDEN_HUB_DR_V1).unwrap()).unwrap();
+    let dst = tmp.path().join("hub");
+    let report =
+        latch::hub::backup::restore_hub_backup(&archive, "golden-hub-passphrase-v1", &dst).unwrap();
+    assert_eq!(
+        report.hub_public_key_hex,
+        "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737"
+    );
+    assert!(!report.oidc_issuer);
+    let mk =
+        MasterKey::parse_hex(&std::fs::read_to_string(dst.join("master.key")).unwrap()).unwrap();
+    assert_eq!(mk.as_bytes(), &[0x24u8; 32]);
+    assert!(latch::oidc::Issuer::load(&dst).unwrap().is_none());
+    Store::open(&dst.join("state.db")).unwrap();
 }

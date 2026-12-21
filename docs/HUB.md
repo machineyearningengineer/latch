@@ -192,7 +192,7 @@ Pass `--state-dir /var/lib/latch` (or export `LATCH_HUB_DIR=/var/lib/latch`) whe
 | Hot-reload `hub.toml` immediately | `latch hub reload` |
 | Revoke a user or lease (`<100 ms` cut) | `latch hub revoke <subject-or-lease-id>` |
 | Sync external custody (`sops`/`1password`/`bitwarden`) | `latch hub sync-vault` |
-| Encrypted backup & restore | `latch hub backup --out hub.bak --passphrase-env BACKUP_PASS` / `latch hub restore --in hub.bak --state-dir /var/lib/latch --passphrase-env BACKUP_PASS` |
+| Encrypted backup & restore | `latch hub backup --out hub.bak --passphrase-env BACKUP_PASS` / `latch hub restore --in hub.bak --state-dir /var/lib/latch --passphrase-env BACKUP_PASS`. The archive includes the OIDC issuer and its retired grant names, so a restored Hub never signs for a retired name. Restore refuses a state directory that holds a different issuer. A Secure Enclave issuer key signs only on the Mac that made it; elsewhere, rotate it (`latch oidc rotate --prepare --hub`). |
 
 Roles follow strict non-cascading revocation for humans (`owner` / `admin` / `member`) and automatic cascade for owned bots: revoking a human cuts their leases and every `[[bots]]` principal with `owner = "<subject>"`, while leaving other team members they invited untouched. The last `owner` cannot be removed.
 
