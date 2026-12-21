@@ -205,6 +205,10 @@ token_endpoint = "{gcp_sts}"
                 "--master-key-file",
                 mk_path.to_str().unwrap(),
             ])
+            // The mocks are on loopback; a proxy in the environment must
+            // not carry the Hub's upstream calls elsewhere.
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env("no_proxy", "127.0.0.1,localhost")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -269,11 +273,24 @@ token_endpoint = "{gcp_sts}"
         .await
         .unwrap();
 
+    let chain = sess.lease_chain_b64.clone();
+    // A path the policy could not see unchanged is refused before any
+    // token is exchanged or anything reaches S3.
+    let (status, _) = get(
+        &mut h2,
+        &device,
+        &chain,
+        "/v1/up/s3/reports//q1.csv",
+        HeaderMap::new(),
+    )
+    .await;
+    assert!(status.is_client_error(), "{status}");
+    assert_eq!((sts.calls(), s3.seen().len()), (0, 0));
+
     // Credentials the caller sends are dropped before signing.
     let mut caller = HeaderMap::new();
     caller.insert("x-amz-security-token", "caller-token".parse().unwrap());
     caller.insert("x-amz-date", "20200101T000000Z".parse().unwrap());
-    let chain = sess.lease_chain_b64.clone();
 
     let (status, text) = get(&mut h2, &device, &chain, "/v1/up/s3/reports/q1.csv", caller).await;
     assert_eq!((status, text.as_str()), (StatusCode::OK, "q1,42\n"));
@@ -322,22 +339,10 @@ token_endpoint = "{gcp_sts}"
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert!(text.contains("<Code>NoSuchKey</Code>"), "{text}");
     assert!(
-        !text.contains("FAKE") && !text.contains("Credential"),
+        !text.contains("FAKE") && !text.contains("Credential") && !text.contains("<Request"),
         "{text}"
     );
     assert_eq!(sts.calls(), 1, "the lease reuses its role session");
-
-    // A path the policy could not see unchanged is refused before STS or S3.
-    let (status, _) = get(
-        &mut h2,
-        &device,
-        &chain,
-        "/v1/up/s3/reports//q1.csv",
-        HeaderMap::new(),
-    )
-    .await;
-    assert!(status.is_client_error(), "{status}");
-    assert_eq!(s3.seen().len(), 2);
 
     // A GCP route gets the exchanged bearer token, and no credential the
     // caller sent rides along with it.
@@ -357,10 +362,11 @@ token_endpoint = "{gcp_sts}"
         .collect();
     assert_eq!(auth, ["Bearer ya29.fake1"]);
     assert!(
-        !seen[2]
-            .headers
-            .iter()
-            .any(|(_, v)| v.trim() == "caller-credential"),
+        !seen[2].headers.iter().any(|(k, v)| {
+            v.trim() == "caller-credential"
+                || ["dpop", "x-goog-api-key", "x-api-key", "proxy-authorization"]
+                    .contains(&k.as_str())
+        }),
         "{:?}",
         seen[2].headers
     );
