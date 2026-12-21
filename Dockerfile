@@ -8,6 +8,7 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock clippy.toml ./
 COPY crates ./crates
 COPY xtask ./xtask
+COPY seam ./seam
 RUN case "${TARGETARCH:-amd64}" in \
       amd64) TARGET="x86_64-unknown-linux-musl" ;; \
       arm64) TARGET="aarch64-unknown-linux-musl" ;; \

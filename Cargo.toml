@@ -5,6 +5,7 @@ members = [
     "crates/latch-wasm",
     "crates/latch-disclaim",
     "crates/latch",
+    "seam/v1/rust",
     "xtask",
 ]
 exclude = ["fuzz"]

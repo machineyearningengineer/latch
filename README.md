@@ -11,7 +11,7 @@
 ## How it works
 
 1. **Seal.** Store API keys, OAuth tokens, and MCP configs once in your OS Keychain or an encrypted store.
-2. **Scope.** Run any agent, IDE, worktree, or dev server under `latch run` with allowed routes and an exact decimal spend cap.
+2. **Scope.** Run any agent, IDE, worktree, or dev server under `latch run` with allowed routes and a decimal spend cap.
 3. **Gate.** Every request and MCP tool resolves to `allow`, `gate`, `deny`, or `hide`; sensitive writes pause for `latch gate`. [Require Touch ID or a Hub passkey](docs/HUB.md#operator-approvals) for approvals.
 4. **Cut.** Run `latch revoke` to drop active streams in under 100 ms without rotating upstream keys.
 
@@ -44,6 +44,13 @@ latch add openai --from-env .env --shred
 latch run --budget 2.50 --route openai -- pnpm dev
 latch mcp serve --servers github,linear --compact
 ```
+
+For [MCP Skills](https://skills.extensions.modelcontextprotocol.io/), put a standalone
+`SKILL.md` in `~/.latch/skills/<name>/`. This publishes it to **all local stdio clients**.
+Only single-file directories with matching names are supported. Keep private files
+outside this directory. For route-specific instructions use a TOML skill with
+`required_routes` and `required_tools`. Its ID is the skill name. Visibility is
+checked on each list, lookup and read. Loading instructions grants no tool access.
 
 For [Nanocode](./docs/NANOCODE.md), run `latch mcp nanocode --servers github,linear` to generate a compact MCP entry. Use `latch spend --tree` locally or `latch hub spend --tree` on the Hub to inspect [agent budgets and outstanding charges](./docs/HUB.md#spend-and-recovery).
 
@@ -79,14 +86,16 @@ latch up --oidc --hub https://hub.example.com:8443 --jwt-env LATCH_OIDC_TOKEN
   <img src="./assets/before-after.svg" alt="Without latch vs With latch" width="100%" />
 </p>
 
-| | latch | `.env` / secret managers (`1Password`, `Doppler`) | AI gateways (`LiteLLM`, `Portkey`) | MCP wrappers (`mcporter`) |
-|---|---|---|---|---|
-| Works with | Any agent or tool: Claude Code, Codex, Cursor, Gemini, OpenCode, scripts, CI | Env-var processes only | LLM HTTP APIs only | MCP clients only |
-| Secret exposure | Never enters child `env` or agent context | Injected as plaintext into child `env` | Held on a separate gateway server | Often stored in plaintext config files |
-| Shared MCP & OAuth | One local daemon or team Hub shared by every agent | Not covered | Not covered | Local config per machine |
-| Spend caps | Exact decimal caps enforced locally or on Hub | Not covered | Server-side LLM billing only | Not covered |
-| Human approval gates | Plain-English `latch gate` bound to exact payload | Not covered | Not covered | Not covered |
-| Kill switch & offboarding | `<100 ms` active stream cut per route, lease, or user | Rotate upstream keys manually | Rotate virtual keys | Kill processes manually |
+| | latch | `.env` / secret managers (`1Password`, `Doppler`) | AI gateways (`LiteLLM`, `Portkey`) | MCP wrappers (`mcporter`) | Cloudflare `federated_credentials` |
+|---|---|---|---|---|---|
+| Works with | Any agent or tool: Claude Code, Codex, Cursor, Gemini, OpenCode, scripts, CI | Env-var processes only | LLM HTTP APIs only | MCP clients only | Code running in Cloudflare Workers, calling AWS, Google Cloud, Anthropic, or OpenAI |
+| Secret exposure | Never enters child `env` or agent context | Injected as plaintext into child `env` | Held on a separate gateway server | Often stored in plaintext config files | No static key; the Workers runtime exchanges an OIDC token and signs requests outside your code |
+| Shared MCP & OAuth | One local daemon or team Hub shared by every agent | Not covered | Not covered | Local config per machine | Not covered |
+| Spend caps | Decimal caps enforced locally or on Hub, on estimates at admission and settled on actual cost | Not covered | Server-side LLM billing only | Not covered | Not covered |
+| Human approval gates | Plain-English `latch gate` bound to exact payload | Not covered | Not covered | Not covered | Not covered |
+| Kill switch & offboarding | `<100 ms` active stream cut per route, lease, or user | Rotate upstream keys manually | Rotate virtual keys | Kill processes manually | Edit the provider's trust policy or remove the binding and redeploy |
+
+Running inside Cloudflare Workers? Use Cloudflare's [`federated_credentials` binding](https://blog.cloudflare.com/oidc-workers-bindings/): it removes static keys for AWS, Google Cloud, Anthropic, and OpenAI. latch covers the agents, laptops, CI runners, and VMs outside Workers, and adds what a binding leaves to the provider's IAM: per-route policy, spend caps, approval gates, and instant cut.
 
 ## Learn more
 
