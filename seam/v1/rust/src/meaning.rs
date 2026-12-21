@@ -438,7 +438,9 @@ pub fn lease_refusal(request: &LeaseRequest, state: &LeaseState<'_>) -> Option<L
             if request.agent.as_ref().is_some_and(|a| a.as_str() != agent) {
                 return Some(LeaseRefusal::WrongAgent);
             }
-            let grant = state.grant.as_ref().filter(|g| g.agent == agent)?;
+            let Some(grant) = state.grant.as_ref().filter(|g| g.agent == agent) else {
+                return Some(LeaseRefusal::NotGranted);
+            };
             if grant.revoked {
                 return Some(LeaseRefusal::Revoked);
             }

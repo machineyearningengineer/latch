@@ -223,6 +223,25 @@ pub fn accept_cases() -> Vec<Case> {
             ),
         ),
         ok(
+            "lease-refused-fronted-no-grant",
+            LeaseRequest,
+            "latch holds no grant for the channel's agent: not_granted, never a lease.",
+            fronted(),
+            decided("fronted", None, false, Some("not_granted")),
+        ),
+        ok(
+            "lease-refused-fronted-other-agents-grant",
+            LeaseRequest,
+            "The only grant is another agent's: not_granted.",
+            fronted(),
+            decided(
+                "fronted",
+                Some(grant(|g| g["agent"] = json!("codex"))),
+                false,
+                Some("not_granted"),
+            ),
+        ),
+        ok(
             "lease-refused-fronted-revoked",
             LeaseRequest,
             "The channel's agent session is revoked: revoked, before an Identity outside the grant.",
