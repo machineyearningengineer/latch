@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use super::*;
 use crate::custody::crypto::MasterKey;
-use crate::oidc::mock_sts::MockSts;
+use crate::oidc::SignedRequest;
+use crate::oidc::mock_s3::MockS3;
+use crate::oidc::mock_sts::{MockSts, aws_keys, aws_reply};
 use crate::oidc::{Issuer, IssuerKey, KeyBackend};
 use crate::store::UpsertAccount;
 
@@ -158,13 +160,160 @@ async fn an_oidc_route_never_also_uses_a_stored_secret() {
     assert_eq!(sts.calls(), 0);
 }
 
+fn aws_route(sts: &MockSts, s3: &MockS3) -> String {
+    format!(
+        "[[routes]]\nkey = \"cloud\"\nurl = \"{}bucket\"\nallow_loopback = true\n\
+         [routes.oidc_exchange]\nprovider = \"aws\"\naudience = \"sts.amazonaws.com\"\n\
+         grant = \"s3-reports\"\nrole_arn = \"arn:aws:iam::123456789012:role/r\"\n\
+         region = \"eu-west-2\"\ntoken_endpoint = \"{}\"\n",
+        s3.url, sts.url
+    )
+}
+
+async fn aws_hub(dir: &std::path::Path) -> (Arc<HubState>, MockSts, MockS3) {
+    let sts = MockSts::start("/", |_, n| (200, aws_reply(n))).await;
+    let objects = [("/bucket/reports/q1.csv".to_owned(), b"q1,42\n".to_vec())].into();
+    let s3 = MockS3::start("eu-west-2", objects, Arc::new(aws_keys)).await;
+    let state = hub(dir, &aws_route(&sts, &s3));
+    (state, sts, s3)
+}
+
+async fn sign(
+    state: &HubState,
+    l: &LeaseContext,
+    path: &str,
+    caller: &http::HeaderMap,
+) -> Result<Option<SignedRequest>, (StatusCode, String)> {
+    let cfg = state.current_config();
+    let route = cfg.route("cloud").unwrap();
+    let get = HttpMethod::parse("GET").unwrap();
+    state
+        .sign_aws_request(route, None, l, get, path, None, caller, b"")
+        .await
+}
+
+async fn send_raw(signed: SignedRequest) -> reqwest::Response {
+    let client =
+        crate::custody::http::build_safe_client(std::time::Duration::from_secs(5)).unwrap();
+    let mut req = client.get(signed.url);
+    for (k, v) in signed.headers {
+        req = req.header(k, v);
+    }
+    req.send().await.unwrap()
+}
+
+async fn send(signed: SignedRequest) -> (u16, Vec<u8>) {
+    let resp = send_raw(signed).await;
+    (resp.status().as_u16(), resp.bytes().await.unwrap().to_vec())
+}
+
 #[tokio::test]
-async fn an_aws_grant_route_waits_for_request_signing() {
+async fn an_aws_route_signs_with_per_lease_credentials_and_stops_on_revoke() {
     let dir = tempfile::tempdir().unwrap();
-    let route = "[[routes]]\nkey = \"cloud\"\nurl = \"https://s3.eu-west-2.amazonaws.com\"\n\
-                 [routes.oidc_exchange]\nprovider = \"aws\"\naudience = \"sts.amazonaws.com\"\n\
-                 grant = \"s3-reports\"\nrole_arn = \"arn:aws:iam::123456789012:role/r\"\n";
-    let state = hub(dir.path(), route);
+    let (state, sts, s3) = aws_hub(dir.path()).await;
+    let mut caller = http::HeaderMap::new();
+    caller.insert(
+        "authorization",
+        "AWS4-HMAC-SHA256 Credential=AKIACALLER".parse().unwrap(),
+    );
+    caller.insert("x-amz-security-token", "caller".parse().unwrap());
+
+    let signed = sign(&state, &lease(1), "/reports/q1.csv", &caller)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(send(signed).await, (200, b"q1,42\n".to_vec()));
+    let seen = s3.seen();
+    assert_eq!(
+        (seen[0].method.as_str(), seen[0].target.as_str()),
+        ("GET", "/bucket/reports/q1.csv")
+    );
+    assert_eq!(seen[0].verdict, Ok(()));
+    let auth: Vec<_> = seen[0]
+        .headers
+        .iter()
+        .filter(|(k, _)| k == "authorization")
+        .collect();
+    assert_eq!(auth.len(), 1);
+    assert!(auth[0].1.contains("Credential=ASIAFAKE1/"), "{}", auth[0].1);
+
+    // The same lease reuses its session; another lease gets its own.
+    let again = sign(&state, &lease(1), "/reports/missing", &caller)
+        .await
+        .unwrap()
+        .unwrap();
+    // An S3 error reaches the caller as its code alone, never the echo.
+    let resp = send_raw(again).await;
+    assert_eq!(resp.status(), 404);
+    let mut held = crate::oidc::S3ErrorBody::for_reply(false, resp.status()).unwrap();
+    held.push(&resp.bytes().await.unwrap());
+    let body = held.finish();
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("<Code>NoSuchKey</Code>"), "{body}");
+    assert!(
+        !body.contains("FAKE") && !body.contains("Credential"),
+        "{body}"
+    );
+    assert!(
+        s3.seen()[1]
+            .headers
+            .iter()
+            .any(|(_, v)| v.contains("FAKE+session"))
+    );
+    let other = sign(&state, &lease(2), "/reports/q1.csv", &caller)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(send(other).await.0, 200);
+    assert_eq!(sts.calls(), 2);
+    assert!(
+        s3.seen()[2]
+            .headers
+            .iter()
+            .any(|(k, v)| k == "x-amz-security-token" && v.ends_with("==2"))
+    );
+    assert_eq!(sts.form(0)["RoleSessionName"], lease(1).rendered_id());
+
+    // A path the policy could not see unchanged is refused before STS.
+    let (status, err) = sign(&state, &lease(3), "/reports/%711.csv", &caller)
+        .await
+        .unwrap_err();
+    assert_eq!(status, StatusCode::FORBIDDEN, "{err}");
+    assert_eq!(sts.calls(), 2);
+
+    state.broadcast_revocations(&[[0xAA; 16]], now_unix_ms());
+    let (status, err) = sign(&state, &lease(1), "/reports/q1.csv", &caller)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (status, err.as_str()),
+        (StatusCode::BAD_GATEWAY, "the lease was revoked")
+    );
+    assert_eq!(sts.calls(), 2);
+}
+
+#[tokio::test]
+async fn an_aws_route_never_hands_out_a_header() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, sts, _s3) = aws_hub(dir.path()).await;
     let err = resolve(&state, &lease(4)).await.unwrap_err();
-    assert!(err.contains("request signing"), "{err}");
+    assert!(err.contains("signed, not given a header"), "{err}");
+    assert_eq!(sts.calls(), 0);
+}
+
+#[tokio::test]
+async fn non_aws_routes_are_not_signed() {
+    let dir = tempfile::tempdir().unwrap();
+    let sts = MockSts::start("/v1/token", |_, _| {
+        (200, r#"{"access_token":"t"}"#.to_owned())
+    })
+    .await;
+    let state = hub(dir.path(), &gcp_route(&sts));
+    assert!(
+        sign(&state, &lease(5), "/b/o", &http::HeaderMap::new())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(sts.calls(), 0);
 }
