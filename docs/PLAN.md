@@ -41,7 +41,8 @@ browser, which reaches the many sites that have no API.
 - `crates/latch-kernel`: about 2.4k lines, no I/O, Apache-2.0. Eight proptest
   laws (`tests/proptest_laws.rs`), four cargo-fuzz targets on wire parsers,
   cargo-mutants, one Kani proof (`policy.rs`, verdict combination). The
-  nightly workflow runs them and passed (run 50610151237).
+  nightly workflow runs them and passed (run 50610151237). Lane M adds
+  bounded Kani proofs of all eight laws (`spec/kani`, `cargo xtask kani`).
 - Hub: 6-digit SPAKE2+ pairing, inbound CI OIDC (`hub/oidc.rs`), Ed25519
   leases with DPoP, PQC TLS 1.3, org spend caps, Touch ID and passkey gate
   approvals, revocation in under 100 ms.

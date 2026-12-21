@@ -1,0 +1,23 @@
+//! Kani proofs of the eight laws `latch-kernel/tests/proptest_laws.rs` samples.
+//!
+//! Run them with `cargo xtask kani`. Each harness is named after its law and
+//! states its bounds; `spec/kani/README.md` lists them all with what each
+//! proof assumes. The harnesses call only the kernel's public API, so they
+//! prove the shipped code, not a copy. Two cryptographic primitives are
+//! replaced by ideal models (see [`ideal`]); everything else runs unchanged.
+#![cfg(kani)]
+
+mod grant;
+// The stubs are reached only through `#[kani::stub]`, which rustc does not count as a use.
+#[allow(dead_code)]
+mod ideal;
+mod sym;
+
+mod law1_intersection;
+mod law2_fail_closed;
+mod law3_path;
+mod law4_traversal;
+mod law5_tool_wire;
+mod law6_attenuation;
+mod law7_witness;
+mod law8_money;

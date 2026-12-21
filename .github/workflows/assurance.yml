@@ -1,0 +1,75 @@
+name: Assurance
+
+# Kani proofs of the kernel laws (spec/kani). Runs when the kernel, the
+# harnesses or the tooling that runs them change.
+on:
+  push:
+    branches: [main]
+    paths:
+      - crates/latch-kernel/**
+      - spec/**
+      - xtask/**
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/assurance.yml
+  pull_request:
+    paths:
+      - crates/latch-kernel/**
+      - spec/**
+      - xtask/**
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/assurance.yml
+
+concurrency:
+  group: assurance-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  kani:
+    name: kani (law ${{ matrix.law }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        law: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Read the pinned Kani version
+        id: kani-version
+        run: echo "version=$(cargo xtask kani version | head -n 1)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Kani
+        id: kani-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.kani
+            ~/.cargo/bin/kani
+            ~/.cargo/bin/cargo-kani
+          key: kani-${{ runner.os }}-${{ steps.kani-version.outputs.version }}
+
+      - name: Install Kani
+        if: steps.kani-cache.outputs.cache-hit != 'true'
+        run: cargo xtask kani setup
+
+      - name: Prove law ${{ matrix.law }}
+        run: cargo xtask kani --law ${{ matrix.law }}
+
+  kani-all:
+    name: kani
+    needs: kani
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every law proved
+        run: test "${{ needs.kani.result }}" = success

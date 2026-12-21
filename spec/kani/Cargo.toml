@@ -1,0 +1,19 @@
+[package]
+name = "latch-kani"
+version.workspace = true
+edition.workspace = true
+license = "Apache-2.0"
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+description = "Kani proofs of latch-kernel's eight laws (run with cargo xtask kani)"
+
+# Not the workspace lints: the ideal-crypto stubs need `unsafe` to build key
+# objects without curve arithmetic. Nothing here compiles outside `cargo kani`.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[dependencies]
+latch-kernel = { path = "../../crates/latch-kernel" }
+blake3.workspace = true
+ed25519-dalek.workspace = true

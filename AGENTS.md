@@ -1,6 +1,6 @@
 # Agent Contributor Guide
 
-Mechanical checks live in `cargo xtask gate` (`fmt`, `clippy`, `gate-repo`, `gate-types`, `gate-sql`, unit/E2E/proptests). Run `cargo xtask quick` while iterating and `cargo xtask gate` before finishing.
+Mechanical checks live in `cargo xtask gate` (`fmt`, `clippy`, `gate-repo`, `gate-types`, `gate-sql`, unit/E2E/proptests). Run `cargo xtask quick` while iterating and `cargo xtask gate` before finishing. Kani proofs of the kernel laws run separately with `cargo xtask kani` (`spec/kani/README.md`).
 
 This file covers only the judgment boundaries no linter can decide.
 

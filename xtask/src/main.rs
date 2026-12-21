@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+mod kani;
 mod seam;
 
 const MAX_RS_LINES: usize = 800;
@@ -31,7 +32,7 @@ const ALLOWED_ROOT_FILES: &[&str] = &[
 
 const ALLOWED_ROOT_DIRS: &[&str] = &[
     ".cargo", ".github", "assets", "bench", "crates", "docs", "fuzz", "npm", "scripts", "seam",
-    "site", "xtask",
+    "site", "spec", "xtask",
 ];
 
 const BANNED_KERNEL_DEPS: &[&str] = &[
@@ -92,8 +93,9 @@ fn main() -> ExitCode {
         "gate-sql" => run_gate_sql(&root, locked),
         "test" => run_tests(&root, locked),
         "seam" => seam::run(&root, &args, locked),
+        "kani" => kani::run(&root, &args),
         other => Err(format!(
-            "unknown xtask '{other}' (expected: gate | quick | fmt | clippy | gate-repo | gate-types | gate-sql | test | seam)"
+            "unknown xtask '{other}' (expected: gate | quick | fmt | clippy | gate-repo | gate-types | gate-sql | test | seam | kani)"
         )),
     };
 
