@@ -16,7 +16,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::sts_xml::parse_assume_role;
-use super::{Issuer, OidcError, TokenRequest};
+use super::{Issuer, OidcError, RoleArn, TokenRequest};
 use crate::custody::crypto::MasterKey;
 use crate::custody::http::validate_outbound_url;
 
@@ -179,6 +179,8 @@ pub enum Subject<'a> {
 /// Where and as whom one route exchanges.
 #[derive(Debug, Clone)]
 pub struct Target<'a> {
+    /// The route the credentials are for; two routes never share them.
+    pub route: &'a str,
     pub provider: Provider,
     pub subject: Subject<'a>,
     /// AWS: the token audience (`sts.amazonaws.com`). GCP: the workload
@@ -196,6 +198,7 @@ struct CacheKey {
     /// Root, then every lease down to this one: a lease ID alone can repeat
     /// under another root.
     chain: Vec<[u8; 16]>,
+    route: String,
     provider: Provider,
     subject: String,
     role: String,
@@ -247,6 +250,14 @@ impl Exchanger {
         revoked: &(dyn Fn() -> bool + Sync),
         now_ms: u64,
     ) -> Result<Arc<Credentials>, OidcError> {
+        // `now_ms` is when the call began; the revoke checks and the
+        // exchange take time, so expiry is checked against the time since.
+        let entered = std::time::Instant::now();
+        let now = || {
+            let elapsed = u64::try_from(entered.elapsed().as_millis()).unwrap_or(u64::MAX);
+            now_ms.saturating_add(elapsed)
+        };
+        let expired = || lease.expires_at_ms <= now();
         let mut chain = vec![lease.root_id];
         chain.extend_from_slice(&lease.lineage);
         chain.push(lease.lease_id);
@@ -260,6 +271,7 @@ impl Exchanger {
         }
         let key = CacheKey {
             chain: chain.clone(),
+            route: target.route.to_owned(),
             provider: target.provider,
             subject: match target.subject {
                 Subject::Grant(grant) => format!("grant:{grant}"),
@@ -272,19 +284,42 @@ impl Exchanger {
         };
         {
             let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-            cache.retain(|_, c| c.expires_at_ms > now_ms);
-            if lease.expires_at_ms <= now_ms {
+            let now = now();
+            cache.retain(|_, c| c.expires_at_ms > now);
+            if expired() {
                 return Err(OidcError::Exchange("the lease has expired".to_owned()));
             }
             if let Some(hit) = cache.get(&key) {
                 return Ok(Arc::clone(&hit.credentials));
             }
         }
+        // A role STS would refuse must not reserve a grant name.
+        if target.provider == Provider::Aws {
+            let role = target
+                .role_arn
+                .ok_or_else(|| OidcError::Invalid("aws OIDC routes need role_arn".to_owned()))?;
+            let partition = RoleArn::parse(role)?.partition;
+            let host = target.endpoint.host_str().unwrap_or_default();
+            let gov_sts = host.starts_with("sts.us-gov-");
+            if host.ends_with(".amazonaws.com") && (partition == "aws-us-gov") != gov_sts {
+                return Err(OidcError::Invalid(format!(
+                    "role partition {partition} does not match STS {host}"
+                )));
+            }
+            if partition == "aws-cn" {
+                return Err(OidcError::Invalid(
+                    "aws-cn roles are not supported".to_owned(),
+                ));
+            }
+        }
         validate_outbound_url(&target.endpoint, target.allow_loopback)
             .await
             .map_err(|e| OidcError::Exchange(e.to_string()))?;
         let token = match target.subject {
-            Subject::Grant(grant) => self.mint(master, lease, grant, target, now_ms).await?,
+            Subject::Grant(grant) => {
+                self.mint(master, lease, grant, target, revoked, (now_ms, entered))
+                    .await?
+            }
             Subject::Env(_) if target.provider != Provider::Gcp => {
                 return Err(OidcError::Invalid(
                     "only gcp routes take a token from the environment".to_owned(),
@@ -297,11 +332,20 @@ impl Exchanger {
                     .ok_or_else(|| OidcError::Exchange(format!("{name} is not set")))?,
             ),
         };
+        // Signing can wait on the issuer lock; a revoke in that time stops
+        // the token before it reaches the provider.
+        if revoked() {
+            return Err(OidcError::Revoked);
+        }
+        if expired() {
+            return Err(OidcError::Exchange("the lease has expired".to_owned()));
+        }
         let (credentials, lifetime_ms) = match target.provider {
             Provider::Aws => aws_exchange(client, lease, target, &token).await?,
             Provider::Gcp => gcp_exchange(client, target, &token).await?,
         };
         let credentials = Arc::new(credentials);
+        // The cache lifetime counts from the start, so it ends sooner.
         let expires_at_ms = (now_ms + lifetime_ms)
             .saturating_sub(REFRESH_MARGIN_MS)
             .min(lease.expires_at_ms);
@@ -312,7 +356,12 @@ impl Exchanger {
         if revoked() {
             return Err(OidcError::Revoked);
         }
-        if expires_at_ms > now_ms {
+        // A lease that expired while this ran (the exchange, or a slow
+        // revoke check) gets nothing.
+        if expired() {
+            return Err(OidcError::Exchange("the lease has expired".to_owned()));
+        }
+        if expires_at_ms > now() {
             cache.insert(
                 key,
                 Cached {
@@ -348,19 +397,29 @@ impl Exchanger {
         lease: &LeaseContext,
         grant: &str,
         target: &Target<'_>,
-        now_ms: u64,
+        revoked: &(dyn Fn() -> bool + Sync),
+        (now_ms, entered): (u64, std::time::Instant),
     ) -> Result<Zeroizing<String>, OidcError> {
         let state_dir = self.state_dir.clone();
+        let expires_at_ms = lease.expires_at_ms;
         let master = master.clone();
+        let grant_name = grant;
         let grant = grant.to_owned();
         let audience = token_audience(target);
         let binding = grant_binding(target);
         let lease_id = lease.rendered_id();
-        tokio::task::spawn_blocking(move || {
-            // Check, sign and reserve under one lock: a retire or a second
-            // route racing for a new name sees either all of it or none.
+        let stopped = |_| OidcError::Key("token signing stopped".to_owned());
+        // Check, sign and reserve under one lock: a retire or a second
+        // route racing for a new name sees either all of it or none.
+        let (lock, mut issuer, token, first_use) = tokio::task::spawn_blocking(move || {
             let lock = Issuer::lock(&state_dir)?;
-            let mut issuer = lock.load()?.ok_or(OidcError::NotInitialized)?;
+            let issuer = lock.load()?.ok_or(OidcError::NotInitialized)?;
+            // The lock may have been held a while: a lease that expired
+            // meanwhile reserves no name.
+            let elapsed = u64::try_from(entered.elapsed().as_millis()).unwrap_or(u64::MAX);
+            if expires_at_ms <= now_ms.saturating_add(elapsed) {
+                return Err(OidcError::Exchange("the lease has expired".to_owned()));
+            }
             let first_use = issuer.check_grant(&grant, &binding)?;
             let request = TokenRequest {
                 grant: &grant,
@@ -368,16 +427,27 @@ impl Exchanger {
                 lease_id: &lease_id,
             };
             let token = issuer.mint(&master, &request, now_ms / 1_000)?;
-            if first_use {
-                // Reserve the name only once a token was signed; if that
-                // fails the token is dropped unused.
-                issuer.bind_grant(&grant, &binding, now_ms / 1_000)?;
-                lock.save(&issuer)?;
-            }
-            Ok(token)
+            Ok::<_, OidcError>((lock, issuer, token, first_use))
         })
         .await
-        .map_err(|_| OidcError::Key("token signing stopped".to_owned()))?
+        .map_err(stopped)??;
+        // A revoke that landed while waiting for the lock reserves no name;
+        // the lock is still held, so nothing has been saved.
+        if revoked() {
+            return Err(OidcError::Revoked);
+        }
+        if first_use {
+            // Reserve the name only once a token was signed; if that fails
+            // the token is dropped unused.
+            let (grant, binding) = (grant_name.to_owned(), grant_binding(target));
+            tokio::task::spawn_blocking(move || {
+                issuer.bind_grant(&grant, &binding, now_ms / 1_000)?;
+                lock.save(&issuer)
+            })
+            .await
+            .map_err(stopped)??;
+        }
+        Ok(token)
     }
 }
 
@@ -512,3 +582,7 @@ async fn post(
 #[cfg(test)]
 #[path = "exchange_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "exchange_timing_tests.rs"]
+mod timing_tests;

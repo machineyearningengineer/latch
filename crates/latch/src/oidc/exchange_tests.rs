@@ -51,7 +51,7 @@ fn verify(token: &str, jwks: &Value) -> Value {
 }
 
 /// A state directory holding an active issuer, and its JWKS.
-fn issuer_home(master: &MasterKey) -> (tempfile::TempDir, Value) {
+pub(super) fn issuer_home(master: &MasterKey) -> (tempfile::TempDir, Value) {
     let home = tempfile::tempdir().unwrap();
     let site = tempfile::tempdir().unwrap();
     let key = IssuerKey::create(KeyBackend::Software, master).unwrap();
@@ -63,7 +63,7 @@ fn issuer_home(master: &MasterKey) -> (tempfile::TempDir, Value) {
     (home, jwks)
 }
 
-fn lease(n: u8, scope: &str) -> LeaseContext {
+pub(super) fn lease(n: u8, scope: &str) -> LeaseContext {
     LeaseContext {
         lease_id: [n; 16],
         root_id: [0xAA; 16],
@@ -73,8 +73,9 @@ fn lease(n: u8, scope: &str) -> LeaseContext {
     }
 }
 
-fn aws(endpoint: &Url) -> Target<'static> {
+pub(super) fn aws(endpoint: &Url) -> Target<'static> {
     Target {
+        route: "s3",
         provider: Provider::Aws,
         subject: Subject::Grant("s3-reports"),
         audience: "sts.amazonaws.com",
@@ -84,11 +85,11 @@ fn aws(endpoint: &Url) -> Target<'static> {
     }
 }
 
-fn client() -> reqwest::Client {
+pub(super) fn client() -> reqwest::Client {
     build_safe_client(std::time::Duration::from_secs(5)).unwrap()
 }
 
-fn never() -> impl Fn() -> bool + Sync {
+pub(super) fn never() -> impl Fn() -> bool + Sync {
     || false
 }
 
@@ -325,10 +326,11 @@ async fn a_revoke_landing_after_the_last_check_still_purges() {
     let ex = Arc::new(Exchanger::new(home.path().to_path_buf()));
     let calls = std::sync::atomic::AtomicUsize::new(0);
     let purger = Mutex::new(None);
-    // On the last check, a revoke starts on another thread: it marks the
-    // lease and purges, as `broadcast_revocations` does.
+    // On the last check (the fourth: on entry, after signing, before STS,
+    // under the cache lock), a revoke starts on another thread: it marks
+    // the lease and purges, as `broadcast_revocations` does.
     let revoked = || {
-        if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+        if calls.fetch_add(1, Ordering::SeqCst) == 3 {
             let ex = Arc::clone(&ex);
             *purger.lock().unwrap() = Some(std::thread::spawn(move || ex.purge(&[[0xAA; 16]])));
             std::thread::sleep(std::time::Duration::from_millis(50));
@@ -445,6 +447,7 @@ async fn gcp_exchange_sends_an_rfc8693_form() {
     let provider =
         "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/latch";
     let target = Target {
+        route: "bq",
         provider: Provider::Gcp,
         subject: Subject::Grant("bq-reader"),
         audience: provider,

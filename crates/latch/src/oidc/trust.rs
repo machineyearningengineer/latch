@@ -40,23 +40,31 @@ impl RoleArn {
         {
             return Err(bad());
         }
-        let path = resource.strip_prefix("role/").ok_or_else(bad)?;
-        let name = path.rsplit('/').next().unwrap_or_default();
-        let name_ok = |s: &str| {
-            !s.is_empty()
-                && s.len() <= 64
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"+=,.@_-".contains(&b))
+        // IAM's own rules: the path is `/` or `/<printable ASCII>/`, at most
+        // 512 characters with no empty segment; the name is 1-64 of
+        // `[A-Za-z0-9+=,.@_-]`. STS refuses anything else, so a grant name
+        // must never be reserved for it.
+        let rest = resource.strip_prefix("role/").ok_or_else(bad)?;
+        let (path, name) = match rest.rsplit_once('/') {
+            None => ("/".to_owned(), rest),
+            Some((dirs, name)) => (format!("/{dirs}/"), name),
         };
-        let path_ok = path.split('/').all(|seg| seg.is_empty() || name_ok(seg));
-        if !name_ok(name) || !path_ok || path.contains("//") {
+        let name_ok = !name.is_empty()
+            && name.len() <= 64
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"+=,.@_-".contains(&b));
+        let path_ok = path.len() <= 512
+            && !path.contains("//")
+            && path.bytes().all(|b| (0x21..=0x7e).contains(&b));
+        if !name_ok || !path_ok {
             return Err(bad());
         }
         Ok(Self {
             partition: partition.to_owned(),
             account: account.to_owned(),
             name: name.to_owned(),
-            path: format!("/{}", &path[..path.len() - name.len()]),
+            path,
         })
     }
 }
@@ -150,9 +158,23 @@ mod tests {
             "arn:aws:iam::123456789012:role/a//b",
             "arn:aws:iam::123456789012:role/r\"x",
             "arn:aws:iam::123456789012:role/r x",
+            "arn:aws:iam::123456789012:role//r",
+            "arn:aws:iam::123456789012:role/a/",
+            "arn:aws:iam::123456789012:role/a b/r",
         ] {
             assert!(RoleArn::parse(bad).is_err(), "{bad}");
         }
+        let long_path = format!("arn:aws:iam::123456789012:role/{}/r", "p".repeat(511));
+        assert!(RoleArn::parse(&long_path).is_err(), "a 513 character path");
+        let longest = format!("arn:aws:iam::123456789012:role/{}/r", "p".repeat(510));
+        assert_eq!(RoleArn::parse(&longest).unwrap().path.len(), 512);
+        let long_name = format!("arn:aws:iam::123456789012:role/{}", "n".repeat(65));
+        assert!(RoleArn::parse(&long_name).is_err(), "a 65 character name");
+        // IAM allows any printable ASCII in the path and long path segments.
+        let odd = RoleArn::parse("arn:aws:iam::123456789012:role/team!x/r").unwrap();
+        assert_eq!((odd.path.as_str(), odd.name.as_str()), ("/team!x/", "r"));
+        let wide = format!("arn:aws:iam::123456789012:role/{}/r", "s".repeat(65));
+        assert!(RoleArn::parse(&wide).is_ok());
     }
 
     #[test]
