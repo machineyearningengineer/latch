@@ -91,7 +91,9 @@ fn trust_prints_a_pinned_policy_and_a_retired_grant_stays_reserved() {
     let quoted = "arn:aws:iam::123456789012:role/O'Brien/reports";
     let out = latch(
         h,
-        &["oidc", "trust", "aws", "--role", quoted, "--grant", "obrien"],
+        &[
+            "oidc", "trust", "aws", "--role", quoted, "--grant", "obrien",
+        ],
         "",
     );
     assert!(out.status.success(), "{}", text(&out.stderr));
