@@ -53,7 +53,7 @@ browser, which reaches the many sites that have no API.
   starts a process per call, which loses Relay's session; keep-alive mode
   shares one process per route and retries once after any process error,
   including the 60-second timeout (`pipe/mcp/stdio.rs:338-392`). Relay allows
-  120-second handoffs, so a retried `browser_run` could repeat a purchase. L3
+  120-second handoffs, so a retried `run_workflow` (then `browser_run`) could repeat a purchase. L3
   fixes this.
 - It forwards only tool name and arguments, so callers' correlation metadata
   (Job Harness ACP tags) is dropped.
@@ -165,7 +165,7 @@ Prerequisite for putting latch in front of Relay or any stateful MCP server.
   sessions or agents.
 - Never retry a call that may have changed something. A lost reply is
   reported as `unknown`, like Relay does.
-- No fixed timeout on a whole `browser_run`: Relay's 120 seconds applies to
+- No fixed timeout on a whole `run_workflow`: Relay's 120 seconds applies to
   each Luau handoff, not the workflow. Time out on silence, report status
   while a person is acting, and support cancellation.
 - Forward Relay's event stream concurrently, with cursor recovery after a

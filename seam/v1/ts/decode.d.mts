@@ -38,6 +38,8 @@ export type Message =
   | 'Revoke'
   | 'Heartbeat'
   | 'Pairing'
+  | 'LeaseRequest'
+  | 'LeaseReply'
 
 export class SeamError extends Error {
   readonly tag: ErrorTag
@@ -168,3 +170,25 @@ export function checkReceiptAnswer(
 ): void
 /** `pending` is a list of [operation_id, seq]. */
 export function checkReceiptAck(operationId: string, seq: number, pending: [string, number][]): void
+export function checkLeaseRequest(
+  request: { generation: string; capabilities: string[] },
+  generation: string,
+  capabilities: string[],
+): string[]
+export interface LeaseGrant {
+  agent: string
+  identities: string[]
+  scopes: string[]
+  direct: boolean
+  revoked: boolean
+  expired: boolean
+}
+export function leaseRefusal(
+  request: { agent?: string; identities?: string[]; scopes: string[] },
+  state: { channel: 'fronted' | 'direct'; channelAgent?: string; grant?: LeaseGrant; unavailable: boolean },
+): 'unavailable' | 'wrong_agent' | 'revoked' | 'not_granted' | null
+export function checkLeaseReply(
+  reply: { type: string; request_id?: string; capabilities?: string[] },
+  openRequestId: string,
+  offered: string[],
+): void
