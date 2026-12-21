@@ -191,7 +191,7 @@ Prerequisite for putting latch in front of Relay or any stateful MCP server.
 
 Implements SEAM.md C3.
 - One route per Identity (for example `browser-mac-chrome`); route keys allow
-  only `[A-Za-z0-9_-]`, forbid `__` and a trailing `_` (`canonical.rs`). Relay
+  only `[A-Za-z0-9_-]` and forbid `__` (`canonical.rs:214-235`). Relay
   rejects `__` in Identity names (lane B1), so `browser-<name>` never
   collides. The origin is a policy field, not part of the route key.
 - Defaults by consequence: SEAM C3's policy matrix, the same table Relay's

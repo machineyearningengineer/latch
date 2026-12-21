@@ -19,6 +19,11 @@ fn arb_any_route_key() -> impl Strategy<Value = RouteKey> {
         .prop_filter_map("not a route key", |raw| RouteKey::parse(&raw).ok())
 }
 
+/// Every tool name the parser accepts, digits first and up to 128 bytes included.
+fn arb_any_tool_name() -> impl Strategy<Value = ToolName> {
+    "[A-Za-z0-9][A-Za-z0-9_-]{0,127}".prop_map(|raw| ToolName::parse(&raw).unwrap())
+}
+
 fn arb_route_key() -> impl Strategy<Value = RouteKey> {
     prop::sample::select(vec![
         "vertex",
@@ -356,12 +361,24 @@ proptest! {
     }
 
     #[test]
-    fn law_tool_id_wire_bijective(route in arb_any_route_key(), tool in arb_tool_name()) {
+    fn law_tool_id_wire_bijective(route in arb_any_route_key(), tool in arb_any_tool_name()) {
         let id = ToolId::new(route, tool);
         let wire = id.wire_name();
         prop_assert!(!wire.contains('.'));
         let parsed = ToolId::parse_wire(&wire).unwrap();
         prop_assert_eq!(parsed, id);
+    }
+
+    #[test]
+    fn law_tool_id_wire_parse_is_injective(
+        route in "[A-Za-z0-9][A-Za-z0-9_-]{0,8}",
+        gap in 0usize..5,
+        tool in "[A-Za-z0-9_-]{0,8}",
+    ) {
+        let wire = format!("{route}{}{tool}", "_".repeat(gap));
+        if let Ok(id) = ToolId::parse_wire(&wire) {
+            prop_assert_eq!(id.wire_name(), wire);
+        }
     }
 
     #[test]

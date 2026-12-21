@@ -204,9 +204,9 @@ impl fmt::Display for CanonicalPath {
 /// Validated route identifier (e.g., `vertex`, `executor-google`, `openaiDeveloperDocs`).
 ///
 /// ASCII `[A-Za-z0-9_-]`, starting with `[A-Za-z0-9]`, and forbidden from
-/// containing `__` or `.` or ending in `_`, so `<route>__<tool>` wire names remain
-/// strictly bijective and LLM-regex safe: a trailing `_` would merge with the
-/// separator (`a_` + `b` gives `a___b`, which splits back as `a` and `_b`).
+/// containing `__` or `.` so `<route>__<tool>` wire names remain strictly bijective
+/// and LLM-regex safe. A route may end in one `_`; [`ToolId::parse_wire`] handles
+/// the `___` that leaves before the tool name.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RouteKey(String);
 
@@ -225,7 +225,7 @@ impl RouteKey {
         if !bytes.first().is_some_and(u8::is_ascii_alphanumeric) {
             return Err(CanonicalError::InvalidCharacter);
         }
-        if raw.contains(TOOL_WIRE_SEPARATOR) || raw.ends_with('_') {
+        if raw.contains(TOOL_WIRE_SEPARATOR) {
             return Err(CanonicalError::InvalidCharacter);
         }
         for &b in bytes {
@@ -304,12 +304,21 @@ impl ToolId {
     }
 
     /// Parses a wire-format `<route>__<tool>` identifier.
+    ///
+    /// A route never contains `__`, so the first `__` belongs to the separator.
+    /// A route may end in one `_` and a tool never starts with `_`, so `a___b`
+    /// is route `a_` and tool `b`.
     pub fn parse_wire(wire: &str) -> Result<Self, CanonicalError> {
-        let (route_raw, tool_raw) = wire
-            .split_once(TOOL_WIRE_SEPARATOR)
+        let first = wire
+            .find(TOOL_WIRE_SEPARATOR)
             .ok_or(CanonicalError::InvalidToolId)?;
-        let route = RouteKey::parse(route_raw)?;
-        let tool = ToolName::parse(tool_raw)?;
+        let cut = if wire.as_bytes().get(first + 2) == Some(&b'_') {
+            first + 1
+        } else {
+            first
+        };
+        let route = RouteKey::parse(&wire[..cut])?;
+        let tool = ToolName::parse(&wire[cut + 2..])?;
         Ok(Self { route, tool })
     }
 

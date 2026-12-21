@@ -55,11 +55,18 @@ fn canonical_boundaries_and_wire_text() {
     }
     assert_eq!(route("a_b").to_string(), "a_b");
     assert!(RouteKey::parse("a-").is_ok());
-    assert_eq!(RouteKey::parse("a_"), Err(CanonicalError::InvalidCharacter));
+    let trailing = ToolId::new(route("a_"), ToolName::parse("b").unwrap());
+    assert_eq!(trailing.wire_name(), "a___b");
+    assert_eq!(ToolId::parse_wire("a___b"), Ok(trailing));
     assert_eq!(
-        ToolId::parse_wire("a___b"),
+        ToolId::parse_wire("a____b"),
         Err(CanonicalError::InvalidCharacter)
     );
+    assert_eq!(
+        ToolId::parse_wire("a___b__c").unwrap().tool().as_str(),
+        "b__c"
+    );
+    assert_eq!(ToolId::parse_wire("a___"), Err(CanonicalError::Empty));
     assert!(RouteKey::parse(&"a".repeat(64)).is_ok());
     assert!(RouteKey::parse(&"a".repeat(65)).is_err());
     assert!(ToolName::parse(&"a".repeat(128)).is_ok());
