@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Live checks for OIDC upstream (lane A) against real AWS. Run by hand; CI
-# never runs this. It uses its own latch home, so your everyday latch state
+# never runs this. It uses its own latch home ($OIDC_LIVE_HOME, default
+# ~/.latch-oidc-live; LATCH_HOME is ignored), so your everyday latch state
 # is untouched. latch itself never calls IAM: the `iam` step runs the aws
 # CLI with your own admin credentials.
 #
@@ -12,10 +13,10 @@
 #   5. cleanup  <role-name>                       delete the role (provider kept)
 #
 # On a Mac the issuer key is created in the Secure Enclave; allow it once if
-# macOS asks. Results are appended to $LATCH_HOME/oidc-live.log.
+# macOS asks. Results are appended to <home>/oidc-live.log.
 set -euo pipefail
 
-LATCH_HOME="${LATCH_HOME:-$HOME/.latch-oidc-live}"
+LATCH_HOME="${OIDC_LIVE_HOME:-$HOME/.latch-oidc-live}"
 export LATCH_HOME
 LATCH="${LATCH:-latch}"
 GRANT="${GRANT:-s3-smoke}"
@@ -24,7 +25,7 @@ LOG="$LATCH_HOME/oidc-live.log"
 
 log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$LOG"; }
 die() { echo "error: $*" >&2; exit 1; }
-usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 issuer_url() { "$LATCH" oidc status | awk '$1 == "issuer" { print $2 }'; }
 
 cmd="${1:-}"
@@ -80,7 +81,16 @@ case "$cmd" in
       unset "$v"
     done
     [ ! -e "$HOME/.aws/credentials" ] || echo "note: ~/.aws/credentials exists; latch does not read it"
-    cat >"$LATCH_HOME/config.toml" <<TOML
+    # Only this script's own config is replaced, and only a daemon it starts is stopped.
+    marker="# written by oidc-aws.sh"
+    cfg="$LATCH_HOME/config.toml"
+    if [ -e "$cfg" ] && [ "$(head -n 1 "$cfg")" != "$marker" ]; then
+      die "$cfg was not written by this script; use another OIDC_LIVE_HOME"
+    fi
+    [ ! -e "$LATCH_HOME/data.sock" ] \
+      || die "a latch daemon may be running in $LATCH_HOME; stop it with LATCH_HOME=$LATCH_HOME $LATCH up --stop"
+    cat >"$cfg" <<TOML
+$marker
 [routes.s3]
 kind = "http"
 url = "https://$bucket.s3.$region.amazonaws.com"
