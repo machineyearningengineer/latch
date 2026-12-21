@@ -51,7 +51,7 @@ fn verify(token: &str, jwks: &Value) -> Value {
 }
 
 /// A state directory holding an active issuer, and its JWKS.
-fn issuer_home(master: &MasterKey) -> (tempfile::TempDir, Value) {
+pub(super) fn issuer_home(master: &MasterKey) -> (tempfile::TempDir, Value) {
     let home = tempfile::tempdir().unwrap();
     let site = tempfile::tempdir().unwrap();
     let key = IssuerKey::create(KeyBackend::Software, master).unwrap();
@@ -63,7 +63,7 @@ fn issuer_home(master: &MasterKey) -> (tempfile::TempDir, Value) {
     (home, jwks)
 }
 
-fn lease(n: u8, scope: &str) -> LeaseContext {
+pub(super) fn lease(n: u8, scope: &str) -> LeaseContext {
     LeaseContext {
         lease_id: [n; 16],
         root_id: [0xAA; 16],
@@ -73,7 +73,7 @@ fn lease(n: u8, scope: &str) -> LeaseContext {
     }
 }
 
-fn aws(endpoint: &Url) -> Target<'static> {
+pub(super) fn aws(endpoint: &Url) -> Target<'static> {
     Target {
         route: "s3",
         provider: Provider::Aws,
@@ -85,11 +85,11 @@ fn aws(endpoint: &Url) -> Target<'static> {
     }
 }
 
-fn client() -> reqwest::Client {
+pub(super) fn client() -> reqwest::Client {
     build_safe_client(std::time::Duration::from_secs(5)).unwrap()
 }
 
-fn never() -> impl Fn() -> bool + Sync {
+pub(super) fn never() -> impl Fn() -> bool + Sync {
     || false
 }
 
@@ -697,74 +697,4 @@ async fn a_grant_name_keeps_its_first_role_and_a_retired_one_signs_nothing() {
         .unwrap_err();
     assert!(err.to_string().contains("was retired"), "{err}");
     assert_eq!(sts.calls(), 1);
-}
-
-#[tokio::test]
-async fn two_routes_never_share_credentials() {
-    let master = MasterKey::generate().unwrap();
-    let (home, _) = issuer_home(&master);
-    let sts = MockSts::start("/", |_, n| (200, aws_reply(n))).await;
-    let ex = Exchanger::new(home.path().to_path_buf());
-    let other = Target {
-        route: "s3-archive",
-        ..aws(&sts.url)
-    };
-    for target in [aws(&sts.url), other] {
-        let l = lease(1, "*");
-        ex.credentials(&master, &client(), &l, &target, &never(), T0_MS)
-            .await
-            .unwrap();
-    }
-    assert_eq!((sts.calls(), ex.cached()), (2, 2));
-}
-
-#[tokio::test]
-async fn a_revoke_while_waiting_to_sign_sends_nothing() {
-    let master = MasterKey::generate().unwrap();
-    let (home, _) = issuer_home(&master);
-    let sts = MockSts::start("/", |_, n| (200, aws_reply(n))).await;
-    let ex = Arc::new(Exchanger::new(home.path().to_path_buf()));
-    let flag = Arc::new(AtomicBool::new(false));
-    // Another command holds the issuer lock, so signing waits.
-    let held = Issuer::lock(home.path()).unwrap();
-    let task = {
-        let (ex, master, flag, url) = (
-            Arc::clone(&ex),
-            master.clone(),
-            Arc::clone(&flag),
-            sts.url.clone(),
-        );
-        tokio::spawn(async move {
-            let revoked = move || flag.load(Ordering::SeqCst);
-            let l = lease(5, "*");
-            ex.credentials(&master, &client(), &l, &aws(&url), &revoked, T0_MS)
-                .await
-        })
-    };
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    flag.store(true, Ordering::SeqCst);
-    drop(held);
-    let err = task.await.unwrap().unwrap_err();
-    assert_eq!(err.to_string(), "the lease was revoked");
-    assert_eq!((sts.calls(), ex.cached()), (0, 0));
-}
-
-#[tokio::test]
-async fn a_lease_that_expires_during_the_exchange_gets_nothing() {
-    let master = MasterKey::generate().unwrap();
-    let (home, _) = issuer_home(&master);
-    let sts = MockSts::start("/", |_, n| {
-        std::thread::sleep(std::time::Duration::from_millis(700));
-        (200, aws_reply(n))
-    })
-    .await;
-    let ex = Exchanger::new(home.path().to_path_buf());
-    let mut short = lease(6, "*");
-    short.expires_at_ms = T0_MS + 400;
-    let err = ex
-        .credentials(&master, &client(), &short, &aws(&sts.url), &never(), T0_MS)
-        .await
-        .unwrap_err();
-    assert_eq!(err.to_string(), "the lease has expired");
-    assert_eq!((sts.calls(), ex.cached()), (1, 0));
 }

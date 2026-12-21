@@ -250,6 +250,13 @@ impl Exchanger {
         revoked: &(dyn Fn() -> bool + Sync),
         now_ms: u64,
     ) -> Result<Arc<Credentials>, OidcError> {
+        // `now_ms` is when the call began; the revoke checks and the
+        // exchange take time, so expiry is checked against the time since.
+        let entered = std::time::Instant::now();
+        let expired = || {
+            let elapsed = u64::try_from(entered.elapsed().as_millis()).unwrap_or(u64::MAX);
+            lease.expires_at_ms <= now_ms.saturating_add(elapsed)
+        };
         let mut chain = vec![lease.root_id];
         chain.extend_from_slice(&lease.lineage);
         chain.push(lease.lease_id);
@@ -277,14 +284,13 @@ impl Exchanger {
         {
             let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
             cache.retain(|_, c| c.expires_at_ms > now_ms);
-            if lease.expires_at_ms <= now_ms {
+            if expired() {
                 return Err(OidcError::Exchange("the lease has expired".to_owned()));
             }
             if let Some(hit) = cache.get(&key) {
                 return Ok(Arc::clone(&hit.credentials));
             }
         }
-        let started = std::time::Instant::now();
         validate_outbound_url(&target.endpoint, target.allow_loopback)
             .await
             .map_err(|e| OidcError::Exchange(e.to_string()))?;
@@ -307,18 +313,15 @@ impl Exchanger {
         if revoked() {
             return Err(OidcError::Revoked);
         }
+        if expired() {
+            return Err(OidcError::Exchange("the lease has expired".to_owned()));
+        }
         let (credentials, lifetime_ms) = match target.provider {
             Provider::Aws => aws_exchange(client, lease, target, &token).await?,
             Provider::Gcp => gcp_exchange(client, target, &token).await?,
         };
         let credentials = Arc::new(credentials);
-        // The exchange took time; a lease that expired meanwhile gets
-        // nothing. The cache lifetime still counts from the start (sooner).
-        let after_ms =
-            now_ms.saturating_add(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
-        if lease.expires_at_ms <= after_ms {
-            return Err(OidcError::Exchange("the lease has expired".to_owned()));
-        }
+        // The cache lifetime counts from the start, so it ends sooner.
         let expires_at_ms = (now_ms + lifetime_ms)
             .saturating_sub(REFRESH_MARGIN_MS)
             .min(lease.expires_at_ms);
@@ -328,6 +331,11 @@ impl Exchanger {
         let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
         if revoked() {
             return Err(OidcError::Revoked);
+        }
+        // A lease that expired while this ran (the exchange, or a slow
+        // revoke check) gets nothing.
+        if expired() {
+            return Err(OidcError::Exchange("the lease has expired".to_owned()));
         }
         if expires_at_ms > now_ms {
             cache.insert(
@@ -529,3 +537,7 @@ async fn post(
 #[cfg(test)]
 #[path = "exchange_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "exchange_timing_tests.rs"]
+mod timing_tests;
