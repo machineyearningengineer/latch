@@ -13,7 +13,7 @@ use latch_kernel::{
 };
 use proptest::prelude::*;
 
-/// Every route key the parser accepts, including ones ending in `-` or `_`.
+/// Every route key the parser accepts, not just the fixed list (law 5, #52).
 fn arb_any_route_key() -> impl Strategy<Value = RouteKey> {
     "[A-Za-z0-9][A-Za-z0-9_-]{0,63}"
         .prop_filter_map("not a route key", |raw| RouteKey::parse(&raw).ok())
