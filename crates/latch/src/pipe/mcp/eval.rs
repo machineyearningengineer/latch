@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use futures_util::{StreamExt, TryStreamExt, stream};
+use latch_kernel::ToolId;
 use mlua::{Lua, LuaOptions, LuaSerdeExt, StdLib, Value as LuaValue, VmState};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -537,10 +538,7 @@ fn is_recursive_meta_tool(wire_tool: &str) -> bool {
     if BLOCKED_META_TOOLS.contains(&lower.as_str()) {
         return true;
     }
-    if let Some((_route, tool)) = lower.split_once("__") {
-        return BLOCKED_META_TOOLS.contains(&tool);
-    }
-    false
+    ToolId::parse_wire(&lower).is_ok_and(|id| BLOCKED_META_TOOLS.contains(&id.tool().as_str()))
 }
 
 #[cfg(test)]
