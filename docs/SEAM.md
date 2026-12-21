@@ -10,7 +10,7 @@ propose changes ([LANES.md](LANES.md) has every lane, its order and files).
 
 **This file explains the seam; it is not the contract.** The contract is
 what machines check: the schemas and golden fixtures in `seam/v1/` (see
-[Wire](#wire)) and the Quint models P1-P5. If this prose disagrees with
+[Wire](#wire)) and the Quint models P1-P6. If this prose disagrees with
 them, they win and this file is fixed.
 
 Latch and Browser Relay are separate primitives. Each must install, run and be
@@ -402,11 +402,18 @@ decided as at `default`.
   (`welcome`, a heartbeat, a revoke or `latest_seq`); it is synced only
   when they are equal. A `revocations` answer is one page of at most 256
   entries; if it leaves the relay host behind `latest_seq`, it asks again
-  from the last entry applied. A position below the highest named is
-  `meaning.stale_sequence`, since the log never shrinks.
-  A partition therefore delays a cut by at most the
+  from the last entry applied. A page may answer an older request and
+  repeat entries the relay host has since applied from live revokes: those
+  are skipped, and its `latest_seq` still counts. A position below the
+  highest named is `meaning.stale_sequence`, since the log never shrinks.
+  Silence counts from the newest accepted heartbeat's `issued_at_ms`, not
+  from when it arrived, so a heartbeat held up in transit cannot stretch
+  the window; one issued ahead of the relay host's clock counts from the
+  relay host's clock. A partition therefore delays a cut by at most the
   heartbeat timeout plus operations already past `dispatching`; it never
-  lets new ones through. P1 states this bound.
+  lets new ones through. On one machine the two clocks are the same; across
+  machines the bound grows by how far the provider's clock runs ahead of
+  the relay host's. P1 states this bound.
 - Revoking a parent lease revokes its children. Revoking one agent cuts only
   that agent's connections; other agents on the same Identity carry on.
   Revoking an Identity or a device cuts all of them.
@@ -514,9 +521,12 @@ lane G builds the relay side and lane D1 the latch side.
   settles money.
 - After either side restarts, latch asks Relay for every dispatched hold it
   has no receipt for (`receipt_query`). The answer must name each asked
-  operation exactly once, as a receipt or as missing, and each receipt in
-  it is checked like any other. Anything Relay cannot answer stays `held`
-  until a person reconciles it.
+  operation exactly once: as a receipt if it has finished, as pending if
+  Relay's log has it unfinished, or as missing if Relay has no record of
+  it. Each receipt in it is checked like any other. Latch keeps a pending
+  hold as it is and asks again later, because Relay may still dispatch it.
+  Only a missing one, which Relay can never dispatch, stays `held` until a
+  person reconciles it.
 - A dispatch ack that reserves names the hold (`hold_id`); a refusal names
   only its reason.
 - Relay today keeps only the latest action (`protocol.ts:24-28`); lane G
@@ -609,7 +619,11 @@ arrives only with a new capability. A mismatch on the generation fails
 closed and tells the person which tool to update; there is no silent
 fallback from latch to built-in mode. Supported window: the current and
 previous release of each tool. A capability is retired only when no
-release in that window needs it.
+release in that window needs it. A capability's messages freeze when the
+first release offering it ships. Until then they may still change without
+a new capability, and Relay's pin bump carries the change. `seam.provider`
+and `seam.lease` have not shipped (latch's latest release, v0.2.1,
+predates them), which is how `receipt_answer` gained `pending`.
 
 **Relay's pin.** `cargo xtask seam export` copies the `seam/` tree of
 `HEAD` from its committed blobs, regular files only, LF only, with a `SHA256SUMS` manifest of every file; the digest is
@@ -662,7 +676,32 @@ only through checks that run, so each model has:
    driver and its tests together.
 
 P4 models Relay's actor as it is today (lane C); lanes G and H2 update it
-when they change behaviour. Each model states its bounds. Bounded checks do
+when they change behaviour. P6 is in [spec/p6](../spec/p6/README.md) with its
+CI job; it has no driver yet, so replay comes with lanes G and D1. Where
+the prose was silent, P6 decides:
+- moving to `dispatching` needs the same freshness as admission: control,
+  the operation's epoch, a synced revocation log, a recent heartbeat and a
+  connected provider channel, for every class;
+- after a relay host restart `reserved` becomes `unknown` and earlier
+  stages `refused`;
+- a `refused` receipt releases a hold, and latch refuses a dispatch intent
+  for an operation it already has a receipt for;
+- a dispatch ack counts only for an operation still `ready` in the epoch
+  its intent named;
+- in a `receipt_query` answer, an operation Relay has unfinished is
+  `pending`, not `missing`: latch keeps the hold dispatched, so a person can
+  reconcile only a hold Relay will never dispatch, and a refused receipt
+  always releases what it held;
+- an approval that arrives before its gate decision waits for it;
+- a revoke of the lease closes every gate open for it, so a person's
+  answer afterwards sends nothing;
+- the driver takes one command at a time, and handback waits until it is
+  idle, as in P4;
+- a sync page's entries at or below the applied position are skipped, but
+  its `latest_seq` still raises the head (the validators do the same);
+- the heartbeat timeout counts from a heartbeat's issue time.
+
+Each model states its bounds. Bounded checks do
 not prove arbitrary sizes or that the code refines the spec; the plans say
 so where they make claims.
 

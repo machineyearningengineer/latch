@@ -546,6 +546,7 @@ fn run_host_to_provider(message: HostToProvider, ctx: &Value) -> Result<(), Erro
         HostToProvider::ReceiptAnswer {
             query_id,
             receipts,
+            pending,
             missing,
         } => {
             let approvals = str_pairs(&ctx["approvals"]);
@@ -556,10 +557,12 @@ fn run_host_to_provider(message: HostToProvider, ctx: &Value) -> Result<(), Erro
                 .iter()
                 .map(|v| v.as_str().expect("operation_id"))
                 .collect();
+            let pending: Vec<&str> = pending.0.iter().map(|id| id.as_str()).collect();
             let missing: Vec<&str> = missing.0.iter().map(|id| id.as_str()).collect();
             check_receipt_answer(
                 &query_id,
                 &receipts.0,
+                &pending,
                 &missing,
                 &Query {
                     query_id: q["query_id"].as_str().expect("query_id"),

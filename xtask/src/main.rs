@@ -31,7 +31,7 @@ const ALLOWED_ROOT_FILES: &[&str] = &[
 
 const ALLOWED_ROOT_DIRS: &[&str] = &[
     ".cargo", ".github", "assets", "bench", "crates", "docs", "fuzz", "npm", "scripts", "seam",
-    "site", "xtask",
+    "site", "spec", "xtask",
 ];
 
 const BANNED_KERNEL_DEPS: &[&str] = &[

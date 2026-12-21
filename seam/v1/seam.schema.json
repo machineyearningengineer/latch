@@ -1288,13 +1288,14 @@
           }
         },
         {
-          "description": "The answer to receipt_query. missing lists the operations the relay host has no record of.",
+          "description": "The answer to receipt_query. Each asked operation is named once: in receipts if it has finished, in pending if the relay host's log has it unfinished (the provider keeps its hold and asks again later), and in missing only if the relay host has no record of it (it can never dispatch it).",
           "type": "object",
           "additionalProperties": false,
           "required": [
             "type",
             "query_id",
             "receipts",
+            "pending",
             "missing"
           ],
           "properties": {
@@ -1306,6 +1307,9 @@
             },
             "receipts": {
               "$ref": "#/$defs/Receipts"
+            },
+            "pending": {
+              "$ref": "#/$defs/Ids"
             },
             "missing": {
               "$ref": "#/$defs/Ids"
