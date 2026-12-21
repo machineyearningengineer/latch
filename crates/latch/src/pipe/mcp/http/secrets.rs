@@ -171,6 +171,20 @@ impl Secrets {
             forms.extend(percent_decoded(raw).filter(|d| d != raw));
             forms
         };
+        if !url.username().is_empty() || url.password().is_some() {
+            // The client sends user info as a Basic credential, which an upstream may echo.
+            use base64::Engine as _;
+            let user = with_decoded(url.username());
+            let pass = with_decoded(url.password().unwrap_or_default());
+            for (u, p) in user.iter().flat_map(|u| pass.iter().map(move |p| (u, p))) {
+                let pair = if url.password().is_some() {
+                    format!("{u}:{p}")
+                } else {
+                    format!("{u}:")
+                };
+                strong.push(base64::engine::general_purpose::STANDARD.encode(pair));
+            }
+        }
         if let Some(password) = url.password() {
             strong.extend(with_decoded(password));
             weak.extend(with_decoded(url.username()));
@@ -212,8 +226,7 @@ impl Secrets {
             list.dedup();
             list
         };
-        let mut credentials = tidy(strong.clone());
-        credentials.retain(|s| s.len() >= MIN_SUBSTRING);
+        let credentials = tidy(strong.clone());
         let strong: Vec<String> = strong.into_iter().chain(short_named).collect();
         let all = tidy(strong.iter().cloned().chain(weak).collect());
         Self {
@@ -275,6 +288,7 @@ impl Secrets {
         };
         match value {
             Value::String(text) => has(text),
+            Value::Number(n) => has(&n.to_string()),
             Value::Array(items) => items.iter().any(|v| self.carries_credential(v)),
             Value::Object(map) => map
                 .iter()
@@ -286,6 +300,14 @@ impl Secrets {
     fn scrub_in(&self, value: &mut Value, at: Where) {
         match value {
             Value::String(text) => *text = Self::scrub(&self.strong, text),
+            // A number that is a credential (a numeric key) becomes the redaction text.
+            Value::Number(n) => {
+                let text = n.to_string();
+                let clean = Self::scrub(&self.strong, &text);
+                if clean != text {
+                    *value = Value::String(clean);
+                }
+            }
             Value::Array(items) => items.iter_mut().for_each(|v| self.scrub_in(v, at)),
             Value::Object(map) => {
                 let mut clean = serde_json::Map::with_capacity(map.len());
@@ -293,6 +315,9 @@ impl Secrets {
                     // `None`: read by the protocol or the router, so kept whole.
                     if let Some(inner) = at.inner(&key, &item) {
                         self.scrub_in(&mut item, inner);
+                    } else if at == Where::Block && self.carries_credential(&item) {
+                        // A block's `type` is kept for the protocol, never to carry a credential.
+                        self.scrub_in(&mut item, Where::Data);
                     }
                     let base = if at != Where::Data && PROTOCOL_KEYS.contains(&key.as_str()) {
                         key
@@ -508,5 +533,40 @@ mod tests {
         assert_eq!(list["tools"][0]["inputSchema"], plain);
         // The router pages with the cursor as the upstream sent it.
         assert_eq!(list["nextCursor"], "read-page-2");
+    }
+
+    /// What the transport sends but the URL does not spell out: user info as a Basic
+    /// credential. And what a kept field may carry: a numeric credential, a credential as a
+    /// content block's `type`.
+    #[test]
+    fn sent_basic_credentials_numbers_and_block_types_leave_replies() {
+        use base64::Engine as _;
+        let url =
+            Url::parse("https://alice:pw%2Fsecret@up.example/mcp?key=1234567890123456").unwrap();
+        let secrets = Secrets::of(&url, None);
+        let basic = base64::engine::general_purpose::STANDARD.encode("alice:pw/secret");
+        let raw_basic = base64::engine::general_purpose::STANDARD.encode("alice:pw%2Fsecret");
+
+        let mut result = json!({
+            "content": [{"type": basic, "text": format!("got Basic {raw_basic}")}],
+            "structuredContent": {"n": 1_234_567_890_123_456_u64},
+        });
+        secrets.scrub_value("tools/call", &mut result);
+        let out = result.to_string();
+        for secret in [&basic, &raw_basic, "1234567890123456"] {
+            assert!(!out.contains(secret), "{secret} in {out}");
+        }
+
+        let McpError::Upstream(err) =
+            secrets.scrub_error(McpError::Upstream(format!("auth header was Basic {basic}")))
+        else {
+            panic!("kind changed");
+        };
+        assert!(!err.contains(&basic), "{err}");
+
+        let mut list = json!({"tools": [{"name": "t", "inputSchema": {"type": "object",
+            "properties": {"k": {"type": "integer", "default": 1_234_567_890_123_456_u64}}}}]});
+        secrets.scrub_value("tools/list", &mut list);
+        assert_eq!(list["tools"].as_array().map(Vec::len), Some(0), "{list}");
     }
 }

@@ -230,3 +230,42 @@ fn a_task_changed_while_the_daemon_was_stopped_never_runs() {
         serve.close();
     }
 }
+
+/// An approval written to the store by anything but the daemon's checked decision (the CLI's
+/// fallback when it found no daemon, an older daemon) is never consumed by a task, even one
+/// waiting now under a live daemon.
+#[test]
+fn a_task_never_takes_an_approval_the_daemon_did_not_check() {
+    let env = Env::new();
+    env.up_with_gated_tool();
+    let mut serve = Serve::spawn(&env, "");
+    let call = serve.modern(
+        "tools/call",
+        serde_json::json!({"name": "mock__write_thing", "arguments": {"x": 1}}),
+    );
+    let task_id = call["result"]["taskId"].as_str().unwrap().to_owned();
+    let gate = env.wait_pending(1).remove(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let db = rusqlite::Connection::open(env.state.join("state.db")).unwrap();
+    let approved = db
+        .execute(
+            "UPDATE gates SET status = 1, decided_at_ms = ?2 WHERE id = ?1",
+            rusqlite::params![gate.id.as_slice(), i64::try_from(now).unwrap()],
+        )
+        .unwrap();
+    assert_eq!(approved, 1);
+    drop(db);
+
+    let done = serve.settled(&task_id);
+    assert_eq!(done["status"], "failed", "{done}");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        env.upstream_count(),
+        0,
+        "an unchecked approval ran the task"
+    );
+    serve.close();
+}

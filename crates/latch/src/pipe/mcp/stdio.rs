@@ -128,8 +128,12 @@ impl StdioProcess {
     }
 
     async fn rpc(&mut self, method: &str, params: Option<Value>) -> Result<Value, McpError> {
-        let id = self.write_request(method, params).await?;
-        match self.read_response(id, method).await {
+        // Nothing here acts: any lost exchange, a cut write included, may be tried again.
+        let replied = match self.write_request(method, params).await {
+            Ok(id) => self.read_response(id, method).await,
+            Err(err) => Err(err),
+        };
+        match replied {
             Err(McpError::OutcomeUnknown(detail)) => Err(McpError::Process(detail)),
             other => other,
         }

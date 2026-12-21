@@ -118,11 +118,18 @@ impl McpRouter {
                 ));
             }
         }
-        let cached_annotations = catalog
+        // Approval reads the listed annotations. A tool the catalog lacks (never listed, or
+        // withheld because its definition echoes a credential) has none to read: it never runs.
+        let Some(cached_annotations) = catalog
             .iter()
             .find(|t| t.name == tool)
             .map(McpToolDef::kernel_annotations)
-            .unwrap_or_default();
+        else {
+            self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start);
+            return Err(McpError::Config(format!(
+                "tool '{tool}' is not in route '{route}''s tool list"
+            )));
+        };
 
         let payload_bytes = serde_json::to_vec(&arguments).unwrap_or_default();
         let frame = RequestFrame::new(
@@ -202,7 +209,7 @@ impl McpRouter {
                         }
                         let left = Duration::from_millis(lease_expires_ms.saturating_sub(now_ms));
                         self.gates
-                            .wait_for_approval(
+                            .wait_for_checked_approval(
                                 lease_id.0,
                                 route,
                                 request_digest,

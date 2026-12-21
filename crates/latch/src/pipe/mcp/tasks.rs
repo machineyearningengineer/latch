@@ -203,23 +203,42 @@ impl McpRouter {
                     resume,
                 )
                 .await;
-            let (status, body) = match outcome {
-                Ok(Some(result)) => {
-                    let mut result = serde_json::to_value(result).unwrap_or_default();
-                    result["resultType"] = "complete".into();
-                    ("completed", result.to_string())
-                }
-                Ok(None) => ("failed", rpc_error("gate left open")),
-                Err(e) => ("failed", rpc_error(&e.to_string())),
-            };
-            // A task that failed before its claim (a changed tool, a denial) closes its gates.
-            let finished = Store::open(&router.paths.db_file)
-                .and_then(|s| s.settle_task_closing_gates(task.id, status, &body, now_unix_ms()));
-            router.gates.notify_update();
-            if let Err(error) = finished {
-                tracing::warn!(%error, "could not record MCP task outcome");
-            }
+            router.settle_spawned(&task, outcome);
         });
+    }
+
+    /// Settles a resumed task with its call's outcome. An unknown outcome settles only once
+    /// audited: if the audit failed with the call, the claimed task waits for the next start,
+    /// which audits it, then settles it.
+    fn settle_spawned(&self, task: &TaskRow, outcome: Result<Option<McpCallResult>, McpError>) {
+        if let Ok(Some(result)) = &outcome
+            && let Ok(value) = serde_json::to_value(result)
+            && McpCallResult::is_outcome_unknown(&value)
+        {
+            let audited = Store::open(&self.paths.db_file)
+                .map_err(McpError::from)
+                .and_then(|store| self.audit_recovered_unknown(&store, task));
+            if let Err(error) = audited {
+                tracing::warn!(%error, "MCP task left for the next start to audit");
+                return;
+            }
+        }
+        let (status, body) = match outcome {
+            Ok(Some(result)) => {
+                let mut result = serde_json::to_value(result).unwrap_or_default();
+                result["resultType"] = "complete".into();
+                ("completed", result.to_string())
+            }
+            Ok(None) => ("failed", rpc_error("gate left open")),
+            Err(e) => ("failed", rpc_error(&e.to_string())),
+        };
+        // A task that failed before its claim (a changed tool, a denial) closes its gates.
+        let finished = Store::open(&self.paths.db_file)
+            .and_then(|s| s.settle_task_closing_gates(task.id, status, &body, now_unix_ms()));
+        self.gates.notify_update();
+        if let Err(error) = finished {
+            tracing::warn!(%error, "could not record MCP task outcome");
+        }
     }
 }
 
@@ -419,6 +438,60 @@ mod claim_tests {
         router.resume_tasks().unwrap();
         let settled = store.get_task(id).unwrap().unwrap();
         assert_eq!(settled.status, "completed");
+        let unknown = store
+            .list_recent_events(50)
+            .unwrap()
+            .iter()
+            .filter(|e| e.lease_id == id && e.status == 504)
+            .count();
+        assert_eq!(unknown, 1);
+
+        router.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A live call's unknown outcome whose audit failed leaves its task claimed: the next start
+    /// audits it once, then settles it.
+    #[tokio::test]
+    async fn a_live_unknown_outcome_settles_only_once_audited() {
+        let root = std::env::temp_dir().join(uuid::Uuid::now_v7().to_string());
+        let paths = StatePaths::from_root(root.clone(), None);
+        paths.ensure_dirs().unwrap();
+        let router = McpRouter::new(paths.clone(), MasterKey::generate().unwrap()).unwrap();
+        let now = now_unix_ms();
+        let id = *uuid::Uuid::now_v7().as_bytes();
+        let task = TaskRow {
+            id,
+            route: "demo".into(),
+            tool: "send".into(),
+            arguments: "{}".into(),
+            acp_session: None,
+            lease_expires_at_ms: now + 60_000,
+            status: "working".into(),
+            outcome: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+            agent_pid: None,
+            legacy: false,
+            selection: None,
+        };
+        let store = Store::open_at_daemon_start(&paths.db_file).unwrap();
+        store.insert_task(&task).unwrap();
+        assert!(router.claim_task(id).unwrap());
+
+        let db = rusqlite::Connection::open(&paths.db_file).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER no_events BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'full'); END;",
+        )
+        .unwrap();
+        let lost = McpCallResult::outcome_unknown("the reply was lost");
+        router.settle_spawned(&task, Ok(Some(lost)));
+        let kept = store.get_task(id).unwrap().unwrap();
+        assert_eq!(kept.status, "working", "settled unaudited");
+
+        db.execute_batch("DROP TRIGGER no_events;").unwrap();
+        router.resume_tasks().unwrap();
+        assert_eq!(store.get_task(id).unwrap().unwrap().status, "completed");
         let unknown = store
             .list_recent_events(50)
             .unwrap()
