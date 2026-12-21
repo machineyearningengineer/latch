@@ -299,6 +299,12 @@ impl Exchanger {
                     // retired (or rebound) since the exchange drops what
                     // was cached for it, here at its next use.
                     match self.grant_in_use(grant, &grant_binding(target)) {
+                        // The read can be slow: a revoke or expiry that
+                        // landed meanwhile still wins.
+                        Ok(true) if revoked() => return Err(OidcError::Revoked),
+                        Ok(true) if expired() => {
+                            return Err(OidcError::Exchange("the lease has expired".to_owned()));
+                        }
                         Ok(true) => return Ok(hit),
                         Ok(false) => self.forget_grant(grant),
                         Err(e) => {
@@ -360,6 +366,21 @@ impl Exchanger {
             Provider::Aws => aws_exchange(client, lease, target, &token).await?,
             Provider::Gcp => gcp_exchange(client, target, &token).await?,
         };
+        // A grant retired while the provider answered gets nothing, and
+        // nothing is cached for it.
+        if let Subject::Grant(grant) = target.subject {
+            match self.grant_in_use(grant, &grant_binding(target)) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.forget_grant(grant);
+                    return Err(OidcError::Invalid(format!("grant '{grant}' is not bound")));
+                }
+                Err(e) => {
+                    self.forget_grant(grant);
+                    return Err(e);
+                }
+            }
+        }
         let credentials = Arc::new(credentials);
         // The cache lifetime counts from the start, so it ends sooner.
         let expires_at_ms = (now_ms + lifetime_ms)
