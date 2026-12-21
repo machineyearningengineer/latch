@@ -99,8 +99,10 @@ CI (`.github/workflows/p6.yml`) runs all of them.
   QNT511 (the scenario returned false) or QNT513 (a scripted step is no
   longer enabled); the script re-runs failed
   scenarios to read those codes, because `--out` lists one that hit an
-  evaluator error as failed too. A simulator or Apalache catch must be a
-  `violation` status. A typecheck failure, an evaluator error or any other
+  evaluator error as failed too; both runs use one seed, so the re-run
+  replays the run judged. A simulator catch must be a `violation` status,
+  and an Apalache catch must also be a counterexample to SAFETY, not a
+  deadlock. A typecheck failure, an evaluator error or any other
   tool failure fails the script. All 16 are caught by a scenario. The two
   mutants of the second review's findings are also caught by their
   bounded window on its own. The mutants show that these particular guards are checked, not that

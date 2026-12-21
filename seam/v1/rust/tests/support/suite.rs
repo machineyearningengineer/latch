@@ -100,6 +100,27 @@ fn policy_matrix(matrix: &Value, schema: &Value) {
         for key in given.keys() {
             assert!(known.contains(key), "{name}: given {key} is undocumented");
         }
+        // Adapter evidence travels only under seam.money (Capability), so a
+        // case whose descriptor carries it holds only for a provider
+        // offering it; suites read `requires` instead of inferring it.
+        if given.get("adapter") == Some(&json!(true)) {
+            assert_eq!(
+                case["requires"], "seam.money",
+                "{name}: adapter evidence needs requires seam.money"
+            );
+        }
+        if let Some(requires) = case.get("requires") {
+            // Capability is an open pattern; seam/v1's names are listed in
+            // its description.
+            let requires = requires.as_str().expect("requires");
+            let defined = schema["$defs"]["Capability"]["description"]
+                .as_str()
+                .expect("Capability description");
+            assert!(
+                defined.contains(&format!(" {requires} (")),
+                "{name}: requires {requires}, which seam/v1 does not define"
+            );
+        }
         let descriptor = matrix_descriptor(class, given, &facts);
         assert!(
             Target::Descriptor.is_valid(&descriptor),
