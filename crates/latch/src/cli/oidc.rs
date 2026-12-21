@@ -253,7 +253,7 @@ fn retire_grant(args: &[String]) -> CliResult {
     lock.save(&issuer)?;
     println!("retired grant {grant}; the name stays reserved");
     println!(
-        "credentials latch already holds for it stop at their next use; the cloud session itself ends on its own within 15 minutes, and only latch held it"
+        "credentials latch already holds for it stop at their next use; the cloud session itself ends on its own (15 minutes on AWS, up to an hour on Google Cloud), and only latch held it"
     );
     Ok(())
 }

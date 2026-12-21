@@ -23,7 +23,7 @@ Run `latch --help` for concise usage from the terminal.
 | `latch revoke <route \| lease-id>` | Drop active streams in `<100 ms` and revoke sessions or leases. |
 | `latch oidc <init \| publish \| rotate \| status> [--hub]` | Set up this machine's (or a Hub's) OIDC issuer, write its discovery and JWKS files for a public host, and rotate its key. No command prints a token. |
 | `latch oidc trust aws --role <arn> --grant <name>` | Print the IAM trust policy for one grant (`iss`, `aud` and `sub` pinned). Changes no IAM. |
-| `latch oidc retire-grant --grant <name>` | Stop signing for a grant; its name stays reserved for good. A grant name is tied to its first role. Credentials latch already exchanged for the grant stop at their next use; the cloud session itself expires on its own (15 minutes on AWS), and only latch held it. |
+| `latch oidc retire-grant --grant <name>` | Stop signing for a grant; its name stays reserved for good. A grant name is tied to its first role. Credentials latch already exchanged for the grant stop at their next use; the cloud session itself expires on its own (15 minutes on AWS, up to an hour on Google Cloud), and only latch held it. |
 | `latch oidc revoke-role-sessions --role <arn>` | Emergency: print the policy that ends every older session of the role, latch's or not. Asks first; changes no IAM. |
 | `latch hub <init \| serve \| pair \| pull \| push \| gate \| spend \| status \| reload \| revoke \| sync-vault \| backup \| restore \| install-service \| stop>` | Run and administer a remote Hub (`1Password`, `Bitwarden`, `SOPS`, encrypted backups). |
 | `latch import mcporter [path]` | Import existing MCP servers from `mcporter.json` into `~/.latch/config.toml`. |

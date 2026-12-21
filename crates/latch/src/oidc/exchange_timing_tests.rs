@@ -118,10 +118,16 @@ async fn a_revoke_during_the_grant_check_of_a_hit_wins() {
     // Not revoked on entry; revoked by the time the grant check is done.
     let calls = std::sync::atomic::AtomicUsize::new(0);
     let revoked = || calls.fetch_add(1, Ordering::SeqCst) >= 1;
-    let err = ex
-        .credentials(&master, &client(), &l, &aws(&sts.url), &revoked, T0_MS)
+    // Holding the issuer lock proves this is the hit: a fresh exchange
+    // would wait on it to sign, and the hit only reads the state.
+    let held = Issuer::lock(home.path()).unwrap();
+    let (http, target) = (client(), aws(&sts.url));
+    let call = ex.credentials(&master, &http, &l, &target, &revoked, T0_MS);
+    let err = tokio::time::timeout(std::time::Duration::from_secs(5), call)
         .await
+        .expect("a hit never waits on the issuer lock")
         .unwrap_err();
+    drop(held);
     assert_eq!(err.to_string(), "the lease was revoked");
     assert_eq!(sts.calls(), 1, "the hit was found, not re-exchanged");
 }
