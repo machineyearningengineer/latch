@@ -126,8 +126,14 @@ fn rotation_publishes_before_signing_and_retires_after_expiry() {
     let old_kid = issuer.keys().next().unwrap().0.kid().to_owned();
     let old_token = issuer.mint(&master, &request(), T0).unwrap();
 
-    issuer.prepare(&master, software(&master), T0 + 10).unwrap();
-    assert!(issuer.prepare(&master, software(&master), T0 + 10).is_err());
+    issuer
+        .prepare(&master, software(&master), T0 + 10, false)
+        .unwrap();
+    assert!(
+        issuer
+            .prepare(&master, software(&master), T0 + 10, false)
+            .is_err()
+    );
     let token = issuer.mint(&master, &request(), T0 + 10).unwrap();
     assert_eq!(
         part(&token, 0)["kid"],
@@ -172,7 +178,9 @@ fn activation_needs_the_whole_published_jwks_and_a_key_that_signs_here() {
     let master = MasterKey::generate().unwrap();
     let out = tempfile::tempdir().unwrap();
     let mut issuer = active(&master);
-    issuer.prepare(&master, software(&master), T0 + 10).unwrap();
+    issuer
+        .prepare(&master, software(&master), T0 + 10, false)
+        .unwrap();
     issuer.publish(out.path(), T0 + 20).unwrap();
     let live = issuer.jwks(T0 + 20).unwrap();
     let keys = live["keys"].as_array().unwrap();
@@ -212,11 +220,17 @@ fn activation_needs_the_whole_published_jwks_and_a_key_that_signs_here() {
 fn a_next_enclave_key_that_cannot_sign_here_is_replaced() {
     let master = MasterKey::generate().unwrap();
     let mut issuer = active(&master);
-    issuer.prepare(&master, software(&master), T0 + 10).unwrap();
+    issuer
+        .prepare(&master, software(&master), T0 + 10, false)
+        .unwrap();
     // A software next key under another master key stays: that is a wrong
     // master key, not a stranded key.
     let other = MasterKey::generate().unwrap();
-    assert!(issuer.prepare(&other, software(&other), T0 + 11).is_err());
+    assert!(
+        issuer
+            .prepare(&other, software(&other), T0 + 11, true)
+            .is_err()
+    );
     // The same key held by an Enclave this machine cannot use is replaced.
     let mut state = serde_json::to_value(&issuer).unwrap();
     let next = state["keys"]
@@ -231,7 +245,13 @@ fn a_next_enclave_key_that_cannot_sign_here_is_replaced() {
     let mut issuer: Issuer = serde_json::from_value(state).unwrap();
     let fresh = software(&master);
     let fresh_kid = fresh.kid().to_owned();
-    let replaced = issuer.prepare(&master, fresh, T0 + 12).unwrap();
+    // Only when asked: a passing Enclave error never discards a key.
+    assert!(
+        issuer
+            .prepare(&master, software(&master), T0 + 12, false)
+            .is_err()
+    );
+    let replaced = issuer.prepare(&master, fresh, T0 + 12, true).unwrap();
     assert_eq!(replaced.as_deref(), Some(stranded.as_str()));
     let next: Vec<_> = issuer
         .keys()

@@ -668,6 +668,12 @@ fn cmd_hub_backup(args: &[String]) -> ExitCode {
             if rep.oidc_issuer {
                 println!("included the OIDC issuer and its retired grant names");
             }
+            for kid in &rep.unusable_keys {
+                eprintln!(
+                    "warning: issuer key {kid} does not open with this master key, so no restore \
+                     can sign with it; fix it before relying on this backup"
+                );
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {

@@ -127,13 +127,19 @@ impl Issuer {
             Err(e) => return Err(e.into()),
         };
         let issuer: Self = serde_json::from_slice(&bytes)?;
-        if issuer.version != STATE_VERSION {
+        issuer.check_version()?;
+        Ok(Some(issuer))
+    }
+
+    /// Refuses issuer state written in a format this binary does not know.
+    pub fn check_version(&self) -> Result<(), OidcError> {
+        if self.version != STATE_VERSION {
             return Err(OidcError::Invalid(format!(
                 "unsupported issuer state version {}",
-                issuer.version
+                self.version
             )));
         }
-        Ok(Some(issuer))
+        Ok(())
     }
 
     /// The `iss` value and discovery `issuer`, byte-identical.
@@ -327,26 +333,37 @@ impl Issuer {
     }
 
     /// Adds a next key. It is published by the next `publish` and signs
-    /// nothing until `activate`. A next Secure Enclave key that cannot sign
-    /// here (restored onto another Mac) has signed nothing and never could,
-    /// so it is replaced; its kid is returned. Any other next key stays.
+    /// nothing until `activate`. With `replace_next`, a next Secure Enclave
+    /// key that cannot sign here (restored onto another Mac) is replaced:
+    /// it has signed nothing. Its kid is returned. Only the operator asks
+    /// for that, so a passing Enclave error never discards a usable key, and
+    /// a key that signs, or a software key, is never replaced.
     pub fn prepare(
         &mut self,
         master: &MasterKey,
         key: IssuerKey,
         now: u64,
+        replace_next: bool,
     ) -> Result<Option<String>, OidcError> {
         let mut replaced = None;
         if let Some(i) = self.keys.iter().position(|e| e.state == KeyState::Next) {
             let next = &self.keys[i].key;
+            if !replace_next {
+                return Err(OidcError::Rotation(
+                    "a next key is already prepared; publish it, then activate it (or \
+                     --replace-next if it is a Secure Enclave key that cannot sign here)"
+                        .to_owned(),
+                ));
+            }
             let stranded = next.backend() == KeyBackend::Enclave
                 && next
                     .sign(master, b"latch oidc issuer key prepare probe")
                     .is_err();
             if !stranded {
-                return Err(OidcError::Rotation(
-                    "a next key is already prepared; publish it, then activate it".to_owned(),
-                ));
+                return Err(OidcError::Rotation(format!(
+                    "next key {} signs here or is not an Enclave key; publish and activate it",
+                    next.kid()
+                )));
             }
             replaced = Some(next.kid().to_owned());
             self.keys.remove(i);

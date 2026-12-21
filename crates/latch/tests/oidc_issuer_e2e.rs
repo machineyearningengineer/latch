@@ -256,7 +256,9 @@ async fn provider_trusts_the_hosted_issuer_through_a_full_rotation() {
     // A prepared key signs nothing and cannot activate before it is live.
     let second = IssuerKey::create(KeyBackend::Software, &master).unwrap();
     let second_kid = second.kid().to_owned();
-    step(&state, |i| i.prepare(&master, second, NOW + 10).unwrap());
+    step(&state, |i| {
+        i.prepare(&master, second, NOW + 10, false).unwrap()
+    });
     assert_eq!(
         kid_of(&mint(&load(&state), &master, "lease-0002", NOW + 10)),
         first_kid

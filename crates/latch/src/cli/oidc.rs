@@ -40,7 +40,7 @@ pub(super) async fn cmd_oidc(args: &[String]) -> ExitCode {
             eprintln!(
                 "usage: {app} oidc init --issuer <https-url> [--id <name>] [--key auto|enclave|software]\n       \
                  {app} oidc publish --out <dir>\n       \
-                 {app} oidc rotate --prepare [--key auto|enclave|software] | --activate\n       \
+                 {app} oidc rotate --prepare [--key auto|enclave|software] [--replace-next] | --activate\n       \
                  {app} oidc status\n       \
                  {app} oidc trust aws --role <arn> --grant <name> [--audience <aud>]\n       \
                  {app} oidc retire-grant --grant <name>\n       \
@@ -149,7 +149,8 @@ async fn rotate(args: &[String]) -> CliResult {
         let master = target.master()?;
         let key = new_key(args, &master)?;
         let kid = key.kid().to_owned();
-        if let Some(old) = issuer.prepare(&master, key, now())? {
+        let replace = args.iter().any(|a| a == "--replace-next");
+        if let Some(old) = issuer.prepare(&master, key, now(), replace)? {
             println!("replaced next key {old}, which cannot sign on this machine");
         }
         lock.save(&issuer)?;
