@@ -109,7 +109,7 @@ async fn memory_cap_blocks_4mb_allocation_bomb() {
 #[tokio::test]
 async fn recursive_meta_tools_and_subcall_limit_are_blocked() {
     let pool = EvalPool::new();
-    for blocked in ["eval", "call", "search", "latch__eval"] {
+    for blocked in ["eval", "call", "search", "latch__eval", "x___eval"] {
         let script = format!("return latch.call(\"{blocked}\", {{}})");
         let err = pool
             .run_script(&script, Arc::new(MockHost), DEFAULT_WALL_CLOCK_TIMEOUT)
