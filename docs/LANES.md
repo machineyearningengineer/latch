@@ -112,7 +112,7 @@ not part of engineering done.
 | Lane | Check |
 |---|---|
 | A | Host the issuer files publicly; create the IAM identity provider and role from `latch oidc trust aws`; run the recorded S3 smoke test. Allow the Enclave key once if macOS asks. |
-| B1, B2 | Choose the real host pin (henny-linux#61); sign in on that host's Identity; one real desk run through `mac-chrome`; pair a real phone; allow notifications from the Home Screen on iOS. |
+| B1, B2 | Sign in once on the desk browser's Identity; one real desk run through it; pair a real phone; allow notifications from the Home Screen on iOS. The desk keeps its own browser by default; `mac-chrome` is opt-in only (Owen, 2026-12-21, henny-linux#61). Logins reach the desk browser through F1's login sync. |
 | B1 | Publish the first Relay release and the tap update. |
 | H2 | Optional: provider accounts, keys and billing limits for live cloud-browser tests; a proxy provider; Cloudflare signed-agent registration. |
 | X, I1, I2 | Set the forwarding policy on the Mac; enrol a real passkey; unlock a password manager in an Identity's profile. |
