@@ -26,7 +26,10 @@ pub use issuer::{
     validate_issuer_url, validate_name,
 };
 pub use key::{IssuerKey, KeyBackend, SIGNATURE_LEN};
-pub use sigv4::{Destination, SignedRequest, UnsignedRequest, prepare, validate_destination};
+pub use sigv4::{
+    Destination, SignedRequest, UnsignedRequest, keep_s3_response_header, prepare, s3_error_body,
+    validate_destination,
+};
 pub use store::IssuerLock;
 
 use thiserror::Error;

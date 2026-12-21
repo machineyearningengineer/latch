@@ -192,14 +192,18 @@ async fn sign(
         .await
 }
 
-async fn send(signed: SignedRequest) -> (u16, Vec<u8>) {
+async fn send_raw(signed: SignedRequest) -> reqwest::Response {
     let client =
         crate::custody::http::build_safe_client(std::time::Duration::from_secs(5)).unwrap();
     let mut req = client.get(signed.url);
     for (k, v) in signed.headers {
         req = req.header(k, v);
     }
-    let resp = req.send().await.unwrap();
+    req.send().await.unwrap()
+}
+
+async fn send(signed: SignedRequest) -> (u16, Vec<u8>) {
+    let resp = send_raw(signed).await;
     (resp.status().as_u16(), resp.bytes().await.unwrap().to_vec())
 }
 
@@ -238,7 +242,26 @@ async fn an_aws_route_signs_with_per_lease_credentials_and_stops_on_revoke() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(send(again).await.0, 404);
+    // An S3 error reaches the caller as its code alone, never the echo.
+    let resp = send_raw(again).await;
+    let reply = s3_error(resp.status(), resp).await;
+    assert_eq!(reply.status(), 404);
+    let body = http_body_util::BodyExt::collect(reply.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("<Code>NoSuchKey</Code>"), "{body}");
+    assert!(
+        !body.contains("FAKE") && !body.contains("Credential"),
+        "{body}"
+    );
+    assert!(
+        s3.seen()[1]
+            .headers
+            .iter()
+            .any(|(_, v)| v.contains("FAKE+session"))
+    );
     let other = sign(&state, &lease(2), "/reports/q1.csv", &caller)
         .await
         .unwrap()

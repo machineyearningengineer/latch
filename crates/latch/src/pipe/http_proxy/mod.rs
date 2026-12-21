@@ -287,6 +287,8 @@ async fn handle_request(req: Request<Incoming>, state: Arc<HttpProxyState>) -> R
         );
     }
 
+    // A Hub gets the caller's path as written, so it judges the bytes it
+    // would send: canonical form can name a different S3 object.
     if let Some(sess) = active_lease.ephemeral_hub_session.as_ref() {
         let Some(run) = active_lease.hub_run.as_deref() else {
             return error_response(StatusCode::FORBIDDEN, "missing run identity");
@@ -295,7 +297,7 @@ async fn handle_request(req: Request<Incoming>, state: Arc<HttpProxyState>) -> R
         return crate::pipe::tunnel::forward_via_hub_session(
             sess,
             route_key.as_str(),
-            canonical_path.as_str(),
+            &upstream_path_raw,
             raw_query.as_deref(),
             method.as_str(),
             &caller_headers,
@@ -318,7 +320,7 @@ async fn handle_request(req: Request<Incoming>, state: Arc<HttpProxyState>) -> R
             &state.master_key,
             &hub_alias,
             route_key.as_str(),
-            canonical_path.as_str(),
+            &upstream_path_raw,
             raw_query.as_deref(),
             method.as_str(),
             &caller_headers,

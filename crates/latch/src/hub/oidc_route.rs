@@ -18,6 +18,7 @@ use crate::oidc::{
     Credentials, Destination, LeaseContext, OidcError, Provider, SignedRequest, Subject, Target,
     prepare, sts_endpoint,
 };
+use crate::pipe::http_proxy::ProxyBody;
 use crate::store::{AccountRow, Store};
 
 type AuthHeader = (http::HeaderName, http::HeaderValue);
@@ -205,6 +206,27 @@ fn aws_header_refusal(route: &HubRouteConfig) -> String {
         "route '{}' is an AWS route; its requests are signed, not given a header",
         route.key
     )
+}
+
+/// An S3 error with its status and code only; at most 64 KiB is read.
+pub(super) async fn s3_error(
+    status: StatusCode,
+    mut resp: reqwest::Response,
+) -> http::Response<ProxyBody> {
+    let mut body = Vec::new();
+    while body.len() < 64 * 1024 {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+            _ => break,
+        }
+    }
+    http::Response::builder()
+        .status(status)
+        .header("content-type", "application/xml")
+        .body(ProxyBody::full(bytes::Bytes::from(
+            crate::oidc::s3_error_body(&body),
+        )))
+        .unwrap_or_else(|_| super::proxy::json_error(status, "S3 error"))
 }
 
 #[cfg(test)]

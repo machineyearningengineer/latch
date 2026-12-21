@@ -22,14 +22,51 @@ use super::AwsCredentials;
 /// The only service this build signs for.
 pub const SERVICE: &str = "s3";
 
-/// Caller headers that make S3 read from somewhere the path does not name.
-const REFUSED_PREFIXES: &[&str] = &["x-amz-copy-source"];
+/// Caller headers refused before any exchange: a copy source makes S3 read
+/// from somewhere the path does not name, and SSE-C keys and MFA codes are
+/// caller secrets latch will not carry or log.
+const REFUSED_PREFIXES: &[&str] = &[
+    "x-amz-copy-source",
+    "x-amz-server-side-encryption-customer-",
+    "x-amz-mfa",
+];
+
+/// Query parameters refused before any exchange: `?delete` (DeleteObjects)
+/// names its keys in the body, where path policy cannot see them.
+const REFUSED_PARAMS: &[&str] = &["delete"];
+
+/// Response headers an S3 reply keeps; the rest are dropped.
+const KEPT_RESPONSE_HEADERS: &[&str] = &[
+    "accept-ranges",
+    "cache-control",
+    "content-disposition",
+    "content-encoding",
+    "content-language",
+    "content-length",
+    "content-range",
+    "content-type",
+    "etag",
+    "expires",
+    "last-modified",
+    "x-amz-delete-marker",
+    "x-amz-request-id",
+    "x-amz-version-id",
+];
 
 /// A request ready to send: its URL and every header to set on it.
-#[derive(Debug)]
 pub struct SignedRequest {
     pub url: Url,
     pub headers: Vec<(http::HeaderName, http::HeaderValue)>,
+}
+
+impl std::fmt::Debug for SignedRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names: Vec<&str> = self.headers.iter().map(|(n, _)| n.as_str()).collect();
+        f.debug_struct("SignedRequest")
+            .field("url", &self.url.as_str())
+            .field("headers", &names)
+            .finish()
+    }
 }
 
 /// What a route sends to: its configured base URL and region.
@@ -41,7 +78,6 @@ pub struct Destination<'a> {
 
 /// One S3 request, checked and not yet signed. Built before any credential
 /// exchange, so a refused request never reaches STS.
-#[derive(Debug)]
 pub struct UnsignedRequest<'a> {
     req: UpstreamRequest,
     url: Url,
@@ -68,6 +104,15 @@ pub fn prepare<'a, 'h>(
         url,
         region: dest.region,
     })
+}
+
+impl std::fmt::Debug for UnsignedRequest<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnsignedRequest")
+            .field("url", &self.url.as_str())
+            .field("region", &self.region)
+            .finish_non_exhaustive()
+    }
 }
 
 impl UnsignedRequest<'_> {
@@ -122,6 +167,16 @@ pub fn validate_destination(
     let region = region.ok_or("aws routes need a region")?;
     super::validate_region(region).map_err(|e| e.to_string())?;
     let u = Url::parse(url).map_err(|e| format!("route url: {e}"))?;
+    // The base path is checked as written: parsing would resolve dot
+    // segments and keep escapes, so the path sent would differ from it.
+    let written = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let written_path = written.find('/').map_or("", |i| &written[i..]);
+    if written_path.contains('%')
+        || written_path.split('/').any(|seg| seg == "." || seg == "..")
+        || !matches!(u.scheme(), "https" | "http")
+    {
+        return Err("route url must be a plain http(s) origin and path".to_owned());
+    }
     if !u.username().is_empty()
         || u.password().is_some()
         || u.query().is_some()
@@ -179,6 +234,22 @@ fn upstream_request<'h>(
     {
         return Err(format!("AWS routes refuse the {name} header"));
     }
+    if let Some((name, _)) = headers
+        .iter()
+        .find(|(n, v)| is_signed_header(n) && !is_printable(v))
+    {
+        return Err(format!("header {name} is not printable ASCII"));
+    }
+    if let Some(q) = &query
+        && let Some(param) = q.as_str().split('&').find_map(|pair| {
+            let name = decode(pair.split_once('=').map_or(pair, |(n, _)| n));
+            REFUSED_PARAMS
+                .iter()
+                .find(|p| p.as_bytes().eq_ignore_ascii_case(&name))
+        })
+    {
+        return Err(format!("AWS routes refuse ?{param}"));
+    }
     if !base.username().is_empty()
         || base.password().is_some()
         || base.query().is_some()
@@ -228,8 +299,8 @@ pub(crate) struct Key<'a> {
 /// The headers latch adds, `authorization` last: `x-amz-date`,
 /// `x-amz-content-sha256`, `x-amz-security-token` when there is a session.
 ///
-/// Signed: `host`, the ones latch adds, and the forwarded `content-md5`,
-/// `content-type` and `x-amz-*` headers (S3 requires the `x-amz-*` ones).
+/// Signed: `host`, the ones latch adds, and the forwarded headers
+/// [`is_signed_header`] names (S3 requires the `x-amz-*` ones).
 pub(crate) fn sign(
     req: &UpstreamRequest,
     payload_sha256: &str,
@@ -248,7 +319,7 @@ pub(crate) fn sign(
     let mut signed: Vec<(String, Vec<u8>)> =
         vec![("host".to_owned(), req.host().as_str().as_bytes().to_vec())];
     for (name, value) in req.headers().iter() {
-        if name == "content-md5" || name == "content-type" || name.starts_with("x-amz-") {
+        if is_signed_header(name) {
             signed.push((name.to_owned(), value.to_vec()));
         }
     }
@@ -284,6 +355,52 @@ pub(crate) fn sign(
     Ok(added)
 }
 
+/// Forwarded headers covered by the signature: those S3 requires
+/// (`x-amz-*`), the body's type and digest, and the range and conditions
+/// that change what a read returns or a write replaces.
+fn is_signed_header(name: &str) -> bool {
+    name.starts_with("x-amz-")
+        || matches!(
+            name,
+            "content-md5"
+                | "content-type"
+                | "range"
+                | "if-match"
+                | "if-none-match"
+                | "if-modified-since"
+                | "if-unmodified-since"
+        )
+}
+
+fn is_printable(value: &[u8]) -> bool {
+    value
+        .iter()
+        .all(|&b| b == b'\t' || (0x20..0x7f).contains(&b))
+}
+
+/// Whether an S3 reply keeps this header.
+#[must_use]
+pub fn keep_s3_response_header(name: &http::HeaderName) -> bool {
+    let name = name.as_str();
+    KEPT_RESPONSE_HEADERS.contains(&name) || name.starts_with("x-amz-meta-")
+}
+
+/// The body latch returns for an S3 error: the error code alone. S3 error
+/// bodies can echo the canonical request, session token included.
+#[must_use]
+pub fn s3_error_body(upstream: &[u8]) -> String {
+    let code = std::str::from_utf8(upstream)
+        .ok()
+        .and_then(|s| s.split_once("<Code>"))
+        .and_then(|(_, rest)| rest.split_once("</Code>"))
+        .map(|(code, _)| code)
+        .filter(|c| !c.is_empty() && c.len() <= 64 && c.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .unwrap_or("UpstreamError");
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>{code}</Code><Message>S3 returned an error; latch withholds its details</Message></Error>"
+    )
+}
+
 /// The S3 canonical request and its `SignedHeaders` list.
 ///
 /// `headers` are lowercase names; repeated names join with `,`, values are
@@ -299,7 +416,7 @@ pub(crate) fn canonical_request(
     for (name, value) in headers {
         let value = std::str::from_utf8(value)
             .ok()
-            .filter(|v| v.bytes().all(|b| b == b'\t' || (0x20..0x7f).contains(&b)))
+            .filter(|v| is_printable(v.as_bytes()))
             .ok_or_else(|| format!("header {name} is not printable ASCII"))?;
         let value = value.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
         match sorted.iter_mut().find(|(n, _)| *n == name.as_str()) {

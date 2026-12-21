@@ -580,6 +580,9 @@ pub async fn handle_hub_upstream_proxy(
     };
 
     let status = upstream_resp.status();
+    if signed.is_some() && !status.is_success() {
+        return super::oidc_route::s3_error(status, upstream_resp).await;
+    }
     tracing::info!(
         route = %route_key.as_str(),
         subject = %resolved.principal.subject,
@@ -602,6 +605,7 @@ pub async fn handle_hub_upstream_proxy(
             || *k == COOKIE
             || *k == ORIGIN
             || *k == REFERER
+            || (signed.is_some() && !crate::oidc::keep_s3_response_header(k))
         {
             continue;
         }

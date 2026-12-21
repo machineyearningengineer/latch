@@ -56,7 +56,15 @@ impl MockS3 {
                             b"<Error><Code>SignatureDoesNotMatch</Code></Error>".to_vec(),
                         ),
                         (Ok(()), Some(obj)) if method == "GET" => (200, obj.clone()),
-                        (Ok(()), _) => (404, b"<Error><Code>NoSuchKey</Code></Error>".to_vec()),
+                        // Real S3 errors can echo the request; this one
+                        // echoes its credentials so tests see them withheld.
+                        (Ok(()), _) => (
+                            404,
+                            format!(
+                                "<Error><Code>NoSuchKey</Code><Request>{headers:?}</Request></Error>"
+                            )
+                            .into_bytes(),
+                        ),
                     };
                     log.lock().unwrap().push(Seen {
                         method,

@@ -293,6 +293,17 @@ fn requests_policy_cannot_match_unchanged_are_refused() {
         ("/a", Some("x-amz-credential=x"), &[]),
         ("/a", None, &[("x-amz-copy-source", "/other/secret")]),
         ("/a", None, &[("X-Amz-Copy-Source-Range", "bytes=0-9")]),
+        ("/", Some("delete"), &[]),
+        ("/", Some("%64elete="), &[]),
+        ("/a", Some("x=1&Delete"), &[]),
+        (
+            "/a",
+            None,
+            &[("x-amz-server-side-encryption-customer-key", "a2V5")],
+        ),
+        ("/a", None, &[("x-amz-mfa", "serial 123456")]),
+        ("/a", None, &[("x-amz-meta-a", "\u{e9}")]),
+        ("/a", None, &[("if-match", "\u{e9}")]),
     ] {
         assert!(
             try_sign(base, path, query, caller).is_err(),
@@ -325,9 +336,60 @@ fn destination_limits() {
         ("https://s3.eu-west-2.amazonaws.com/?a=1", false),
         ("http://127.0.0.1:9000", false),
         ("http://localhost:9000", true),
+        ("ftp://127.0.0.1:9000/bucket", true),
+        ("http://127.0.0.1:9000/a/%2e%2e/bucket", true),
+        ("https://s3.eu-west-2.amazonaws.com/a/../bucket", false),
+        ("https://s3.eu-west-2.amazonaws.com/b%75cket", false),
     ] {
         assert!(ok(u, loopback).is_err(), "{u}");
     }
     assert!(validate_destination("https://s3.eu-west-2.amazonaws.com", None, false).is_err());
     assert!(validate_destination("https://s3.s3.amazonaws.com", Some("s3"), false).is_err());
+}
+
+#[test]
+fn ranges_and_conditions_are_signed_and_debug_shows_no_values() {
+    let signed = try_sign(
+        "https://s3.eu-west-2.amazonaws.com/bucket",
+        "/a",
+        None,
+        &[("Range", "bytes=0-9"), ("If-Match", "\"e1\"")],
+    )
+    .unwrap();
+    let auth = signed
+        .headers
+        .iter()
+        .find(|(k, _)| k == http::header::AUTHORIZATION)
+        .unwrap()
+        .1
+        .to_str()
+        .unwrap();
+    assert!(
+        auth.contains(
+            "SignedHeaders=host;if-match;range;x-amz-content-sha256;x-amz-date;x-amz-security-token,"
+        ),
+        "{auth}"
+    );
+    let debug = format!("{signed:?}");
+    assert!(
+        !debug.contains("\"token\"") && !debug.contains("ASIAFAKE1"),
+        "{debug}"
+    );
+}
+
+#[test]
+fn s3_replies_keep_only_safe_parts() {
+    let echo = "<Error><Code>SignatureDoesNotMatch</Code><AWSAccessKeyId>ASIAFAKE1</AWSAccessKeyId>\
+                <CanonicalRequest>x-amz-security-token:secret-token</CanonicalRequest></Error>";
+    let body = s3_error_body(echo.as_bytes());
+    assert!(
+        body.contains("<Code>SignatureDoesNotMatch</Code>"),
+        "{body}"
+    );
+    assert!(!body.contains("ASIAFAKE1") && !body.contains("secret-token"));
+    assert!(s3_error_body(b"<Code>a<b</Code>").contains("<Code>UpstreamError</Code>"));
+    let keep =
+        |n: &str| keep_s3_response_header(&http::HeaderName::from_bytes(n.as_bytes()).unwrap());
+    assert!(keep("etag") && keep("x-amz-meta-note") && keep("content-type"));
+    assert!(!keep("set-cookie") && !keep("x-amz-id-2") && !keep("x-amz-security-token"));
 }
