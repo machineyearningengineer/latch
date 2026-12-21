@@ -26,14 +26,17 @@ where either side may restart. It is P6 in latch's `docs/SEAM.md`.
 | `sentOnlyDispatched` | A command reaches the browser only from `dispatching`; a refused operation never does. |
 | `sameEpoch` | An operation is dispatched only in the epoch it was admitted in. |
 | `noStalePending` | Takeover, restart and a cut leave nothing pending from an older epoch. |
-| `spendHeld` | A class with spend reaches the browser only under a hold latch acked. |
-| `noAckAfterRevoke` | Latch never acks a dispatch intent after the lease is revoked. |
+| `spendHeld` | A class with spend reaches the browser only under a hold latch acked and the relay host received. |
+| `noAckAfterRevoke` | Latch never sends a reserving ack once the lease is revoked, including a re-ack of a hold it already has. |
 | `releasedNotSent` | A released hold was never dispatched. |
-| `settledOnlySent` | Only adapter evidence for a dispatched operation settles a hold. |
+| `refusedResolved` | A refused receipt leaves no hold counting against the cap. |
+| `settledOnlyEvidence` | Only adapter evidence, for a dispatched operation, settles a hold. |
 | `withinCap` | Holds never exceed the cap. |
 | `receiptTruth` | Latch records the outcome the relay host logged, never another. |
 | `appliedCuts` | A relay host that applied the lease's revoke entry has cut the lease. |
-| `cutBound` | After a revoke, nothing enters `dispatching` later than the heartbeat timeout, however the channel behaves (P1's bound). |
+| `dispatchedSynced` | Nothing enters `dispatching` while the relay host's revocation log is behind. |
+| `spendConnected` | A class with spend enters `dispatching` only while the provider channel is up. |
+| `cutBound` | An operation that enters `dispatching` after latch revoked its lease does so within the heartbeat timeout, however the channel behaves (P1's bound). |
 
 ## Checks
 
@@ -43,32 +46,71 @@ eval "$(sh scripts/formal-tools.sh env)"
 quint typecheck spec/p6/p6.qnt
 quint test spec/p6/p6.qnt
 quint run spec/p6/p6.qnt --invariant SAFETY --max-steps 50 --max-samples 100000
+quint run spec/p6/p6.qnt --invariant SAFETY --observation spendSent --max-steps 50 --max-samples 100000
+node spec/p6/mutants.mjs
 ```
 
-`quint test` runs the scenarios, which script revoke during a payment,
-takeover during a pending gate, a late ack, disconnect after dispatch, either
-side restarting, a missed revoke entry and paged revocation sync.
+CI (`.github/workflows/p6.yml`) runs all of them.
 
-Random traces are only useful if they reach the states SAFETY talks about.
-Each `no*` witness claims such a state is unreachable: a spend dispatched,
-a hold settled, released or reconciled, a receipt acked, a dispatch after a
-revoke, and a cut applied from a sync page. CI runs the simulator against
-each one and fails unless it finds a counterexample. To reach them, a trace
-spends at most `MAX_FAULTS` environment faults (disconnects, drops, takeover,
-restarts), and the step relation weights progress over background steps.
+- **Scenarios.** `quint test` runs 24 scripted runs: revoke during a
+  payment, takeover during a pending gate, a late ack, a late intent after
+  a refused receipt, a resent intent after a revoke, disconnect before and
+  after dispatch, either side restarting, a query answered `missing`, a
+  missed revoke entry, an overlapping sync page, paged revocation sync and
+  an approval that overtakes its gate decision.
+- **Observations.** Random traces are only useful if they reach the states
+  SAFETY talks about. Each observation names such a state: a spend
+  dispatched, a hold settled, released, reconciled or held after a
+  `missing` answer, a receipt acked, a dispatch after a revoke the relay
+  host had not heard of, and a cut applied from a sync page. For each one
+  CI runs the simulator with `--invariant SAFETY --observation NAME`, which
+  exits 0 only when some trace reaches the state without first violating
+  SAFETY. A violation, an unreached observation, an unknown name or a tool
+  failure all fail the job.
+- **Mutants.** `mutants.mjs` removes one guard or rule at a time (the fix
+  for each of the review's P0 and P1 findings, the freshness and sync
+  guards on dispatch, the approval wait and the release on a refused
+  receipt) and fails unless the scenarios or the SAFETY run catch every
+  one. All 11 are caught: 9 by a scenario, 2 (`spend-unacked`,
+  `stale-dispatch`) by SAFETY on random traces. The epoch checks on a
+  decision or ack are not in the list: a takeover or restart refuses every
+  operation of an older epoch before a stale reply can arrive, so removing
+  them changes no reachable state. They are kept to match the prose.
+- To reach the interesting states, a random trace spends at most
+  `MAX_FAULTS` environment faults (disconnects, drops, takeover, restarts),
+  and the step relation weights progress over background steps.
 
-The sample count is set so that removing `fresh` from `dispatch` is caught
-(it breaks `cutBound` about 12 steps in). Removing `synced` from `dispatch`,
-or the epoch checks on a decision or an ack, is not caught: `cutBound`
-already allows dispatch within the timeout, and a takeover or restart
-refuses every operation of an older epoch before a stale reply can arrive.
-Those guards are kept to match the prose.
+### Bounded checks
+
+LANES asks for "P6 bounded checks". What runs is random simulation within
+fixed bounds (below), not exhaustive model checking. A clean SAFETY run
+shows that no violation turned up in 100000 traces of up to 50 steps; it
+does not show there is none, even inside the bounds. Three things make up
+for that: the observations show the traces reach every state SAFETY
+constrains, the mutants show the checks catch each guard's removal, and
+the scenarios pin the races the review found. Exhaustive checking was
+tried: `quint verify` (Apalache, pinned in `scripts/formal-tools.sh`) takes
+over two minutes for 3 steps of this model, while the violations the
+review found need 8 to 15 steps, so it is not in CI. We read the row as
+met by this combination, and say so here rather than call the random runs
+a proof. Relay #57 asks the same question for P4.
 
 ## Bounds
 
 Two operations, one agent lease, a cap of one, two revocation entries, five
-epochs, six time units with a timeout of two, and two faults per random
-trace (scenarios get eight). Sync pages hold one entry, so a relay host
-behind by two entries syncs in two rounds. Bounded checks prove nothing past
-these bounds or that code refines the model. Liveness (a receipt is
+epochs (a cut may add a sixth), six time units with a timeout of two, and
+two faults per random trace (scenarios get eight). Revokes count against
+MAX_REV, not the fault budget. Sync pages hold one entry, so a relay host
+behind by two entries syncs in two rounds. Bounded checks prove nothing
+past these bounds or that code refines the model. Liveness (a receipt is
 eventually acked, a partition eventually heals) is not checked.
+
+## Not modelled
+
+Approval and decision expiry, tickets, revalidating the page and adapter
+evidence in `ready`, approval consumption, receipt sequence numbers,
+channel-bound heartbeat sequencing and P4's fresh inspection after a
+handback. An approval that expires is a person's "no" here. Time is one
+clock for both sides; the relay host measures silence from when a
+heartbeat arrives, never earlier than its issue time, so the model's
+freshness is the stricter of the two.

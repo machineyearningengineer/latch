@@ -573,12 +573,25 @@ only through checks that run, so each model has:
 P4 models Relay's actor as it is today (lane C); lanes G and H2 update it
 when they change behaviour. P6 is in [spec/p6](../spec/p6/README.md) with its
 CI job; it has no driver yet, so replay comes with lanes G and D1. Where
-the prose was silent, P6 decides that moving to `dispatching` needs the
-same freshness as admission (control, the operation's epoch, a synced
-revocation log, a recent heartbeat), that after a relay host restart
-`reserved` becomes `unknown` and earlier stages `refused`, that a `refused`
-receipt releases a hold, and that a dispatch ack counts only for an
-operation still `ready` in the epoch its intent named. Each model states its bounds. Bounded checks do
+the prose was silent, P6 decides:
+- moving to `dispatching` needs the same freshness as admission (control,
+  the operation's epoch, a synced revocation log, a recent heartbeat) and,
+  for a class with spend, a connected provider channel;
+- after a relay host restart `reserved` becomes `unknown` and earlier
+  stages `refused`;
+- a `refused` receipt releases a hold, and latch refuses a dispatch intent
+  for an operation it already has a receipt for;
+- a dispatch ack counts only for an operation still `ready` in the epoch
+  its intent named;
+- in a `receipt_query` answer, an operation that has not finished is
+  `missing`; latch then moves its dispatched hold to `held` and refuses
+  later intents for it, so a lost ack after a latch restart never leaves a
+  hold dispatched;
+- an approval that arrives before its gate decision waits for it;
+- a sync page's entries at or below the applied position are skipped, but
+  its `latest_seq` still raises the head.
+
+Each model states its bounds. Bounded checks do
 not prove arbitrary sizes or that the code refines the spec; the plans say
 so where they make claims.
 
