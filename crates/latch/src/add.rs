@@ -173,6 +173,8 @@ pub fn add_api_key_route(
         route_cfg.actions = existing.actions.clone();
     }
     cfg.routes.insert(spec.route_key.clone(), route_cfg.clone());
+    // A stored credential replaces any OIDC exchange; never both.
+    cfg.oidc_exchange.remove(&spec.route_key);
     if !cfg.defaults.routes.contains(&spec.route_key) {
         cfg.defaults.routes.push(spec.route_key.clone());
     }

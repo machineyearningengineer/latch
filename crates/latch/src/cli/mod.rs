@@ -745,7 +745,16 @@ async fn cmd_revoke(args: &[String]) -> ExitCode {
                 .filter(|a| a.kind == "oauth2")
                 .and_then(|a| store.delete_secret(a.id).ok())
                 .unwrap_or(false);
-            if s || k {
+            // With no daemon the store cannot tell which routes a lease
+            // reaches, so every local lease stops.
+            let l = owner.map_or(0, |o| {
+                store
+                    .revoke_leases_by_principal(o, now_unix_ms())
+                    .unwrap_or(0)
+            });
+            if l > 0 {
+                println!("revoked '{target}' and every local lease ({l}); no daemon is running");
+            } else if s || k {
                 println!("revoked '{target}'");
             } else {
                 println!("no active session or token for '{target}'");

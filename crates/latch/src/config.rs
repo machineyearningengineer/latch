@@ -34,6 +34,8 @@ pub enum ConfigError {
     InvalidScope(String, String),
     #[error("{0}")]
     UnsupportedVersion(String),
+    #[error("invalid oidc_exchange: {0}")]
+    InvalidOidc(String),
 }
 
 /// Canonical filesystem locations under `~/.latch/` (or `$LATCH_HOME` for isolated tests).
@@ -111,6 +113,10 @@ pub struct UserConfig {
     pub scopes: BTreeMap<String, ScopeConfig>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub profiles: BTreeMap<String, ScopeConfig>,
+    /// Cloud credentials by OIDC exchange, keyed by route (`[oidc_exchange.<route>]`),
+    /// in the Hub's `oidc_exchange` form. The route must be an `http` route.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub oidc_exchange: BTreeMap<String, crate::oidc::OidcUpstreamConfig>,
 }
 
 /// Global personal route defaults (`[defaults]`).
@@ -380,7 +386,14 @@ impl UserConfig {
         crate::compat::warn_unknown_toml_keys(
             &path.display().to_string(),
             &raw,
-            &["min_version", "defaults", "routes", "scopes", "profiles"],
+            &[
+                "min_version",
+                "defaults",
+                "routes",
+                "scopes",
+                "profiles",
+                "oidc_exchange",
+            ],
         );
         let cfg: Self = toml::from_str(&raw)?;
         if let Some(req) = cfg.min_version.as_deref() {
@@ -397,6 +410,7 @@ impl UserConfig {
                 ));
             }
         }
+        cfg.validate_oidc()?;
         for (pat, scope) in &cfg.scopes {
             scope
                 .validate()
@@ -410,8 +424,40 @@ impl UserConfig {
         Ok(cfg)
     }
 
+    /// Each `[oidc_exchange.<route>]` names a configured http route and passes
+    /// [`crate::oidc::OidcRoute::validate`]. A laptop signs its own tokens, so
+    /// only the `grant` form is accepted here.
+    fn validate_oidc(&self) -> Result<(), ConfigError> {
+        for (key, oidc) in &self.oidc_exchange {
+            let route = self.routes.get(key).ok_or_else(|| {
+                ConfigError::InvalidOidc(format!("route '{key}' is not configured"))
+            })?;
+            if route.parsed_kind() != Some(RouteKind::Http) {
+                return Err(ConfigError::InvalidOidc(format!(
+                    "route '{key}' must be an http route; OIDC replaces its credential"
+                )));
+            }
+            if oidc.subject_token_env.is_some() {
+                return Err(ConfigError::InvalidOidc(format!(
+                    "route '{key}': set grant; latch signs the token here"
+                )));
+            }
+            crate::oidc::OidcRoute {
+                key,
+                url: route.url.as_deref().unwrap_or_default(),
+                allow_loopback: route.allows_loopback(),
+                cfg: oidc,
+            }
+            .validate()
+            .map_err(ConfigError::InvalidOidc)?;
+        }
+        Ok(())
+    }
+
     /// Writes `config.toml` atomically with `0600` permissions on Unix.
+    /// Refuses a config whose OIDC settings would not load.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
+        self.validate_oidc()?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -545,5 +591,76 @@ mod tests {
             assert_eq!(verdict("exa", args)?, Verdict::Gate);
         }
         Ok(())
+    }
+
+    #[test]
+    fn oidc_routes_load_only_on_an_http_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let oidc = "[oidc_exchange.s3]\nprovider = \"aws\"\naudience = \"sts.amazonaws.com\"\n\
+                    grant = \"s3-reports\"\nrole_arn = \"arn:aws:iam::123456789012:role/r\"\n\
+                    region = \"eu-west-2\"\n";
+        let load = |route: &str| {
+            std::fs::write(&path, format!("{route}\n{oidc}")).unwrap();
+            UserConfig::load(&path)
+        };
+        let s3 = "[routes.s3]\nkind = \"http\"\nurl = \"https://s3.eu-west-2.amazonaws.com/b\"";
+        let cfg = load(s3).unwrap();
+        assert_eq!(cfg.oidc_exchange["s3"].grant.as_deref(), Some("s3-reports"));
+        // It survives a save, as `latch add` rewrites the file.
+        cfg.save(&path).unwrap();
+        assert!(
+            UserConfig::load(&path)
+                .unwrap()
+                .oidc_exchange
+                .contains_key("s3")
+        );
+
+        // A GCP route takes a grant and a Google API host. The older form, a
+        // workload token from the environment, is the Hub's only: the
+        // laptop daemon clears its environment.
+        let gcs = |url: &str, cred: &str| {
+            std::fs::write(
+                &path,
+                format!(
+                    "[routes.gcs]\nkind = \"http\"\nurl = \"{url}\"\n\
+                     [oidc_exchange.gcs]\nprovider = \"gcp\"\naudience = \"//iam.googleapis.com/x\"\n{cred}\n"
+                ),
+            )
+            .unwrap();
+            UserConfig::load(&path)
+        };
+        let grant = "grant = \"gcs-reports\"";
+        gcs("https://storage.googleapis.com", grant).unwrap();
+        for (url, cred) in [
+            (
+                "https://storage.googleapis.com",
+                "subject_token_env = \"GCP_OIDC_TOKEN\"",
+            ),
+            ("https://evil.example", grant),
+            ("https://storage.googleapis.com.evil.example", grant),
+            ("http://storage.googleapis.com", grant),
+            ("https://storage.googleapis.com:8443", grant),
+            ("https://u@storage.googleapis.com", grant),
+        ] {
+            let err = gcs(url, cred).unwrap_err();
+            assert!(matches!(err, ConfigError::InvalidOidc(_)), "{url}: {err}");
+        }
+
+        // A save that would break the pairing is refused: a writer that
+        // swaps the route's url keeps the exchange only if it still loads.
+        let mut cfg = load(s3).unwrap();
+        cfg.routes.get_mut("s3").unwrap().url = Some("https://evil.example".to_owned());
+        assert!(matches!(cfg.save(&path), Err(ConfigError::InvalidOidc(_))));
+
+        for bad in [
+            "",
+            "[routes.s3]\nkind = \"api-key\"\nurl = \"https://s3.eu-west-2.amazonaws.com/b\"",
+            "[routes.s3]\nkind = \"http\"\nurl = \"https://s3.us-east-1.amazonaws.com/b\"",
+            "[routes.s3]\nkind = \"http\"",
+        ] {
+            let err = load(bad).unwrap_err();
+            assert!(matches!(err, ConfigError::InvalidOidc(_)), "{bad}: {err}");
+        }
     }
 }

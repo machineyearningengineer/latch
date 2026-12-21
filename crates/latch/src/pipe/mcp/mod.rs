@@ -389,7 +389,12 @@ impl McpRouter {
             return Err(McpError::Protocol("expected MCP tool target".to_owned()));
         };
         // From here the call may reach its upstream: a script withdrawing it must assume it ran.
-        eval::note_dispatch();
+        // A script that has stopped, or whose batch failed, sends nothing more.
+        if !eval::note_dispatch() {
+            return Err(McpError::Upstream(
+                "the script stopped before the call was sent".to_owned(),
+            ));
+        }
 
         match route_cfg.kind.as_str() {
             "stdio" => {

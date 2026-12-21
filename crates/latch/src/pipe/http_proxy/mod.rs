@@ -2,6 +2,7 @@
 
 pub(crate) mod helpers;
 mod leases;
+mod oidc;
 
 pub use helpers::ProxyBody;
 pub use leases::{HttpProxyState, MintLeaseRequest, MintedLease};
@@ -339,6 +340,7 @@ async fn handle_request(req: Request<Incoming>, state: Arc<HttpProxyState>) -> R
         &state,
         caller_headers,
         body_bytes.clone(),
+        &upstream_path_raw,
         raw_query,
         start,
     )
@@ -352,6 +354,7 @@ async fn dispatch_authorized_http<'frame>(
     state: &Arc<HttpProxyState>,
     caller_headers: http::HeaderMap,
     mut body_bytes: Bytes,
+    upstream_path_raw: &str,
     raw_query: Option<String>,
     start: Instant,
 ) -> Response<ProxyBody> {
@@ -452,22 +455,52 @@ async fn dispatch_authorized_http<'frame>(
         }
     };
 
+    // OIDC routes: AWS signs the exact request sent, after any body rewrite.
+    let oidc_req = oidc::OidcRequest {
+        method: *method,
+        raw_path: upstream_path_raw,
+        raw_query: raw_query.as_deref(),
+        headers: &caller_headers,
+        body: &body_bytes,
+    };
+    let (signed, oidc_header) = match oidc::oidc_auth(
+        state,
+        active_lease,
+        &cfg,
+        route.as_str(),
+        route_cfg,
+        &oidc_req,
+    )
+    .await
+    {
+        Ok(oidc::OidcAuth::None) => (None, None),
+        Ok(oidc::OidcAuth::Header(h)) => (None, Some(h)),
+        Ok(oidc::OidcAuth::Signed(s)) => (Some(s), None),
+        Err((status, e)) => return error_response(status, &e),
+    };
+    let (is_signed, is_bearer) = (signed.is_some(), oidc_header.is_some());
     let base_trimmed = base_url_str.trim_end_matches('/');
     let mut full_url = format!("{base_trimmed}{}", path.as_str());
     if let Some(q) = raw_query {
         full_url.push('?');
         full_url.push_str(&q);
     }
-    let Ok(upstream_url) = Url::parse(&full_url) else {
+    let parsed = signed
+        .as_ref()
+        .map_or_else(|| Url::parse(&full_url).ok(), |s| Some(s.url.clone()));
+    let Some(upstream_url) = parsed else {
         return error_response(StatusCode::BAD_REQUEST, "invalid upstream URL");
     };
     if let Err(e) = validate_outbound_url(&upstream_url, route_cfg.allows_loopback()).await {
         return error_response(StatusCode::FORBIDDEN, &e.to_string());
     }
 
-    let injected_header = match load_route_auth_header(state, route.as_str(), route_cfg).await {
-        Ok(h) => h,
-        Err(msg) => return error_response(StatusCode::UNAUTHORIZED, &msg),
+    let injected_header = match oidc_header {
+        Some(h) => Some(h),
+        None => match load_route_auth_header(state, route.as_str(), route_cfg).await {
+            Ok(h) => h,
+            Err(msg) => return error_response(StatusCode::UNAUTHORIZED, &msg),
+        },
     };
 
     let req_method = match reqwest::Method::from_bytes(method.as_str().as_bytes()) {
@@ -476,7 +509,10 @@ async fn dispatch_authorized_http<'frame>(
     };
 
     let mut builder = state.client.build_request(&hop, req_method, upstream_url);
-    for (k, v) in &caller_headers {
+    for (k, v) in signed.iter().flat_map(|s| &s.headers) {
+        builder = builder.header(k, v);
+    }
+    for (k, v) in caller_headers.iter().filter(|_| !is_signed) {
         let lower = k.as_str().to_ascii_lowercase();
         if matches!(
             lower.as_str(),
@@ -504,6 +540,9 @@ async fn dispatch_authorized_http<'frame>(
         builder = builder.body(body_bytes);
     }
 
+    if active_lease.verified.expires_at_ms() <= u64::try_from(now_unix_ms()).unwrap_or(u64::MAX) {
+        return error_response(StatusCode::FORBIDDEN, "lease expired");
+    }
     let mut revoke_rx = active_lease.revoke_rx.clone();
     let send_res = tokio::select! {
         biased;
@@ -533,6 +572,9 @@ async fn dispatch_authorized_http<'frame>(
     };
 
     let status = upstream_resp.status();
+    // OIDC error bodies can echo the credential sent; hold them back.
+    let head = method.as_str() == "HEAD";
+    let mut held = crate::oidc::HeldErrorBody::for_reply(is_signed, is_bearer, head, status);
     let content_type = upstream_resp
         .headers()
         .get(CONTENT_TYPE)
@@ -545,16 +587,21 @@ async fn dispatch_authorized_http<'frame>(
         // A fixed length lets a client observe EOF and retry before settlement.
         // Let the downstream transport signal EOF when the sender drops instead.
         if (reservation.is_some() && *k == http::header::CONTENT_LENGTH)
+            || held.as_ref().is_some_and(|h| h.drops(k))
             || *k == SET_COOKIE
             || *k == WWW_AUTHENTICATE
             || *k == AUTHORIZATION
             || *k == COOKIE
             || *k == ORIGIN
             || *k == REFERER
+            || (is_signed && !crate::oidc::keep_s3_response_header(k))
         {
             continue;
         }
         resp_builder = resp_builder.header(k, v);
+    }
+    if let Some(h) = &held {
+        resp_builder = resp_builder.header(CONTENT_TYPE, h.content_type());
     }
 
     let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(16);
@@ -586,6 +633,7 @@ async fn dispatch_authorized_http<'frame>(
             };
 
             match next_chunk {
+                Ok(Some(chunk)) if held.is_some() => held.iter_mut().for_each(|h| h.push(&chunk)),
                 Ok(Some(chunk)) => {
                     if is_sse {
                         if let Ok(s) = std::str::from_utf8(&chunk) {
@@ -605,6 +653,9 @@ async fn dispatch_authorized_http<'frame>(
                     }
                 }
                 Ok(None) => {
+                    if let Some(h) = held.take() {
+                        let _ = tx.send(Ok(Frame::data(h.finish()))).await;
+                    }
                     complete = true;
                     break;
                 }

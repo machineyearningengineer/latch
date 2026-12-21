@@ -22,6 +22,9 @@ use crate::pipe::mcp::protocol::{
 };
 use crate::store::Store;
 
+mod secrets;
+use secrets::Secrets;
+
 const HTTP_RPC_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_CLIENT_KEY: &str = "default";
 
@@ -170,16 +173,22 @@ impl HttpMcpClient {
                 }
                 Err(McpError::Unauthorized) if acts => {
                     if cfg.kind == "oauth2" {
-                        self.resolve_auth_header(
-                            db_path,
-                            master_key,
-                            owner_id,
-                            route_key,
-                            cfg,
-                            allow_loopback,
-                            true,
-                        )
-                        .await?;
+                        let refreshed = self
+                            .resolve_auth_header(
+                                db_path,
+                                master_key,
+                                owner_id,
+                                route_key,
+                                cfg,
+                                allow_loopback,
+                                true,
+                            )
+                            .await;
+                        // The call's answer stands: a failed refresh only means the next call
+                        // asks again.
+                        if refreshed.is_err() {
+                            tracing::debug!(route = route_key, "OAuth refresh after a 401 failed");
+                        }
                     }
                     // Not resent: the refresh readies the next call, and the agent learns to log in.
                     return Err(McpError::Unauthorized);
@@ -540,98 +549,19 @@ fn answer_to_call(
         || (status == StatusCode::BAD_REQUEST
             && lower.contains("session")
             && names_dead_session(&lower));
-    if has_session && dead_session {
-        return Err(McpError::SessionExpired);
+    if dead_session {
+        // With no session to blame, the refusal may come from anything past the upstream's
+        // door: the call may have run.
+        return Err(if has_session {
+            McpError::SessionExpired
+        } else {
+            McpError::OutcomeUnknown(format!("HTTP {status} without this call's answer"))
+        });
     }
     if status.is_server_error() {
         return Err(McpError::OutcomeUnknown(format!("HTTP {status}")));
     }
     Err(McpError::Upstream(format!("HTTP {status}: {body}")))
-}
-
-/// Longest upstream text an error carries, cut only after [`Secrets::scrub`].
-const MAX_ERROR_TEXT: usize = 240;
-
-/// The parts of a request that may hold a credential, which an upstream may echo back. Errors
-/// lose every candidate: the route URL's user info, query, fragment and query values, and the
-/// bearer token. A result the agent acts on loses only the credential-like ones, so ordinary data
-/// such as `json` from `?format=json` survives.
-struct Secrets {
-    /// Scrubbed from results and errors.
-    strong: Vec<String>,
-    /// Scrubbed from errors.
-    all: Vec<String>,
-}
-
-/// Shortest query value a result is scrubbed of: shorter ones are rarely credentials.
-const MIN_RESULT_SECRET: usize = 16;
-
-impl Secrets {
-    fn of(url: &Url, auth_header: Option<&HeaderValue>) -> Self {
-        let mut strong: Vec<String> = vec![url.as_str().to_owned()];
-        let mut weak = Vec::new();
-        strong.extend(url.password().map(str::to_owned));
-        if !url.username().is_empty() {
-            weak.push(url.username().to_owned());
-        }
-        for part in [url.query(), url.fragment()].into_iter().flatten() {
-            strong.push(part.to_owned());
-        }
-        for (_, value) in url.query_pairs() {
-            if value.len() >= MIN_RESULT_SECRET {
-                strong.push(value.into_owned());
-            } else {
-                weak.push(value.into_owned());
-            }
-        }
-        if let Some(value) = auth_header.and_then(|h| h.to_str().ok()) {
-            let token = value
-                .split_once(' ')
-                .map_or(value, |(_, token)| token)
-                .trim();
-            strong.push(token.to_owned());
-        }
-        let tidy = |mut list: Vec<String>| {
-            list.retain(|s| s.len() >= 4);
-            list.sort_by_key(|s| std::cmp::Reverse(s.len()));
-            list.dedup();
-            list
-        };
-        let all = tidy(strong.iter().cloned().chain(weak).collect());
-        Self {
-            strong: tidy(strong),
-            all,
-        }
-    }
-
-    fn scrub(list: &[String], text: &str) -> String {
-        list.iter().fold(text.to_owned(), |text, secret| {
-            text.replace(secret.as_str(), "[redacted]")
-        })
-    }
-
-    /// Scrubs every string value in a result. Keys are names, not data, and stay as they are.
-    fn scrub_value(&self, value: &mut Value) {
-        match value {
-            Value::String(text) => *text = Self::scrub(&self.strong, text),
-            Value::Array(items) => items.iter_mut().for_each(|v| self.scrub_value(v)),
-            Value::Object(map) => map.values_mut().for_each(|v| self.scrub_value(v)),
-            _ => {}
-        }
-    }
-
-    /// Scrubs, then bounds, the text of an error: a cut made first could leave half a secret.
-    fn scrub_error(&self, err: McpError) -> McpError {
-        let clean =
-            |text: String| truncate_msg(&Self::scrub(&self.all, &text), MAX_ERROR_TEXT).to_owned();
-        match err {
-            McpError::Upstream(t) => McpError::Upstream(clean(t)),
-            McpError::Protocol(t) => McpError::Protocol(clean(t)),
-            McpError::Transport(t) => McpError::Transport(clean(t)),
-            McpError::OutcomeUnknown(t) => McpError::OutcomeUnknown(clean(t)),
-            other => other,
-        }
-    }
 }
 
 fn names_dead_session(lower: &str) -> bool {
@@ -722,41 +652,5 @@ mod tests {
         assert!(matches!(res, Err(McpError::OutcomeUnknown(_))), "{res:?}");
         let ok = json!({"jsonrpc": "2.0", "id": 7, "result": {"content": []}}).to_string();
         assert!(answer_to_call(StatusCode::OK, true, JSON, &ok, 7).is_ok());
-    }
-
-    #[test]
-    fn secrets_are_scrubbed_before_errors_are_cut() {
-        let url = Url::parse(
-            "https://u:pw-secret@up.example/mcp?api-version=2024-10-01&key=query-secret-0123456789",
-        )
-        .unwrap();
-        let bearer = HeaderValue::from_static("Bearer token-secret");
-        let secrets = Secrets::of(&url, Some(&bearer));
-        // The secret straddles the cut: cutting first would keep its prefix.
-        let text = format!("{}token-secret and more", "x".repeat(MAX_ERROR_TEXT - 6));
-        let McpError::Upstream(out) = secrets.scrub_error(McpError::Upstream(text)) else {
-            panic!("kind changed");
-        };
-        assert!(!out.contains("token"), "{out}");
-        assert!(out.len() <= MAX_ERROR_TEXT);
-
-        let mut value = json!({
-            "content": [{"type": "text", "text": format!("bad {url} with token-secret")}],
-            "query-secret-0123456789": {"note": "pw-secret query-secret-0123456789"},
-            "released": "2024-10-01",
-            "isError": true
-        });
-        secrets.scrub_value(&mut value);
-        let flat = value["content"].to_string() + &value["query-secret-0123456789"].to_string();
-        for secret in [
-            "pw-secret",
-            "query-secret",
-            "token-secret",
-            "up.example/mcp?",
-        ] {
-            assert!(!flat.contains(secret), "{secret} in {flat}");
-        }
-        assert_eq!(value["released"], "2024-10-01", "ordinary data survives");
-        assert_eq!(value["isError"], json!(true));
     }
 }

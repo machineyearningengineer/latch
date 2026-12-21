@@ -24,6 +24,10 @@ use tokio::sync::Semaphore;
 
 use super::protocol::McpCallResult;
 
+mod ledger;
+pub(crate) use ledger::note_dispatch;
+use ledger::{CallLedger, CallMark, DISPATCH, ITEM, InFlightCall, ItemState, refuse_reason};
+
 /// Hard memory limit per Luau VM (`4 MB`).
 pub const MAX_VM_MEMORY_BYTES: usize = 4 * 1024 * 1024;
 
@@ -164,97 +168,6 @@ pub enum EvalError {
     /// A sub-call may have acted and its reply was lost. The script ran no call after it.
     #[error("outcome unknown: {0}")]
     OutcomeUnknown(String),
-}
-
-/// What a script's calls did, kept outside the VM so a timeout can still read it. Once a call's
-/// outcome is unknown, no later call in the script is dispatched. One lock keeps the reason and
-/// the count of dispatched calls consistent for a reader racing the last reply.
-#[derive(Default)]
-struct CallLedger(std::sync::Mutex<LedgerState>);
-
-#[derive(Default)]
-struct LedgerState {
-    unknown: Option<String>,
-    /// Calls dispatched upstream and not yet answered.
-    dispatched: usize,
-}
-
-impl CallLedger {
-    fn state(&self) -> std::sync::MutexGuard<'_, LedgerState> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    fn unknown(&self) -> Option<String> {
-        self.state().unknown.clone()
-    }
-
-    fn mark_unknown(&self, reason: String) {
-        self.state().unknown.get_or_insert(reason);
-    }
-
-    /// Why the script must report an unknown outcome if it stops now, if it must.
-    fn unknown_if_stopped(&self) -> Option<String> {
-        let state = self.state();
-        state.unknown.clone().or_else(|| {
-            (state.dispatched > 0)
-                .then(|| "the script stopped while a call was in flight".to_owned())
-        })
-    }
-}
-
-tokio::task_local! {
-    /// The call the host is running, so the router can say when it dispatches.
-    static DISPATCH: Arc<CallMark>;
-    /// Set once any call of the current parallel item dispatches.
-    static ITEM_DISPATCHED: Arc<AtomicBool>;
-}
-
-/// One `latch.call`: whether it has gone upstream yet.
-struct CallMark {
-    ledger: Arc<CallLedger>,
-    dispatched: AtomicBool,
-    item: Option<Arc<AtomicBool>>,
-}
-
-impl CallMark {
-    fn dispatch(&self) {
-        if !self.dispatched.swap(true, Ordering::SeqCst) {
-            self.ledger.state().dispatched += 1;
-            if let Some(item) = &self.item {
-                item.store(true, Ordering::SeqCst);
-            }
-        }
-    }
-}
-
-/// Called by the router right before a call leaves for its upstream (after any gate), so a call
-/// withdrawn before that point is known not to have run.
-pub(crate) fn note_dispatch() {
-    let _ = DISPATCH.try_with(|mark| mark.dispatch());
-}
-
-/// A call inside the host. Dropped before its reply (a timeout, a failed sibling) after it
-/// dispatched, it may have reached the upstream, so the script's outcome becomes unknown.
-struct InFlightCall {
-    mark: Arc<CallMark>,
-    answered: bool,
-}
-
-impl Drop for InFlightCall {
-    fn drop(&mut self) {
-        if !self.mark.dispatched.load(Ordering::SeqCst) {
-            return;
-        }
-        let mut state = self.mark.ledger.state();
-        if !self.answered {
-            state
-                .unknown
-                .get_or_insert_with(|| "a call was stopped before its reply".to_owned());
-        }
-        state.dispatched = state.dispatched.saturating_sub(1);
-    }
 }
 
 /// Host bridge invoked by Luau `latch.call(...)` and `latch.search(...)`.
@@ -411,7 +324,7 @@ impl EvalPool {
             () = deadline(rx) => {
                 let _ = cancel.send(());
                 // A call cut off by the deadline may already have acted.
-                return Err(match ledger.unknown_if_stopped() {
+                return Err(match ledger.stop() {
                     Some(reason) => EvalError::OutcomeUnknown(reason),
                     None => EvalError::TimedOut,
                 });
@@ -542,10 +455,8 @@ fn build_sandboxed_vm(
                             "recursive meta-tool call '{wire_tool}' is forbidden inside eval"
                         )));
                     }
-                    if ledger.unknown().is_some() {
-                        return Err(mlua::Error::RuntimeError(
-                            "an earlier call's outcome is unknown; no further calls run".into(),
-                        ));
+                    if let Some(reason) = refuse_reason(&ledger) {
+                        return Err(mlua::Error::RuntimeError(reason.into()));
                     }
                     counter.charge()?;
                     let _running = WaitGuard::enter(false);
@@ -556,10 +467,14 @@ fn build_sandboxed_vm(
                     let mark = Arc::new(CallMark {
                         ledger: Arc::clone(&ledger),
                         dispatched: AtomicBool::new(false),
-                        item: ITEM_DISPATCHED.try_with(Arc::clone).ok(),
+                        item: ITEM.try_with(Arc::clone).ok(),
                     });
-                    if !host.reports_dispatch() {
-                        mark.dispatch();
+                    if !host.reports_dispatch() && !mark.dispatch() {
+                        return Err(mlua::Error::RuntimeError(
+                            refuse_reason(&ledger)
+                                .unwrap_or("the script has stopped; no further calls run")
+                                .into(),
+                        ));
                     }
                     let mut in_flight = InFlightCall {
                         mark: Arc::clone(&mark),
@@ -663,28 +578,30 @@ fn install_parallel(lua: &Lua, api: &mlua::Table, ledger: Arc<CallLedger>) -> ml
                         .map(|i| items.raw_get::<LuaValue>(i))
                         .collect::<mlua::Result<_>>()?;
                     // Items finish in any order. An unknown outcome stops the batch at once: the
-                    // rest are dropped before they dispatch. Any other error withdraws the items
-                    // that have dispatched nothing (one waiting on a gate, say) and waits for the
-                    // rest, so a call that went out is never dropped and run again.
+                    // rest are dropped before they dispatch. Any other error stops every item from
+                    // sending another call, withdraws the items with no call in flight (one
+                    // waiting on a gate, say) and waits for the rest, so a call that went out is
+                    // never dropped and run again.
                     let mut results = vec![LuaValue::Nil; jobs.len()];
                     let mut queued = jobs.into_iter().enumerate();
                     let mut running = FuturesUnordered::new();
-                    let mut started: Vec<(Arc<AtomicBool>, AbortHandle)> = Vec::new();
+                    let mut started: Vec<(Arc<ItemState>, AbortHandle)> = Vec::new();
                     let mut failed = None;
                     let mut completed = 0usize;
                     let mut withdrawn = 0usize;
+                    let mut cut = 0usize;
                     loop {
                         while failed.is_none() && running.len() < concurrency {
                             let Some((i, item)) = queued.next() else {
                                 break;
                             };
                             let callback = callback.clone();
-                            let dispatched = Arc::new(AtomicBool::new(false));
-                            let (item_future, abort) = abortable(ITEM_DISPATCHED.scope(
-                                Arc::clone(&dispatched),
+                            let state = Arc::new(ItemState::default());
+                            let (item_future, abort) = abortable(ITEM.scope(
+                                Arc::clone(&state),
                                 async move { callback.call_async::<LuaValue>(item).await },
                             ));
-                            started.push((dispatched, abort));
+                            started.push((state, abort));
                             running.push(async move { (i, item_future.await) });
                         }
                         let Some((i, done)) = running.next().await else {
@@ -697,15 +614,24 @@ fn install_parallel(lua: &Lua, api: &mlua::Table, ledger: Arc<CallLedger>) -> ml
                             }
                             Ok(Err(e)) => {
                                 if failed.is_none() {
-                                    // Nothing polls the items between here and the next poll,
-                                    // so one that has not dispatched yet never will.
-                                    for (dispatched, abort) in &started {
-                                        if !dispatched.load(Ordering::SeqCst) {
+                                    // Nothing polls the items between here and the next poll:
+                                    // one with no call in flight is dropped, and the others may
+                                    // finish a call already sent but send no other.
+                                    for (state, abort) in &started {
+                                        state.stopped.store(true, Ordering::SeqCst);
+                                        if state.in_flight.load(Ordering::SeqCst) == 0 {
                                             abort.abort();
                                         }
                                     }
+                                } else {
+                                    cut += 1;
                                 }
                                 failed.get_or_insert((i + 1, e));
+                            }
+                            // An item that sent an earlier call may have acted: never call it
+                            // withdrawn.
+                            Err(Aborted) if started[i].0.dispatched.load(Ordering::SeqCst) => {
+                                cut += 1;
                             }
                             Err(Aborted) => withdrawn += 1,
                         }
@@ -718,7 +644,7 @@ fn install_parallel(lua: &Lua, api: &mlua::Table, ledger: Arc<CallLedger>) -> ml
                     if let Some((item, e)) = failed {
                         // The items that ran are not returned, so say they ran.
                         return Err(mlua::Error::RuntimeError(format!(
-                            "parallel item {item} failed after {completed} other item(s) completed, {withdrawn} withdrawn before dispatch: {e}"
+                            "parallel item {item} failed after {completed} other item(s) completed, {cut} stopped after a call, {withdrawn} withdrawn before dispatch: {e}"
                         )));
                     }
                     lua.create_sequence_from(
@@ -754,5 +680,7 @@ fn is_recursive_meta_tool(wire_tool: &str) -> bool {
     false
 }
 
+#[cfg(test)]
+mod dispatch_tests;
 #[cfg(test)]
 mod tests;

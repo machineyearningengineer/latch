@@ -67,6 +67,7 @@ impl McpRouter {
             created_at_ms: now,
             updated_at_ms: now,
             agent_pid,
+            legacy: false,
         };
         let store = Store::open(&self.paths.db_file)?;
         store.delete_tasks_before(now - TASK_TTL_MS)?;
@@ -86,7 +87,7 @@ impl McpRouter {
         for task in store.list_working_tasks()? {
             if let Some(unknown) = &task.outcome {
                 store.finish_task(task.id, "completed", Some(unknown), now)?;
-            } else if !store.task_is_marked(task.id)? {
+            } else if task.legacy {
                 // An older daemon may have sent the call (an ungated allowance, an approval it
                 // spent) and left no trace: report it as possibly run, and close its gates.
                 let unknown = settled_unknown("an older daemon may have run the call");
@@ -269,6 +270,7 @@ mod claim_tests {
             created_at_ms: now,
             updated_at_ms: now,
             agent_pid: None,
+            legacy: false,
         };
         Store::open_at_daemon_start(&paths.db_file)
             .unwrap()

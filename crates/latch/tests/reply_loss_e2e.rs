@@ -202,6 +202,8 @@ enum OnCall {
     Raw(&'static str, &'static str),
     /// Answer this call with a JSON-RPC error carrying this message.
     Error(&'static str),
+    /// Pin no session, then answer with this status and raw body, whatever the request.
+    Stateless(&'static str, &'static str),
 }
 
 /// An MCP HTTP server that pins a session on `initialize` and counts each `tools/call`.
@@ -228,7 +230,12 @@ async fn spawn_http(on_call: OnCall, calls: Arc<AtomicUsize>) -> SocketAddr {
                             "capabilities": {},
                             "serverInfo": {"name": "mock", "version": "1"}
                         }));
-                        respond(&mut stream, "200 OK", "mcp-session-id: s1\r\n", &body).await;
+                        let session = if matches!(on_call, OnCall::Stateless(..)) {
+                            ""
+                        } else {
+                            "mcp-session-id: s1\r\n"
+                        };
+                        respond(&mut stream, "200 OK", session, &body).await;
                     }
                     Some("tools/list") => {
                         let body = reply(json!({"tools": [{
@@ -271,7 +278,7 @@ async fn spawn_http(on_call: OnCall, calls: Arc<AtomicUsize>) -> SocketAddr {
                                     .to_string();
                                 respond(&mut stream, "200 OK", "", &body).await;
                             }
-                            OnCall::Raw(status, body) => {
+                            OnCall::Raw(status, body) | OnCall::Stateless(status, body) => {
                                 respond(&mut stream, status, "", body).await;
                             }
                             OnCall::Error(message) => {
@@ -399,6 +406,8 @@ async fn http_unusable_results_are_unknown() {
         "{}",
         r#"{"content": null}"#,
         r#"{"content": [], "isError": "s3cr3t-query-token"}"#,
+        r#"{"content": [null]}"#,
+        r#"{"content": [{"text": "no type"}]}"#,
     ] {
         let run = http_call(OnCall::Result(raw)).await;
         assert_unknown(run.res.as_ref().unwrap());
@@ -660,4 +669,20 @@ fn cli_call_reports_unknown_when_the_daemon_loses_it() {
         "{result}"
     );
     assert_eq!(daemon.ops(), ["call_tool"], "sent once, never resent");
+}
+
+/// A server that pins no session has no session to blame for a 404 after a call: the call may
+/// have run, so its outcome is unknown and it is never resent.
+#[tokio::test]
+async fn http_stateless_refusals_of_a_call_are_unknown() {
+    for body in [
+        "",
+        r#"{"jsonrpc":"2.0","id":999999,"error":{"code":-32001,"message":"Session not found"}}"#,
+    ] {
+        let run = http_call(OnCall::Stateless("404 Not Found", body)).await;
+        assert_unknown(run.res.as_ref().unwrap());
+        assert_eq!(run.calls, 1, "{body}: the call must never be sent twice");
+        assert_eq!(run.status, Some(504), "{body}");
+        assert_eq!(run.pinned, None, "{body}");
+    }
 }
