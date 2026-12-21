@@ -2,14 +2,16 @@
 use super::*;
 use futures_util::StreamExt;
 
-/// How long discovery waits for one route. Its server keeps starting in the background, and
-/// a later search picks it up.
+/// How long discovery waits for a route it has no trouble with yet. Its server keeps starting
+/// in the background, and a later search picks it up.
 const ROUTE_WAIT: Duration = Duration::from_secs(10);
-/// How long a route that ran out of time is passed over before discovery waits for it again.
+/// A route that failed or ran out of time is tried again this often, and then only briefly
+/// waited for, so it cannot slow every search.
 const RETRY_AFTER: Duration = Duration::from_secs(30);
+const RETRY_WAIT: Duration = Duration::from_secs(1);
 const PARALLEL_ROUTES: usize = 8;
 
-/// Routes that recently ran out of time.
+/// When each troubled route was last tried. A listing that succeeds removes its route.
 #[derive(Default)]
 pub(super) struct SlowRoutes(std::sync::Mutex<HashMap<String, Instant>>);
 
@@ -17,8 +19,19 @@ impl SlowRoutes {
     fn with<T>(&self, run: impl FnOnce(&mut HashMap<String, Instant>) -> T) -> T {
         run(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()))
     }
-    fn skip(&self, route: &str) -> bool {
-        self.with(|slow| slow.get(route).is_some_and(|at| at.elapsed() < RETRY_AFTER))
+    fn mark(&self, route: &str) {
+        self.with(|slow| slow.insert(route.to_owned(), Instant::now()));
+    }
+    /// How long to wait for a route now. `None` passes it over.
+    fn wait(&self, route: &str, healthy: Duration) -> Option<Duration> {
+        self.with(|slow| match slow.get_mut(route) {
+            None => Some(healthy),
+            Some(tried) if tried.elapsed() < RETRY_AFTER => None,
+            Some(tried) => {
+                *tried = Instant::now();
+                Some(RETRY_WAIT)
+            }
+        })
     }
     pub(super) fn clear(&self) {
         self.with(HashMap::clear);
@@ -80,22 +93,21 @@ impl McpRouter {
         route: &str,
         wait: Duration,
     ) -> Option<Vec<NamespacedTool>> {
-        if self.slow_routes.skip(route) {
-            return None;
-        }
+        let wait = self.slow_routes.wait(route, wait)?;
         let (router, name) = (Arc::clone(self), route.to_owned());
         let listing = tokio::spawn(async move {
             let tools = router.list_tools(&name).await;
             if tools.is_ok() {
                 router.slow_routes.with(|slow| slow.remove(&name));
+            } else {
+                router.slow_routes.mark(&name);
             }
             tools
         });
         match tokio::time::timeout(wait, listing).await {
             Ok(done) => done.ok()?.ok(),
             Err(_) => {
-                self.slow_routes
-                    .with(|slow| slow.insert(route.to_owned(), Instant::now()));
+                self.slow_routes.mark(route);
                 None
             }
         }
@@ -114,7 +126,7 @@ mod tests {
         paths.ensure_dirs().unwrap();
         let fixture = include_str!("../../../tests/fixtures/mcp.py");
         let mut config = String::new();
-        for (route, delay) in [("quick", 0), ("slow", 1)] {
+        for (route, delay) in [("quick", "0"), ("slow", "1"), ("broken", "1); exit(1")] {
             let script = tmp.path().join(format!("{route}.py"));
             std::fs::write(
                 &script,
@@ -135,16 +147,17 @@ mod tests {
                 .await
                 .is_none()
         );
-        // Passed over at once while it starts, without hiding the route that works.
-        let started = Instant::now();
+        // Passed over while it starts, without hiding the route that works.
         let (tools, unavailable) = router.discover("", None, None).await;
-        assert!(started.elapsed() < ROUTE_WAIT);
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].route, "quick");
-        assert_eq!(unavailable, ["slow"]);
+        assert_eq!(unavailable, ["broken", "slow"]);
+        // A route that fails is not started again for every search.
+        assert!(router.slow_routes.wait("broken", ROUTE_WAIT).is_none());
+        router.slow_routes.with(|slow| slow.remove("broken"));
         // The abandoned start carries on and clears the mark itself.
         for _ in 0..100 {
-            if !router.slow_routes.skip("slow") {
+            if router.slow_routes.with(|slow| slow.is_empty()) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;

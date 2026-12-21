@@ -112,7 +112,8 @@ fn under(keyword: &str) -> Option<Under> {
 }
 
 /// Whether any reference adds its fields to an object that also gets fields elsewhere.
-/// Closing such a definition would reject those other fields.
+/// Closing the
+/// referenced schema would reject those other fields, so then only the root is closed.
 fn shares_reference(schema: &Value, shared: bool) -> bool {
     let Some(fields) = schema.as_object() else {
         return false;
@@ -158,8 +159,8 @@ pub(crate) fn strict(schema: &mut Value) -> Result<(), &'static str> {
         return Err("it requires a field it does not declare");
     }
     let root = schema.clone();
-    let close_defs = !shares_reference(&root, false);
-    tighten(schema, &root, true, close_defs)?;
+    let nested = !shares_reference(&root, false);
+    tighten(schema, &root, true, nested)?;
     if schema.get("properties").is_none() {
         schema["properties"] = json!({});
     }
@@ -179,7 +180,7 @@ fn tighten(
     schema: &mut Value,
     root: &Value,
     close: bool,
-    close_defs: bool,
+    nested: bool,
 ) -> Result<(), &'static str> {
     if schema.is_boolean() {
         return Ok(());
@@ -210,10 +211,9 @@ fn tighten(
     for (keyword, value) in fields {
         let close = match under(keyword) {
             None => continue,
-            Some(Under::Alone) => true,
+            Some(Under::Alone | Under::Definitions) => nested,
             Some(Under::Union) => alone,
             Some(Under::Shared) => false,
-            Some(Under::Definitions) => close_defs,
         };
         if NAMED.contains(&keyword.as_str()) {
             let Some(named) = value.as_object_mut() else {
@@ -223,14 +223,14 @@ fn tighten(
                 if keyword == "properties" && credential(name) && holds_secret(sub) {
                     return Err("it takes a credential");
                 }
-                tighten(sub, root, close, close_defs)?;
+                tighten(sub, root, close, nested)?;
             }
         } else if let Value::Array(subs) = value {
             for sub in subs {
-                tighten(sub, root, close, close_defs)?;
+                tighten(sub, root, close, nested)?;
             }
         } else {
-            tighten(value, root, close, close_defs)?;
+            tighten(value, root, close, nested)?;
         }
     }
     Ok(())
@@ -297,6 +297,10 @@ struct Checker<'a> {
 }
 
 impl Checker<'_> {
+    fn spent(&self) -> bool {
+        self.steps.get() > MAX_STEPS
+    }
+
     fn matches(
         &self,
         schema: &Value,
@@ -305,8 +309,16 @@ impl Checker<'_> {
         depth: usize,
     ) -> Result<(), String> {
         let fail = |why: &str| Err(format!("{path} {why}"));
-        self.steps.set(self.steps.get() + 1);
-        if depth > MAX_DEPTH || self.steps.get() > MAX_STEPS {
+        // Long lists and strings cost more to compare than a plain step.
+        let listed = |key: &str| schema[key].as_array().map_or(0, Vec::len);
+        self.steps.set(
+            self.steps.get()
+                + 1
+                + listed("enum")
+                + listed("required")
+                + value.as_str().map_or(0, |text| text.len() / 64),
+        );
+        if depth > MAX_DEPTH || self.spent() {
             return fail("is too complex to check");
         }
         if let Some(any) = schema.as_bool() {
@@ -335,12 +347,14 @@ impl Checker<'_> {
             .is_some_and(|choices| !choices.iter().any(|c| same(c, value)))
             || schema.get("const").is_some_and(|c| !same(c, value))
         {
-            let choices = schema.get("enum").unwrap_or(&schema["const"]).to_string();
-            return if choices.len() <= 300 {
-                fail(&format!("must be one of {choices}"))
-            } else {
-                fail("is not one of the values its schema allows")
-            };
+            let choices = schema.get("enum").unwrap_or(&schema["const"]);
+            if choices.as_array().is_none_or(|all| all.len() <= 30) {
+                let choices = choices.to_string();
+                if choices.len() <= 300 {
+                    return fail(&format!("must be one of {choices}"));
+                }
+            }
+            return fail("is not one of the values its schema allows");
         }
         if let Some(n) = value.as_f64()
             && (schema["minimum"].as_f64().is_some_and(|m| n < m)
@@ -418,6 +432,7 @@ impl Checker<'_> {
         for option in options {
             match self.matches(option, value, path, depth + 1) {
                 Ok(()) => return Ok(()),
+                Err(why) if self.spent() => return Err(why),
                 Err(why) => reasons.push(why),
             }
         }

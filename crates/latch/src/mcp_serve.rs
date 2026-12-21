@@ -105,7 +105,26 @@ pub(crate) async fn serve(
     // `None` once a call shows the view is out of date, or while a route is missing from it.
     let mut loaded_at: Option<Instant> = None;
     let mut warned_old_daemon = false;
-    while let Ok(Some(line)) = stdin.next_line().await {
+    let mut late_checks = 0;
+    loop {
+        let line = tokio::select! {
+            line = stdin.next_line() => line,
+            () = tokio::time::sleep(LATE_CHECK_EVERY), if late_checks > 0 && legacy_session => {
+                late_checks -= 1;
+                let found = fetch_all_visible_tools(&paths, local_router.as_ref(), allowed_set.as_ref(), &repo_blocked).await;
+                if let (Some(old), Ok((tools, Some(missing)))) = (&catalog, found)
+                    && Catalog::renew(Some(old), tools, missing, old.compact, read_only).listed != old.listed
+                {
+                    late_checks = 0;
+                    if stdout.write_all(LIST_CHANGED.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    let _ = stdout.flush().await;
+                }
+                continue;
+            }
+        };
+        let Ok(Some(line)) = line else { break };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -147,7 +166,7 @@ pub(crate) async fn serve(
         // A model can search but cannot ask for `tools/list`, so searching renews an old view.
         let searching = method == "tools/call"
             && catalog.as_ref().is_some_and(|c| c.compact)
-            && catalog::is_search(params["name"].as_str().unwrap_or_default());
+            && catalog::starts_search(&params);
         let mut announce = false;
         if early.as_ref().is_none_or(|r| r.get("error").is_none())
             && matches!(
@@ -165,19 +184,32 @@ pub(crate) async fn serve(
             .await
             {
                 Ok((tools, unavailable)) => {
-                    let mut fresh = Catalog::new(tools, compact || searching, read_only);
-                    fresh.unavailable = unavailable.unwrap_or_else(|| {
+                    let unavailable = unavailable.unwrap_or_else(|| {
                         if !std::mem::replace(&mut warned_old_daemon, true) {
-                            eprintln!("latch: the running daemon is older than this client and does not pass on read-only or destructive hints. Run latch up --restart when idle.");
+                            eprintln!(
+                                "latch: the running daemon is older than this client and does not pass on read-only or destructive hints. Run latch up --restart when idle."
+                            );
                         }
                         Vec::new()
                     });
+                    let fresh = Catalog::renew(
+                        catalog.as_ref(),
+                        tools,
+                        unavailable,
+                        compact || searching,
+                        read_only,
+                    );
                     report(catalog.as_ref(), &fresh);
                     announce = searching
                         && catalog
                             .as_ref()
                             .is_some_and(|old| old.listed != fresh.listed);
                     loaded_at = fresh.unavailable.is_empty().then(Instant::now);
+                    late_checks = if fresh.unavailable.is_empty() {
+                        0
+                    } else {
+                        LATE_CHECKS
+                    };
                     catalog = Some(fresh);
                 }
                 Err(e) => {
@@ -317,11 +349,11 @@ pub(crate) async fn serve(
 
         if let Ok(mut encoded) = serde_json::to_string(&reply) {
             if announce && legacy_session {
-                encoded.push_str(
-                    "\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}",
-                );
+                encoded.push('\n');
+                encoded.push_str(LIST_CHANGED);
+            } else {
+                encoded.push('\n');
             }
-            encoded.push('\n');
             if stdout.write_all(encoded.as_bytes()).await.is_err() {
                 break;
             }
@@ -330,7 +362,8 @@ pub(crate) async fn serve(
     }
 
     if let Some(router) = local_router {
-        router.shutdown().await;
+        // A hung server must not keep the session alive after its client has gone.
+        let _ = tokio::time::timeout(Duration::from_secs(5), router.shutdown()).await;
     }
     Ok(())
 }
@@ -448,6 +481,13 @@ fn is_repo_blocked_tool(blocked: &BTreeSet<String>, wire_name: &str, bare_tool: 
         || blocked.contains(bare_tool)
         || ToolId::parse_wire(wire_name).is_ok_and(|id| blocked.contains(id.tool().as_str()))
 }
+
+const LIST_CHANGED: &str =
+    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n";
+/// A route that was still starting is looked for this often, for a minute, so the client
+/// hears when it arrives.
+const LATE_CHECK_EVERY: Duration = Duration::from_secs(5);
+const LATE_CHECKS: u8 = 12;
 
 /// How long a search trusts the last discovery. The router keeps its own cache as long.
 const CATALOG_AGE: Duration = Duration::from_secs(60);

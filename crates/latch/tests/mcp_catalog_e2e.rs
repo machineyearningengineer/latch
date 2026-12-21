@@ -415,6 +415,45 @@ fn searching_again_recovers_from_a_changed_tool() {
     serve.stop();
 }
 
+/// Discovery stops waiting after ten seconds, so the session starts without the server's tools.
+#[test]
+fn a_slow_server_is_announced_once_it_starts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("tools.json.delay"), "11").unwrap();
+    let tools = json!([{"name":"get_page","inputSchema":{"type":"object"}}]);
+    let mut serve = Serve::start(dir, &tools, "keep-alive");
+    let listed = |reply: &Value| -> Vec<String> {
+        let tools = reply["result"]["tools"].as_array().unwrap();
+        tools
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let version = json!({"protocolVersion":"2025-11-25"});
+    let started = serve.request("initialize", version);
+    assert!(
+        started["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("real")
+    );
+    assert_eq!(
+        listed(&serve.request("tools/list", json!({}))),
+        ["search_tools"]
+    );
+    // Sent without being asked for.
+    let told: Value = serde_json::from_str(&serve.out.next().unwrap().unwrap()).unwrap();
+    assert_eq!(told["method"], "notifications/tools/list_changed");
+    assert_eq!(
+        listed(&serve.request("tools/list", json!({}))),
+        ["search_tools", "write_tool"]
+    );
+    let called = serve.call("write_tool", json!({"tool":"real__get_page"}));
+    assert!(called["result"].is_object(), "{called}");
+    serve.stop();
+}
+
 /// Drops the on-disk tool listings, as their expiry would.
 fn forget_listings(dir: &Path) {
     let mut pending = vec![dir.to_owned()];
@@ -442,8 +481,9 @@ impl Serve {
         fs::write(dir.join("tools.json"), tools.to_string()).unwrap();
         fs::write(
             &script,
-            r#"import sys,json
+            r#"import sys,json,os,time
 tools,trace=sys.argv[1:]
+if os.path.exists(tools+'.delay'): time.sleep(float(open(tools+'.delay').read()))
 for line in sys.stdin:
     m=json.loads(line)
     if 'id' not in m: continue
@@ -480,7 +520,10 @@ for line in sys.stdin:
         Self { child, out }
     }
     fn call(&mut self, name: &str, arguments: Value) -> Value {
-        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+        self.request("tools/call", json!({"name":name,"arguments":arguments}))
+    }
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        let request = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
         writeln!(self.child.stdin.as_mut().unwrap(), "{request}").unwrap();
         let reply: Value = serde_json::from_str(&self.out.next().unwrap().unwrap()).unwrap();
         assert_ne!(reply.get("result").is_some(), reply.get("error").is_some());

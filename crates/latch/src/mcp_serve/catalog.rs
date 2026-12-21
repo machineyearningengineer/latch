@@ -27,8 +27,8 @@ impl Entry {
         match normalize(&mut tool) {
             Ok(()) => Ok(Self {
                 selection,
-                name_words: words(&tool.wire_name),
-                text_words: words(&full),
+                name_words: stems(&tool.wire_name),
+                text_words: stems(&full),
                 full,
                 tool,
             }),
@@ -38,7 +38,7 @@ impl Entry {
 
     /// 3 for a word in the name, 1 for one in the description, else 0.
     fn fit(&self, term: &str) -> u8 {
-        let has = |words: &[String]| words.iter().any(|word| same_word(term, word));
+        let has = |words: &[String]| words.iter().any(|word| word == term);
         if has(&self.name_words) {
             3
         } else {
@@ -67,9 +67,19 @@ fn words(text: &str) -> Vec<String> {
     words
 }
 
-/// Equal, or one extends the other, as in `record` and `records`. Short words must be equal.
-fn same_word(a: &str, b: &str) -> bool {
-    a == b || (a.len().min(b.len()) >= 4 && (a.starts_with(b) || b.starts_with(a)))
+/// One form for singular and plural, so `job` finds `jobs` and `query` finds `queries`.
+fn stem(word: &str) -> String {
+    if word.len() <= 3 || word.ends_with("ss") {
+        return word.to_owned();
+    }
+    let word = word.strip_suffix('s').unwrap_or(word);
+    let word = word.strip_suffix('e').unwrap_or(word);
+    word.strip_suffix('y')
+        .map_or_else(|| word.to_owned(), |start| format!("{start}i"))
+}
+
+fn stems(text: &str) -> Vec<String> {
+    words(text).iter().map(|word| stem(word)).collect()
 }
 
 /// Words that say nothing about which tool is meant.
@@ -211,12 +221,66 @@ pub struct Catalog {
     pub listed: Vec<Value>,
     /// Tools left out because they cannot be called safely, and why. For the operator only.
     pub hidden: Vec<(String, &'static str)>,
-    /// Routes that could not list their tools this time.
+    /// Routes that could not list their tools this time. Tools they listed before stay.
     pub unavailable: Vec<String>,
+    /// What the upstreams sent, to carry a route over while it is unavailable.
+    source: Vec<NamespacedTool>,
+    /// Tools that changed since the model last saw them. A search that shows one clears it.
+    changed: std::sync::Mutex<std::collections::BTreeSet<String>>,
     pub compact: bool,
 }
 impl Catalog {
-    pub fn new(mut tools: Vec<NamespacedTool>, compact: bool, read_only: bool) -> Self {
+    #[cfg(test)]
+    pub fn new(tools: Vec<NamespacedTool>, compact: bool, read_only: bool) -> Self {
+        Self::renew(None, tools, Vec::new(), compact, read_only)
+    }
+
+    /// A view over fresh listings that remembers what `old` already showed.
+    pub fn renew(
+        old: Option<&Self>,
+        mut tools: Vec<NamespacedTool>,
+        unavailable: Vec<String>,
+        compact: bool,
+        read_only: bool,
+    ) -> Self {
+        if let Some(old) = old {
+            tools.extend(
+                old.source
+                    .iter()
+                    .filter(|t| unavailable.contains(&t.route))
+                    .cloned(),
+            );
+        }
+        let source = tools.clone();
+        let mut fresh = Self::build(tools, unavailable, compact, read_only);
+        fresh.source = source;
+        if let Some(old) = old {
+            let mut changed = old.changed();
+            changed.extend(fresh.tools.iter().filter_map(|e| {
+                let before = old
+                    .tools
+                    .iter()
+                    .find(|o| o.tool.wire_name == e.tool.wire_name)?;
+                (before.selection != e.selection).then(|| e.tool.wire_name.clone())
+            }));
+            fresh.changed = changed.into();
+        }
+        fresh
+    }
+
+    fn changed(&self) -> std::collections::BTreeSet<String> {
+        self.changed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn build(
+        mut tools: Vec<NamespacedTool>,
+        unavailable: Vec<String>,
+        compact: bool,
+        read_only: bool,
+    ) -> Self {
         let mut seen = std::collections::BTreeSet::new();
         let duplicates: std::collections::BTreeSet<_> = tools
             .iter()
@@ -236,7 +300,9 @@ impl Catalog {
         }
         let tools = entries;
 
-        if !compact && tools.len() < 25 {
+        // With nothing to list yet, search is how a model finds a route that is still starting.
+        let waiting = tools.is_empty() && !unavailable.is_empty();
+        if !compact && !waiting && tools.len() < 25 {
             let listed: Vec<Value> = tools
                 .iter()
                 .map(|e| {
@@ -255,8 +321,9 @@ impl Catalog {
                     tools,
                     listed,
                     hidden,
-                    unavailable: Vec::new(),
+                    unavailable,
                     compact: false,
+                    ..Self::default()
                 };
             }
         }
@@ -265,7 +332,12 @@ impl Catalog {
             .filter_map(|mut d| {
                 let kind = d.name.as_str();
                 let mut callable = tools.iter().map(|e| &e.tool).filter(|t| group(t) == kind);
-                if tools.is_empty() || (kind != SEARCH && callable.clone().next().is_none()) {
+                let usable = if kind == SEARCH {
+                    !tools.is_empty() || !unavailable.is_empty()
+                } else {
+                    callable.clone().next().is_some()
+                };
+                if !usable {
                     return None;
                 }
                 if let Some(a) = &mut d.annotations {
@@ -278,8 +350,9 @@ impl Catalog {
             tools,
             listed,
             hidden,
-            unavailable: Vec::new(),
+            unavailable,
             compact: true,
+            ..Self::default()
         }
     }
     pub fn instructions(&self) -> String {
@@ -296,7 +369,13 @@ impl Catalog {
         }
     }
     fn routes(&self) -> Vec<&str> {
-        let mut routes: Vec<_> = self.tools.iter().map(|e| e.tool.route.as_str()).collect();
+        let mut routes: Vec<_> = self
+            .tools
+            .iter()
+            .map(|e| &e.tool.route)
+            .chain(&self.unavailable)
+            .map(String::as_str)
+            .collect();
         routes.sort_unstable();
         routes.dedup();
         routes
@@ -348,6 +427,9 @@ impl Catalog {
         if self.compact && name != caller && !(legacy && name == "call") {
             return Err(format!("Call this tool with {caller}."));
         }
+        if self.compact && self.changed().contains(&id) {
+            return Err(CHANGED.into());
+        }
         schema::check(&entry.tool.input_schema, &inner)?;
         Ok(Dispatch::Call(id, inner, entry.selection.clone()))
     }
@@ -374,6 +456,14 @@ impl Catalog {
         let single = found.len() == 1;
         let offset = args["offset"].as_u64().unwrap_or(0);
         let mut results = Vec::new();
+        if !legacy && found.is_empty() {
+            results.push(json!({"note":"No tool matched. Try another word, or browse one route.","routes":self.routes()}));
+        }
+        if !legacy && offset == 0 && !self.unavailable.is_empty() {
+            results.push(json!({"note":"These routes did not answer, so tools may be missing. Search again later.","unavailable":self.unavailable}));
+        }
+        let notes = results.len();
+        let mut shown = Vec::new();
         let mut size = 0;
         let mut next = None;
         for (at, entry) in found
@@ -396,9 +486,17 @@ impl Catalog {
             if !legacy && !query.is_empty() && at < WITH_SCHEMA {
                 row["inputSchema"] = tool.input_schema.clone();
             }
+            if size + row.to_string().len() > 12000
+                && results.len() > notes
+                && let Some(fields) = row.as_object_mut()
+                && !legacy
+            {
+                // A large schema should not push a good match off the page.
+                fields.remove("inputSchema");
+            }
             size += row.to_string().len();
-            if size > 12000 && !results.is_empty() {
-                let cursor = offset + results.len() as u64;
+            if size > 12000 && results.len() > notes {
+                let cursor = offset + (results.len() - notes) as u64;
                 if legacy {
                     next = Some(cursor);
                 } else {
@@ -406,15 +504,15 @@ impl Catalog {
                 }
                 break;
             }
+            if row.get("inputSchema").is_some() || legacy {
+                shown.push(&tool.wire_name);
+            }
             results.push(row);
         }
-        if !legacy && found.is_empty() {
-            let mut note = json!({"note":"No tool matched. Try another word, or browse one route.","routes":self.routes()});
-            if !self.unavailable.is_empty() {
-                note["unavailable"] = json!(self.unavailable);
-            }
-            results.push(note);
-        }
+        self.changed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|name| !shown.contains(&name));
         let mut response = json!({"content":[{"type":"text","text":json!(results).to_string()}]});
         if let Some(offset) = next {
             response["nextOffset"] = json!(offset);
@@ -434,7 +532,8 @@ fn rank<'a>(entries: Vec<&'a Entry>, query: &str) -> Vec<&'a Entry> {
     }
     let mut scored: Vec<(f64, &Entry)> = entries.iter().map(|e| (0.0, *e)).collect();
     for term in &terms {
-        let fits: Vec<u8> = entries.iter().map(|e| e.fit(term)).collect();
+        let term = stem(term);
+        let fits: Vec<u8> = entries.iter().map(|e| e.fit(&term)).collect();
         let hits = fits.iter().filter(|fit| **fit > 0).count();
         // A word few tools share says more about which one is meant.
         #[allow(clippy::cast_precision_loss)]
@@ -520,7 +619,13 @@ pub fn check_wrapper(params: &Value, read_only: bool) -> Result<(), String> {
     }
 }
 
-/// Whether a call reads the catalog itself, so a stale one should be replaced first.
-pub fn is_search(name: &str) -> bool {
-    matches!(name, SEARCH | "search")
+/// Whether a call starts a search, so a stale catalog should be replaced first. Later pages
+/// keep the view their offset counts from.
+pub fn starts_search(params: &Value) -> bool {
+    matches!(params["name"].as_str(), Some(SEARCH | "search"))
+        && params["arguments"]["offset"].as_u64().unwrap_or(0) == 0
 }
+
+#[cfg(test)]
+#[path = "catalog_tests.rs"]
+mod tests;

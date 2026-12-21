@@ -140,10 +140,13 @@ fn a_hostile_schema_cannot_run_away() {
         chain[format!("N{i}")] = json!({"allOf":[next, next]});
     }
     chain["Loop"] = json!({"anyOf":[{"$ref":"#/$defs/Loop"},{"$ref":"#/$defs/Loop"}]});
-    let s = tightened(json!({"type":"object","$defs":chain,
-        "properties":{"loop":{"$ref":"#/$defs/Loop"},"chain":{"$ref":"#/$defs/N0"}}}));
+    let words: Vec<_> = (0..1200).map(|i| format!("w{i}")).collect();
+    chain["Wide"] =
+        json!({"anyOf":[{"$ref":"#/$defs/Wide"},{"$ref":"#/$defs/Wide"},{"enum":words}]});
+    let s = tightened(json!({"type":"object","$defs":chain,"properties":{
+        "loop":{"$ref":"#/$defs/Loop"},"chain":{"$ref":"#/$defs/N0"},"wide":{"$ref":"#/$defs/Wide"}}}));
     let started = std::time::Instant::now();
-    for args in [json!({"loop":"s"}), json!({"chain":1})] {
+    for args in [json!({"loop":"s"}), json!({"chain":1}), json!({"wide":"z"})] {
         assert!(check(&s, &args).is_err());
     }
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
@@ -161,6 +164,11 @@ fn definitions_that_share_an_object_stay_open() {
         check(&s, &json!({"item":{"a":1,"kind":"x"}})).unwrap();
         assert!(check(&s, &json!({"item":{"a":"x","b":"x"}})).is_err());
     }
+    let s = tightened(object(json!({
+        "a":{"type":"object","properties":{"x":{"type":"integer"}}},
+        "b":{"allOf":[{"$ref":"#/properties/a"},{"properties":{"q":{"type":"integer"}}}]}
+    })));
+    check(&s, &json!({"b":{"x":1,"q":2}})).unwrap();
     // Used on their own, the same definitions reject a typo.
     let s = tightened(json!({"type":"object","$defs":defs,"properties":{"item":
         {"oneOf":[{"$ref":"#/$defs/A"},{"$ref":"#/$defs/B"}]}}}));

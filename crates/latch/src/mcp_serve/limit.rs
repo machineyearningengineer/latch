@@ -4,7 +4,8 @@ use serde_json::{Value, json};
 const MAX_BYTES: usize = 32_768;
 /// Room for the JSON-RPC and protocol fields around a result.
 const ENVELOPE_BYTES: usize = 1024;
-const NOTE_BYTES: usize = 256;
+const NOTE_BYTES: usize = 1024;
+const MAX_NAMED: usize = 3;
 const MAX_ERROR_CHARS: usize = 4000;
 
 /// Strips internal fields from a `tools/call` or `tasks/get` reply and cuts it to 32 KiB.
@@ -57,10 +58,26 @@ fn clean(result: &mut Value) {
 
 /// Encoded image, audio or file bytes. A client passes these on as media, not as text.
 fn media(block: &Value) -> Option<&str> {
-    match block["type"].as_str() {
+    let data = match block["type"].as_str() {
         Some("image" | "audio") => block["data"].as_str(),
         _ => block["resource"]["blob"].as_str(),
-    }
+    };
+    // Text under a media label still counts as text.
+    data.filter(|data| {
+        data.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+/=-_\r\n".contains(&b))
+    })
+}
+
+/// What to call a block that did not fit.
+fn name(block: &Value) -> Option<String> {
+    let mut name = block["resource"]["uri"]
+        .as_str()
+        .or(block["uri"].as_str())
+        .or(block["name"].as_str())?
+        .to_owned();
+    cut(&mut name, 200);
+    Some(name)
 }
 
 fn text_mut(block: &mut Value) -> Option<&mut String> {
@@ -149,6 +166,7 @@ fn shrink(result: &mut Value, max: usize) -> bool {
     let Some(mut room) = max.checked_sub(rest + NOTE_BYTES + reserved) else {
         return false;
     };
+    let mut left_out = Vec::new();
     content.retain_mut(|block| {
         if media(block).is_some() {
             return true;
@@ -158,17 +176,31 @@ fn shrink(result: &mut Value, max: usize) -> bool {
             room -= size;
             return true;
         }
-        let left = std::mem::take(&mut room);
-        let Some(text) = text_mut(block) else {
-            return false;
-        };
-        let frame = size - text.chars().map(encoded_len).sum::<usize>();
-        cut(text, left.saturating_sub(frame));
-        !text.is_empty()
+        let label = name(block);
+        if let Some(text) = text_mut(block) {
+            let frame = size - text.chars().map(encoded_len).sum::<usize>();
+            cut(text, std::mem::take(&mut room).saturating_sub(frame));
+            if !text.is_empty() {
+                return true;
+            }
+        }
+        left_out.extend(label);
+        false
     });
-    content.push(json!({"type":"text","text":format!(
-        "[Cut by Latch: {full} bytes, limit {max}. The call finished. Narrow the request for the rest.]"
-    )}));
+    let mut note = format!(
+        "[Cut by Latch: {full} bytes, limit {max}. The call finished. Narrow the request for the rest."
+    );
+    if !left_out.is_empty() {
+        let more = left_out.len().saturating_sub(MAX_NAMED);
+        left_out.truncate(MAX_NAMED);
+        note += &format!(" Left out: {}", left_out.join(", "));
+        if more > 0 {
+            note += &format!(" and {more} more");
+        }
+        note.push('.');
+    }
+    note.push(']');
+    content.push(json!({"type":"text","text":note}));
     result["content"] = json!(content);
     true
 }
@@ -199,7 +231,7 @@ mod tests {
         let r = bounded(json!({"content":[text(&"é\"\n\u{1}".repeat(30_000))],"isError":true}));
         let size = r.to_string().len();
         assert!(
-            (MAX_BYTES - 2 * ENVELOPE_BYTES..=MAX_BYTES).contains(&size),
+            (MAX_BYTES - 3 * ENVELOPE_BYTES..=MAX_BYTES).contains(&size),
             "{size}"
         );
         assert_eq!(r["result"]["isError"], true);
@@ -245,6 +277,29 @@ mod tests {
         assert_eq!(c[2]["data"].as_str().unwrap().len(), 90_000);
         assert_eq!(c[3]["resource"]["blob"].as_str().unwrap().len(), 90_000);
         assert!(is_note(&c[4]));
+    }
+
+    #[test]
+    fn what_did_not_fit_is_named_and_takes_no_room() {
+        let file = |uri: &str, size| json!({"type":"resource","resource":{"uri":uri,"text":"x".repeat(size)}});
+        let r = bounded(json!({"content":[
+            {"type":"resource_link","uri":"file:///link","name":"l","description":"d".repeat(40_000)},
+            text("IMPORTANT"),
+            {"type":"image","data":"not base64 ".repeat(5_000)},
+            file("file:///big", 40_000),
+            file("file:///late", 3_000)
+        ]}));
+        let c = r["result"]["content"].as_array().unwrap();
+        assert_eq!(c[0]["text"], "IMPORTANT");
+        assert_eq!(c[1]["resource"]["uri"], "file:///big");
+        assert_eq!(c.len(), 3);
+        assert!(
+            c[2]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Left out: file:///link, file:///late.")
+        );
+        assert!(r.to_string().len() <= MAX_BYTES);
     }
 
     #[test]
