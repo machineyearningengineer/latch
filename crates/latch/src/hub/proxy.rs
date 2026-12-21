@@ -477,8 +477,7 @@ pub async fn handle_hub_upstream_proxy(
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
 
-    let lease_ctx =
-        super::oidc_route::lease_context(&caller.lease, &caller.lineage, hop.lease_id().0);
+    let lease_ctx = crate::oidc::lease_context(&caller.lease, &caller.lineage, hop.lease_id().0);
     // AWS routes: sign the exact request sent, after any body rewrite.
     let signed = match state
         .sign_aws_request(
@@ -580,10 +579,10 @@ pub async fn handle_hub_upstream_proxy(
     };
 
     let status = upstream_resp.status();
-    // S3 error bodies can echo the canonical request, session token included.
-    let is_signed = signed.is_some();
+    // OIDC error bodies can echo the credential sent; hold them back.
+    let (is_signed, is_bearer) = (signed.is_some(), route_cfg.oidc_exchange.is_some());
     let head = method == HttpMethod::Head;
-    let mut held = crate::oidc::S3ErrorBody::for_reply(head, status).filter(|_| is_signed);
+    let mut held = crate::oidc::HeldErrorBody::for_reply(is_signed, is_bearer, head, status);
     tracing::info!(
         route = %route_key.as_str(),
         subject = %resolved.principal.subject,
@@ -599,7 +598,8 @@ pub async fn handle_hub_upstream_proxy(
     for (k, v) in upstream_resp.headers() {
         // A fixed length lets a client observe EOF and retry before settlement.
         // Let the downstream transport signal EOF when the sender drops instead.
-        if ((reservation.is_some() || held.is_some()) && *k == http::header::CONTENT_LENGTH)
+        if (reservation.is_some() && *k == http::header::CONTENT_LENGTH)
+            || held.as_ref().is_some_and(|h| h.drops(k))
             || *k == SET_COOKIE
             || *k == WWW_AUTHENTICATE
             || *k == AUTHORIZATION
@@ -611,6 +611,9 @@ pub async fn handle_hub_upstream_proxy(
             continue;
         }
         resp_builder = resp_builder.header(k, v);
+    }
+    if let Some(h) = &held {
+        resp_builder = resp_builder.header(http::header::CONTENT_TYPE, h.content_type());
     }
 
     let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(16);

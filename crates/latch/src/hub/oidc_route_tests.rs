@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use super::*;
 use crate::custody::crypto::MasterKey;
-use crate::oidc::SignedRequest;
+use crate::custody::oauth::now_unix_ms;
+
 use crate::oidc::mock_s3::MockS3;
 use crate::oidc::mock_sts::{MockSts, aws_keys, aws_reply};
 use crate::oidc::{Issuer, IssuerKey, KeyBackend};
@@ -245,7 +246,8 @@ async fn an_aws_route_signs_with_per_lease_credentials_and_stops_on_revoke() {
     // An S3 error reaches the caller as its code alone, never the echo.
     let resp = send_raw(again).await;
     assert_eq!(resp.status(), 404);
-    let mut held = crate::oidc::S3ErrorBody::for_reply(false, resp.status()).unwrap();
+    let mut held =
+        crate::oidc::HeldErrorBody::for_reply(true, false, false, resp.status()).unwrap();
     held.push(&resp.bytes().await.unwrap());
     let body = held.finish();
     let body = String::from_utf8_lossy(&body);

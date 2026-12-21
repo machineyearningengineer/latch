@@ -175,70 +175,7 @@ fn default_github_api() -> String {
     "https://api.github.com".to_owned()
 }
 
-/// Cloud credentials for a Hub route from an OIDC exchange (`aws` or `gcp`).
-///
-/// With `grant`, latch signs the token itself as that grant. Without it (GCP
-/// only, the older form) the token comes from `subject_token_env`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OidcUpstreamConfig {
-    pub provider: String,
-    /// Defaults to the provider's STS. Any other value must name the same
-    /// endpoint, or a loopback mock on an `allow_loopback` route.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub token_endpoint: Option<String>,
-    pub audience: String,
-    #[serde(default)]
-    pub role_arn: Option<String>,
-    #[serde(default)]
-    pub subject_token_env: Option<String>,
-    /// Stable grant name for latch-signed tokens (`sub` is built from it).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub grant: Option<String>,
-    /// AWS region for a regional STS endpoint.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub region: Option<String>,
-}
-
-impl OidcUpstreamConfig {
-    /// Checks one route's OIDC settings.
-    pub fn validate(&self, route: &str, allow_loopback: bool) -> Result<(), String> {
-        let bad = |why: &str| Err(format!("route '{route}': {why}"));
-        let provider = crate::oidc::Provider::parse(&self.provider)
-            .map_err(|e| format!("route '{route}': {e}"))?;
-        if self.audience.trim().is_empty() {
-            return bad("oidc_exchange needs an audience");
-        }
-        match (
-            provider,
-            self.grant.as_deref(),
-            self.subject_token_env.as_deref(),
-        ) {
-            (_, Some(_), Some(_)) => return bad("set grant or subject_token_env, not both"),
-            (_, Some(grant), None) => {
-                crate::oidc::validate_name(grant)
-                    .map_err(|e| format!("route '{route}': grant {e}"))?;
-            }
-            (crate::oidc::Provider::Gcp, None, Some(_)) => {}
-            (crate::oidc::Provider::Aws, None, _) => {
-                return bad("aws oidc_exchange needs a grant; latch signs the token");
-            }
-            (crate::oidc::Provider::Gcp, None, None) => {
-                return bad("gcp oidc_exchange needs a grant or subject_token_env");
-            }
-        }
-        if provider == crate::oidc::Provider::Aws && self.role_arn.is_none() {
-            return bad("aws oidc_exchange needs role_arn");
-        }
-        crate::oidc::sts_endpoint(
-            provider,
-            self.region.as_deref(),
-            self.token_endpoint.as_deref(),
-            allow_loopback,
-        )
-        .map(|_| ())
-        .map_err(|e| format!("route '{route}': {e}"))
-    }
-}
+pub use crate::oidc::OidcUpstreamConfig;
 
 /// Zero-secret CI workload OIDC rule (`[[workloads]]`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -352,18 +289,14 @@ impl HubConfig {
                         route.key
                     )));
                 }
-                oidc.validate(&route.key, route.allow_loopback)
-                    .map_err(HubConfigError::Invalid)?;
-                if crate::oidc::Provider::parse(&oidc.provider).ok()
-                    == Some(crate::oidc::Provider::Aws)
-                {
-                    crate::oidc::validate_destination(
-                        &route.url,
-                        oidc.region.as_deref(),
-                        route.allow_loopback,
-                    )
-                    .map_err(|e| HubConfigError::Invalid(format!("route '{}': {e}", route.key)))?;
+                crate::oidc::OidcRoute {
+                    key: &route.key,
+                    url: &route.url,
+                    allow_loopback: route.allow_loopback,
+                    cfg: oidc,
                 }
+                .validate()
+                .map_err(HubConfigError::Invalid)?;
             }
         }
         for wl in &self.workloads {
