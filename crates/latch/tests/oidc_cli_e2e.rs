@@ -86,7 +86,16 @@ fn trust_prints_a_pinned_policy_and_a_retired_grant_stays_reserved() {
         "",
     );
     assert!(out.status.success(), "{}", text(&out.stderr));
-    assert!(text(&out.stderr).contains("--role-name reports --path /team/"));
+    assert!(text(&out.stderr).contains("--role-name 'reports' --path '/team/'"));
+    // IAM paths may hold any printable ASCII; the printed command quotes it.
+    let quoted = "arn:aws:iam::123456789012:role/O'Brien/reports";
+    let out = latch(
+        h,
+        &["oidc", "trust", "aws", "--role", quoted, "--grant", "obrien"],
+        "",
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains(r"--path '/O'\''Brien/'"));
 
     // Nothing is printed for an audience the issuer would refuse to sign,
     // or for a flag with no value.

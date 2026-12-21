@@ -57,6 +57,31 @@ async fn a_role_sts_would_refuse_reserves_no_grant_name() {
 }
 
 #[tokio::test]
+async fn a_lease_that_expires_while_waiting_to_sign_reserves_nothing() {
+    let master = MasterKey::generate().unwrap();
+    let (home, _) = issuer_home(&master);
+    let sts = MockSts::start("/", |_, n| (200, aws_reply(n))).await;
+    let ex = Arc::new(Exchanger::new(home.path().to_path_buf()));
+    let held = Issuer::lock(home.path()).unwrap();
+    let task = {
+        let (ex, master, url) = (Arc::clone(&ex), master.clone(), sts.url.clone());
+        tokio::spawn(async move {
+            let mut short = lease(7, "*");
+            short.expires_at_ms = T0_MS + 300;
+            ex.credentials(&master, &client(), &short, &aws(&url), &never(), T0_MS)
+                .await
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(650)).await;
+    drop(held);
+    let err = task.await.unwrap().unwrap_err();
+    assert_eq!(err.to_string(), "the lease has expired");
+    assert_eq!((sts.calls(), ex.cached()), (0, 0));
+    let issuer = Issuer::load(home.path()).unwrap().unwrap();
+    assert_eq!(issuer.grants().count(), 0);
+}
+
+#[tokio::test]
 async fn a_revoke_while_waiting_to_sign_sends_nothing() {
     let master = MasterKey::generate().unwrap();
     let (home, _) = issuer_home(&master);

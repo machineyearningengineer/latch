@@ -97,6 +97,15 @@ impl OidcRoute<'_> {
             if parsed.partition == "aws-cn" {
                 return bad("aws-cn roles are not supported; latch signs only for amazonaws.com");
             }
+            // STS in one partition never assumes a role in another.
+            let region = cfg.region.as_deref().unwrap_or_default();
+            if region.starts_with("cn-")
+                || (parsed.partition == "aws-us-gov") != region.starts_with("us-gov-")
+            {
+                return bad(
+                    "an aws-us-gov role needs a us-gov-* region, and an aws role any other",
+                );
+            }
         }
         sts_endpoint(
             provider,

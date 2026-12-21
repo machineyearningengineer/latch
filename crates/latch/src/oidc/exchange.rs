@@ -298,7 +298,15 @@ impl Exchanger {
             let role = target
                 .role_arn
                 .ok_or_else(|| OidcError::Invalid("aws OIDC routes need role_arn".to_owned()))?;
-            if RoleArn::parse(role)?.partition == "aws-cn" {
+            let partition = RoleArn::parse(role)?.partition;
+            let host = target.endpoint.host_str().unwrap_or_default();
+            let gov_sts = host.starts_with("sts.us-gov-");
+            if host.ends_with(".amazonaws.com") && (partition == "aws-us-gov") != gov_sts {
+                return Err(OidcError::Invalid(format!(
+                    "role partition {partition} does not match STS {host}"
+                )));
+            }
+            if partition == "aws-cn" {
                 return Err(OidcError::Invalid(
                     "aws-cn roles are not supported".to_owned(),
                 ));
@@ -308,7 +316,10 @@ impl Exchanger {
             .await
             .map_err(|e| OidcError::Exchange(e.to_string()))?;
         let token = match target.subject {
-            Subject::Grant(grant) => self.mint(master, lease, grant, target, now_ms).await?,
+            Subject::Grant(grant) => {
+                self.mint(master, lease, grant, target, (now_ms, entered))
+                    .await?
+            }
             Subject::Env(_) if target.provider != Provider::Gcp => {
                 return Err(OidcError::Invalid(
                     "only gcp routes take a token from the environment".to_owned(),
@@ -386,9 +397,10 @@ impl Exchanger {
         lease: &LeaseContext,
         grant: &str,
         target: &Target<'_>,
-        now_ms: u64,
+        (now_ms, entered): (u64, std::time::Instant),
     ) -> Result<Zeroizing<String>, OidcError> {
         let state_dir = self.state_dir.clone();
+        let expires_at_ms = lease.expires_at_ms;
         let master = master.clone();
         let grant = grant.to_owned();
         let audience = token_audience(target);
@@ -399,6 +411,12 @@ impl Exchanger {
             // route racing for a new name sees either all of it or none.
             let lock = Issuer::lock(&state_dir)?;
             let mut issuer = lock.load()?.ok_or(OidcError::NotInitialized)?;
+            // The lock may have been held a while: a lease that expired
+            // meanwhile reserves no name.
+            let elapsed = u64::try_from(entered.elapsed().as_millis()).unwrap_or(u64::MAX);
+            if expires_at_ms <= now_ms.saturating_add(elapsed) {
+                return Err(OidcError::Exchange("the lease has expired".to_owned()));
+            }
             let first_use = issuer.check_grant(&grant, &binding)?;
             let request = TokenRequest {
                 grant: &grant,

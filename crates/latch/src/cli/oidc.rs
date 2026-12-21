@@ -232,7 +232,8 @@ fn trust(args: &[String]) -> CliResult {
     );
     eprintln!(
         "then: aws iam create-role --role-name {} --path {} --assume-role-policy-document file://trust.json",
-        role.name, role.path
+        sh_quote(&role.name),
+        sh_quote(&role.path)
     );
     Ok(())
 }
