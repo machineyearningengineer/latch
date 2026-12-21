@@ -59,11 +59,6 @@ Stage 5  I2 (after I1 passes, N, D2)   F1 (after B2, D2, S3)
 Stage 6  Live checks
 ```
 
-Relay's CI fails intermittently on `main` and on #38 in the #15
-device-approval fixture ("Fixture evaluation failed", run 49781529394 on
-`main`; 50649366675 on #38), and the latest #38 run (50654306785) passed.
-#38 changes only docs, so merging it is safe; lane J fixes the cause.
-
 ## Lane register
 
 | Lane | Repo | Starts after | Owns | Delivers | Engineering done |
