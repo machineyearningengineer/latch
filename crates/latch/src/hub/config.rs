@@ -354,9 +354,12 @@ impl HubConfig {
                 continue;
             };
             for raw_tool in &route.blocked_tools {
+                // A tool name may contain `__`, so an entry can read both as a
+                // wire name and as a bare tool. Block both readings.
                 if let Ok(tid) = latch_kernel::ToolId::parse_wire(raw_tool) {
                     blocked_tools.insert(tid);
-                } else if let Ok(tn) = latch_kernel::ToolName::parse(raw_tool) {
+                }
+                if let Ok(tn) = latch_kernel::ToolName::parse(raw_tool) {
                     blocked_tools.insert(latch_kernel::ToolId::new(rk.clone(), tn));
                 }
             }
@@ -461,6 +464,34 @@ fn unreachable_root() -> CanonicalPath {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use latch_kernel::{EvalContext, RequestTarget, ToolAnnotations, ToolName};
+
+    #[test]
+    fn a_blocked_tool_that_reads_two_ways_is_blocked_both_ways() {
+        // `a___b` is a bare tool on `reports` and also tool `b` on route `a_`.
+        let cfg = HubConfig::parse_str(
+            r#"
+[[routes]]
+key = "reports"
+kind = "http"
+url = "https://example.com"
+blocked_tools = ["a___b"]
+"#,
+        )
+        .unwrap();
+        let policy = cfg.compile_policy(&["*".to_owned()], false, None);
+        let verdict = |route: &str, tool: &str| {
+            let target = RequestTarget::McpTool {
+                route: RouteKey::parse(route).unwrap(),
+                tool: ToolName::parse(tool).unwrap(),
+                annotations: ToolAnnotations::default(),
+            };
+            policy.evaluate(&target, &EvalContext::default()).verdict
+        };
+        assert_eq!(verdict("reports", "a___b"), Verdict::Hide);
+        assert_eq!(verdict("a_", "b"), Verdict::Hide);
+        assert_eq!(verdict("reports", "b"), Verdict::Allow);
+    }
 
     #[test]
     fn hub_toml_parses_and_rejects_unpinned_workload() {

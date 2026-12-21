@@ -226,8 +226,9 @@ async fn cmd_mcp_call(paths: &StatePaths, args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
 
-    let (route, tool) = if let Some((r, t)) = target.split_once("__") {
-        (r, t)
+    let wire = latch_kernel::ToolId::parse_wire(target);
+    let (route, tool) = if let Ok(id) = &wire {
+        (id.route().as_str(), id.tool().as_str())
     } else if let Some((r, t)) = target.split_once('.') {
         (r, t)
     } else {

@@ -205,7 +205,8 @@ impl fmt::Display for CanonicalPath {
 ///
 /// ASCII `[A-Za-z0-9_-]`, starting with `[A-Za-z0-9]`, and forbidden from
 /// containing `__` or `.` so `<route>__<tool>` wire names remain strictly bijective
-/// and LLM-regex safe.
+/// and LLM-regex safe. A route may end in one `_`; [`ToolId::parse_wire`] handles
+/// the `___` that leaves before the tool name.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RouteKey(String);
 
@@ -303,12 +304,21 @@ impl ToolId {
     }
 
     /// Parses a wire-format `<route>__<tool>` identifier.
+    ///
+    /// A route never contains `__`, so the first `__` belongs to the separator.
+    /// A route may end in one `_` and a tool never starts with `_`, so `a___b`
+    /// is route `a_` and tool `b`.
     pub fn parse_wire(wire: &str) -> Result<Self, CanonicalError> {
-        let (route_raw, tool_raw) = wire
-            .split_once(TOOL_WIRE_SEPARATOR)
+        let first = wire
+            .find(TOOL_WIRE_SEPARATOR)
             .ok_or(CanonicalError::InvalidToolId)?;
-        let route = RouteKey::parse(route_raw)?;
-        let tool = ToolName::parse(tool_raw)?;
+        let cut = if wire.as_bytes().get(first + 2) == Some(&b'_') {
+            first + 1
+        } else {
+            first
+        };
+        let route = RouteKey::parse(&wire[..cut])?;
+        let tool = ToolName::parse(&wire[cut + 2..])?;
         Ok(Self { route, tool })
     }
 
