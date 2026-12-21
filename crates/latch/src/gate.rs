@@ -121,6 +121,8 @@ pub struct GateBroker {
     db_path: PathBuf,
     notify: Arc<Notify>,
     requesters: Arc<Mutex<Requesters>>,
+    /// When this broker started. It checked who decided only the gates decided since.
+    started_at_ms: i64,
 }
 
 /// Processes that asked the daemon for gated access. A gated agent runs beneath them.
@@ -147,7 +149,27 @@ impl GateBroker {
             db_path,
             notify: Arc::new(Notify::new()),
             requesters: Arc::default(),
+            started_at_ms: now_unix_ms(),
         }
+    }
+
+    /// Whether a task may wait on its gate for `(lease_id, request_digest)` again: the gate must
+    /// exist for this very request, and be pending or approved since this broker started. A gate
+    /// approved earlier was decided where no one checked who approved it (a stopped daemon, an
+    /// older one after a downgrade), and a task never takes a gate opened for another request.
+    pub(crate) fn may_resume(
+        &self,
+        lease_id: [u8; 16],
+        request_digest: [u8; 32],
+    ) -> Result<bool, GateError> {
+        let row = Store::open(&self.db_path)?.get_gate_by_lease_digest(lease_id, request_digest)?;
+        Ok(row.is_some_and(|gate| {
+            gate.status == GateStatus::Pending as i64
+                || (gate.status == GateStatus::Approved as i64
+                    && gate
+                        .decided_at_ms
+                        .is_some_and(|at| at >= self.started_at_ms))
+        }))
     }
 
     /// Records the process that minted a lease, so its agent cannot approve its own gates.

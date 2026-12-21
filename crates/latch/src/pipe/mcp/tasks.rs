@@ -103,7 +103,8 @@ impl McpRouter {
     /// A task whose gate was approved before this daemon started fails: no daemon may have
     /// checked who approved it (an older daemon after a downgrade does not stop a task's agent
     /// approving its own gate). Any other fails. A task never runs twice. Each unknown outcome
-    /// is audited before the task settles, so a second interruption cannot lose the audit.
+    /// is audited before the task settles, so a second interruption or a failed audit cannot
+    /// lose it, and retention deletes only settled tasks, however long the daemon was stopped.
     pub fn resume_tasks(self: &Arc<Self>) -> Result<(), McpError> {
         let store = Store::open(&self.paths.db_file)?;
         let now = now_unix_ms();
@@ -137,15 +138,17 @@ impl McpRouter {
 
     /// Audits a recovered task that may have run as an unknown outcome, unless the stopped
     /// daemon audited its dispatch first.
+    /// An error leaves the task unsettled, so the next start audits it again.
     fn audit_recovered_unknown(&self, store: &Store, task: &TaskRow) -> Result<(), McpError> {
         if !store.has_lease_event(task.id, latch_kernel::Verdict::Allow as i64)? {
-            self.record_audit(
+            self.audit_event(
+                store,
                 task.id,
                 &task.route,
                 latch_kernel::Verdict::Allow as i64,
                 super::call::OUTCOME_UNKNOWN_STATUS,
                 std::time::Instant::now(),
-            );
+            )?;
         }
         Ok(())
     }
@@ -368,6 +371,61 @@ mod claim_tests {
                 .count();
             assert_eq!(unknown, 1);
         }
+
+        router.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A claimed task whose audit fails stays claimed for the next start, and retention never
+    /// deletes it unaudited, however long the daemon was stopped.
+    #[tokio::test]
+    async fn an_unaudited_claim_outlives_a_failed_audit_and_retention() {
+        let root = std::env::temp_dir().join(uuid::Uuid::now_v7().to_string());
+        let paths = StatePaths::from_root(root.clone(), None);
+        paths.ensure_dirs().unwrap();
+        let router = McpRouter::new(paths.clone(), MasterKey::generate().unwrap()).unwrap();
+        let old = now_unix_ms() - 2 * TASK_TTL_MS;
+        let id = *uuid::Uuid::now_v7().as_bytes();
+        let store = Store::open_at_daemon_start(&paths.db_file).unwrap();
+        store
+            .insert_task(&TaskRow {
+                id,
+                route: "demo".into(),
+                tool: "send".into(),
+                arguments: "{}".into(),
+                acp_session: None,
+                lease_expires_at_ms: old + 60_000,
+                status: "working".into(),
+                outcome: None,
+                created_at_ms: old,
+                updated_at_ms: old,
+                agent_pid: None,
+                legacy: false,
+                selection: None,
+            })
+            .unwrap();
+        assert!(router.claim_task(id).unwrap());
+
+        let db = rusqlite::Connection::open(&paths.db_file).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER no_events BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'full'); END;",
+        )
+        .unwrap();
+        assert!(router.resume_tasks().is_err(), "a failed audit is an error");
+        let kept = store.get_task(id).unwrap().expect("the task was deleted");
+        assert_eq!(kept.status, "working", "the task settled unaudited");
+
+        db.execute_batch("DROP TRIGGER no_events;").unwrap();
+        router.resume_tasks().unwrap();
+        let settled = store.get_task(id).unwrap().unwrap();
+        assert_eq!(settled.status, "completed");
+        let unknown = store
+            .list_recent_events(50)
+            .unwrap()
+            .iter()
+            .filter(|e| e.lease_id == id && e.status == 504)
+            .count();
+        assert_eq!(unknown, 1);
 
         router.shutdown().await;
         let _ = std::fs::remove_dir_all(root);

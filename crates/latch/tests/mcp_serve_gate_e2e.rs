@@ -260,6 +260,27 @@ fn mcp_serve_2026_07_28_tasks_wait_for_the_operator_across_a_daemon_restart() {
     serve.close();
 }
 
+/// A request id too long to leave its reply room under the reply bound is refused before
+/// anything runs, so no reply, an unknown outcome included, is ever cut for size.
+#[test]
+fn a_call_under_a_long_id_never_runs() {
+    use std::io::Write;
+    let env = Env::new();
+    env.up_with_gated_tool();
+    let mut serve = Serve::spawn(&env, "");
+    let long = "i".repeat(32_600);
+    let call = serde_json::json!({"jsonrpc": "2.0", "id": long, "method": "tools/call",
+        "params": {"name": "mock__write_thing", "arguments": {"x": 1}}});
+    writeln!(serve.stdin, "{call}").unwrap();
+    let reply = serve.rx.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert_eq!(reply["id"], serde_json::Value::Null, "{reply}");
+    assert_eq!(reply["error"]["code"], -32600, "{reply}");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(env.pending_gates().is_empty(), "the call opened a gate");
+    assert_eq!(env.upstream_count(), 0);
+    serve.close();
+}
+
 #[test]
 fn skills_round_trip_only_visible_entrypoints() {
     use serde_json::json;

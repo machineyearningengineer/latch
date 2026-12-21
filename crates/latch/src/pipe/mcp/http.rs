@@ -497,11 +497,14 @@ impl HttpMcpClient {
         }
 
         let msg = extract_jsonrpc_response(&content_type, &body, id).map_err(McpError::Protocol)?;
-        if let Some(err) = msg.get("error").filter(|e| e.is_object()) {
-            let emsg = err
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("upstream JSON-RPC error");
+        let error = match super::reply_error(&msg) {
+            super::ReplyError::None => None,
+            super::ReplyError::Error(emsg) => Some(emsg),
+            super::ReplyError::Malformed => {
+                return Err(McpError::Protocol("malformed JSON-RPC error".to_owned()));
+            }
+        };
+        if let Some(emsg) = error {
             let lower = emsg.to_ascii_lowercase();
             if session_id.is_some() && lower.contains("session") && names_dead_session(&lower) {
                 return Err(McpError::SessionExpired);
@@ -526,13 +529,16 @@ fn answer_to_call(
         .ok()
         .filter(|msg| msg.get("id").and_then(Value::as_u64) == Some(id));
     if let Some(msg) = answer {
-        // `"error": null` is no error: the call then stands on its result.
-        if let Some(err) = msg.get("error").filter(|e| e.is_object()) {
-            let emsg = err
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("upstream JSON-RPC error");
-            return Err(McpError::Upstream(emsg.to_owned()));
+        // `"error": null` is no error: the call then stands on its result. An error that is no
+        // JSON-RPC error answers nothing: the call may have run.
+        match super::reply_error(&msg) {
+            super::ReplyError::Error(emsg) => return Err(McpError::Upstream(emsg.to_owned())),
+            super::ReplyError::Malformed => {
+                return Err(McpError::OutcomeUnknown(format!(
+                    "HTTP {status} with a malformed error"
+                )));
+            }
+            super::ReplyError::None => {}
         }
         return match msg.get("result").filter(|r| r.is_object()) {
             Some(result) if status.is_success() => Ok(result.clone()),
@@ -563,7 +569,9 @@ fn answer_to_call(
             McpError::OutcomeUnknown(format!("HTTP {status} without this call's answer"))
         });
     }
-    if status.is_server_error() {
+    // Only a client error refuses the request. A server error, or a redirect (an upstream may
+    // act on a POST, then answer `303 See Other`), leaves the call possibly run.
+    if !status.is_client_error() {
         return Err(McpError::OutcomeUnknown(format!("HTTP {status}")));
     }
     Err(McpError::Upstream(format!("HTTP {status}: {body}")))

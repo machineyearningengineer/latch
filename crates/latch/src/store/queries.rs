@@ -166,7 +166,9 @@ pub const LIST_WORKING_TASKS: &str = "SELECT id, route, tool, arguments, acp_ses
 /// Settles a working task once; a cancelled or settled task keeps its outcome.
 pub const FINISH_TASK: &str = "UPDATE mcp_tasks SET status = ?2, outcome = ?3, updated_at_ms = ?4 WHERE id = ?1 AND status IN ('open', 'working')";
 
-pub const DELETE_TASKS_BEFORE: &str = "DELETE FROM mcp_tasks WHERE created_at_ms < ?1";
+/// Retention: settled tasks only. An unsettled one may still owe its unknown outcome's audit.
+pub const DELETE_TASKS_BEFORE: &str =
+    "DELETE FROM mcp_tasks WHERE created_at_ms < ?1 AND status NOT IN ('open', 'working')";
 
 /// Claims a working task for its one dispatch. The stored outcome is what the task reports if the
 /// daemon stops before the reply; a claimed task never dispatches again.

@@ -284,6 +284,11 @@ impl Serve {
             Err(reply) => (None, Some(reply)),
         };
         let tasks = era.as_ref().is_some_and(|era| era.tasks);
+        // Every reply echoes the id. A long one could push a call's reply, an unknown outcome
+        // included, past the reply bound, so nothing is sent under it.
+        if serde_json::to_string(&id).map_or(true, |text| text.len() > MAX_ID_BYTES) {
+            early = Some(rpc_error(&Value::Null, -32600, "Request id too long."));
+        }
 
         // One catalog per connection: fetched once, renewed by `tools/list`. A call uses the
         // catalog as it stood when the call began.
@@ -737,6 +742,9 @@ enum EvalFailed {
     Unknown(String),
     Error(String),
 }
+
+/// Longest request id, as JSON, a request may carry.
+const MAX_ID_BYTES: usize = 256;
 
 fn rpc_error(id: &Value, code: i32, message: &str) -> Value {
     json!({
