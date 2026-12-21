@@ -4,15 +4,27 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde_json::Value;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::task::JoinHandle;
 
-/// In-flight requests by JSON id, each marked once the client cancels it.
-type Ids = Arc<Mutex<HashMap<String, bool>>>;
+/// In-flight requests by JSON id.
+type Ids = Arc<Mutex<HashMap<String, Entry>>>;
+
+#[derive(Default, Clone, Copy)]
+struct Entry {
+    /// The client gave up on it: its reply is dropped.
+    cancelled: bool,
+    /// Its reply is being written: the client may reuse the id as soon as it reads it.
+    writing: bool,
+}
 
 /// The requests one client has in flight, up to a fixed number.
 pub(super) struct Admission {
     ids: Ids,
     slots: Arc<Semaphore>,
+    /// Woken whenever a ticket drops.
+    freed: Arc<Notify>,
 }
 
 /// Why a request was turned away before it ran.
@@ -22,6 +34,9 @@ pub(super) enum Refusal {
     Duplicate,
     /// Every slot is taken.
     Full,
+    /// The reply under this id is being written. The id is free once it is, so the caller
+    /// waits for [`Admission::freed`] and asks again.
+    Writing,
 }
 
 impl Admission {
@@ -29,6 +44,21 @@ impl Admission {
         Self {
             ids: Arc::default(),
             slots: Arc::new(Semaphore::new(max_in_flight)),
+            freed: Arc::default(),
+        }
+    }
+
+    /// As [`Admission::admit`], but a repeat of an id whose reply is being written waits for
+    /// that write to finish: the client may reuse an id as soon as it reads the reply.
+    pub(super) async fn admit_after_write(&self, id: &Value) -> Result<Ticket, Refusal> {
+        loop {
+            let freed = Arc::clone(&self.freed);
+            // Taken before asking, so a ticket dropped in between still wakes it.
+            let woken = freed.notified();
+            match self.admit(id) {
+                Err(Refusal::Writing) => woken.await,
+                other => return other,
+            }
         }
     }
 
@@ -37,15 +67,20 @@ impl Admission {
     pub(super) fn admit(&self, id: &Value) -> Result<Ticket, Refusal> {
         let key = request_key(id);
         let mut ids = lock(&self.ids);
-        if ids.contains_key(&key) {
-            return Err(Refusal::Duplicate);
+        if let Some(entry) = ids.get(&key) {
+            return Err(if entry.writing {
+                Refusal::Writing
+            } else {
+                Refusal::Duplicate
+            });
         }
         let slot = Arc::clone(&self.slots)
             .try_acquire_owned()
             .map_err(|_| Refusal::Full)?;
-        ids.insert(key.clone(), false);
+        ids.insert(key.clone(), Entry::default());
         Ok(Ticket {
             ids: Arc::clone(&self.ids),
+            freed: Arc::clone(&self.freed),
             key,
             _slot: slot,
         })
@@ -59,8 +94,8 @@ impl Admission {
         if request_id.is_null() {
             return;
         }
-        if let Some(cancelled) = lock(&self.ids).get_mut(&request_key(request_id)) {
-            *cancelled = true;
+        if let Some(entry) = lock(&self.ids).get_mut(&request_key(request_id)) {
+            entry.cancelled = true;
         }
     }
 }
@@ -69,29 +104,83 @@ impl Admission {
 /// when the reply is discarded, or if its handler panics.
 pub(super) struct Ticket {
     ids: Ids,
+    freed: Arc<Notify>,
     key: String,
     _slot: OwnedSemaphorePermit,
 }
 
 impl Ticket {
     pub(super) fn cancelled(&self) -> bool {
-        lock(&self.ids).get(&self.key).copied().unwrap_or(false)
+        lock(&self.ids).get(&self.key).is_some_and(|e| e.cancelled)
+    }
+
+    /// Marks the reply as being written, unless the client cancelled it first.
+    fn start_writing(&self) -> bool {
+        let mut ids = lock(&self.ids);
+        match ids.get_mut(&self.key) {
+            Some(entry) if !entry.cancelled => {
+                entry.writing = true;
+                true
+            }
+            _ => false,
+        }
     }
 }
 
 impl Drop for Ticket {
     fn drop(&mut self) {
         lock(&self.ids).remove(&self.key);
+        self.freed.notify_waiters();
     }
 }
 
-fn lock(ids: &Ids) -> MutexGuard<'_, HashMap<String, bool>> {
+fn lock(ids: &Ids) -> MutexGuard<'_, HashMap<String, Entry>> {
     ids.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// JSON-RPC ids are strings or numbers; `1` and `"1"` are different requests.
 fn request_key(id: &Value) -> String {
     id.to_string()
+}
+
+/// Writes replies as they come. The ticket a reply carries is dropped only once the reply is
+/// written, so a repeat under its id never runs while the reply is unwritten, and a cancel
+/// finds it until then. While it is written, a repeat waits ([`Refusal::Writing`]). Ends when
+/// stdout fails.
+pub(super) fn spawn_writer(mut out_rx: mpsc::Receiver<(Value, Option<Ticket>)>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut stdout = tokio::io::stdout();
+        while let Some((reply, ticket)) = out_rx.recv().await {
+            if ticket.as_ref().is_some_and(|t| !t.start_writing()) {
+                continue;
+            }
+            let Ok(mut encoded) = serde_json::to_string(&reply) else {
+                continue;
+            };
+            encoded.push('\n');
+            if stdout.write_all(encoded.as_bytes()).await.is_err() || stdout.flush().await.is_err()
+            {
+                return;
+            }
+            drop(ticket);
+        }
+    })
+}
+
+/// Lines from stdin, read on a plain thread: a read still blocked when `serve` stops must not keep
+/// the process alive, as one on tokio's blocking pool would.
+pub(super) fn stdin_lines() -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::channel(1);
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            if tx.blocking_send(line).is_err() {
+                break;
+            }
+        }
+    });
+    rx
 }
 
 #[cfg(test)]
@@ -122,6 +211,31 @@ mod tests {
         drop(ticket);
         let again = admission.admit(&json!(7)).unwrap();
         assert!(!again.cancelled(), "a reused id starts uncancelled");
+    }
+
+    /// A repeat of an id whose reply is being written waits for the write, then runs: the
+    /// client may reuse an id as soon as it reads the reply.
+    #[tokio::test]
+    async fn a_repeat_waits_while_its_reply_is_written() {
+        let admission = Admission::new(2);
+        let ticket = admission.admit(&json!(5)).unwrap();
+        assert!(ticket.start_writing());
+        assert_eq!(admission.admit(&json!(5)).err(), Some(Refusal::Writing));
+        let five = json!(5);
+        let repeat = admission.admit_after_write(&five);
+        let writer = async move {
+            tokio::task::yield_now().await;
+            drop(ticket);
+        };
+        let (repeat, ()) = tokio::join!(repeat, writer);
+        assert!(repeat.is_ok());
+
+        let cancelled = admission.admit(&json!(6)).unwrap();
+        admission.cancel(&json!(6));
+        assert!(
+            !cancelled.start_writing(),
+            "a cancelled reply is never written"
+        );
     }
 
     #[test]

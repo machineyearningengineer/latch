@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use latch_kernel::{RouteKey, RouteScope, ToolId, brand};
 use serde_json::{Value, json};
-use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
@@ -105,7 +104,8 @@ pub(crate) async fn serve(
     let serve = Arc::new(Serve {
         paths,
         read_only,
-        catalog: tokio::sync::Mutex::default(),
+        published: std::sync::Mutex::default(),
+        refresh: tokio::sync::Mutex::default(),
         local_router,
         local_ext,
         compact,
@@ -116,42 +116,27 @@ pub(crate) async fn serve(
         lease_scope,
     });
     // Replies leave in the order they finish. Each carries its ticket, so its id stays taken
-    // while the reply is queued. The id is freed just before the reply is written: the client
-    // cannot have seen it yet, and may reuse the id as soon as it does. A reply whose request
-    // was cancelled while it waited is dropped.
-    let (out_tx, mut out_rx) = mpsc::channel::<(Value, Option<Ticket>)>(MAX_IN_FLIGHT);
-    let mut writer = tokio::spawn(async move {
-        let mut stdout = tokio::io::stdout();
-        while let Some((reply, ticket)) = out_rx.recv().await {
-            if ticket.as_ref().is_some_and(Ticket::cancelled) {
-                continue;
-            }
-            drop(ticket);
-            let Ok(mut encoded) = serde_json::to_string(&reply) else {
-                continue;
-            };
-            encoded.push('\n');
-            if stdout.write_all(encoded.as_bytes()).await.is_err() || stdout.flush().await.is_err()
-            {
-                return;
-            }
-        }
-    });
+    // until the reply is written: a repeated request under it is refused, and a cancel still
+    // finds it. A reply whose request was cancelled while it waited is dropped.
+    let (out_tx, out_rx) = mpsc::channel::<(Value, Option<Ticket>)>(MAX_IN_FLIGHT);
+    let mut writer = admission::spawn_writer(out_rx);
 
     let admission = Admission::new(MAX_IN_FLIGHT);
     let mut handlers = JoinSet::new();
-    let mut stdin = stdin_lines();
+    let mut stdin = admission::stdin_lines();
     let mut legacy_session = false;
     let mut writer_done = false;
 
     loop {
+        // Nobody can read a reply once stdout fails: take on no more work. Checked first, so a
+        // line already waiting never wins over a failed writer.
         let line = tokio::select! {
-            line = stdin.recv() => line,
-            // Nobody can read a reply once stdout fails: take on no more work.
+            biased;
             _ = &mut writer => {
                 writer_done = true;
                 break;
             }
+            line = stdin.recv() => line,
         };
         let Some(line) = line else {
             break;
@@ -181,28 +166,42 @@ pub(crate) async fn serve(
         // included, past the reply bound, so nothing runs under it.
         if serde_json::to_string(&id).map_or(true, |text| text.len() > MAX_ID_BYTES) {
             let refusal = rpc_error(&Value::Null, -32600, "Request id too long.");
-            let _ = out_tx.send((refusal, None)).await;
+            if out_tx.send((refusal, None)).await.is_err() {
+                break;
+            }
             continue;
         }
-        let ticket = match admission.admit(&id) {
+        let ticket = match admission.admit_after_write(&id).await {
             Ok(ticket) => ticket,
             Err(refusal) => {
                 let (code, message) = match refusal {
-                    Refusal::Duplicate => (-32600, "request id already in flight"),
                     Refusal::Full => (-32000, "too many requests in flight; retry later"),
+                    _ => (-32600, "request id already in flight"),
                 };
-                let _ = out_tx.send((rpc_error(&id, code, message), None)).await;
+                if out_tx
+                    .send((rpc_error(&id, code, message), None))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
                 continue;
             }
         };
         // Negotiation depends on the order of admitted messages, so it stays in this loop.
+        // The writer may have failed while this line was read.
+        if writer.is_finished() {
+            writer_done = true;
+            break;
+        }
         let negotiated = modern::negotiate(&id, &method, &params, legacy_session);
         legacy_session |= method == "initialize";
+        let shown = serve.published();
 
         let serve = Arc::clone(&serve);
         let out = out_tx.clone();
         handlers.spawn(async move {
-            let reply = serve.answer(&id, &method, &params, negotiated).await;
+            let reply = serve.answer(&id, &method, &params, negotiated, shown).await;
             if !ticket.cancelled() {
                 let _ = out.send((reply, Some(ticket))).await;
             }
@@ -222,22 +221,6 @@ pub(crate) async fn serve(
     Ok(())
 }
 
-/// Lines from stdin, read on a plain thread: a read still blocked when `serve` stops must not keep
-/// the process alive, as one on tokio's blocking pool would.
-fn stdin_lines() -> mpsc::Receiver<String> {
-    let (tx, rx) = mpsc::channel(1);
-    std::thread::spawn(move || {
-        use std::io::BufRead;
-        for line in std::io::stdin().lock().lines() {
-            let Ok(line) = line else { break };
-            if tx.blocking_send(line).is_err() {
-                break;
-            }
-        }
-    });
-    rx
-}
-
 /// Most requests one client may have in flight; past it, a request is refused at once so the
 /// loop keeps reading cancellations.
 const MAX_IN_FLIGHT: usize = 64;
@@ -246,8 +229,11 @@ const MAX_IN_FLIGHT: usize = 64;
 struct Serve {
     paths: StatePaths,
     read_only: bool,
-    /// The tools this client was shown, which a call is checked against.
-    catalog: tokio::sync::Mutex<Option<Arc<Catalog>>>,
+    /// The tools this client was last shown. A request takes it when admitted, so a call is
+    /// checked against the catalog as it stood when the call arrived.
+    published: std::sync::Mutex<Option<Arc<Catalog>>>,
+    /// Serializes fetching the catalog; reading `published` never waits on it.
+    refresh: tokio::sync::Mutex<()>,
     local_router: Option<Arc<McpRouter>>,
     local_ext: McpExtensions,
     compact: bool,
@@ -259,12 +245,21 @@ struct Serve {
 }
 
 impl Serve {
+    fn published(&self) -> Option<Arc<Catalog>> {
+        self.published
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// `admitted` is the catalog published when the request was admitted.
     async fn answer(
         &self,
         id: &Value,
         method: &str,
         params: &Value,
         negotiated: Result<Option<modern::Modern>, Value>,
+        admitted: Option<Arc<Catalog>>,
     ) -> Value {
         let paths = &self.paths;
         let local_router = &self.local_router;
@@ -293,8 +288,8 @@ impl Serve {
         let tasks = era.as_ref().is_some_and(|era| era.tasks);
 
         // One catalog per connection: fetched once, renewed by `tools/list`. A call uses the
-        // catalog as it stood when the call began.
-        let mut view = self.catalog.lock().await.clone();
+        // catalog as it stood when the call was admitted, whatever a later `tools/list` renews.
+        let mut view = admitted;
         if compact
             && method == "tools/call"
             && view.is_none()
@@ -310,25 +305,30 @@ impl Serve {
             )
             && (view.is_none() || method == "tools/list")
         {
-            let mut held = self.catalog.lock().await;
+            let _refreshing = self.refresh.lock().await;
             // Another request may have fetched it while this one waited.
-            if held.is_none() || method == "tools/list" {
-                match fetch_all_visible_tools(
+            view = self.published();
+            if view.is_none() || method == "tools/list" {
+                let fetched = fetch_all_visible_tools(
                     paths,
                     local_router.as_ref(),
                     allowed_set.as_ref(),
                     repo_blocked,
                 )
                 .await
-                {
-                    Ok(tools) => *held = Some(Arc::new(Catalog::new(tools, compact, read_only))),
+                .map(|tools| Arc::new(Catalog::new(tools, compact, read_only)));
+                view = match fetched {
+                    Ok(catalog) => Some(catalog),
                     Err(e) => {
-                        *held = None;
                         early = Some(rpc_error(&id, -32000, &e));
+                        None
                     }
-                }
+                };
+                *self
+                    .published
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = view.clone();
             }
-            view = held.clone();
         }
         let empty = Catalog::default();
         let view: &Catalog = view.as_deref().unwrap_or(&empty);
