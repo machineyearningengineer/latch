@@ -330,6 +330,11 @@ pub fn build_http_policy(
             .split_once(' ')
             .ok_or_else(|| format!("gate spec must be '<METHOD> <path>', got '{spec}'"))?;
         let method = HttpMethod::parse(m_raw).map_err(|e| e.to_string())?;
+        // Policy compares escapes as written, so a gate on `/b/%61dmin` would
+        // not gate `/b/admin`. Gates name paths in plain characters.
+        if p_raw.contains('%') {
+            return Err(format!("gate path must not contain '%', got '{spec}'"));
+        }
         let path_prefix = CanonicalPath::parse(p_raw.trim()).map_err(|e| e.to_string())?;
         rules.push(PolicyRule {
             matcher: RuleMatcher::Http {
@@ -343,9 +348,12 @@ pub fn build_http_policy(
 
     let mut blocked_set = BTreeSet::new();
     for entry in blocked_tools {
+        // A tool name may contain `__`, so an entry can read both as a wire name
+        // and as a bare tool. Block both readings.
         if let Ok(tid) = ToolId::parse_wire(entry) {
             blocked_set.insert(tid);
-        } else if let Ok(tool_name) = ToolName::parse(entry) {
+        }
+        if let Ok(tool_name) = ToolName::parse(entry) {
             for r in routes {
                 blocked_set.insert(ToolId::new(r.clone(), tool_name.clone()));
             }
@@ -408,6 +416,7 @@ async fn start_ephemeral_proxy(
         gate_wait_timeout: None,
     })?;
     let (tx, rx) = watch::channel(false);
+    state.follow_store_revocations(rx.clone());
     let (addr, handle) = bind_http_proxy(SocketAddr::from(([127, 0, 0, 1], 0)), state, rx).await?;
     let lease_str = uuid::Uuid::from_bytes(minted.lease_id).to_string();
     Ok((
@@ -416,4 +425,45 @@ async fn start_ephemeral_proxy(
         addr.to_string(),
         Some((tx, handle)),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn a_gate_path_with_escapes_is_refused() {
+        // Policy compares escapes as written: this gate would miss `/b/admin`.
+        let gate = |p: &str| {
+            let routes = [RouteKey::parse("s3").unwrap()];
+            build_http_policy(
+                &routes,
+                &[format!("DELETE {p}")],
+                &[],
+                &BTreeSet::new(),
+                None,
+                true,
+            )
+        };
+        assert!(gate("/b/admin").is_ok());
+        assert!(gate("/b/%61dmin").is_err());
+    }
+
+    #[test]
+    fn a_blocked_tool_that_reads_two_ways_is_blocked_both_ways() {
+        let routes = [RouteKey::parse("reports").unwrap()];
+        let blocked = ["a___b".to_owned()];
+        let policy =
+            build_http_policy(&routes, &[], &blocked, &BTreeSet::new(), None, true).unwrap();
+        for (route, tool) in [("reports", "a___b"), ("a_", "b")] {
+            let target = latch_kernel::RequestTarget::McpTool {
+                route: RouteKey::parse(route).unwrap(),
+                tool: ToolName::parse(tool).unwrap(),
+                annotations: latch_kernel::ToolAnnotations::default(),
+            };
+            let got = policy.evaluate(&target, &latch_kernel::EvalContext::default());
+            assert_eq!(got.verdict, Verdict::Hide, "{route} {tool}");
+        }
+    }
 }

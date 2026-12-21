@@ -354,18 +354,40 @@ impl Exchanger {
         let master = master.clone();
         let grant = grant.to_owned();
         let audience = token_audience(target);
+        let binding = grant_binding(target);
         let lease_id = lease.rendered_id();
         tokio::task::spawn_blocking(move || {
-            let issuer = Issuer::load(&state_dir)?.ok_or(OidcError::NotInitialized)?;
+            // Check, sign and reserve under one lock: a retire or a second
+            // route racing for a new name sees either all of it or none.
+            let lock = Issuer::lock(&state_dir)?;
+            let mut issuer = lock.load()?.ok_or(OidcError::NotInitialized)?;
+            let first_use = issuer.check_grant(&grant, &binding)?;
             let request = TokenRequest {
                 grant: &grant,
                 audience: &audience,
                 lease_id: &lease_id,
             };
-            issuer.mint(&master, &request, now_ms / 1_000)
+            let token = issuer.mint(&master, &request, now_ms / 1_000)?;
+            if first_use {
+                // Reserve the name only once a token was signed; if that
+                // fails the token is dropped unused.
+                issuer.bind_grant(&grant, &binding, now_ms / 1_000)?;
+                lock.save(&issuer)?;
+            }
+            Ok(token)
         })
         .await
         .map_err(|_| OidcError::Key("token signing stopped".to_owned()))?
+    }
+}
+
+/// What a grant name is tied to on first use: the AWS role it assumes, or
+/// the GCP workload identity provider.
+fn grant_binding(target: &Target<'_>) -> String {
+    match (target.provider, target.role_arn) {
+        (Provider::Aws, Some(role)) => format!("aws:{role}"),
+        (Provider::Aws, None) => "aws:".to_owned(),
+        (Provider::Gcp, _) => format!("gcp:{}", target.audience),
     }
 }
 

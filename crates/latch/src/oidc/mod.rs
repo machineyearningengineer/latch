@@ -10,20 +10,31 @@ mod exchange;
 mod issuer;
 mod key;
 #[cfg(test)]
+pub(crate) mod mock_s3;
+#[cfg(test)]
 pub(crate) mod mock_sts;
+mod route;
+mod sigv4;
 mod store;
 mod sts_xml;
+mod trust;
 
 pub use exchange::{
     AWS_SESSION_SECS, AwsCredentials, Credentials, Exchanger, LeaseContext, Provider, Subject,
     Target, sts_endpoint, validate_region,
 };
 pub use issuer::{
-    CLOCK_SKEW_SECS, Issuer, KeyState, MAX_NAME_LEN, TOKEN_TTL_SECS, TokenRequest,
-    validate_issuer_url, validate_name,
+    CLOCK_SKEW_SECS, GrantRecord, Issuer, KeyState, MAX_NAME_LEN, TOKEN_TTL_SECS, TokenRequest,
+    validate_audience, validate_issuer_url, validate_name,
 };
 pub use key::{IssuerKey, KeyBackend, SIGNATURE_LEN};
+pub use route::{AuthHeader, OidcRoute, OidcUpstreamConfig, lease_context, sign_aws};
+pub use sigv4::{
+    Destination, HeldErrorBody, SignedRequest, UnsignedRequest, keep_s3_response_header, prepare,
+    s3_error_body, validate_destination,
+};
 pub use store::IssuerLock;
+pub use trust::{REVOKE_POLICY_NAME, RoleArn, aws_revoke_sessions_policy, aws_trust_policy};
 
 use thiserror::Error;
 
