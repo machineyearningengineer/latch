@@ -1,4 +1,4 @@
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::panic)]
 //! Real-binary checks that `latch mcp serve` answers requests concurrently, with and without the
 //! daemon: a call that is still running never holds up the next answer, a cancelled request gets
 //! no reply, and an id still in flight cannot be reused.
@@ -274,4 +274,48 @@ fn serve_drops_a_cancelled_reply_without_the_daemon() {
 #[test]
 fn serve_drops_a_cancelled_reply_through_the_daemon() {
     a_cancelled_request_gets_no_reply_and_its_id_stays_taken(true);
+}
+
+/// Once nobody can read its replies, `serve` stops taking requests and exits, though the client
+/// still holds stdin open.
+fn serve_stops_when_stdout_fails(daemon: bool) {
+    let env = Env::new(daemon);
+    let mut child = env
+        .cmd()
+        .args(["mcp", "serve"])
+        .current_dir(&env.tmp)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    drop(child.stdout.take());
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc": "2.0", "id": 1, "method": "ping"})
+    )
+    .unwrap();
+    let start = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > Duration::from_secs(20) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("serve kept reading after stdout failed");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(stdin);
+    assert_eq!(env.call_count(), 0);
+}
+
+#[test]
+fn serve_stops_when_stdout_fails_without_the_daemon() {
+    serve_stops_when_stdout_fails(false);
+}
+
+#[test]
+fn serve_stops_when_stdout_fails_through_the_daemon() {
+    serve_stops_when_stdout_fails(true);
 }

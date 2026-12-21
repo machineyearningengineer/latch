@@ -1,13 +1,13 @@
 //! Aggregated stdio MCP server (`latch mcp serve [--compact] [--servers a,b,c]`).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use latch_kernel::{RouteKey, RouteScope, ToolId, brand};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 use crate::config::{StatePaths, UserConfig};
@@ -23,8 +23,11 @@ use crate::pipe::mcp::{McpError, McpRouter};
 use crate::store::Store;
 use crate::trust::{RepoManifest, compose_narrowing_scopes, verify_repo_if_present};
 
+mod admission;
 mod modern;
 mod skills;
+
+use admission::{Admission, Refusal, Ticket};
 
 /// Serves an aggregated MCP JSON-RPC 2.0 server over stdio.
 ///
@@ -98,28 +101,41 @@ pub async fn run_mcp_stdio_server(
         repo_blocked_vec,
         lease_scope,
     });
-    let (out_tx, mut out_rx) = mpsc::channel::<Value>(MAX_IN_FLIGHT);
-    let writer = tokio::spawn(async move {
+    // Replies leave in the order they finish. Each carries its ticket, so its id stays taken
+    // until the reply is written or discarded.
+    let (out_tx, mut out_rx) = mpsc::channel::<(Value, Option<Ticket>)>(MAX_IN_FLIGHT);
+    let mut writer = tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
-        while let Some(reply) = out_rx.recv().await {
+        while let Some((reply, _ticket)) = out_rx.recv().await {
             let Ok(mut encoded) = serde_json::to_string(&reply) else {
                 continue;
             };
             encoded.push('\n');
-            if stdout.write_all(encoded.as_bytes()).await.is_err() {
-                break;
+            if stdout.write_all(encoded.as_bytes()).await.is_err() || stdout.flush().await.is_err()
+            {
+                return;
             }
-            let _ = stdout.flush().await;
         }
     });
 
-    let in_flight: InFlight = Arc::default();
-    let permits = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
+    let admission = Admission::new(MAX_IN_FLIGHT);
     let mut handlers = JoinSet::new();
-    let mut stdin = BufReader::new(tokio::io::stdin()).lines();
+    let mut stdin = stdin_lines();
     let mut legacy_session = false;
+    let mut writer_done = false;
 
-    while let Ok(Some(line)) = stdin.next_line().await {
+    loop {
+        let line = tokio::select! {
+            line = stdin.recv() => line,
+            // Nobody can read a reply once stdout fails: take on no more work.
+            _ = &mut writer => {
+                writer_done = true;
+                break;
+            }
+        };
+        let Some(line) = line else {
+            break;
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -137,85 +153,67 @@ pub async fn run_mcp_stdio_server(
         // A notification gets no reply. Only `notifications/cancelled` changes anything.
         let Some(id) = msg.get("id").cloned() else {
             if method == "notifications/cancelled" {
-                cancel(&in_flight, &params["requestId"]);
+                admission.cancel(&params["requestId"]);
             }
             continue;
         };
-        // Negotiation depends on message order, so it stays in this loop.
+        let ticket = match admission.admit(&id) {
+            Ok(ticket) => ticket,
+            Err(refusal) => {
+                let (code, message) = match refusal {
+                    Refusal::Duplicate => (-32600, "request id already in flight"),
+                    Refusal::Full => (-32000, "too many requests in flight; retry later"),
+                };
+                let _ = out_tx.send((rpc_error(&id, code, message), None)).await;
+                continue;
+            }
+        };
+        // Negotiation depends on the order of admitted messages, so it stays in this loop.
         let negotiated = modern::negotiate(&id, &method, &params, legacy_session);
         legacy_session |= method == "initialize";
 
-        let key = request_key(&id);
-        let Ok(permit) = Arc::clone(&permits).acquire_owned().await else {
-            break;
-        };
-        if !admit(&in_flight, &key) {
-            let _ = out_tx
-                .send(rpc_error(&id, -32600, "request id already in flight"))
-                .await;
-            continue;
-        }
         let serve = Arc::clone(&serve);
         let out = out_tx.clone();
-        let done = Arc::clone(&in_flight);
         handlers.spawn(async move {
             let reply = serve.answer(&id, &method, &params, negotiated).await;
-            let cancelled = lock(&done).remove(&key).unwrap_or(false);
-            if !cancelled {
-                let _ = out.send(reply).await;
+            if !ticket.cancelled() {
+                let _ = out.send((reply, Some(ticket))).await;
             }
-            drop(permit);
         });
         while handlers.try_join_next().is_some() {}
     }
 
-    // The client closed stdin. Answer what it already asked, then stop.
+    // The client closed stdin, or stdout failed. Finish what was already asked, then stop.
     while handlers.join_next().await.is_some() {}
     drop(out_tx);
-    let _ = writer.await;
+    if !writer_done {
+        let _ = writer.await;
+    }
     if let Some(router) = &serve.local_router {
         router.shutdown().await;
     }
     Ok(())
 }
 
-/// Most requests one client may have in flight; the next waits for a slot.
+/// Lines from stdin, read on a plain thread: a read still blocked when `serve` stops must not keep
+/// the process alive, as one on tokio's blocking pool would.
+fn stdin_lines() -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::channel(1);
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            if tx.blocking_send(line).is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+/// Most requests one client may have in flight; past it, a request is refused at once so the
+/// loop keeps reading cancellations.
 const MAX_IN_FLIGHT: usize = 64;
-
-/// In-flight requests by JSON id, each marked once the client cancels it.
-type InFlight = Arc<std::sync::Mutex<HashMap<String, bool>>>;
-
-fn lock(map: &InFlight) -> std::sync::MutexGuard<'_, HashMap<String, bool>> {
-    map.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// Marks `key` in flight; false when a request with that id is still running.
-fn admit(in_flight: &InFlight, key: &str) -> bool {
-    let mut map = lock(in_flight);
-    if map.contains_key(key) {
-        return false;
-    }
-    map.insert(key.to_owned(), false);
-    true
-}
-
-/// JSON-RPC ids are strings or numbers; `1` and `"1"` are different requests.
-fn request_key(id: &Value) -> String {
-    id.to_string()
-}
-
-/// The client gave up on a request: it gets no reply. The work itself runs on, because a call may
-/// already have reached the upstream and dropping it halfway could leave a stdio server reading a
-/// torn request. Its id stays taken until it finishes, so a reused id never gets the old answer.
-fn cancel(in_flight: &InFlight, request_id: &Value) {
-    if request_id.is_null() {
-        return;
-    }
-    if let Some(cancelled) = lock(in_flight).get_mut(&request_key(request_id)) {
-        *cancelled = true;
-    }
-}
 
 /// One client's view: its routes, its blocked tools, and where calls run.
 struct Serve {
