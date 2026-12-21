@@ -76,13 +76,16 @@ impl McpRouter {
     }
 
     /// Restarts the waiter of each working task whose gate can still be decided or used.
-    /// A task with no such gate (its call may have run) fails; it never runs twice.
+    /// A claimed task (its call may have run) reports an unknown outcome; one with no live gate
+    /// fails. A task never runs twice.
     pub fn resume_tasks(self: &Arc<Self>) -> Result<(), McpError> {
         let store = Store::open(&self.paths.db_file)?;
         let now = now_unix_ms();
         store.delete_tasks_before(now - TASK_TTL_MS)?;
         for task in store.list_working_tasks()? {
-            if store.lease_has_live_gate(task.id, now)? {
+            if let Some(unknown) = &task.outcome {
+                store.finish_task(task.id, "completed", Some(unknown), now)?;
+            } else if store.lease_has_live_gate(task.id, now)? {
                 if let Some(pid) = task.agent_pid {
                     self.gates.note_task_agent(pid);
                 }
@@ -113,6 +116,24 @@ impl McpRouter {
             self.gates.notify_update();
         }
         self.get_task(task_id)
+    }
+
+    /// Claims a task for its one dispatch. False if it was settled, cancelled or already run.
+    pub(crate) fn claim_task(&self, id: [u8; 16]) -> Result<bool, McpError> {
+        let mut unknown = serde_json::to_value(McpCallResult::outcome_unknown(
+            "the daemon stopped before the reply",
+        ))
+        .unwrap_or_default();
+        unknown["resultType"] = "complete".into();
+        let claimed = Store::open(&self.paths.db_file)?.claim_task(
+            id,
+            &unknown.to_string(),
+            now_unix_ms(),
+        )?;
+        if claimed {
+            self.gates.notify_update();
+        }
+        Ok(claimed)
     }
 
     fn spawn_task(self: &Arc<Self>, task: TaskRow) {
@@ -210,5 +231,59 @@ mod tests {
         assert_eq!(iso8601(0), "1970-01-01T00:00:00.000Z");
         assert_eq!(iso8601(951_782_400_000), "2000-02-29T00:00:00.000Z");
         assert_eq!(iso8601(1_797_465_599_999), "2026-12-16T23:59:59.999Z");
+    }
+}
+
+#[cfg(test)]
+mod claim_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use crate::config::StatePaths;
+    use crate::custody::crypto::MasterKey;
+
+    /// A task claimed for dispatch never dispatches again, and a restart reports it unknown.
+    #[tokio::test]
+    async fn claimed_task_runs_once_and_resumes_as_unknown() {
+        let root = std::env::temp_dir().join(uuid::Uuid::now_v7().to_string());
+        let paths = StatePaths::from_root(root.clone(), None);
+        paths.ensure_dirs().unwrap();
+        let router = McpRouter::new(paths.clone(), MasterKey::generate().unwrap()).unwrap();
+        let now = now_unix_ms();
+        let id = *uuid::Uuid::now_v7().as_bytes();
+        let task = TaskRow {
+            id,
+            route: "demo".into(),
+            tool: "send".into(),
+            arguments: "{}".into(),
+            acp_session: None,
+            lease_expires_at_ms: now + 60_000,
+            status: "working".into(),
+            outcome: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+            agent_pid: None,
+        };
+        Store::open_at_daemon_start(&paths.db_file)
+            .unwrap()
+            .insert_task(&task)
+            .unwrap();
+
+        assert!(router.claim_task(id).unwrap());
+        assert!(
+            !router.claim_task(id).unwrap(),
+            "a second dispatch is refused"
+        );
+        let task_id = uuid::Uuid::from_bytes(id).to_string();
+        assert_eq!(router.get_task(&task_id).unwrap()["status"], "working");
+
+        // The daemon stopped after the dispatch, before the reply.
+        router.resume_tasks().unwrap();
+        let got = router.get_task(&task_id).unwrap();
+        assert_eq!(got["status"], "completed", "{got}");
+        assert!(McpCallResult::is_outcome_unknown(&got["result"]), "{got}");
+        assert!(!router.claim_task(id).unwrap());
+
+        router.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
     }
 }

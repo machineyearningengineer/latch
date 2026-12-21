@@ -242,6 +242,9 @@ pub enum DataResponse {
     },
 }
 
+/// `DataResponse::Error` code for a call that may have run with its reply lost.
+pub const OUTCOME_UNKNOWN_CODE: &str = "outcome_unknown";
+
 /// Sends a control-plane request to `ctl_sock`, hard-refusing if `LATCH_LEASE` is set.
 pub async fn send_ctl(ctl_sock: &Path, req: &CtlRequest) -> Result<CtlResponse, IpcError> {
     ensure_not_inside_lease().map_err(|e| IpcError::LeaseRefused(e.to_string()))?;
@@ -294,7 +297,9 @@ async fn send_json_line<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
             "daemon closed the connection".to_owned(),
         ));
     }
-    Ok(serde_json::from_str(resp_line.trim())?)
+    // A cut-short or unreadable reply came after the request was sent.
+    serde_json::from_str(resp_line.trim())
+        .map_err(|e| IpcError::ReplyLost(format!("unreadable daemon reply: {e}")))
 }
 
 #[cfg(test)]
@@ -325,5 +330,33 @@ mod tests {
         assert!(err.after_send());
         assert!(daemon.await.unwrap().contains("\"ping\""));
         assert!(!IpcError::DaemonUnavailable.after_send());
+    }
+
+    /// A reply cut off mid-line is lost too, not a plain decode error.
+    #[tokio::test]
+    async fn truncated_reply_is_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("data.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            reader
+                .get_mut()
+                .write_all(br#"{"status":"call_result","result":{"con"#)
+                .await
+                .unwrap();
+        });
+        let call = DataRequest::CallTool {
+            route: "demo".into(),
+            tool: "write".into(),
+            arguments: serde_json::json!({}),
+            acp_session: None,
+        };
+        let err = send_data(&sock, &call).await.unwrap_err();
+        assert!(matches!(err, IpcError::ReplyLost(_)), "{err}");
+        assert!(err.after_send());
     }
 }

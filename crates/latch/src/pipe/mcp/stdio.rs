@@ -407,8 +407,9 @@ impl StdioMcpPool {
             res?
         };
 
+        // The server answered, so it may have acted: an unusable answer is still not resent.
         serde_json::from_value(raw)
-            .map_err(|e| McpError::Protocol(format!("invalid tools/call result: {e}")))
+            .map_err(|e| McpError::OutcomeUnknown(format!("unusable tools/call result: {e}")))
     }
 
     /// Returns recent stderr lines captured from `route_key`.

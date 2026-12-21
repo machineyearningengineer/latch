@@ -111,14 +111,30 @@ impl Store {
     pub(crate) fn cancel_task(&self, id: [u8; 16], now_ms: i64) -> Result<bool, StoreError> {
         let tx = self.conn.unchecked_transaction()?;
         let expired = tx.execute(queries::EXPIRE_LEASE_GATES, params![id.as_slice(), now_ms])?;
-        let cancelled = expired > 0
-            && tx.execute(
-                queries::FINISH_TASK,
-                params![id.as_slice(), "cancelled", Option::<&str>::None, now_ms],
-            )? == 1;
+        let cancelled =
+            expired > 0 && tx.execute(queries::CANCEL_TASK, params![id.as_slice(), now_ms])? == 1;
         if cancelled {
             tx.commit()?;
         }
         Ok(cancelled)
+    }
+
+    /// Claims a working task for its one dispatch and ends any gate of it still pending, in one
+    /// transaction. `unknown_outcome` is what the task reports if the daemon stops before the
+    /// reply. Returns false if the task was settled, cancelled or already claimed.
+    pub(crate) fn claim_task(
+        &self,
+        id: [u8; 16],
+        unknown_outcome: &str,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let claimed =
+            tx.execute(queries::CLAIM_TASK, params![id.as_slice(), unknown_outcome])? == 1;
+        if claimed {
+            tx.execute(queries::EXPIRE_LEASE_GATES, params![id.as_slice(), now_ms])?;
+            tx.commit()?;
+        }
+        Ok(claimed)
     }
 }

@@ -65,6 +65,10 @@ impl McpRouter {
         on_gate: OnGate,
     ) -> Result<Option<McpCallResult>, McpError> {
         let start = Instant::now();
+        let resumed_task = match &on_gate {
+            OnGate::Resume(t) => Some(t.id),
+            OnGate::Wait | OnGate::Open(_) => None,
+        };
         let route_key =
             RouteKey::parse(route).map_err(|e| McpError::Config(format!("invalid route: {e}")))?;
         let tool_name =
@@ -232,6 +236,14 @@ impl McpRouter {
             self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start);
             return Err(McpError::Config(
                 "route revoked or reloaded during request".into(),
+            ));
+        }
+        // A task dispatches once, even if a restart finds it again with its gate still live.
+        if let Some(id) = resumed_task
+            && !self.claim_task(id)?
+        {
+            return Err(McpError::Upstream(
+                "task already settled or dispatched".into(),
             ));
         }
         let result = self.dispatch_authorized(hop, &route_cfg, arguments).await;

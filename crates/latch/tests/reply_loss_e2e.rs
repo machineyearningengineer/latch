@@ -10,6 +10,7 @@ use latch::config::{RouteConfig, StatePaths, UserConfig};
 use latch::custody::crypto::MasterKey;
 use latch::pipe::mcp::protocol::McpCallResult;
 use latch::pipe::mcp::{McpError, McpRouter};
+use latch::store::Store;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -189,8 +190,12 @@ enum OnCall {
     Drop,
     /// Answer 504 from a gateway.
     GatewayTimeout,
-    /// Answer with a JSON-RPC error that mentions an expired session.
-    SessionError,
+    /// Answer this call with a JSON-RPC error that mentions an expired session, under a status.
+    SessionError(&'static str),
+    /// Answer success under another request's id.
+    WrongId,
+    /// Answer this call with `result: null`.
+    NullResult,
 }
 
 /// An MCP HTTP server that pins a session on `initialize` and counts each `tools/call`.
@@ -234,12 +239,24 @@ async fn spawn_http(on_call: OnCall, calls: Arc<AtomicUsize>) -> SocketAddr {
                             OnCall::GatewayTimeout => {
                                 respond(&mut stream, "504 Gateway Timeout", "", "").await;
                             }
-                            OnCall::SessionError => {
+                            OnCall::SessionError(status) => {
                                 let body = json!({"jsonrpc": "2.0", "id": id, "error": {
                                     "code": -32000,
                                     "message": "Browser session expired"
                                 }})
                                 .to_string();
+                                respond(&mut stream, status, "", &body).await;
+                            }
+                            OnCall::WrongId => {
+                                let body = json!({"jsonrpc": "2.0", "id": 999_999, "result": {
+                                    "content": [{"type": "text", "text": "someone else's"}]
+                                }})
+                                .to_string();
+                                respond(&mut stream, "200 OK", "", &body).await;
+                            }
+                            OnCall::NullResult => {
+                                let body =
+                                    json!({"jsonrpc": "2.0", "id": id, "result": null}).to_string();
                                 respond(&mut stream, "200 OK", "", &body).await;
                             }
                         }
@@ -252,38 +269,287 @@ async fn spawn_http(on_call: OnCall, calls: Arc<AtomicUsize>) -> SocketAddr {
     addr
 }
 
-async fn http_call(on_call: OnCall) -> (Result<McpCallResult, McpError>, usize) {
+/// A credential in the route URL, which no error may repeat.
+const URL_SECRET: &str = "s3cr3t-query-token";
+
+struct HttpRun {
+    res: Result<McpCallResult, McpError>,
+    calls: usize,
+    /// Audit status of the call.
+    status: Option<i64>,
+    /// The upstream session still pinned after the call.
+    pinned: Option<String>,
+}
+
+async fn http_call(on_call: OnCall) -> HttpRun {
     let calls = Arc::new(AtomicUsize::new(0));
     let addr = spawn_http(on_call, Arc::clone(&calls)).await;
     let home = Home::new("reply-loss-http");
     let mut cfg = route("http", "keep-alive");
-    cfg.url = Some(format!("http://{addr}/mcp"));
+    cfg.url = Some(format!("http://{addr}/mcp?token={URL_SECRET}"));
     home.save_route(cfg);
     let res = home.router().call_tool("demo", "send", json!({})).await;
-    (res, calls.load(Ordering::SeqCst))
+    let store = Store::open(&home.paths.db_file).unwrap();
+    let status = store
+        .list_recent_events(10)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.route == "demo")
+        .map(|e| e.status);
+    let pinned = store
+        .get_upstream_session("demo", "default")
+        .unwrap()
+        .map(|row| row.session_id);
+    if let Ok(r) = &res {
+        assert!(
+            !serde_json::to_string(r).unwrap().contains(URL_SECRET),
+            "the route URL leaked into {r:?}"
+        );
+    }
+    if let Err(e) = &res {
+        assert!(
+            !e.to_string().contains(URL_SECRET),
+            "the route URL leaked into {e}"
+        );
+    }
+    HttpRun {
+        res,
+        calls: calls.load(Ordering::SeqCst),
+        status,
+        pinned,
+    }
+}
+
+async fn assert_http_unknown(on_call: OnCall) {
+    let run = http_call(on_call).await;
+    assert_unknown(&run.res.unwrap());
+    assert_eq!(run.calls, 1, "the call must never be sent twice");
+    assert_eq!(run.status, Some(504), "audit records the unknown outcome");
 }
 
 #[tokio::test]
 async fn http_reply_loss_is_unknown_and_never_resent() {
-    let (res, calls) = http_call(OnCall::Drop).await;
-    assert_unknown(&res.unwrap());
-    assert_eq!(calls, 1, "the call must never be sent twice");
+    assert_http_unknown(OnCall::Drop).await;
 }
 
 #[tokio::test]
 async fn http_gateway_timeout_is_unknown_and_never_resent() {
-    let (res, calls) = http_call(OnCall::GatewayTimeout).await;
-    assert_unknown(&res.unwrap());
-    assert_eq!(calls, 1, "the call must never be sent twice");
+    assert_http_unknown(OnCall::GatewayTimeout).await;
 }
 
-/// The server answered, so the call may have run: a session error in the reply is not resent.
+/// A reply to some other request says nothing about this call.
+#[tokio::test]
+async fn http_reply_with_another_id_is_unknown() {
+    assert_http_unknown(OnCall::WrongId).await;
+}
+
+#[tokio::test]
+async fn http_null_result_is_unknown() {
+    assert_http_unknown(OnCall::NullResult).await;
+}
+
+/// The server answered this call, so it may have run: a session error in its answer is reported
+/// and never resent, whatever the HTTP status, and the session stays pinned.
 #[tokio::test]
 async fn http_session_error_after_call_is_reported_not_resent() {
-    let (res, calls) = http_call(OnCall::SessionError).await;
-    assert!(
-        matches!(&res, Err(McpError::Upstream(m)) if m.contains("session expired")),
-        "{res:?}"
+    for status in [
+        "200 OK",
+        "400 Bad Request",
+        "404 Not Found",
+        "401 Unauthorized",
+    ] {
+        let run = http_call(OnCall::SessionError(status)).await;
+        assert!(
+            matches!(&run.res, Err(McpError::Upstream(m)) if m.contains("session expired")),
+            "{status}: {:?}",
+            run.res
+        );
+        assert_eq!(run.calls, 1, "{status}: the call must never be sent twice");
+        assert_eq!(run.pinned.as_deref(), Some("s1"), "{status}");
+    }
+}
+
+/// Answers each `tools/call` with `result: null`.
+const NULL_RESULT: &str = r#"import json, sys
+for raw in sys.stdin:
+    if not raw.strip():
+        continue
+    msg = json.loads(raw)
+    mid, m = msg.get("id"), msg.get("method")
+    if m == "initialize":
+        res = {"protocolVersion": "2025-11-25", "capabilities": {}, "serverInfo": {"name": "mock", "version": "1"}}
+    elif m == "tools/list":
+        res = {"tools": [{"name": "send", "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": True}}]}
+    elif m == "tools/call":
+        with open(sys.argv[1], "a") as log:
+            log.write("call\n")
+        res = None
+    else:
+        continue
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": res}) + "\n")
+    sys.stdout.flush()
+"#;
+
+#[tokio::test]
+async fn stdio_null_result_is_unknown_and_never_resent() {
+    let home = Home::new("reply-loss-null");
+    let script = home.root.join("null_result.py");
+    let log = home.root.join("calls.log");
+    std::fs::write(&script, NULL_RESULT).unwrap();
+    let mut cfg = route("stdio", "keep-alive");
+    cfg.command = Some("python3".to_owned());
+    cfg.args = vec![
+        script.to_string_lossy().into_owned(),
+        log.to_string_lossy().into_owned(),
+    ];
+    home.save_route(cfg);
+    let router = home.router();
+    assert_unknown(&router.call_tool("demo", "send", json!({})).await.unwrap());
+    assert_eq!(calls(&log), 1, "the call must never be sent twice");
+    router.shutdown().await;
+}
+
+/// A daemon that answers `ping`, then reads each other request and closes without a reply.
+mod lost_daemon {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::path::PathBuf;
+    use std::process::{Command, Output, Stdio};
+    use std::sync::{Arc, Mutex};
+
+    use latch_kernel::brand;
+    use serde_json::{Value, json};
+
+    pub struct Daemon {
+        pub dir: PathBuf,
+        state: PathBuf,
+        /// The `op` of each request that was not a ping.
+        pub ops: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Daemon {
+        pub fn start() -> Self {
+            // Unix socket paths are short on macOS, so this lives under /tmp.
+            let short = &uuid::Uuid::now_v7().simple().to_string()[20..];
+            let dir = PathBuf::from(format!("/tmp/lr-{short}"));
+            let state = dir.join("s");
+            std::fs::create_dir_all(&state).unwrap();
+            let listener = UnixListener::bind(state.join(brand::DATA_SOCKET)).unwrap();
+            let ops = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::clone(&ops);
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { return };
+                    let mut line = String::new();
+                    if BufReader::new(&stream).read_line(&mut line).is_err() {
+                        continue;
+                    }
+                    let req: Value = serde_json::from_str(&line).unwrap_or_default();
+                    let op = req["op"].as_str().unwrap_or_default().to_owned();
+                    if op == "ping" {
+                        let pong = json!({"status": "pong", "pid": 1}).to_string() + "\n";
+                        let _ = stream.write_all(pong.as_bytes());
+                    } else {
+                        seen.lock().unwrap().push(op);
+                    }
+                }
+            });
+            Self { dir, state, ops }
+        }
+
+        pub fn cmd(&self) -> Command {
+            let upper = brand::APP_NAME.to_ascii_uppercase();
+            let mut c = Command::new(env!("CARGO_BIN_EXE_latch"));
+            c.env(format!("{upper}_HOME"), &self.state)
+                .env(format!("{upper}_MASTER_KEY_FILE"), self.dir.join("k"))
+                .env_remove(brand::LEASE_ENV)
+                .env_remove("ACP_SESSION_TAG")
+                .current_dir(&self.dir);
+            c
+        }
+
+        /// Runs `mcp serve`, sends `initialize` and one `tools/call`, and returns the call's reply.
+        pub fn serve(&self, extra: &[&str], call: Value) -> Value {
+            let mut child = self
+                .cmd()
+                .args(["mcp", "serve"])
+                .args(extra)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2025-06-18", "capabilities": {},
+                "clientInfo": {"name": "t", "version": "1"}
+            }});
+            let call = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": call});
+            writeln!(stdin, "{init}\n{call}").unwrap();
+            drop(stdin);
+            let out = child.wait_with_output().unwrap();
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .find(|m| m["id"] == 2)
+                .expect("a reply to the call")
+        }
+
+        pub fn run(&self, args: &[&str]) -> Output {
+            self.cmd().args(args).output().unwrap()
+        }
+
+        pub fn ops(&self) -> Vec<String> {
+            self.ops.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+fn assert_unknown_reply(reply: &Value) {
+    let result = &reply["result"];
+    assert_eq!(result["isError"], true, "{reply}");
+    assert_eq!(result["structuredContent"]["outcome"], "unknown", "{reply}");
+}
+
+#[test]
+fn serve_reports_unknown_when_the_daemon_loses_a_call() {
+    let daemon = lost_daemon::Daemon::start();
+    let reply = daemon.serve(&[], json!({"name": "demo__send", "arguments": {}}));
+    assert_unknown_reply(&reply);
+    assert_eq!(daemon.ops(), ["call_tool"], "sent once, never resent");
+}
+
+#[test]
+fn compact_eval_reports_unknown_when_the_daemon_loses_it() {
+    let daemon = lost_daemon::Daemon::start();
+    let script = "return latch.call('demo__send', {})";
+    let reply = daemon.serve(
+        &["--compact"],
+        json!({"name": "eval", "arguments": {"script": script}}),
     );
-    assert_eq!(calls, 1, "the call must never be sent twice");
+    assert_unknown_reply(&reply);
+    assert_eq!(daemon.ops(), ["eval_luau"], "sent once, never resent");
+}
+
+#[test]
+fn cli_call_reports_unknown_when_the_daemon_loses_it() {
+    let daemon = lost_daemon::Daemon::start();
+    let out = daemon.run(&["mcp", "call", "demo.send", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "an unknown outcome is an error result"
+    );
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        result["structuredContent"]["outcome"], "unknown",
+        "{result}"
+    );
+    assert_eq!(daemon.ops(), ["call_tool"], "sent once, never resent");
 }

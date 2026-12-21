@@ -77,9 +77,28 @@ impl McpCallResult {
         Self {
             content: json!([{ "type": "text", "text": OUTCOME_UNKNOWN_TEXT }]),
             is_error: true,
-            structured_content: Some(json!({ "outcome": "unknown", "reason": reason })),
+            structured_content: Some(json!({ "outcome": "unknown", "reason": bounded(reason) })),
         }
     }
+
+    /// Whether `value` is the wire form of [`Self::outcome_unknown`].
+    #[must_use]
+    pub fn is_outcome_unknown(value: &Value) -> bool {
+        value["isError"] == true
+            && value["structuredContent"]["outcome"] == "unknown"
+            && value["content"][0]["text"] == OUTCOME_UNKNOWN_TEXT
+    }
+}
+
+/// Longest reason an unknown outcome carries.
+const MAX_REASON_BYTES: usize = 200;
+
+fn bounded(reason: &str) -> &str {
+    let mut end = reason.len().min(MAX_REASON_BYTES);
+    while !reason.is_char_boundary(end) {
+        end -= 1;
+    }
+    &reason[..end]
 }
 
 /// JSON-RPC 2.0 outbound request.

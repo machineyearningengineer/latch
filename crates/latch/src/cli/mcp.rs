@@ -329,6 +329,13 @@ async fn call_tool_via_daemon_or_local(
             reply = call => reply,
             () = announce_new_gate(paths, route) => unreachable!("announce_new_gate never returns"),
         };
+        let reply = match reply {
+            // The daemon may have run the call: report that as the result, never as a failure.
+            Err(e) if e.after_send() => {
+                return Ok(McpCallResult::outcome_unknown(&e.to_string()));
+            }
+            other => other,
+        };
         return match reply.map_err(|e| (1u8, e.to_string()))? {
             DataResponse::CallResult { result } => Ok(result),
             DataResponse::Error { code, message } => {

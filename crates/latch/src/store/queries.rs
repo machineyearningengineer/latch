@@ -165,6 +165,14 @@ pub const FINISH_TASK: &str = "UPDATE mcp_tasks SET status = ?2, outcome = ?3, u
 
 pub const DELETE_TASKS_BEFORE: &str = "DELETE FROM mcp_tasks WHERE created_at_ms < ?1";
 
+/// Claims a working task for its one dispatch. The stored outcome is what the task reports if the
+/// daemon stops before the reply; a claimed task never dispatches again.
+pub const CLAIM_TASK: &str =
+    "UPDATE mcp_tasks SET outcome = ?2 WHERE id = ?1 AND status = 'working' AND outcome IS NULL";
+
+/// Cancels a working task that has not been dispatched.
+pub const CANCEL_TASK: &str = "UPDATE mcp_tasks SET status = 'cancelled', updated_at_ms = ?2 WHERE id = ?1 AND status = 'working' AND outcome IS NULL";
+
 // --- Repo Trust, Sessions, Hubs & Pending OAuth ---
 pub const SELECT_REPO_TRUST: &str =
     "SELECT manifest_hash, trusted_at_ms FROM repo_trust WHERE repo_path = ?1";
@@ -614,6 +622,16 @@ pub const REGISTERED_QUERIES: &[RegisteredQuery] = &[
     RegisteredQuery {
         name: "DELETE_TASKS_BEFORE",
         sql: DELETE_TASKS_BEFORE,
+        explainable: true,
+    },
+    RegisteredQuery {
+        name: "CLAIM_TASK",
+        sql: CLAIM_TASK,
+        explainable: true,
+    },
+    RegisteredQuery {
+        name: "CANCEL_TASK",
+        sql: CANCEL_TASK,
         explainable: true,
     },
 ];

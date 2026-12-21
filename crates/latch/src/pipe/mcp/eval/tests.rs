@@ -477,3 +477,58 @@ async fn repeated_values_are_bounded_before_host_conversion() {
         assert!(err.to_string().contains("1 MiB"), "{err}");
     }
 }
+
+/// The first call's reply is lost; every call is counted.
+struct LosesFirstReply(AtomicUsize);
+
+impl EvalHost for LosesFirstReply {
+    fn call_tool(
+        &self,
+        _wire_tool: String,
+        _arguments: Value,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
+        Box::pin(async move {
+            let n = self.0.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                serde_json::to_value(McpCallResult::outcome_unknown("connection reset"))
+                    .map_err(|e| e.to_string())
+            } else {
+                Ok(json!({ "content": [] }))
+            }
+        })
+    }
+
+    fn search_tools(
+        &self,
+        _query: String,
+        _route: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
+        Box::pin(async { Ok(json!([])) })
+    }
+}
+
+/// A script cannot swallow an unknown outcome: no later call runs and the caller is told.
+#[tokio::test]
+async fn unknown_outcome_stops_the_script_and_reaches_the_caller() {
+    for script in [
+        r#"pcall(latch.parallel, {{ tool = "demo__a" }, { tool = "demo__b" }}, { concurrency = 1 })
+           return "finished""#,
+        r#"pcall(latch.call, "demo__a", {})
+           pcall(latch.call, "demo__b", {})
+           return "finished""#,
+    ] {
+        let host = Arc::new(LosesFirstReply(AtomicUsize::new(0)));
+        let res = EvalPool::new()
+            .run_script(script, host.clone(), DEFAULT_WALL_CLOCK_TIMEOUT)
+            .await;
+        assert!(
+            matches!(&res, Err(EvalError::OutcomeUnknown(r)) if r == "connection reset"),
+            "{res:?}"
+        );
+        assert_eq!(
+            host.0.load(Ordering::SeqCst),
+            1,
+            "no call runs after an unknown"
+        );
+    }
+}

@@ -20,6 +20,8 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::sync::Semaphore;
 
+use super::protocol::McpCallResult;
+
 /// Hard memory limit per Luau VM (`4 MB`).
 pub const MAX_VM_MEMORY_BYTES: usize = 4 * 1024 * 1024;
 
@@ -157,7 +159,13 @@ pub enum EvalError {
     TimedOut,
     #[error("eval execution failed: {0}")]
     Runtime(String),
+    /// A sub-call may have acted and its reply was lost. The script ran no call after it.
+    #[error("outcome unknown: {0}")]
+    OutcomeUnknown(String),
 }
+
+/// Set on a VM once a sub-call's outcome is unknown; no later call in it is dispatched.
+struct UnknownOutcome(String);
 
 /// Host bridge invoked by Luau `latch.call(...)` and `latch.search(...)`.
 ///
@@ -287,11 +295,16 @@ impl EvalPool {
             let local = tokio::task::LocalSet::new();
             rt_handle.block_on(local.run_until(TIMER.scope(tx.clone(), async move {
                 let lua = build_sandboxed_vm(host, tx.subscribe())?;
-                tokio::select! {
+                let res = tokio::select! {
                     biased;
                     _ = &mut cancelled => Err(EvalError::TimedOut),
                     res = evaluate(&lua, &script_owned) => res,
+                };
+                // Whatever the script did after, the caller must learn the call may have run.
+                if let Some(unknown) = lua.app_data_ref::<UnknownOutcome>() {
+                    return Err(EvalError::OutcomeUnknown(unknown.0.clone()));
                 }
+                res
             })))
         });
 
@@ -424,6 +437,11 @@ fn build_sandboxed_vm(
                             "recursive meta-tool call '{wire_tool}' is forbidden inside eval"
                         )));
                     }
+                    if lua.app_data_ref::<UnknownOutcome>().is_some() {
+                        return Err(mlua::Error::RuntimeError(
+                            "an earlier call's outcome is unknown; no further calls run".into(),
+                        ));
+                    }
                     counter.charge()?;
                     let _running = WaitGuard::enter(false);
                     let args_json = match maybe_args {
@@ -434,6 +452,15 @@ fn build_sandboxed_vm(
                         .call_tool(wire_tool, args_json)
                         .await
                         .map_err(mlua::Error::RuntimeError)?;
+                    if McpCallResult::is_outcome_unknown(&res) {
+                        let reason = res["structuredContent"]["reason"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned();
+                        let message = format!("outcome unknown: {reason}");
+                        lua.set_app_data(UnknownOutcome(reason));
+                        return Err(mlua::Error::RuntimeError(message));
+                    }
                     counter.encode(&lua, res)
                 }
             },

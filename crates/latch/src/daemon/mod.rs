@@ -23,8 +23,8 @@ use crate::custody::CustodyError;
 use crate::custody::crypto::load_or_create_master_key;
 use crate::custody::oauth::now_unix_ms;
 use crate::daemon::ipc::{
-    CtlRequest, CtlResponse, DataRequest, DataResponse, PendingGateSummary, TopEventRow,
-    TopSnapshot,
+    CtlRequest, CtlResponse, DataRequest, DataResponse, OUTCOME_UNKNOWN_CODE, PendingGateSummary,
+    TopEventRow, TopSnapshot,
 };
 use crate::gate::{format_gate_id, parse_gate_id};
 use crate::pipe::http_proxy::{HttpProxyState, MintLeaseRequest, bind_http_proxy};
@@ -704,6 +704,7 @@ fn map_mcp_err(err: McpError) -> DataResponse {
         McpError::UnknownRoute(_) => "unknown_route",
         McpError::UnknownTask(_) => "unknown_task",
         McpError::Authorize(_) => "denied",
+        McpError::OutcomeUnknown(_) => OUTCOME_UNKNOWN_CODE,
         _ => "error",
     };
     DataResponse::Error {
