@@ -34,6 +34,8 @@ where either side may restart. It is P6 in latch's `docs/SEAM.md`.
 | `refusedResolved` | A refused receipt leaves nothing counting against the cap. |
 | `heldFinished` | A hold waits for a person, or a person reconciles it, only once the relay host has finished the operation. |
 | `noDispatchAfterHeld` | Nothing enters `dispatching` or reaches the browser while its hold waits for a person or after a person reconciled it. |
+| `oneInFlight` | At most one command is outstanding at the driver, across takeover and handback (P4). |
+| `noApprovalAfterRevoke` | Latch sends no approval, not even a no, after the lease is revoked: the revoke closed the gate. |
 | `settledOnlyEvidence` | Only adapter evidence, for a dispatched operation, settles a hold. |
 | `withinCap` | Holds never exceed the cap. |
 | `receiptTruth` | Latch records the outcome the relay host logged, never another. |
@@ -57,7 +59,7 @@ node spec/p6/mutants.mjs
 
 CI (`.github/workflows/p6.yml`) runs all of them.
 
-- **Scenarios.** `quint test` runs 29 scripted runs. They cover:
+- **Scenarios.** `quint test` runs 35 scripted runs. They cover:
   - revoke during a payment, and takeover during a pending gate;
   - a late ack, and a late intent after a refused receipt;
   - a resent intent after a revoke;
@@ -68,7 +70,11 @@ CI (`.github/workflows/p6.yml`) runs all of them.
   - dispatch one tick past the timeout, and a heartbeat delivered late;
   - a missed revoke entry, an overlapping sync page and paged revocation
     sync;
-  - an approval that overtakes its gate decision.
+  - an approval that overtakes its gate decision;
+  - handback and a second dispatch while a command is at the driver;
+  - a gate closed by a revoke;
+  - reaching each bounded window's state exactly, from `init` with the
+    random runs' fault budget.
 - **Observations.** Random traces are only useful if they reach the states
   SAFETY talks about. Each observation names such a state:
   - a spend dispatched;
@@ -88,12 +94,16 @@ CI (`.github/workflows/p6.yml`) runs all of them.
 - **Mutants.** `mutants.mjs` removes one guard or rule at a time: the fix
   for each review finding, the freshness and sync guards on dispatch, the
   approval wait and the release on a refused receipt. It fails unless the
-  checks catch every one. It reads Quint's structured `--out` results. Only
-  a scenario's own assertion failing, or a `violation` status, counts as a
-  catch. A typecheck failure, a runtime error or any other tool failure
-  fails the script. All 13 are caught by a scenario. The two mutants of
-  the re-review's findings are also caught by their bounded window on its
-  own. The mutants show that these particular guards are checked, not that
+  checks catch every one. It reads Quint's structured `--out` results. A
+  scenario catch must report only QNT508 (an expect that does not hold),
+  QNT511 (the scenario returned false) or QNT513 (a scripted step is no
+  longer enabled); the script re-runs failed
+  scenarios to read those codes, because `--out` lists one that hit an
+  evaluator error as failed too. A simulator or Apalache catch must be a
+  `violation` status. A typecheck failure, an evaluator error or any other
+  tool failure fails the script. All 16 are caught by a scenario. The two
+  mutants of the second review's findings are also caught by their
+  bounded window on its own. The mutants show that these particular guards are checked, not that
   every guard is.
 
   The epoch checks on a decision or ack are not in the list. A takeover or
@@ -123,8 +133,13 @@ and a scenario reaches it:
 | `initQuery` | Latch restarted after reserving, its `receipt_query` on the wire | Every answer, reconcile, dispatch, takeover, receipt and fault in the next 3 steps (re-review P0 1 and 2) |
 | `initLateHeartbeat` | Time 3, a heartbeat issued at time 1 on the wire, the lease revoked at time 1 and its revoke dropped | Every delivery, tick and dispatch in the next 3 steps (P1's bound, re-review P1 4) |
 
-Both re-review findings, put back as mutants, are caught inside their
-window within 3 steps. From `INIT`, Apalache needs over two minutes for 3
+Both of the second review's findings, put back as mutants, are caught
+inside their window within 3 steps. That catch is the invariant that
+names the bad state, not its full consequence. In `initQuery`,
+`heldFinished` fails at step 2, when latch holds a payment for a person
+that Relay has not finished. The dispatch that follows would come at step
+4, and a refused receipt leaving it counted at step 6. Those later steps
+are past the window; the invariant is what makes 3 steps enough. From `INIT`, Apalache needs over two minutes for 3
 steps, and the full lifecycle needs 8 to 15. So the windows start next to
 the races instead of from the beginning.
 

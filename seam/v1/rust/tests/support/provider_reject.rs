@@ -271,6 +271,15 @@ pub fn message_rejects() -> Vec<Case> {
             REVOCATION_SYNC,
         ),
         no(
+            "provider-revocations-seq-zero",
+            ProviderToHost,
+            E::MeaningStaleSequence,
+            "An entry numbered 0 on an empty log: the log starts at 1, so it is never an already-applied entry to skip.",
+            revocations(vec![lease_revoke(0), lease_revoke(1)], 1),
+            revocation_context(0, 0),
+            MESSAGE_REFUSED,
+        ),
+        no(
             "provider-revocations-overlap-gap",
             ProviderToHost,
             E::MeaningSequenceGap,

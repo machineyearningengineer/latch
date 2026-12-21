@@ -9,6 +9,7 @@ import type {
   Generation,
   Handshake,
   Heartbeat,
+  HostToProvider,
   DispatchAck,
   PayloadType,
   Receipt,
@@ -159,8 +160,9 @@ export function checkWelcome(revocationSeq: number, log: RevocationLog): Revocat
 export function checkRevocations(revokes: Revoke[], latestSeq: number, log: RevocationLog): RevocationLog
 /** `approvals` is a list of [approval_id, operation_id]. */
 export function checkReceipt(receipt: Receipt, approvals: [string, string][]): void
+/** Each asked operation once, in receipts, pending or missing. */
 export function checkReceiptAnswer(
-  answer: { query_id: string; receipts: Receipt[]; missing: string[] },
+  answer: Extract<HostToProvider, { type: 'receipt_answer' }>,
   query: { query_id: string; operation_ids: string[] },
   approvals: [string, string][],
 ): void

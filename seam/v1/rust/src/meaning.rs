@@ -281,6 +281,10 @@ pub fn check_revocations(
     let mut previous: Option<u64> = None;
     for revoke in revokes {
         let seq = *revoke.seq;
+        // The log starts at 1; nothing is ever applied at 0.
+        if seq == 0 {
+            return Err(ErrorTag::MeaningStaleSequence);
+        }
         if let Some(p) = previous {
             check_revoke(revoke, p)?;
         }

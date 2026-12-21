@@ -69,6 +69,10 @@
  *     never dispatch it. (The relay host's log is durable here, so missing
  *     does not happen in this model.)
  *   - An approval waits on the channel until its gate decision has arrived.
+ *   - A revoke of the lease closes every gate open for it: a person's answer
+ *     afterwards sends nothing, not even a no.
+ *   - The driver takes one command at a time, and control goes back to the
+ *     agent only when it is idle (P4).
  *   - After a restart, an operation in `reserved` becomes `unknown` (latch may
  *     hold it as dispatched); earlier stages become `refused`.
  *   - A `refused` receipt releases a hold latch acked, because the relay host
@@ -173,6 +177,8 @@ module p6 {
     evidenced: int -> bool,
     afterHeld: bool,
     pending: bool,
+    // Latch sent an approval after the lease was revoked.
+    approvalRevoked: bool,
     pagedCut: bool,
     // Environment faults taken so far, and the trace's budget for them.
     faults: int,
@@ -228,6 +234,7 @@ module p6 {
     evidenced: OPS.mapBy(_ => false),
     afterHeld: false,
     pending: false,
+    approvalRevoked: false,
     pagedCut: false,
     faults: 0,
     budget: MAX_FAULTS,
@@ -256,6 +263,8 @@ module p6 {
   val canFault = s.faults < s.budget
   val canAdmit = s.relay.agent and synced and fresh
   def current(o: int): bool = s.relay.agent and s.relay.opEpoch.get(o) == s.relay.epoch
+  // The driver has no command outstanding (P4: one at a time).
+  val idle = OPS.forall(o => s.relay.stage.get(o) != "dispatching")
   val counted = OPS.filter(o => COUNTED.contains(s.latch.hold.get(o))).size()
 
   action init = all {
@@ -352,6 +361,7 @@ module p6 {
     all {
       or { st == "ready" and not(sp), st == "reserved" and sp },
       current(o),
+      idle,
       s.up,
       synced,
       fresh,
@@ -509,6 +519,7 @@ module p6 {
       s.latch.gated.get(o),
       s' = { ...s,
         latch: { ...s.latch, gated: s.latch.gated.set(o, false) },
+        approvalRevoked: s.approvalRevoked or revoked,
         toRelay: s.toRelay.union(Set(msg("approval", o, 0, 0, v))) },
       act' = mk("latchAnswer", o, if (yes) "yes" else "no", NOMSG),
     }
@@ -614,7 +625,9 @@ module p6 {
         latch: { ...s.latch,
           rev: seq,
           lease: if (lease) seq else s.latch.lease,
-          revokedAt: if (lease) s.now else s.latch.revokedAt },
+          revokedAt: if (lease) s.now else s.latch.revokedAt,
+          // The lease covers every open gate: none can be answered now.
+          gated: if (lease) OPS.mapBy(_ => false) else s.latch.gated },
         toRelay: if (s.up) s.toRelay.union(Set(msg("revoke", 0, seq, 0, target))) else s.toRelay },
       act' = mk("revoke", 0, target, NOMSG),
     }
@@ -689,9 +702,11 @@ module p6 {
     act' = mk("takeover", 0, "", NOMSG),
   }
 
+  // P4: control goes back to the agent only when the driver is idle.
   action handback: bool = all {
     not(s.relay.agent),
     not(s.relay.cut),
+    idle,
     s.relay.epoch < MAX_EPOCH,
     s' = { ...s, relay: { ...s.relay, agent: true, epoch: s.relay.epoch + 1 } },
     act' = mk("handback", 0, "", NOMSG),
@@ -815,6 +830,14 @@ module p6 {
   val heldFinished = OPS.forall(o =>
     HELD.contains(s.latch.hold.get(o)) implies FINAL.contains(s.relay.stage.get(o)))
   val noDispatchAfterHeld = not(s.afterHeld)
+
+  // At most one command is outstanding at the driver, across takeover and
+  // handback (P4).
+  val oneInFlight = OPS.filter(o => s.relay.stage.get(o) == "dispatching").size() <= 1
+
+  // A revoke closes every gate it covers: latch sends no approval, not even
+  // a no, after it.
+  val noApprovalAfterRevoke = not(s.approvalRevoked)
   val settledOnlyEvidence = OPS.forall(o =>
     s.latch.hold.get(o) == "settled" implies (s.evidenced.get(o) and s.sent.get(o) > 0))
 
@@ -842,8 +865,8 @@ module p6 {
 
   val SAFETY = and {
     dispatchOnce, sentOnlyDispatched, sameEpoch, noStalePending, spendHeld, noAckAfterRevoke,
-    releasedNotSent, refusedResolved, heldFinished, noDispatchAfterHeld, settledOnlyEvidence, withinCap,
-    receiptTruth, appliedCuts, dispatchedSynced, spendConnected, cutBound,
+    releasedNotSent, refusedResolved, heldFinished, noDispatchAfterHeld, oneInFlight, noApprovalAfterRevoke,
+    settledOnlyEvidence, withinCap, receiptTruth, appliedCuts, dispatchedSynced, spendConnected, cutBound,
   }
 
   // Observations. Each is a state SAFETY constrains; CI runs the simulator
@@ -878,25 +901,21 @@ module p6 {
   // Window 1 (re-review P0 1 and 2): latch restarted after reserving and its
   // receipt_query for the payment is on the wire. Every answer, reconcile,
   // dispatch, refusal and receipt from here.
-  action initQuery = all {
-    s' = { ...RESERVED, faults: 1,
-      toRelay: Set(msg("receipt_query", 1, 0, 0, "")) },
-    act' = mk("init", 0, "query", NOMSG),
-  }
+  pure val QUERY: State = { ...RESERVED, faults: 1,
+    toRelay: Set(msg("receipt_query", 1, 0, 0, "")) }
+  action initQuery = all { s' = QUERY, act' = mk("init", 0, "query", NOMSG) }
 
   // Window 2 (P1's bound, re-review P1 4): at time 3 a heartbeat issued at
   // time 1 is still on the wire; latch revoked the lease at time 1 and the
   // revoke was dropped. Operation 1 is allowed and waiting to dispatch.
-  action initLateHeartbeat = all {
-    s' = { ...INIT, now: 3, faults: 1,
-      relay: { ...INIT.relay,
-        stage: INIT.relay.stage.set(1, "ready"),
-        opEpoch: INIT.relay.opEpoch.set(1, 1),
-        lastHb: 0 },
-      latch: { ...INIT.latch, rev: 1, lease: 1, revokedAt: 1 },
-      toRelay: Set(msg("heartbeat", 0, 0, 1, "")) },
-    act' = mk("init", 0, "late-heartbeat", NOMSG),
-  }
+  pure val LATE_HEARTBEAT: State = { ...INIT, now: 3, faults: 1,
+    relay: { ...INIT.relay,
+      stage: INIT.relay.stage.set(1, "ready"),
+      opEpoch: INIT.relay.opEpoch.set(1, 1),
+      lastHb: 0 },
+    latch: { ...INIT.latch, rev: 1, lease: 1, revokedAt: 1 },
+    toRelay: Set(msg("heartbeat", 0, 0, 1, "")) }
+  action initLateHeartbeat = all { s' = LATE_HEARTBEAT, act' = mk("init", 0, "late-heartbeat", NOMSG) }
 
   // Scenarios.
 
@@ -1183,6 +1202,42 @@ module p6 {
       .expect(s.relay.lastHb == 1)
       .then(tick).then(tick)
       .then(dispatch(1).fail())
+
+  // Each bounded window's state is reached from `init`, with the random
+  // runs' fault budget, exactly.
+  run queryWindowReachedTest =
+    init.then(reservedOne).then(latchRestart).then(connect).then(latchQuery(1))
+      .expect(s == QUERY and SAFETY)
+
+  run lateHeartbeatWindowReachedTest =
+    init.then(warm).then(allowed(1, false)).then(tick)
+      .then(heartbeat).then(revoke(true)).then(dropToRelay(rv(1, "lease")))
+      .then(tick).then(tick)
+      .expect(s == LATE_HEARTBEAT and SAFETY)
+
+  // A takeover while a command is at the driver: control cannot go back to
+  // the agent, and nothing else dispatches, until the driver answers (P4).
+  run busyHandbackTest =
+    begin.then(warm).then(allowed(1, false)).then(dispatch(1)).then(sendCommand(1))
+      .then(takeover)
+      .then(handback.fail())
+
+  run busyDispatchTest =
+    begin.then(warm).then(allowed(1, false)).then(allowed(2, false)).then(dispatch(1))
+      .then(dispatch(2).fail())
+
+  run idleHandbackTest =
+    begin.then(warm).then(allowed(1, false)).then(dispatch(1)).then(sendCommand(1))
+      .then(takeover).then(driverReply(1, "done")).then(handback)
+      .expect(s.relay.agent and SAFETY)
+
+  // A revoke closes the open gate: a person's answer afterwards sends
+  // nothing (Relay's shared suite requires the same).
+  run gateClosedByRevokeTest =
+    begin.then(warm).then(admit(1, false)).then(describe(1))
+      .then(latchDecide(desc(1, "plain"), "gate")).then(revoke(true))
+      .expect(not(s.latch.gated.get(1)))
+      .then(latchAnswer(1, true).fail())
 
   // An approval that overtakes its gate decision waits for it.
   run approvalFirstTest =

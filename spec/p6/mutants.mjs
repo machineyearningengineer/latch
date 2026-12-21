@@ -24,8 +24,8 @@ const MUTANTS = [
     'val open = not(revoked) and s.latch.receipt.get(o) == ""',
     'val open = not(revoked)'],
   ['offline-dispatch', 'the relay host dispatches while the provider channel is down (review P0 2)',
-    '      current(o),\n      s.up,\n      synced,\n      fresh,',
-    '      current(o),\n      synced,\n      fresh,'],
+    '      idle,\n      s.up,\n      synced,\n      fresh,',
+    '      idle,\n      synced,\n      fresh,'],
   ['overlap-page', 'a page with an already-applied entry drops its latest_seq (review P0 3)',
     'else if (not(fits)) raised',
     'else if (not(fits)) r'],
@@ -59,10 +59,21 @@ const MUTANTS = [
   ['heartbeat-arrival', 'the relay host counts silence from a heartbeat\'s arrival, not its issue time (re-review P1 4)',
     'else { ...r, lastHb: max(r.lastHb, m.t) }',
     'else { ...r, lastHb: s.now }', 'initLateHeartbeat'],
+  ['busy-handback', 'control goes back to the agent while a command is at the driver (review 3 P0 1)',
+    '    not(s.relay.cut),\n    idle,\n',
+    '    not(s.relay.cut),\n'],
+  ['busy-dispatch', 'a second command goes to the driver while one is outstanding (review 3 P0 1)',
+    '      current(o),\n      idle,\n',
+    '      current(o),\n'],
+  ['gate-survives-revoke', 'a person can answer a gate the revoke covered (review 3 P0 2)',
+    '          gated: if (lease) OPS.mapBy(_ => false) else s.latch.gated },',
+    '          gated: s.latch.gated },'],
 ]
 
 // The depth of the bounded windows; spec/p6/README.md and p6.yml use the same.
 const WINDOW_STEPS = '3'
+// The diagnostics that mean a scenario's own assertion failed (see assertions()).
+const ASSERTIONS = new Set(['QNT508', 'QNT511', 'QNT513'])
 
 const only = new Set(process.argv.slice(2))
 const dir = mkdtempSync(join(tmpdir(), 'p6-mutants-'))
@@ -98,11 +109,37 @@ if (survived.length) {
 function check(file) {
   run(['typecheck', file])
   const test = quint(['test', file], 'testing')
-  if (test.failed.length) return `scenario ${test.failed.join(', ')}`
+  if (test.failed.length) {
+    assertions(file, test.failed)
+    return `scenario ${test.failed.join(', ')}`
+  }
   const sim = quint(['run', file, '--invariant', 'SAFETY', '--max-steps', '50', '--max-samples', '100000', '--n-threads', '4'], 'running')
   if (sim.status === 'violation') return 'SAFETY'
   if (sim.status !== 'ok') throw new Error(`quint run: unexpected status ${JSON.stringify(sim.status)}`)
   return ''
+}
+
+// Quint's --out lists a scenario that hit an evaluator error (QNT507, a
+// missing map key, say) as failed with no errors, so the failed scenarios
+// run again and each must report only QNT508 (an expect that does not
+// hold), QNT511 (the scenario returned false, as a step under `.fail()`
+// that succeeds does) or QNT513 (a scripted step is no longer enabled).
+// Any other diagnostic throws.
+function assertions(file, failed) {
+  let text = ''
+  try {
+    execFileSync('quint', ['test', file, '--match', `^(${failed.join('|')})$`], { stdio: ['ignore', 'pipe', 'pipe'] })
+  } catch (e) {
+    text = `${e.stdout}${e.stderr}`
+  }
+  for (const name of failed) {
+    const at = text.indexOf(`) ${name}:\n`)
+    if (at < 0) throw new Error(`quint test: no diagnostic for failed scenario ${name}`)
+    const codes = [...text.slice(at).split(/\n\s*\d+\) /)[0].matchAll(/Error \[(QNT\d+)\]/g)].map((m) => m[1])
+    if (!codes.length || codes.some((c) => !ASSERTIONS.has(c))) {
+      throw new Error(`quint test: scenario ${name} failed with ${codes.join(', ') || 'no error code'}, not an assertion`)
+    }
+  }
 }
 
 // True if Apalache finds a SAFETY violation within WINDOW_STEPS of `init`.

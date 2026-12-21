@@ -528,7 +528,11 @@ arrives only with a new capability. A mismatch on the generation fails
 closed and tells the person which tool to update; there is no silent
 fallback from latch to built-in mode. Supported window: the current and
 previous release of each tool. A capability is retired only when no
-release in that window needs it.
+release in that window needs it. A capability's messages freeze when the
+first release offering it ships. Until then they may still change without
+a new capability, and Relay's pin bump carries the change. `seam.provider`
+and `seam.lease` have not shipped (latch's latest release, v0.2.1,
+predates them), which is how `receipt_answer` gained `pending`.
 
 **Relay's pin.** `cargo xtask seam export` copies the `seam/` tree of
 `HEAD` from its committed blobs, regular files only, LF only, with a `SHA256SUMS` manifest of every file; the digest is
@@ -598,6 +602,10 @@ the prose was silent, P6 decides:
   reconcile only a hold Relay will never dispatch, and a refused receipt
   always releases what it held;
 - an approval that arrives before its gate decision waits for it;
+- a revoke of the lease closes every gate open for it, so a person's
+  answer afterwards sends nothing;
+- the driver takes one command at a time, and handback waits until it is
+  idle, as in P4;
 - a sync page's entries at or below the applied position are skipped, but
   its `latest_seq` still raises the head (the validators do the same);
 - the heartbeat timeout counts from a heartbeat's issue time.

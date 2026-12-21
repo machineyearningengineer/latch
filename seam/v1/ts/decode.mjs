@@ -546,6 +546,8 @@ export function checkRevocations(revokes, latestSeq, log) {
   let last = log.applied
   let previous
   for (const r of revokes) {
+    // The log starts at 1; nothing is ever applied at 0.
+    if (r.seq === 0) fail('meaning.stale_sequence')
     if (previous !== undefined) checkRevoke(r, previous)
     previous = r.seq
     if (r.seq <= log.applied) continue
