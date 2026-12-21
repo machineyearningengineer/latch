@@ -147,10 +147,6 @@ pub const CONSUME_APPROVED_GATE: &str = "UPDATE gates SET status = 3, consumed_a
 pub const COUNT_LIVE_LEASE_GATES: &str =
     "SELECT COUNT(*) FROM gates WHERE lease_id = ?1 AND status IN (0, 1) AND expires_at_ms > ?2";
 
-/// Gates of a lease the daemon consumed: an approval was spent and a call may have run.
-pub const COUNT_CONSUMED_LEASE_GATES: &str =
-    "SELECT COUNT(*) FROM gates WHERE lease_id = ?1 AND status = 3";
-
 pub const EXPIRE_LEASE_GATES: &str =
     "UPDATE gates SET expires_at_ms = ?2 WHERE lease_id = ?1 AND status = 0 AND expires_at_ms > ?2";
 
@@ -168,6 +164,13 @@ pub const LIST_WORKING_TASKS: &str = "SELECT id, route, tool, arguments, acp_ses
 pub const FINISH_TASK: &str = "UPDATE mcp_tasks SET status = ?2, outcome = ?3, updated_at_ms = ?4 WHERE id = ?1 AND status = 'working'";
 
 pub const DELETE_TASKS_BEFORE: &str = "DELETE FROM mcp_tasks WHERE created_at_ms < ?1";
+
+/// Marks a task as created by a daemon that claims before it dispatches.
+pub const INSERT_TASK_MARK: &str = "INSERT INTO mcp_task_marks (id, created_at_ms) VALUES (?1, ?2)";
+
+pub const COUNT_TASK_MARKS: &str = "SELECT COUNT(*) FROM mcp_task_marks WHERE id = ?1";
+
+pub const DELETE_TASK_MARKS_BEFORE: &str = "DELETE FROM mcp_task_marks WHERE created_at_ms < ?1";
 
 /// Claims a working task for its one dispatch. The stored outcome is what the task reports if the
 /// daemon stops before the reply; a claimed task never dispatches again.
@@ -599,11 +602,6 @@ pub const REGISTERED_QUERIES: &[RegisteredQuery] = &[
         explainable: true,
     },
     RegisteredQuery {
-        name: "COUNT_CONSUMED_LEASE_GATES",
-        sql: COUNT_CONSUMED_LEASE_GATES,
-        explainable: true,
-    },
-    RegisteredQuery {
         name: "EXPIRE_LEASE_GATES",
         sql: EXPIRE_LEASE_GATES,
         explainable: true,
@@ -631,6 +629,21 @@ pub const REGISTERED_QUERIES: &[RegisteredQuery] = &[
     RegisteredQuery {
         name: "DELETE_TASKS_BEFORE",
         sql: DELETE_TASKS_BEFORE,
+        explainable: true,
+    },
+    RegisteredQuery {
+        name: "INSERT_TASK_MARK",
+        sql: INSERT_TASK_MARK,
+        explainable: false,
+    },
+    RegisteredQuery {
+        name: "COUNT_TASK_MARKS",
+        sql: COUNT_TASK_MARKS,
+        explainable: true,
+    },
+    RegisteredQuery {
+        name: "DELETE_TASK_MARKS_BEFORE",
+        sql: DELETE_TASK_MARKS_BEFORE,
         explainable: true,
     },
     RegisteredQuery {

@@ -9,42 +9,13 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 use super::*;
 use crate::custody::http::build_safe_client;
-use crate::oidc::mock_sts::MockSts;
+use crate::oidc::mock_sts::{MockSts, aws_reply};
 use crate::oidc::sts_xml::parse_assume_role;
 use crate::oidc::{IssuerKey, KeyBackend};
 
 const T0_MS: u64 = 1_800_000_000_000;
 const ISS: &str = "https://issuer.example.com/latch";
 const ROLE: &str = "arn:aws:iam::123456789012:role/reports-reader";
-
-/// AWS's documented `AssumeRoleWithWebIdentity` reply, with fake values.
-fn aws_reply(n: usize) -> String {
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<AssumeRoleWithWebIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">
-  <AssumeRoleWithWebIdentityResult>
-    <SubjectFromWebIdentityToken>latch:hub-1:grant:s3-reports</SubjectFromWebIdentityToken>
-    <Audience>sts.amazonaws.com</Audience>
-    <AssumedRoleUser>
-      <Arn>arn:aws:sts::123456789012:assumed-role/reports-reader/session</Arn>
-      <AssumedRoleId>AROACLKWSDQRAOEXAMPLE:session</AssumedRoleId>
-    </AssumedRoleUser>
-    <Credentials>
-      <SessionToken>FAKE+session/token=={n}</SessionToken>
-      <SecretAccessKey>fakeSecret&amp;{n}</SecretAccessKey>
-      <Expiration>2026-12-20T12:15:00Z</Expiration>
-      <AccessKeyId>ASIAFAKE{n}</AccessKeyId>
-    </Credentials>
-    <SourceIdentity>latch</SourceIdentity>
-    <Provider>issuer.example.com/latch</Provider>
-  </AssumeRoleWithWebIdentityResult>
-  <ResponseMetadata>
-    <RequestId>ad4156e9-bce1-11e2-82e6-6b6efEXAMPLE</RequestId>
-  </ResponseMetadata>
-</AssumeRoleWithWebIdentityResponse>
-"#
-    )
-}
 
 fn aws_error(code: &str) -> String {
     format!(

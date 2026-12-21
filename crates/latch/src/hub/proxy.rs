@@ -479,12 +479,32 @@ pub async fn handle_hub_upstream_proxy(
 
     let lease_ctx =
         super::oidc_route::lease_context(&caller.lease, &caller.lineage, hop.lease_id().0);
-    let injected_auth = match state
-        .resolve_upstream_auth(&route_cfg, account.as_ref(), &lease_ctx)
+    // AWS routes: sign the exact request sent, after any body rewrite.
+    let signed = match state
+        .sign_aws_request(
+            &route_cfg,
+            account.as_ref(),
+            &lease_ctx,
+            method,
+            upstream_path_raw,
+            raw_query.as_deref(),
+            &caller_headers,
+            &forward_body,
+        )
         .await
     {
-        Ok(a) => a,
-        Err(e) => return json_error(StatusCode::BAD_GATEWAY, &e),
+        Ok(s) => s,
+        Err((status, e)) => return json_error(status, &e),
+    };
+    let injected_auth = match &signed {
+        Some(_) => None,
+        None => match state
+            .resolve_upstream_auth(&route_cfg, account.as_ref(), &lease_ctx)
+            .await
+        {
+            Ok(a) => a,
+            Err(e) => return json_error(StatusCode::BAD_GATEWAY, &e),
+        },
     };
 
     let base_trimmed = route_cfg.url.trim_end_matches('/');
@@ -493,7 +513,10 @@ pub async fn handle_hub_upstream_proxy(
         full_url.push('?');
         full_url.push_str(&q);
     }
-    let Ok(upstream_url) = Url::parse(&full_url) else {
+    let parsed = signed
+        .as_ref()
+        .map_or_else(|| Url::parse(&full_url).ok(), |s| Some(s.url.clone()));
+    let Some(upstream_url) = parsed else {
         return json_error(StatusCode::BAD_REQUEST, "invalid upstream URL");
     };
     if let Err(e) = validate_outbound_url(&upstream_url, route_cfg.allow_loopback).await {
@@ -504,7 +527,10 @@ pub async fn handle_hub_upstream_proxy(
         return json_error(StatusCode::METHOD_NOT_ALLOWED, "invalid method");
     };
     let mut builder = state.client.build_request(&hop, req_method, upstream_url);
-    for (k, v) in &caller_headers {
+    for (k, v) in signed.iter().flat_map(|s| &s.headers) {
+        builder = builder.header(k, v);
+    }
+    for (k, v) in caller_headers.iter().filter(|_| signed.is_none()) {
         let lower = k.as_str().to_ascii_lowercase();
         if matches!(
             lower.as_str(),
@@ -554,6 +580,10 @@ pub async fn handle_hub_upstream_proxy(
     };
 
     let status = upstream_resp.status();
+    // S3 error bodies can echo the canonical request, session token included.
+    let is_signed = signed.is_some();
+    let head = method == HttpMethod::Head;
+    let mut held = crate::oidc::S3ErrorBody::for_reply(head, status).filter(|_| is_signed);
     tracing::info!(
         route = %route_key.as_str(),
         subject = %resolved.principal.subject,
@@ -569,13 +599,14 @@ pub async fn handle_hub_upstream_proxy(
     for (k, v) in upstream_resp.headers() {
         // A fixed length lets a client observe EOF and retry before settlement.
         // Let the downstream transport signal EOF when the sender drops instead.
-        if (reservation.is_some() && *k == http::header::CONTENT_LENGTH)
+        if ((reservation.is_some() || held.is_some()) && *k == http::header::CONTENT_LENGTH)
             || *k == SET_COOKIE
             || *k == WWW_AUTHENTICATE
             || *k == AUTHORIZATION
             || *k == COOKIE
             || *k == ORIGIN
             || *k == REFERER
+            || (is_signed && !crate::oidc::keep_s3_response_header(k))
         {
             continue;
         }
@@ -609,6 +640,7 @@ pub async fn handle_hub_upstream_proxy(
                 c = upstream_resp.chunk() => c,
             };
             match next_chunk {
+                Ok(Some(chunk)) if held.is_some() => held.iter_mut().for_each(|h| h.push(&chunk)),
                 Ok(Some(chunk)) => {
                     if is_sse {
                         if let Ok(s) = std::str::from_utf8(&chunk) {
@@ -627,6 +659,9 @@ pub async fn handle_hub_upstream_proxy(
                     }
                 }
                 Ok(None) => {
+                    if let Some(h) = held.take() {
+                        let _ = tx.send(Ok(Frame::data(h.finish()))).await;
+                    }
                     complete = true;
                     break;
                 }

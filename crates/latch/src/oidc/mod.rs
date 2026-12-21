@@ -10,7 +10,10 @@ mod exchange;
 mod issuer;
 mod key;
 #[cfg(test)]
+pub(crate) mod mock_s3;
+#[cfg(test)]
 pub(crate) mod mock_sts;
+mod sigv4;
 mod store;
 mod sts_xml;
 
@@ -23,6 +26,10 @@ pub use issuer::{
     validate_issuer_url, validate_name,
 };
 pub use key::{IssuerKey, KeyBackend, SIGNATURE_LEN};
+pub use sigv4::{
+    Destination, S3ErrorBody, SignedRequest, UnsignedRequest, keep_s3_response_header, prepare,
+    s3_error_body, validate_destination,
+};
 pub use store::IssuerLock;
 
 use thiserror::Error;

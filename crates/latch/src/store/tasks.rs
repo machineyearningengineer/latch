@@ -41,8 +41,10 @@ fn map_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<TaskRow, Sto
 }
 
 impl Store {
+    /// Stores a new task with its mark, in one transaction.
     pub(crate) fn insert_task(&self, task: &TaskRow) -> Result<(), StoreError> {
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             queries::INSERT_TASK,
             params![
                 task.id.as_slice(),
@@ -55,7 +57,22 @@ impl Store {
                 task.agent_pid,
             ],
         )?;
+        tx.execute(
+            queries::INSERT_TASK_MARK,
+            params![task.id.as_slice(), task.created_at_ms],
+        )?;
+        tx.commit()?;
         Ok(())
+    }
+
+    /// Whether this task was created by a daemon that claims each task before it dispatches.
+    pub(crate) fn task_is_marked(&self, id: [u8; 16]) -> Result<bool, StoreError> {
+        let n: i64 =
+            self.conn
+                .query_row(queries::COUNT_TASK_MARKS, params![id.as_slice()], |r| {
+                    r.get(0)
+                })?;
+        Ok(n > 0)
     }
 
     pub(crate) fn get_task(&self, id: [u8; 16]) -> Result<Option<TaskRow>, StoreError> {
@@ -87,8 +104,10 @@ impl Store {
     }
 
     pub(crate) fn delete_tasks_before(&self, cutoff_ms: i64) -> Result<(), StoreError> {
-        self.conn
-            .execute(queries::DELETE_TASKS_BEFORE, params![cutoff_ms])?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(queries::DELETE_TASKS_BEFORE, params![cutoff_ms])?;
+        tx.execute(queries::DELETE_TASK_MARKS_BEFORE, params![cutoff_ms])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -106,14 +125,22 @@ impl Store {
         Ok(n > 0)
     }
 
-    /// True once an approval for `lease` was spent, so its call may have been sent.
-    pub(crate) fn lease_has_consumed_gate(&self, lease: [u8; 16]) -> Result<bool, StoreError> {
-        let n: i64 = self.conn.query_row(
-            queries::COUNT_CONSUMED_LEASE_GATES,
-            params![lease.as_slice()],
-            |r| r.get(0),
+    /// Settles a working task as `completed` with `outcome` and ends any gate of it still
+    /// pending, in one transaction, so no later approval can run it.
+    pub(crate) fn settle_task_closing_gates(
+        &self,
+        id: [u8; 16],
+        outcome: &str,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(queries::EXPIRE_LEASE_GATES, params![id.as_slice(), now_ms])?;
+        tx.execute(
+            queries::FINISH_TASK,
+            params![id.as_slice(), "completed", outcome, now_ms],
         )?;
-        Ok(n > 0)
+        tx.commit()?;
+        Ok(())
     }
 
     /// Cancels a working task whose gate is still pending, and ends that gate, in one

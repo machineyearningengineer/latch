@@ -200,6 +200,8 @@ enum OnCall {
     Result(&'static str),
     /// Answer with this status and raw body, whatever the request.
     Raw(&'static str, &'static str),
+    /// Answer this call with a JSON-RPC error carrying this message.
+    Error(&'static str),
 }
 
 /// An MCP HTTP server that pins a session on `initialize` and counts each `tools/call`.
@@ -271,6 +273,14 @@ async fn spawn_http(on_call: OnCall, calls: Arc<AtomicUsize>) -> SocketAddr {
                             }
                             OnCall::Raw(status, body) => {
                                 respond(&mut stream, status, "", body).await;
+                            }
+                            OnCall::Error(message) => {
+                                let body = json!({"jsonrpc": "2.0", "id": id, "error": {
+                                    "code": -32000,
+                                    "message": message
+                                }})
+                                .to_string();
+                                respond(&mut stream, "200 OK", "", &body).await;
                             }
                         }
                     }
@@ -396,8 +406,8 @@ async fn http_unusable_results_are_unknown() {
     }
 }
 
-/// A refusal without this call's answer may still follow an act: it is never resent, and no
-/// error repeats the credential in the route URL.
+/// A refusal without this call's answer may still follow an act: the outcome is unknown and the
+/// call is never resent. A 401 asks for a login instead, still without a resend.
 #[tokio::test]
 async fn http_refusals_of_a_call_are_never_resent() {
     for (status, body) in [
@@ -410,7 +420,6 @@ async fn http_refusals_of_a_call_are_never_resent() {
             "400 Bad Request",
             r#"{"jsonrpc":"2.0","error":{"code":-32000,"message":"session expired"#,
         ),
-        ("401 Unauthorized", ""),
         (
             "500 Internal Server Error",
             r#"{"jsonrpc":"2.0","id":999999,"error":{"code":-32000,"message":"bad url /mcp?token=s3cr3t-query-token"}}"#,
@@ -421,10 +430,51 @@ async fn http_refusals_of_a_call_are_never_resent() {
             run.calls, 1,
             "{status} {body}: the call must never be sent twice"
         );
-        if let Ok(r) = &run.res {
-            assert!(r.is_error, "{status} {body}: reported as success: {r:?}");
+        match &run.res {
+            Ok(r) => assert_unknown(r),
+            Err(e) => panic!("{status} {body}: expected an unknown outcome, got {e}"),
         }
+        assert_eq!(run.status, Some(504), "{status} {body}");
     }
+
+    let run = http_call(OnCall::Raw("401 Unauthorized", "")).await;
+    assert_eq!(run.calls, 1, "a refused credential is never resent");
+    assert!(
+        matches!(
+            &run.res,
+            Err(McpError::Custody(
+                latch::custody::CustodyError::AuthRequired { .. }
+            ))
+        ),
+        "{:?}",
+        run.res
+    );
+    assert_eq!(run.status, Some(401));
+}
+
+/// An upstream may echo the route URL in an answered error or an error result: neither repeats
+/// it, even past the length an error is cut to.
+#[tokio::test]
+async fn http_answers_never_repeat_the_route_url() {
+    let run = http_call(OnCall::Result(
+        r#"{"content": [{"type": "text", "text": "failed: /mcp?token=s3cr3t-query-token"}], "isError": true}"#,
+    ))
+    .await;
+    let res = run.res.unwrap();
+    assert!(res.is_error);
+    assert!(
+        res.content[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("[redacted]"),
+        "{res:?}"
+    );
+
+    let long = Box::leak(format!("{} s3cr3t-query-token", "x".repeat(230)).into_boxed_str());
+    let run = http_call(OnCall::Error(long)).await;
+    let err = run.res.unwrap_err().to_string();
+    assert!(!err.contains("s3cr3t"), "{err}");
+    assert_eq!(run.calls, 1);
 }
 
 /// Answers each `tools/call` with `result: null`.

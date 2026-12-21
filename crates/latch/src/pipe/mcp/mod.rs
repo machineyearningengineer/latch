@@ -388,6 +388,8 @@ impl McpRouter {
         let RequestTarget::McpTool { route, tool, .. } = &hop.frame().target else {
             return Err(McpError::Protocol("expected MCP tool target".to_owned()));
         };
+        // From here the call may reach its upstream: a script withdrawing it must assume it ran.
+        eval::note_dispatch();
 
         match route_cfg.kind.as_str() {
             "stdio" => {

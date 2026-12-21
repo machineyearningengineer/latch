@@ -214,6 +214,13 @@ CREATE TABLE IF NOT EXISTS mcp_tasks (
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_mcp_tasks_status ON mcp_tasks(status);
 CREATE INDEX IF NOT EXISTS idx_mcp_tasks_created ON mcp_tasks(created_at_ms);
+-- Tasks created by a daemon that claims each task before its one dispatch. An older daemon
+-- writes no mark, and may have dispatched a task without a claim.
+CREATE TABLE IF NOT EXISTS mcp_task_marks (
+  id            BLOB PRIMARY KEY,
+  created_at_ms INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_mcp_task_marks_created ON mcp_task_marks(created_at_ms);
 "#;
 
 /// Initializes a connection without granting daemon migration rights.

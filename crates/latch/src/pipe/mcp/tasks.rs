@@ -77,7 +77,8 @@ impl McpRouter {
 
     /// Restarts the waiter of each working task whose gate can still be decided or used.
     /// A claimed task (its call may have run) reports an unknown outcome; one with no live gate
-    /// fails. A task never runs twice.
+    /// fails. A task an older daemon created reports an unknown outcome too: that daemon did not
+    /// claim before it dispatched. A task never runs twice.
     pub fn resume_tasks(self: &Arc<Self>) -> Result<(), McpError> {
         let store = Store::open(&self.paths.db_file)?;
         let now = now_unix_ms();
@@ -85,16 +86,17 @@ impl McpRouter {
         for task in store.list_working_tasks()? {
             if let Some(unknown) = &task.outcome {
                 store.finish_task(task.id, "completed", Some(unknown), now)?;
+            } else if !store.task_is_marked(task.id)? {
+                // An older daemon may have sent the call (an ungated allowance, an approval it
+                // spent) and left no trace: report it as possibly run, and close its gates.
+                let unknown = settled_unknown("an older daemon may have run the call");
+                store.settle_task_closing_gates(task.id, &unknown, now)?;
+                self.gates.notify_update();
             } else if store.lease_has_live_gate(task.id, now)? {
                 if let Some(pid) = task.agent_pid {
                     self.gates.note_task_agent(pid);
                 }
                 self.spawn_task(task);
-            } else if store.lease_has_consumed_gate(task.id)? {
-                // Approved but never claimed: a daemon from before claims existed may have sent
-                // the call, so it is reported as possibly run, never as failed or run again.
-                let unknown = settled_unknown("the daemon stopped after the approval");
-                store.finish_task(task.id, "completed", Some(&unknown), now)?;
             } else {
                 let error = rpc_error("interrupted when the daemon stopped");
                 store.finish_task(task.id, "failed", Some(&error), now)?;

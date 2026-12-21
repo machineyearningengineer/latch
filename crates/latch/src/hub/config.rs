@@ -354,6 +354,16 @@ impl HubConfig {
                 }
                 oidc.validate(&route.key, route.allow_loopback)
                     .map_err(HubConfigError::Invalid)?;
+                if crate::oidc::Provider::parse(&oidc.provider).ok()
+                    == Some(crate::oidc::Provider::Aws)
+                {
+                    crate::oidc::validate_destination(
+                        &route.url,
+                        oidc.region.as_deref(),
+                        route.allow_loopback,
+                    )
+                    .map_err(|e| HubConfigError::Invalid(format!("route '{}': {e}", route.key)))?;
+                }
             }
         }
         for wl in &self.workloads {
@@ -585,6 +595,14 @@ stripe = 'billing.sops.yaml#["stripe"]["secret"]'
         )
     }
 
+    fn s3_route(url: &str, extra: &str, oidc: &str) -> String {
+        format!(
+            "[[routes]]\nkey = \"cloud\"\nurl = \"{url}\"\n{extra}\n[routes.oidc_exchange]\n{oidc}\n"
+        )
+    }
+
+    const S3: &str = "https://s3.eu-west-2.amazonaws.com";
+
     #[test]
     fn oidc_routes_keep_the_old_gcp_form_and_pin_the_endpoint() {
         // The pre-issuer GCP form still loads, endpoint and all.
@@ -604,32 +622,53 @@ stripe = 'billing.sops.yaml#["stripe"]["secret"]'
 
         let aws = "provider = \"aws\"\naudience = \"sts.amazonaws.com\"\ngrant = \"s3-reports\"\n\
                    role_arn = \"arn:aws:iam::123456789012:role/r\"\nregion = \"eu-west-2\"";
-        HubConfig::parse_str(&oidc_route("", aws)).unwrap();
+        HubConfig::parse_str(&s3_route(S3, "", aws)).unwrap();
+        HubConfig::parse_str(&s3_route(&format!("{S3}/reports"), "", aws)).unwrap();
+        HubConfig::parse_str(&s3_route(
+            "https://reports.s3.eu-west-2.amazonaws.com",
+            "",
+            aws,
+        ))
+        .unwrap();
         let gcp = "provider = \"gcp\"\naudience = \"//iam.googleapis.com/x\"\ngrant = \"bq\"";
         HubConfig::parse_str(&oidc_route("", gcp)).unwrap();
         let mock = format!("{aws}\ntoken_endpoint = \"http://127.0.0.1:9/\"");
-        HubConfig::parse_str(&oidc_route("allow_loopback = true", &mock)).unwrap();
+        HubConfig::parse_str(&s3_route(S3, "allow_loopback = true", &mock)).unwrap();
+        HubConfig::parse_str(&s3_route(
+            "http://127.0.0.1:9/b",
+            "allow_loopback = true",
+            aws,
+        ))
+        .unwrap();
 
         let refused = [
-            oidc_route("", &mock),
-            oidc_route("secret_env = \"KEY\"", aws),
-            oidc_route(
+            s3_route(S3, "", &mock),
+            s3_route(S3, "secret_env = \"KEY\"", aws),
+            s3_route(
+                S3,
                 "",
                 &aws.replace("grant = \"s3-reports\"", "subject_token_env = \"T\""),
             ),
-            oidc_route(
+            s3_route(
+                S3,
                 "",
                 &aws.replace("role_arn = \"arn:aws:iam::123456789012:role/r\"", ""),
             ),
-            oidc_route(
+            s3_route(
+                S3,
                 "",
-                &aws.replace(
-                    "region = \"eu-west-2\"",
-                    "token_endpoint = \"https://evil.example/\"",
-                ),
+                &format!("{aws}\ntoken_endpoint = \"https://evil.example/\""),
             ),
-            oidc_route("", &aws.replace("s3-reports", "S3 Reports")),
-            oidc_route("", &aws.replace("\"aws\"", "\"azure\"")),
+            s3_route(S3, "", &aws.replace("s3-reports", "S3 Reports")),
+            s3_route(S3, "", &aws.replace("\"aws\"", "\"azure\"")),
+            // Destination limits: an S3 host in the route's own region.
+            s3_route(S3, "", &aws.replace("region = \"eu-west-2\"", "")),
+            oidc_route("", aws),
+            s3_route("https://s3.us-east-1.amazonaws.com", "", aws),
+            s3_route("http://s3.eu-west-2.amazonaws.com", "", aws),
+            s3_route("https://s3.eu-west-2.amazonaws.com:8443", "", aws),
+            s3_route("https://s3.eu-west-2.amazonaws.com.evil.example", "", aws),
+            s3_route("http://127.0.0.1:9/b", "", aws),
             oidc_route("", &format!("{gcp}\nsubject_token_env = \"T\"")),
             old.replace(
                 "https://sts.googleapis.com/v1/token",

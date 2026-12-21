@@ -571,7 +571,7 @@ pub async fn forward_via_paired_hub(
     master_key: &MasterKey,
     hub_alias: &str,
     route: &str,
-    canonical_path: &str,
+    upstream_path: &str,
     raw_query: Option<&str>,
     method_str: &str,
     caller_headers: &HeaderMap,
@@ -589,7 +589,7 @@ pub async fn forward_via_paired_hub(
     forward_via_hub_session(
         &session,
         route,
-        canonical_path,
+        upstream_path,
         raw_query,
         method_str,
         caller_headers,
@@ -607,7 +607,7 @@ pub async fn forward_via_paired_hub(
 pub async fn forward_via_hub_session(
     session: &PairedHubSession,
     route: &str,
-    canonical_path: &str,
+    upstream_path: &str,
     raw_query: Option<&str>,
     method_str: &str,
     caller_headers: &HeaderMap,
@@ -691,7 +691,7 @@ pub async fn forward_via_hub_session(
     let Ok(method) = Method::from_bytes(method_str.as_bytes()) else {
         return err_resp(StatusCode::METHOD_NOT_ALLOWED, "invalid method");
     };
-    let mut path_and_query = format!("/v1/up/{route}{canonical_path}");
+    let mut path_and_query = format!("/v1/up/{route}{upstream_path}");
     if let Some(q) = raw_query {
         path_and_query.push('?');
         path_and_query.push_str(q);
