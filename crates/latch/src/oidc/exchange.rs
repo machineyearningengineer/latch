@@ -317,7 +317,7 @@ impl Exchanger {
             .map_err(|e| OidcError::Exchange(e.to_string()))?;
         let token = match target.subject {
             Subject::Grant(grant) => {
-                self.mint(master, lease, grant, target, (now_ms, entered))
+                self.mint(master, lease, grant, target, revoked, (now_ms, entered))
                     .await?
             }
             Subject::Env(_) if target.provider != Provider::Gcp => {
@@ -397,18 +397,21 @@ impl Exchanger {
         lease: &LeaseContext,
         grant: &str,
         target: &Target<'_>,
+        revoked: &(dyn Fn() -> bool + Sync),
         (now_ms, entered): (u64, std::time::Instant),
     ) -> Result<Zeroizing<String>, OidcError> {
         let state_dir = self.state_dir.clone();
         let expires_at_ms = lease.expires_at_ms;
         let master = master.clone();
+        let grant_name = grant;
         let grant = grant.to_owned();
         let audience = token_audience(target);
         let binding = grant_binding(target);
         let lease_id = lease.rendered_id();
-        tokio::task::spawn_blocking(move || {
-            // Check, sign and reserve under one lock: a retire or a second
-            // route racing for a new name sees either all of it or none.
+        let stopped = |_| OidcError::Key("token signing stopped".to_owned());
+        // Check, sign and reserve under one lock: a retire or a second
+        // route racing for a new name sees either all of it or none.
+        let (lock, mut issuer, token, first_use) = tokio::task::spawn_blocking(move || {
             let lock = Issuer::lock(&state_dir)?;
             let mut issuer = lock.load()?.ok_or(OidcError::NotInitialized)?;
             // The lock may have been held a while: a lease that expired
@@ -424,16 +427,27 @@ impl Exchanger {
                 lease_id: &lease_id,
             };
             let token = issuer.mint(&master, &request, now_ms / 1_000)?;
-            if first_use {
-                // Reserve the name only once a token was signed; if that
-                // fails the token is dropped unused.
-                issuer.bind_grant(&grant, &binding, now_ms / 1_000)?;
-                lock.save(&issuer)?;
-            }
-            Ok(token)
+            Ok::<_, OidcError>((lock, issuer, token, first_use))
         })
         .await
-        .map_err(|_| OidcError::Key("token signing stopped".to_owned()))?
+        .map_err(stopped)??;
+        // A revoke that landed while waiting for the lock reserves no name;
+        // the lock is still held, so nothing has been saved.
+        if revoked() {
+            return Err(OidcError::Revoked);
+        }
+        if first_use {
+            // Reserve the name only once a token was signed; if that fails
+            // the token is dropped unused.
+            let (grant, binding) = (grant_name.to_owned(), grant_binding(target));
+            tokio::task::spawn_blocking(move || {
+                issuer.bind_grant(&grant, &binding, now_ms / 1_000)?;
+                lock.save(&issuer)
+            })
+            .await
+            .map_err(stopped)??;
+        }
+        Ok(token)
     }
 }
 

@@ -110,6 +110,12 @@ async fn a_revoke_while_waiting_to_sign_sends_nothing() {
     let err = task.await.unwrap().unwrap_err();
     assert_eq!(err.to_string(), "the lease was revoked");
     assert_eq!((sts.calls(), ex.cached()), (0, 0));
+    let issuer = Issuer::load(home.path()).unwrap().unwrap();
+    assert_eq!(
+        issuer.grants().count(),
+        0,
+        "a revoked lease reserved a name"
+    );
 }
 
 #[tokio::test]
