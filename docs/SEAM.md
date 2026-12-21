@@ -186,14 +186,19 @@ Hub, the Hub is the provider and its key is the one pinned.
     driver changes.
   - `human`: what a person does in the viewer. Attributed to the person and
     never sent for agent policy.
-  A descriptor's URL is at exactly its origin (default ports omitted on
-  both), which both decoders check. It has no userinfo, path parameters,
-  query or fragment, and its path is the one a site recipe or adapter
-  template allows (`/products/*/buy`); without one, Relay reports `/`, so
+  Every origin (a descriptor's, its initiator's, a decision's or an
+  approval's) is written as the WHATWG URL standard serializes it, so one
+  origin has one spelling and a decision always matches its descriptor. A
+  descriptor's URL is at exactly its origin, and only a non-WebSocket
+  descriptor may report `about:blank`. Both decoders check this. A URL
+  has no userinfo, path parameters, query or fragment, and its path is the
+  one a site recipe or adapter template allows (`/products/*/buy`); without one, Relay reports `/`, so
   a token in a path never leaves Relay by default. Relay applies the same
   URL redaction to accessible names and field labels before truncating
   them. The decoders can refuse only the URL shapes; redacting paths and
-  names is Relay's duty, tested in Relay.
+  names is Relay's duty. S2's acceptance tests cover at least a token
+  path (`/reset/TOKEN` reported as `/`), a URL inside an accessible name
+  and a URL inside a field label.
   When a site adapter applies, an `action` adds **adapter evidence**:
   amount, currency, destination and account, read from the page.
 - Anything relay cannot classify with confidence is `unknown`, which becomes
