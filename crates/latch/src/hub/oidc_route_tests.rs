@@ -319,3 +319,27 @@ async fn non_aws_routes_are_not_signed() {
     );
     assert_eq!(sts.calls(), 0);
 }
+
+#[tokio::test]
+async fn a_store_that_cannot_be_read_counts_as_revoked() {
+    let dir = tempfile::tempdir().unwrap();
+    let sts = MockSts::start("/v1/token", |_, _| {
+        (200, r#"{"access_token":"t"}"#.to_owned())
+    })
+    .await;
+    let state = hub(dir.path(), &gcp_route(&sts));
+    let l = lease(4);
+    assert!(!state.is_lease_revoked(l.root_id, l.lease_id));
+
+    // A directory where the database was: SQLite cannot open it.
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", state.db_path.display()));
+    }
+    std::fs::create_dir(&state.db_path).unwrap();
+    assert!(state.is_lease_revoked(l.root_id, l.lease_id));
+    assert_eq!(
+        resolve(&state, &l).await.unwrap_err(),
+        "the lease was revoked"
+    );
+    assert_eq!(sts.calls(), 0);
+}
