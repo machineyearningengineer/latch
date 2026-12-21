@@ -54,8 +54,10 @@ browser, which reaches the many sites that have no API.
   shares one process per route. A `tools/call` is no longer resent once
   written: a lost reply, including the 60-second timeout, returns an
   `unknown` result (`pipe/mcp/stdio.rs`, `pipe/mcp/http.rs`). Relay allows
-  120-second handoffs, so that timeout still cuts long ones short. L3 fixes
-  the rest.
+  120-second handoffs, so that timeout still cuts long ones short. Serve
+  answers requests concurrently: a call that is waiting never holds up the
+  next request, and `notifications/cancelled` drops that request's reply
+  (the work itself runs on until L3 adds a real abort). L3 fixes the rest.
 - It forwards only tool name and arguments, so callers' correlation metadata
   (Job Harness ACP tags) is dropped.
 - It has no stable agent identity: each ordinary call mints a fresh one-route

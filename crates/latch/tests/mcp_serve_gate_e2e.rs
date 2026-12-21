@@ -228,6 +228,10 @@ fn mcp_serve_negotiates_legacy_versions_and_ignores_client_input_responses() {
         serde_json::json!({"jsonrpc": "2.0", "id": 7, "method": "tasks/update",
         "params": {"taskId": uuid::Uuid::from_bytes(gate.id).to_string(), "inputResponses": accept}}),
     );
+    // Requests run concurrently: the waiting call does not hold up the next answer.
+    let update = recv();
+    assert_eq!(update["id"], 7, "{update}");
+    assert_eq!(update["error"]["code"], -32601);
     std::thread::sleep(Duration::from_millis(1500));
     assert_eq!(env.gate_status(gate.id), GateStatus::Pending as i64);
     assert!(
@@ -248,7 +252,6 @@ fn mcp_serve_negotiates_legacy_versions_and_ignores_client_input_responses() {
     let call = recv();
     assert_eq!(call["id"], 6);
     assert!(call.get("error").is_some(), "{call}");
-    assert_eq!(recv()["error"]["code"], -32601);
     assert!(
         !env.upstream_calls().exists(),
         "upstream called after a deny"

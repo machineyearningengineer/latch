@@ -1,12 +1,14 @@
 //! Aggregated stdio MCP server (`latch mcp serve [--compact] [--servers a,b,c]`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
 use latch_kernel::{RouteKey, RouteScope, ToolId, brand};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{Semaphore, mpsc};
+use tokio::task::JoinSet;
 
 use crate::config::{StatePaths, UserConfig};
 use crate::custody::crypto::load_or_create_master_key;
@@ -85,9 +87,36 @@ pub async fn run_mcp_stdio_server(
         None => RouteScope::All,
     };
 
+    let serve = Arc::new(Serve {
+        paths,
+        local_router,
+        local_ext,
+        compact,
+        allowed_set,
+        effective_servers,
+        repo_blocked,
+        repo_blocked_vec,
+        lease_scope,
+    });
+    let (out_tx, mut out_rx) = mpsc::channel::<Value>(MAX_IN_FLIGHT);
+    let writer = tokio::spawn(async move {
+        let mut stdout = tokio::io::stdout();
+        while let Some(reply) = out_rx.recv().await {
+            let Ok(mut encoded) = serde_json::to_string(&reply) else {
+                continue;
+            };
+            encoded.push('\n');
+            if stdout.write_all(encoded.as_bytes()).await.is_err() {
+                break;
+            }
+            let _ = stdout.flush().await;
+        }
+    });
+
+    let in_flight: InFlight = Arc::default();
+    let permits = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
+    let mut handlers = JoinSet::new();
     let mut stdin = BufReader::new(tokio::io::stdin()).lines();
-    let mut stdout = tokio::io::stdout();
-    let task_sock = local_router.is_none().then_some(paths.data_sock.as_path());
     let mut legacy_session = false;
 
     while let Ok(Some(line)) = stdin.next_line().await {
@@ -98,19 +127,133 @@ pub async fn run_mcp_stdio_server(
         let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
-
-        let Some(id) = msg.get("id").cloned() else {
-            continue;
-        };
         let method = msg
             .get("method")
             .and_then(Value::as_str)
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .to_owned();
         let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
 
-        let ext_ref = local_router.as_ref().map_or(&local_ext, |r| r.extensions());
+        // A notification gets no reply. Only `notifications/cancelled` changes anything.
+        let Some(id) = msg.get("id").cloned() else {
+            if method == "notifications/cancelled" {
+                cancel(&in_flight, &params["requestId"]);
+            }
+            continue;
+        };
+        // Negotiation depends on message order, so it stays in this loop.
+        let negotiated = modern::negotiate(&id, &method, &params, legacy_session);
+        legacy_session |= method == "initialize";
 
-        let (era, early) = match modern::negotiate(&id, method, &params, legacy_session) {
+        let key = request_key(&id);
+        let Ok(permit) = Arc::clone(&permits).acquire_owned().await else {
+            break;
+        };
+        if !admit(&in_flight, &key) {
+            let _ = out_tx
+                .send(rpc_error(&id, -32600, "request id already in flight"))
+                .await;
+            continue;
+        }
+        let serve = Arc::clone(&serve);
+        let out = out_tx.clone();
+        let done = Arc::clone(&in_flight);
+        handlers.spawn(async move {
+            let reply = serve.answer(&id, &method, &params, negotiated).await;
+            let cancelled = lock(&done).remove(&key).unwrap_or(false);
+            if !cancelled {
+                let _ = out.send(reply).await;
+            }
+            drop(permit);
+        });
+        while handlers.try_join_next().is_some() {}
+    }
+
+    // The client closed stdin. Answer what it already asked, then stop.
+    while handlers.join_next().await.is_some() {}
+    drop(out_tx);
+    let _ = writer.await;
+    if let Some(router) = &serve.local_router {
+        router.shutdown().await;
+    }
+    Ok(())
+}
+
+/// Most requests one client may have in flight; the next waits for a slot.
+const MAX_IN_FLIGHT: usize = 64;
+
+/// In-flight requests by JSON id, each marked once the client cancels it.
+type InFlight = Arc<std::sync::Mutex<HashMap<String, bool>>>;
+
+fn lock(map: &InFlight) -> std::sync::MutexGuard<'_, HashMap<String, bool>> {
+    map.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Marks `key` in flight; false when a request with that id is still running.
+fn admit(in_flight: &InFlight, key: &str) -> bool {
+    let mut map = lock(in_flight);
+    if map.contains_key(key) {
+        return false;
+    }
+    map.insert(key.to_owned(), false);
+    true
+}
+
+/// JSON-RPC ids are strings or numbers; `1` and `"1"` are different requests.
+fn request_key(id: &Value) -> String {
+    id.to_string()
+}
+
+/// The client gave up on a request: it gets no reply. The work itself runs on, because a call may
+/// already have reached the upstream and dropping it halfway could leave a stdio server reading a
+/// torn request. Its id stays taken until it finishes, so a reused id never gets the old answer.
+fn cancel(in_flight: &InFlight, request_id: &Value) {
+    if request_id.is_null() {
+        return;
+    }
+    if let Some(cancelled) = lock(in_flight).get_mut(&request_key(request_id)) {
+        *cancelled = true;
+    }
+}
+
+/// One client's view: its routes, its blocked tools, and where calls run.
+struct Serve {
+    paths: StatePaths,
+    local_router: Option<Arc<McpRouter>>,
+    local_ext: McpExtensions,
+    compact: bool,
+    allowed_set: Option<BTreeSet<String>>,
+    effective_servers: Option<Vec<String>>,
+    repo_blocked: BTreeSet<String>,
+    repo_blocked_vec: Vec<String>,
+    lease_scope: RouteScope,
+}
+
+impl Serve {
+    async fn answer(
+        &self,
+        id: &Value,
+        method: &str,
+        params: &Value,
+        negotiated: Result<Option<modern::Modern>, Value>,
+    ) -> Value {
+        let paths = &self.paths;
+        let local_router = &self.local_router;
+        let compact = self.compact;
+        let allowed_set = &self.allowed_set;
+        let effective_servers = &self.effective_servers;
+        let repo_blocked = &self.repo_blocked;
+        let repo_blocked_vec = &self.repo_blocked_vec;
+        let lease_scope = &self.lease_scope;
+        let task_sock = local_router.is_none().then_some(paths.data_sock.as_path());
+        let ext_ref = local_router
+            .as_ref()
+            .map_or(&self.local_ext, |r| r.extensions());
+        let id = id.clone();
+        let params = params.clone();
+
+        let (era, early) = match negotiated {
             Ok(Some(era)) => {
                 let early = modern::handle(&id, method, &params, task_sock).await;
                 (Some(era), early)
@@ -118,7 +261,6 @@ pub async fn run_mcp_stdio_server(
             Ok(None) => (None, None),
             Err(reply) => (None, Some(reply)),
         };
-        legacy_session |= method == "initialize";
         let tasks = era.as_ref().is_some_and(|era| era.tasks);
 
         let reply = if let Some(reply) = early {
@@ -154,10 +296,10 @@ pub async fn run_mcp_stdio_server(
                         })
                     } else {
                         match fetch_all_visible_tools(
-                            &paths,
+                            paths,
                             local_router.as_ref(),
                             allowed_set.as_ref(),
-                            &repo_blocked,
+                            repo_blocked,
                         )
                         .await
                         {
@@ -184,13 +326,13 @@ pub async fn run_mcp_stdio_server(
                 }
                 "tools/call" => {
                     handle_tools_call(
-                        &paths,
+                        paths,
                         local_router.as_ref(),
                         compact,
                         allowed_set.as_ref(),
                         effective_servers.as_deref(),
-                        &repo_blocked,
-                        &repo_blocked_vec,
+                        repo_blocked,
+                        repo_blocked_vec,
                         &id,
                         &params,
                         tasks,
@@ -233,13 +375,13 @@ pub async fn run_mcp_stdio_server(
                 }
                 "skills/list" | "skills/get" | "resources/list" | "resources/read" => {
                     let mut skills = match &local_router {
-                        Some(r) => r.list_skills(&lease_scope).await,
+                        Some(r) => r.list_skills(lease_scope).await,
                         None => {
                             let cfg = UserConfig::load(&paths.config_file).unwrap_or_default();
                             load_lease_filtered_skills(
                                 &paths.root.join("skills"),
                                 &cfg,
-                                &lease_scope,
+                                lease_scope,
                             )
                         }
                     };
@@ -247,7 +389,7 @@ pub async fn run_mcp_stdio_server(
                         skills.retain(|sk| {
                             !sk.required_tools
                                 .iter()
-                                .any(|t| is_repo_blocked_tool(&repo_blocked, t, t))
+                                .any(|t| is_repo_blocked_tool(repo_blocked, t, t))
                         });
                     }
                     if method == "skills/list" && era.is_none() {
@@ -259,25 +401,12 @@ pub async fn run_mcp_stdio_server(
                 other => rpc_error(&id, -32601, &format!("unsupported method '{other}'")),
             }
         };
-        let reply = if era.is_some() {
+        if era.is_some() {
             modern::decorate(reply)
         } else {
             reply
-        };
-
-        if let Ok(mut encoded) = serde_json::to_string(&reply) {
-            encoded.push('\n');
-            if stdout.write_all(encoded.as_bytes()).await.is_err() {
-                break;
-            }
-            let _ = stdout.flush().await;
         }
     }
-
-    if let Some(router) = local_router {
-        router.shutdown().await;
-    }
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
