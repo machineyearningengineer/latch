@@ -375,6 +375,16 @@ impl HttpMcpClient {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let req = JsonRpcRequest::new(id, method, params);
         let headers = build_mcp_headers(auth_header, session_id, protocol_ver)?;
+        // A `tools/call` may act before its reply is lost. Past the connect, report that as
+        // `OutcomeUnknown` so nothing sends it again.
+        let acts = method == "tools/call";
+        let lost = |what: String| {
+            if acts {
+                McpError::OutcomeUnknown(what)
+            } else {
+                McpError::Transport(what)
+            }
+        };
 
         let resp = self
             .client
@@ -383,7 +393,14 @@ impl HttpMcpClient {
             .json(&req)
             .send()
             .await
-            .map_err(|e| McpError::Transport(format!("HTTP POST {url} failed: {e}")))?;
+            .map_err(|e| {
+                let what = format!("HTTP POST {url} failed: {e}");
+                if e.is_connect() {
+                    McpError::Transport(what)
+                } else {
+                    lost(what)
+                }
+            })?;
 
         let status = resp.status();
         let resp_sid = resp
@@ -408,7 +425,7 @@ impl HttpMcpClient {
         let body = resp
             .text()
             .await
-            .map_err(|e| McpError::Transport(format!("response read failed: {e}")))?;
+            .map_err(|e| lost(format!("response read failed: {e}")))?;
 
         if !status.is_success() {
             let lower = body.to_ascii_lowercase();
@@ -426,7 +443,13 @@ impl HttpMcpClient {
             )));
         }
 
-        let msg = extract_jsonrpc_response(&content_type, &body, id).map_err(McpError::Protocol)?;
+        let msg = extract_jsonrpc_response(&content_type, &body, id).map_err(|e| {
+            if acts {
+                McpError::OutcomeUnknown(e)
+            } else {
+                McpError::Protocol(e)
+            }
+        })?;
         if let Some(err) = msg.get("error") {
             let emsg = err
                 .get("message")

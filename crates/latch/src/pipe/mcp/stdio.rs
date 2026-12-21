@@ -128,6 +128,25 @@ impl StdioProcess {
     }
 
     async fn rpc(&mut self, method: &str, params: Option<Value>) -> Result<Value, McpError> {
+        let id = self.write_request(method, params).await?;
+        match self.read_response(id, method).await {
+            Err(McpError::OutcomeUnknown(detail)) => Err(McpError::Process(detail)),
+            other => other,
+        }
+    }
+
+    /// Sends a request that may act upstream. Only a failed write is `Process`: the server
+    /// never saw a whole line. Once it is written, a lost reply is `OutcomeUnknown`.
+    async fn call_once(&mut self, method: &str, params: Option<Value>) -> Result<Value, McpError> {
+        let id = self.write_request(method, params).await?;
+        self.read_response(id, method).await
+    }
+
+    async fn write_request(
+        &mut self,
+        method: &str,
+        params: Option<Value>,
+    ) -> Result<u64, McpError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let req = JsonRpcRequest::new(id, method, params);
         let mut line =
@@ -141,19 +160,22 @@ impl StdioProcess {
         self.stdin
             .flush()
             .await
-            .map_err(|e| McpError::Process(format!("stdin flush failed: {e}")))?;
+            .map_err(|e| McpError::OutcomeUnknown(format!("stdin flush failed: {e}")))?;
+        Ok(id)
+    }
 
+    /// Reads until the reply to `id`. A lost reply is `OutcomeUnknown`.
+    async fn read_response(&mut self, id: u64, method: &str) -> Result<Value, McpError> {
         let read_fut = async {
             let mut buf = String::new();
             loop {
                 buf.clear();
-                let n = self
-                    .stdout
-                    .read_line(&mut buf)
-                    .await
-                    .map_err(|e| McpError::Process(format!("stdout read failed: {e}")))?;
+                let n =
+                    self.stdout.read_line(&mut buf).await.map_err(|e| {
+                        McpError::OutcomeUnknown(format!("stdout read failed: {e}"))
+                    })?;
                 if n == 0 {
-                    return Err(McpError::Process(
+                    return Err(McpError::OutcomeUnknown(
                         "stdio MCP server closed stdout unexpectedly".to_owned(),
                     ));
                 }
@@ -196,7 +218,7 @@ impl StdioProcess {
 
         tokio::time::timeout(STDIO_RPC_TIMEOUT, read_fut)
             .await
-            .map_err(|_| McpError::Process(format!("stdio MCP call '{method}' timed out")))?
+            .map_err(|_| McpError::OutcomeUnknown(format!("stdio MCP call '{method}' timed out")))?
     }
 }
 
@@ -343,9 +365,8 @@ impl StdioMcpPool {
         let raw = if cfg.is_keep_alive() {
             let slot = self.slot_for(route_key, cfg).await;
             let mut guard = slot.lock().await;
-            let mut last_err = None;
-            let mut ok_val = None;
-            for attempt in 0..2 {
+            let mut respawned = false;
+            loop {
                 let need_spawn = match guard.as_mut() {
                     Some(p) => !p.is_alive(),
                     None => true,
@@ -358,36 +379,30 @@ impl StdioMcpPool {
                 let Some(proc) = guard.as_mut() else {
                     return Err(McpError::Process("stdio process slot empty".to_owned()));
                 };
-                let result = proc.rpc("tools/call", Some(params.clone())).await;
+                let result = proc.call_once("tools/call", Some(params.clone())).await;
                 proc.last_used = std::time::Instant::now();
                 match result {
-                    Ok(v) => {
-                        ok_val = Some(v);
-                        break;
-                    }
-                    Err(McpError::Process(_)) if attempt == 0 => {
+                    Ok(v) => break v,
+                    // The child closed stdin before the request was written: send it to a new one.
+                    Err(McpError::Process(_)) if !respawned => {
+                        respawned = true;
                         if let Some(mut dead) = guard.take() {
                             let _ = dead.child.kill().await;
                         }
                     }
-                    Err(err) => {
-                        last_err = Some(err);
-                        break;
+                    // The child may have acted. Never resend; drop it so a late reply is not read.
+                    Err(err @ McpError::OutcomeUnknown(_)) => {
+                        if let Some(mut stale) = guard.take() {
+                            let _ = stale.child.kill().await;
+                        }
+                        return Err(err);
                     }
-                }
-            }
-            match (ok_val, last_err) {
-                (Some(v), _) => v,
-                (None, Some(err)) => return Err(err),
-                (None, None) => {
-                    return Err(McpError::Process(format!(
-                        "stdio route '{route_key}' failed after reconnect"
-                    )));
+                    Err(err) => return Err(err),
                 }
             }
         } else {
             let mut proc = StdioProcess::spawn_and_init(route_key, cfg, ring).await?;
-            let res = proc.rpc("tools/call", Some(params)).await;
+            let res = proc.call_once("tools/call", Some(params)).await;
             let _ = proc.child.kill().await;
             res?
         };

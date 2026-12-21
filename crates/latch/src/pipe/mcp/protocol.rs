@@ -66,6 +66,22 @@ pub struct McpCallResult {
     pub structured_content: Option<Value>,
 }
 
+/// What an agent is told when a `tools/call` was sent but its reply was lost.
+pub const OUTCOME_UNKNOWN_TEXT: &str =
+    "Outcome unknown: the upstream may have acted. Check outcome before continuing.";
+
+impl McpCallResult {
+    /// The result for a call that reached the upstream with no reply. It is never sent again.
+    #[must_use]
+    pub fn outcome_unknown(reason: &str) -> Self {
+        Self {
+            content: json!([{ "type": "text", "text": OUTCOME_UNKNOWN_TEXT }]),
+            is_error: true,
+            structured_content: Some(json!({ "outcome": "unknown", "reason": reason })),
+        }
+    }
+}
+
 /// JSON-RPC 2.0 outbound request.
 #[derive(Debug, Clone, Serialize)]
 pub struct JsonRpcRequest {

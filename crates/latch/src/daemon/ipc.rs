@@ -33,6 +33,17 @@ pub enum IpcError {
     Json(#[from] serde_json::Error),
     #[error("IPC request timed out")]
     Timeout,
+    /// The request was written and the daemon gave no reply: it may have acted on it.
+    #[error("daemon reply lost: {0}")]
+    ReplyLost(String),
+}
+
+impl IpcError {
+    /// Whether the daemon received the request and may have acted on it.
+    #[must_use]
+    pub fn after_send(&self) -> bool {
+        matches!(self, Self::Timeout | Self::ReplyLost(_))
+    }
 }
 
 /// Control-plane requests accepted exclusively on `~/.latch/ctl.sock`.
@@ -276,9 +287,43 @@ async fn send_json_line<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
     let mut resp_line = String::new();
     let n = tokio::time::timeout(IPC_TIMEOUT, reader.read_line(&mut resp_line))
         .await
-        .map_err(|_| IpcError::Timeout)??;
+        .map_err(|_| IpcError::Timeout)?
+        .map_err(|e| IpcError::ReplyLost(e.to_string()))?;
     if n == 0 {
-        return Err(IpcError::DaemonUnavailable);
+        return Err(IpcError::ReplyLost(
+            "daemon closed the connection".to_owned(),
+        ));
     }
     Ok(serde_json::from_str(resp_line.trim())?)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use tokio::net::UnixListener;
+
+    /// A daemon that reads the call and closes without a reply leaves its outcome unknown.
+    #[tokio::test]
+    async fn reply_lost_after_send_is_distinct_from_no_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("data.sock");
+        assert!(matches!(
+            send_data(&sock, &DataRequest::Ping).await,
+            Err(IpcError::DaemonUnavailable)
+        ));
+
+        let listener = UnixListener::bind(&sock).unwrap();
+        let daemon = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(stream).read_line(&mut line).await.unwrap();
+            line
+        });
+        let err = send_data(&sock, &DataRequest::Ping).await.unwrap_err();
+        assert!(matches!(err, IpcError::ReplyLost(_)), "{err}");
+        assert!(err.after_send());
+        assert!(daemon.await.unwrap().contains("\"ping\""));
+        assert!(!IpcError::DaemonUnavailable.after_send());
+    }
 }

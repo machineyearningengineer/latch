@@ -67,6 +67,9 @@ pub enum McpError {
     Protocol(String),
     #[error("upstream error: {0}")]
     Upstream(String),
+    /// A `tools/call` reached the upstream and its reply was lost. It is never sent again.
+    #[error("outcome unknown: {0}")]
+    OutcomeUnknown(String),
 }
 
 /// Summary row for a configured route (`latch mcp list` / `latch top`).

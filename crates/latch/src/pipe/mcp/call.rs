@@ -22,6 +22,9 @@ use crate::store::m2::NewLease;
 /// How long an MCP call lease lives: the gate wait plus a minute to dispatch.
 pub(crate) const MCP_LEASE_MS: u64 = 660_000;
 
+/// Audit status of a call that reached the upstream and lost its reply.
+pub(crate) const OUTCOME_UNKNOWN_STATUS: i64 = 504;
+
 /// The lease of a durable task; a restarted daemon re-mints the same chain from it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TaskLease {
@@ -238,7 +241,13 @@ impl McpRouter {
             Err(McpError::Unauthorized | McpError::Custody(CustodyError::AuthRequired { .. })) => {
                 401
             }
+            Err(McpError::OutcomeUnknown(_)) => OUTCOME_UNKNOWN_STATUS,
             Err(_) => 502,
+        };
+        // The agent learns the call may have run, as a tool result it can act on.
+        let result = match result {
+            Err(McpError::OutcomeUnknown(reason)) => Ok(McpCallResult::outcome_unknown(&reason)),
+            other => other,
         };
         self.record_audit(lease_id.0, route, Verdict::Allow as i64, status_code, start);
         if status_code == 401 {

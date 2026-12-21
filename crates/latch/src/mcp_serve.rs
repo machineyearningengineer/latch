@@ -13,7 +13,9 @@ use crate::custody::crypto::load_or_create_master_key;
 use crate::daemon::ipc::{DataRequest, DataResponse, is_daemon_alive, send_data};
 use crate::pipe::mcp::McpRouter;
 use crate::pipe::mcp::extensions::{McpExtensions, load_lease_filtered_skills};
-use crate::pipe::mcp::protocol::{DEFAULT_INIT_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS};
+use crate::pipe::mcp::protocol::{
+    DEFAULT_INIT_PROTOCOL_VERSION, McpCallResult, SUPPORTED_PROTOCOL_VERSIONS,
+};
 use crate::store::Store;
 use crate::trust::{RepoManifest, compose_narrowing_scopes, verify_repo_if_present};
 
@@ -520,7 +522,7 @@ async fn call_tool(
             return Ok(result);
         }
     }
-    match send_data(
+    let reply = send_data(
         &paths.data_sock,
         &DataRequest::CallTool {
             acp_session,
@@ -529,9 +531,17 @@ async fn call_tool(
             arguments,
         },
     )
-    .await
-    .map_err(|e| e.to_string())?
-    {
+    .await;
+    let reply = match reply {
+        Ok(reply) => reply,
+        // The daemon got the call and may have run it. Never send it again.
+        Err(e) if e.after_send() => {
+            let unknown = McpCallResult::outcome_unknown(&e.to_string());
+            return serde_json::to_value(unknown).map_err(|e| e.to_string());
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    match reply {
         DataResponse::CallResult { result } => {
             serde_json::to_value(result).map_err(|e| e.to_string())
         }
