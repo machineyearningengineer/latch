@@ -153,14 +153,7 @@ impl StdioProcess {
             serde_json::to_string(&req).map_err(|e| McpError::Protocol(e.to_string()))?;
         line.push('\n');
 
-        self.stdin
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|e| McpError::Process(format!("stdin write failed: {e}")))?;
-        self.stdin
-            .flush()
-            .await
-            .map_err(|e| McpError::OutcomeUnknown(format!("stdin flush failed: {e}")))?;
+        write_line(&mut self.stdin, line.as_bytes()).await?;
         Ok(id)
     }
 
@@ -204,14 +197,16 @@ impl StdioProcess {
                 }
 
                 if msg.get("id").and_then(Value::as_u64) == Some(id) {
-                    if let Some(err) = msg.get("error").filter(|e| e.is_object()) {
-                        let emsg = err
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("upstream JSON-RPC error");
-                        return Err(McpError::Upstream(emsg.to_owned()));
-                    }
-                    return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
+                    return match super::reply_error(&msg) {
+                        super::ReplyError::Error(emsg) => Err(McpError::Upstream(emsg.to_owned())),
+                        // An error that is no JSON-RPC error answers nothing; the call may have run.
+                        super::ReplyError::Malformed => Err(McpError::OutcomeUnknown(
+                            "the reply carried a malformed error".to_owned(),
+                        )),
+                        super::ReplyError::None => {
+                            Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+                        }
+                    };
                 }
             }
         };
@@ -507,6 +502,34 @@ struct ToolCache {
 
 /// Identifies what an `on-demand` server would launch: version, command, args, cwd, and the
 /// resolved program's size + mtime (so upgrading the server binary invalidates the cache).
+/// Writes a request line. Only a write that took no byte is `Process`: the server saw nothing.
+/// Once any byte is in, a server decoding as it reads may have the whole request before the
+/// newline, act on it and close stdin, so a later failure is `OutcomeUnknown`.
+async fn write_line<W: tokio::io::AsyncWrite + Unpin>(
+    w: &mut W,
+    line: &[u8],
+) -> Result<(), McpError> {
+    let mut written = 0;
+    let failed = |written: usize, what: String| {
+        if written == 0 {
+            McpError::Process(what)
+        } else {
+            McpError::OutcomeUnknown(what)
+        }
+    };
+    while written < line.len() {
+        match w.write(&line[written..]).await {
+            Ok(0) => return Err(failed(written, "stdin closed".to_owned())),
+            Ok(n) => written += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(failed(written, format!("stdin write failed: {e}"))),
+        }
+    }
+    w.flush()
+        .await
+        .map_err(|e| McpError::OutcomeUnknown(format!("stdin flush failed: {e}")))
+}
+
 fn launch_fingerprint(cfg: &RouteConfig) -> String {
     let program = cfg.command.as_deref().unwrap_or_default();
     let resolved = if program.contains('/') {
@@ -585,4 +608,62 @@ async fn fetch_all_tools(proc: &mut StdioProcess) -> Result<Vec<McpToolDef>, Mcp
     }
 
     Ok(all)
+}
+
+#[cfg(test)]
+mod write_tests {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use super::*;
+
+    /// Accepts up to `room` bytes, then fails like a pipe whose reader closed.
+    struct Closing {
+        room: usize,
+        took: usize,
+    }
+
+    impl tokio::io::AsyncWrite for Closing {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let n = buf.len().min(self.room - self.took);
+            if n == 0 {
+                return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+            }
+            self.took += n;
+            Poll::Ready(Ok(n))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// The server took the whole request but not its newline: it may have acted, so the call is
+    /// never sent to a new process. Only a write that took nothing may be.
+    #[tokio::test]
+    async fn a_request_cut_before_its_newline_is_unknown() {
+        let line = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"}\n";
+        let mut cut = Closing {
+            room: line.len() - 1,
+            took: 0,
+        };
+        let res = write_line(&mut cut, line).await;
+        assert!(matches!(res, Err(McpError::OutcomeUnknown(_))), "{res:?}");
+
+        let mut closed = Closing { room: 0, took: 0 };
+        let res = write_line(&mut closed, line).await;
+        assert!(matches!(res, Err(McpError::Process(_))), "{res:?}");
+
+        let mut open = Closing {
+            room: line.len(),
+            took: 0,
+        };
+        assert!(write_line(&mut open, line).await.is_ok());
+    }
 }

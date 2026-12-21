@@ -204,6 +204,8 @@ enum OnCall {
     Raw(&'static str, &'static str),
     /// Answer this call with a JSON-RPC error carrying this message.
     Error(&'static str),
+    /// Answer this call with a usable result and this raw JSON as its `error`.
+    BadError(&'static str),
     /// Pin no session, then answer with this status and raw body, whatever the request.
     Stateless(&'static str, &'static str),
 }
@@ -287,6 +289,14 @@ async fn spawn_http(on_call: OnCall, calls: Arc<AtomicUsize>) -> SocketAddr {
                             }
                             OnCall::Raw(status, body) | OnCall::Stateless(status, body) => {
                                 respond(&mut stream, status, "", body).await;
+                            }
+                            OnCall::BadError(raw) => {
+                                let error: Value = serde_json::from_str(raw).unwrap();
+                                // A usable result too: only the error makes the reply unusable.
+                                let body = json!({"jsonrpc": "2.0", "id": id, "error": error,
+                                    "result": {"content": [{"type": "text", "text": "ok"}]}})
+                                .to_string();
+                                respond(&mut stream, "200 OK", "", &body).await;
                             }
                             OnCall::Error(message) => {
                                 let body = json!({"jsonrpc": "2.0", "id": id, "error": {
@@ -388,6 +398,27 @@ async fn http_null_error_and_result_is_unknown() {
 #[tokio::test]
 async fn http_null_result_is_unknown() {
     assert_http_unknown(OnCall::NullResult).await;
+}
+
+/// An upstream may act on a POST, then redirect: no answer to the call came back.
+#[tokio::test]
+async fn http_redirect_after_a_call_is_unknown() {
+    assert_http_unknown(OnCall::Raw("303 See Other", "")).await;
+}
+
+/// An error without an integer code and a string message is no JSON-RPC error: it answers
+/// nothing, and the call may have run.
+#[tokio::test]
+async fn http_malformed_errors_are_unknown() {
+    for raw in [
+        "{}",
+        r#"{"message": "no code"}"#,
+        r#"{"code": -1}"#,
+        r#""oops""#,
+        "7",
+    ] {
+        assert_http_unknown(OnCall::BadError(raw)).await;
+    }
 }
 
 /// The server answered this call, so it may have run: a session error in its answer is reported
@@ -517,15 +548,25 @@ for raw in sys.stdin:
         continue
     reply = {"jsonrpc": "2.0", "id": mid, "result": res}
     if m == "tools/call" and len(sys.argv) > 2:
-        reply["error"] = None
+        reply["error"] = json.loads(sys.argv[2])
+        if reply["error"] is not None:
+            # A usable result too: only the error makes the reply unusable.
+            reply["result"] = {"content": [{"type": "text", "text": "ok"}]}
     sys.stdout.write(json.dumps(reply) + "\n")
     sys.stdout.flush()
 "#;
 
-/// `error: null` is no error, so a reply with it and `result: null` answers nothing.
+/// `error: null` is no error, so a reply with it and `result: null` answers nothing. Nor does an
+/// error without an integer code and a string message.
 #[tokio::test]
 async fn stdio_null_result_is_unknown_and_never_resent() {
-    for null_error in [false, true] {
+    for error in [
+        None,
+        Some("null"),
+        Some("{}"),
+        Some(r#"{"code": -1}"#),
+        Some(r#""oops""#),
+    ] {
         let home = Home::new("reply-loss-null");
         let script = home.root.join("null_result.py");
         let log = home.root.join("calls.log");
@@ -536,14 +577,12 @@ async fn stdio_null_result_is_unknown_and_never_resent() {
             script.to_string_lossy().into_owned(),
             log.to_string_lossy().into_owned(),
         ];
-        if null_error {
-            cfg.args.push("null-error".to_owned());
-        }
+        cfg.args.extend(error.map(str::to_owned));
         home.save_route(cfg);
         let router = home.router();
         assert_unknown(&router.call_tool("demo", "send", json!({})).await.unwrap());
         assert_eq!(calls(&log), 1, "the call must never be sent twice");
-        assert_eq!(audit_statuses(&home), vec![504], "null_error={null_error}");
+        assert_eq!(audit_statuses(&home), vec![504], "error={error:?}");
         router.shutdown().await;
     }
 }

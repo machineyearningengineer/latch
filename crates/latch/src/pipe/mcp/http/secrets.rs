@@ -29,6 +29,9 @@ pub(super) struct Secrets {
     strong: Vec<String>,
     /// Scrubbed from errors.
     all: Vec<String>,
+    /// Withhold a listed tool whose kept fields carry one: the credentials themselves, not a
+    /// short query value named like one, which a schema keyword or enum value may match.
+    credentials: Vec<String>,
 }
 
 /// Shortest query value a result is scrubbed of whatever its name: shorter ones are rarely
@@ -147,6 +150,8 @@ impl Where {
     fn inner(self, key: &str, item: &Value) -> Option<Self> {
         match (self, key) {
             (Self::Listing, "tools") => Some(Self::Tool),
+            // The router pages with it and never shows it: the upstream needs it as sent.
+            (Self::Listing, "nextCursor") => None,
             (Self::Result, "content") => Some(Self::Block),
             (Self::Tool, "name" | "annotations" | "inputSchema" | "outputSchema") => None,
             (Self::Block, "type") if item.is_string() => None,
@@ -159,6 +164,7 @@ impl Secrets {
     pub(super) fn of(url: &Url, auth_header: Option<&HeaderValue>) -> Self {
         let mut strong: Vec<String> = vec![url.as_str().to_owned()];
         let mut weak = Vec::new();
+        let mut short_named = Vec::new();
         // The user info as written and as sent: the client decodes it before authenticating.
         let with_decoded = |raw: &str| {
             let mut forms = vec![raw.to_owned()];
@@ -182,8 +188,10 @@ impl Secrets {
             let Some((name, value)) = url::form_urlencoded::parse(segment.as_bytes()).next() else {
                 continue;
             };
-            let target = if value.len() >= MIN_RESULT_SECRET || names_credential(&name) {
+            let target = if value.len() >= MIN_RESULT_SECRET {
                 &mut strong
+            } else if names_credential(&name) {
+                &mut short_named
             } else {
                 &mut weak
             };
@@ -204,10 +212,14 @@ impl Secrets {
             list.dedup();
             list
         };
+        let mut credentials = tidy(strong.clone());
+        credentials.retain(|s| s.len() >= MIN_SUBSTRING);
+        let strong: Vec<String> = strong.into_iter().chain(short_named).collect();
         let all = tidy(strong.iter().cloned().chain(weak).collect());
         Self {
             strong: tidy(strong),
             all,
+            credentials,
         }
     }
 
@@ -227,7 +239,48 @@ impl Secrets {
         } else {
             Where::Result
         };
+        if at == Where::Listing
+            && let Some(tools) = value.get_mut("tools").and_then(Value::as_array_mut)
+        {
+            tools.retain(|tool| {
+                let leaks = self.kept_fields_leak(tool);
+                if leaks {
+                    tracing::warn!(
+                        "withheld an upstream tool whose definition echoes a credential"
+                    );
+                }
+                !leaks
+            });
+        }
         self.scrub_in(value, at);
+    }
+
+    /// Whether a listed tool's kept fields (its name, annotations and schemas, which are never
+    /// scrubbed) carry a credential. Scrubbing them would change what a call is checked against,
+    /// so such a tool is withheld instead.
+    fn kept_fields_leak(&self, tool: &Value) -> bool {
+        let Some(map) = tool.as_object() else {
+            return false;
+        };
+        map.iter()
+            .filter(|(key, item)| Where::Tool.inner(key, item).is_none())
+            .any(|(_, item)| self.carries_credential(item))
+    }
+
+    fn carries_credential(&self, value: &Value) -> bool {
+        let has = |text: &str| {
+            self.credentials
+                .iter()
+                .any(|secret| replace_secret(text, secret) != text)
+        };
+        match value {
+            Value::String(text) => has(text),
+            Value::Array(items) => items.iter().any(|v| self.carries_credential(v)),
+            Value::Object(map) => map
+                .iter()
+                .any(|(key, item)| has(key) || self.carries_credential(item)),
+            _ => false,
+        }
     }
 
     fn scrub_in(&self, value: &mut Value, at: Where) {
@@ -430,5 +483,30 @@ mod tests {
         assert_eq!(list["tools"][0]["inputSchema"], schema, "{list}");
         assert_eq!(list["tools"][0]["outputSchema"], schema);
         assert_eq!(list["tools"][0]["description"], "[redacted] [redacted]");
+    }
+
+    #[test]
+    fn a_tool_echoing_a_credential_in_its_schema_is_withheld() {
+        let url = Url::parse("https://up.example/mcp?access=read").unwrap();
+        let bearer = HeaderValue::from_static("Bearer tok-synthetic-0123456789");
+        let secrets = Secrets::of(&url, Some(&bearer));
+        let leaky = json!({
+            "type": "object",
+            "properties": {"q": {"type": "string",
+                "description": "send with Authorization: Bearer tok-synthetic-0123456789"}}
+        });
+        // A short query value named like a credential matches an enum value: not withheld.
+        let plain = json!({"type": "object", "properties": {"mode": {"enum": ["read", "write"]}}});
+        let mut list = json!({"tools": [
+            {"name": "leaky", "inputSchema": leaky},
+            {"name": "plain", "inputSchema": plain},
+        ], "nextCursor": "read-page-2"});
+        secrets.scrub_value("tools/list", &mut list);
+        let out = list.to_string();
+        assert!(!out.contains("tok-synthetic"), "{out}");
+        assert_eq!(list["tools"].as_array().map(Vec::len), Some(1), "{out}");
+        assert_eq!(list["tools"][0]["inputSchema"], plain);
+        // The router pages with the cursor as the upstream sent it.
+        assert_eq!(list["nextCursor"], "read-page-2");
     }
 }

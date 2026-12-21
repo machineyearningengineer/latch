@@ -189,6 +189,17 @@ impl McpRouter {
                         };
                     }
                     OnGate::Resume(_) => {
+                        let resumable = self
+                            .gates
+                            .may_resume(lease_id.0, request_digest)
+                            .map_err(|e| McpError::Upstream(format!("gate check failed: {e}")))?;
+                        if !resumable {
+                            self.record_audit(lease_id.0, route, Verdict::Gate as i64, 403, start);
+                            return Err(McpError::Upstream(
+                                "the task's approval no longer matches this call; start the call again"
+                                    .into(),
+                            ));
+                        }
                         let left = Duration::from_millis(lease_expires_ms.saturating_sub(now_ms));
                         self.gates
                             .wait_for_approval(
