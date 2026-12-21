@@ -3,8 +3,9 @@
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{BufRead, BufReader, Read, Write},
-    process::{Command, Stdio},
+    io::{BufRead, BufReader, Lines, Read, Write},
+    path::Path,
+    process::{Child, ChildStdout, Command, Stdio},
 };
 
 #[test]
@@ -65,7 +66,7 @@ for line in sys.stdin:
         union=tool('union',True)
         union['inputSchema']['anyOf']=[{}]
         tools=[tool('get_item',True),tool('add_item'),tool('delete_item',False,True),bad,union]
-        if route=='large': tools=[tool('get_'+str(i),True) for i in range(30)]
+        if route=='large': tools=[tool('get_'+str(i),True) for i in range(60)]
         if route=='dense':
             tools=[tool('get_item',True)]
             tools[0]['inputSchema']['properties']['id']['description']='12a'*3000
@@ -302,64 +303,19 @@ fn common_upstream_schemas_stay_usable() {
         {"name":"save_page","inputSchema":{"type":"object","properties":{"page":{"$ref":"#/$defs/Page"}},
             "$defs":{"Page":{"type":"object","properties":{"title":{"type":"string"}}}}}}
     ]);
-    let (trace, script) = (dir.join("calls"), dir.join("mock.py"));
-    fs::write(dir.join("tools.json"), tools.to_string()).unwrap();
-    fs::write(
-        &script,
-        r#"import sys,json
-tools,trace=sys.argv[1:]
-for line in sys.stdin:
-    m=json.loads(line)
-    if 'id' not in m: continue
-    if m['method']=='initialize': r=dict(protocolVersion='2025-11-25',capabilities=dict(tools={}),serverInfo=dict(name='mock',version='1'))
-    elif m['method']=='tools/list': r=dict(tools=json.load(open(tools)))
-    else:
-        text=json.dumps(m['params']['arguments'],sort_keys=True)
-        with open(trace,'a') as f: print(text,file=f)
-        r=dict(content=[dict(type='text',text=text)])
-    print(json.dumps(dict(jsonrpc='2.0',id=m['id'],result=r)),flush=True)
-"#,
-    )
-    .unwrap();
-    fs::write(
-        dir.join("config.toml"),
-        format!(
-            "[routes.real]\nkind=\"stdio\"\ncommand=\"python3\"\nargs=[\"{}\",\"{}\",\"{}\"]\nlifecycle=\"keep-alive\"\n",
-            script.display(),
-            dir.join("tools.json").display(),
-            trace.display()
-        ),
-    )
-    .unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_latch"))
-        .args(["mcp", "serve", "--compact"])
-        .current_dir(dir)
-        .env("LATCH_HOME", dir)
-        .env("LATCH_MASTER_KEY_FILE", dir.join("key"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut out = BufReader::new(child.stdout.take().unwrap()).lines();
-    let mut call = |name: &str, arguments: Value| -> Value {
-        writeln!(
-            child.stdin.as_mut().unwrap(),
-            "{}",
-            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}})
-        )
-        .unwrap();
-        serde_json::from_str(&out.next().unwrap().unwrap()).unwrap()
-    };
-    let mut search = |query: &str| -> Vec<Value> {
-        let found = call("search_tools", json!({"query":query}));
-        serde_json::from_str(found["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
-    };
-    assert_eq!(search("").len(), 3);
-    assert_eq!(search("search the web")[0]["name"], "real__web_search");
-    assert_eq!(search("webhooks")[0]["name"], "real__create_monitor");
-    let short = search("monitor page")[0]["description"].to_string();
+    let mut serve = Serve::start(dir, &tools, "keep-alive");
+    let trace = dir.join("calls");
+    assert_eq!(serve.search("").len(), 3);
+    assert_eq!(
+        serve.search("search the web")[0]["name"],
+        "real__web_search"
+    );
+    assert!(serve.search("search the web")[0]["inputSchema"].is_object());
+    assert_eq!(serve.search("zebra")[0]["routes"], json!(["real"]));
+    assert_eq!(serve.search("webhooks")[0]["name"], "real__create_monitor");
+    let short = serve.search("page monitor")[0]["description"].to_string();
     assert!(short.ends_with("detail…\""), "{short}");
-    let full = search("real__create_monitor");
+    let full = serve.search("real__create_monitor");
     assert_eq!(full.len(), 1);
     assert!(
         full[0]["description"]
@@ -380,7 +336,7 @@ for line in sys.stdin:
         ("real__save_page", json!({"page":{"title":"t"}})),
     ];
     for (tool, arguments) in &good {
-        let done = call("write_tool", json!({"tool":tool,"arguments":arguments}));
+        let done = serve.call("write_tool", json!({"tool":tool,"arguments":arguments}));
         let echoed: Value =
             serde_json::from_str(done["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(echoed, *arguments);
@@ -403,15 +359,139 @@ for line in sys.stdin:
             "arguments.page.titel",
         ),
     ] {
-        let refused = call("write_tool", json!({"tool":tool,"arguments":arguments}));
+        let refused = serve.call("write_tool", json!({"tool":tool,"arguments":arguments}));
         assert_eq!(refused["error"]["code"], -32602);
         let why = refused["error"]["message"].as_str().unwrap();
         assert!(why.contains(field), "{why}");
     }
-    assert_eq!(
-        fs::read_to_string(&trace).unwrap().lines().count(),
-        good.len()
+    let misplaced = serve.call("write_tool", json!({"tool":"real__web_search","query":"a"}));
+    assert!(misplaced.to_string().contains("inside"), "{misplaced}");
+    let direct = serve.call("real__web_search", json!({"query":"a"}));
+    assert!(
+        direct.to_string().contains("through write_tool"),
+        "{direct}"
     );
-    drop(child.stdin.take());
-    assert!(child.wait().unwrap().success());
+    // Scripts get the same checks.
+    let script =
+        |args: &str| json!({"script":format!("return latch.call('real__web_search', {args})")});
+    let refused = serve.call("eval", script("{query='a', extra=1}"));
+    assert!(refused.to_string().contains("arguments.extra"), "{refused}");
+    let calls = || fs::read_to_string(&trace).unwrap().lines().count();
+    assert_eq!(calls(), good.len());
+    assert!(serve.call("eval", script("{query='a'}"))["result"].is_object());
+    assert_eq!(calls(), good.len() + 1);
+    serve.stop();
+}
+
+/// A model cannot ask for `tools/list`, so searching again has to be enough.
+#[test]
+fn searching_again_recovers_from_a_changed_tool() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let tool = |field: &str| json!([{"name":"get_page","inputSchema":{"type":"object","properties":{field:{"type":"string"}}}}]);
+    let mut serve = Serve::start(dir, &tool("id"), "on-demand");
+    assert!(serve.search("page")[0]["inputSchema"]["properties"]["id"].is_object());
+    let old = json!({"tool":"real__get_page","arguments":{"id":"1"}});
+    let new = json!({"tool":"real__get_page","arguments":{"url":"1"}});
+    assert!(serve.call("write_tool", old.clone())["result"].is_object());
+
+    fs::write(dir.join("tools.json"), tool("url").to_string()).unwrap();
+    forget_listings(dir);
+    let refused = serve.call("write_tool", old.clone());
+    assert!(
+        refused.to_string().contains("Search for it again"),
+        "{refused}"
+    );
+    assert!(serve.search("page")[0]["inputSchema"]["properties"]["url"].is_object());
+    assert_eq!(serve.call("write_tool", old)["error"]["code"], -32602);
+    assert!(serve.call("write_tool", new)["result"].is_object());
+    assert_eq!(
+        fs::read_to_string(dir.join("calls"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+    serve.stop();
+}
+
+/// Drops the on-disk tool listings, as their expiry would.
+fn forget_listings(dir: &Path) {
+    let mut pending = vec![dir.to_owned()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.file_name().unwrap() == "real.json" {
+                fs::remove_file(path).unwrap();
+            }
+        }
+    }
+}
+
+/// `latch mcp serve --compact` in front of one mock server that echoes its arguments.
+struct Serve {
+    child: Child,
+    out: Lines<BufReader<ChildStdout>>,
+}
+
+impl Serve {
+    fn start(dir: &Path, tools: &Value, lifecycle: &str) -> Self {
+        let script = dir.join("mock.py");
+        fs::write(dir.join("tools.json"), tools.to_string()).unwrap();
+        fs::write(
+            &script,
+            r#"import sys,json
+tools,trace=sys.argv[1:]
+for line in sys.stdin:
+    m=json.loads(line)
+    if 'id' not in m: continue
+    if m['method']=='initialize': r=dict(protocolVersion='2025-11-25',capabilities=dict(tools={}),serverInfo=dict(name='mock',version='1'))
+    elif m['method']=='tools/list': r=dict(tools=json.load(open(tools)))
+    else:
+        text=json.dumps(m['params']['arguments'],sort_keys=True)
+        with open(trace,'a') as f: print(text,file=f)
+        r=dict(content=[dict(type='text',text=text)])
+    print(json.dumps(dict(jsonrpc='2.0',id=m['id'],result=r)),flush=True)
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("config.toml"),
+            format!(
+                "[routes.real]\nkind=\"stdio\"\ncommand=\"python3\"\nargs=[\"{}\",\"{}\",\"{}\"]\nlifecycle=\"{lifecycle}\"\n",
+                script.display(),
+                dir.join("tools.json").display(),
+                dir.join("calls").display()
+            ),
+        )
+        .unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_latch"))
+            .args(["mcp", "serve", "--compact"])
+            .current_dir(dir)
+            .env("LATCH_HOME", dir)
+            .env("LATCH_MASTER_KEY_FILE", dir.join("key"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = BufReader::new(child.stdout.take().unwrap()).lines();
+        Self { child, out }
+    }
+    fn call(&mut self, name: &str, arguments: Value) -> Value {
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+        writeln!(self.child.stdin.as_mut().unwrap(), "{request}").unwrap();
+        let reply: Value = serde_json::from_str(&self.out.next().unwrap().unwrap()).unwrap();
+        assert_ne!(reply.get("result").is_some(), reply.get("error").is_some());
+        reply
+    }
+    fn search(&mut self, query: &str) -> Vec<Value> {
+        let found = self.call("search_tools", json!({"query":query}));
+        serde_json::from_str(found["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+    fn stop(mut self) {
+        drop(self.child.stdin.take());
+        assert!(self.child.wait().unwrap().success());
+    }
 }

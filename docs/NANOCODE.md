@@ -12,13 +12,17 @@ latch mcp nanocode --servers github,linear
 
 Merge the printed `mcpServers.latch` entry into [Nanocode's MCP configuration](https://github.com/nanocodexyz/nanocode/blob/master/bin/nanocode/src/mcp_config.rs) at `<Nanocode home>/mcp.json`. Keep any existing server entries. The command prints JSON and leaves your files untouched. The launching process needs `latch` on its PATH. Use `--profile <name>` to select a configured profile. Check the working directory too, since Latch applies repository restrictions there.
 
-Use `search_tools` to find a tool by keyword or route, best match first. Search an exact ID for its full description. Pass the result's `name` as `tool` and its inputs as `arguments` to the returned `caller`. For example, `read_tool` accepts `{"tool":"alpha__ping"}`. Only applicable callers appear. `write_tool` includes tools with unknown effects. `run_destructive_tool` handles destructive hints and common destructive verbs when that hint is missing. Follow `nextOffset` with `offset` for another page.
+Use `search_tools` to find a tool by keyword or route, best match first. The top five matches include their input schema. Search an exact name for one tool's schema and full description. Pass the result's `name` as `tool` and its inputs as `arguments` to the returned `caller`. For example, `read_tool` accepts `{"tool":"alpha__ping"}`. Only applicable callers appear. `write_tool` includes tools with unknown effects. `run_destructive_tool` handles destructive hints and names such as `delete_item` or `remove_user` when that hint is missing. Follow `nextOffset` with `offset` for another page.
+
+If an upstream changes a tool after you found it, Latch refuses the call. Search again to get the new definition. A server that takes over ten seconds to start is left out at first and appears in a later search.
 
 To narrow a stdio session, append `--read-only --toolsets github` or a single argument `?read_only=true&toolsets=github` to the generated command. Toolsets are comma-separated route names intersected with existing restrictions. Read-only discovery requires an upstream read hint. Only use trusted upstream servers as hints are self-reported. Credentials stay in Latch. Discovery can start enabled servers.
 
-Without `--compact`, Latch lists up to 24 tools directly with the route last (`ping_alpha`, with `alpha__ping` still accepted) and switches to compact discovery at 5,500 catalog bytes or 25 tools. Results are cut at 32 KiB of text, with a note saying so. Images and audio pass whole. A cut call has already run, so narrow the request instead of repeating a write.
+Without `--compact`, Latch lists up to 24 tools directly with the route last (`ping_alpha`, with `alpha__ping` still accepted) and switches to compact discovery at 5,500 catalog bytes or 25 tools. Results are cut at 32 KiB of text, with a note saying so. Images, audio and binary files pass whole. A cut call has already run, so narrow the request instead of repeating a write.
 
-Latch hides a tool that takes a credential or whose input is a union at the root, and prints its name and the reason to stderr at startup. Nested unions, local `$ref`s and free-form objects work as the upstream defines them. Rejected arguments name the field to fix.
+Latch hides a tool that has a credential field or whose input is a union at the root. It prints the name and reason to stderr, along with any route that did not list its tools. Nested unions, local `$ref`s and free-form objects work as the upstream defines them. Rejected arguments name the field to fix. The credential check goes by field name, so treat it as a guard against mistakes.
+
+After updating Latch, run `latch up --restart` when idle. An older daemon does not pass on read-only and destructive hints, and `mcp serve` says so on stderr.
 
 For stateful stdio servers, `lifecycle = "keep-alive"` keeps the process running between calls. Use `lifecycle = "idle"` for stateless servers that can restart after five idle minutes. The default `on-demand` launches a separate process per call and caches tool listings.
 

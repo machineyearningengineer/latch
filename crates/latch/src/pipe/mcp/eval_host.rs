@@ -85,11 +85,10 @@ impl McpRouter {
                 route: Option<String>,
             ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
                 Box::pin(async move {
-                    let mut tools = self
+                    let (mut tools, _) = self
                         .router
-                        .search_scoped(&query, route.as_deref(), self.allowed_routes.as_ref())
-                        .await
-                        .map_err(|e| e.to_string())?;
+                        .discover(&query, route.as_deref(), self.allowed_routes.as_ref())
+                        .await;
                     if let Some(allow) = &self.allowed_routes {
                         tools.retain(|t| allow.contains(&t.route));
                     }

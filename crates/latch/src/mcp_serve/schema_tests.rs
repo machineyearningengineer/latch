@@ -24,7 +24,7 @@ fn nested_unions_accept_each_shape_and_still_reject_typos() {
         json!([{"type":"web","x":1}]),
     ] {
         let err = check(&s, &json!({"sources":bad})).unwrap_err();
-        assert!(err.starts_with("arguments.sources[0] "), "{err}");
+        assert!(err.starts_with("arguments.sources[0]"), "{err}");
     }
 }
 
@@ -125,4 +125,70 @@ fn unusable_roots_are_hidden_with_a_reason() {
         let mut schema = schema;
         assert!(strict(&mut schema).unwrap_err().contains(why));
     }
+}
+
+#[test]
+fn a_hostile_schema_cannot_run_away() {
+    let mut chain = json!({"End":{"type":"integer"}});
+    for i in 0..30 {
+        let next = if i == 29 {
+            "End".into()
+        } else {
+            format!("N{}", i + 1)
+        };
+        let next = json!({"$ref":format!("#/$defs/{next}")});
+        chain[format!("N{i}")] = json!({"allOf":[next, next]});
+    }
+    chain["Loop"] = json!({"anyOf":[{"$ref":"#/$defs/Loop"},{"$ref":"#/$defs/Loop"}]});
+    let s = tightened(json!({"type":"object","$defs":chain,
+        "properties":{"loop":{"$ref":"#/$defs/Loop"},"chain":{"$ref":"#/$defs/N0"}}}));
+    let started = std::time::Instant::now();
+    for args in [json!({"loop":"s"}), json!({"chain":1})] {
+        assert!(check(&s, &args).is_err());
+    }
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[test]
+fn definitions_that_share_an_object_stay_open() {
+    let defs = json!({"A":{"type":"object","properties":{"a":{"type":"integer"}}},
+                      "B":{"type":"object","properties":{"b":{"type":"integer"}}}});
+    for item in [
+        json!({"$ref":"#/$defs/A","properties":{"kind":{"type":"string"}}}),
+        json!({"properties":{"kind":{"type":"string"}},"anyOf":[{"$ref":"#/$defs/A"},{"$ref":"#/$defs/B"}]}),
+    ] {
+        let s = tightened(json!({"type":"object","properties":{"item":item},"$defs":defs}));
+        check(&s, &json!({"item":{"a":1,"kind":"x"}})).unwrap();
+        assert!(check(&s, &json!({"item":{"a":"x","b":"x"}})).is_err());
+    }
+    // Used on their own, the same definitions reject a typo.
+    let s = tightened(json!({"type":"object","$defs":defs,"properties":{"item":
+        {"oneOf":[{"$ref":"#/$defs/A"},{"$ref":"#/$defs/B"}]}}}));
+    check(&s, &json!({"item":{"b":1}})).unwrap();
+    assert!(check(&s, &json!({"item":{"c":1}})).is_err());
+}
+
+#[test]
+fn numbers_and_tuples_follow_json_schema() {
+    let s = tightened(object(json!({
+        "size":{"enum":[1,2]},
+        "pair":{"type":"array","prefixItems":[{"type":"string"},{"type":"object","properties":{"x":{"type":"integer"}}}]}
+    })));
+    check(&s, &json!({"size":1.0,"pair":["a",{"x":1},"more"]})).unwrap();
+    assert!(check(&s, &json!({"pair":["a",{"y":1}]})).is_err());
+    assert_eq!(
+        check(&s, &json!({"size":3})).unwrap_err(),
+        "arguments.size must be one of [1,2]"
+    );
+}
+
+#[test]
+fn a_union_error_names_the_shape_the_caller_meant() {
+    let s = tightened(object(json!({"source":{"anyOf":[
+        {"type":"string"},{"type":"object","properties":{"type":{"type":"string"}}}
+    ]}})));
+    assert_eq!(
+        check(&s, &json!({"source":{"typ":"web"}})).unwrap_err(),
+        "arguments.source.typ is not a declared field"
+    );
 }

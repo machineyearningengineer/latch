@@ -135,3 +135,33 @@ lifecycle="keep-alive"
     );
     router.shutdown().await;
 }
+
+#[test]
+fn a_selection_follows_the_upstream_definition_not_the_tightened_copy() {
+    use crate::mcp_serve::catalog::{fingerprint, matches_selection, normalize};
+    let schema = |max: f64| json!({"type":"object","properties":{"n":{"type":"number","maximum":max},"free":{"type":"object","properties":{"a":{}}}}});
+    let mut tool = NamespacedTool {
+        route: "demo".into(),
+        tool: "ping".into(),
+        wire_name: "demo__ping".into(),
+        description: None,
+        input_schema: schema(0.1234567890123),
+        annotations: None,
+    };
+    let selection = fingerprint(&tool.input_schema, &None);
+    let upstream = |max| McpToolDef {
+        name: "ping".into(),
+        description: Some("reworded".into()),
+        input_schema: schema(max),
+        annotations: None,
+    };
+    assert!(matches_selection(&upstream(0.1234567890123), &selection));
+    // A last digit moved by a JSON round trip is not a change. A real one is.
+    assert!(matches_selection(
+        &upstream(0.123_456_789_012_300_02),
+        &selection
+    ));
+    assert!(!matches_selection(&upstream(0.2), &selection));
+    normalize(&mut tool).unwrap();
+    assert_ne!(tool.input_schema, schema(0.1234567890123));
+}

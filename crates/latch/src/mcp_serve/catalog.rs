@@ -14,6 +14,8 @@ struct Entry {
     /// The upstream's own description. `tool.description` holds the short form.
     full: String,
     selection: String,
+    name_words: Vec<String>,
+    text_words: Vec<String>,
 }
 
 impl Entry {
@@ -24,30 +26,57 @@ impl Entry {
         let full = tool.description.clone().unwrap_or_default();
         match normalize(&mut tool) {
             Ok(()) => Ok(Self {
-                tool,
-                full,
                 selection,
+                name_words: words(&tool.wire_name),
+                text_words: words(&full),
+                full,
+                tool,
             }),
             Err(why) => Err((tool.wire_name, why)),
         }
     }
 
-    /// How well the search terms fit. A term in the name outweighs any in the description.
-    fn score(&self, terms: &[String]) -> usize {
-        let name = self.tool.wire_name.to_lowercase();
-        let text = self.full.to_lowercase();
-        terms
-            .iter()
-            .map(|term| {
-                if name.contains(term) {
-                    terms.len() + 1
-                } else {
-                    usize::from(text.contains(term))
-                }
-            })
-            .sum()
+    /// 3 for a word in the name, 1 for one in the description, else 0.
+    fn fit(&self, term: &str) -> u8 {
+        let has = |words: &[String]| words.iter().any(|word| same_word(term, word));
+        if has(&self.name_words) {
+            3
+        } else {
+            u8::from(has(&self.text_words))
+        }
     }
 }
+
+/// Lowercase words, split at punctuation and at camelCase.
+fn words(text: &str) -> Vec<String> {
+    let mut words = vec![String::new()];
+    let mut lower = false;
+    for c in text.chars() {
+        if !c.is_alphanumeric() || (c.is_uppercase() && lower) {
+            words.push(String::new());
+        }
+        if c.is_alphanumeric() {
+            words
+                .last_mut()
+                .unwrap_or(&mut String::new())
+                .extend(c.to_lowercase());
+        }
+        lower = c.is_lowercase();
+    }
+    words.retain(|word| !word.is_empty());
+    words
+}
+
+/// Equal, or one extends the other, as in `record` and `records`. Short words must be equal.
+fn same_word(a: &str, b: &str) -> bool {
+    a == b || (a.len().min(b.len()) >= 4 && (a.starts_with(b) || b.starts_with(a)))
+}
+
+/// Words that say nothing about which tool is meant.
+const FILLER: [&str; 26] = [
+    "a", "an", "and", "all", "are", "at", "by", "for", "from", "how", "i", "in", "into", "is",
+    "it", "me", "my", "of", "on", "or", "that", "the", "this", "to", "what", "with",
+];
 
 pub(crate) fn normalize(t: &mut NamespacedTool) -> Result<(), &'static str> {
     if !latch_kernel::ToolId::parse_wire(&t.wire_name)
@@ -75,20 +104,31 @@ fn shorten(text: &str) -> String {
     format!("{}…", cut[..end].trim_end())
 }
 
+/// Marks a tool whose upstream gives no destructive hint.
+const DESTRUCTIVE: [&str; 9] = [
+    "delete",
+    "remove",
+    "drop",
+    "destroy",
+    "purge",
+    "erase",
+    "wipe",
+    "truncate",
+    "overwrite",
+];
+
 fn group(t: &NamespacedTool) -> &'static str {
     let a = t.annotations.clone().unwrap_or_default();
-    let verb = t
-        .tool
-        .split(['_', '-', '.'])
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+    let name = words(&t.tool);
+    let reads = matches!(
+        name.first().map(String::as_str),
+        Some("get" | "list" | "read" | "search" | "find" | "describe")
+    );
     if a.destructive_hint == Some(true)
         || (a.destructive_hint.is_none()
-            && matches!(
-                verb.as_str(),
-                "delete" | "drop" | "overwrite" | "destroy" | "purge" | "erase" | "truncate"
-            ))
+            && a.read_only_hint != Some(true)
+            && !reads
+            && name.iter().any(|word| DESTRUCTIVE.contains(&word.as_str())))
     {
         DESTROY
     } else if a.read_only_hint == Some(true) {
@@ -122,13 +162,33 @@ fn direct(t: &NamespacedTool) -> Value {
     )
 }
 
+pub(crate) const CHANGED: &str =
+    "Tool definition changed. Search for it again, or refresh tools/list, before retrying.";
+
+/// The schema with long decimals rounded. Their last digit can move when the daemon passes
+/// them on as JSON.
+fn stable(schema: &Value) -> Value {
+    match schema {
+        Value::Number(n) if n.is_f64() => {
+            json!(format!("{:.12e}", n.as_f64().unwrap_or_default()))
+        }
+        Value::Array(items) => items.iter().map(stable).collect(),
+        Value::Object(fields) => fields
+            .iter()
+            .map(|(k, v)| (k.clone(), stable(v)))
+            .collect::<serde_json::Map<_, _>>()
+            .into(),
+        other => other.clone(),
+    }
+}
+
 // Bind the selection to the upstream schema and effect hints seen by the caller.
 // Descriptions may change independently without invalidating a selection.
 pub(crate) fn fingerprint(
     schema: &Value,
     annotations: &Option<crate::pipe::mcp::protocol::McpToolAnnotationsWire>,
 ) -> String {
-    blake3::hash(json!([schema, annotations]).to_string().as_bytes())
+    blake3::hash(json!([stable(schema), annotations]).to_string().as_bytes())
         .to_hex()
         .to_string()
 }
@@ -151,7 +211,9 @@ pub struct Catalog {
     pub listed: Vec<Value>,
     /// Tools left out because they cannot be called safely, and why. For the operator only.
     pub hidden: Vec<(String, &'static str)>,
-    compact: bool,
+    /// Routes that could not list their tools this time.
+    pub unavailable: Vec<String>,
+    pub compact: bool,
 }
 impl Catalog {
     pub fn new(mut tools: Vec<NamespacedTool>, compact: bool, read_only: bool) -> Self {
@@ -193,6 +255,7 @@ impl Catalog {
                     tools,
                     listed,
                     hidden,
+                    unavailable: Vec::new(),
                     compact: false,
                 };
             }
@@ -215,6 +278,7 @@ impl Catalog {
             tools,
             listed,
             hidden,
+            unavailable: Vec::new(),
             compact: true,
         }
     }
@@ -223,11 +287,21 @@ impl Catalog {
             return "No tools available in this session.".into();
         }
         if self.compact {
-            "Use search_tools first, then pass the returned ID and arguments to its caller. Never include credentials.".into()
+            format!(
+                "Use search_tools first, then pass the returned ID and arguments to its caller. Never include credentials. Routes: {}.",
+                self.routes().join(", ")
+            )
         } else {
             "Call a listed tool by its exact ID. Never include credentials.".into()
         }
     }
+    fn routes(&self) -> Vec<&str> {
+        let mut routes: Vec<_> = self.tools.iter().map(|e| e.tool.route.as_str()).collect();
+        routes.sort_unstable();
+        routes.dedup();
+        routes
+    }
+
     /// Turns a client's call into a search result or one upstream call. The error tells the
     /// caller what to fix; nothing has reached an upstream yet.
     pub fn resolve(&self, name: &str, args: Value, legacy: bool) -> Result<Dispatch, String> {
@@ -243,8 +317,13 @@ impl Catalog {
                 .listed
                 .iter()
                 .find(|d| d["name"] == key || (alias && d["name"] != SEARCH))
-                .ok_or(UNKNOWN)?;
-            schema::check(&def["inputSchema"], &args)?;
+                .ok_or_else(
+                    || match self.tools.iter().find(|e| e.tool.wire_name == name) {
+                        Some(e) => format!("Call {name} through {}.", group(&e.tool)),
+                        None => UNKNOWN.into(),
+                    },
+                )?;
+            check_wrapper_args(key, &def["inputSchema"], &args)?;
             if key == SEARCH {
                 return Ok(Dispatch::Search(self.search(&args, name == "search")));
             }
@@ -274,47 +353,48 @@ impl Catalog {
     }
 
     fn search(&self, args: &Value, legacy: bool) -> Value {
-        let terms: Vec<String> = args["query"]
+        let query = args["query"]
             .as_str()
             .unwrap_or_default()
-            .split_whitespace()
-            .map(str::to_lowercase)
-            .collect();
-        let mut found: Vec<(usize, &Entry)> = self
+            .trim()
+            .to_lowercase();
+        let mut found: Vec<&Entry> = self
             .tools
             .iter()
             .filter(|e| args["route"].as_str().is_none_or(|r| r == e.tool.route))
-            .map(|e| (e.score(&terms), e))
-            .filter(|(score, _)| terms.is_empty() || *score > 0)
             .collect();
-        if let [term] = terms.as_slice()
-            && let Some(exact) = found
-                .iter()
-                .find(|(_, e)| e.tool.wire_name.to_lowercase() == *term)
-                .copied()
+        if let Some(exact) = found
+            .iter()
+            .find(|e| e.tool.wire_name.to_lowercase() == query)
         {
             found = vec![exact];
+        } else if !query.is_empty() {
+            found = rank(found, &query);
         }
-        // Stable, so equal matches keep catalog order and offsets stay valid between pages.
-        found.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
         let single = found.len() == 1;
         let offset = args["offset"].as_u64().unwrap_or(0);
         let mut results = Vec::new();
         let mut size = 0;
         let mut next = None;
-        for (_, entry) in found
-            .into_iter()
+        for (at, entry) in found
+            .iter()
+            .enumerate()
             .skip(usize::try_from(offset).unwrap_or(usize::MAX))
         {
-            let mut row = if legacy {
-                json!(entry.tool)
+            let tool = &entry.tool;
+            let description = if single && !entry.full.is_empty() {
+                entry.full.chars().take(4000).collect()
             } else {
-                let mut row = direct(&entry.tool);
-                row["caller"] = json!(group(&entry.tool));
-                row
+                tool.description.clone().unwrap_or_default()
             };
-            if single && !entry.full.is_empty() {
-                row["description"] = json!(entry.full.chars().take(4000).collect::<String>());
+            let mut row = if legacy {
+                json!(tool)
+            } else {
+                json!({"name":tool.wire_name,"caller":group(tool)})
+            };
+            row["description"] = json!(description);
+            if !legacy && !query.is_empty() && at < WITH_SCHEMA {
+                row["inputSchema"] = tool.input_schema.clone();
             }
             size += row.to_string().len();
             if size > 12000 && !results.is_empty() {
@@ -328,12 +408,58 @@ impl Catalog {
             }
             results.push(row);
         }
+        if !legacy && found.is_empty() {
+            let mut note = json!({"note":"No tool matched. Try another word, or browse one route.","routes":self.routes()});
+            if !self.unavailable.is_empty() {
+                note["unavailable"] = json!(self.unavailable);
+            }
+            results.push(note);
+        }
         let mut response = json!({"content":[{"type":"text","text":json!(results).to_string()}]});
         if let Some(offset) = next {
             response["nextOffset"] = json!(offset);
         }
         response
     }
+}
+
+/// Search results that carry their input schema. The rest are for browsing.
+const WITH_SCHEMA: usize = 5;
+
+/// Best match first, without entries that fit far worse than the best one.
+fn rank<'a>(entries: Vec<&'a Entry>, query: &str) -> Vec<&'a Entry> {
+    let mut terms = words(query);
+    if terms.iter().any(|t| !FILLER.contains(&t.as_str())) {
+        terms.retain(|t| !FILLER.contains(&t.as_str()));
+    }
+    let mut scored: Vec<(f64, &Entry)> = entries.iter().map(|e| (0.0, *e)).collect();
+    for term in &terms {
+        let fits: Vec<u8> = entries.iter().map(|e| e.fit(term)).collect();
+        let hits = fits.iter().filter(|fit| **fit > 0).count();
+        // A word few tools share says more about which one is meant.
+        #[allow(clippy::cast_precision_loss)]
+        let weight = (1.0 + entries.len() as f64 / hits.max(1) as f64).ln();
+        for ((score, _), fit) in scored.iter_mut().zip(fits) {
+            *score += weight * f64::from(fit);
+        }
+    }
+    // Stable, so equal matches keep catalog order and offsets hold between pages.
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let best = scored.first().map_or(0.0, |(score, _)| *score);
+    if best > 0.0 {
+        return scored
+            .into_iter()
+            .take_while(|(score, _)| *score >= best * 0.4)
+            .map(|(_, e)| e)
+            .collect();
+    }
+    // Part of a word, such as `scrap` for `webscraper`.
+    entries
+        .into_iter()
+        .filter(|e| {
+            e.tool.wire_name.to_lowercase().contains(query) || e.full.to_lowercase().contains(query)
+        })
+        .collect()
 }
 
 pub fn compact_definitions() -> Vec<crate::pipe::mcp::protocol::McpToolDef> {
@@ -347,7 +473,7 @@ pub fn compact_definitions() -> Vec<crate::pipe::mcp::protocol::McpToolDef> {
         "properties":{"tool":{"type":"string"},"arguments":{"type":"object","description":"Fields from the selected input schema. Defaults to {}."}}
     });
     [
-        (SEARCH,"Find tool IDs, input schemas and the matching caller by keyword, best match first. Search an exact ID for its full description. Omit filters to browse all enabled routes."),
+        (SEARCH,"Find tools by keyword, best match first. Top matches include their input schema and the caller to use. Search an exact name for its full description and schema. Omit query to browse, or set route to one service."),
         (READ,"Fetch data with a read-only tool found by search_tools."),
         (WRITE,"Run a tool that may change data. Use the caller returned by search_tools."),
         (DESTROY,"Run a destructive action found by search_tools. Check the target before proceeding.")
@@ -357,23 +483,44 @@ pub fn compact_definitions() -> Vec<crate::pipe::mcp::protocol::McpToolDef> {
     }).collect()
 }
 
-pub fn valid_wrapper(params: &Value, read_only: bool) -> bool {
+fn check_wrapper_args(name: &str, schema: &Value, args: &Value) -> Result<(), String> {
+    schema::check(schema, args).map_err(|why| {
+        if name != SEARCH && why.ends_with(schema::UNDECLARED) {
+            format!("{why}. Put the tool's own fields inside \"arguments\"")
+        } else {
+            why
+        }
+    })
+}
+
+/// Refuses a malformed compact call before any server is started for it.
+pub fn check_wrapper(params: &Value, read_only: bool) -> Result<(), String> {
     let args = params
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
     let name = match params["name"].as_str() {
-        Some("eval") => {
-            return !read_only
-                && args["script"].is_string()
-                && args.as_object().is_some_and(|o| o.len() == 1);
+        Some("eval") if !read_only => {
+            return if args["script"].is_string() && args.as_object().is_some_and(|o| o.len() == 1) {
+                Ok(())
+            } else {
+                Err("eval takes one string, script.".into())
+            };
         }
         Some("search") => SEARCH,
         Some("call") => READ,
         Some(name) => name,
-        None => return false,
+        None => return Err("Missing tool name.".into()),
     };
-    compact_definitions()
-        .iter()
-        .any(|d| d.name == name && schema::check(&d.input_schema, &args).is_ok())
+    match compact_definitions().iter().find(|d| d.name == name) {
+        Some(def) => check_wrapper_args(name, &def.input_schema, &args),
+        // A tool's own ID gets a better answer once the catalog is known.
+        None if name.contains("__") => Ok(()),
+        None => Err("Unknown tool. Check the listed name and caller.".into()),
+    }
+}
+
+/// Whether a call reads the catalog itself, so a stale one should be replaced first.
+pub fn is_search(name: &str) -> bool {
+    matches!(name, SEARCH | "search")
 }

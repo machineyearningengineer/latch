@@ -233,6 +233,10 @@ pub enum DataResponse {
     },
     Tools {
         tools: Vec<NamespacedTool>,
+        /// Searched routes that could not list their tools. A daemon older than this field
+        /// leaves it out, and also leaves out tool annotations.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unavailable: Option<Vec<String>>,
     },
     CallResult {
         result: McpCallResult,

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use latch_kernel::{RouteKey, RouteScope, ToolId, brand};
 use serde_json::{Value, json};
@@ -23,9 +23,6 @@ mod modern;
 pub(crate) mod schema;
 mod skills;
 use catalog::{Catalog, Dispatch};
-
-/// Room for the JSON-RPC and protocol fields around a bounded result.
-const ENVELOPE_BYTES: usize = 1024;
 
 /// Serves an aggregated MCP JSON-RPC 2.0 server over stdio.
 ///
@@ -105,6 +102,9 @@ pub(crate) async fn serve(
 
     let empty = Catalog::default();
     let mut catalog: Option<Catalog> = None;
+    // `None` once a call shows the view is out of date, or while a route is missing from it.
+    let mut loaded_at: Option<Instant> = None;
+    let mut warned_old_daemon = false;
     while let Ok(Some(line)) = stdin.next_line().await {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -140,16 +140,21 @@ pub(crate) async fn serve(
             && method == "tools/call"
             && catalog.is_none()
             && early.is_none()
-            && !catalog::valid_wrapper(&params, read_only)
+            && let Err(why) = catalog::check_wrapper(&params, read_only)
         {
-            early = Some(rpc_error(&id, -32602, "Unknown tool or invalid arguments."));
+            early = Some(rpc_error(&id, -32602, &why));
         }
+        // A model can search but cannot ask for `tools/list`, so searching renews an old view.
+        let searching = method == "tools/call"
+            && catalog.as_ref().is_some_and(|c| c.compact)
+            && catalog::is_search(params["name"].as_str().unwrap_or_default());
+        let mut announce = false;
         if early.as_ref().is_none_or(|r| r.get("error").is_none())
             && matches!(
                 method,
                 "initialize" | "server/discover" | "tools/list" | "tools/call"
             )
-            && (catalog.is_none() || method == "tools/list")
+            && (catalog.is_none() || method == "tools/list" || (searching && stale(loaded_at)))
         {
             match fetch_all_visible_tools(
                 &paths,
@@ -159,16 +164,20 @@ pub(crate) async fn serve(
             )
             .await
             {
-                Ok(tools) => {
-                    let fresh = Catalog::new(tools, compact, read_only);
-                    if catalog
-                        .as_ref()
-                        .is_none_or(|old| old.hidden != fresh.hidden)
-                    {
-                        for (tool, why) in &fresh.hidden {
-                            eprintln!("latch: {tool} is hidden: {why}");
+                Ok((tools, unavailable)) => {
+                    let mut fresh = Catalog::new(tools, compact || searching, read_only);
+                    fresh.unavailable = unavailable.unwrap_or_else(|| {
+                        if !std::mem::replace(&mut warned_old_daemon, true) {
+                            eprintln!("latch: the running daemon is older than this client and does not pass on read-only or destructive hints. Run latch up --restart when idle.");
                         }
-                    }
+                        Vec::new()
+                    });
+                    report(catalog.as_ref(), &fresh);
+                    announce = searching
+                        && catalog
+                            .as_ref()
+                            .is_some_and(|old| old.listed != fresh.listed);
+                    loaded_at = fresh.unavailable.is_empty().then(Instant::now);
                     catalog = Some(fresh);
                 }
                 Err(e) => {
@@ -287,18 +296,18 @@ pub(crate) async fn serve(
         if matches!(method, "initialize" | "server/discover") && reply["result"].is_object() {
             reply["result"]["instructions"] = json!(view.instructions());
         }
-        let bounded = matches!(method, "tools/call" | "tasks/get");
-        let mut fits = true;
-        if bounded && let Some(result) = reply.get_mut("result") {
-            clean_result(result);
-            let target = if result["result"].is_object() {
-                let nested = &mut result["result"];
-                clean_result(nested);
-                nested
-            } else {
-                result
-            };
-            fits = limit::shrink(target, limit::MAX_BYTES - ENVELOPE_BYTES);
+        if method == "initialize" && reply["result"].is_object() {
+            reply["result"]["capabilities"]["tools"] = json!({ "listChanged": true });
+        }
+        if reply["error"]["message"]
+            .as_str()
+            .is_some_and(|why| why.contains("Tool definition changed"))
+        {
+            loaded_at = None;
+            announce |= !view.compact;
+        }
+        if matches!(method, "tools/call" | "tasks/get") {
+            limit::bound(&mut reply);
         }
         let reply = if era.is_some() {
             modern::decorate(reply)
@@ -307,13 +316,10 @@ pub(crate) async fn serve(
         };
 
         if let Ok(mut encoded) = serde_json::to_string(&reply) {
-            if !fits {
-                encoded = rpc_error(
-                    &id,
-                    -32000,
-                    "Response exceeded 32 KiB. The call may have completed. Check before retrying.",
-                )
-                .to_string();
+            if announce && legacy_session {
+                encoded.push_str(
+                    "\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}",
+                );
             }
             encoded.push('\n');
             if stdout.write_all(encoded.as_bytes()).await.is_err() {
@@ -443,50 +449,80 @@ fn is_repo_blocked_tool(blocked: &BTreeSet<String>, wire_name: &str, bare_tool: 
         || ToolId::parse_wire(wire_name).is_ok_and(|id| blocked.contains(id.tool().as_str()))
 }
 
+/// How long a search trusts the last discovery. The router keeps its own cache as long.
+const CATALOG_AGE: Duration = Duration::from_secs(60);
+
+fn stale(loaded_at: Option<Instant>) -> bool {
+    loaded_at.is_none_or(|at| at.elapsed() > CATALOG_AGE)
+}
+
+/// Tells the operator what this session leaves out, once per change.
+fn report(old: Option<&Catalog>, fresh: &Catalog) {
+    if old.is_none_or(|old| old.hidden != fresh.hidden) {
+        for (tool, why) in &fresh.hidden {
+            eprintln!("latch: {tool} is hidden: {why}");
+        }
+    }
+    if old.is_none_or(|old| old.unavailable != fresh.unavailable) {
+        for route in &fresh.unavailable {
+            eprintln!("latch: {route} did not list its tools");
+        }
+    }
+}
+
+type Found = (
+    Vec<crate::pipe::mcp::NamespacedTool>,
+    // Routes that did not answer. `None` from a daemon too old to say.
+    Option<Vec<String>>,
+);
+
 async fn fetch_all_visible_tools(
     paths: &StatePaths,
     local_router: Option<&Arc<McpRouter>>,
     allowed_set: Option<&BTreeSet<String>>,
     repo_blocked: &BTreeSet<String>,
-) -> Result<Vec<crate::pipe::mcp::NamespacedTool>, String> {
-    // Use existing single-route IPC even with an older daemon. An empty scope
-    // performs no discovery at all.
-    let routes = match allowed_set {
-        Some(allowed) => allowed.iter().cloned().map(Some).collect::<Vec<_>>(),
-        None => vec![None],
-    };
-    let mut tools = Vec::new();
-    for route in routes {
-        let found = if let Some(router) = local_router {
-            router
-                .search_tools("", route.as_deref())
-                .await
-                .map_err(|e| e.to_string())?
-        } else {
-            match send_data(
-                &paths.data_sock,
-                &DataRequest::SearchTools {
-                    query: String::new(),
-                    route,
-                },
-            )
-            .await
-            .map_err(|e| e.to_string())?
-            {
-                DataResponse::Tools { tools } => tools,
-                DataResponse::Error { message, .. } => return Err(message),
-                _ => return Err("unexpected daemon response".to_owned()),
-            }
+) -> Result<Found, String> {
+    let (mut tools, unavailable) = if let Some(router) = local_router {
+        let (tools, unavailable) = router.discover("", None, allowed_set).await;
+        (tools, Some(unavailable))
+    } else {
+        // Use existing single-route IPC even with an older daemon. An empty scope
+        // performs no discovery at all.
+        let routes = match allowed_set {
+            Some(allowed) => allowed.iter().cloned().map(Some).collect::<Vec<_>>(),
+            None => vec![None],
         };
-        tools.extend(found);
-    }
+        let replies = futures_util::future::try_join_all(routes.into_iter().map(|route| async {
+            let request = DataRequest::SearchTools {
+                query: String::new(),
+                route,
+            };
+            match send_data(&paths.data_sock, &request).await {
+                Ok(DataResponse::Tools { tools, unavailable }) => Ok((tools, unavailable)),
+                Ok(DataResponse::Error { message, .. }) => Err(message),
+                Ok(_) => Err("unexpected daemon response".to_owned()),
+                Err(e) => Err(e.to_string()),
+            }
+        }))
+        .await?;
+        let mut tools = Vec::new();
+        let mut unavailable = Some(Vec::new());
+        for (found, missing) in replies {
+            tools.extend(found);
+            unavailable = unavailable.zip(missing).map(|(mut all, more)| {
+                all.extend(more);
+                all
+            });
+        }
+        (tools, unavailable)
+    };
     if let Some(allow) = allowed_set {
         tools.retain(|t| allow.contains(&t.route));
     }
     if !repo_blocked.is_empty() {
         tools.retain(|t| !is_repo_blocked_tool(repo_blocked, &t.wire_name, &t.tool));
     }
-    Ok(tools)
+    Ok((tools, unavailable))
 }
 
 async fn call_tool(
@@ -584,26 +620,6 @@ fn rpc_error(id: &Value, code: i32, message: &str) -> Value {
         "id": id,
         "error": { "code": code, "message": message }
     })
-}
-
-fn clean_result(result: &mut Value) {
-    let Some(obj) = result.as_object_mut() else {
-        return;
-    };
-    obj.retain(|k, v| !v.is_null() && !(k == "isError" && v == false));
-    if let Some(content) = obj.get_mut("content").and_then(Value::as_array_mut) {
-        for block in content {
-            if let Some(fields) = block.as_object_mut() {
-                fields.retain(|k, v| k != "_meta" && !v.is_null());
-            }
-        }
-    }
-    if let Some(data) = obj
-        .get_mut("structuredContent")
-        .and_then(Value::as_object_mut)
-    {
-        data.remove("_meta");
-    }
 }
 
 #[cfg(test)]

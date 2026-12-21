@@ -1,68 +1,175 @@
-//! Keeps one tool result from filling a context window without losing a completed call.
+//! Keeps one reply from filling a context window without losing a completed call.
 use serde_json::{Value, json};
 
-pub(crate) const MAX_BYTES: usize = 32_768;
+const MAX_BYTES: usize = 32_768;
+/// Room for the JSON-RPC and protocol fields around a result.
+const ENVELOPE_BYTES: usize = 1024;
+const NOTE_BYTES: usize = 256;
+const MAX_ERROR_CHARS: usize = 4000;
 
-/// Bytes the model reads as text. Image and audio data is sent as media, not tokens.
-fn text_size(result: &Value) -> usize {
-    let media: usize = result["content"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|block| matches!(block["type"].as_str(), Some("image" | "audio")))
-        .filter_map(|block| block["data"].as_str())
-        .map(str::len)
-        .sum();
-    result.to_string().len().saturating_sub(media)
+/// Strips internal fields from a `tools/call` or `tasks/get` reply and cuts it to 32 KiB.
+pub(crate) fn bound(reply: &mut Value) {
+    if let Some(Value::String(message)) = reply.pointer_mut("/error/message")
+        && let Some((end, _)) = message.char_indices().nth(MAX_ERROR_CHARS)
+    {
+        message.truncate(end);
+        message.push_str(" [cut by Latch]");
+    }
+    let Some(result) = reply.get_mut("result") else {
+        return;
+    };
+    clean(result);
+    let target = if result["result"].is_object() {
+        let nested = &mut result["result"];
+        clean(nested);
+        nested
+    } else {
+        result
+    };
+    if !shrink(target, MAX_BYTES - ENVELOPE_BYTES) {
+        let id = reply["id"].clone();
+        *reply = json!({"jsonrpc":"2.0","id":id,"error":{
+            "code":-32000,
+            "message":"Response exceeded 32 KiB. The call may have completed. Check before retrying."
+        }});
+    }
 }
 
-/// Shortens an oversized tool result in place. Returns whether it now fits.
-pub(crate) fn shrink(result: &mut Value, max: usize) -> bool {
-    let full = text_size(result);
+fn clean(result: &mut Value) {
+    let Some(obj) = result.as_object_mut() else {
+        return;
+    };
+    obj.retain(|k, v| !v.is_null() && !(k == "isError" && v == false));
+    if let Some(content) = obj.get_mut("content").and_then(Value::as_array_mut) {
+        for block in content {
+            if let Some(fields) = block.as_object_mut() {
+                fields.retain(|k, v| k != "_meta" && !v.is_null());
+            }
+        }
+    }
+    if let Some(data) = obj
+        .get_mut("structuredContent")
+        .and_then(Value::as_object_mut)
+    {
+        data.remove("_meta");
+    }
+}
+
+/// Encoded image, audio or file bytes. A client passes these on as media, not as text.
+fn media(block: &Value) -> Option<&str> {
+    match block["type"].as_str() {
+        Some("image" | "audio") => block["data"].as_str(),
+        _ => block["resource"]["blob"].as_str(),
+    }
+}
+
+fn text_mut(block: &mut Value) -> Option<&mut String> {
+    let holder = if block["type"] == "text" {
+        block
+    } else {
+        block.get_mut("resource")?
+    };
+    match holder.get_mut("text") {
+        Some(Value::String(text)) => Some(text),
+        _ => None,
+    }
+}
+
+/// Bytes of a block the model reads as text, including the separator after it.
+fn cost(block: &Value) -> usize {
+    (block.to_string().len() + 1).saturating_sub(media(block).map_or(0, str::len))
+}
+
+fn encoded_len(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+        c if c < ' ' => 6,
+        c => c.len_utf8(),
+    }
+}
+
+/// The longest prefix whose JSON encoding fits in `room` bytes.
+fn cut(text: &mut String, mut room: usize) {
+    let end = text.char_indices().find_map(|(at, c)| {
+        let Some(left) = room.checked_sub(encoded_len(c)) else {
+            return Some(at);
+        };
+        room = left;
+        None
+    });
+    if let Some(end) = end {
+        text.truncate(end);
+    }
+}
+
+/// Shortens an oversized result in place, first blocks first. Returns whether it now fits.
+fn shrink(result: &mut Value, max: usize) -> bool {
+    let blocks = result["content"].as_array().map_or(0, |blocks| {
+        blocks.iter().filter_map(media).map(str::len).sum()
+    });
+    let full = result.to_string().len().saturating_sub(blocks);
     if full <= max {
         return true;
     }
-    // MCP asks servers to repeat structured content as text, so the copy goes first.
-    let has_text = result["content"]
-        .as_array()
-        .is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "text"));
-    if has_text && let Some(fields) = result.as_object_mut() {
-        fields.remove("structuredContent");
+    let Some(fields) = result.as_object_mut() else {
+        return false;
+    };
+    let mut content = match fields.remove("content") {
+        Some(Value::Array(blocks)) => blocks,
+        Some(other) => {
+            fields.insert("content".into(), other);
+            return false;
+        }
+        None => Vec::new(),
+    };
+    // Servers often repeat structured content as text. Otherwise it may be the only copy of
+    // the data, so keep it as text to be cut like the rest.
+    if let Some(data) = fields.remove("structuredContent") {
+        let repeated = content.iter().any(|block| {
+            block["text"]
+                .as_str()
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                .is_some_and(|text| text == data)
+        });
+        if !repeated {
+            content.push(json!({"type":"text","text":data.to_string()}));
+        }
     }
-    if text_size(result) <= max {
+    let rest = result.to_string().len() + r#","content":[]"#.len();
+    let whole = rest + content.iter().map(cost).sum::<usize>();
+    if whole <= max {
+        result["content"] = json!(content);
         return true;
     }
-    let note = format!(
-        "\n[Cut by Latch: {full} bytes, limit {max}. The call finished. Narrow the request for the rest.]"
-    );
-    let budget = max.saturating_sub(note.len() + 64);
-    while text_size(result) > budget {
-        let excess = text_size(result) - budget;
-        let Some(text) = result["content"].as_array_mut().and_then(|blocks| {
-            blocks
-                .iter_mut()
-                .filter(|b| b["type"] == "text")
-                .filter_map(|b| match b.get_mut("text") {
-                    Some(Value::String(text)) if !text.is_empty() => Some(text),
-                    _ => None,
-                })
-                .max_by_key(|text| text.len())
-        }) else {
+    let reserved: usize = content
+        .iter()
+        .filter(|block| media(block).is_some())
+        .map(cost)
+        .sum();
+    let Some(mut room) = max.checked_sub(rest + NOTE_BYTES + reserved) else {
+        return false;
+    };
+    content.retain_mut(|block| {
+        if media(block).is_some() {
+            return true;
+        }
+        let size = cost(block);
+        if size <= room {
+            room -= size;
+            return true;
+        }
+        let left = std::mem::take(&mut room);
+        let Some(text) = text_mut(block) else {
             return false;
         };
-        // Escaped text shrinks faster than its raw length, so cut in proportion. Each pass
-        // removes at least one byte, so this always ends.
-        let encoded = json!(text).to_string().len();
-        let cut = (excess * text.len() / encoded).max(1);
-        let mut end = text.len().saturating_sub(cut);
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        text.truncate(end);
-    }
-    if let Some(blocks) = result["content"].as_array_mut() {
-        blocks.push(json!({"type":"text","text":note.trim_start()}));
-    }
+        let frame = size - text.chars().map(encoded_len).sum::<usize>();
+        cut(text, left.saturating_sub(frame));
+        !text.is_empty()
+    });
+    content.push(json!({"type":"text","text":format!(
+        "[Cut by Latch: {full} bytes, limit {max}. The call finished. Narrow the request for the rest.]"
+    )}));
+    result["content"] = json!(content);
     true
 }
 
@@ -71,38 +178,81 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
 
+    fn bounded(result: Value) -> Value {
+        let mut reply = json!({"jsonrpc":"2.0","id":1,"result":result});
+        bound(&mut reply);
+        // A reply carries a result or an error, never both.
+        assert_ne!(reply.get("result").is_some(), reply.get("error").is_some());
+        reply
+    }
+    fn text(s: &str) -> Value {
+        json!({"type":"text","text":s})
+    }
+    fn is_note(block: &Value) -> bool {
+        block["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("The call finished"))
+    }
+
     #[test]
-    fn long_text_is_cut_on_a_character_and_marked() {
-        let mut r = json!({"content":[{"type":"text","text":"é\"".repeat(30_000)},{"type":"text","text":"tail"}],"isError":true});
-        assert!(shrink(&mut r, MAX_BYTES));
-        assert!(r.to_string().len() <= MAX_BYTES);
-        assert!(r.to_string().len() > MAX_BYTES / 2);
-        assert_eq!(r["isError"], true);
-        assert_eq!(r["content"][1]["text"], "tail");
+    fn long_text_is_cut_to_the_limit_on_a_character_and_marked() {
+        let r = bounded(json!({"content":[text(&"é\"\n\u{1}".repeat(30_000))],"isError":true}));
+        let size = r.to_string().len();
         assert!(
-            r["content"][2]["text"]
-                .as_str()
-                .unwrap()
-                .contains("The call finished")
+            (MAX_BYTES - 2 * ENVELOPE_BYTES..=MAX_BYTES).contains(&size),
+            "{size}"
         );
+        assert_eq!(r["result"]["isError"], true);
+        assert!(is_note(&r["result"]["content"][1]));
     }
 
     #[test]
-    fn the_structured_copy_goes_before_any_text() {
-        let mut r = json!({"content":[{"type":"text","text":"x".repeat(20_000)}],"structuredContent":{"a":"x".repeat(20_000)}});
-        assert!(shrink(&mut r, MAX_BYTES));
-        assert!(r.get("structuredContent").is_none());
-        assert_eq!(r["content"][0]["text"].as_str().unwrap().len(), 20_000);
+    fn many_small_blocks_keep_the_first_ones_whole() {
+        let blocks: Vec<_> = (0..5000)
+            .map(|i| text(&format!("{i} {}", "x".repeat(200))))
+            .collect();
+        let started = std::time::Instant::now();
+        let r = bounded(json!({"content":blocks}));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        let kept = r["result"]["content"].as_array().unwrap();
+        assert!(kept.len() > 100 && kept.iter().all(|b| b["text"] != ""));
+        assert_eq!(kept[0], blocks[0]);
+        assert!(is_note(kept.last().unwrap()));
     }
 
     #[test]
-    fn images_pass_and_unshrinkable_results_are_reported() {
-        let image =
-            json!({"content":[{"type":"image","mimeType":"image/png","data":"A".repeat(90_000)}]});
-        let mut r = image.clone();
-        assert!(shrink(&mut r, MAX_BYTES));
-        assert_eq!(r, image);
-        let mut r = json!({"structuredContent":{"a":"x".repeat(40_000)}});
-        assert!(!shrink(&mut r, MAX_BYTES));
+    fn structured_data_is_dropped_only_when_the_text_repeats_it() {
+        let data = json!({"rows":vec!["r"; 3_500]});
+        let r = bounded(json!({"content":[text(&data.to_string())],"structuredContent":data}));
+        assert_eq!(r["result"]["content"], json!([text(&data.to_string())]));
+        let data = json!({"rows":vec!["r"; 20_000]});
+        let r = bounded(json!({"content":[text("Found 20000 rows")],"structuredContent":data}));
+        assert_eq!(r["result"]["content"][0]["text"], "Found 20000 rows");
+        assert!(r["result"]["content"][1]["text"].as_str().unwrap().len() > 20_000);
+        assert!(is_note(&r["result"]["content"][2]));
+    }
+
+    #[test]
+    fn files_are_cut_and_media_passes_whole() {
+        let r = bounded(json!({"content":[
+            text("a.txt"),
+            {"type":"resource","resource":{"uri":"file:///a.txt","text":"x".repeat(50_000)}},
+            {"type":"image","mimeType":"image/png","data":"A".repeat(90_000)},
+            {"type":"resource","resource":{"uri":"file:///b","blob":"B".repeat(90_000)}}
+        ]}));
+        let c = &r["result"]["content"];
+        assert!(c[1]["resource"]["text"].as_str().unwrap().len() > 30_000);
+        assert_eq!(c[2]["data"].as_str().unwrap().len(), 90_000);
+        assert_eq!(c[3]["resource"]["blob"].as_str().unwrap().len(), 90_000);
+        assert!(is_note(&c[4]));
+    }
+
+    #[test]
+    fn long_errors_are_cut_and_unknown_shapes_are_reported() {
+        let mut reply = json!({"id":1,"error":{"code":-32000,"message":"é".repeat(300_000)}});
+        bound(&mut reply);
+        assert!(reply.to_string().len() < 10_000);
+        let r = bounded(json!({"other":"x".repeat(40_000)}));
+        assert!(r["error"]["message"].as_str().unwrap().contains("exceeded"));
     }
 }
