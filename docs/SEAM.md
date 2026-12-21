@@ -83,7 +83,8 @@ never sees, so latch cannot sign each one. Instead:
    delegated to it.
 2. On connect, the relay host sends a fresh nonce. The client answers with
    the lease and a signature over the nonce, the lease hash and the
-   transport's channel binding: the TLS exporter on pinned TLS; the nonce
+   transport's channel binding: the TLS exporter on pinned TLS (RFC 9266:
+   label `EXPORTER-Channel-Binding`, empty context, 32 bytes); the nonce
    alone on a local or SSH-forwarded Unix socket, where the OS and SSH
    already authenticate the user.
 3. The relay host verifies the lease against its provider's key, pinned at
@@ -171,15 +172,33 @@ Hub, the Hub is the provider and its key is the one pinned.
 - Relay sends a **descriptor** for everything that happens, in four
   variants, each attributed differently:
   - `action`: input the driver dispatches (click, key, type, fill, upload,
-    navigate). Carries op, Identity, origin, URL (tokens stripped), target
+    navigate). Carries op, Identity, origin, URL (see below), target
     role and accessible name, field names (never values), consequence class,
     epoch, ticket and `operation_id`. Sent before dispatch.
   - `observe`: reads, screenshots, snapshots and status. No ticket;
     attributed to the connection.
-  - `page`: requests and navigations the page makes by itself, seen through
-    Fetch. No ticket; attributed to the epoch's current driver.
+  - `page`: requests, navigations and WebSockets the page makes by itself,
+    seen through Fetch. Its origin is the destination's; `initiator` is
+    the origin that made it. A WebSocket is reported by its handshake URL,
+    `wss` as `https` and `ws` as `http`, so standing grants by origin apply
+    unchanged. Attributed to the epoch's current driver and carries that
+    driver's ticket, so a decision or approval for it is void once the
+    driver changes.
   - `human`: what a person does in the viewer. Attributed to the person and
     never sent for agent policy.
+  Every origin (a descriptor's, its initiator's, a decision's or an
+  approval's) is written as the WHATWG URL standard serializes it, so one
+  origin has one spelling and a decision always matches its descriptor. A
+  descriptor's URL is at exactly its origin, and only a non-WebSocket
+  descriptor may report `about:blank`. Both decoders check this. A URL
+  has no userinfo, path parameters, query or fragment, and its path is the
+  one a site recipe or adapter template allows (`/products/*/buy`); without one, Relay reports `/`, so
+  a token in a path never leaves Relay by default. Relay applies the same
+  URL redaction to accessible names and field labels before truncating
+  them. The decoders can refuse only the URL shapes; redacting paths and
+  names is Relay's duty. S2's acceptance tests cover at least a token
+  path (`/reset/TOKEN` reported as `/`), a URL inside an accessible name
+  and a URL inside a field label.
   When a site adapter applies, an `action` adds **adapter evidence**:
   amount, currency, destination and account, read from the page.
 - Anything relay cannot classify with confidence is `unknown`, which becomes
@@ -384,28 +403,51 @@ Licence: MIT OR Apache-2.0, so both repositories can vendor it.
 generator handles it:
 - every object is closed (no unknown fields), except one explicit `ext` map
   where a capability allows extensions;
-- every union is tagged by a `type` field; no untagged `anyOf` or `oneOf`;
+- every union is tagged by a `type` field; no untagged `anyOf` or `oneOf`.
+  A union is a `oneOf` of inline object variants, and every property is a
+  `$ref` to a named definition (a variant's `type` const excepted): the
+  S1 spike found `typify` merges same-named inline types across variants
+  and leaves `$ref` variants untagged;
 - optional means absent; `null` is never valid;
 - every string has a maximum length, every array a maximum count, and a
   message is at most 1 MiB;
 - integers that can exceed 2^53, such as money in micro-units (latch
   `money.rs` uses `u64`), are decimal strings, so JavaScript never loses
-  precision; bytes are base64url.
+  precision; bytes are canonical unpadded base64url; patterns use ASCII
+  classes (`[0-9]`, never `\d`); string limits count code points.
 
 **Signed messages.** A signed message is an envelope: `payload` is the
 base64url of the exact signed bytes, plus a key ID and the signature. The
 receiver verifies the bytes, then decodes the payload, so signing never
-depends on how either side serializes JSON.
+depends on how either side serializes JSON. Ed25519; a key ID is the
+base64url SHA-256 of the raw public key. Every signature starts with its
+own context string, so one made for another purpose never verifies: an
+envelope signs `latch-seam/v1/envelope\0`, its payload type, `\0` and the
+payload; the handshake proof signs `latch-seam/v1/handshake\0` and a
+length-prefixed transcript of generation, nonce, lease hash, channel
+binding, scope and both capability lists, the one `hello` offered and the
+one `auth` asks for ([`seam/README.md`](../seam/README.md)). Verification
+is strict on both sides, whatever the platform library does: canonical key
+and R encodings outside the small-order subgroup, S below the group order,
+then the cofactorless equation; `fixtures/ed25519.json` pins each edge.
 
 **Generated code.** Types are generated with pinned generators, never
 written by hand: Rust with `typify` for latch and for Relay's Rust core,
 which runs the handshake; TypeScript for Relay's driver and adapter.
 Validators are generated at build time too. Neither side adds a runtime
 framework such as Effect; we keep its pattern of decoding at the boundary.
-S1 starts with a spike that generates and round-trips the hardest messages
-(signed envelope, descriptor union, money) in both languages. If `typify`
-cannot handle the profile, the fallback is Rust types with `schemars` as
-the source that emits the schema; the schema stays the contract either way.
+S1's spike generated and round-tripped the hardest messages (signed
+envelope, descriptor union, money) in both languages, and `typify` handles
+the profile above, so the `schemars` fallback is not used. The pinned
+toolchain: `typify` 0.11 in `build.rs` for the Rust types; the
+`jsonschema` crate's compile-time `validator` macro for the Rust
+validators; `json-schema-to-typescript` 16 for the TypeScript types; Ajv 8
+standalone output for the TypeScript validators, with its two runtime
+helpers inlined so they need no `node_modules`. The generated types do not
+enforce every limit (array counts, integer maximums), so both sides decode
+through the validator first. `cargo xtask seam check`, part of `cargo
+xtask gate`, fails if the committed TypeScript differs from a fresh
+generation.
 
 **Decoding at the boundary.** Each side checks an incoming message in four
 stages, in order: parse, schema, authentication, meaning. Errors are a
@@ -429,9 +471,10 @@ fallback from latch to built-in mode. Supported window: the current and
 previous release of each tool. A capability is retired only when no
 release in that window needs it.
 
-**Relay's pin.** `cargo xtask seam export` produces deterministic bytes and
-a SHA-256 digest. Relay's `seam.lock` records the latch commit and digest,
-and Relay vendors the export. Relay's CI rebuilds the export from that
+**Relay's pin.** `cargo xtask seam export` copies the `seam/` tree of
+`HEAD` from its committed blobs, regular files only, LF only, with a `SHA256SUMS` manifest of every file; the digest is
+the SHA-256 of that manifest. Relay's `seam.lock` records the latch
+commit and digest, and Relay vendors the export. Relay's CI rebuilds the export from that
 commit, compares the bytes, regenerates the types and fails on any
 difference. S1 makes the first pin. After that, whoever changes the
 contract opens both PRs: latch first, then Relay's pin bump.

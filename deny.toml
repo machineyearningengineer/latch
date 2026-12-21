@@ -32,6 +32,11 @@ allow = [
 ]
 confidence-threshold = 0.8
 
+# MIT No Attribution, reached only through `jsonschema` in the seam crate.
+[[licenses.exceptions]]
+name = "borrow-or-share"
+allow = ["MIT-0"]
+
 [[licenses.clarify]]
 name = "ring"
 expression = "MIT AND ISC AND OpenSSL"
