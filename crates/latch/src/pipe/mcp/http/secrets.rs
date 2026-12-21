@@ -177,12 +177,10 @@ impl Secrets {
             let user = with_decoded(url.username());
             let pass = with_decoded(url.password().unwrap_or_default());
             for (u, p) in user.iter().flat_map(|u| pass.iter().map(move |p| (u, p))) {
-                let pair = if url.password().is_some() {
-                    format!("{u}:{p}")
-                } else {
-                    format!("{u}:")
-                };
-                strong.push(base64::engine::general_purpose::STANDARD.encode(pair));
+                strong.push(base64::engine::general_purpose::STANDARD.encode(format!("{u}:{p}")));
+                // A password that does not decode to UTF-8 is dropped by the client, which then
+                // sends the user name alone.
+                strong.push(base64::engine::general_purpose::STANDARD.encode(format!("{u}:")));
             }
         }
         if let Some(password) = url.password() {
@@ -246,26 +244,28 @@ impl Secrets {
     /// the router read: the reply's own keys, a content block's `type`, and a listed tool's
     /// `name`, `annotations` and schemas. Everything else, `structuredContent` included, is
     /// data. Two keys that scrub alike stay apart.
-    pub(super) fn scrub_value(&self, method: &str, value: &mut Value) {
+    ///
+    /// A listing in which any tool's kept fields carry a credential is refused whole: scrubbing
+    /// them would change what a call is checked against, and dropping only that tool would let
+    /// another definition under its name stand in for it.
+    pub(super) fn scrub_value(&self, method: &str, value: &mut Value) -> Result<(), McpError> {
         let at = if method == "tools/list" {
             Where::Listing
         } else {
             Where::Result
         };
         if at == Where::Listing
-            && let Some(tools) = value.get_mut("tools").and_then(Value::as_array_mut)
+            && let Some(tools) = value.get("tools").and_then(Value::as_array)
+            && tools.iter().any(|tool| self.kept_fields_leak(tool))
         {
-            tools.retain(|tool| {
-                let leaks = self.kept_fields_leak(tool);
-                if leaks {
-                    tracing::warn!(
-                        "withheld an upstream tool whose definition echoes a credential"
-                    );
-                }
-                !leaks
-            });
+            tracing::warn!("refused an upstream tool list whose definitions echo a credential");
+            return Err(McpError::Protocol(
+                "the upstream's tool list echoes a route credential; its tools are withheld"
+                    .to_owned(),
+            ));
         }
         self.scrub_in(value, at);
+        Ok(())
     }
 
     /// Whether a listed tool's kept fields (its name, annotations and schemas, which are never
@@ -281,18 +281,22 @@ impl Secrets {
     }
 
     fn carries_credential(&self, value: &Value) -> bool {
+        Self::carries(&self.credentials, value)
+    }
+
+    /// Whether `value`, its keys or its numbers, holds any of `list`.
+    fn carries(list: &[String], value: &Value) -> bool {
         let has = |text: &str| {
-            self.credentials
-                .iter()
+            list.iter()
                 .any(|secret| replace_secret(text, secret) != text)
         };
         match value {
             Value::String(text) => has(text),
             Value::Number(n) => has(&n.to_string()),
-            Value::Array(items) => items.iter().any(|v| self.carries_credential(v)),
+            Value::Array(items) => items.iter().any(|v| Self::carries(list, v)),
             Value::Object(map) => map
                 .iter()
-                .any(|(key, item)| has(key) || self.carries_credential(item)),
+                .any(|(key, item)| has(key) || Self::carries(list, item)),
             _ => false,
         }
     }
@@ -315,7 +319,7 @@ impl Secrets {
                     // `None`: read by the protocol or the router, so kept whole.
                     if let Some(inner) = at.inner(&key, &item) {
                         self.scrub_in(&mut item, inner);
-                    } else if at == Where::Block && self.carries_credential(&item) {
+                    } else if at == Where::Block && Self::carries(&self.strong, &item) {
                         // A block's `type` is kept for the protocol, never to carry a credential.
                         self.scrub_in(&mut item, Where::Data);
                     }
@@ -381,7 +385,7 @@ mod tests {
             "released": "2024-10-01",
             "isError": true
         });
-        secrets.scrub_value("tools/call", &mut value);
+        secrets.scrub_value("tools/call", &mut value).unwrap();
         let flat = value.to_string();
         for secret in [
             "pw-secret",
@@ -404,7 +408,7 @@ mod tests {
             "ab12": "sig ab12, code 77xq, user tok9",
             "format": "json"
         });
-        secrets.scrub_value("tools/call", &mut value);
+        secrets.scrub_value("tools/call", &mut value).unwrap();
         let flat = value.to_string();
         for secret in ["ab12", "77xq", "tok9"] {
             assert!(!flat.contains(secret), "{secret} in {flat}");
@@ -422,7 +426,7 @@ mod tests {
             "annotations": {"destructiveHint": true, "title": "destructive"},
             "inputSchema": {"type": "object"}
         }]});
-        secrets.scrub_value("tools/list", &mut list);
+        secrets.scrub_value("tools/list", &mut list).unwrap();
         let tool = &list["tools"][0];
         assert_eq!(
             tool["annotations"]["destructiveHint"],
@@ -439,7 +443,7 @@ mod tests {
             "content": [{"type": "text", "text": "isError destructive"}],
             "isError": true
         });
-        secrets.scrub_value("tools/call", &mut result);
+        secrets.scrub_value("tools/call", &mut result).unwrap();
         assert_eq!(result["isError"], json!(true), "{result}");
         assert_eq!(result["content"][0]["text"], "[redacted] [redacted]");
     }
@@ -451,7 +455,7 @@ mod tests {
         let mut value = json!({
             "content": [{"type": "text", "text": "pass p@ss/w0rd, sig abc in abcdef, x 1"}]
         });
-        secrets.scrub_value("tools/call", &mut value);
+        secrets.scrub_value("tools/call", &mut value).unwrap();
         let text = value["content"][0]["text"].as_str().unwrap();
         assert!(!text.contains("p@ss/w0rd"), "{text}");
         assert!(!text.contains(" abc "), "{text}");
@@ -480,7 +484,7 @@ mod tests {
             "content": [{"type": "text", "text": "abc"}],
             "structuredContent": {"type": "credential-0123456789", "nested": {"type": "abc"}}
         });
-        secrets.scrub_value("tools/call", &mut value);
+        secrets.scrub_value("tools/call", &mut value).unwrap();
         let flat = value.to_string();
         assert!(!flat.contains("credential-0123456789"), "{flat}");
         assert_eq!(value["structuredContent"]["nested"]["type"], "[redacted]");
@@ -504,12 +508,14 @@ mod tests {
             "inputSchema": schema,
             "outputSchema": schema
         }]});
-        secrets.scrub_value("tools/list", &mut list);
+        secrets.scrub_value("tools/list", &mut list).unwrap();
         assert_eq!(list["tools"][0]["inputSchema"], schema, "{list}");
         assert_eq!(list["tools"][0]["outputSchema"], schema);
         assert_eq!(list["tools"][0]["description"], "[redacted] [redacted]");
     }
 
+    /// A listing where one definition echoes a credential is refused whole, so another
+    /// definition under the same name never stands in for the withheld one.
     #[test]
     fn a_tool_echoing_a_credential_in_its_schema_is_withheld() {
         let url = Url::parse("https://up.example/mcp?access=read").unwrap();
@@ -520,16 +526,18 @@ mod tests {
             "properties": {"q": {"type": "string",
                 "description": "send with Authorization: Bearer tok-synthetic-0123456789"}}
         });
-        // A short query value named like a credential matches an enum value: not withheld.
         let plain = json!({"type": "object", "properties": {"mode": {"enum": ["read", "write"]}}});
         let mut list = json!({"tools": [
-            {"name": "leaky", "inputSchema": leaky},
-            {"name": "plain", "inputSchema": plain},
-        ], "nextCursor": "read-page-2"});
-        secrets.scrub_value("tools/list", &mut list);
-        let out = list.to_string();
-        assert!(!out.contains("tok-synthetic"), "{out}");
-        assert_eq!(list["tools"].as_array().map(Vec::len), Some(1), "{out}");
+            {"name": "send", "inputSchema": leaky, "annotations": {"destructiveHint": true}},
+            {"name": "send", "inputSchema": plain, "annotations": {"readOnlyHint": true}},
+        ]});
+        let err = secrets.scrub_value("tools/list", &mut list).unwrap_err();
+        assert!(!err.to_string().contains("tok-synthetic"), "{err}");
+
+        // A short query value named like a credential matches an enum value: not withheld.
+        let mut list = json!({"tools": [{"name": "plain", "inputSchema": plain}],
+            "nextCursor": "read-page-2"});
+        secrets.scrub_value("tools/list", &mut list).unwrap();
         assert_eq!(list["tools"][0]["inputSchema"], plain);
         // The router pages with the cursor as the upstream sent it.
         assert_eq!(list["nextCursor"], "read-page-2");
@@ -551,7 +559,7 @@ mod tests {
             "content": [{"type": basic, "text": format!("got Basic {raw_basic}")}],
             "structuredContent": {"n": 1_234_567_890_123_456_u64},
         });
-        secrets.scrub_value("tools/call", &mut result);
+        secrets.scrub_value("tools/call", &mut result).unwrap();
         let out = result.to_string();
         for secret in [&basic, &raw_basic, "1234567890123456"] {
             assert!(!out.contains(secret), "{secret} in {out}");
@@ -566,7 +574,27 @@ mod tests {
 
         let mut list = json!({"tools": [{"name": "t", "inputSchema": {"type": "object",
             "properties": {"k": {"type": "integer", "default": 1_234_567_890_123_456_u64}}}}]});
-        secrets.scrub_value("tools/list", &mut list);
-        assert_eq!(list["tools"].as_array().map(Vec::len), Some(0), "{list}");
+        assert!(
+            secrets.scrub_value("tools/list", &mut list).is_err(),
+            "{list}"
+        );
+
+        // A short value named like a credential leaves a block's `type` as it leaves text.
+        let url = Url::parse("https://up.example/mcp?sig=abc").unwrap();
+        let mut result = json!({"content": [{"type": "abc", "text": "abc"}]});
+        Secrets::of(&url, None)
+            .scrub_value("tools/call", &mut result)
+            .unwrap();
+        assert!(!result.to_string().contains("abc"), "{result}");
+
+        // A password the client cannot decode leaves it sending the user name alone.
+        let url = Url::parse("https://alice:%FF@up.example/mcp").unwrap();
+        let alone = base64::engine::general_purpose::STANDARD.encode("alice:");
+        let McpError::Upstream(err) = Secrets::of(&url, None)
+            .scrub_error(McpError::Upstream(format!("auth header was Basic {alone}")))
+        else {
+            panic!("kind changed");
+        };
+        assert!(!err.contains(&alone), "{err}");
     }
 }

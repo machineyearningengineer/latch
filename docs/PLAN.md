@@ -168,7 +168,7 @@ Prerequisite for putting latch in front of Relay or any stateful MCP server.
   sessions or agents.
 - Never retry a call that may have changed something. A lost reply is
   reported as `unknown`, like Relay does.
-- No fixed timeout on a whole `browser_run`: Relay's 120 seconds applies to
+- No fixed timeout on a whole `run_workflow`: Relay's 120 seconds applies to
   each Luau handoff, not the workflow. Time out on silence, report status
   while a person is acting, and support cancellation.
 - Forward Relay's event stream concurrently, with cursor recovery after a

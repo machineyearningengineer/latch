@@ -386,15 +386,14 @@ impl GateBroker {
         decided_by: [u8; 16],
     ) -> Result<bool, GateError> {
         let store = Store::open(&self.db_path)?;
-        // Recorded before the store changes, so a waiter never sees this approval unrecorded.
-        if approved {
-            self.lock_checked().insert(gate_id);
+        // Held across the store's decision: a waiter that reads the approved row then asks
+        // whether it was checked waits for this record. Recorded only if this decision made it.
+        let mut checked = self.lock_checked();
+        let changed = store.decide_gate(gate_id, approved, decided_by, now_unix_ms())?;
+        if approved && changed {
+            checked.insert(gate_id);
         }
-        let changed = store.decide_gate(gate_id, approved, decided_by, now_unix_ms());
-        if approved && !matches!(changed, Ok(true)) {
-            self.lock_checked().remove(&gate_id);
-        }
-        let changed = changed?;
+        drop(checked);
         if changed {
             self.notify.notify_waiters();
         }

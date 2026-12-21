@@ -2,7 +2,7 @@
 //!
 //! These tests decode immutable, checked-in `v1` byte fixtures so future releases can never
 //! silently break existing delegated `LeaseChain`s, `PortableGrant`s, or encrypted
-//! `LATCH-LOCAL-V1` backup archives.
+//! `LATCH-LOCAL-V1` backup archives, or `LATCH-HUB-DR-V1` Hub backups.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use base64::Engine as _;
@@ -20,6 +20,16 @@ const GOLDEN_LEASE_CHAIN_V1: &str = "TENIMQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE
 
 /// Immutable `LATCH-LOCAL-V1` encrypted archive (passphrase: `"golden-passphrase-v1"`).
 const GOLDEN_LOCAL_V1: &str = "TEFUQ0gtTE9DQUwtVjEAAFpaWlpaWlpaWlpaWlpaWlqlpaWlpaWlpaWlpaWKsQXHWUkJ_P-f__Ww3iA_ATDxcrdokq6mR2I9nrQS9a8kuz2JgtsvLV2DAtFdmMsu2ey2LHFuZTuK7kk7GgE5zRGRZ1ZUAd3T7sKySTkx9Y46voVOhq_lq2LFJU9Q_mDLud4GDKA9adkob6epHBLH6u9RBEJj2qaKzfJDkarILHz_9c9VMg14xaN-nZh9untX5SHBu7QvRi1aLoyx1Q6bUbcUrp9jPvO_UhjoKjhHZsIOjl5YJtLEWHpR6pGDgSm0hZvAQv6CDHHp1R8myGwVK5KhmkyPe9n9KEEp_dxUw3YXX8HNG1WFL7PBU6azs8A4S8PSygC7IKdSJmDvC5VRZWwMG5UhP7OoCPePifvtccY0dBRUYauc6Q-XTTyuiJRYegv6ydyqlB1EJUgxvyn4RisGcC6Qx7DJfUGGgBt9RS_SrsyVxD36fSVLZrmkX6yqrh54wu-Mni3wkNLEcPk8ombd1vGXJobJjji4FtXKQp-jYbNSDLky7CQK1eZKHkFgDLTrw7IUVrLFSvpMVwbgLU_s_TvT9RKeoGo4jcKK4UWY5p5N3rb_yITKtdp1flTd-RGHEhBf5w";
+
+/// Immutable `LATCH-HUB-DR-V1` archive written before it carried the OIDC
+/// issuer (passphrase: `"golden-hub-passphrase-v1"`, empty database).
+const GOLDEN_HUB_DR_V1: &str = "TEFUQ0gtSFVCLURSLVYxAFpaWlpaWlpaWlpaWlpaWlqlpaWlpaWlpaWlpaU-2iSRo8v5lN6csWuQl1j6gtv3mDBprIvsK06kVZyr38bN_V3czIg7CMMbW0rtmYKRjbvsZ4e9JnTuzwoEcTwF6EPbfbRLoIFMkjQeNI1vP4NvaT-hRwZm4pk4eMI2NyxpIaVL5NLyN_VPhwfofLSwybvZDMCEtc-TZnqNu3YHusF5Kjhb5h-NC1yoHtOM5kpx1nKqCS50nbAkhedfnJNBJfVBNyyRn3wSvz8v5CO_xfAHcTj4AkAqQxRrGMXwhm1ilcitxhFN0VlAXpsWUur0XjEaI3hzXcS-hhUaZHE16pj9Ug1JX1bFI3BOUWIrZXoifNowXznid0e_kIDBm9gppez7SJgZQWgHa-a6SoTjJxKoJQPYsbiNfOQ5kN0";
+
+/// Immutable `LATCH-HUB-DR-V1` archive, payload version 2: the same Hub as
+/// above plus an OIDC issuer with an active software key under the master
+/// key, grant `ci` bound then retired, and grant `deploy` bound. Passphrase
+/// `golden-hub-passphrase-v2`.
+const GOLDEN_HUB_DR_V2_ISSUER: &str = "TEFUQ0gtSFVCLURSLVYxAMCo-Fz1e3h5GzHUtX57eH1oDn_dRbjS7P2rJa936aFlwLbneWaWZ1Ej81eUi5dY5srWcR2FokUC5v_jgqOZuzeZdvSIBGlzgJc53hj2Igu2S-iqFhhIvKQm9Q3481mGvcw66ZdAyg2Kchrydzq0mOpEcx8zIDTPtUQrkirxyCnk9gy28bl1VO0Wk5i-fPDs_BlUfVI3jqDX9j0y7LdWV8c0s8i9SOwwud-dm0oA1UswglEyqRuFFRuG8pOkJYqK0vfz7jYmoNehFNOT338NvYgbQvgj68spl8IK32eH-P0ANiPOgMxiUSU3miHH0TN8GeiXjz2fNo_UcNoyVfklwpWeLFRifP0Agr-oWozUbVaxM9801jDHYxm0rS-Vl-QuOCaZsLQ8LLgK2pC6G7fxBrbaK5UJ_uvFTY_WNCynD36T_rb7M9a-UR8C36riN9UxBPNusqLhYs5usWFhH-tlSA3IEu7QNMH_CDrTXnzz6FSrw9kMuyqu5VcTrWFPkpNtcWX4iJSCSiytBsqyjL8HgpzXE_h-NPYy6_v6HdNYFfnZtkJ36sAZgvm8Rq-a1RPzSiD7FgjXVEpxnM-mXsDVMTA5HyaMxw-elmuk134-Ezqf0uRR3sDpazLxT0K2YPj4pPwmCDYQAcpm8B37jlynTyl368o5VKbp7vT8M0OvOpTqz0gArEzV14u1tgV0fE9doEK7Hxnfl3uPXMeuiLe1hE4KhwA4xUm9KisZ7pskFhDb9Mdr8X8tyR665WxqxqzFZ6LSiSgIN7_wFiX_ghZjfSqyeJJ6S5kFQWX0IboEswHBGCFSY6f2qjB87pLNA16hly1-bTsV1ThoP-dPg6eCWsY0lY0GVSN3aT_yNk650PRsyZPvKbX3EIAvepse2MmQlTFF2KvHzvSlwW50R-7PL6JJCKjeEW2wqR_6o9lOgn1rSmT3eLlRQ4sV1jgVNQP053vDkIDFJeMP_S9v7yZEjXWvv0BdsQcJpszqIA2-7sC4i2hvQBTsJp5qRYtsu11NS_HVeUZscBMEWA2wf3BrbDcJ-JcQ5rsaTU0Hque-R8M6-IUwrxrmO6R7WVQYIGz-GrLIrWS4yNoVm71WrtspS3tSgE2TeZZt8T380ElZhBr0PT-9Q1glfiYgyRBVkC--XI3FrET2VicX5NNTUInmk9F973DKcxmOtgJP8jx6TNpnROCtaLQ0Lj8zcf32Bb_DACspa_9Q0jUfwt91pdPk20hQn4WWoP2Pv2e0Da4n1BgVKgOUOXRu5HIF5DAWv0e5140JrZuPjWZHRWq_SQJFVj2OyDo6LEwKpaZzCC03srttBuNy7k6RbezUX73gNoDF13mWeJpcrNicxWh1Tbq2d-32mNwhEC2pfOk8tRYu_4lRMGZUHNF5PyHZhmPPSedtpeauWiM9de3mJcwGMlw1wtT3pJ5TBexVxTUdPkkBQn4gvDsrxQ";
 
 #[test]
 fn golden_v1_lease_chain_wire_format_is_immutable() {
@@ -104,4 +114,77 @@ fn golden_v1_local_backup_archive_restores() {
     let plain = mk.unseal(&acct.id, &sec.ciphertext).unwrap();
     assert!(String::from_utf8_lossy(plain.as_slice()).contains("sk-golden-123"));
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn golden_v1_hub_backup_without_an_issuer_restores() {
+    let tmp = tempfile::tempdir().unwrap();
+    let archive = tmp.path().join("hub.dr");
+    std::fs::write(&archive, URL_SAFE_NO_PAD.decode(GOLDEN_HUB_DR_V1).unwrap()).unwrap();
+    let dst = tmp.path().join("hub");
+    let report =
+        latch::hub::backup::restore_hub_backup(&archive, "golden-hub-passphrase-v1", &dst).unwrap();
+    assert_eq!(
+        report.hub_public_key_hex,
+        "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737"
+    );
+    assert!(!report.oidc_issuer);
+    let mk =
+        MasterKey::parse_hex(&std::fs::read_to_string(dst.join("master.key")).unwrap()).unwrap();
+    assert_eq!(mk.as_bytes(), &[0x24u8; 32]);
+    assert!(latch::oidc::Issuer::load(&dst).unwrap().is_none());
+    Store::open(&dst.join("state.db")).unwrap();
+}
+
+#[test]
+fn golden_hub_backup_with_an_issuer_restores_its_grants_and_signs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let archive = tmp.path().join("hub.dr");
+    let raw = URL_SAFE_NO_PAD.decode(GOLDEN_HUB_DR_V2_ISSUER).unwrap();
+    std::fs::write(&archive, raw).unwrap();
+    let dst = tmp.path().join("hub");
+    let report =
+        latch::hub::backup::restore_hub_backup(&archive, "golden-hub-passphrase-v2", &dst).unwrap();
+    assert_eq!(
+        report.hub_public_key_hex,
+        "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737"
+    );
+    assert!(report.oidc_issuer);
+    assert!(report.enclave_keys.is_empty());
+    assert_eq!(report.live_grants, vec!["deploy".to_owned()]);
+    let mk =
+        MasterKey::parse_hex(&std::fs::read_to_string(dst.join("master.key")).unwrap()).unwrap();
+    assert_eq!(mk.as_bytes(), &[0x24u8; 32]);
+    let issuer = latch::oidc::Issuer::load(&dst).unwrap().unwrap();
+    assert_eq!(issuer.issuer(), "https://issuer.example.com/latch");
+    let ci = "aws:arn:aws:iam::123456789012:role/ci";
+    let deploy = "aws:arn:aws:iam::123456789012:role/deploy";
+    let grants: Vec<_> = issuer
+        .grants()
+        .map(|(n, r)| (n.to_owned(), r.binding.clone(), r.retired.is_some()))
+        .collect();
+    assert_eq!(
+        grants,
+        vec![
+            ("ci".to_owned(), ci.to_owned(), true),
+            ("deploy".to_owned(), deploy.to_owned(), false),
+        ]
+    );
+    assert!(
+        issuer.check_grant("ci", ci).is_err(),
+        "a tombstone signs nothing"
+    );
+    // Already bound to the same role: usable, nothing new to reserve.
+    assert!(!issuer.check_grant("deploy", deploy).unwrap());
+    let request = latch::oidc::TokenRequest {
+        grant: "deploy",
+        audience: "sts.amazonaws.com",
+        lease_id: "lease-golden",
+    };
+    issuer.mint(&mk, &request, 1_700_000_100).unwrap();
+    let retired = latch::oidc::TokenRequest {
+        grant: "ci",
+        ..request
+    };
+    assert!(issuer.mint(&mk, &retired, 1_700_000_100).is_err());
 }

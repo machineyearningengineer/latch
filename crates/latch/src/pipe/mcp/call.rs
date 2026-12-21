@@ -15,7 +15,7 @@ use crate::config::RouteConfig;
 use crate::custody::CustodyError;
 use crate::custody::oauth::now_unix_ms;
 use crate::gate::GATE_WAIT;
-use crate::pipe::mcp::protocol::{McpCallResult, McpToolDef};
+use crate::pipe::mcp::protocol::McpCallResult;
 use crate::store::Store;
 use crate::store::m2::NewLease;
 
@@ -119,17 +119,16 @@ impl McpRouter {
             }
         }
         // Approval reads the listed annotations. A tool the catalog lacks (never listed, or
-        // withheld because its definition echoes a credential) has none to read: it never runs.
-        let Some(cached_annotations) = catalog
-            .iter()
-            .find(|t| t.name == tool)
-            .map(McpToolDef::kernel_annotations)
-        else {
+        // withheld because its list echoed a credential) has none to read, and one listed twice
+        // has two: neither runs.
+        let mut listed = catalog.iter().filter(|t| t.name == tool);
+        let (Some(def), None) = (listed.next(), listed.next()) else {
             self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start);
             return Err(McpError::Config(format!(
-                "tool '{tool}' is not in route '{route}''s tool list"
+                "tool '{tool}' is not listed exactly once by route '{route}'"
             )));
         };
+        let cached_annotations = def.kernel_annotations();
 
         let payload_bytes = serde_json::to_vec(&arguments).unwrap_or_default();
         let frame = RequestFrame::new(

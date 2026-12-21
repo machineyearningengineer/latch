@@ -142,7 +142,13 @@ impl IssuerKey {
                     .to_vec()
             }
             KeyBackend::Enclave => {
-                let (returned, _, sig) = enclave(&material, message)?;
+                let (returned, _, sig) = enclave(&material, message).map_err(|e| {
+                    OidcError::Key(format!(
+                        "issuer key {} is held by a Secure Enclave this machine cannot use ({e}); \
+                         a key restored from another Mac never signs here, so rotate the issuer key",
+                        self.kid
+                    ))
+                })?;
                 if returned != public {
                     return Err(OidcError::Key(format!(
                         "Secure Enclave returned a different key for {}",
