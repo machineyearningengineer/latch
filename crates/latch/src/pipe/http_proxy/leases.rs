@@ -79,6 +79,8 @@ pub struct HttpProxyState {
     pub refresh: RefreshCoordinator,
     pub presets: PresetRegistry,
     pub client: AuthorizedHttpClient,
+    /// Cloud credentials from OIDC exchanges, cached per lease.
+    pub(crate) oidc: crate::oidc::Exchanger,
     leases_by_token: Mutex<HashMap<String, ActiveLease>>,
     token_by_lease_id: Mutex<HashMap<[u8; 16], String>>,
 }
@@ -111,6 +113,7 @@ impl HttpProxyState {
 
         Ok(Arc::new(Self {
             activity: Arc::default(),
+            oidc: crate::oidc::Exchanger::new(paths.root.clone()),
             budgets: BudgetManager::new(Some(paths.db_file.clone())),
             gates: GateBroker::new(paths.db_file.clone()),
             refresh,
@@ -256,6 +259,7 @@ impl HttpProxyState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&lease_id);
+        self.oidc.purge(&[lease_id]);
         let mut revoked = false;
         if let Some(tok) = token
             && let Some(active) = self
