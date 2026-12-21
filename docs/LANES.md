@@ -32,18 +32,22 @@ wording about order disagrees with this file, this file wins.
 - A lane updates the docs its change makes stale, in the same PR.
 - "Starts after X" means X's PRs are merged to `origin/main`, not just
   open. A lane branches from `origin/main` after that merge.
-- Who merges a lane's PR is listed under "Still Owen's". Until Owen says
-  otherwise, a lane opens its PR, gets CI green and an Astra 6.3 xHigh
-  review, and waits for his merge.
-- Relay's known #15 failure (the device-approval fixture) does not block
-  another Relay PR until lane J lands. Any other CI failure does.
+- A lane merges its own PR (merge commit, not squash) once CI is green and
+  its Astra 6.3 xHigh review has no open P0 or P1 finding. Owen decided this
+  on 2026-12-21. Stacked PRs merge bottom-up. Owen still merges anything
+  that publishes or spends.
+- Relay's #15 approval flake is fixed (Relay #40). Every CI failure blocks.
+- On Owen's Mac, a lane never launches a local browser, fresh-install test
+  or fake-HOME test; those run in Linux CI or a container. Any Chrome a test
+  launches on macOS passes `--use-mock-keychain` (`--password-store=basic`
+  on Linux).
 - Stop and ask Owen only for a live check or a decision listed under
   "Still Owen's". Everything else is decided in the plans or by the lane.
 
 ## Order
 
 ```text
-Stage 0  Owen merges latch #36 and Relay #38
+Stage 0  latch #36 and Relay #38 (merged 2026-12-21)
 Stage 1  A   B1   C   S1   J   X                    (all parallel)
 Stage 2  H1 (after B1)   E1, S2, M (after S1)
 Stage 3  G (after H1, S2, J)   E2 (after E1 + A's request type)
@@ -55,11 +59,6 @@ Stage 5  I2 (after I1 passes, N, D2)   F1 (after B2, D2, S3)
 Stage 6  Live checks
 ```
 
-Relay's CI fails intermittently on `main` and on #38 in the #15
-device-approval fixture ("Fixture evaluation failed", run 49781529394 on
-`main`; 50649366675 on #38), and the latest #38 run (50654306785) passed.
-#38 changes only docs, so merging it is safe; lane J fixes the cause.
-
 ## Lane register
 
 | Lane | Repo | Starts after | Owns | Delivers | Engineering done |
@@ -67,7 +66,7 @@ device-approval fixture ("Fixture evaluation failed", run 49781529394 on
 | **A** OIDC upstream | latch | Stage 0 | New issuer and AWS signing modules; `hub/custody_ext.rs`; exchange cache in `hub/state.rs`; signing hook in `hub/proxy.rs`; new `crates/latch-kernel/src/request.rs` | PLAN L1. First PR: the shared authorized-request type (method, raw path, ordered query, host, allowed headers) that E2 builds on | L1's tests with mock STS, mock S3 and a local HTTPS issuer; written Enclave result: unattended signing with no prompt, or Keychain as the Mac default |
 | **B1** Relay install | browser-relay; homebrew-tap PR | Stage 0 | Release workflow, `scripts/package.sh`, install script, `up` and `doctor` in `cli.ts`, Identity provisioning, multi-device QR pairing in `view.ts` and `auth/` | Relay PLAN R1, R2 and R8, except the items for B2 and G | Fresh-VM CI: install from a locally built tarball, pair a software device, sign in once on a synthetic site; offline pin fails closed; Identity names reject `__` |
 | **C** P4 and actor tests | browser-relay | Stage 0 | New `spec/p4/`, its Quint Connect adapter, socket fuzz target, actor property tests | Relay PLAN R7, except #15 | Bounded P4 checks and trace replay against the Rust actor in CI; mismatches filed as issues, production code unchanged |
-| **S1** Contract bootstrap | latch; Relay pin PR | Stage 0 | `seam/`, `xtask` seam export and root allowlist, `docs/SEAM.md`, `docs/LANES.md`; Relay `seam.lock`, vendored copy and a new `.github/workflows/seam.yml` (not `scripts/package.sh`) | SEAM Wire: codegen spike, schema profile, signed envelope, handshake, session lease, descriptor variants, decisions, receipts, errors; fixtures including rejects; export and pin; licence files | Fixtures run in both repositories' CI; Relay CI fails on a changed vendored byte |
+| **S1** Contract bootstrap | latch; Relay pin PR | Stage 0 | `seam/`, `scripts/seam/` (pinned TypeScript generators), `xtask` seam commands, gate hook and root allowlist, the `seam/v1/rust` workspace member, `docs/SEAM.md`, `docs/LANES.md`; Relay `seam.lock`, vendored copy and a new `.github/workflows/seam.yml` (not `scripts/package.sh`) | SEAM Wire: codegen spike, schema profile, signed envelope, handshake, session lease, descriptor variants, decisions, receipts, errors; fixtures including rejects; export and pin; licence files | Fixtures run in both repositories' CI; Relay CI fails on a changed vendored byte |
 | **S2** Provider contract | latch; Relay PR | S1 | As S1, plus Relay's shared acceptance suite and TypeScript reference provider under its test tree | Provider channel, dispatch intent, receipt ack and query, heartbeat and revoke messages; shared SPAKE2+ pairing contract; P6 action-lifecycle model | Relay's shared suite passes against the reference provider; P6 bounded checks pass; packaged validators pass without either source checkout (added to `scripts/package.sh` after B1 lands) |
 | **S3** Sync contract | latch | S2 | As S1 | P5 model; extension-to-host messages; site recipe schema | P5 bounded checks; fixtures for sync messages and recipes |
 | **J** Approval flake #15 | browser-relay | Stage 0 | `approval.test.ts` and whatever the root cause needs (see shared files for `auth/`) | Root cause written on #15, then the fix | 20 consecutive green CI runs |
@@ -125,9 +124,6 @@ not part of engineering done.
 - Which real sites get payment adapters, and when.
 - Which cloud browser providers to test live, and their spend limits.
 - When to publish releases and the Web Store extension.
-- Who merges lane PRs. Recommended: a lane merges its own PR once CI is
-  green and an Astra 6.3 xHigh review has no open P0 or P1 finding, with
-  Owen merging only Stage 0 and anything that publishes or spends.
 
 Decided in v6, so lanes do not wait: shared contract files (`seam/v1/`
 schemas, fixtures and generated code) are licensed MIT OR Apache-2.0, so
