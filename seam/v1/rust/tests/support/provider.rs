@@ -164,11 +164,10 @@ impl Channel {
 pub fn dispatch_ack() -> Value {
     json!({
         "type": "dispatch_ack",
-        "hold_id": "hold-1",
         "operation_id": OPERATION,
         "epoch": EPOCH,
         "evidence": build::evidence("4999"),
-        "outcome": { "type": "reserved" },
+        "outcome": { "type": "reserved", "hold_id": "hold-1" },
         "issued_at_ms": NOW_MS - 1_000,
         "expires_at_ms": NOW_MS + 30_000,
     })
@@ -229,19 +228,38 @@ pub fn intent_context() -> Value {
     })
 }
 
-pub fn channel_context(heartbeat_seq: u64, revocation_seq: u64) -> Value {
+/// The relay host's channel: the last heartbeat it accepted and its
+/// position in the revocation log, `applied` and `head`.
+pub fn channel_context(heartbeat_seq: u64, applied: u64, head: u64) -> Value {
     json!({
         "keys": ["provider"],
-        "channel": { "channel_id": CHANNEL, "heartbeat_seq": heartbeat_seq, "revocation_seq": revocation_seq },
+        "channel": { "channel_id": CHANNEL, "heartbeat_seq": heartbeat_seq },
+        "revocation": { "applied": applied, "head": head },
     })
 }
 
-pub fn revocation_context(last: u64) -> Value {
-    json!({ "keys": ["provider"], "revocation_seq": last })
+/// The relay host's position in the revocation log.
+pub fn revocation_context(applied: u64, head: u64) -> Value {
+    json!({ "keys": ["provider"], "revocation": { "applied": applied, "head": head } })
+}
+
+/// A `revocations` answer's context: the position before, and the one the
+/// relay host must reach by applying the page (`after`).
+pub fn sync_context(before: (u64, u64), after: (u64, u64)) -> Value {
+    let mut ctx = revocation_context(before.0, before.1);
+    ctx["after"] = json!({ "applied": after.0, "head": after.1 });
+    ctx
 }
 
 pub fn ledger_context() -> Value {
     json!({ "approvals": [["apr-1", OPERATION], ["apr-2", "op-8"]] })
+}
+
+/// The provider asked about OPERATION and op-9 with query q-1.
+pub fn query_context() -> Value {
+    let mut ctx = ledger_context();
+    ctx["query"] = json!({ "query_id": "q-1", "operation_ids": [OPERATION, "op-9"] });
+    ctx
 }
 
 pub fn pending_context() -> Value {
@@ -293,6 +311,9 @@ pub fn accept_cases() -> Vec<Case> {
     let tls = Channel::new("tls-exporter");
     let mut described = build::action();
     described["caller"] = caller();
+    let mut second_agent = build::action();
+    second_agent["operation_id"] = json!("op-10");
+    second_agent["lease_id"] = json!("lease-2");
     let mut receipt = build::receipt(json!({ "type": "done" }));
     receipt["caller"] = caller();
     let refused = with(
@@ -345,6 +366,13 @@ pub fn accept_cases() -> Vec<Case> {
             None,
         ),
         ok(
+            "provider-describe-second-agent",
+            HostToProvider,
+            "A second agent on the same Identity and origin, told apart from the first by its session lease.",
+            json!({ "type": "describe", "descriptor": second_agent }),
+            None,
+        ),
+        ok(
             "provider-dispatch-intent",
             HostToProvider,
             "An operation with spend waits for the provider's ack.",
@@ -363,7 +391,7 @@ pub fn accept_cases() -> Vec<Case> {
             HostToProvider,
             "The answer to a receipt query: one receipt, one operation the relay host never saw.",
             json!({ "type": "receipt_answer", "query_id": "q-1", "receipts": [build::receipt(json!({ "type": "done" }))], "missing": ["op-9"] }),
-            None,
+            Some(query_context()),
         ),
         ok(
             "provider-revocation-sync",
@@ -413,7 +441,7 @@ pub fn accept_cases() -> Vec<Case> {
                 PayloadType::Revoke,
                 &lease_revoke(REVOCATION_SEQ + 1),
             )),
-            Some(revocation_context(REVOCATION_SEQ)),
+            Some(revocation_context(REVOCATION_SEQ, REVOCATION_SEQ)),
         ),
         ok(
             "provider-revoke-agent",
@@ -427,7 +455,7 @@ pub fn accept_cases() -> Vec<Case> {
                     json!({ "type": "agent", "agent": "claude-code" }),
                 ),
             )),
-            Some(revocation_context(REVOCATION_SEQ)),
+            Some(revocation_context(REVOCATION_SEQ, REVOCATION_SEQ)),
         ),
         ok(
             "provider-revoke-identity",
@@ -441,7 +469,7 @@ pub fn accept_cases() -> Vec<Case> {
                     json!({ "type": "identity", "identity": "work" }),
                 ),
             )),
-            Some(revocation_context(REVOCATION_SEQ)),
+            Some(revocation_context(REVOCATION_SEQ, REVOCATION_SEQ)),
         ),
         ok(
             "provider-revoke-device",
@@ -455,12 +483,12 @@ pub fn accept_cases() -> Vec<Case> {
                     json!({ "type": "device", "kid": key_id(&key("other-host").verifying_key()) }),
                 ),
             )),
-            Some(revocation_context(REVOCATION_SEQ)),
+            Some(revocation_context(REVOCATION_SEQ, REVOCATION_SEQ)),
         ),
         ok(
             "provider-revocations",
             ProviderToHost,
-            "The answer to revocation_sync: two entries in order, ending at the log's latest.",
+            "The answer to revocation_sync: two entries in order, ending at the log's latest. The relay host is synced.",
             json!({
                 "type": "revocations",
                 "revokes": [
@@ -469,7 +497,28 @@ pub fn accept_cases() -> Vec<Case> {
                 ],
                 "latest_seq": 3,
             }),
-            Some(revocation_context(1)),
+            Some(sync_context((1, 3), (3, 3))),
+        ),
+        ok(
+            "provider-revocations-page",
+            ProviderToHost,
+            "One page of a longer answer: the entry applies and the relay host learns the log goes to 3, so it is not synced and asks again after 2.",
+            json!({
+                "type": "revocations",
+                "revokes": [signed("provider", PayloadType::Revoke, &lease_revoke(2))],
+                "latest_seq": 3,
+            }),
+            Some(sync_context((1, 1), (2, 3))),
+        ),
+        ok(
+            "provider-revocations-empty",
+            ProviderToHost,
+            "Nothing after the relay host's position: an empty answer at the log's latest.",
+            json!({ "type": "revocations", "revokes": [], "latest_seq": REVOCATION_SEQ }),
+            Some(sync_context(
+                (REVOCATION_SEQ, REVOCATION_SEQ),
+                (REVOCATION_SEQ, REVOCATION_SEQ),
+            )),
         ),
         ok(
             "provider-heartbeat",
@@ -480,7 +529,7 @@ pub fn accept_cases() -> Vec<Case> {
                 PayloadType::Heartbeat,
                 &heartbeat(8, REVOCATION_SEQ),
             )),
-            Some(channel_context(7, REVOCATION_SEQ)),
+            Some(channel_context(7, REVOCATION_SEQ, REVOCATION_SEQ)),
         ),
         ok(
             "provider-receipt-ack",

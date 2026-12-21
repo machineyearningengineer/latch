@@ -130,6 +130,13 @@ export type ChannelBinding = "unix" | "tls-exporter";
 export type ConsequenceClass =
   "read" | "navigate" | "input" | "submit" | "login" | "pay" | "send" | "delete" | "unknown";
 /**
+ * For a login action: restore loads a session the provider already holds; credentials enters them. Absent means credentials.
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "LoginKind".
+ */
+export type LoginKind = "restore" | "credentials";
+/**
  * The provider's answer for one operation.
  *
  * This interface was referenced by `Seam`'s JSON-Schema
@@ -176,12 +183,21 @@ export type Descriptor =
       type: "action";
       operation_id: Id;
       identity: IdentityName;
+      /**
+       * An opaque identifier assigned by the side that creates the object.
+       */
+      lease_id: string;
       op: ActionOp;
       class: ConsequenceClass;
       origin: Origin;
       url: Url;
       target?: Target;
       field_names?: FieldNames;
+      /**
+       * Present and true when the input goes to a password field.
+       */
+      password_field?: boolean;
+      login?: LoginKind;
       epoch: Uint53;
       ticket: Ticket;
       evidence?: AdapterEvidence;
@@ -191,6 +207,10 @@ export type Descriptor =
   | {
       type: "observe";
       identity: IdentityName;
+      /**
+       * An opaque identifier assigned by the side that creates the object.
+       */
+      lease_id: string;
       op: ObserveOp;
       connection_id: Id;
       origin?: Origin;
@@ -202,6 +222,10 @@ export type Descriptor =
       type: "page";
       operation_id: Id;
       identity: IdentityName;
+      /**
+       * An opaque identifier assigned by the side that creates the object.
+       */
+      lease_id?: string;
       op: PageOp;
       class: ConsequenceClass;
       origin: Origin;
@@ -288,6 +312,7 @@ export type HumanOp = "click" | "key" | "type" | "navigate" | "takeover" | "hand
 export type DispatchOutcome =
   | {
       type: "reserved";
+      hold_id: Id;
     }
   | {
       type: "refused";
@@ -832,7 +857,6 @@ export interface Target {
  */
 export interface DispatchAck {
   type: "dispatch_ack";
-  hold_id: Id;
   operation_id: Id;
   epoch: Uint53;
   evidence: AdapterEvidence;

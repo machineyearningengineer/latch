@@ -1,4 +1,23 @@
 {
+  "context": {
+    "approvals": [
+      [
+        "apr-1",
+        "op-7"
+      ],
+      [
+        "apr-2",
+        "op-8"
+      ]
+    ],
+    "query": {
+      "operation_ids": [
+        "op-7",
+        "op-9"
+      ],
+      "query_id": "q-1"
+    }
+  },
   "description": "The answer to a receipt query: one receipt, one operation the relay host never saw.",
   "expect": {
     "accept": true

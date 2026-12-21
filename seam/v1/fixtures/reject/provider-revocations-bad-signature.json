@@ -3,7 +3,10 @@
     "keys": [
       "provider"
     ],
-    "revocation_seq": 1
+    "revocation": {
+      "applied": 1,
+      "head": 3
+    }
   },
   "description": "One entry's signature does not verify; none of the answer is applied.",
   "expect": {

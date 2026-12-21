@@ -517,14 +517,15 @@ export function checkDispatchAck(ack, intent, nowMs) {
 
 /**
  * Checks a verified heartbeat against the channel ({channel_id,
- * heartbeat_seq, revocation_seq}): a revocation_seq ahead of the host's
- * means it missed revokes and must sync.
+ * heartbeat_seq}) and the host's revocation log position ({applied, head}):
+ * a revocation_seq below head is stale (the log never shrinks); one above
+ * applied means the host missed revokes and must sync.
  */
-export function checkHeartbeat(hb, channel) {
+export function checkHeartbeat(hb, channel, log) {
   if (hb.channel_id !== channel.channel_id) fail('meaning.wrong_channel')
   if (hb.seq <= channel.heartbeat_seq) fail('meaning.stale_sequence')
-  if (hb.revocation_seq > channel.revocation_seq) fail('meaning.sequence_gap')
-  if (hb.revocation_seq < channel.revocation_seq) fail('meaning.stale_sequence')
+  if (hb.revocation_seq < log.head) fail('meaning.stale_sequence')
+  if (hb.revocation_seq > log.applied) fail('meaning.sequence_gap')
 }
 
 /** Checks a verified revoke is exactly the next after `lastSeq`. */
@@ -533,16 +534,20 @@ export function checkRevoke(revoke, lastSeq) {
   if (revoke.seq !== lastSeq + 1) fail('meaning.sequence_gap')
 }
 
-/** Checks a revocation sync answer; returns the new last sequence. */
-export function checkRevocations(revokes, latestSeq, lastSeq) {
-  let last = lastSeq
+/**
+ * Checks one page of a revocation sync answer against the host's position
+ * ({applied, head}); returns the new position. When applied < head after
+ * it, the page was partial and the host asks again after applied.
+ */
+export function checkRevocations(revokes, latestSeq, log) {
+  let last = log.applied
   for (const r of revokes) {
     checkRevoke(r, last)
     last = r.seq
   }
-  if (latestSeq > last) fail('meaning.sequence_gap')
-  if (latestSeq < last) fail('meaning.stale_sequence')
-  return last
+  if (latestSeq < last || latestSeq < log.head) fail('meaning.stale_sequence')
+  if (revokes.length === 0 && latestSeq > log.applied) fail('meaning.sequence_gap')
+  return { applied: last, head: latestSeq }
 }
 
 /**
@@ -554,6 +559,22 @@ export function checkReceipt(receipt, approvals) {
   if (receipt.approval_id === undefined) return
   const bound = approvals.find(([id]) => id === receipt.approval_id)
   if (!bound || bound[1] !== receipt.operation_id) fail('meaning.approval_consumed')
+}
+
+/**
+ * Checks a receipt_answer against the open query ({query_id,
+ * operation_ids}): the query ID, then that the receipts and missing name
+ * exactly the operations asked about, each once, then each receipt.
+ */
+export function checkReceiptAnswer(answer, query, approvals) {
+  if (answer.query_id !== query.query_id) fail('meaning.unknown_operation')
+  const seen = new Set()
+  for (const op of [...answer.receipts.map((r) => r.operation_id), ...answer.missing]) {
+    if (!query.operation_ids.includes(op) || seen.has(op)) fail('meaning.wrong_operation')
+    seen.add(op)
+  }
+  if (seen.size !== query.operation_ids.length) fail('meaning.wrong_operation')
+  for (const r of answer.receipts) checkReceipt(r, approvals)
 }
 
 /** Checks a receipt ack names a receipt still pending ([operation_id, seq]). */

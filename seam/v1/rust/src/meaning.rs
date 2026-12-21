@@ -168,6 +168,27 @@ pub fn check_dispatch_ack(
     Ok(())
 }
 
+/// Where the relay host is in the provider's revocation log. `applied` is
+/// the last entry it applied; `head` the highest entry the provider has
+/// named, in `welcome`, a heartbeat, a revoke or a `revocations` answer.
+/// The relay host is synced, and may admit operations, only while
+/// `applied == head`; otherwise it asks for the entries after `applied`
+/// with `revocation_sync`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RevocationLog {
+    /// The last entry applied.
+    pub applied: u64,
+    /// The highest entry the provider has named.
+    pub head: u64,
+}
+
+impl RevocationLog {
+    /// Every entry the provider has named is applied.
+    pub fn synced(&self) -> bool {
+        self.applied == self.head
+    }
+}
+
 /// The relay host's state for one provider channel.
 #[derive(Clone, Debug)]
 pub struct Channel<'a> {
@@ -176,17 +197,17 @@ pub struct Channel<'a> {
     /// The last heartbeat sequence number accepted on this channel, 0 before
     /// the first.
     pub heartbeat_seq: u64,
-    /// The last revocation log entry applied.
-    pub revocation_seq: u64,
+    /// The relay host's position in the revocation log.
+    pub log: RevocationLog,
 }
 
 /// The relay host's check of a verified heartbeat. Order: wrong channel,
 /// a sequence number not above the last (`meaning.stale_sequence`), a
-/// revocation log entry the relay host has not applied
-/// (`meaning.sequence_gap`: it asks for the missing entries with
-/// `revocation_sync`), and a revocation log behind the one already applied
-/// (`meaning.stale_sequence`). A rejected heartbeat does not count as
-/// liveness.
+/// revocation log position behind the highest the provider has named
+/// (`meaning.stale_sequence`: the log never shrinks), and an entry the
+/// relay host has not applied (`meaning.sequence_gap`: it raises `head`
+/// to the heartbeat's position and syncs). A rejected heartbeat does not
+/// count as liveness.
 pub fn check_heartbeat(hb: &Heartbeat, channel: &Channel<'_>) -> Result<(), ErrorTag> {
     if *hb.channel_id != channel.channel_id {
         return Err(ErrorTag::MeaningWrongChannel);
@@ -194,11 +215,11 @@ pub fn check_heartbeat(hb: &Heartbeat, channel: &Channel<'_>) -> Result<(), Erro
     if *hb.seq <= channel.heartbeat_seq {
         return Err(ErrorTag::MeaningStaleSequence);
     }
-    if *hb.revocation_seq > channel.revocation_seq {
-        return Err(ErrorTag::MeaningSequenceGap);
-    }
-    if *hb.revocation_seq < channel.revocation_seq {
+    if *hb.revocation_seq < channel.log.head {
         return Err(ErrorTag::MeaningStaleSequence);
+    }
+    if *hb.revocation_seq > channel.log.applied {
+        return Err(ErrorTag::MeaningSequenceGap);
     }
     Ok(())
 }
@@ -206,7 +227,8 @@ pub fn check_heartbeat(hb: &Heartbeat, channel: &Channel<'_>) -> Result<(), Erro
 /// The relay host's check of a verified revoke against the last entry it
 /// applied: entries apply one at a time, in order. An entry already
 /// applied is `meaning.stale_sequence`; a skipped one is
-/// `meaning.sequence_gap`.
+/// `meaning.sequence_gap`, after which the relay host raises `head` to
+/// the revoke's sequence number and syncs.
 pub fn check_revoke(revoke: &Revoke, last_seq: u64) -> Result<(), ErrorTag> {
     if *revoke.seq <= last_seq {
         return Err(ErrorTag::MeaningStaleSequence);
@@ -217,27 +239,33 @@ pub fn check_revoke(revoke: &Revoke, last_seq: u64) -> Result<(), ErrorTag> {
     Ok(())
 }
 
-/// The relay host's check of a `revocations` answer: each verified entry in
-/// order, as [`check_revoke`], then `latest_seq` against the last entry
-/// applied (above it is `meaning.sequence_gap`, below it
-/// `meaning.stale_sequence`). Returns the new last sequence number.
+/// The relay host's check of a `revocations` answer, one page of at most
+/// 256 entries. Each verified entry applies in order, as [`check_revoke`].
+/// Then `latest_seq` below the last entry or below `head` is
+/// `meaning.stale_sequence`, and an empty page while `latest_seq` is
+/// above `applied` is `meaning.sequence_gap`. Returns the new position:
+/// when it is not synced, the page was partial and the relay host sends
+/// `revocation_sync` again from the new `applied`.
 pub fn check_revocations(
     revokes: &[Revoke],
     latest_seq: u64,
-    last_seq: u64,
-) -> Result<u64, ErrorTag> {
-    let mut last = last_seq;
+    log: RevocationLog,
+) -> Result<RevocationLog, ErrorTag> {
+    let mut last = log.applied;
     for revoke in revokes {
         check_revoke(revoke, last)?;
         last = *revoke.seq;
     }
-    if latest_seq > last {
-        return Err(ErrorTag::MeaningSequenceGap);
-    }
-    if latest_seq < last {
+    if latest_seq < last || latest_seq < log.head {
         return Err(ErrorTag::MeaningStaleSequence);
     }
-    Ok(last)
+    if revokes.is_empty() && latest_seq > log.applied {
+        return Err(ErrorTag::MeaningSequenceGap);
+    }
+    Ok(RevocationLog {
+        applied: last,
+        head: latest_seq,
+    })
 }
 
 /// What the provider remembers about the approvals it issued: each
@@ -266,6 +294,47 @@ pub fn check_receipt(receipt: &Receipt, ledger: &Ledger<'_>) -> Result<(), Error
         }
     }
     Ok(())
+}
+
+/// The `receipt_query` the provider is waiting on.
+#[derive(Clone, Debug)]
+pub struct Query<'a> {
+    /// The query ID it sent.
+    pub query_id: &'a str,
+    /// The operations it asked about.
+    pub operation_ids: &'a [&'a str],
+}
+
+/// The provider's check of a `receipt_answer`. Order: a query ID other
+/// than the open query's (`meaning.unknown_operation`); then the
+/// operations the receipts and `missing` name together must be exactly
+/// the ones asked about, each once (`meaning.wrong_operation`); then each
+/// receipt as [`check_receipt`].
+pub fn check_receipt_answer(
+    query_id: &str,
+    receipts: &[Receipt],
+    missing: &[&str],
+    query: &Query<'_>,
+    ledger: &Ledger<'_>,
+) -> Result<(), ErrorTag> {
+    if query_id != query.query_id {
+        return Err(ErrorTag::MeaningUnknownOperation);
+    }
+    let mut seen: Vec<&str> = Vec::with_capacity(query.operation_ids.len());
+    let named = receipts
+        .iter()
+        .map(|r| r.operation_id.as_str())
+        .chain(missing.iter().copied());
+    for op in named {
+        if !query.operation_ids.contains(&op) || seen.contains(&op) {
+            return Err(ErrorTag::MeaningWrongOperation);
+        }
+        seen.push(op);
+    }
+    if seen.len() != query.operation_ids.len() {
+        return Err(ErrorTag::MeaningWrongOperation);
+    }
+    receipts.iter().try_for_each(|r| check_receipt(r, ledger))
 }
 
 /// The relay host's check of a `receipt_ack`: it must name an operation

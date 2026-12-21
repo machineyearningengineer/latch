@@ -30,9 +30,9 @@ use std::collections::BTreeMap;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use latch_seam::decode::{b64url_decode, b64url_encode, decode_value};
 use latch_seam::meaning::{
-    Channel, Clock, Held, Intent, Ledger, check_approval, check_decision, check_dispatch_ack,
-    check_heartbeat, check_receipt, check_receipt_ack, check_revocations, check_revoke, negotiate,
-    negotiate_for,
+    Channel, Clock, Held, Intent, Ledger, Query, RevocationLog, check_approval, check_decision,
+    check_dispatch_ack, check_heartbeat, check_receipt, check_receipt_ack, check_receipt_answer,
+    check_revocations, check_revoke, negotiate, negotiate_for,
 };
 use latch_seam::pairing::{
     Keys, Parties, Point, Secrets, check_confirmation, context as pairing_context, prover_finish,
@@ -335,13 +335,13 @@ fn run_envelope(
             let channel = Channel {
                 channel_id: ch["channel_id"].as_str().expect("channel_id"),
                 heartbeat_seq: ch["heartbeat_seq"].as_u64().expect("heartbeat_seq"),
-                revocation_seq: ch["revocation_seq"].as_u64().expect("revocation_seq"),
+                log: revocation_log(&ctx["revocation"]),
             };
             check_heartbeat(&hb, &channel)
         }
         PayloadType::Revoke => {
             let r: Revoke = open_as(envelope, trusted, want, Target::Revoke)?;
-            check_revoke(&r, ctx["revocation_seq"].as_u64().expect("revocation_seq"))
+            check_revoke(&r, revocation_log(&ctx["revocation"]).applied)
         }
     }
 }
@@ -435,8 +435,10 @@ fn run_provider_to_host(
                 .iter()
                 .map(|env| open_as::<Revoke>(env, trusted, PayloadType::Revoke, Target::Revoke))
                 .collect::<Result<Vec<_>, _>>()?;
-            let last = ctx["revocation_seq"].as_u64().expect("revocation_seq");
-            check_revocations(&opened, *latest_seq, last).map(|_| ())
+            let log = check_revocations(&opened, *latest_seq, revocation_log(&ctx["revocation"]))?;
+            let after = revocation_log(&ctx["after"]);
+            assert_eq!(log, after, "the position after this page");
+            Ok(())
         }
         ProviderToHost::ReceiptAck { operation_id, seq } => {
             let pending: Vec<(&str, u64)> = ctx["pending"]
@@ -456,23 +458,57 @@ fn run_provider_to_host(
     }
 }
 
+/// The relay host's revocation log position in a fixture context:
+/// `{applied, head}`.
+fn revocation_log(v: &Value) -> RevocationLog {
+    RevocationLog {
+        applied: v["applied"].as_u64().expect("applied"),
+        head: v["head"].as_u64().expect("head"),
+    }
+}
+
+fn str_pairs(v: &Value) -> Vec<(&str, &str)> {
+    v.as_array()
+        .expect("pairs")
+        .iter()
+        .map(|pair| (pair[0].as_str().expect("id"), pair[1].as_str().expect("id")))
+        .collect()
+}
+
 /// A host-to-provider frame checked against the provider's state.
 fn run_host_to_provider(message: HostToProvider, ctx: &Value) -> Result<(), ErrorTag> {
     match message {
         HostToProvider::Receipt { receipt } => {
-            let approvals: Vec<(&str, &str)> = ctx["approvals"]
-                .as_array()
-                .expect("approvals")
-                .iter()
-                .map(|pair| {
-                    (
-                        pair[0].as_str().expect("approval_id"),
-                        pair[1].as_str().expect("operation_id"),
-                    )
-                })
-                .collect();
+            let approvals = str_pairs(&ctx["approvals"]);
             check_receipt(
                 &receipt,
+                &Ledger {
+                    approvals: &approvals,
+                },
+            )
+        }
+        HostToProvider::ReceiptAnswer {
+            query_id,
+            receipts,
+            missing,
+        } => {
+            let approvals = str_pairs(&ctx["approvals"]);
+            let q = &ctx["query"];
+            let asked: Vec<&str> = q["operation_ids"]
+                .as_array()
+                .expect("operation_ids")
+                .iter()
+                .map(|v| v.as_str().expect("operation_id"))
+                .collect();
+            let missing: Vec<&str> = missing.0.iter().map(|id| id.as_str()).collect();
+            check_receipt_answer(
+                &query_id,
+                &receipts.0,
+                &missing,
+                &Query {
+                    query_id: q["query_id"].as_str().expect("query_id"),
+                    operation_ids: &asked,
+                },
                 &Ledger {
                     approvals: &approvals,
                 },

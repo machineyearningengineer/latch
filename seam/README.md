@@ -87,7 +87,8 @@ Ed25519. A key ID is the unpadded base64url of SHA-256 over the 32-byte
 public key. Each signature starts with its own context, so one made for
 another purpose never verifies:
 - envelope: `latch-seam/v1/envelope\0`, the payload type, `\0`, then the
-  payload bytes. Checks: known key, signature, then payload type.
+  payload bytes. Checks: known key, signature, then payload type
+  (`precedence-bad-signature-before-payload-type`).
 - handshake proof, by the session key named in the lease:
   `latch-seam/v1/handshake\0`, then each of these as a 4-byte big-endian
   length and its bytes: generation, nonce, SHA-256 of the lease payload,
@@ -122,8 +123,9 @@ verifier; the side the person types it into is the prover. Both derive
 `w0` and `w1` from the code with scrypt (N = 2^15, r = 8, p = 1, 80
 bytes): the password is the code with 8-byte little-endian length
 prefixes for code, prover identity and verifier identity (both empty), as
-RFC 9383 section 3.2 lays out; the salt is the pairing context followed by
-the pairing ID; each 40-byte half is read big-endian and reduced mod the
+RFC 9383 section 3.2 lays out; the salt is the bytes
+`latch-seam/v1/pairing\0` followed by the pairing ID's UTF-8 bytes, with
+no length prefix (not the full pairing context below); each 40-byte half is read big-endian and reduced mod the
 group order. The pairing context is `latch-seam/v1/pairing\0` and, as
 4-byte length-prefixed fields, the generation, pairing ID, the
 capabilities `pair_hello` offered and the ones `pair_share` asks for
@@ -154,6 +156,12 @@ text, `input_b64` bytes or `input_oversize`, a byte count), an optional
   the log with `revocation_sync`;
 - `message_refused`: any other message, including a decision or approval
   checked on its own, is refused alone; the connection stays open.
+
+A `revocations` accept fixture's context holds the relay host's position
+in the revocation log before the page (`revocation`: `applied` and
+`head`) and the position the page must leave it at (`after`); both
+runners check it. A `receipt_answer` fixture's context holds the open
+query (`query`) and the provider's approvals.
 
 Each builder states the state it expects; each runner works it out from
 the fixture (the message, the error, and whether `context` holds an

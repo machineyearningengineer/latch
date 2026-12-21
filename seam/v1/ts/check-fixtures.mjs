@@ -72,6 +72,7 @@ function run(f) {
     runProviderToHost(value, ctx, trusted, nowMs)
   } else if (f.message === 'HostToProvider') {
     if (value.type === 'receipt') seam.checkReceipt(value.receipt, ctx.approvals)
+    else if (value.type === 'receipt_answer') seam.checkReceiptAnswer(value, ctx.query, ctx.approvals)
   } else if (f.message === 'Pairing') {
     runPairing(value, ctx)
   }
@@ -92,8 +93,8 @@ function runEnvelope(envelope, want, ctx, trusted, nowMs) {
   if (want === 'decision') seam.checkDecision(payload, ctx.held, clock)
   else if (want === 'approval') seam.checkApproval(payload, ctx.held, clock)
   else if (want === 'dispatch_ack') seam.checkDispatchAck(payload, ctx.intent, nowMs)
-  else if (want === 'heartbeat') seam.checkHeartbeat(payload, ctx.channel)
-  else if (want === 'revoke') seam.checkRevoke(payload, ctx.revocation_seq)
+  else if (want === 'heartbeat') seam.checkHeartbeat(payload, ctx.channel, ctx.revocation)
+  else if (want === 'revoke') seam.checkRevoke(payload, ctx.revocation.applied)
 }
 
 function runProviderHandshake(value, ctx, trusted) {
@@ -122,7 +123,10 @@ function runProviderToHost(value, ctx, trusted, nowMs) {
     runEnvelope(value[signed[value.type]], value.type, ctx, trusted, nowMs)
   } else if (value.type === 'revocations') {
     const revokes = value.revokes.map((e) => seam.openAs(e, trusted, 'revoke', 'Revoke'))
-    seam.checkRevocations(revokes, value.latest_seq, ctx.revocation_seq)
+    const log = seam.checkRevocations(revokes, value.latest_seq, ctx.revocation)
+    if (log.applied !== ctx.after.applied || log.head !== ctx.after.head) {
+      throw new Error(`position after this page: got ${JSON.stringify(log)}, expected ${JSON.stringify(ctx.after)}`)
+    }
   } else if (value.type === 'receipt_ack') {
     seam.checkReceiptAck(value.operation_id, value.seq, ctx.pending)
   }

@@ -22,6 +22,6 @@
     "stage": "schema",
     "state": "operation_refused"
   },
-  "input": "{\"ack\":{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJlcG9jaCI6NCwiZXZpZGVuY2UiOnsiYWNjb3VudCI6ImNhcmQgZW5kaW5nIDQyNDIiLCJhZGFwdGVyIjoic3RyaXBlLWNoZWNrb3V0IiwiYW1vdW50IjoiNDk5OSIsImN1cnJlbmN5IjoiVVNEIiwiZGVzdGluYXRpb24iOiJFeGFtcGxlIFNob3AgTExDIn0sImV4cGlyZXNfYXRfbXMiOjE4MDAwMDAwMzAwMDAsImhvbGRfaWQiOiJob2xkLTEiLCJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTkwMDAsIm9wZXJhdGlvbl9pZCI6Im9wLTciLCJvdXRjb21lIjp7InR5cGUiOiJyZWZ1c2VkIn0sInR5cGUiOiJkaXNwYXRjaF9hY2sifQ\",\"payload_type\":\"dispatch_ack\",\"sig\":\"F9j1YNMu1KQdSuwSxrD4WdWcCdA6HAaE6-JyiQun-drmkBrpqQc8Edm3Z9wnPT0dR_c7Mwj6zNZlkIwhMPkCCg\"},\"type\":\"dispatch_ack\"}",
+  "input": "{\"ack\":{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJlcG9jaCI6NCwiZXZpZGVuY2UiOnsiYWNjb3VudCI6ImNhcmQgZW5kaW5nIDQyNDIiLCJhZGFwdGVyIjoic3RyaXBlLWNoZWNrb3V0IiwiYW1vdW50IjoiNDk5OSIsImN1cnJlbmN5IjoiVVNEIiwiZGVzdGluYXRpb24iOiJFeGFtcGxlIFNob3AgTExDIn0sImV4cGlyZXNfYXRfbXMiOjE4MDAwMDAwMzAwMDAsImlzc3VlZF9hdF9tcyI6MTc5OTk5OTk5OTAwMCwib3BlcmF0aW9uX2lkIjoib3AtNyIsIm91dGNvbWUiOnsidHlwZSI6InJlZnVzZWQifSwidHlwZSI6ImRpc3BhdGNoX2FjayJ9\",\"payload_type\":\"dispatch_ack\",\"sig\":\"5-V8gjRh3VcgMZZ4mAf6IG3EuZdnFfNRLvNtfsmJrrUekC3BeOV4QORnZf8Zn5csH5dYId0bktV5eiByu2jzAg\"},\"type\":\"dispatch_ack\"}",
   "message": "ProviderToHost"
 }

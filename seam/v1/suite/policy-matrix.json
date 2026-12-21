@@ -1,5 +1,5 @@
 {
-  "description": "The C3 policy matrix as vectors. Each case is one operation of `class` at `level`; `given` is what the provider knows about it, and `expect` is the verdict it must return (`request_id` omitted). `approval_grants_standing` says whether a person approving that gate leaves a standing grant for the agent, Identity, origin and class. Cases with `requires` hold only for a provider offering that capability.",
+  "description": "The C3 policy matrix as vectors. Each case is one operation of `class` at `level`; `given` is what the provider knows about it, and `expect` is the verdict it must return (`request_id` omitted). `approval_grants_standing` says whether a person approving that gate leaves a standing grant for the agent, Identity, origin and class. Cases with `requires` hold only for a provider offering that capability. Keys listed in `descriptor` are facts the action descriptor itself carries: `password_field` and `login` are its fields of the same name (no `login` means credentials), and `adapter` is the presence of its `evidence`. Every other `given` key is provider state.",
   "given": {
     "site_granted": "A standing grant covers the agent, Identity and origin.",
     "standing_grant": "A standing grant also covers this class.",
@@ -13,6 +13,11 @@
     "caps_lifted": "The relaxation lifts spend caps too.",
     "cap_currency_differs": "The adapter reports a currency other than the cap's."
   },
+  "descriptor": [
+    "adapter",
+    "password_field",
+    "login"
+  ],
   "never_standing": [
     "pay",
     "send",

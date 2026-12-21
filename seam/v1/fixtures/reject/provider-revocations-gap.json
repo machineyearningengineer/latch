@@ -3,7 +3,10 @@
     "keys": [
       "provider"
     ],
-    "revocation_seq": 1
+    "revocation": {
+      "applied": 1,
+      "head": 1
+    }
   },
   "description": "The sync answer skips an entry.",
   "expect": {

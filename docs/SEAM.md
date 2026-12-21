@@ -186,18 +186,22 @@ transcript.
 - Relay sends a **descriptor** for everything that happens, in four
   variants, each attributed differently:
   - `action`: input the driver dispatches (click, key, type, fill, upload,
-    navigate). Carries op, Identity, origin, URL (see below), target
-    role and accessible name, field names (never values), consequence class,
-    epoch, ticket and `operation_id`. Sent before dispatch.
+    navigate). Carries op, Identity, the `lease_id` the connection was
+    bound to at the handshake, origin, URL (see below), target role and
+    accessible name, field names (never values), consequence class, epoch,
+    ticket and `operation_id`. An input to a password field carries
+    `password_field: true`; a login carries `login: restore` when it loads
+    a session the provider already holds, and `credentials` (the default)
+    when it enters them. Sent before dispatch.
   - `observe`: reads, screenshots, snapshots and status. No ticket;
-    attributed to the connection.
+    attributed to the connection and its `lease_id`.
   - `page`: requests, navigations and WebSockets the page makes by itself,
     seen through Fetch. Its origin is the destination's; `initiator` is
     the origin that made it. A WebSocket is reported by its handshake URL,
     `wss` as `https` and `ws` as `http`, so standing grants by origin apply
     unchanged. Attributed to the epoch's current driver and carries that
-    driver's ticket, so a decision or approval for it is void once the
-    driver changes.
+    driver's ticket and `lease_id` (none while a person drives), so a
+    decision or approval for it is void once the driver changes.
   - `human`: what a person does in the viewer. Attributed to the person and
     never sent for agent policy.
   Every origin (a descriptor's, its initiator's, a decision's or an
@@ -319,7 +323,14 @@ decided as at `default`.
   that shows a missed entry (`meaning.sequence_gap`) has the same effect:
   the relay host refuses it, asks with `revocation_sync` and admits
   nothing the provider decides until the log is synced (the fixtures'
-  `revocation_sync_required`). A partition therefore delays a cut by at most the
+  `revocation_sync_required`). The relay host tracks two positions: the
+  last entry it applied and the highest any provider message has named
+  (`welcome`, a heartbeat, a revoke or `latest_seq`); it is synced only
+  when they are equal. A `revocations` answer is one page of at most 256
+  entries; if it leaves the relay host behind `latest_seq`, it asks again
+  from the last entry applied. A position below the highest named is
+  `meaning.stale_sequence`, since the log never shrinks.
+  A partition therefore delays a cut by at most the
   heartbeat timeout plus operations already past `dispatching`; it never
   lets new ones through. P1 states this bound.
 - Revoking a parent lease revokes its children. Revoking one agent cuts only
@@ -411,8 +422,12 @@ lane G builds the relay side and lane D1 the latch side.
 - `done` means the driver finished. Only adapter evidence read afterwards
   settles money.
 - After either side restarts, latch asks Relay for every dispatched hold it
-  has no receipt for (`receipt/query`). Anything Relay cannot answer stays
-  `held` until a person reconciles it.
+  has no receipt for (`receipt_query`). The answer must name each asked
+  operation exactly once, as a receipt or as missing, and each receipt in
+  it is checked like any other. Anything Relay cannot answer stays `held`
+  until a person reconciles it.
+- A dispatch ack that reserves names the hold (`hold_id`); a refusal names
+  only its reason.
 - Relay today keeps only the latest action (`protocol.ts:24-28`); lane G
   adds the durable operation log.
 

@@ -383,7 +383,7 @@ fn schema_cases() -> Vec<Case> {
             E::SchemaInvalid,
             "An observe descriptor carries no ticket.",
             json!({
-                "type": "observe", "identity": "work", "op": "status", "connection_id": "conn-3", "ticket": build::TICKET, "at_ms": NOW_MS,
+                "type": "observe", "identity": "work", "lease_id": "lease-1", "op": "status", "connection_id": "conn-3", "ticket": build::TICKET, "at_ms": NOW_MS,
             }),
         ),
         value(

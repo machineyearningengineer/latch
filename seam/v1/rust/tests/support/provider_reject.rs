@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 use super::build::{self, Auth, EPOCH, OPERATION};
 use super::provider::{
     REVOCATION_SEQ, ack_message, channel_context, dispatch_ack, heartbeat, heartbeat_message,
-    hello, intent_context, lease_revoke, ledger_context, no, pending_context, revocation_context,
-    revoke, revoke_message, signed,
+    hello, intent_context, lease_revoke, ledger_context, no, pending_context, query_context,
+    revocation_context, revoke, revoke_message, signed,
 };
 use super::reject::{auth, flip_first, value, with, without};
 use super::{
@@ -49,7 +49,7 @@ pub fn message_rejects() -> Vec<Case> {
             tag,
             description,
             m,
-            channel_context(7, REVOCATION_SEQ),
+            channel_context(7, REVOCATION_SEQ, REVOCATION_SEQ),
             host_state(tag),
         )
     };
@@ -61,7 +61,7 @@ pub fn message_rejects() -> Vec<Case> {
             tag,
             description,
             m,
-            revocation_context(REVOCATION_SEQ),
+            revocation_context(REVOCATION_SEQ, REVOCATION_SEQ),
             host_state(tag),
         )
     };
@@ -72,6 +72,9 @@ pub fn message_rejects() -> Vec<Case> {
             "latest_seq": latest,
         })
     };
+    let answer = |query_id: &str, receipts: Vec<Value>, missing: &[&str]| json!({ "type": "receipt_answer", "query_id": query_id, "receipts": receipts, "missing": missing });
+    let mut other_approval = build::receipt(json!({ "type": "done" }));
+    other_approval["approval_id"] = json!("apr-2");
     let mut described = build::action();
     let mut flipped_hb = signed(
         "provider",
@@ -82,6 +85,14 @@ pub fn message_rejects() -> Vec<Case> {
     let mut flipped_rv = signed("provider", PayloadType::Revoke, &lease_revoke(3));
     flipped_rv["sig"] = json!(flip_first(flipped_rv["sig"].as_str().unwrap_or_default()));
     described["url"] = json!("https://evil.example/checkout");
+    let mut flipped_approval = signed("provider", PayloadType::Approval, &build::approval());
+    flipped_approval["sig"] = json!(flip_first(
+        flipped_approval["sig"].as_str().unwrap_or_default()
+    ));
+    let mut unattributed = build::action();
+    if let Some(d) = unattributed.as_object_mut() {
+        d.remove("lease_id");
+    }
     let receipt_with = |approval: &str| {
         let mut r = build::receipt(json!({ "type": "done" }));
         r["approval_id"] = json!(approval);
@@ -210,6 +221,15 @@ pub fn message_rejects() -> Vec<Case> {
             "The provider's log is ahead of what the relay host applied; the heartbeat does not count until the gap is synced.",
             hb(&heartbeat(8, REVOCATION_SEQ + 1)),
         ),
+        no(
+            "provider-heartbeat-revocation-behind-head",
+            ProviderToHost,
+            E::MeaningStaleSequence,
+            "The relay host is syncing toward entry 4 and a heartbeat names 3: the log never shrinks.",
+            hb(&heartbeat(8, REVOCATION_SEQ)),
+            channel_context(7, REVOCATION_SEQ - 1, REVOCATION_SEQ + 1),
+            MESSAGE_REFUSED,
+        ),
         hb_no(
             "provider-heartbeat-revocation-behind",
             E::MeaningStaleSequence,
@@ -234,17 +254,26 @@ pub fn message_rejects() -> Vec<Case> {
             E::MeaningSequenceGap,
             "The sync answer skips an entry.",
             revocations(vec![lease_revoke(2), lease_revoke(4)], 4),
-            revocation_context(1),
+            revocation_context(1, 1),
             REVOCATION_SYNC,
         ),
         no(
             "provider-revocations-latest-ahead",
             ProviderToHost,
             E::MeaningSequenceGap,
-            "The sync answer stops before the latest entry it claims.",
-            revocations(vec![lease_revoke(2)], 3),
-            revocation_context(1),
+            "An empty sync answer that claims entries the relay host has not applied.",
+            revocations(vec![], 3),
+            revocation_context(1, 1),
             REVOCATION_SYNC,
+        ),
+        no(
+            "provider-revocations-latest-behind-head",
+            ProviderToHost,
+            E::MeaningStaleSequence,
+            "A heartbeat named entry 4, and the sync answer now ends the log at 3.",
+            revocations(vec![lease_revoke(2), lease_revoke(3)], 3),
+            revocation_context(1, 4),
+            MESSAGE_REFUSED,
         ),
         no(
             "provider-revocations-bad-signature",
@@ -256,7 +285,7 @@ pub fn message_rejects() -> Vec<Case> {
                 "revokes": [signed("provider", PayloadType::Revoke, &lease_revoke(2)), flipped_rv],
                 "latest_seq": 3,
             }),
-            revocation_context(1),
+            revocation_context(1, 3),
             MESSAGE_REFUSED,
         ),
         no(
@@ -275,6 +304,79 @@ pub fn message_rejects() -> Vec<Case> {
             "A receipt naming an approval the provider never issued.",
             receipt_with("apr-9"),
             ledger_context(),
+            MESSAGE_REFUSED,
+        ),
+        no(
+            "precedence-bad-signature-before-payload-type",
+            ProviderToHost,
+            E::AuthBadSignature,
+            "Two faults: an approval sent as a decision, with a signature that does not verify. The signature is checked first.",
+            json!({ "type": "decision", "decision": flipped_approval }),
+            build::envelope_context("decision", build::held(), &[]),
+            OPERATION_REFUSED,
+        ),
+        value(
+            "provider-describe-without-lease",
+            HostToProvider,
+            E::SchemaInvalid,
+            "An action descriptor must name the session lease of the agent that issued it.",
+            json!({ "type": "describe", "descriptor": unattributed }),
+        ),
+        no(
+            "provider-receipt-answer-unknown-query",
+            HostToProvider,
+            E::MeaningUnknownOperation,
+            "An answer to a query the provider did not send.",
+            answer(
+                "q-2",
+                vec![build::receipt(json!({ "type": "done" }))],
+                &["op-9"],
+            ),
+            query_context(),
+            MESSAGE_REFUSED,
+        ),
+        no(
+            "provider-receipt-answer-uncovered",
+            HostToProvider,
+            E::MeaningWrongOperation,
+            "An answer that leaves an operation the provider asked about unreported.",
+            answer("q-1", vec![build::receipt(json!({ "type": "done" }))], &[]),
+            query_context(),
+            MESSAGE_REFUSED,
+        ),
+        no(
+            "provider-receipt-answer-extra",
+            HostToProvider,
+            E::MeaningWrongOperation,
+            "An answer naming an operation the provider did not ask about.",
+            answer(
+                "q-1",
+                vec![build::receipt(json!({ "type": "done" }))],
+                &["op-9", "op-7"],
+            ),
+            query_context(),
+            MESSAGE_REFUSED,
+        ),
+        no(
+            "provider-receipt-answer-duplicate",
+            HostToProvider,
+            E::MeaningWrongOperation,
+            "An answer that reports an operation both as a receipt and as missing.",
+            answer(
+                "q-1",
+                vec![build::receipt(json!({ "type": "done" }))],
+                &["op-9", OPERATION],
+            ),
+            query_context(),
+            MESSAGE_REFUSED,
+        ),
+        no(
+            "provider-receipt-answer-approval-other-operation",
+            HostToProvider,
+            E::MeaningApprovalConsumed,
+            "A receipt inside an answer that spends an approval issued for another operation.",
+            answer("q-1", vec![other_approval], &["op-9"]),
+            query_context(),
             MESSAGE_REFUSED,
         ),
         no(

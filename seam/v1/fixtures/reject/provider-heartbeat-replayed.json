@@ -2,12 +2,15 @@
   "context": {
     "channel": {
       "channel_id": "chan-1",
-      "heartbeat_seq": 7,
-      "revocation_seq": 3
+      "heartbeat_seq": 7
     },
     "keys": [
       "provider"
-    ]
+    ],
+    "revocation": {
+      "applied": 3,
+      "head": 3
+    }
   },
   "description": "A heartbeat whose sequence number is not above the last.",
   "expect": {

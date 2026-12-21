@@ -2,12 +2,15 @@
   "context": {
     "channel": {
       "channel_id": "chan-1",
-      "heartbeat_seq": 7,
-      "revocation_seq": 3
+      "heartbeat_seq": 7
     },
     "keys": [
       "provider"
-    ]
+    ],
+    "revocation": {
+      "applied": 3,
+      "head": 3
+    }
   },
   "description": "The provider's log is ahead of what the relay host applied; the heartbeat does not count until the gap is synced.",
   "expect": {

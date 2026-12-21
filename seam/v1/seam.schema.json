@@ -181,6 +181,13 @@
         "unknown"
       ]
     },
+    "LoginKind": {
+      "description": "For a login action: restore loads a session the provider already holds; credentials enters them. Absent means credentials.",
+      "enum": [
+        "restore",
+        "credentials"
+      ]
+    },
     "Currency": {
       "type": "string",
       "maxLength": 3,
@@ -256,6 +263,7 @@
             "type",
             "operation_id",
             "identity",
+            "lease_id",
             "op",
             "class",
             "origin",
@@ -274,6 +282,10 @@
             "identity": {
               "$ref": "#/$defs/IdentityName"
             },
+            "lease_id": {
+              "$ref": "#/$defs/Id",
+              "description": "The session lease of the agent whose connection issued this. The provider resolves the agent from its own lease records."
+            },
             "op": {
               "$ref": "#/$defs/ActionOp"
             },
@@ -291,6 +303,13 @@
             },
             "field_names": {
               "$ref": "#/$defs/FieldNames"
+            },
+            "password_field": {
+              "description": "Present and true when the input goes to a password field.",
+              "type": "boolean"
+            },
+            "login": {
+              "$ref": "#/$defs/LoginKind"
             },
             "epoch": {
               "$ref": "#/$defs/Uint53"
@@ -316,6 +335,7 @@
           "required": [
             "type",
             "identity",
+            "lease_id",
             "op",
             "connection_id",
             "at_ms"
@@ -326,6 +346,10 @@
             },
             "identity": {
               "$ref": "#/$defs/IdentityName"
+            },
+            "lease_id": {
+              "$ref": "#/$defs/Id",
+              "description": "The session lease of the agent whose connection issued this. The provider resolves the agent from its own lease records."
             },
             "op": {
               "$ref": "#/$defs/ObserveOp"
@@ -372,6 +396,10 @@
             },
             "identity": {
               "$ref": "#/$defs/IdentityName"
+            },
+            "lease_id": {
+              "$ref": "#/$defs/Id",
+              "description": "The session lease of the epoch's current driver. Absent when a person drives."
             },
             "op": {
               "$ref": "#/$defs/PageOp"
@@ -445,7 +473,6 @@
       "additionalProperties": false,
       "required": [
         "type",
-        "hold_id",
         "operation_id",
         "epoch",
         "evidence",
@@ -456,9 +483,6 @@
       "properties": {
         "type": {
           "const": "dispatch_ack"
-        },
-        "hold_id": {
-          "$ref": "#/$defs/Id"
         },
         "operation_id": {
           "$ref": "#/$defs/Id"
@@ -488,11 +512,15 @@
           "type": "object",
           "additionalProperties": false,
           "required": [
-            "type"
+            "type",
+            "hold_id"
           ],
           "properties": {
             "type": {
               "const": "reserved"
+            },
+            "hold_id": {
+              "$ref": "#/$defs/Id"
             }
           }
         },

@@ -1,11 +1,18 @@
 {
   "context": {
+    "after": {
+      "applied": 3,
+      "head": 3
+    },
     "keys": [
       "provider"
     ],
-    "revocation_seq": 1
+    "revocation": {
+      "applied": 1,
+      "head": 3
+    }
   },
-  "description": "The answer to revocation_sync: two entries in order, ending at the log's latest.",
+  "description": "The answer to revocation_sync: two entries in order, ending at the log's latest. The relay host is synced.",
   "expect": {
     "accept": true
   },

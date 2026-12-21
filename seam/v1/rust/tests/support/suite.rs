@@ -65,6 +65,14 @@ fn policy_matrix(matrix: &Value, schema: &Value) {
     let never: BTreeSet<String> =
         serde_json::from_value(matrix["never_standing"].clone()).expect("never_standing");
     let known: BTreeSet<&String> = matrix["given"].as_object().expect("given").keys().collect();
+    let facts: BTreeSet<String> =
+        serde_json::from_value(matrix["descriptor"].clone()).expect("descriptor");
+    for fact in &facts {
+        assert!(
+            known.contains(fact),
+            "descriptor fact {fact} is undocumented"
+        );
+    }
     for p in matrix["precedence_cases"]
         .as_array()
         .expect("precedence_cases")
@@ -92,6 +100,11 @@ fn policy_matrix(matrix: &Value, schema: &Value) {
         for key in given.keys() {
             assert!(known.contains(key), "{name}: given {key} is undocumented");
         }
+        let descriptor = matrix_descriptor(class, given, &facts);
+        assert!(
+            Target::Descriptor.is_valid(&descriptor),
+            "{name}: descriptor"
+        );
         let mut decision = build::decision(verdict_on_wire(&case["expect"]));
         decision["class"] = json!(class);
         assert!(Target::Decision.is_valid(&decision), "{name}: verdict");
@@ -119,6 +132,27 @@ fn policy_matrix(matrix: &Value, schema: &Value) {
             );
         }
     }
+}
+
+/// The action descriptor a matrix case describes: its descriptor facts
+/// become fields, and evidence is present only when an adapter read it.
+fn matrix_descriptor(
+    class: &str,
+    given: &serde_json::Map<String, Value>,
+    facts: &BTreeSet<String>,
+) -> Value {
+    let mut descriptor = build::action();
+    descriptor["class"] = json!(class);
+    let d = descriptor.as_object_mut().expect("descriptor");
+    if given.get("adapter") != Some(&json!(true)) {
+        d.remove("evidence");
+    }
+    for (key, value) in given {
+        if facts.contains(key) && key != "adapter" {
+            d.insert(key.clone(), value.clone());
+        }
+    }
+    descriptor
 }
 
 /// A path a recipe allows: the same number of segments, `*` matching one.

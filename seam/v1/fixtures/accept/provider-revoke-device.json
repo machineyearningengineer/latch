@@ -3,7 +3,10 @@
     "keys": [
       "provider"
     ],
-    "revocation_seq": 3
+    "revocation": {
+      "applied": 3,
+      "head": 3
+    }
   },
   "description": "A revoke that cuts a paired device by key ID.",
   "expect": {

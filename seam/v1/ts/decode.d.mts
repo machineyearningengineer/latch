@@ -140,14 +140,25 @@ export function checkDispatchAck(
   intent: { operation_id: string; epoch: number; evidence?: unknown },
   nowMs: number,
 ): void
+/** The host's revocation log position: last entry applied, highest named. */
+export interface RevocationLog {
+  applied: number
+  head: number
+}
 export function checkHeartbeat(
   hb: Heartbeat,
-  channel: { channel_id: string; heartbeat_seq: number; revocation_seq: number },
+  channel: { channel_id: string; heartbeat_seq: number },
+  log: RevocationLog,
 ): void
 export function checkRevoke(revoke: Revoke, lastSeq: number): void
-/** Returns the new last sequence number. */
-export function checkRevocations(revokes: Revoke[], latestSeq: number, lastSeq: number): number
+/** Returns the new position; not synced (applied < head) means ask again. */
+export function checkRevocations(revokes: Revoke[], latestSeq: number, log: RevocationLog): RevocationLog
 /** `approvals` is a list of [approval_id, operation_id]. */
 export function checkReceipt(receipt: Receipt, approvals: [string, string][]): void
+export function checkReceiptAnswer(
+  answer: { query_id: string; receipts: Receipt[]; missing: string[] },
+  query: { query_id: string; operation_ids: string[] },
+  approvals: [string, string][],
+): void
 /** `pending` is a list of [operation_id, seq]. */
 export function checkReceiptAck(operationId: string, seq: number, pending: [string, number][]): void
