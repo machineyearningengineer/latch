@@ -109,24 +109,26 @@ impl Store {
     }
 
     /// Whether a gate of this lease is pending, or approved and not yet consumed.
-    pub(crate) fn lease_has_live_gate(
+    /// Whether a gate of this lease still waits for the operator.
+    pub(crate) fn lease_has_pending_gate(
         &self,
         lease: [u8; 16],
         now_ms: i64,
     ) -> Result<bool, StoreError> {
         let n: i64 = self.conn.query_row(
-            queries::COUNT_LIVE_LEASE_GATES,
+            queries::COUNT_PENDING_LEASE_GATES,
             params![lease.as_slice(), now_ms],
             |r| r.get(0),
         )?;
         Ok(n > 0)
     }
 
-    /// Settles a working task as `completed` with `outcome` and ends any gate of it still
+    /// Settles a working task with `status` and `outcome` and ends any gate of it still
     /// pending, in one transaction, so no later approval can run it.
     pub(crate) fn settle_task_closing_gates(
         &self,
         id: [u8; 16],
+        status: &str,
         outcome: &str,
         now_ms: i64,
     ) -> Result<(), StoreError> {
@@ -134,7 +136,7 @@ impl Store {
         tx.execute(queries::EXPIRE_LEASE_GATES, params![id.as_slice(), now_ms])?;
         tx.execute(
             queries::FINISH_TASK,
-            params![id.as_slice(), "completed", outcome, now_ms],
+            params![id.as_slice(), status, outcome, now_ms],
         )?;
         tx.commit()?;
         Ok(())
@@ -162,6 +164,9 @@ impl Store {
         unknown_outcome: &str,
         now_ms: i64,
     ) -> Result<bool, StoreError> {
+        // Durable before the call leaves: a power loss after the upstream acts must not bring
+        // back an unclaimed task next to its approved gate.
+        self.conn.pragma_update(None, "synchronous", "FULL")?;
         let tx = self.conn.unchecked_transaction()?;
         let claimed =
             tx.execute(queries::CLAIM_TASK, params![id.as_slice(), unknown_outcome])? == 1;

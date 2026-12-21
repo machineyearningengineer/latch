@@ -73,10 +73,9 @@ pub(super) struct CallMark {
 impl CallMark {
     /// Records the call as sent. Refused, with the reason, if an earlier call's outcome is
     /// unknown, or the script or its batch item has stopped: the call must not leave.
+    /// Checked on every attempt: a transport that writes the call again (to a fresh process,
+    /// after the first write failed) asks again.
     pub(super) fn dispatch(&self) -> Result<(), &'static str> {
-        if self.dispatched.load(Ordering::SeqCst) {
-            return Ok(());
-        }
         let mut state = self.ledger.state();
         let item_stopped = self
             .item
@@ -91,7 +90,9 @@ impl CallMark {
         if item_stopped {
             return Err(SIBLING_FAILED);
         }
-        self.dispatched.store(true, Ordering::SeqCst);
+        if self.dispatched.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
         state.dispatched += 1;
         if let Some(item) = &self.item {
             item.dispatched.store(true, Ordering::SeqCst);

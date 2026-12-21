@@ -616,10 +616,11 @@ fn a_task_from_an_older_daemon_is_unknown_and_never_runs() {
             older_daemon_sees, 0,
             "an older daemon could resume the task"
         );
-        // What an older daemon leaves: a `working` task, its gate spent or still pending.
+        // What an older daemon leaves: a `working` task, its gate spent or still pending. A
+        // #56-era daemon kept the task's tool selection in `outcome`.
         let legacy = db
             .execute(
-                "UPDATE mcp_tasks SET status = 'working' WHERE id = ?1",
+                "UPDATE mcp_tasks SET status = 'working', outcome = 'selection-digest' WHERE id = ?1",
                 [id.as_slice()],
             )
             .unwrap();
@@ -681,6 +682,53 @@ fn a_task_from_an_older_daemon_is_unknown_and_never_runs() {
             unknown, 1,
             "spent={spent}: no unknown outcome in the audit log"
         );
+        serve.close();
+    }
+}
+
+/// What the stopped daemon left, changed by hand: a task whose gate was approved while no
+/// daemon of this version ran (an older one after a downgrade does not stop the task's own agent
+/// approving), or whose tool selection no longer matches. Neither runs, and neither leaves a gate
+/// to decide.
+#[test]
+fn a_task_changed_while_the_daemon_was_stopped_never_runs() {
+    for change in [
+        "UPDATE gates SET status = 1 WHERE lease_id = ?1",
+        "UPDATE mcp_tasks SET selection = 'another-selection' WHERE id = ?1",
+    ] {
+        let env = Env::new();
+        env.up_with_gated_tool();
+        let mut serve = Serve::spawn(&env, "");
+        let call = serve.modern(
+            "tools/call",
+            serde_json::json!({"name": "mock__write_thing", "arguments": {"x": 1}}),
+        );
+        let task_id = call["result"]["taskId"].as_str().unwrap().to_owned();
+        env.wait_pending(1);
+        serve.close();
+        let stop = env.run(&["up", "--stop"]);
+        assert!(stop.status.success());
+        let id = *uuid::Uuid::parse_str(&task_id).unwrap().as_bytes();
+        let db = rusqlite::Connection::open(env.state.join("state.db")).unwrap();
+        assert_eq!(db.execute(change, [id.as_slice()]).unwrap(), 1, "{change}");
+        drop(db);
+        let up = env.run(&["up"]);
+        assert!(up.status.success());
+
+        let mut serve = Serve::spawn(&env, "");
+        let done = serve.settled(&task_id);
+        assert_eq!(done["status"], "failed", "{change}: {done}");
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(env.upstream_count(), 0, "{change}: the task ran");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let open = Store::open(&env.state.join("state.db"))
+            .unwrap()
+            .list_pending_gates(i64::try_from(now).unwrap(), 50)
+            .unwrap();
+        assert!(open.is_empty(), "{change}: a gate is still open");
         serve.close();
     }
 }

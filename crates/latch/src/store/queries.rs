@@ -143,9 +143,9 @@ pub const DECIDE_GATE: &str = "UPDATE gates SET status = ?2, decided_by = ?3, de
 pub const CONSUME_APPROVED_GATE: &str = "UPDATE gates SET status = 3, consumed_at_ms = ?3 \
      WHERE lease_id = ?1 AND request_digest = ?2 AND status = 1 AND expires_at_ms > ?3";
 
-/// Gates of one MCP lease that an operator can still approve or that await consumption.
-pub const COUNT_LIVE_LEASE_GATES: &str =
-    "SELECT COUNT(*) FROM gates WHERE lease_id = ?1 AND status IN (0, 1) AND expires_at_ms > ?2";
+/// Gates of a lease still waiting for the operator.
+pub const COUNT_PENDING_LEASE_GATES: &str =
+    "SELECT COUNT(*) FROM gates WHERE lease_id = ?1 AND status = 0 AND expires_at_ms > ?2";
 
 pub const EXPIRE_LEASE_GATES: &str =
     "UPDATE gates SET expires_at_ms = ?2 WHERE lease_id = ?1 AND status = 0 AND expires_at_ms > ?2";
@@ -598,11 +598,6 @@ pub const REGISTERED_QUERIES: &[RegisteredQuery] = &[
         explainable: false,
     },
     RegisteredQuery {
-        name: "COUNT_LIVE_LEASE_GATES",
-        sql: COUNT_LIVE_LEASE_GATES,
-        explainable: true,
-    },
-    RegisteredQuery {
         name: "EXPIRE_LEASE_GATES",
         sql: EXPIRE_LEASE_GATES,
         explainable: true,
@@ -635,6 +630,11 @@ pub const REGISTERED_QUERIES: &[RegisteredQuery] = &[
     RegisteredQuery {
         name: "CLAIM_TASK",
         sql: CLAIM_TASK,
+        explainable: true,
+    },
+    RegisteredQuery {
+        name: "COUNT_PENDING_LEASE_GATES",
+        sql: COUNT_PENDING_LEASE_GATES,
         explainable: true,
     },
     RegisteredQuery {
