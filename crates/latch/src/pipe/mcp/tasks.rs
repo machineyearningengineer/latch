@@ -87,11 +87,13 @@ impl McpRouter {
         for task in store.list_working_tasks()? {
             if let Some(unknown) = &task.outcome {
                 store.finish_task(task.id, "completed", Some(unknown), now)?;
+                self.audit_recovered_unknown(&store, &task)?;
             } else if task.legacy {
                 // An older daemon may have sent the call (an ungated allowance, an approval it
                 // spent) and left no trace: report it as possibly run, and close its gates.
                 let unknown = settled_unknown("an older daemon may have run the call");
                 store.settle_task_closing_gates(task.id, &unknown, now)?;
+                self.audit_recovered_unknown(&store, &task)?;
                 self.gates.notify_update();
             } else if store.lease_has_live_gate(task.id, now)? {
                 if let Some(pid) = task.agent_pid {
@@ -102,6 +104,21 @@ impl McpRouter {
                 let error = rpc_error("interrupted when the daemon stopped");
                 store.finish_task(task.id, "failed", Some(&error), now)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Audits a recovered task that may have run as an unknown outcome, unless the stopped
+    /// daemon audited its dispatch first.
+    fn audit_recovered_unknown(&self, store: &Store, task: &TaskRow) -> Result<(), McpError> {
+        if !store.has_lease_event(task.id, latch_kernel::Verdict::Allow as i64)? {
+            self.record_audit(
+                task.id,
+                &task.route,
+                latch_kernel::Verdict::Allow as i64,
+                super::call::OUTCOME_UNKNOWN_STATUS,
+                std::time::Instant::now(),
+            );
         }
         Ok(())
     }

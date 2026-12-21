@@ -112,6 +112,22 @@ pub struct McpRouter {
     ungated_calls: ungated::UngatedCalls,
 }
 
+/// Marks a `tools/call` as leaving for its upstream: a transport calls it after any wait for its
+/// connection, process or session, right before the request is written. From here a script
+/// withdrawing the call must assume it ran. A script that has stopped, whose batch failed or
+/// whose earlier call has an unknown outcome sends nothing more.
+pub(crate) fn mark_dispatch() -> Result<(), McpError> {
+    eval::note_dispatch().map_err(|reason| McpError::Upstream(format!("not sent: {reason}")))?;
+    let _ = SENT.try_with(|sent| sent.store(true, std::sync::atomic::Ordering::SeqCst));
+    Ok(())
+}
+
+tokio::task_local! {
+    /// Set once the call the router is running has been written to its upstream, so a call
+    /// dropped before its reply is audited as an unknown outcome.
+    static SENT: std::sync::Arc<std::sync::atomic::AtomicBool>;
+}
+
 impl McpRouter {
     /// Initializes the router, syncing configured routes into `accounts`.
     pub fn new(paths: StatePaths, master_key: MasterKey) -> Result<Arc<Self>, McpError> {
@@ -388,14 +404,8 @@ impl McpRouter {
         let RequestTarget::McpTool { route, tool, .. } = &hop.frame().target else {
             return Err(McpError::Protocol("expected MCP tool target".to_owned()));
         };
-        // From here the call may reach its upstream: a script withdrawing it must assume it ran.
-        // A script that has stopped, or whose batch failed, sends nothing more.
-        if !eval::note_dispatch() {
-            return Err(McpError::Upstream(
-                "the script stopped before the call was sent".to_owned(),
-            ));
-        }
-
+        // Each transport marks the call dispatched right before writing it, after any wait for
+        // its process or session (`mark_dispatch`).
         match route_cfg.kind.as_str() {
             "stdio" => {
                 self.stdio_pool

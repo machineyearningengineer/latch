@@ -166,4 +166,21 @@ impl Store {
         }
         Ok(claimed)
     }
+
+    /// Whether the lease has an audit event with `decision`.
+    pub(crate) fn has_lease_event(
+        &self,
+        lease_id: [u8; 16],
+        decision: i64,
+    ) -> Result<bool, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                queries::HAS_LEASE_EVENT,
+                params![lease_id.as_slice(), decision],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
 }

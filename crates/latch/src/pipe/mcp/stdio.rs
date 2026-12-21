@@ -204,7 +204,7 @@ impl StdioProcess {
                 }
 
                 if msg.get("id").and_then(Value::as_u64) == Some(id) {
-                    if let Some(err) = msg.get("error") {
+                    if let Some(err) = msg.get("error").filter(|e| e.is_object()) {
                         let emsg = err
                             .get("message")
                             .and_then(Value::as_str)
@@ -379,6 +379,9 @@ impl StdioMcpPool {
                 let Some(proc) = guard.as_mut() else {
                     return Err(McpError::Process("stdio process slot empty".to_owned()));
                 };
+                // Marked under the process lock: a call queued behind a sibling's write checks
+                // again here whether its script may still send it.
+                super::mark_dispatch()?;
                 let result = proc.call_once("tools/call", Some(params.clone())).await;
                 proc.last_used = std::time::Instant::now();
                 match result {
@@ -402,6 +405,10 @@ impl StdioMcpPool {
             }
         } else {
             let mut proc = StdioProcess::spawn_and_init(route_key, cfg, ring).await?;
+            if let Err(err) = super::mark_dispatch() {
+                let _ = proc.child.kill().await;
+                return Err(err);
+            }
             let res = proc.call_once("tools/call", Some(params)).await;
             let _ = proc.child.kill().await;
             res?

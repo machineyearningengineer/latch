@@ -58,7 +58,7 @@ impl McpRouter {
                 })
             }
 
-            /// The call runs inline, so `dispatch_authorized` marks its dispatch.
+            /// The call runs inline, so its transport marks its dispatch (`mark_dispatch`).
             fn reports_dispatch(&self) -> bool {
                 true
             }

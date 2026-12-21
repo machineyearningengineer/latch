@@ -196,6 +196,8 @@ enum OnCall {
     WrongId,
     /// Answer this call with `result: null`.
     NullResult,
+    /// Answer this call with `error: null` and `result: null`.
+    NullErrorAndResult,
     /// Answer this call with this result.
     Result(&'static str),
     /// Answer with this status and raw body, whatever the request.
@@ -265,6 +267,11 @@ async fn spawn_http(on_call: OnCall, calls: Arc<AtomicUsize>) -> SocketAddr {
                                     "content": [{"type": "text", "text": "someone else's"}]
                                 }})
                                 .to_string();
+                                respond(&mut stream, "200 OK", "", &body).await;
+                            }
+                            OnCall::NullErrorAndResult => {
+                                let body = json!({"jsonrpc": "2.0", "id": id, "error": null, "result": null})
+                                    .to_string();
                                 respond(&mut stream, "200 OK", "", &body).await;
                             }
                             OnCall::NullResult => {
@@ -371,6 +378,11 @@ async fn http_gateway_timeout_is_unknown_and_never_resent() {
 #[tokio::test]
 async fn http_reply_with_another_id_is_unknown() {
     assert_http_unknown(OnCall::WrongId).await;
+}
+
+#[tokio::test]
+async fn http_null_error_and_result_is_unknown() {
+    assert_http_unknown(OnCall::NullErrorAndResult).await;
 }
 
 #[tokio::test]
@@ -503,26 +515,125 @@ for raw in sys.stdin:
         res = None
     else:
         continue
-    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": res}) + "\n")
+    reply = {"jsonrpc": "2.0", "id": mid, "result": res}
+    if m == "tools/call" and len(sys.argv) > 2:
+        reply["error"] = None
+    sys.stdout.write(json.dumps(reply) + "\n")
     sys.stdout.flush()
 "#;
 
+/// `error: null` is no error, so a reply with it and `result: null` answers nothing.
 #[tokio::test]
 async fn stdio_null_result_is_unknown_and_never_resent() {
-    let home = Home::new("reply-loss-null");
-    let script = home.root.join("null_result.py");
+    for null_error in [false, true] {
+        let home = Home::new("reply-loss-null");
+        let script = home.root.join("null_result.py");
+        let log = home.root.join("calls.log");
+        std::fs::write(&script, NULL_RESULT).unwrap();
+        let mut cfg = route("stdio", "keep-alive");
+        cfg.command = Some("python3".to_owned());
+        cfg.args = vec![
+            script.to_string_lossy().into_owned(),
+            log.to_string_lossy().into_owned(),
+        ];
+        if null_error {
+            cfg.args.push("null-error".to_owned());
+        }
+        home.save_route(cfg);
+        let router = home.router();
+        assert_unknown(&router.call_tool("demo", "send", json!({})).await.unwrap());
+        assert_eq!(calls(&log), 1, "the call must never be sent twice");
+        assert_eq!(audit_statuses(&home), vec![504], "null_error={null_error}");
+        router.shutdown().await;
+    }
+}
+
+fn audit_statuses(home: &Home) -> Vec<i64> {
+    Store::open(&home.paths.db_file)
+        .unwrap()
+        .list_recent_events(10)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.route == "demo")
+        .map(|e| e.status)
+        .collect()
+}
+
+/// Logs each `tools/call`, then answers it with an error after `argv[2]` seconds.
+const SLOW_ERROR: &str = r#"import json, sys, time
+for raw in sys.stdin:
+    if not raw.strip():
+        continue
+    msg = json.loads(raw)
+    mid, m = msg.get("id"), msg.get("method")
+    if m == "initialize":
+        reply = {"result": {"protocolVersion": "2025-11-25", "capabilities": {}, "serverInfo": {"name": "mock", "version": "1"}}}
+    elif m == "tools/list":
+        reply = {"result": {"tools": [{"name": "send", "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": True}}]}}
+    elif m == "tools/call":
+        with open(sys.argv[1], "a") as log:
+            log.write("call\n")
+        time.sleep(float(sys.argv[2]))
+        reply = {"error": {"code": -32000, "message": "refused"}}
+    else:
+        continue
+    reply.update({"jsonrpc": "2.0", "id": mid})
+    sys.stdout.write(json.dumps(reply) + "\n")
+    sys.stdout.flush()
+"#;
+
+fn slow_error_route(home: &Home, seconds: &str) -> PathBuf {
+    let script = home.root.join("slow_error.py");
     let log = home.root.join("calls.log");
-    std::fs::write(&script, NULL_RESULT).unwrap();
+    std::fs::write(&script, SLOW_ERROR).unwrap();
     let mut cfg = route("stdio", "keep-alive");
     cfg.command = Some("python3".to_owned());
     cfg.args = vec![
         script.to_string_lossy().into_owned(),
         log.to_string_lossy().into_owned(),
+        seconds.to_owned(),
     ];
     home.save_route(cfg);
+    log
+}
+
+/// Two items share one keep-alive process. The second waits for the process while the first is
+/// refused; the batch has then failed, so the second is never written.
+#[tokio::test]
+async fn a_write_queued_behind_a_failed_sibling_never_leaves() {
+    let home = Home::new("reply-loss-queued");
+    let log = slow_error_route(&home, "0.5");
     let router = home.router();
-    assert_unknown(&router.call_tool("demo", "send", json!({})).await.unwrap());
-    assert_eq!(calls(&log), 1, "the call must never be sent twice");
+    // Both items find the tool listed and reach the process together.
+    router.list_tools("demo").await.unwrap();
+    let script = r#"return latch.map({1, 2}, function() return latch.call("demo__send", {}) end)"#;
+    let res = router.eval_luau(script, None, Vec::new()).await;
+    assert!(res.is_err(), "{res:?}");
+    assert_eq!(calls(&log), 1, "a queued write left after its batch failed");
+    router.shutdown().await;
+}
+
+/// A call the eval deadline cuts off after it was written is audited as an unknown outcome.
+#[tokio::test]
+async fn a_call_cut_off_by_the_eval_deadline_is_audited_unknown() {
+    let home = Home::new("reply-loss-deadline");
+    let log = slow_error_route(&home, "8");
+    let router = home.router();
+    let res = router
+        .eval_luau(r#"return latch.call("demo__send", {})"#, None, Vec::new())
+        .await;
+    assert!(matches!(res, Err(McpError::OutcomeUnknown(_))), "{res:?}");
+    assert_eq!(calls(&log), 1);
+    // The worker drops the call just after the deadline answers.
+    let mut statuses = Vec::new();
+    for _ in 0..50 {
+        statuses = audit_statuses(&home);
+        if !statuses.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(statuses, vec![504]);
     router.shutdown().await;
 }
 

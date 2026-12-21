@@ -173,6 +173,11 @@ pub const DELETE_TASKS_BEFORE: &str = "DELETE FROM mcp_tasks WHERE created_at_ms
 pub const CLAIM_TASK: &str =
     "UPDATE mcp_tasks SET outcome = ?2 WHERE id = ?1 AND status = 'open' AND outcome IS NULL";
 
+/// Whether a call under this lease has an audit event with this decision: a recovered task's
+/// dispatch was audited before the daemon stopped.
+pub const HAS_LEASE_EVENT: &str =
+    "SELECT 1 FROM events WHERE lease_id = ?1 AND decision = ?2 LIMIT 1";
+
 /// Cancels a working task that has not been dispatched.
 pub const CANCEL_TASK: &str = "UPDATE mcp_tasks SET status = 'cancelled', updated_at_ms = ?2 WHERE id = ?1 AND status = 'open' AND outcome IS NULL";
 
@@ -630,6 +635,11 @@ pub const REGISTERED_QUERIES: &[RegisteredQuery] = &[
     RegisteredQuery {
         name: "CLAIM_TASK",
         sql: CLAIM_TASK,
+        explainable: true,
+    },
+    RegisteredQuery {
+        name: "HAS_LEASE_EVENT",
+        sql: HAS_LEASE_EVENT,
         explainable: true,
     },
     RegisteredQuery {

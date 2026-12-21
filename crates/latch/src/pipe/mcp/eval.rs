@@ -469,12 +469,10 @@ fn build_sandboxed_vm(
                         dispatched: AtomicBool::new(false),
                         item: ITEM.try_with(Arc::clone).ok(),
                     });
-                    if !host.reports_dispatch() && !mark.dispatch() {
-                        return Err(mlua::Error::RuntimeError(
-                            refuse_reason(&ledger)
-                                .unwrap_or("the script has stopped; no further calls run")
-                                .into(),
-                        ));
+                    if !host.reports_dispatch()
+                        && let Err(reason) = mark.dispatch()
+                    {
+                        return Err(mlua::Error::RuntimeError(reason.into()));
                     }
                     let mut in_flight = InFlightCall {
                         mark: Arc::clone(&mark),
