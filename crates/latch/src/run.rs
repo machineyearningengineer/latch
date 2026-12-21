@@ -413,6 +413,7 @@ async fn start_ephemeral_proxy(
         gate_wait_timeout: None,
     })?;
     let (tx, rx) = watch::channel(false);
+    state.follow_store_revocations(rx.clone());
     let (addr, handle) = bind_http_proxy(SocketAddr::from(([127, 0, 0, 1], 0)), state, rx).await?;
     let lease_str = uuid::Uuid::from_bytes(minted.lease_id).to_string();
     Ok((

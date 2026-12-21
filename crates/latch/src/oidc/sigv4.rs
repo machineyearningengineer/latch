@@ -388,31 +388,67 @@ pub fn keep_s3_response_header(name: &http::HeaderName) -> bool {
     KEPT_RESPONSE_HEADERS.contains(&name) || name.starts_with("x-amz-meta-")
 }
 
-/// Holds back an S3 error reply's body so only its code reaches the caller.
-/// It runs inside the normal reply stream, so budget settlement, audit and
-/// revocation apply as for any reply.
-pub struct S3ErrorBody {
+/// Holds back an OIDC route's error reply body: an S3 error can echo the
+/// canonical request, session token included, and a bearer upstream could
+/// echo its token. S3 keeps only the error code, a bearer route a fixed
+/// message. It runs inside the normal reply stream, so budget settlement,
+/// audit and revocation apply as for any reply.
+pub struct HeldErrorBody {
     held: Vec<u8>,
     bodyless: bool,
+    /// The status for a bearer route's body; `None` for S3.
+    bearer: Option<u16>,
 }
 
-impl S3ErrorBody {
+impl HeldErrorBody {
     const LIMIT: usize = 64 * 1024;
 
-    /// `None` for a success, which passes through. A reply that carries no
-    /// body (to HEAD, or a 304) stays empty.
+    /// `None` for a success, which passes through, and for a route that is
+    /// neither signed nor given a bearer token by OIDC. A reply that carries
+    /// no body (to HEAD, or a 304) stays empty.
     #[must_use]
-    pub fn for_reply(head: bool, status: http::StatusCode) -> Option<Self> {
-        (!status.is_success()).then(|| Self {
+    pub fn for_reply(
+        signed: bool,
+        bearer: bool,
+        head: bool,
+        status: http::StatusCode,
+    ) -> Option<Self> {
+        (!status.is_success() && (signed || bearer)).then(|| Self {
             held: Vec::new(),
             bodyless: head || status == http::StatusCode::NOT_MODIFIED,
+            bearer: (!signed).then_some(status.as_u16()),
+        })
+    }
+
+    /// Whether to drop this upstream header, which describes the body
+    /// replaced here.
+    #[must_use]
+    pub fn drops(&self, name: &http::HeaderName) -> bool {
+        use http::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG};
+        [
+            CONTENT_ENCODING,
+            CONTENT_LENGTH,
+            CONTENT_RANGE,
+            CONTENT_TYPE,
+            ETAG,
+        ]
+        .contains(name)
+    }
+
+    /// The type of the body sent in place of the upstream one.
+    #[must_use]
+    pub fn content_type(&self) -> http::HeaderValue {
+        http::HeaderValue::from_static(if self.bearer.is_some() {
+            "application/json"
+        } else {
+            "application/xml"
         })
     }
 
     /// Keeps at most the first 64 KiB of the upstream body.
     pub fn push(&mut self, chunk: &[u8]) {
         let room = Self::LIMIT.saturating_sub(self.held.len());
-        if !self.bodyless {
+        if !self.bodyless && self.bearer.is_none() {
             self.held
                 .extend_from_slice(chunk.get(..room.min(chunk.len())).unwrap_or_default());
         }
@@ -421,10 +457,13 @@ impl S3ErrorBody {
     /// The body to send in place of the upstream one.
     #[must_use]
     pub fn finish(self) -> bytes::Bytes {
-        if self.bodyless {
-            bytes::Bytes::new()
-        } else {
-            s3_error_body(&self.held).into()
+        match (self.bodyless, self.bearer) {
+            (true, _) => bytes::Bytes::new(),
+            (false, Some(code)) => format!(
+                "{{\"error\":{{\"code\":{code},\"message\":\"upstream returned an error; latch withholds its details\"}}}}"
+            )
+            .into(),
+            (false, None) => s3_error_body(&self.held).into(),
         }
     }
 }
