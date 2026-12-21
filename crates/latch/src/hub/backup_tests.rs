@@ -247,15 +247,12 @@ fn backup_reports_issuer_keys_its_master_key_cannot_open() {
     let src = base.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
     let mk = hub_with_retired_grant(&src);
-    let lock = Issuer::lock(&src).unwrap();
-    let mut issuer = lock.load().unwrap().unwrap();
-    // A next key prepared under another master key file.
+    // The issuer's pending key was made under another master key file.
     let other = MasterKey::generate().unwrap();
     let stray = crate::oidc::IssuerKey::create(KeyBackend::Software, &other).unwrap();
     let kid = stray.kid().to_owned();
-    issuer.prepare(&other, stray, 5, false).unwrap();
-    lock.save(&issuer).unwrap();
-    drop(lock);
+    let issuer = Issuer::new("https://issuer.example.com/latch", "hub-1", stray, 5).unwrap();
+    Issuer::lock(&src).unwrap().save(&issuer).unwrap();
     let rep = create_hub_backup(&src, &mk, PASS, &base.path().join("hub.dr")).unwrap();
     assert_eq!(rep.unusable_keys, vec![kid.clone()]);
     assert_eq!(rep.pending_key, Some((kid, KeyBackend::Software)));
