@@ -18,6 +18,7 @@ use crate::store::Store;
 use crate::trust::{RepoManifest, compose_narrowing_scopes, verify_repo_if_present};
 
 mod modern;
+mod skills;
 
 /// Serves an aggregated MCP JSON-RPC 2.0 server over stdio.
 ///
@@ -226,7 +227,7 @@ pub async fn run_mcp_stdio_server(
                     let sub = ext_ref.subscribe(topic, route).await;
                     json!({ "jsonrpc": "2.0", "id": id, "result": sub })
                 }
-                "skills/list" => {
+                "skills/list" | "skills/get" | "resources/list" | "resources/read" => {
                     let mut skills = match &local_router {
                         Some(r) => r.list_skills(&lease_scope).await,
                         None => {
@@ -245,7 +246,11 @@ pub async fn run_mcp_stdio_server(
                                 .any(|t| is_repo_blocked_tool(&repo_blocked, t, t))
                         });
                     }
-                    json!({ "jsonrpc": "2.0", "id": id, "result": { "skills": skills } })
+                    if method == "skills/list" && era.is_none() {
+                        json!({ "jsonrpc": "2.0", "id": id, "result": { "skills": skills } })
+                    } else {
+                        skills::reply(&id, method, &params, &paths.root.join("skills"), skills)
+                    }
                 }
                 other => rpc_error(&id, -32601, &format!("unsupported method '{other}'")),
             }

@@ -32,18 +32,22 @@ wording about order disagrees with this file, this file wins.
 - A lane updates the docs its change makes stale, in the same PR.
 - "Starts after X" means X's PRs are merged to `origin/main`, not just
   open. A lane branches from `origin/main` after that merge.
-- Who merges a lane's PR is listed under "Still Owen's". Until Owen says
-  otherwise, a lane opens its PR, gets CI green and an Astra 6.3 xHigh
-  review, and waits for his merge.
-- Relay's known #15 failure (the device-approval fixture) does not block
-  another Relay PR until lane J lands. Any other CI failure does.
+- A lane merges its own PR (merge commit, not squash) once CI is green and
+  its Astra 6.3 xHigh review has no open P0 or P1 finding. Owen decided this
+  on 2026-12-21. Stacked PRs merge bottom-up. Owen still merges anything
+  that publishes or spends.
+- Relay's #15 approval flake is fixed (Relay #40). Every CI failure blocks.
+- On Owen's Mac, a lane never launches a local browser, fresh-install test
+  or fake-HOME test; those run in Linux CI or a container. Any Chrome a test
+  launches on macOS passes `--use-mock-keychain` (`--password-store=basic`
+  on Linux).
 - Stop and ask Owen only for a live check or a decision listed under
   "Still Owen's". Everything else is decided in the plans or by the lane.
 
 ## Order
 
 ```text
-Stage 0  Owen merges latch #36 and Relay #38
+Stage 0  latch #36 and Relay #38 (merged 2026-12-21)
 Stage 1  A   B1   C   S1   J   X                    (all parallel)
 Stage 2  H1 (after B1)   E1, S2, M (after S1)
 Stage 3  G (after H1, S2, J)   E2 (after E1 + A's request type)
@@ -54,11 +58,6 @@ Stage 5  I2 (after I1 passes, N, D2)   F1 (after B2, D2, S3)
          F2 (after D1, S3)   U (after D1, D2, B2)
 Stage 6  Live checks
 ```
-
-Relay's CI fails intermittently on `main` and on #38 in the #15
-device-approval fixture ("Fixture evaluation failed", run 49781529394 on
-`main`; 50649366675 on #38), and the latest #38 run (50654306785) passed.
-#38 changes only docs, so merging it is safe; lane J fixes the cause.
 
 ## Lane register
 
@@ -125,9 +124,6 @@ not part of engineering done.
 - Which real sites get payment adapters, and when.
 - Which cloud browser providers to test live, and their spend limits.
 - When to publish releases and the Web Store extension.
-- Who merges lane PRs. Recommended: a lane merges its own PR once CI is
-  green and an Astra 6.3 xHigh review has no open P0 or P1 finding, with
-  Owen merging only Stage 0 and anything that publishes or spends.
 
 Decided in v6, so lanes do not wait: shared contract files (`seam/v1/`
 schemas, fixtures and generated code) are licensed MIT OR Apache-2.0, so
