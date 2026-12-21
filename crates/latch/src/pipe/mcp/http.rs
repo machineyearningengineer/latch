@@ -168,7 +168,7 @@ impl HttpMcpClient {
             {
                 // An upstream may echo its request URL or credential back in any text.
                 Ok(mut val) => {
-                    Secrets::of(&url, auth_header.as_ref()).scrub_value(&mut val);
+                    Secrets::of(&url, auth_header.as_ref()).scrub_value(method, &mut val);
                     return Ok(val);
                 }
                 Err(McpError::Unauthorized) if acts => {
@@ -432,6 +432,9 @@ impl HttpMcpClient {
             }
         };
 
+        if acts {
+            super::mark_dispatch()?;
+        }
         let resp = self
             .client
             .post(url.clone())
@@ -493,7 +496,7 @@ impl HttpMcpClient {
         }
 
         let msg = extract_jsonrpc_response(&content_type, &body, id).map_err(McpError::Protocol)?;
-        if let Some(err) = msg.get("error") {
+        if let Some(err) = msg.get("error").filter(|e| e.is_object()) {
             let emsg = err
                 .get("message")
                 .and_then(Value::as_str)
@@ -522,7 +525,8 @@ fn answer_to_call(
         .ok()
         .filter(|msg| msg.get("id").and_then(Value::as_u64) == Some(id));
     if let Some(msg) = answer {
-        if let Some(err) = msg.get("error") {
+        // `"error": null` is no error: the call then stands on its result.
+        if let Some(err) = msg.get("error").filter(|e| e.is_object()) {
             let emsg = err
                 .get("message")
                 .and_then(Value::as_str)

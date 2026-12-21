@@ -29,19 +29,36 @@ impl EvalHost for Gated {
         Box::pin(async move {
             if wire_tool == "demo__a" {
                 if self.approved {
-                    assert!(super::note_dispatch());
+                    assert!(super::note_dispatch().is_ok());
                     self.dispatched.fetch_add(1, Ordering::SeqCst);
                 }
                 std::future::pending::<()>().await;
             }
             if wire_tool == "demo__read" {
                 // Answered only once the sibling has failed.
-                assert!(super::note_dispatch());
+                assert!(super::note_dispatch().is_ok());
                 self.failed.notified().await;
                 return Ok(json!({"content": []}));
             }
             if wire_tool == "demo__quick" {
-                assert!(super::note_dispatch());
+                assert!(super::note_dispatch().is_ok());
+                return Ok(json!({"content": []}));
+            }
+            if wire_tool == "demo__unknown" {
+                // Sent, then lost: the script may catch the error, but nothing more leaves.
+                assert!(super::note_dispatch().is_ok());
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                self.failed.notify_one();
+                let lost = crate::pipe::mcp::protocol::McpCallResult::outcome_unknown("lost");
+                return Ok(serde_json::to_value(lost).unwrap());
+            }
+            if wire_tool == "demo__late" {
+                // Decided on its gate only once a sibling's outcome is unknown.
+                self.failed.notified().await;
+                if super::note_dispatch().is_err() {
+                    return Err("not sent".to_owned());
+                }
+                self.dispatched.fetch_add(1, Ordering::SeqCst);
                 return Ok(json!({"content": []}));
             }
             if wire_tool == "demo__park" {
@@ -49,7 +66,7 @@ impl EvalHost for Gated {
                 std::future::pending::<()>().await;
             }
             if wire_tool == "demo__write" {
-                if !super::note_dispatch() {
+                if super::note_dispatch().is_err() {
                     return Err("not sent".to_owned());
                 }
                 self.dispatched.fetch_add(1, Ordering::SeqCst);
@@ -58,7 +75,7 @@ impl EvalHost for Gated {
             if wire_tool == "demo__slow" {
                 // Holds the worker past the deadline, as a gate decided at the last moment would.
                 std::thread::sleep(Duration::from_millis(300));
-                if super::note_dispatch() {
+                if super::note_dispatch().is_ok() {
                     self.dispatched.fetch_add(1, Ordering::SeqCst);
                 }
                 return Ok(json!({"content": []}));
@@ -74,7 +91,11 @@ impl EvalHost for Gated {
         _query: String,
         _route: Option<String>,
     ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
-        Box::pin(async { Ok(json!([])) })
+        // Yields, as a real search does, so a sibling runs meanwhile.
+        Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Ok(json!([]))
+        })
     }
 
     fn reports_dispatch(&self) -> bool {
@@ -204,4 +225,26 @@ async fn a_failed_batch_withdraws_an_item_parked_after_a_call() {
         message.contains("1 stopped after a call, 0 withdrawn before dispatch"),
         "{message}"
     );
+}
+
+/// A sibling's unknown outcome stops a call still waiting on its gate, even while the script that
+/// caught the unknown result yields: nothing leaves after a call that may have acted.
+#[tokio::test]
+async fn an_unknown_outcome_stops_a_sibling_waiting_on_its_gate() {
+    let host = gated(false);
+    let script = r#"
+        return latch.map({1, 2}, function(i)
+            if i == 1 then
+                pcall(latch.call, "demo__unknown", {})
+                latch.search("x")
+                return 1
+            end
+            return latch.call("demo__late", {})
+        end)
+    "#;
+    let res = EvalPool::new()
+        .run_script(script, host.clone(), Duration::from_secs(5))
+        .await;
+    assert!(matches!(&res, Err(EvalError::OutcomeUnknown(_))), "{res:?}");
+    assert_eq!(host.dispatched.load(Ordering::SeqCst), 0);
 }

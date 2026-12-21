@@ -91,7 +91,10 @@ lifecycle="keep-alive"
         .collect();
     replies.sort_by_key(|reply| reply["id"].as_u64());
     assert_eq!(replies.len(), 5, "{text}");
-    assert!(replies[0].to_string().contains("alpha__ping"));
+    let legacy: Value =
+        serde_json::from_str(replies[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(legacy[0]["wire_name"], "alpha__ping");
+    assert_eq!(legacy[0]["input_schema"]["type"], "object");
     assert!(replies[1].to_string().contains("alpha__ping"));
     assert!(!replies[2].to_string().contains("beta__ping"));
     assert_eq!(replies[3]["result"]["structuredContent"], "pong", "{text}");

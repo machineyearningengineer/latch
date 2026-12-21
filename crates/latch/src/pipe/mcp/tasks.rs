@@ -37,6 +37,19 @@ impl McpRouter {
         acp_session: Option<String>,
         caller: Option<u32>,
     ) -> Result<CallOrTask, McpError> {
+        self.call_selected_task(route, tool, arguments, acp_session, caller, None)
+            .await
+    }
+
+    pub(crate) async fn call_selected_task(
+        self: &Arc<Self>,
+        route: &str,
+        tool: &str,
+        arguments: Value,
+        acp_session: Option<String>,
+        caller: Option<u32>,
+        selection: Option<String>,
+    ) -> Result<CallOrTask, McpError> {
         let mut id = [0u8; 16];
         getrandom::fill(&mut id).map_err(|e| McpError::Config(format!("task id: {e}")))?;
         let now = now_unix_ms();
@@ -46,7 +59,14 @@ impl McpRouter {
         };
         let open = OnGate::Open(lease);
         let gated = self
-            .call_gated(route, tool, arguments.clone(), acp_session.as_deref(), open)
+            .call_gated(
+                route,
+                tool,
+                arguments.clone(),
+                acp_session.as_deref(),
+                selection.as_deref(),
+                open,
+            )
             .await?;
         if let Some(result) = gated {
             return Ok(CallOrTask::Result(result));
@@ -68,6 +88,7 @@ impl McpRouter {
             updated_at_ms: now,
             agent_pid,
             legacy: false,
+            selection,
         };
         let store = Store::open(&self.paths.db_file)?;
         store.delete_tasks_before(now - TASK_TTL_MS)?;
@@ -85,14 +106,18 @@ impl McpRouter {
         let now = now_unix_ms();
         store.delete_tasks_before(now - TASK_TTL_MS)?;
         for task in store.list_working_tasks()? {
-            if let Some(unknown) = &task.outcome {
-                store.finish_task(task.id, "completed", Some(unknown), now)?;
-            } else if task.legacy {
+            // First: an older daemon's `working` row may hold anything in `outcome` (one kept
+            // its tool selection there), never a result to report.
+            if task.legacy {
                 // An older daemon may have sent the call (an ungated allowance, an approval it
                 // spent) and left no trace: report it as possibly run, and close its gates.
                 let unknown = settled_unknown("an older daemon may have run the call");
                 store.settle_task_closing_gates(task.id, &unknown, now)?;
+                self.audit_recovered_unknown(&store, &task)?;
                 self.gates.notify_update();
+            } else if let Some(unknown) = &task.outcome {
+                store.finish_task(task.id, "completed", Some(unknown), now)?;
+                self.audit_recovered_unknown(&store, &task)?;
             } else if store.lease_has_live_gate(task.id, now)? {
                 if let Some(pid) = task.agent_pid {
                     self.gates.note_task_agent(pid);
@@ -102,6 +127,21 @@ impl McpRouter {
                 let error = rpc_error("interrupted when the daemon stopped");
                 store.finish_task(task.id, "failed", Some(&error), now)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Audits a recovered task that may have run as an unknown outcome, unless the stopped
+    /// daemon audited its dispatch first.
+    fn audit_recovered_unknown(&self, store: &Store, task: &TaskRow) -> Result<(), McpError> {
+        if !store.has_lease_event(task.id, latch_kernel::Verdict::Allow as i64)? {
+            self.record_audit(
+                task.id,
+                &task.route,
+                latch_kernel::Verdict::Allow as i64,
+                super::call::OUTCOME_UNKNOWN_STATUS,
+                std::time::Instant::now(),
+            );
         }
         Ok(())
     }
@@ -147,7 +187,14 @@ impl McpRouter {
             let acp = task.acp_session.as_deref();
             let resume = OnGate::Resume(lease);
             let outcome = router
-                .call_gated(&task.route, &task.tool, arguments, acp, resume)
+                .call_gated(
+                    &task.route,
+                    &task.tool,
+                    arguments,
+                    acp,
+                    task.selection.as_deref(),
+                    resume,
+                )
                 .await;
             let (status, body) = match outcome {
                 Ok(Some(result)) => {
@@ -271,6 +318,7 @@ mod claim_tests {
             updated_at_ms: now,
             agent_pid: None,
             legacy: false,
+            selection: None,
         };
         Store::open_at_daemon_start(&paths.db_file)
             .unwrap()

@@ -71,19 +71,25 @@ pub(super) struct CallMark {
 }
 
 impl CallMark {
-    /// Records the call as sent. False if the script or its batch item has stopped: the call must
-    /// not leave.
-    pub(super) fn dispatch(&self) -> bool {
+    /// Records the call as sent. Refused, with the reason, if an earlier call's outcome is
+    /// unknown, or the script or its batch item has stopped: the call must not leave.
+    pub(super) fn dispatch(&self) -> Result<(), &'static str> {
         if self.dispatched.load(Ordering::SeqCst) {
-            return true;
+            return Ok(());
         }
         let mut state = self.ledger.state();
         let item_stopped = self
             .item
             .as_ref()
             .is_some_and(|item| item.stopped.load(Ordering::SeqCst));
-        if state.stopped || item_stopped {
-            return false;
+        if state.unknown.is_some() {
+            return Err(UNKNOWN_BEFORE);
+        }
+        if state.stopped {
+            return Err(STOPPED);
+        }
+        if item_stopped {
+            return Err(SIBLING_FAILED);
         }
         self.dispatched.store(true, Ordering::SeqCst);
         state.dispatched += 1;
@@ -91,29 +97,34 @@ impl CallMark {
             item.dispatched.store(true, Ordering::SeqCst);
             item.in_flight.fetch_add(1, Ordering::SeqCst);
         }
-        true
+        Ok(())
     }
 }
 
-/// Called by the router right before a call leaves for its upstream (after any gate), so a call
-/// withdrawn before that point is known not to have run. False if the script running the call
-/// has stopped, or its parallel batch has failed: the call must not be sent.
-pub(crate) fn note_dispatch() -> bool {
-    DISPATCH.try_with(|mark| mark.dispatch()).unwrap_or(true)
+const UNKNOWN_BEFORE: &str = "an earlier call's outcome is unknown; no further calls run";
+const STOPPED: &str = "the script has stopped; no further calls run";
+const SIBLING_FAILED: &str = "another parallel item failed; no further calls run";
+
+/// Called by a transport right before a call is written to its upstream: after any gate, and
+/// after any wait for the upstream's connection or process. A call withdrawn before this point
+/// is known not to have run. Refused, with the reason, if the script running the call must send
+/// nothing more. A call made outside a script is never refused.
+pub(crate) fn note_dispatch() -> Result<(), &'static str> {
+    DISPATCH.try_with(|mark| mark.dispatch()).unwrap_or(Ok(()))
 }
 
 /// Why a script may send no further call, if it may not.
 pub(super) fn refuse_reason(ledger: &CallLedger) -> Option<&'static str> {
     if ledger.unknown().is_some() {
-        return Some("an earlier call's outcome is unknown; no further calls run");
+        return Some(UNKNOWN_BEFORE);
     }
     if ledger.state().stopped {
-        return Some("the script has stopped; no further calls run");
+        return Some(STOPPED);
     }
     let item_stopped = ITEM
         .try_with(|item| item.stopped.load(Ordering::SeqCst))
         .unwrap_or(false);
-    item_stopped.then_some("another parallel item failed; no further calls run")
+    item_stopped.then_some(SIBLING_FAILED)
 }
 
 /// A call inside the host. Dropped before its reply (a timeout, a failed sibling) after it

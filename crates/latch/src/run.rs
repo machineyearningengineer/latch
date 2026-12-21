@@ -348,9 +348,12 @@ pub fn build_http_policy(
 
     let mut blocked_set = BTreeSet::new();
     for entry in blocked_tools {
+        // A tool name may contain `__`, so an entry can read both as a wire name
+        // and as a bare tool. Block both readings.
         if let Ok(tid) = ToolId::parse_wire(entry) {
             blocked_set.insert(tid);
-        } else if let Ok(tool_name) = ToolName::parse(entry) {
+        }
+        if let Ok(tool_name) = ToolName::parse(entry) {
             for r in routes {
                 blocked_set.insert(ToolId::new(r.clone(), tool_name.clone()));
             }
@@ -445,5 +448,22 @@ mod tests {
         };
         assert!(gate("/b/admin").is_ok());
         assert!(gate("/b/%61dmin").is_err());
+    }
+
+    #[test]
+    fn a_blocked_tool_that_reads_two_ways_is_blocked_both_ways() {
+        let routes = [RouteKey::parse("reports").unwrap()];
+        let blocked = ["a___b".to_owned()];
+        let policy =
+            build_http_policy(&routes, &[], &blocked, &BTreeSet::new(), None, true).unwrap();
+        for (route, tool) in [("reports", "a___b"), ("a_", "b")] {
+            let target = latch_kernel::RequestTarget::McpTool {
+                route: RouteKey::parse(route).unwrap(),
+                tool: ToolName::parse(tool).unwrap(),
+                annotations: latch_kernel::ToolAnnotations::default(),
+            };
+            let got = policy.evaluate(&target, &latch_kernel::EvalContext::default());
+            assert_eq!(got.verdict, Verdict::Hide, "{route} {tool}");
+        }
     }
 }

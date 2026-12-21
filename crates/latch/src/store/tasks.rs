@@ -15,13 +15,16 @@ pub struct TaskRow {
     pub acp_session: Option<String>,
     pub lease_expires_at_ms: i64,
     pub status: String,
-    /// Result JSON when `completed`, JSON-RPC error JSON when `failed`.
+    /// The unknown result a claimed task reports if the daemon stops; result JSON when
+    /// `completed`, JSON-RPC error JSON when `failed`. Empty while the task is unclaimed.
     pub outcome: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     /// The agent that started the task. It may not approve the task's gate.
     pub agent_pid: Option<u32>,
     pub legacy: bool,
+    /// The tool selection digest the task was started under, rechecked when it dispatches.
+    pub selection: Option<String>,
 }
 
 fn map_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<TaskRow, StoreError>> {
@@ -46,6 +49,7 @@ fn map_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<TaskRow, Sto
         updated_at_ms: row.get(9)?,
         agent_pid: row.get(10)?,
         legacy,
+        selection: row.get(11)?,
     };
     Ok(decode_uuid(&id, "mcp_tasks.id").map(|id| TaskRow { id, ..task }))
 }
@@ -64,6 +68,7 @@ impl Store {
                 task.lease_expires_at_ms,
                 task.created_at_ms,
                 task.agent_pid,
+                task.selection,
             ],
         )?;
         Ok(())
@@ -165,5 +170,22 @@ impl Store {
             tx.commit()?;
         }
         Ok(claimed)
+    }
+
+    /// Whether the lease has an audit event with `decision`.
+    pub(crate) fn has_lease_event(
+        &self,
+        lease_id: [u8; 16],
+        decision: i64,
+    ) -> Result<bool, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                queries::HAS_LEASE_EVENT,
+                params![lease_id.as_slice(), decision],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
     }
 }

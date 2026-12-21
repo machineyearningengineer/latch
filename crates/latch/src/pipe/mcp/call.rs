@@ -49,8 +49,9 @@ impl McpRouter {
         tool: &str,
         arguments: Value,
         acp_session: Option<&str>,
+        selection: Option<&str>,
     ) -> Result<McpCallResult, McpError> {
-        self.call_gated(route, tool, arguments, acp_session, OnGate::Wait)
+        self.call_gated(route, tool, arguments, acp_session, selection, OnGate::Wait)
             .await?
             .ok_or_else(|| McpError::Upstream("gate left open".into()))
     }
@@ -62,6 +63,7 @@ impl McpRouter {
         tool: &str,
         arguments: Value,
         acp_session: Option<&str>,
+        selection: Option<&str>,
         on_gate: OnGate,
     ) -> Result<Option<McpCallResult>, McpError> {
         let start = Instant::now();
@@ -104,6 +106,18 @@ impl McpRouter {
 
         // Ensure upstream tool annotations (e.g. `destructiveHint`) are cached before authorizing.
         let catalog = self.catalog_tools(route, &route_cfg, &slot).await?;
+        if let Some(expected) = selection {
+            let mut found = catalog.iter().filter(|t| t.name == tool);
+            if !found
+                .next()
+                .is_some_and(|def| crate::mcp_serve::catalog::matches_selection(def, expected))
+                || found.next().is_some()
+            {
+                return Err(McpError::Config(
+                    "Tool definition changed. Refresh tools/list before retrying.".into(),
+                ));
+            }
+        }
         let cached_annotations = catalog
             .iter()
             .find(|t| t.name == tool)
@@ -260,7 +274,19 @@ impl McpRouter {
                 "task already settled or dispatched".into(),
             ));
         }
-        let result = self.dispatch_authorized(hop, &route_cfg, arguments).await;
+        let sent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut unanswered = Unanswered {
+            router: self,
+            lease_id: lease_id.0,
+            route,
+            start,
+            sent: std::sync::Arc::clone(&sent),
+            settled: false,
+        };
+        let result = super::SENT
+            .scope(sent, self.dispatch_authorized(hop, &route_cfg, arguments))
+            .await;
+        unanswered.settled = true;
         let status_code = match &result {
             Ok(r) if !r.is_error => 200,
             Ok(_) => 500,
@@ -294,6 +320,31 @@ impl McpRouter {
                 .await;
         }
         result.map(Some)
+    }
+}
+
+/// A dispatch dropped before its reply (an eval deadline, a cancelled request) after the call
+/// was written may have acted: it is audited as an unknown outcome.
+struct Unanswered<'a> {
+    router: &'a McpRouter,
+    lease_id: [u8; 16],
+    route: &'a str,
+    start: Instant,
+    sent: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    settled: bool,
+}
+
+impl Drop for Unanswered<'_> {
+    fn drop(&mut self) {
+        if !self.settled && self.sent.load(std::sync::atomic::Ordering::SeqCst) {
+            self.router.record_audit(
+                self.lease_id,
+                self.route,
+                Verdict::Allow as i64,
+                OUTCOME_UNKNOWN_STATUS,
+                self.start,
+            );
+        }
     }
 }
 

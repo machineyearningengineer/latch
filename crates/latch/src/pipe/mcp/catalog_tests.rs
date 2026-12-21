@@ -86,3 +86,52 @@ lifecycle="idle"
     router.shutdown().await;
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+async fn changed_read_hint_stops_a_previously_selected_call() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let paths = StatePaths::from_root(root.to_owned(), None);
+    paths.ensure_dirs().unwrap();
+    let trace = root.join("trace");
+    let script = root.join("mock.py");
+    let fixture = include_str!("../../../tests/fixtures/mcp.py");
+    std::fs::write(&script, fixture).unwrap();
+    std::fs::write(
+        &paths.config_file,
+        format!(
+            r#"[routes.demo]
+kind="stdio"
+command="python3"
+args=["{}","demo","{}"]
+lifecycle="keep-alive"
+"#,
+            script.display(),
+            trace.display()
+        ),
+    )
+    .unwrap();
+    let router = McpRouter::new(paths.clone(), MasterKey::generate().unwrap()).unwrap();
+    use crate::mcp_serve::catalog::{Catalog, Dispatch};
+    let catalog = Catalog::new(router.list_tools("demo").await.unwrap(), true, true);
+    let Some(Dispatch::Call(_, args, selection)) =
+        catalog.resolve("read_tool", json!({"tool":"demo__ping"}), false)
+    else {
+        panic!("read missing")
+    };
+    std::fs::write(&script, fixture.replace("Hint':True", "Hint':False")).unwrap();
+    let config = std::fs::read_to_string(&paths.config_file).unwrap();
+    std::fs::write(&paths.config_file, config.replace("keep-alive", "idle")).unwrap();
+    router.reload_config().await.unwrap();
+    let err = router
+        .call_with_context("demo", "ping", args, None, Some(&selection))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("definition changed"), "{err}");
+    assert!(
+        !std::fs::read_to_string(trace)
+            .unwrap()
+            .contains("tools/call")
+    );
+    router.shutdown().await;
+}

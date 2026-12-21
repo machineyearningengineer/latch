@@ -196,6 +196,8 @@ enum OnCall {
     WrongId,
     /// Answer this call with `result: null`.
     NullResult,
+    /// Answer this call with `error: null` and `result: null`.
+    NullErrorAndResult,
     /// Answer this call with this result.
     Result(&'static str),
     /// Answer with this status and raw body, whatever the request.
@@ -265,6 +267,11 @@ async fn spawn_http(on_call: OnCall, calls: Arc<AtomicUsize>) -> SocketAddr {
                                     "content": [{"type": "text", "text": "someone else's"}]
                                 }})
                                 .to_string();
+                                respond(&mut stream, "200 OK", "", &body).await;
+                            }
+                            OnCall::NullErrorAndResult => {
+                                let body = json!({"jsonrpc": "2.0", "id": id, "error": null, "result": null})
+                                    .to_string();
                                 respond(&mut stream, "200 OK", "", &body).await;
                             }
                             OnCall::NullResult => {
@@ -371,6 +378,11 @@ async fn http_gateway_timeout_is_unknown_and_never_resent() {
 #[tokio::test]
 async fn http_reply_with_another_id_is_unknown() {
     assert_http_unknown(OnCall::WrongId).await;
+}
+
+#[tokio::test]
+async fn http_null_error_and_result_is_unknown() {
+    assert_http_unknown(OnCall::NullErrorAndResult).await;
 }
 
 #[tokio::test]
@@ -503,172 +515,126 @@ for raw in sys.stdin:
         res = None
     else:
         continue
-    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": res}) + "\n")
+    reply = {"jsonrpc": "2.0", "id": mid, "result": res}
+    if m == "tools/call" and len(sys.argv) > 2:
+        reply["error"] = None
+    sys.stdout.write(json.dumps(reply) + "\n")
     sys.stdout.flush()
 "#;
 
+/// `error: null` is no error, so a reply with it and `result: null` answers nothing.
 #[tokio::test]
 async fn stdio_null_result_is_unknown_and_never_resent() {
-    let home = Home::new("reply-loss-null");
-    let script = home.root.join("null_result.py");
+    for null_error in [false, true] {
+        let home = Home::new("reply-loss-null");
+        let script = home.root.join("null_result.py");
+        let log = home.root.join("calls.log");
+        std::fs::write(&script, NULL_RESULT).unwrap();
+        let mut cfg = route("stdio", "keep-alive");
+        cfg.command = Some("python3".to_owned());
+        cfg.args = vec![
+            script.to_string_lossy().into_owned(),
+            log.to_string_lossy().into_owned(),
+        ];
+        if null_error {
+            cfg.args.push("null-error".to_owned());
+        }
+        home.save_route(cfg);
+        let router = home.router();
+        assert_unknown(&router.call_tool("demo", "send", json!({})).await.unwrap());
+        assert_eq!(calls(&log), 1, "the call must never be sent twice");
+        assert_eq!(audit_statuses(&home), vec![504], "null_error={null_error}");
+        router.shutdown().await;
+    }
+}
+
+fn audit_statuses(home: &Home) -> Vec<i64> {
+    Store::open(&home.paths.db_file)
+        .unwrap()
+        .list_recent_events(10)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.route == "demo")
+        .map(|e| e.status)
+        .collect()
+}
+
+/// Logs each `tools/call`, then answers it with an error after `argv[2]` seconds.
+const SLOW_ERROR: &str = r#"import json, sys, time
+for raw in sys.stdin:
+    if not raw.strip():
+        continue
+    msg = json.loads(raw)
+    mid, m = msg.get("id"), msg.get("method")
+    if m == "initialize":
+        reply = {"result": {"protocolVersion": "2025-11-25", "capabilities": {}, "serverInfo": {"name": "mock", "version": "1"}}}
+    elif m == "tools/list":
+        reply = {"result": {"tools": [{"name": "send", "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": True}}]}}
+    elif m == "tools/call":
+        with open(sys.argv[1], "a") as log:
+            log.write("call\n")
+        time.sleep(float(sys.argv[2]))
+        reply = {"error": {"code": -32000, "message": "refused"}}
+    else:
+        continue
+    reply.update({"jsonrpc": "2.0", "id": mid})
+    sys.stdout.write(json.dumps(reply) + "\n")
+    sys.stdout.flush()
+"#;
+
+fn slow_error_route(home: &Home, seconds: &str) -> PathBuf {
+    let script = home.root.join("slow_error.py");
     let log = home.root.join("calls.log");
-    std::fs::write(&script, NULL_RESULT).unwrap();
+    std::fs::write(&script, SLOW_ERROR).unwrap();
     let mut cfg = route("stdio", "keep-alive");
     cfg.command = Some("python3".to_owned());
     cfg.args = vec![
         script.to_string_lossy().into_owned(),
         log.to_string_lossy().into_owned(),
+        seconds.to_owned(),
     ];
     home.save_route(cfg);
+    log
+}
+
+/// Two items share one keep-alive process. The second waits for the process while the first is
+/// refused; the batch has then failed, so the second is never written.
+#[tokio::test]
+async fn a_write_queued_behind_a_failed_sibling_never_leaves() {
+    let home = Home::new("reply-loss-queued");
+    let log = slow_error_route(&home, "0.5");
     let router = home.router();
-    assert_unknown(&router.call_tool("demo", "send", json!({})).await.unwrap());
-    assert_eq!(calls(&log), 1, "the call must never be sent twice");
+    // Both items find the tool listed and reach the process together.
+    router.list_tools("demo").await.unwrap();
+    let script = r#"return latch.map({1, 2}, function() return latch.call("demo__send", {}) end)"#;
+    let res = router.eval_luau(script, None, Vec::new()).await;
+    assert!(res.is_err(), "{res:?}");
+    assert_eq!(calls(&log), 1, "a queued write left after its batch failed");
     router.shutdown().await;
 }
 
-/// A daemon that answers `ping`, then reads each other request and closes without a reply.
-mod lost_daemon {
-    use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::UnixListener;
-    use std::path::PathBuf;
-    use std::process::{Command, Output, Stdio};
-    use std::sync::{Arc, Mutex};
-
-    use latch_kernel::brand;
-    use serde_json::{Value, json};
-
-    pub struct Daemon {
-        pub dir: PathBuf,
-        state: PathBuf,
-        /// The `op` of each request that was not a ping.
-        pub ops: Arc<Mutex<Vec<String>>>,
+/// A call the eval deadline cuts off after it was written is audited as an unknown outcome.
+#[tokio::test]
+async fn a_call_cut_off_by_the_eval_deadline_is_audited_unknown() {
+    let home = Home::new("reply-loss-deadline");
+    let log = slow_error_route(&home, "8");
+    let router = home.router();
+    let res = router
+        .eval_luau(r#"return latch.call("demo__send", {})"#, None, Vec::new())
+        .await;
+    assert!(matches!(res, Err(McpError::OutcomeUnknown(_))), "{res:?}");
+    assert_eq!(calls(&log), 1);
+    // The worker drops the call just after the deadline answers.
+    let mut statuses = Vec::new();
+    for _ in 0..50 {
+        statuses = audit_statuses(&home);
+        if !statuses.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-
-    impl Daemon {
-        pub fn start() -> Self {
-            // Unix socket paths are short on macOS, so this lives under /tmp.
-            let short = &uuid::Uuid::now_v7().simple().to_string()[20..];
-            let dir = PathBuf::from(format!("/tmp/lr-{short}"));
-            let state = dir.join("s");
-            std::fs::create_dir_all(&state).unwrap();
-            let listener = UnixListener::bind(state.join(brand::DATA_SOCKET)).unwrap();
-            let ops = Arc::new(Mutex::new(Vec::new()));
-            let seen = Arc::clone(&ops);
-            std::thread::spawn(move || {
-                for stream in listener.incoming() {
-                    let Ok(mut stream) = stream else { return };
-                    let mut line = String::new();
-                    if BufReader::new(&stream).read_line(&mut line).is_err() {
-                        continue;
-                    }
-                    let req: Value = serde_json::from_str(&line).unwrap_or_default();
-                    let op = req["op"].as_str().unwrap_or_default().to_owned();
-                    if op == "ping" {
-                        let pong = json!({"status": "pong", "pid": 1}).to_string() + "\n";
-                        let _ = stream.write_all(pong.as_bytes());
-                    } else {
-                        seen.lock().unwrap().push(op);
-                    }
-                }
-            });
-            Self { dir, state, ops }
-        }
-
-        pub fn cmd(&self) -> Command {
-            let upper = brand::APP_NAME.to_ascii_uppercase();
-            let mut c = Command::new(env!("CARGO_BIN_EXE_latch"));
-            c.env(format!("{upper}_HOME"), &self.state)
-                .env(format!("{upper}_MASTER_KEY_FILE"), self.dir.join("k"))
-                .env_remove(brand::LEASE_ENV)
-                .env_remove("ACP_SESSION_TAG")
-                .current_dir(&self.dir);
-            c
-        }
-
-        /// Runs `mcp serve`, sends `initialize` and one `tools/call`, and returns the call's reply.
-        pub fn serve(&self, extra: &[&str], call: Value) -> Value {
-            let mut child = self
-                .cmd()
-                .args(["mcp", "serve"])
-                .args(extra)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap();
-            let mut stdin = child.stdin.take().unwrap();
-            let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
-                "protocolVersion": "2025-06-18", "capabilities": {},
-                "clientInfo": {"name": "t", "version": "1"}
-            }});
-            let call = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": call});
-            writeln!(stdin, "{init}\n{call}").unwrap();
-            drop(stdin);
-            let out = child.wait_with_output().unwrap();
-            String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-                .find(|m| m["id"] == 2)
-                .expect("a reply to the call")
-        }
-
-        pub fn run(&self, args: &[&str]) -> Output {
-            self.cmd().args(args).output().unwrap()
-        }
-
-        pub fn ops(&self) -> Vec<String> {
-            self.ops.lock().unwrap().clone()
-        }
-    }
-
-    impl Drop for Daemon {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
-    }
-}
-
-fn assert_unknown_reply(reply: &Value) {
-    let result = &reply["result"];
-    assert_eq!(result["isError"], true, "{reply}");
-    assert_eq!(result["structuredContent"]["outcome"], "unknown", "{reply}");
-}
-
-#[test]
-fn serve_reports_unknown_when_the_daemon_loses_a_call() {
-    let daemon = lost_daemon::Daemon::start();
-    let reply = daemon.serve(&[], json!({"name": "demo__send", "arguments": {}}));
-    assert_unknown_reply(&reply);
-    assert_eq!(daemon.ops(), ["call_tool"], "sent once, never resent");
-}
-
-#[test]
-fn compact_eval_reports_unknown_when_the_daemon_loses_it() {
-    let daemon = lost_daemon::Daemon::start();
-    let script = "return latch.call('demo__send', {})";
-    let reply = daemon.serve(
-        &["--compact"],
-        json!({"name": "eval", "arguments": {"script": script}}),
-    );
-    assert_unknown_reply(&reply);
-    assert_eq!(daemon.ops(), ["eval_luau"], "sent once, never resent");
-}
-
-#[test]
-fn cli_call_reports_unknown_when_the_daemon_loses_it() {
-    let daemon = lost_daemon::Daemon::start();
-    let out = daemon.run(&["mcp", "call", "demo.send", "--json"]);
-    assert_eq!(
-        out.status.code(),
-        Some(1),
-        "an unknown outcome is an error result"
-    );
-    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(
-        result["structuredContent"]["outcome"], "unknown",
-        "{result}"
-    );
-    assert_eq!(daemon.ops(), ["call_tool"], "sent once, never resent");
+    assert_eq!(statuses, vec![504]);
+    router.shutdown().await;
 }
 
 /// A server that pins no session has no session to blame for a 404 after a call: the call may

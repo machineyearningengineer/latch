@@ -31,6 +31,8 @@ pub struct McpToolAnnotationsWire {
     pub read_only_hint: Option<bool>,
     #[serde(rename = "destructiveHint", default)]
     pub destructive_hint: Option<bool>,
+    #[serde(rename = "openWorldHint", default)]
+    pub open_world_hint: Option<bool>,
 }
 
 impl McpToolDef {

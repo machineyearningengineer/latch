@@ -154,13 +154,13 @@ pub const EXPIRE_LEASE_GATES: &str =
 // A task this daemon creates is stored as `open` and reported as `working`. A daemon that does
 // not claim before it dispatches stores and matches only `working`, so it never sees an `open`
 // task, and a `working` row here is one such a daemon may have run.
-pub const INSERT_TASK: &str = "INSERT INTO mcp_tasks (id, route, tool, arguments, acp_session, lease_expires_at_ms, status, outcome, created_at_ms, updated_at_ms, agent_pid) \
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', NULL, ?7, ?7, ?8)";
+pub const INSERT_TASK: &str = "INSERT INTO mcp_tasks (id, route, tool, arguments, acp_session, lease_expires_at_ms, status, outcome, created_at_ms, updated_at_ms, agent_pid, selection) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', NULL, ?7, ?7, ?8, ?9)";
 
-pub const SELECT_TASK: &str = "SELECT id, route, tool, arguments, acp_session, lease_expires_at_ms, status, outcome, created_at_ms, updated_at_ms, agent_pid \
+pub const SELECT_TASK: &str = "SELECT id, route, tool, arguments, acp_session, lease_expires_at_ms, status, outcome, created_at_ms, updated_at_ms, agent_pid, selection \
      FROM mcp_tasks WHERE id = ?1";
 
-pub const LIST_WORKING_TASKS: &str = "SELECT id, route, tool, arguments, acp_session, lease_expires_at_ms, status, outcome, created_at_ms, updated_at_ms, agent_pid \
+pub const LIST_WORKING_TASKS: &str = "SELECT id, route, tool, arguments, acp_session, lease_expires_at_ms, status, outcome, created_at_ms, updated_at_ms, agent_pid, selection \
      FROM mcp_tasks WHERE status IN ('open', 'working')";
 
 /// Settles a working task once; a cancelled or settled task keeps its outcome.
@@ -172,6 +172,11 @@ pub const DELETE_TASKS_BEFORE: &str = "DELETE FROM mcp_tasks WHERE created_at_ms
 /// daemon stops before the reply; a claimed task never dispatches again.
 pub const CLAIM_TASK: &str =
     "UPDATE mcp_tasks SET outcome = ?2 WHERE id = ?1 AND status = 'open' AND outcome IS NULL";
+
+/// Whether a call under this lease has an audit event with this decision: a recovered task's
+/// dispatch was audited before the daemon stopped.
+pub const HAS_LEASE_EVENT: &str =
+    "SELECT 1 FROM events WHERE lease_id = ?1 AND decision = ?2 LIMIT 1";
 
 /// Cancels a working task that has not been dispatched.
 pub const CANCEL_TASK: &str = "UPDATE mcp_tasks SET status = 'cancelled', updated_at_ms = ?2 WHERE id = ?1 AND status = 'open' AND outcome IS NULL";
@@ -630,6 +635,11 @@ pub const REGISTERED_QUERIES: &[RegisteredQuery] = &[
     RegisteredQuery {
         name: "CLAIM_TASK",
         sql: CLAIM_TASK,
+        explainable: true,
+    },
+    RegisteredQuery {
+        name: "HAS_LEASE_EVENT",
+        sql: HAS_LEASE_EVENT,
         explainable: true,
     },
     RegisteredQuery {

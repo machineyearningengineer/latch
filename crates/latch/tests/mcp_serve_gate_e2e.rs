@@ -88,7 +88,7 @@ for line in sys.stdin:
     if method == "initialize":
         res = {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}, "serverInfo": {"name": "m", "version": "1"}}
     elif method == "tools/list":
-        res = {"tools": [{"name": "write_thing", "inputSchema": {"type": "object"}}]}
+        res = {"tools": [{"name": "write_thing", "inputSchema": {"type": "object", "properties":{"x":{"type":"integer"},"operation":{"type":"string"}}}}]}
     elif method == "tools/call":
         open(sys.argv[1], "a").write("called\n")
         res = {"content": [{"type": "text", "text": "wrote:" + json.dumps(msg["params"].get("arguments"))}], "isError": False}
@@ -671,6 +671,19 @@ fn a_task_from_an_older_daemon_is_unknown_and_never_runs() {
         std::thread::sleep(Duration::from_millis(500));
         assert_eq!(env.upstream_count(), 0, "spent={spent}: the task ran");
         assert_eq!(serve.task(&task_id)["status"], "completed");
+        // The audit log says the call may have run, once.
+        let unknown: i64 = rusqlite::Connection::open(env.state.join("state.db"))
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE lease_id = ?1 AND status = 504",
+                [id.as_slice()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            unknown, 1,
+            "spent={spent}: no unknown outcome in the audit log"
+        );
         serve.close();
     }
 }

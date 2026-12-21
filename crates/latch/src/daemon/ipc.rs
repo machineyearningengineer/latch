@@ -9,8 +9,9 @@ use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
+use crate::custody::CustodyError;
 use crate::pipe::mcp::protocol::McpCallResult;
-use crate::pipe::mcp::{NamespacedTool, RouteSummary};
+use crate::pipe::mcp::{McpError, NamespacedTool, RouteSummary};
 use crate::process::ensure_not_inside_lease;
 
 /// Outlives a gated tool call, so the caller hears the gate's outcome instead of timing out first.
@@ -103,6 +104,27 @@ pub enum CtlResponse {
     },
 }
 
+pub(super) fn task_reply(task: Result<serde_json::Value, McpError>) -> DataResponse {
+    task.map_or_else(map_mcp_err, |task| DataResponse::Task { task })
+}
+
+pub(super) fn map_mcp_err(err: McpError) -> DataResponse {
+    let code = match &err {
+        McpError::Unauthorized | McpError::Custody(CustodyError::AuthRequired { .. }) => {
+            "auth_required"
+        }
+        McpError::UnknownRoute(_) => "unknown_route",
+        McpError::UnknownTask(_) => "unknown_task",
+        McpError::Authorize(_) => "denied",
+        McpError::OutcomeUnknown(_) => OUTCOME_UNKNOWN_CODE,
+        _ => "error",
+    };
+    DataResponse::Error {
+        code: code.to_owned(),
+        message: err.to_string(),
+    }
+}
+
 /// Data-plane requests accepted on `~/.latch/data.sock`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -119,6 +141,8 @@ pub enum DataRequest {
         route: Option<String>,
     },
     CallTool {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selection: Option<String>,
         /// Untrusted display context. Never part of the request sent upstream.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         acp_session: Option<String>,
@@ -128,6 +152,8 @@ pub enum DataRequest {
     },
     /// `tools/call` that returns a durable task instead of waiting on a gate.
     StartTask {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selection: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         acp_session: Option<String>,
         route: String,
@@ -361,6 +387,7 @@ mod tests {
             tool: "write".into(),
             arguments: serde_json::json!({}),
             acp_session: None,
+            selection: None,
         };
         let err = send_data(&sock, &call).await.unwrap_err();
         assert!(matches!(err, IpcError::ReplyLost(_)), "{err}");
@@ -393,6 +420,7 @@ mod tests {
                 tool: "write".into(),
                 arguments: serde_json::json!({}),
                 acp_session: None,
+                selection: None,
             };
             let err = send_data(&sock, &call).await.unwrap_err();
             assert!(matches!(err, IpcError::ReplyLost(_)), "{result}: {err}");
