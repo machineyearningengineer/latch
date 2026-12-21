@@ -12,6 +12,7 @@ pub mod lease;
 pub mod lease_codec;
 pub mod money;
 pub mod policy;
+pub mod request;
 
 pub use canonical::{CanonicalError, CanonicalPath, HttpMethod, RouteKey, ToolId, ToolName};
 pub use hop::{ApprovalProof, AuthorizeError, AuthorizedHop, RequestFrame, authorize_hop};
@@ -28,4 +29,8 @@ pub use policy::{
     DecisionReason, EvalContext, Evaluation, MethodMatcher, Policy, PolicyLayer, PolicyRule,
     RequestTarget, RouteMatcher, RuleMatcher, ToolAnnotations, ToolMatcher, Verdict,
     min_budget_opt,
+};
+pub use request::{
+    AllowedHeaders, QueryParam, RawPath, RawQuery, RequestError, UpstreamHost, UpstreamRequest,
+    is_stripped_header,
 };
