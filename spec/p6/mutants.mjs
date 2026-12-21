@@ -3,8 +3,10 @@
 //
 // Each mutant removes one guard or rule from p6.qnt. The checks CI runs must
 // catch every one of them: a scenario fails, or the random SAFETY run finds a
-// violation. A mutant that survives means a check is missing, and this script
-// exits non-zero.
+// violation. A mutant that names a bounded window must also be caught there
+// on its own: `quint verify` (Apalache) from that window's init finds a
+// SAFETY violation. A mutant that survives means a check is missing, and this
+// script exits non-zero.
 //
 // Usage: node spec/p6/mutants.mjs [name ...]   (quint on PATH)
 import { execFileSync } from 'node:child_process'
@@ -16,7 +18,7 @@ import { fileURLToPath } from 'node:url'
 const here = dirname(fileURLToPath(import.meta.url))
 const model = readFileSync(join(here, 'p6.qnt'), 'utf8')
 
-// [name, what it breaks, text in p6.qnt, replacement]
+// [name, what it breaks, text in p6.qnt, replacement, bounded window (optional)]
 const MUTANTS = [
   ['late-intent', 'latch reserves for an operation it already has a receipt for (review P0 1)',
     'val open = not(revoked) and s.latch.receipt.get(o) == ""',
@@ -51,13 +53,22 @@ const MUTANTS = [
   ['refused-keeps-hold', 'a refused receipt leaves the hold counting (cap leak)',
     'else if (m.x == "refused") "released"',
     'else if (m.x == "refused") h'],
+  ['pending-as-missing', 'a query answers missing for an unfinished operation, so a person can reconcile a hold the relay host may still dispatch (re-review P0 1, 2)',
+    '      else if (st == "none") msg("missing", m.op, 0, 0, "")',
+    '      else if (true) msg("missing", m.op, 0, 0, "")', 'initQuery'],
+  ['heartbeat-arrival', 'the relay host counts silence from a heartbeat\'s arrival, not its issue time (re-review P1 4)',
+    'else { ...r, lastHb: max(r.lastHb, m.t) }',
+    'else { ...r, lastHb: s.now }', 'initLateHeartbeat'],
 ]
+
+// The depth of the bounded windows; spec/p6/README.md and p6.yml use the same.
+const WINDOW_STEPS = '3'
 
 const only = new Set(process.argv.slice(2))
 const dir = mkdtempSync(join(tmpdir(), 'p6-mutants-'))
 const survived = []
 try {
-  for (const [name, what, from, to] of MUTANTS) {
+  for (const [name, what, from, to, window] of MUTANTS) {
     if (only.size && !only.has(name)) continue
     const parts = model.split(from)
     if (parts.length !== 2) throw new Error(`${name}: the text to mutate occurs ${parts.length - 1} times, expected once`)
@@ -66,6 +77,11 @@ try {
     const caught = check(file)
     console.log(`${caught ? 'caught  ' : 'SURVIVED'} ${name}: ${what}${caught ? ` (${caught})` : ''}`)
     if (!caught) survived.push(name)
+    if (window) {
+      const bounded = verify(file, window)
+      console.log(`${bounded ? 'caught  ' : 'SURVIVED'} ${name} in window ${window}`)
+      if (!bounded) survived.push(`${name} (window ${window})`)
+    }
   }
 } finally {
   rmSync(dir, { recursive: true, force: true })
@@ -75,24 +91,52 @@ if (survived.length) {
   process.exit(1)
 }
 
-// Returns what caught the mutant, or '' if nothing did. A mutant that no
-// longer typechecks is an error in this script, not a catch.
+// Returns what caught the mutant, or '' if nothing did. Only a scenario's
+// own assertion failing, or the simulator reporting a SAFETY violation,
+// counts. A mutant that no longer typechecks, a runtime error or any other
+// failure is an error in this script, not a catch.
 function check(file) {
   run(['typecheck', file])
-  if (!ok(['test', file])) return 'a scenario'
-  const sim = ['run', file, '--invariant', 'SAFETY', '--max-steps', '50', '--max-samples', '100000', '--n-threads', '4']
-  if (!ok(sim)) return 'SAFETY'
+  const test = quint(['test', file], 'testing')
+  if (test.failed.length) return `scenario ${test.failed.join(', ')}`
+  const sim = quint(['run', file, '--invariant', 'SAFETY', '--max-steps', '50', '--max-samples', '100000', '--n-threads', '4'], 'running')
+  if (sim.status === 'violation') return 'SAFETY'
+  if (sim.status !== 'ok') throw new Error(`quint run: unexpected status ${JSON.stringify(sim.status)}`)
   return ''
 }
 
-function ok(args) {
+// True if Apalache finds a SAFETY violation within WINDOW_STEPS of `init`.
+function verify(file, init) {
+  const r = quint(['verify', file, '--init', init, '--invariant', 'SAFETY', '--max-steps', WINDOW_STEPS], 'verifying')
+  if (r.status === 'violation') return true
+  if (r.status !== 'ok') throw new Error(`quint verify: unexpected status ${JSON.stringify(r.status)}`)
+  return false
+}
+
+// Runs quint with --out and returns its structured result. Exit 0 or 1 with
+// a result of the expected stage and no errors is an answer; anything else
+// throws.
+function quint(args, stage) {
+  const out = join(dir, 'out.json')
+  rmSync(out, { force: true })
+  let status = 0
   try {
-    run(args)
-    return true
+    run([...args, '--out', out])
   } catch (e) {
-    if (e.status === 1) return false
-    throw e
+    if (e.status !== 1) throw e
+    status = 1
   }
+  const result = JSON.parse(readFileSync(out, 'utf8'))
+  if (result.stage !== stage || result.errors.length) {
+    throw new Error(`quint ${args[0]}: ${result.stage} with errors ${JSON.stringify(result.errors).slice(0, 500)}`)
+  }
+  if (stage === 'testing' && (status === 1) !== (result.failed.length > 0)) {
+    throw new Error(`quint test: exit ${status} but failed ${JSON.stringify(result.failed)}`)
+  }
+  if (stage !== 'testing' && (status === 1) !== (result.status === 'violation')) {
+    throw new Error(`quint ${args[0]}: exit ${status} but status ${JSON.stringify(result.status)}`)
+  }
+  return result
 }
 
 function run(args) {

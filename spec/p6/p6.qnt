@@ -24,11 +24,13 @@
  *   - Every class with spend costs one unit against a cap of CAP units; the
  *     window never rolls over (P3 owns rollover).
  *   - Time is one counter for both sides, which `tick` advances. A heartbeat
- *     carries its issue time; the relay host is fresh while
+ *     carries its issue time (`issued_at_ms`); the relay host is fresh while
  *     now - lastHb <= TIMEOUT, which stands for C5's 15 seconds of silence.
- *     The relay host measures silence on its own clock from when a heartbeat
- *     arrives, which is never earlier than its issue time, so the model's
- *     freshness is the stricter of the two.
+ *     The relay host counts silence from the newest accepted heartbeat's
+ *     issue time, never from its arrival: a heartbeat delayed in transit
+ *     would otherwise stretch the window by the delay. One clock stands for
+ *     both sides, as on one machine; between machines the window grows by
+ *     how far the provider's clock runs ahead (SEAM.md C5).
  *   - `decided` is not a stored stage: the relay host moves straight from
  *     `described` to `ready`, `awaiting` or `refused` when a decision arrives.
  *   - Latch's ledger and both logs are durable. A restart loses the
@@ -46,8 +48,10 @@
  * `dispatchSynced`, `dispatchUp` and `dispatchRevoked` record when and how
  * an operation entered `dispatching`; `ackSeen` records the relay host
  * accepting a reserving ack, `ackRevoked` latch sending one after the lease
- * was revoked, `evidenced` adapter evidence, `missed` a hold a query answer
- * left unresolved, and `pagedCut` a cut applied from a sync page.
+ * was revoked, `evidenced` adapter evidence, `afterHeld` a dispatch or
+ * command while latch held the operation's hold for a person, `pending` a
+ * query answer naming an unfinished operation, and `pagedCut` a cut applied
+ * from a sync page.
  *
  * Decisions this model makes where the prose was silent (SEAM.md records them):
  *   - Moving to `dispatching` needs the same freshness as admission: control,
@@ -58,16 +62,20 @@
  *   - Latch refuses a dispatch intent for an operation it already has a
  *     receipt for, so a late intent never reserves for a finished operation.
  *   - The receipt_query answer names each asked operation once: a receipt if
- *     the operation is finished, else missing. Latch moves a dispatched hold
- *     it has no receipt for to `held` on missing, and refuses later intents
- *     for it.
+ *     the operation is finished, pending if the relay host has it in its log
+ *     unfinished, and missing only if it has no record of it. Latch keeps a
+ *     pending hold dispatched and asks again later; it moves a dispatched
+ *     hold to `held` only on missing, because only then can the relay host
+ *     never dispatch it. (The relay host's log is durable here, so missing
+ *     does not happen in this model.)
  *   - An approval waits on the channel until its gate decision has arrived.
  *   - After a restart, an operation in `reserved` becomes `unknown` (latch may
  *     hold it as dispatched); earlier stages become `refused`.
- *   - A `refused` receipt releases a hold latch acked (dispatched, or held
- *     after a missing answer), because the relay host refuses only
- *     operations that never reached `dispatching`. `done` and `unknown`
- *     receipts leave it `held` until adapter evidence or a person settles it.
+ *   - A `refused` receipt releases a hold latch acked, because the relay host
+ *     refuses only operations that never reached `dispatching`. `done` and
+ *     `unknown` receipts leave it `held` until adapter evidence or a person
+ *     settles it. A person reconciles only a `held` hold, so only an
+ *     operation the relay host has finished, which it never dispatches again.
  *   - A dispatch ack counts only for an operation still `ready` in the epoch
  *     the intent named.
  *   - The relay host keeps two positions in the revocation log: `known`, the
@@ -80,10 +88,10 @@
  *     one round per missed entry.
  *
  * Checks (spec/p6/README.md): `quint test` runs every scenario below,
- * `quint run --invariant SAFETY` checks random traces, and each observation
- * after SAFETY must be reached by a trace that also satisfies SAFETY, which
- * shows the traces reach the states SAFETY constrains. Bounded checks prove
- * nothing past their bounds.
+ * `quint run --invariant SAFETY` checks random traces, each observation
+ * after SAFETY must be reached by a trace that also satisfies SAFETY, and
+ * `quint verify` checks every trace of up to 3 steps from each bounded
+ * window. Bounded checks prove nothing past their bounds.
  * Liveness (a receipt is eventually acked, a partition eventually heals) is
  * not checked.
  */
@@ -95,9 +103,10 @@ module p6 {
   pure val MAX_EPOCH = 5
   pure val MAX_TIME = 6
   pure val TIMEOUT = 2
-  // Faults per trace: revokes, drops, disconnects, takeovers and restarts.
-  // Random simulation reaches the interesting states only if most steps make
-  // progress; the scenarios below cover longer fault sequences.
+  // Faults per trace: drops, disconnects, takeovers and restarts (MAX_REV
+  // bounds revokes). Random simulation reaches the interesting states only if
+  // most steps make progress; the scenarios below cover longer fault
+  // sequences.
   pure val MAX_FAULTS = 2
   pure val NONE = -1
   pure val LONG_AGO = -100
@@ -107,6 +116,8 @@ module p6 {
   pure val FINAL = Set("done", "unknown", "refused")
   // Holds that count against the cap.
   pure val COUNTED = Set("dispatched", "held", "settled", "reconciled")
+  // Holds waiting for, or closed by, a person.
+  pure val HELD = Set("held", "reconciled")
 
   // A frame on the provider channel. `n` is an epoch or sequence number, `t`
   // an issue time and `x` a verdict, outcome, class or revoke target.
@@ -160,7 +171,8 @@ module p6 {
     ackSeen: int -> bool,
     ackRevoked: bool,
     evidenced: int -> bool,
-    missed: bool,
+    afterHeld: bool,
+    pending: bool,
     pagedCut: bool,
     // Environment faults taken so far, and the trace's budget for them.
     faults: int,
@@ -214,7 +226,8 @@ module p6 {
     ackSeen: OPS.mapBy(_ => false),
     ackRevoked: false,
     evidenced: OPS.mapBy(_ => false),
-    missed: false,
+    afterHeld: false,
+    pending: false,
     pagedCut: false,
     faults: 0,
     budget: MAX_FAULTS,
@@ -348,7 +361,8 @@ module p6 {
         dispatchEpoch: s.dispatchEpoch.set(o, s.relay.epoch),
         dispatchSynced: s.dispatchSynced.set(o, synced),
         dispatchUp: s.dispatchUp.set(o, s.up),
-        dispatchRevoked: s.dispatchRevoked.set(o, revoked) },
+        dispatchRevoked: s.dispatchRevoked.set(o, revoked),
+        afterHeld: s.afterHeld or HELD.contains(s.latch.hold.get(o)) },
       act' = mk("dispatch", o, "", NOMSG),
     }
 
@@ -358,7 +372,8 @@ module p6 {
     not(s.relay.issued.get(o)),
     s' = { ...s,
       relay: { ...s.relay, issued: s.relay.issued.set(o, true) },
-      sent: s.sent.setBy(o, n => n + 1) },
+      sent: s.sent.setBy(o, n => n + 1),
+      afterHeld: s.afterHeld or HELD.contains(s.latch.hold.get(o)) },
     act' = mk("sendCommand", o, "", NOMSG),
   }
 
@@ -389,10 +404,14 @@ module p6 {
   }
 
   // receipt_query: the relay host answers from its log, naming the operation
-  // once: its receipt if it has finished, else missing.
+  // once: its receipt if it has finished, pending if it is unfinished, and
+  // missing only if the log has no record of it.
   action relayQuery(m: Msg): bool =
     val st = s.relay.stage.get(m.op)
-    val answer = if (FINAL.contains(st)) msg("receipt", m.op, 0, 0, st) else msg("missing", m.op, 0, 0, "")
+    val answer =
+      if (FINAL.contains(st)) msg("receipt", m.op, 0, 0, st)
+      else if (st == "none") msg("missing", m.op, 0, 0, "")
+      else msg("pending", m.op, 0, 0, "")
     all {
       s.toRelay.contains(m),
       m.kind == "receipt_query",
@@ -534,8 +553,8 @@ module p6 {
       act' = mk("latchReceipt", o, m.x, m),
     }
 
-  // The relay host has no receipt for a hold latch asked about: it stays
-  // `held` until a person reconciles it, or a refused receipt releases it.
+  // The relay host has no record of a hold latch asked about, so it can never
+  // dispatch it: the hold stays `held` until a person reconciles it.
   action latchMissing(m: Msg): bool =
     val o = m.op
     val resolve = s.latch.hold.get(o) == "dispatched" and s.latch.receipt.get(o) == ""
@@ -544,10 +563,18 @@ module p6 {
       m.kind == "missing",
       s' = { ...s,
         latch: { ...s.latch, hold: if (resolve) s.latch.hold.set(o, "held") else s.latch.hold },
-        missed: s.missed or resolve,
         toLatch: s.toLatch.exclude(Set(m)) },
       act' = mk("latchMissing", o, "", m),
     }
+
+  // The relay host has the operation unfinished: latch keeps the hold
+  // dispatched, takes a resent intent for it and asks again later.
+  action latchPending(m: Msg): bool = all {
+    s.toLatch.contains(m),
+    m.kind == "pending",
+    s' = { ...s, pending: true, toLatch: s.toLatch.exclude(Set(m)) },
+    act' = mk("latchPending", m.op, "", m),
+  }
 
   // After either side restarts (or at any time), latch asks about a dispatched
   // hold it has no receipt for.
@@ -727,7 +754,7 @@ module p6 {
       all {
         s.toLatch != Set(),
         nondet m = s.toLatch.oneOf()
-        any { latchDecide(m, verdict), latchIntent(m), latchReceipt(m), latchMissing(m), latchSync(m) },
+        any { latchDecide(m, verdict), latchIntent(m), latchReceipt(m), latchMissing(m), latchPending(m), latchSync(m) },
       },
     }
   }
@@ -777,12 +804,17 @@ module p6 {
   // Latch never sends a reserving ack once the lease is revoked.
   val noAckAfterRevoke = not(s.ackRevoked)
 
-  // A released hold was never dispatched; a refused receipt leaves no hold
-  // unresolved (a person may already have reconciled it); only adapter
-  // evidence settles.
+  // A released hold was never dispatched; a refused receipt leaves nothing
+  // counting against the cap; only adapter evidence settles.
   val releasedNotSent = OPS.forall(o => s.latch.hold.get(o) == "released" implies s.sent.get(o) == 0)
   val refusedResolved = OPS.forall(o =>
-    s.latch.receipt.get(o) == "refused" implies Set("none", "released", "reconciled").contains(s.latch.hold.get(o)))
+    s.latch.receipt.get(o) == "refused" implies not(COUNTED.contains(s.latch.hold.get(o))))
+  // A hold waits for a person, or a person reconciles it, only once the relay
+  // host has finished the operation, and nothing enters `dispatching` or
+  // reaches the browser after that.
+  val heldFinished = OPS.forall(o =>
+    HELD.contains(s.latch.hold.get(o)) implies FINAL.contains(s.relay.stage.get(o)))
+  val noDispatchAfterHeld = not(s.afterHeld)
   val settledOnlyEvidence = OPS.forall(o =>
     s.latch.hold.get(o) == "settled" implies (s.evidenced.get(o) and s.sent.get(o) > 0))
 
@@ -810,8 +842,8 @@ module p6 {
 
   val SAFETY = and {
     dispatchOnce, sentOnlyDispatched, sameEpoch, noStalePending, spendHeld, noAckAfterRevoke,
-    releasedNotSent, refusedResolved, settledOnlyEvidence, withinCap, receiptTruth, appliedCuts,
-    dispatchedSynced, spendConnected, cutBound,
+    releasedNotSent, refusedResolved, heldFinished, noDispatchAfterHeld, settledOnlyEvidence, withinCap,
+    receiptTruth, appliedCuts, dispatchedSynced, spendConnected, cutBound,
   }
 
   // Observations. Each is a state SAFETY constrains; CI runs the simulator
@@ -826,7 +858,45 @@ module p6 {
   // host heard of it.
   val dispatchAfterRevoke = OPS.exists(o => s.dispatchRevoked.get(o))
   val pagedCut = s.pagedCut
-  val heldByQuery = s.missed
+  val queryPending = s.pending
+
+  // Bounded windows. Each starts from a state a scenario above reaches,
+  // just before a race the reviews found, and `quint verify` (Apalache)
+  // checks SAFETY over every trace of up to --max-steps steps from it
+  // (spec/p6/README.md, Bounded checks).
+
+  // Payment 1 reserved in epoch 1; latch acked and the relay host has the ack.
+  pure val RESERVED: State = { ...INIT,
+    relay: { ...INIT.relay,
+      stage: INIT.relay.stage.set(1, "reserved"),
+      opEpoch: INIT.relay.opEpoch.set(1, 1),
+      spend: INIT.relay.spend.set(1, true),
+      lastHb: 0 },
+    latch: { ...INIT.latch, hold: INIT.latch.hold.set(1, "dispatched") },
+    ackSeen: INIT.ackSeen.set(1, true) }
+
+  // Window 1 (re-review P0 1 and 2): latch restarted after reserving and its
+  // receipt_query for the payment is on the wire. Every answer, reconcile,
+  // dispatch, refusal and receipt from here.
+  action initQuery = all {
+    s' = { ...RESERVED, faults: 1,
+      toRelay: Set(msg("receipt_query", 1, 0, 0, "")) },
+    act' = mk("init", 0, "query", NOMSG),
+  }
+
+  // Window 2 (P1's bound, re-review P1 4): at time 3 a heartbeat issued at
+  // time 1 is still on the wire; latch revoked the lease at time 1 and the
+  // revoke was dropped. Operation 1 is allowed and waiting to dispatch.
+  action initLateHeartbeat = all {
+    s' = { ...INIT, now: 3, faults: 1,
+      relay: { ...INIT.relay,
+        stage: INIT.relay.stage.set(1, "ready"),
+        opEpoch: INIT.relay.opEpoch.set(1, 1),
+        lastHb: 0 },
+      latch: { ...INIT.latch, rev: 1, lease: 1, revokedAt: 1 },
+      toRelay: Set(msg("heartbeat", 0, 0, 1, "")) },
+    act' = mk("init", 0, "late-heartbeat", NOMSG),
+  }
 
   // Scenarios.
 
@@ -1059,18 +1129,60 @@ module p6 {
       .then(requestSync).then(latchSync(sync(1))).then(relayRevocations(page(2, 2, "lease")))
       .expect(s.relay.cut and s.pagedCut and SAFETY)
 
+  pure def query(o: int): Msg = msg("receipt_query", o, 0, 0, "")
+
   // Latch restarts after reserving but before the relay host has the ack. Its
-  // query is answered missing, the hold waits for a person, a resent intent
-  // is refused, and the refused receipt releases the hold.
-  run queryMissingTest =
+  // query is answered pending, the hold stays dispatched, the resent intent
+  // is acked again, and the payment runs once.
+  run queryPendingTest =
     begin.then(warm).then(allowed(1, true)).then(sendIntent(1)).then(latchIntent(intent(1, 1)))
       .then(latchRestart).then(connect).then(latchQuery(1))
-      .then(relayQuery(msg("receipt_query", 1, 0, 0, "")))
-      .then(latchMissing(msg("missing", 1, 0, 0, "")))
-      .expect(s.latch.hold.get(1) == "held" and s.relay.stage.get(1) == "ready")
-      .then(sendIntent(1)).then(latchIntent(intent(1, 1))).then(relayAck(ack(1, 1, "refused")))
-      .then(sendReceipt(1)).then(latchReceipt(rcpt(1, "refused")))
-      .expect(s.latch.hold.get(1) == "released" and s.sent.get(1) == 0 and SAFETY)
+      .then(relayQuery(query(1)))
+      .expect(s.toLatch.contains(msg("pending", 1, 0, 0, "")))
+      .then(latchPending(msg("pending", 1, 0, 0, "")))
+      .expect(s.latch.hold.get(1) == "dispatched" and s.relay.stage.get(1) == "ready")
+      .then(sendIntent(1)).then(latchIntent(intent(1, 1))).then(relayAck(ack(1, 1, "reserved")))
+      .then(warm).then(dispatch(1)).then(sendCommand(1)).then(driverReply(1, "done"))
+      .then(sendReceipt(1)).then(latchReceipt(rcpt(1, "done"))).then(evidence(1))
+      .expect(s.latch.hold.get(1) == "settled" and s.sent.get(1) == 1 and SAFETY)
+
+  // The review's trace: the reserving ack is lost to a latch restart and the
+  // query finds the payment unfinished. No person can reconcile the hold
+  // while the relay host may still dispatch it, so a later refusal releases
+  // it and nothing stays counted.
+  run reconcileWaitsTest =
+    begin.then(reservedOne).then(latchRestart).then(connect)
+      .then(latchQuery(1)).then(relayQuery(query(1))).then(latchPending(msg("pending", 1, 0, 0, "")))
+      .then(reconcile(1).fail())
+
+  run refusedAfterQueryTest =
+    begin.then(reservedOne).then(latchRestart).then(connect)
+      .then(latchQuery(1)).then(relayQuery(query(1))).then(latchPending(msg("pending", 1, 0, 0, "")))
+      .then(takeover).then(sendReceipt(1)).then(latchReceipt(rcpt(1, "refused")))
+      .expect(s.latch.hold.get(1) == "released" and counted == 0 and SAFETY)
+
+  // A payment whose reserving ack is still on the wire cannot dispatch.
+  run unackedSpendTest =
+    begin.then(warm).then(allowed(1, true)).then(sendIntent(1)).then(latchIntent(intent(1, 1)))
+      .expect(s.toRelay.contains(ack(1, 1, "reserved")) and s.relay.stage.get(1) == "ready")
+      .then(dispatch(1).fail())
+
+  // One tick past the timeout after a dropped revoke, dispatch waits.
+  run pastTimeoutTest =
+    begin.then(warm).then(allowed(1, false))
+      .then(revoke(true)).then(dropToRelay(rv(1, "lease")))
+      .then(tick).then(tick).then(tick)
+      .then(dispatch(1).fail())
+
+  // A heartbeat issued just before a revoke and delivered late counts from
+  // its issue time, so the window stays the timeout (review P1 4).
+  run lateHeartbeatTest =
+    begin.then(warm).then(allowed(1, false)).then(tick)
+      .then(heartbeat).then(revoke(true)).then(dropToRelay(rv(1, "lease")))
+      .then(tick).then(relayHeartbeat(hb(0, 1)))
+      .expect(s.relay.lastHb == 1)
+      .then(tick).then(tick)
+      .then(dispatch(1).fail())
 
   // An approval that overtakes its gate decision waits for it.
   run approvalFirstTest =

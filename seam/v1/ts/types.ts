@@ -648,6 +648,7 @@ export type HostToProvider =
       type: "receipt_answer";
       query_id: Id;
       receipts: Receipts;
+      pending: Ids;
       missing: Ids;
     }
   | {
