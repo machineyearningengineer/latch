@@ -75,6 +75,9 @@ pub struct BackupReport {
     /// Issuer keys that sign or will sign and live in a Secure Enclave: they
     /// work only on the Mac that created them.
     pub enclave_keys: Vec<String>,
+    /// Grant names the restored issuer still signs for. One retired after
+    /// the backup was taken is among them and must be retired again.
+    pub live_grants: Vec<String>,
 }
 
 /// Loads or creates the Hub's persistent 32-byte Ed25519 identity signing key inside `state_dir`.
@@ -196,6 +199,7 @@ pub fn create_hub_backup(
         hub_public_key_hex: hex_encode(&hub_identity.verifying_key().to_bytes()),
         oidc_issuer: payload.oidc_issuer.is_some(),
         enclave_keys: enclave_keys(payload.oidc_issuer.as_ref()),
+        live_grants: live_grants(payload.oidc_issuer.as_ref()),
     })
 }
 
@@ -260,21 +264,21 @@ pub fn restore_hub_backup(
     }
 
     // Refuse before writing anything if the target already has another
-    // issuer; replacing it could drop retired grant names.
-    let issuer_lock = match &payload.oidc_issuer {
-        Some(issuer) => {
-            let lock = Issuer::lock(target_state_dir)?;
-            if let Some(existing) = lock.load()?
-                && !same_issuer(&existing, issuer)?
-            {
-                return Err(BackupError::IssuerConflict(
-                    target_state_dir.display().to_string(),
-                ));
-            }
-            Some(lock)
+    // issuer (or the archive has none): replacing the master key would
+    // leave it unable to sign, and replacing it could drop retired names.
+    // The issuer goes in first, so a restore that fails later still leaves
+    // its tombstones in place and `oidc init` refused.
+    let issuer_lock = Issuer::lock(target_state_dir)?;
+    match (issuer_lock.load()?, &payload.oidc_issuer) {
+        (Some(existing), Some(issuer)) if same_issuer(&existing, issuer) => {}
+        (Some(_), _) => {
+            return Err(BackupError::IssuerConflict(
+                target_state_dir.display().to_string(),
+            ));
         }
-        None => None,
-    };
+        (None, Some(issuer)) => issuer_lock.save(issuer)?,
+        (None, None) => {}
+    }
 
     let db_path = target_state_dir.join("state.db");
     // Install the pin before replacing the database. Never import live assertions.
@@ -310,9 +314,7 @@ pub fn restore_hub_backup(
         }
     }
 
-    if let (Some(lock), Some(issuer)) = (&issuer_lock, &payload.oidc_issuer) {
-        lock.save(issuer)?;
-    }
+    drop(issuer_lock);
 
     // Verify restored SQLite DB opens cleanly.
     let _verified_store = Store::open(&db_path)?;
@@ -323,12 +325,30 @@ pub fn restore_hub_backup(
         hub_public_key_hex: hex_encode(&hub_identity.verifying_key().to_bytes()),
         oidc_issuer: payload.oidc_issuer.is_some(),
         enclave_keys: enclave_keys(payload.oidc_issuer.as_ref()),
+        live_grants: live_grants(payload.oidc_issuer.as_ref()),
     })
 }
 
-fn same_issuer(a: &Issuer, b: &Issuer) -> Result<bool, BackupError> {
-    let json = |i: &Issuer| serde_json::to_vec(i).map_err(|e| BackupError::Crypto(e.to_string()));
-    Ok(json(a)? == json(b)?)
+/// The same issuer with the same keys and grant history; publication
+/// times may differ.
+fn same_issuer(a: &Issuer, b: &Issuer) -> bool {
+    let keys = |i: &Issuer| -> Vec<(String, KeyState)> {
+        i.keys().map(|(k, s)| (k.kid().to_owned(), s)).collect()
+    };
+    a.issuer() == b.issuer()
+        && a.instance() == b.instance()
+        && keys(a) == keys(b)
+        && a.grants().eq(b.grants())
+}
+
+/// Grant names the issuer can still sign for.
+fn live_grants(issuer: Option<&Issuer>) -> Vec<String> {
+    issuer
+        .into_iter()
+        .flat_map(Issuer::grants)
+        .filter(|(_, r)| r.retired.is_none())
+        .map(|(n, _)| n.to_owned())
+        .collect()
 }
 
 /// The kids of active or next issuer keys held by a Secure Enclave.
@@ -462,6 +482,7 @@ mod tests {
         assert!(rep.enclave_keys.is_empty());
         let restored = restore_hub_backup(&archive, "correct-horse-battery-staple", &dst).unwrap();
         assert!(restored.oidc_issuer);
+        assert!(restored.live_grants.is_empty());
 
         let issuer = Issuer::load(&dst).unwrap().unwrap();
         assert_eq!(issuer.instance(), "hub-1");
@@ -479,8 +500,61 @@ mod tests {
         // name cannot come back under a fresh issuer with the same id.
         assert!(Issuer::lock(&dst).unwrap().load().unwrap().is_some());
 
-        // Restoring the same archive again is a no-op for the issuer.
+        // Restoring the same archive again is a no-op for the issuer, even
+        // after the issuer was republished since.
+        let lock = Issuer::lock(&dst).unwrap();
+        let mut republished = lock.load().unwrap().unwrap();
+        republished.publish(&base.path().join("site"), 99).unwrap();
+        lock.save(&republished).unwrap();
+        drop(lock);
         restore_hub_backup(&archive, "correct-horse-battery-staple", &dst).unwrap();
+    }
+
+    #[test]
+    fn an_archive_without_an_issuer_never_replaces_one() {
+        let base = tempfile::tempdir().unwrap();
+        let (src, dst, old) = (
+            base.path().join("src"),
+            base.path().join("dst"),
+            base.path().join("old"),
+        );
+        let archive = base.path().join("hub.dr");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&old).unwrap();
+        let mk = MasterKey::generate().unwrap();
+        Store::open(&old.join("state.db")).unwrap();
+        create_hub_backup(&old, &mk, "correct-horse-battery-staple", &archive).unwrap();
+        hub_with_retired_grant(&dst);
+
+        let err = restore_hub_backup(&archive, "correct-horse-battery-staple", &dst).unwrap_err();
+        assert!(matches!(err, BackupError::IssuerConflict(_)), "{err}");
+        assert!(!dst.join("master.key").exists());
+        // Into an empty directory it still restores, and says it has no issuer.
+        let rep = restore_hub_backup(&archive, "correct-horse-battery-staple", &src).unwrap();
+        assert!(!rep.oidc_issuer);
+    }
+
+    #[test]
+    fn the_issuer_is_restored_before_anything_else() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tempfile::tempdir().unwrap();
+        let (src, dst) = (base.path().join("src"), base.path().join("dst"));
+        let archive = base.path().join("hub.dr");
+        std::fs::create_dir_all(&src).unwrap();
+        let mk = hub_with_retired_grant(&src);
+        create_hub_backup(&src, &mk, "correct-horse-battery-staple", &archive).unwrap();
+        // The issuer cannot be written: its directory is read-only.
+        let oidc = dst.join("oidc");
+        drop(Issuer::lock(&dst).unwrap());
+        std::fs::set_permissions(&oidc, std::fs::Permissions::from_mode(0o500)).unwrap();
+        if std::fs::write(oidc.join("probe"), b"").is_ok() {
+            return; // running as root: permissions cannot fail the write
+        }
+        assert!(restore_hub_backup(&archive, "correct-horse-battery-staple", &dst).is_err());
+        std::fs::set_permissions(&oidc, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for file in ["state.db", "master.key", "hub-identity.sealed"] {
+            assert!(!dst.join(file).exists(), "{file} was written");
+        }
     }
 
     #[test]

@@ -701,15 +701,29 @@ fn cmd_hub_restore(args: &[String]) -> ExitCode {
                 rep.sqlite_bytes,
                 rep.hub_public_key_hex
             );
+            let app = brand::APP_NAME;
+            let dir = state_dir.display();
             if rep.oidc_issuer {
-                println!("restored the OIDC issuer and its retired grant names");
+                println!("restored the OIDC issuer and its retired grant names as of this backup");
+                if !rep.live_grants.is_empty() {
+                    println!(
+                        "grants still signing: {}. Retire again any retired after this backup: \
+                         {app} oidc retire-grant --hub --state-dir {dir} --grant <name>",
+                        rep.live_grants.join(", ")
+                    );
+                }
+            } else {
+                println!(
+                    "this archive has no OIDC issuer; if the Hub had one, its retired grant names \
+                     are not restored, so do not reuse them"
+                );
             }
             for kid in &rep.enclave_keys {
                 println!(
                     "issuer key {kid} lives in the Secure Enclave of the Mac that made this backup; \
-                     on any other machine it cannot sign. There, run `{app} oidc rotate --prepare --hub`, \
-                     publish, then `{app} oidc rotate --activate --hub`",
-                    app = brand::APP_NAME
+                     on any other machine it cannot sign. There, run `{app} oidc rotate --prepare \
+                     --hub --state-dir {dir}`, publish, then `{app} oidc rotate --activate --hub \
+                     --state-dir {dir}`"
                 );
             }
             ExitCode::SUCCESS
