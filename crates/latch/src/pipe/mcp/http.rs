@@ -268,9 +268,10 @@ impl HttpMcpClient {
             }
             Err(McpError::SessionExpired) => {
                 // Auto-reinit on expired Mcp-Session-Id (HTTP 404 or session error) and retry once.
-                let store = Store::open(db_path)?;
-                let _ = store.delete_upstream_session(route_key, DEFAULT_CLIENT_KEY);
-                drop(store);
+                // Best effort: a store error must not replace an unknown outcome below.
+                if let Ok(store) = Store::open(db_path) {
+                    let _ = store.delete_upstream_session(route_key, DEFAULT_CLIENT_KEY);
+                }
                 // A `tools/call` is never resent, even after a refusal: a reply that names no
                 // request may still follow a call that acted. The next call starts a fresh session.
                 if method == "tools/call" {

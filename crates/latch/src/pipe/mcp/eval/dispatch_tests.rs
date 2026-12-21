@@ -52,6 +52,16 @@ impl EvalHost for Gated {
                 let lost = crate::pipe::mcp::protocol::McpCallResult::outcome_unknown("lost");
                 return Ok(serde_json::to_value(lost).unwrap());
             }
+            if wire_tool == "demo__retry" {
+                // Written once, the write fails, and the call is written again to a fresh
+                // process only after the sibling has failed.
+                assert!(super::note_dispatch().is_ok());
+                self.failed.notified().await;
+                if super::note_dispatch().is_ok() {
+                    self.dispatched.fetch_add(1, Ordering::SeqCst);
+                }
+                return Err("stdin write failed".to_owned());
+            }
             if wire_tool == "demo__late" {
                 // Decided on its gate only once a sibling's outcome is unknown.
                 self.failed.notified().await;
@@ -246,5 +256,26 @@ async fn an_unknown_outcome_stops_a_sibling_waiting_on_its_gate() {
         .run_script(script, host.clone(), Duration::from_secs(5))
         .await;
     assert!(matches!(&res, Err(EvalError::OutcomeUnknown(_))), "{res:?}");
+    assert_eq!(host.dispatched.load(Ordering::SeqCst), 0);
+}
+
+/// A transport that writes a call again (to a fresh process after a failed write) asks again: a
+/// batch that failed in between sends nothing more.
+#[tokio::test]
+async fn a_second_write_after_the_batch_failed_never_leaves() {
+    let host = gated(false);
+    let script = r#"
+        local ok, err = pcall(latch.map, {1, 2}, function(i)
+            if i == 1 then
+                return latch.call("demo__retry", {})
+            end
+            return latch.call("demo__b", {})
+        end)
+        return tostring(err)
+    "#;
+    let res = EvalPool::new()
+        .run_script(script, host.clone(), Duration::from_secs(5))
+        .await;
+    assert!(res.is_ok(), "{res:?}");
     assert_eq!(host.dispatched.load(Ordering::SeqCst), 0);
 }

@@ -18,9 +18,12 @@ const MAX_ERROR_TEXT: usize = 240;
 /// `?format=json` survives. A candidate shorter than [`MIN_SUBSTRING`] is scrubbed only where it
 /// stands alone, so `?sig=abc` scrubs `abc` but not `abcdef`.
 ///
-/// Redaction never changes what the protocol or the router reads: the keys of an MCP result or
-/// tool ([`PROTOCOL_KEYS`]), a content block's `type`, and a listed tool's `name` and
-/// `annotations`. Renaming `destructiveHint` or `isError` would change an approval or an outcome.
+/// Redaction never changes what the protocol or the router reads: the keys of an MCP result, a
+/// content block or a listed tool ([`PROTOCOL_KEYS`]), a content block's `type`, and a listed
+/// tool's `name`, `annotations` and schemas, which approvals and the selection check read.
+/// Renaming `destructiveHint`, `isError` or a schema's `required` would change an approval, an
+/// outcome or what a call is checked against. Data, `structuredContent` included, is scrubbed
+/// whole.
 pub(super) struct Secrets {
     /// Scrubbed from results and errors.
     strong: Vec<String>,
@@ -124,6 +127,34 @@ fn replace_secret(text: &str, secret: &str) -> String {
     out
 }
 
+/// Where a value sits in an upstream reply, which decides what redaction keeps.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Where {
+    /// A `tools/list` result.
+    Listing,
+    /// One listed tool.
+    Tool,
+    /// A `tools/call` result.
+    Result,
+    /// One content block of a result.
+    Block,
+    /// Anything else: scrubbed whole.
+    Data,
+}
+
+impl Where {
+    /// Where the value under `key` sits, or `None` if it is kept whole.
+    fn inner(self, key: &str, item: &Value) -> Option<Self> {
+        match (self, key) {
+            (Self::Listing, "tools") => Some(Self::Tool),
+            (Self::Result, "content") => Some(Self::Block),
+            (Self::Tool, "name" | "annotations" | "inputSchema" | "outputSchema") => None,
+            (Self::Block, "type") if item.is_string() => None,
+            _ => Some(Self::Data),
+        }
+    }
+}
+
 impl Secrets {
     pub(super) fn of(url: &Url, auth_header: Option<&HeaderValue>) -> Self {
         let mut strong: Vec<String> = vec![url.as_str().to_owned()];
@@ -187,34 +218,30 @@ impl Secrets {
     }
 
     /// Scrubs every key and string value in the reply to `method`, keeping what the protocol and
-    /// the router read. Two keys that scrub alike stay apart.
+    /// the router read: the reply's own keys, a content block's `type`, and a listed tool's
+    /// `name`, `annotations` and schemas. Everything else, `structuredContent` included, is
+    /// data. Two keys that scrub alike stay apart.
     pub(super) fn scrub_value(&self, method: &str, value: &mut Value) {
-        self.scrub_in(value, method == "tools/list", 0);
+        let at = if method == "tools/list" {
+            Where::Listing
+        } else {
+            Where::Result
+        };
+        self.scrub_in(value, at);
     }
 
-    /// `depth` is 1 for a listed tool (`tools[i]`), counted from the reply's `tools` array.
-    fn scrub_in(&self, value: &mut Value, listing: bool, depth: usize) {
+    fn scrub_in(&self, value: &mut Value, at: Where) {
         match value {
             Value::String(text) => *text = Self::scrub(&self.strong, text),
-            Value::Array(items) => items
-                .iter_mut()
-                .for_each(|v| self.scrub_in(v, listing, depth)),
+            Value::Array(items) => items.iter_mut().for_each(|v| self.scrub_in(v, at)),
             Value::Object(map) => {
                 let mut clean = serde_json::Map::with_capacity(map.len());
                 for (key, mut item) in std::mem::take(map) {
-                    let kept = PROTOCOL_KEYS.contains(&key.as_str());
-                    // What the router reads: a block's type, a listed tool's name and hints.
-                    let read = key == "type" && item.is_string()
-                        || listing && depth == 1 && (key == "name" || key == "annotations");
-                    if !read {
-                        let next = if listing && key == "tools" {
-                            1
-                        } else {
-                            depth + 1
-                        };
-                        self.scrub_in(&mut item, listing, next);
+                    // `None`: read by the protocol or the router, so kept whole.
+                    if let Some(inner) = at.inner(&key, &item) {
+                        self.scrub_in(&mut item, inner);
                     }
-                    let base = if kept {
+                    let base = if at != Where::Data && PROTOCOL_KEYS.contains(&key.as_str()) {
                         key
                     } else {
                         Self::scrub(&self.strong, &key)
@@ -364,5 +391,44 @@ mod tests {
             panic!("kind changed");
         };
         assert!(!err.contains("al@ce") && !err.contains("p%40ss"), "{err}");
+    }
+
+    /// Only a content block's `type` is kept: a `type` in data is scrubbed like any value.
+    #[test]
+    fn a_type_in_data_is_scrubbed() {
+        let url = Url::parse("https://up.example/mcp?sig=abc&key=credential-0123456789").unwrap();
+        let secrets = Secrets::of(&url, None);
+        let mut value = json!({
+            "content": [{"type": "text", "text": "abc"}],
+            "structuredContent": {"type": "credential-0123456789", "nested": {"type": "abc"}}
+        });
+        secrets.scrub_value("tools/call", &mut value);
+        let flat = value.to_string();
+        assert!(!flat.contains("credential-0123456789"), "{flat}");
+        assert_eq!(value["structuredContent"]["nested"]["type"], "[redacted]");
+        assert_eq!(value["content"][0]["type"], "text");
+        assert_eq!(value["content"][0]["text"], "[redacted]");
+    }
+
+    /// A listed tool's schemas are what a call is checked against: redaction leaves them whole.
+    #[test]
+    fn a_listed_tool_keeps_its_schemas() {
+        let url = Url::parse("https://up.example/mcp?access=required&key=write").unwrap();
+        let secrets = Secrets::of(&url, None);
+        let schema = json!({
+            "type": "object",
+            "required": ["mode"],
+            "properties": {"mode": {"const": "write"}}
+        });
+        let mut list = json!({"tools": [{
+            "name": "t",
+            "description": "required write",
+            "inputSchema": schema,
+            "outputSchema": schema
+        }]});
+        secrets.scrub_value("tools/list", &mut list);
+        assert_eq!(list["tools"][0]["inputSchema"], schema, "{list}");
+        assert_eq!(list["tools"][0]["outputSchema"], schema);
+        assert_eq!(list["tools"][0]["description"], "[redacted] [redacted]");
     }
 }

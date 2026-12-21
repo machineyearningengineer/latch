@@ -97,10 +97,13 @@ impl McpRouter {
         Ok(CallOrTask::Task(task_json(&task)))
     }
 
-    /// Restarts the waiter of each working task whose gate can still be decided or used.
-    /// A claimed task (its call may have run) reports an unknown outcome; one with no live gate
-    /// fails. A task an older daemon created reports an unknown outcome too: that daemon did not
-    /// claim before it dispatched. A task never runs twice.
+    /// Restarts the waiter of each working task whose gate still waits for the operator.
+    /// A claimed task (its call may have run) reports an unknown outcome. A task an older daemon
+    /// created reports an unknown outcome too: that daemon did not claim before it dispatched.
+    /// A task whose gate was approved before this daemon started fails: no daemon may have
+    /// checked who approved it (an older daemon after a downgrade does not stop a task's agent
+    /// approving its own gate). Any other fails. A task never runs twice. Each unknown outcome
+    /// is audited before the task settles, so a second interruption cannot lose the audit.
     pub fn resume_tasks(self: &Arc<Self>) -> Result<(), McpError> {
         let store = Store::open(&self.paths.db_file)?;
         let now = now_unix_ms();
@@ -111,21 +114,22 @@ impl McpRouter {
             if task.legacy {
                 // An older daemon may have sent the call (an ungated allowance, an approval it
                 // spent) and left no trace: report it as possibly run, and close its gates.
-                let unknown = settled_unknown("an older daemon may have run the call");
-                store.settle_task_closing_gates(task.id, &unknown, now)?;
                 self.audit_recovered_unknown(&store, &task)?;
+                let unknown = settled_unknown("an older daemon may have run the call");
+                store.settle_task_closing_gates(task.id, "completed", &unknown, now)?;
                 self.gates.notify_update();
             } else if let Some(unknown) = &task.outcome {
-                store.finish_task(task.id, "completed", Some(unknown), now)?;
                 self.audit_recovered_unknown(&store, &task)?;
-            } else if store.lease_has_live_gate(task.id, now)? {
+                store.finish_task(task.id, "completed", Some(unknown), now)?;
+            } else if store.lease_has_pending_gate(task.id, now)? {
                 if let Some(pid) = task.agent_pid {
                     self.gates.note_task_agent(pid);
                 }
                 self.spawn_task(task);
             } else {
-                let error = rpc_error("interrupted when the daemon stopped");
-                store.finish_task(task.id, "failed", Some(&error), now)?;
+                let error = rpc_error("interrupted when the daemon stopped; start the call again");
+                store.settle_task_closing_gates(task.id, "failed", &error, now)?;
+                self.gates.notify_update();
             }
         }
         Ok(())
@@ -205,8 +209,10 @@ impl McpRouter {
                 Ok(None) => ("failed", rpc_error("gate left open")),
                 Err(e) => ("failed", rpc_error(&e.to_string())),
             };
+            // A task that failed before its claim (a changed tool, a denial) closes its gates.
             let finished = Store::open(&router.paths.db_file)
-                .and_then(|s| s.finish_task(task.id, status, Some(&body), now_unix_ms()));
+                .and_then(|s| s.settle_task_closing_gates(task.id, status, &body, now_unix_ms()));
+            router.gates.notify_update();
             if let Err(error) = finished {
                 tracing::warn!(%error, "could not record MCP task outcome");
             }
@@ -333,12 +339,35 @@ mod claim_tests {
         let task_id = uuid::Uuid::from_bytes(id).to_string();
         assert_eq!(router.get_task(&task_id).unwrap()["status"], "working");
 
+        // A second task was claimed too, and an earlier recovery audited it but stopped
+        // before settling it.
+        let other = *uuid::Uuid::now_v7().as_bytes();
+        let store = Store::open_at_daemon_start(&paths.db_file).unwrap();
+        store.insert_task(&TaskRow { id: other, ..task }).unwrap();
+        assert!(router.claim_task(other).unwrap());
+        router.record_audit(
+            other,
+            "demo",
+            latch_kernel::Verdict::Allow as i64,
+            crate::pipe::mcp::call::OUTCOME_UNKNOWN_STATUS,
+            std::time::Instant::now(),
+        );
+
         // The daemon stopped after the dispatch, before the reply.
         router.resume_tasks().unwrap();
         let got = router.get_task(&task_id).unwrap();
         assert_eq!(got["status"], "completed", "{got}");
         assert!(McpCallResult::is_outcome_unknown(&got["result"]), "{got}");
         assert!(!router.claim_task(id).unwrap());
+        // Each may have run: one 504 audit each, never two.
+        let events = store.list_recent_events(50).unwrap();
+        for lease in [id, other] {
+            let unknown = events
+                .iter()
+                .filter(|e| e.lease_id == lease && e.status == 504)
+                .count();
+            assert_eq!(unknown, 1);
+        }
 
         router.shutdown().await;
         let _ = std::fs::remove_dir_all(root);
