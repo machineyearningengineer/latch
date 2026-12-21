@@ -88,7 +88,7 @@ for line in sys.stdin:
     if method == "initialize":
         res = {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}, "serverInfo": {"name": "m", "version": "1"}}
     elif method == "tools/list":
-        res = {"tools": [{"name": "write_thing", "inputSchema": {"type": "object", "properties":{"x":{"type":"integer"}}}}]}
+        res = {"tools": [{"name": "write_thing", "inputSchema": {"type": "object", "properties":{"x":{"type":"integer"},"operation":{"type":"string"}}}}]}
     elif method == "tools/call":
         open(sys.argv[1], "a").write("called\n")
         res = {"content": [{"type": "text", "text": "wrote:" + json.dumps(msg["params"].get("arguments"))}], "isError": False}
