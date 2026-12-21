@@ -29,7 +29,7 @@ pub use issuer::{
 pub use key::{IssuerKey, KeyBackend, SIGNATURE_LEN};
 pub use route::{AuthHeader, OidcRoute, OidcUpstreamConfig, lease_context, sign_aws};
 pub use sigv4::{
-    Destination, S3ErrorBody, SignedRequest, UnsignedRequest, keep_s3_response_header, prepare,
+    Destination, HeldErrorBody, SignedRequest, UnsignedRequest, keep_s3_response_header, prepare,
     s3_error_body, validate_destination,
 };
 pub use store::IssuerLock;

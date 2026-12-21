@@ -478,7 +478,7 @@ async fn dispatch_authorized_http<'frame>(
         Ok(oidc::OidcAuth::Signed(s)) => (Some(s), None),
         Err((status, e)) => return error_response(status, &e),
     };
-    let is_signed = signed.is_some();
+    let (is_signed, is_bearer) = (signed.is_some(), oidc_header.is_some());
     let base_trimmed = base_url_str.trim_end_matches('/');
     let mut full_url = format!("{base_trimmed}{}", path.as_str());
     if let Some(q) = raw_query {
@@ -569,9 +569,9 @@ async fn dispatch_authorized_http<'frame>(
     };
 
     let status = upstream_resp.status();
-    // S3 error bodies can echo the canonical request, session token included.
+    // OIDC error bodies can echo the credential sent; hold them back.
     let head = method.as_str() == "HEAD";
-    let mut held = crate::oidc::S3ErrorBody::for_reply(head, status).filter(|_| is_signed);
+    let mut held = crate::oidc::HeldErrorBody::for_reply(is_signed, is_bearer, head, status);
     let content_type = upstream_resp
         .headers()
         .get(CONTENT_TYPE)
@@ -583,7 +583,8 @@ async fn dispatch_authorized_http<'frame>(
     for (k, v) in upstream_resp.headers() {
         // A fixed length lets a client observe EOF and retry before settlement.
         // Let the downstream transport signal EOF when the sender drops instead.
-        if ((reservation.is_some() || held.is_some()) && *k == http::header::CONTENT_LENGTH)
+        if (reservation.is_some() && *k == http::header::CONTENT_LENGTH)
+            || held.as_ref().is_some_and(|h| h.drops(k))
             || *k == SET_COOKIE
             || *k == WWW_AUTHENTICATE
             || *k == AUTHORIZATION
@@ -595,6 +596,9 @@ async fn dispatch_authorized_http<'frame>(
             continue;
         }
         resp_builder = resp_builder.header(k, v);
+    }
+    if let Some(h) = &held {
+        resp_builder = resp_builder.header(CONTENT_TYPE, h.content_type());
     }
 
     let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(16);

@@ -410,24 +410,7 @@ impl UserConfig {
                 ));
             }
         }
-        for (key, oidc) in &cfg.oidc_exchange {
-            let route = cfg.routes.get(key).ok_or_else(|| {
-                ConfigError::InvalidOidc(format!("route '{key}' is not configured"))
-            })?;
-            if route.parsed_kind() != Some(RouteKind::Http) {
-                return Err(ConfigError::InvalidOidc(format!(
-                    "route '{key}' must be an http route; OIDC replaces its credential"
-                )));
-            }
-            crate::oidc::OidcRoute {
-                key,
-                url: route.url.as_deref().unwrap_or_default(),
-                allow_loopback: route.allows_loopback(),
-                cfg: oidc,
-            }
-            .validate()
-            .map_err(ConfigError::InvalidOidc)?;
-        }
+        cfg.validate_oidc()?;
         for (pat, scope) in &cfg.scopes {
             scope
                 .validate()
@@ -441,8 +424,40 @@ impl UserConfig {
         Ok(cfg)
     }
 
+    /// Each `[oidc_exchange.<route>]` names a configured http route and passes
+    /// [`crate::oidc::OidcRoute::validate`]. A laptop signs its own tokens, so
+    /// only the `grant` form is accepted here.
+    fn validate_oidc(&self) -> Result<(), ConfigError> {
+        for (key, oidc) in &self.oidc_exchange {
+            let route = self.routes.get(key).ok_or_else(|| {
+                ConfigError::InvalidOidc(format!("route '{key}' is not configured"))
+            })?;
+            if route.parsed_kind() != Some(RouteKind::Http) {
+                return Err(ConfigError::InvalidOidc(format!(
+                    "route '{key}' must be an http route; OIDC replaces its credential"
+                )));
+            }
+            if oidc.subject_token_env.is_some() {
+                return Err(ConfigError::InvalidOidc(format!(
+                    "route '{key}': set grant; latch signs the token here"
+                )));
+            }
+            crate::oidc::OidcRoute {
+                key,
+                url: route.url.as_deref().unwrap_or_default(),
+                allow_loopback: route.allows_loopback(),
+                cfg: oidc,
+            }
+            .validate()
+            .map_err(ConfigError::InvalidOidc)?;
+        }
+        Ok(())
+    }
+
     /// Writes `config.toml` atomically with `0600` permissions on Unix.
+    /// Refuses a config whose OIDC settings would not load.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
+        self.validate_oidc()?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -601,15 +616,42 @@ mod tests {
                 .contains_key("s3")
         );
 
-        // The older GCP form, a workload token from the environment, loads too.
-        std::fs::write(
-            &path,
-            "[routes.gcs]\nkind = \"http\"\nurl = \"https://storage.googleapis.com\"\n\
-             [oidc_exchange.gcs]\nprovider = \"gcp\"\naudience = \"//iam.googleapis.com/x\"\n\
-             subject_token_env = \"GCP_OIDC_TOKEN\"\n",
-        )
-        .unwrap();
-        UserConfig::load(&path).unwrap();
+        // A GCP route takes a grant and a Google API host. The older form, a
+        // workload token from the environment, is the Hub's only: the
+        // laptop daemon clears its environment.
+        let gcs = |url: &str, cred: &str| {
+            std::fs::write(
+                &path,
+                format!(
+                    "[routes.gcs]\nkind = \"http\"\nurl = \"{url}\"\n\
+                     [oidc_exchange.gcs]\nprovider = \"gcp\"\naudience = \"//iam.googleapis.com/x\"\n{cred}\n"
+                ),
+            )
+            .unwrap();
+            UserConfig::load(&path)
+        };
+        let grant = "grant = \"gcs-reports\"";
+        gcs("https://storage.googleapis.com", grant).unwrap();
+        for (url, cred) in [
+            (
+                "https://storage.googleapis.com",
+                "subject_token_env = \"GCP_OIDC_TOKEN\"",
+            ),
+            ("https://evil.example", grant),
+            ("https://storage.googleapis.com.evil.example", grant),
+            ("http://storage.googleapis.com", grant),
+            ("https://storage.googleapis.com:8443", grant),
+            ("https://u@storage.googleapis.com", grant),
+        ] {
+            let err = gcs(url, cred).unwrap_err();
+            assert!(matches!(err, ConfigError::InvalidOidc(_)), "{url}: {err}");
+        }
+
+        // A save that would break the pairing is refused: a writer that
+        // swaps the route's url keeps the exchange only if it still loads.
+        let mut cfg = load(s3).unwrap();
+        cfg.routes.get_mut("s3").unwrap().url = Some("https://evil.example".to_owned());
+        assert!(matches!(cfg.save(&path), Err(ConfigError::InvalidOidc(_))));
 
         for bad in [
             "",

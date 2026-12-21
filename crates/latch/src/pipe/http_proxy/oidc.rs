@@ -77,11 +77,21 @@ pub(super) async fn oidc_auth(
     lineage.dedup();
     let context = crate::oidc::lease_context(&lease.verified, &lineage, lease.lease_id);
     let revoke_rx = lease.revoke_rx.clone();
-    let revoked = move || *revoke_rx.borrow();
+    let db = state.paths.db_file.clone();
+    let ids = lineage.clone();
+    let revoked = move || *revoke_rx.borrow() || revoked_in_store(&db, &ids);
+    if revoked() {
+        return Err((StatusCode::FORBIDDEN, "lease revoked".to_owned()));
+    }
     let credentials = oidc
         .credentials(&state.oidc, &state.master_key, &context, &revoked)
         .await
         .map_err(bad_gateway)?;
+    // An exchange can be slow: the lease may have lapsed meanwhile.
+    let now = u64::try_from(crate::custody::oauth::now_unix_ms()).unwrap_or(u64::MAX);
+    if lease.verified.expires_at_ms() <= now {
+        return Err((StatusCode::FORBIDDEN, "lease expired".to_owned()));
+    }
     match unsigned {
         Some(unsigned) => {
             crate::oidc::sign_aws(unsigned, &credentials, req.body).map(OidcAuth::Signed)
@@ -91,4 +101,17 @@ pub(super) async fn oidc_auth(
             .map(OidcAuth::Header)
             .map_err(bad_gateway),
     }
+}
+
+/// Whether any of `ids` is revoked in the store. `latch revoke` records it
+/// there when no daemon runs, and a `latch run` without one serves its own
+/// proxy that never hears the signal. A store error counts as revoked.
+fn revoked_in_store(db: &std::path::Path, ids: &[[u8; 16]]) -> bool {
+    let Ok(store) = Store::open(db) else {
+        return true;
+    };
+    ids.iter().any(|id| match store.get_lease(*id) {
+        Ok(row) => row.is_some_and(|r| r.revoked_at_ms.is_some()),
+        Err(_) => true,
+    })
 }

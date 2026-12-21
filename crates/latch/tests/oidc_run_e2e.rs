@@ -22,7 +22,7 @@ use latch_kernel::brand;
 /// `latch run` clears the child's env, so `DIR` is written in.
 const AGENT: &str = r#"
 DIR='@DIR@'
-get() { curl -s -o "$DIR/$2.body" -w '%{http_code}' "$S3_BASE_URL/$1" > "$DIR/$2.code"; }
+get() { curl -q -s --max-time 10 -o "$DIR/$2.body" -w '%{http_code}' "$S3_BASE_URL/$1" > "$DIR/$2.code"; }
 get reports/q1.csv first
 get reports/missing missing
 touch "$DIR/ready"
@@ -53,6 +53,7 @@ impl Env {
         cmd.env(format!("{app}_HOME"), self.tmp.join("s"))
             .env(format!("{app}_MASTER_KEY_FILE"), self.tmp.join("k"))
             .env_remove(brand::LEASE_ENV)
+            .env("HOME", &self.tmp)
             .env("DIR", &self.tmp);
         for var in AWS_ENV {
             cmd.env_remove(var);
@@ -135,6 +136,30 @@ fn issuer(env: &Env) {
 
 #[test]
 fn an_agent_reads_s3_with_no_key_stored_and_revoke_stops_it() {
+    run_agent(true);
+}
+
+/// With no daemon, `latch run` serves its own proxy and `latch revoke`
+/// records the lease in the store alone; that still stops the agent.
+#[test]
+fn revoke_stops_an_agent_whose_run_has_no_daemon() {
+    run_agent(false);
+}
+
+/// The one lease `latch run` minted, as `latch revoke` takes it.
+fn only_lease(env: &Env) -> String {
+    let db = rusqlite::Connection::open(env.tmp.join("s").join("state.db")).unwrap();
+    let id: Vec<u8> = db
+        .query_row(
+            "SELECT id FROM leases WHERE revoked_at_ms IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    uuid::Uuid::from_slice(&id).unwrap().to_string()
+}
+
+fn run_agent(daemon: bool) {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -170,7 +195,9 @@ fn an_agent_reads_s3_with_no_key_stored_and_revoke_stops_it() {
         ),
     )
     .unwrap();
-    assert_ok(&env.latch(&["up"]), "up");
+    if daemon {
+        assert_ok(&env.latch(&["up"]), "up");
+    }
 
     let script = AGENT.replace("@DIR@", &env.tmp.to_string_lossy());
     let mut agent = Agent(
@@ -203,7 +230,12 @@ fn an_agent_reads_s3_with_no_key_stored_and_revoke_stops_it() {
     );
     assert_eq!(sts.calls(), 1, "the same lease reuses its session");
 
-    assert_ok(&env.latch(&["revoke", "s3"]), "revoke");
+    let target = if daemon {
+        "s3".to_owned()
+    } else {
+        only_lease(&env)
+    };
+    assert_ok(&env.latch(&["revoke", &target]), "revoke");
     std::fs::write(env.tmp.join("go"), b"").unwrap();
     assert!(agent.0.wait().unwrap().code().is_some());
     let after = env.read("after.code");

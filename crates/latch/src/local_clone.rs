@@ -108,6 +108,7 @@ pub(crate) fn prepare_local_bundle(
     let filter: BTreeSet<&str> = opts.route_filter.iter().map(String::as_str).collect();
     if !filter.is_empty() {
         cfg.routes.retain(|k, _| filter.contains(k.as_str()));
+        cfg.oidc_exchange.retain(|k, _| cfg.routes.contains_key(k));
         if cfg.routes.is_empty() {
             return Err("no matching local routes to export".to_owned());
         }
@@ -233,6 +234,11 @@ pub fn apply_local_bundle(
         let mut current = UserConfig::load(&paths.config_file).map_err(|e| e.to_string())?;
         for (k, v) in &incoming_cfg.routes {
             current.routes.insert(k.clone(), v.clone());
+            // A replaced route keeps only the incoming OIDC exchange, if any.
+            match incoming_cfg.oidc_exchange.get(k) {
+                Some(oidc) => current.oidc_exchange.insert(k.clone(), oidc.clone()),
+                None => current.oidc_exchange.remove(k),
+            };
         }
         for (k, v) in &incoming_cfg.scopes {
             current.scopes.insert(k.clone(), v.clone());

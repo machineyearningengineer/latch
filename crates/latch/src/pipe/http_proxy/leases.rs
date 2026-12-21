@@ -259,7 +259,6 @@ impl HttpProxyState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&lease_id);
-        self.oidc.purge(&[lease_id]);
         let mut revoked = false;
         if let Some(tok) = token
             && let Some(active) = self
@@ -271,6 +270,8 @@ impl HttpProxyState {
             let _ = active.revoke_tx.send(true);
             revoked = true;
         }
+        // After the signal, so an exchange in flight sees it and caches nothing.
+        self.oidc.purge(&[lease_id]);
         if let Ok(store) = Store::open(&self.paths.db_file)
             && let Ok(n) = store.revoke_lease_by_root(lease_id, now_unix_ms())
             && n > 0

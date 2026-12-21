@@ -58,7 +58,9 @@ pub struct OidcRoute<'a> {
 }
 
 impl OidcRoute<'_> {
-    /// Checks the settings, and for AWS the destination, at config load.
+    /// Checks the settings and, except on the older GCP form, the
+    /// destination. Run at config load and again before each exchange, so a
+    /// route url changed later never receives the credential.
     pub fn validate(&self) -> Result<(), String> {
         let route = self.key;
         let cfg = self.cfg;
@@ -95,11 +97,16 @@ impl OidcRoute<'_> {
             self.allow_loopback,
         )
         .map_err(|e| format!("route '{route}': {e}"))?;
-        if provider == Provider::Aws {
-            validate_destination(self.url, cfg.region.as_deref(), self.allow_loopback)
-                .map_err(|e| format!("route '{route}': {e}"))?;
+        match provider {
+            Provider::Aws => {
+                validate_destination(self.url, cfg.region.as_deref(), self.allow_loopback)
+            }
+            Provider::Gcp if cfg.grant.is_some() => {
+                validate_gcp_destination(self.url, self.allow_loopback)
+            }
+            Provider::Gcp => Ok(()),
         }
-        Ok(())
+        .map_err(|e| format!("route '{route}': {e}"))
     }
 
     /// Whether requests on this route are signed rather than given a header.
@@ -148,6 +155,7 @@ impl OidcRoute<'_> {
         lease: &LeaseContext,
         revoked: &(dyn Fn() -> bool + Sync),
     ) -> Result<Arc<Credentials>, String> {
+        self.validate()?;
         let cfg = self.cfg;
         let subject = match (cfg.grant.as_deref(), cfg.subject_token_env.as_deref()) {
             (Some(grant), None) => Subject::Grant(grant),
@@ -215,6 +223,39 @@ impl OidcRoute<'_> {
         value.set_sensitive(true);
         Ok((name, value))
     }
+}
+
+/// Destination limits for a GCP route that latch signs for: a Google API
+/// host over HTTPS on the default port, or a loopback mock on an
+/// `allow_loopback` route. The bearer token goes nowhere else.
+fn validate_gcp_destination(url: &str, allow_loopback: bool) -> Result<(), String> {
+    let u = url::Url::parse(url).map_err(|e| format!("route url: {e}"))?;
+    if !u.username().is_empty()
+        || u.password().is_some()
+        || u.query().is_some()
+        || u.fragment().is_some()
+    {
+        return Err("route url must be a plain origin and path".to_owned());
+    }
+    let loopback = match u.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    };
+    if allow_loopback && loopback && matches!(u.scheme(), "https" | "http") {
+        return Ok(());
+    }
+    let google = u.host_str().and_then(|h| h.strip_suffix(".googleapis.com"));
+    let google = google.is_some_and(|name| {
+        !name.is_empty()
+            && name
+                .split('.')
+                .all(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+    });
+    if u.scheme() != "https" || u.port().is_some() || !google {
+        return Err("gcp route url must be https://<service>.googleapis.com".to_owned());
+    }
+    Ok(())
 }
 
 /// Signs a prepared AWS request with `credentials` over `body`, the exact
