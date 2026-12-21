@@ -14,7 +14,7 @@ pub struct TaskRow {
     pub acp_session: Option<String>,
     pub lease_expires_at_ms: i64,
     pub status: String,
-    /// Result JSON when `completed`, JSON-RPC error JSON when `failed`.
+    /// Selection digest while working, result JSON when `completed`, JSON-RPC error JSON when `failed`.
     pub outcome: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
@@ -53,6 +53,7 @@ impl Store {
                 task.lease_expires_at_ms,
                 task.created_at_ms,
                 task.agent_pid,
+                task.outcome,
             ],
         )?;
         Ok(())

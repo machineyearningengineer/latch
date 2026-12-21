@@ -49,9 +49,32 @@ impl McpRouter {
                             tool_id.wire_name()
                         ));
                     }
+                    let mut entry = self
+                        .router
+                        .list_tools(tool_id.route().as_str())
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .into_iter()
+                        .find(|t| t.wire_name == wire_tool)
+                        .ok_or("tool not enabled")?;
+                    if !crate::mcp_serve::catalog::normalize(&mut entry)
+                        || !crate::mcp_serve::catalog::valid(&entry.input_schema, &arguments)
+                    {
+                        return Err("invalid tool arguments".into());
+                    }
+                    let selection = crate::mcp_serve::catalog::fingerprint(
+                        &entry.input_schema,
+                        &entry.annotations,
+                    );
                     let res = self
                         .router
-                        .call_tool(tool_id.route().as_str(), tool_id.tool().as_str(), arguments)
+                        .call_with_context(
+                            tool_id.route().as_str(),
+                            tool_id.tool().as_str(),
+                            arguments,
+                            None,
+                            Some(&selection),
+                        )
                         .await
                         .map_err(|e| e.to_string())?;
                     serde_json::to_value(res).map_err(|e| e.to_string())
@@ -75,6 +98,7 @@ impl McpRouter {
                     if !self.blocked_tools.is_empty() {
                         tools.retain(|t| !self.is_blocked(&t.wire_name, &t.tool));
                     }
+                    tools.retain_mut(crate::mcp_serve::catalog::normalize);
                     serde_json::to_value(tools).map_err(|e| e.to_string())
                 })
             }

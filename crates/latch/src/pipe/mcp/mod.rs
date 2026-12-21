@@ -22,7 +22,9 @@ use latch_kernel::{
     ToolName, Verdict,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 use thiserror::Error;
 use tokio::sync::RwLock;
 
@@ -88,6 +90,8 @@ pub struct NamespacedTool {
     pub wire_name: String,
     pub description: Option<String>,
     pub input_schema: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<protocol::McpToolAnnotationsWire>,
 }
 
 type CatalogSlot = Arc<tokio::sync::Mutex<Option<(Instant, Arc<Vec<McpToolDef>>)>>>;
@@ -308,7 +312,10 @@ impl McpRouter {
                 tool: tool_name.clone(),
                 annotations: t.kernel_annotations(),
             };
-            if policy.evaluate(&target, &ctx).verdict == Verdict::Hide {
+            if matches!(
+                policy.evaluate(&target, &ctx).verdict,
+                Verdict::Hide | Verdict::Deny
+            ) {
                 continue;
             }
             let wire_name = ToolId::new(route_key.clone(), tool_name).wire_name();
@@ -318,6 +325,7 @@ impl McpRouter {
                 wire_name,
                 description: t.description.clone(),
                 input_schema: t.input_schema.clone(),
+                annotations: t.annotations.clone(),
             });
         }
         Ok(visible)
@@ -373,7 +381,8 @@ impl McpRouter {
         tool: &str,
         arguments: Value,
     ) -> Result<McpCallResult, McpError> {
-        self.call_with_context(route, tool, arguments, None).await
+        self.call_with_context(route, tool, arguments, None, None)
+            .await
     }
 
     async fn dispatch_authorized<'frame>(
@@ -450,56 +459,10 @@ impl McpRouter {
         self.stdio_pool.shutdown_all().await;
     }
 
-    /// Builds the 2-tool `--compact` MCP schema (`search` + `call`) for `latch mcp serve --compact`.
+    /// All compact definitions before session narrowing.
     #[must_use]
     pub fn compact_tool_schemas() -> Vec<McpToolDef> {
-        vec![
-            McpToolDef {
-                name: "search".to_owned(),
-                description: Some("Find available tools by keyword or route name.".to_owned()),
-                input_schema: json!({
-                    "type": "object",
-                    "properties": {
-                        "query": { "type": "string", "description": "Keyword to match tool names or descriptions" },
-                        "route": { "type": "string", "description": "Optional route filter" }
-                    }
-                }),
-                annotations: Some(protocol::McpToolAnnotationsWire {
-                    read_only_hint: Some(true),
-                    destructive_hint: Some(false),
-                }),
-            },
-            McpToolDef {
-                name: "call".to_owned(),
-                description: Some(
-                    "Invoke a tool by its namespaced '<route>__<tool>' name.".to_owned(),
-                ),
-                input_schema: json!({
-                    "type": "object",
-                    "required": ["tool"],
-                    "properties": {
-                        "tool": { "type": "string", "description": "Namespaced tool ID '<route>__<tool>'" },
-                        "arguments": { "type": "object", "description": "JSON arguments for the tool" }
-                    }
-                }),
-                annotations: None,
-            },
-            McpToolDef {
-                name: "eval".to_owned(),
-                description: Some(format!(
-                    "Run a bounded sandboxed Luau script chaining {}.call('<route>__<tool>', args) calls. Use latch.parallel({{{{tool='route__tool', arguments={{}}}}}}, {{concurrency=4}}) or latch.map(items, fn, options). Ordered, nil becomes json.null. Stops on error, dispatched calls may have run. Max 8 parallel, 32 calls including search, 1 MiB results, 4 MB RAM, 100k ops.",
-                    latch_kernel::brand::APP_NAME
-                )),
-                input_schema: json!({
-                    "type": "object",
-                    "required": ["script"],
-                    "properties": {
-                        "script": { "type": "string", "description": "Sandboxed Luau script returning a JSON-serializable value" }
-                    }
-                }),
-                annotations: None,
-            },
-        ]
+        crate::mcp_serve::catalog::compact_definitions()
     }
 
     async fn route_snapshot(&self, route: &str) -> Result<(RouteConfig, CatalogSlot), McpError> {
