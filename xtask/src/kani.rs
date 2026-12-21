@@ -6,7 +6,9 @@
 //!   harness in `spec/kani/src` except those in [`KNOWN_FAILING`];
 //! - `kani --law N`: the same, for law `N`'s harnesses only (CI runs one law
 //!   per job);
-//! - `kani --harness NAME`: prove one harness, known-failing or not.
+//! - `kani --harness NAME`: prove one harness, known-failing or not;
+//! - `kani --kernel`: prove the harnesses inside `latch-kernel` itself
+//!   (`policy.rs`, verdict combination).
 //!
 //! A missing or different Kani fails the task; it never skips.
 
@@ -70,8 +72,12 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
             check_version(root)?;
             prove(root, &[name])
         }
+        ["--kernel"] => {
+            check_version(root)?;
+            run_cmd(root, "cargo", &["kani", "-p", "latch-kernel"])
+        }
         _ => Err(
-            "expected: kani | kani setup | kani version | kani --law N | kani --harness NAME"
+            "expected: kani | kani setup | kani version | kani --law N | kani --harness NAME | kani --kernel"
                 .to_owned(),
         ),
     }

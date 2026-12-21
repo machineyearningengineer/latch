@@ -1,6 +1,7 @@
 name: Assurance
 
-# Kani proofs of the kernel laws (spec/kani). Runs when the kernel, the
+# Kani proofs of the kernel laws (spec/kani) and of latch-kernel's own
+# harnesses; this replaces the unpinned Kani job that nightly.yml ran. Runs when the kernel, the
 # harnesses or the tooling that runs them change.
 on:
   push:
@@ -12,6 +13,7 @@ on:
       - Cargo.toml
       - Cargo.lock
       - .github/workflows/assurance.yml
+  workflow_dispatch:
   pull_request:
     paths:
       - crates/latch-kernel/**
@@ -30,13 +32,13 @@ env:
 
 jobs:
   kani:
-    name: kani (law ${{ matrix.law }})
+    name: kani (${{ matrix.law }})
     runs-on: ubuntu-latest
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        law: [1, 2, 3, 4, 5, 6, 7, 8]
+        law: [kernel, 1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@v4
 
@@ -62,8 +64,13 @@ jobs:
         if: steps.kani-cache.outputs.cache-hit != 'true'
         run: cargo xtask kani setup
 
-      - name: Prove law ${{ matrix.law }}
-        run: cargo xtask kani --law ${{ matrix.law }}
+      - name: Prove ${{ matrix.law }}
+        run: |
+          if [ "${{ matrix.law }}" = kernel ]; then
+            cargo xtask kani --kernel
+          else
+            cargo xtask kani --law ${{ matrix.law }}
+          fi
 
   kani-all:
     name: kani
