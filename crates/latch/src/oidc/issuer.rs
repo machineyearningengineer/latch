@@ -7,6 +7,7 @@
 //! has signed with this machine's custody. The old key stays published until
 //! every token it signed has expired, plus clock skew.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -79,6 +80,22 @@ pub struct Issuer {
     issuer: String,
     instance: String,
     keys: Vec<KeyEntry>,
+    /// Every grant name that has ever been in a `sub`. Entries are never
+    /// removed: a name stays tied to its first role, and once retired it
+    /// signs nothing again.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    grants: BTreeMap<String, GrantRecord>,
+}
+
+/// What a grant name is reserved for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantRecord {
+    /// `aws:<role ARN>` or `gcp:<audience>`; empty if retired before use.
+    pub binding: String,
+    pub since: u64,
+    /// When the grant was retired (unix seconds); a tombstone from then on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired: Option<u64>,
 }
 
 impl Issuer {
@@ -97,6 +114,7 @@ impl Issuer {
                 created: now,
                 published: None,
             }],
+            grants: BTreeMap::new(),
         })
     }
 
@@ -145,6 +163,60 @@ impl Issuer {
             brand::APP_NAME,
             self.instance
         ))
+    }
+
+    /// Whether `grant` may sign for `binding` (`aws:<role>` or
+    /// `gcp:<audience>`). `Ok(true)` means it is unused and must be recorded
+    /// with [`Self::bind_grant`] under the issuer lock before signing.
+    pub fn check_grant(&self, grant: &str, binding: &str) -> Result<bool, OidcError> {
+        validate_name(grant)?;
+        match self.grants.get(grant) {
+            None => Ok(true),
+            Some(r) if r.retired.is_some() => Err(OidcError::Invalid(format!(
+                "grant '{grant}' was retired; its name stays reserved, choose another"
+            ))),
+            Some(r) if r.binding == binding => Ok(false),
+            Some(r) => Err(OidcError::Invalid(format!(
+                "grant '{grant}' is reserved for {}; choose another name",
+                r.binding
+            ))),
+        }
+    }
+
+    /// Ties an unused grant name to `binding` for good.
+    pub fn bind_grant(&mut self, grant: &str, binding: &str, now: u64) -> Result<(), OidcError> {
+        if self.check_grant(grant, binding)? {
+            self.grants.insert(
+                grant.to_owned(),
+                GrantRecord {
+                    binding: binding.to_owned(),
+                    since: now,
+                    retired: None,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Retires a grant name: no token is signed for it again, and it can
+    /// never be bound to anything else. An unused name is reserved too.
+    pub fn retire_grant(&mut self, grant: &str, now: u64) -> Result<(), OidcError> {
+        validate_name(grant)?;
+        let record = self
+            .grants
+            .entry(grant.to_owned())
+            .or_insert_with(|| GrantRecord {
+                binding: String::new(),
+                since: now,
+                retired: None,
+            });
+        record.retired.get_or_insert(now);
+        Ok(())
+    }
+
+    /// Every grant name this issuer has used or retired.
+    pub fn grants(&self) -> impl Iterator<Item = (&str, &GrantRecord)> {
+        self.grants.iter().map(|(k, v)| (k.as_str(), v))
     }
 
     /// Keys with their rotation state, signing key first.

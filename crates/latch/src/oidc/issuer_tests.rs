@@ -336,6 +336,39 @@ fn debug_output_never_shows_key_material() {
     assert!(!shown.contains("material"));
 }
 
+#[test]
+fn grant_names_are_tombstoned_and_survive_a_reload() {
+    let master = MasterKey::generate().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut issuer = active(&master);
+    let role = "aws:arn:aws:iam::123456789012:role/r";
+    assert!(issuer.check_grant("s3-reports", role).unwrap());
+    issuer.bind_grant("s3-reports", role, T0).unwrap();
+    assert!(!issuer.check_grant("s3-reports", role).unwrap());
+    assert!(issuer.check_grant("s3-reports", "aws:other").is_err());
+    // Retiring an unused name reserves it as well.
+    issuer.retire_grant("never-used", T0).unwrap();
+    issuer.retire_grant("s3-reports", T0 + 5).unwrap();
+    Issuer::lock(dir.path()).unwrap().save(&issuer).unwrap();
+
+    let loaded = Issuer::load(dir.path()).unwrap().unwrap();
+    for (grant, binding) in [("s3-reports", role), ("never-used", "")] {
+        let err = loaded.check_grant(grant, binding).unwrap_err().to_string();
+        assert!(err.contains("was retired"), "{err}");
+    }
+    let mut again = loaded.clone();
+    assert!(again.bind_grant("never-used", "aws:x", T0).is_err());
+    assert!(again.check_grant("bad:name", role).is_err());
+
+    // State written before grants were recorded still loads.
+    let path = dir.path().join("oidc").join("issuer.json");
+    let mut raw: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    raw.as_object_mut().unwrap().remove("grants");
+    fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+    let old = Issuer::load(dir.path()).unwrap().unwrap();
+    assert_eq!(old.grants().count(), 0);
+}
+
 /// Needs a Mac with a Secure Enclave and the Xcode Command Line Tools.
 /// Run with `cargo test -p latch-cli enclave_issuer_key -- --ignored`.
 #[test]

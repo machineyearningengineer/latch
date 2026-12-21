@@ -148,6 +148,7 @@ fn run_optional_external_checks(root: &Path) -> Result<(), String> {
                 "scripts/wasm/build.sh",
                 "scripts/bump-version.sh",
                 "scripts/render-homebrew-formula.sh",
+                "scripts/live/oidc-aws.sh",
             ],
         )?;
     }

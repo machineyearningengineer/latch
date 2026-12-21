@@ -1,6 +1,8 @@
 //! `latch oidc`: set up and rotate this machine's OIDC issuer.
 //!
-//! There is deliberately no command that prints or exports a token.
+//! There is deliberately no command that prints or exports a token, and
+//! none that changes IAM: `trust` and `revoke-role-sessions` print policy
+//! documents for a person to apply.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -14,7 +16,10 @@ use crate::config::StatePaths;
 use crate::custody::CustodyError;
 use crate::custody::crypto::{MasterKey, load_hub_master_key, load_or_create_master_key};
 use crate::custody::http::{build_safe_client, validate_outbound_url};
-use crate::oidc::{Issuer, IssuerKey, KeyBackend, KeyState, OidcError, validate_issuer_url};
+use crate::oidc::{
+    Issuer, IssuerKey, KeyBackend, KeyState, OidcError, REVOKE_POLICY_NAME, RoleArn,
+    aws_revoke_sessions_policy, aws_trust_policy, validate_issuer_url,
+};
 use crate::process::ensure_not_inside_lease;
 
 type CliResult = Result<(), Box<dyn std::error::Error>>;
@@ -28,12 +33,18 @@ pub(super) async fn cmd_oidc(args: &[String]) -> ExitCode {
         Some("publish") => publish(args),
         Some("rotate") => rotate(args).await,
         Some("status") => status(args),
+        Some("trust") => trust(args),
+        Some("retire-grant") => retire_grant(args),
+        Some("revoke-role-sessions") => revoke_role_sessions(args),
         _ => {
             eprintln!(
                 "usage: {app} oidc init --issuer <https-url> [--id <name>] [--key auto|enclave|software]\n       \
                  {app} oidc publish --out <dir>\n       \
                  {app} oidc rotate --prepare [--key auto|enclave|software] | --activate\n       \
-                 {app} oidc status\n\
+                 {app} oidc status\n       \
+                 {app} oidc trust aws --role <arn> --grant <name> [--audience <aud>]\n       \
+                 {app} oidc retire-grant --grant <name>\n       \
+                 {app} oidc revoke-role-sessions --role <arn>\n\
                  Each takes --hub [--state-dir <dir>] [--master-key-file <path>] to act on a Hub's issuer.",
                 app = brand::APP_NAME
             );
@@ -190,6 +201,79 @@ fn print_status(issuer: &Issuer) {
         };
         println!("key      {}  {state}  {}", key.kid(), key.backend());
     }
+    for (name, record) in issuer.grants() {
+        match record.retired {
+            Some(_) => println!("grant    {name}  retired"),
+            None => println!("grant    {name}  {}", record.binding),
+        }
+    }
+}
+
+/// Prints the IAM trust policy for one grant. Never calls IAM.
+fn trust(args: &[String]) -> CliResult {
+    if args.get(1).map(String::as_str) != Some("aws") {
+        return Err("usage: oidc trust aws --role <arn> --grant <name> [--audience <aud>]".into());
+    }
+    let raw_role = flag_value(args, "--role").ok_or("provide --role <arn>")?;
+    let role = RoleArn::parse(&raw_role)?;
+    let grant = flag_value(args, "--grant").ok_or("provide --grant <name>")?;
+    let audience = flag_value(args, "--audience").unwrap_or_else(|| "sts.amazonaws.com".to_owned());
+    let target = Target::resolve(args)?;
+    let issuer = loaded(Issuer::load(&target.state_dir)?)?;
+    issuer.check_grant(&grant, &format!("aws:{raw_role}"))?;
+    let policy = aws_trust_policy(issuer.issuer(), &role, &audience, &issuer.subject(&grant)?);
+    println!("{}", serde_json::to_string_pretty(&policy)?);
+    eprintln!(
+        "latch changes no IAM. Once: aws iam create-open-id-connect-provider --url {} --client-id-list {audience}",
+        issuer.issuer()
+    );
+    eprintln!(
+        "then: aws iam create-role --role-name {} --assume-role-policy-document file://trust.json",
+        role.name
+    );
+    Ok(())
+}
+
+/// Retires a grant name for good.
+fn retire_grant(args: &[String]) -> CliResult {
+    let grant = flag_value(args, "--grant").ok_or("provide --grant <name>")?;
+    let target = Target::resolve(args)?;
+    let lock = Issuer::lock(&target.state_dir)?;
+    let mut issuer = loaded(lock.load()?)?;
+    issuer.retire_grant(&grant, now())?;
+    lock.save(&issuer)?;
+    println!("retired grant {grant}; the name stays reserved");
+    Ok(())
+}
+
+/// The emergency stop AWS offers for a role. It is not latch's revoke: it
+/// ends every older session of the role, latch's or not, so it says so and
+/// asks first, then prints the policy for the person to attach.
+fn revoke_role_sessions(args: &[String]) -> CliResult {
+    let raw_role = flag_value(args, "--role").ok_or("provide --role <arn>")?;
+    let role = RoleArn::parse(&raw_role)?;
+    ensure_not_inside_lease()?;
+    eprintln!(
+        "This denies every session of role {} issued before now: every machine, tool and person using it, not only latch.",
+        role.name
+    );
+    eprintln!(
+        "To stop one agent, use `{} revoke` instead. latch changes no IAM; it prints the policy for you to attach.",
+        brand::APP_NAME
+    );
+    eprint!("Type the role name to continue: ");
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    if answer.trim() != role.name {
+        return Err("aborted".into());
+    }
+    let policy = aws_revoke_sessions_policy(now());
+    println!("{}", serde_json::to_string_pretty(&policy)?);
+    eprintln!(
+        "then: aws iam put-role-policy --role-name {} --policy-name {REVOKE_POLICY_NAME} --policy-document file://revoke.json",
+        role.name
+    );
+    Ok(())
 }
 
 fn new_key(args: &[String], master: &MasterKey) -> Result<IssuerKey, OidcError> {
