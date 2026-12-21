@@ -106,6 +106,16 @@ impl Store {
         Ok(n > 0)
     }
 
+    /// True once an approval for `lease` was spent, so its call may have been sent.
+    pub(crate) fn lease_has_consumed_gate(&self, lease: [u8; 16]) -> Result<bool, StoreError> {
+        let n: i64 = self.conn.query_row(
+            queries::COUNT_CONSUMED_LEASE_GATES,
+            params![lease.as_slice()],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
     /// Cancels a working task whose gate is still pending, and ends that gate, in one
     /// transaction. Returns false once the operator has decided: the decision stands.
     pub(crate) fn cancel_task(&self, id: [u8; 16], now_ms: i64) -> Result<bool, StoreError> {

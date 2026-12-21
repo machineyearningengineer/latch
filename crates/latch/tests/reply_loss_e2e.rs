@@ -196,6 +196,10 @@ enum OnCall {
     WrongId,
     /// Answer this call with `result: null`.
     NullResult,
+    /// Answer this call with this result.
+    Result(&'static str),
+    /// Answer with this status and raw body, whatever the request.
+    Raw(&'static str, &'static str),
 }
 
 /// An MCP HTTP server that pins a session on `initialize` and counts each `tools/call`.
@@ -258,6 +262,15 @@ async fn spawn_http(on_call: OnCall, calls: Arc<AtomicUsize>) -> SocketAddr {
                                 let body =
                                     json!({"jsonrpc": "2.0", "id": id, "result": null}).to_string();
                                 respond(&mut stream, "200 OK", "", &body).await;
+                            }
+                            OnCall::Result(raw) => {
+                                let result: Value = serde_json::from_str(raw).unwrap();
+                                let body = json!({"jsonrpc": "2.0", "id": id, "result": result})
+                                    .to_string();
+                                respond(&mut stream, "200 OK", "", &body).await;
+                            }
+                            OnCall::Raw(status, body) => {
+                                respond(&mut stream, status, "", body).await;
                             }
                         }
                     }
@@ -366,6 +379,51 @@ async fn http_session_error_after_call_is_reported_not_resent() {
         );
         assert_eq!(run.calls, 1, "{status}: the call must never be sent twice");
         assert_eq!(run.pinned.as_deref(), Some("s1"), "{status}");
+    }
+}
+
+/// A result without a usable `content` array or `isError` flag says nothing about the call.
+#[tokio::test]
+async fn http_unusable_results_are_unknown() {
+    for raw in [
+        "{}",
+        r#"{"content": null}"#,
+        r#"{"content": [], "isError": "s3cr3t-query-token"}"#,
+    ] {
+        let run = http_call(OnCall::Result(raw)).await;
+        assert_unknown(run.res.as_ref().unwrap());
+        assert_eq!(run.calls, 1, "{raw}: the call must never be sent twice");
+    }
+}
+
+/// A refusal without this call's answer may still follow an act: it is never resent, and no
+/// error repeats the credential in the route URL.
+#[tokio::test]
+async fn http_refusals_of_a_call_are_never_resent() {
+    for (status, body) in [
+        ("404 Not Found", ""),
+        (
+            "404 Not Found",
+            r#"{"jsonrpc":"2.0","id":999999,"error":{"code":-32001,"message":"Session not found"}}"#,
+        ),
+        (
+            "400 Bad Request",
+            r#"{"jsonrpc":"2.0","error":{"code":-32000,"message":"session expired"#,
+        ),
+        ("401 Unauthorized", ""),
+        (
+            "500 Internal Server Error",
+            r#"{"jsonrpc":"2.0","id":999999,"error":{"code":-32000,"message":"bad url /mcp?token=s3cr3t-query-token"}}"#,
+        ),
+    ] {
+        let run = http_call(OnCall::Raw(status, body)).await;
+        assert_eq!(
+            run.calls, 1,
+            "{status} {body}: the call must never be sent twice"
+        );
+        if let Ok(r) = &run.res {
+            assert!(r.is_error, "{status} {body}: reported as success: {r:?}");
+        }
     }
 }
 

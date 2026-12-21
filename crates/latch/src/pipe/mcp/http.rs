@@ -111,9 +111,9 @@ impl HttpMcpClient {
             )
             .await?;
 
-        // The server answered, so it may have acted: an unusable answer is still not resent.
-        serde_json::from_value(raw)
-            .map_err(|e| McpError::OutcomeUnknown(format!("unusable tools/call result: {e}")))
+        // The server answered, so it may have acted: an unusable answer is still not resent. The
+        // reason is fixed: the parse error could quote whatever the upstream echoed back.
+        McpCallResult::from_reply(raw)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -146,9 +146,11 @@ impl HttpMcpClient {
             )
             .await?;
         validate_outbound_url(&url, allow_loopback).await?;
+        let acts = method == "tools/call";
 
         // Attempt once, retrying with forced single-flight OAuth refresh if server returns HTTP 401
-        // on an early-revoked/rotated access token.
+        // on an early-revoked/rotated access token. A `tools/call` is never resent: the refresh
+        // only readies the next call.
         for attempt in 0..2 {
             match self
                 .rpc_with_session_inner(
@@ -160,8 +162,27 @@ impl HttpMcpClient {
                     params.clone(),
                 )
                 .await
+                .map_err(|e| redact_url_secrets(e, &url))
             {
                 Ok(val) => return Ok(val),
+                Err(McpError::Unauthorized) if acts => {
+                    if cfg.kind == "oauth2" {
+                        self.resolve_auth_header(
+                            db_path,
+                            master_key,
+                            owner_id,
+                            route_key,
+                            cfg,
+                            allow_loopback,
+                            true,
+                        )
+                        .await?;
+                    }
+                    return Err(McpError::Upstream(
+                        "the upstream refused the credential (HTTP 401); the call was not resent"
+                            .to_owned(),
+                    ));
+                }
                 Err(McpError::Unauthorized) if attempt == 0 && cfg.kind == "oauth2" => {
                     auth_header = self
                         .resolve_auth_header(
@@ -240,6 +261,13 @@ impl HttpMcpClient {
                 let store = Store::open(db_path)?;
                 let _ = store.delete_upstream_session(route_key, DEFAULT_CLIENT_KEY);
                 drop(store);
+                // A `tools/call` is never resent, even after a refusal: the server may still have
+                // acted. The next call starts a fresh session.
+                if method == "tools/call" {
+                    return Err(McpError::Upstream(
+                        "the upstream MCP session expired; the call was not resent".to_owned(),
+                    ));
+                }
 
                 let (fresh_sid, fresh_ver) = self
                     .initialize_session(db_path, route_key, url, auth_header)
@@ -473,9 +501,8 @@ impl HttpMcpClient {
     }
 }
 
-/// Reads the response to a `tools/call`. It is resent (`Unauthorized`, `SessionExpired`) only when
-/// the server refused it without answering this request: an answer, or a reply that may have been
-/// cut short after the tool ran, is final.
+/// Reads the response to a `tools/call`. `Unauthorized` and `SessionExpired` mark a refusal that
+/// answered no request; the caller reports them without resending, then readies the next call.
 fn answer_to_call(
     status: StatusCode,
     has_session: bool,
@@ -492,7 +519,7 @@ fn answer_to_call(
                 .get("message")
                 .and_then(Value::as_str)
                 .unwrap_or("upstream JSON-RPC error");
-            return Err(McpError::Upstream(emsg.to_owned()));
+            return Err(McpError::Upstream(truncate_msg(emsg, 240).to_owned()));
         }
         return match msg.get("result").filter(|r| r.is_object()) {
             Some(result) if status.is_success() => Ok(result.clone()),
@@ -524,6 +551,38 @@ fn answer_to_call(
         "HTTP {status}: {}",
         truncate_msg(body, 240)
     )))
+}
+
+/// Removes the parts of the route URL that may hold a credential (user info, query, fragment) from
+/// any text in `err`: an upstream may echo its request URL back in an error.
+fn redact_url_secrets(err: McpError, url: &Url) -> McpError {
+    let mut secrets: Vec<String> = vec![url.as_str().to_owned()];
+    if let Some(password) = url.password() {
+        secrets.push(password.to_owned());
+    }
+    if !url.username().is_empty() {
+        secrets.push(url.username().to_owned());
+    }
+    for part in [url.query(), url.fragment()].into_iter().flatten() {
+        secrets.push(part.to_owned());
+    }
+    for (_, value) in url.query_pairs() {
+        secrets.push(value.into_owned());
+    }
+    secrets.retain(|s| s.len() >= 4);
+    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    let scrub = |text: String| {
+        secrets.iter().fold(text, |text, secret| {
+            text.replace(secret.as_str(), "[redacted]")
+        })
+    };
+    match err {
+        McpError::Upstream(t) => McpError::Upstream(scrub(t)),
+        McpError::Protocol(t) => McpError::Protocol(scrub(t)),
+        McpError::Transport(t) => McpError::Transport(scrub(t)),
+        McpError::OutcomeUnknown(t) => McpError::OutcomeUnknown(scrub(t)),
+        other => other,
+    }
 }
 
 fn names_dead_session(lower: &str) -> bool {
