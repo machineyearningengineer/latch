@@ -725,3 +725,18 @@ async fn a_timeout_is_unknown_only_after_a_dispatch() {
         }
     }
 }
+
+/// A sibling that has dispatched is never withdrawn when another item fails: the batch waits for
+/// it, so a cut-off reply is reported as unknown.
+#[tokio::test]
+async fn a_failed_item_never_withdraws_a_dispatched_sibling() {
+    let host = Arc::new(Gated {
+        approved: true,
+        dispatched: AtomicUsize::new(0),
+    });
+    let res = EvalPool::new()
+        .run_script(BATCH, host.clone(), Duration::from_millis(300))
+        .await;
+    assert!(matches!(&res, Err(EvalError::OutcomeUnknown(_))), "{res:?}");
+    assert_eq!(host.dispatched.load(Ordering::SeqCst), 1);
+}

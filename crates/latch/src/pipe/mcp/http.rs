@@ -552,63 +552,78 @@ fn answer_to_call(
 /// Longest upstream text an error carries, cut only after [`Secrets::scrub`].
 const MAX_ERROR_TEXT: usize = 240;
 
-/// The parts of a request that may hold a credential: the route URL's user info, query and
-/// fragment, and the bearer token. An upstream may echo any of them back.
-struct Secrets(Vec<String>);
+/// The parts of a request that may hold a credential, which an upstream may echo back. Errors
+/// lose every candidate: the route URL's user info, query, fragment and query values, and the
+/// bearer token. A result the agent acts on loses only the credential-like ones, so ordinary data
+/// such as `json` from `?format=json` survives.
+struct Secrets {
+    /// Scrubbed from results and errors.
+    strong: Vec<String>,
+    /// Scrubbed from errors.
+    all: Vec<String>,
+}
+
+/// Shortest query value a result is scrubbed of: shorter ones are rarely credentials.
+const MIN_RESULT_SECRET: usize = 16;
 
 impl Secrets {
     fn of(url: &Url, auth_header: Option<&HeaderValue>) -> Self {
-        let mut secrets: Vec<String> = vec![url.as_str().to_owned()];
-        if let Some(password) = url.password() {
-            secrets.push(password.to_owned());
-        }
+        let mut strong: Vec<String> = vec![url.as_str().to_owned()];
+        let mut weak = Vec::new();
+        strong.extend(url.password().map(str::to_owned));
         if !url.username().is_empty() {
-            secrets.push(url.username().to_owned());
+            weak.push(url.username().to_owned());
         }
         for part in [url.query(), url.fragment()].into_iter().flatten() {
-            secrets.push(part.to_owned());
+            strong.push(part.to_owned());
         }
         for (_, value) in url.query_pairs() {
-            secrets.push(value.into_owned());
+            if value.len() >= MIN_RESULT_SECRET {
+                strong.push(value.into_owned());
+            } else {
+                weak.push(value.into_owned());
+            }
         }
         if let Some(value) = auth_header.and_then(|h| h.to_str().ok()) {
             let token = value
                 .split_once(' ')
                 .map_or(value, |(_, token)| token)
                 .trim();
-            secrets.push(token.to_owned());
+            strong.push(token.to_owned());
         }
-        secrets.retain(|s| s.len() >= 4);
-        secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
-        secrets.dedup();
-        Self(secrets)
+        let tidy = |mut list: Vec<String>| {
+            list.retain(|s| s.len() >= 4);
+            list.sort_by_key(|s| std::cmp::Reverse(s.len()));
+            list.dedup();
+            list
+        };
+        let all = tidy(strong.iter().cloned().chain(weak).collect());
+        Self {
+            strong: tidy(strong),
+            all,
+        }
     }
 
-    fn scrub(&self, text: &str) -> String {
-        self.0.iter().fold(text.to_owned(), |text, secret| {
+    fn scrub(list: &[String], text: &str) -> String {
+        list.iter().fold(text.to_owned(), |text, secret| {
             text.replace(secret.as_str(), "[redacted]")
         })
     }
 
-    /// Scrubs every string in a result, keys included.
+    /// Scrubs every string value in a result. Keys are names, not data, and stay as they are.
     fn scrub_value(&self, value: &mut Value) {
         match value {
-            Value::String(text) => *text = self.scrub(text),
+            Value::String(text) => *text = Self::scrub(&self.strong, text),
             Value::Array(items) => items.iter_mut().for_each(|v| self.scrub_value(v)),
-            Value::Object(map) => {
-                let entries = std::mem::take(map);
-                for (key, mut v) in entries {
-                    self.scrub_value(&mut v);
-                    map.insert(self.scrub(&key), v);
-                }
-            }
+            Value::Object(map) => map.values_mut().for_each(|v| self.scrub_value(v)),
             _ => {}
         }
     }
 
     /// Scrubs, then bounds, the text of an error: a cut made first could leave half a secret.
     fn scrub_error(&self, err: McpError) -> McpError {
-        let clean = |text: String| truncate_msg(&self.scrub(&text), MAX_ERROR_TEXT).to_owned();
+        let clean =
+            |text: String| truncate_msg(&Self::scrub(&self.all, &text), MAX_ERROR_TEXT).to_owned();
         match err {
             McpError::Upstream(t) => McpError::Upstream(clean(t)),
             McpError::Protocol(t) => McpError::Protocol(clean(t)),
@@ -711,7 +726,10 @@ mod tests {
 
     #[test]
     fn secrets_are_scrubbed_before_errors_are_cut() {
-        let url = Url::parse("https://u:pw-secret@up.example/mcp?key=query-secret").unwrap();
+        let url = Url::parse(
+            "https://u:pw-secret@up.example/mcp?api-version=2024-10-01&key=query-secret-0123456789",
+        )
+        .unwrap();
         let bearer = HeaderValue::from_static("Bearer token-secret");
         let secrets = Secrets::of(&url, Some(&bearer));
         // The secret straddles the cut: cutting first would keep its prefix.
@@ -724,11 +742,12 @@ mod tests {
 
         let mut value = json!({
             "content": [{"type": "text", "text": format!("bad {url} with token-secret")}],
-            "query-secret": {"note": "pw-secret"},
+            "query-secret-0123456789": {"note": "pw-secret query-secret-0123456789"},
+            "released": "2024-10-01",
             "isError": true
         });
         secrets.scrub_value(&mut value);
-        let flat = value.to_string();
+        let flat = value["content"].to_string() + &value["query-secret-0123456789"].to_string();
         for secret in [
             "pw-secret",
             "query-secret",
@@ -737,6 +756,7 @@ mod tests {
         ] {
             assert!(!flat.contains(secret), "{secret} in {flat}");
         }
+        assert_eq!(value["released"], "2024-10-01", "ordinary data survives");
         assert_eq!(value["isError"], json!(true));
     }
 }
