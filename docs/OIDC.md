@@ -118,7 +118,11 @@ with no AWS credentials of its own.
 Limits on AWS routes:
 
 - Only S3 is signed. The route URL must be `https://s3.<region>.amazonaws.com`
-  or a bucket under it, on the default port.
+  or a bucket under it, on the default port, with no `//` in its path.
+- The role must be in the region's partition: an `aws-us-gov` role with a
+  `us-gov-*` region, an `aws` role with any other. China regions
+  (`aws-cn`) are not supported. latch checks the role ARN against IAM's
+  own rules before it signs anything or reserves the grant name.
 - The path is signed exactly as sent. Paths with percent-escapes, `//` or a
   trailing slash are refused rather than rewritten, because rewriting can
   change which object a path names. A `+` in the query is refused; send
@@ -171,7 +175,8 @@ federated principals directly. The route URL must be
 
 **The older form.** A Hub route may instead take a workload token from an
 environment variable (`subject_token_env = "NAME"` instead of `grant`).
-It is exchanged and cached per lease in the same way.
+It is exchanged and cached per lease in the same way, and the route URL
+has the same limit.
 
 ## Grant names
 
