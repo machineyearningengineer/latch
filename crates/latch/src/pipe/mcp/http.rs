@@ -168,7 +168,14 @@ impl HttpMcpClient {
             {
                 // An upstream may echo its request URL or credential back in any text.
                 Ok(mut val) => {
-                    Secrets::of(&url, auth_header.as_ref()).scrub_value(method, &mut val);
+                    // Judged as sent: scrubbing may change a value's type (a numeric credential
+                    // becomes text), which must never make an unusable result usable.
+                    if acts && !McpCallResult::is_usable(&val) {
+                        return Err(McpError::OutcomeUnknown(
+                            "unusable tools/call result".to_owned(),
+                        ));
+                    }
+                    Secrets::of(&url, auth_header.as_ref()).scrub_value(method, &mut val)?;
                     return Ok(val);
                 }
                 Err(McpError::Unauthorized) if acts => {

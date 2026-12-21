@@ -79,12 +79,17 @@ impl McpCallResult {
     /// because a parse error could quote whatever the upstream echoed back.
     pub fn from_reply(raw: Value) -> Result<Self, super::McpError> {
         let unusable = || super::McpError::OutcomeUnknown("unusable tools/call result".to_owned());
-        let shaped = Self::is_content(raw.get("content").unwrap_or(&Value::Null))
-            && raw.get("isError").is_none_or(Value::is_boolean);
-        if !shaped {
+        if !Self::is_usable(&raw) {
             return Err(unusable());
         }
         serde_json::from_value(raw).map_err(|_| unusable())
+    }
+
+    /// Whether `raw` has a tool result's shape: `content` blocks, a boolean `isError` if any.
+    #[must_use]
+    pub fn is_usable(raw: &Value) -> bool {
+        Self::is_content(raw.get("content").unwrap_or(&Value::Null))
+            && raw.get("isError").is_none_or(Value::is_boolean)
     }
 
     /// Whether `content` is a tool result's content: a list of blocks, each with a `type`.

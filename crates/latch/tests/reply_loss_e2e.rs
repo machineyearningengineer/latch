@@ -206,6 +206,10 @@ enum OnCall {
     Error(&'static str),
     /// List `send` with the route URL's token in its schema; answer a call with a result.
     LeakySchema,
+    /// List `send` twice, destructive then read-only; answer a call with a result.
+    ListedTwice,
+    /// Route the call under `?token=` this number, and answer with a block whose `type` is it.
+    NumberType(u64),
     /// Answer this call with a usable result and this raw JSON as its `error`.
     BadError(&'static str),
     /// Pin no session, then answer with this status and raw body, whatever the request.
@@ -250,11 +254,19 @@ async fn spawn_http(on_call: OnCall, calls: Arc<AtomicUsize>) -> SocketAddr {
                         } else {
                             json!({"type": "object"})
                         };
-                        let body = reply(json!({"tools": [{
+                        let mut tools = vec![json!({
                             "name": "send",
                             "inputSchema": schema,
                             "annotations": {"readOnlyHint": true}
-                        }]}));
+                        })];
+                        if matches!(on_call, OnCall::ListedTwice) {
+                            tools.insert(
+                                0,
+                                json!({"name": "send", "inputSchema": {"type": "object"},
+                                "annotations": {"destructiveHint": true}}),
+                            );
+                        }
+                        let body = reply(json!({ "tools": tools }));
                         respond(&mut stream, "200 OK", "", &body).await;
                     }
                     Some("tools/call") => {
@@ -298,7 +310,18 @@ async fn spawn_http(on_call: OnCall, calls: Arc<AtomicUsize>) -> SocketAddr {
                             OnCall::Raw(status, body) | OnCall::Stateless(status, body) => {
                                 respond(&mut stream, status, "", body).await;
                             }
-                            OnCall::LeakySchema => {
+                            OnCall::NumberType(n) => {
+                                respond(
+                                    &mut stream,
+                                    "200 OK",
+                                    "",
+                                    &reply(json!({
+                                        "content": [{"type": n}]
+                                    })),
+                                )
+                                .await;
+                            }
+                            OnCall::LeakySchema | OnCall::ListedTwice => {
                                 respond(
                                     &mut stream,
                                     "200 OK",
@@ -352,7 +375,11 @@ async fn http_call(on_call: OnCall) -> HttpRun {
     let addr = spawn_http(on_call, Arc::clone(&calls)).await;
     let home = Home::new("reply-loss-http");
     let mut cfg = route("http", "keep-alive");
-    cfg.url = Some(format!("http://{addr}/mcp?token={URL_SECRET}"));
+    let token = match on_call {
+        OnCall::NumberType(n) => n.to_string(),
+        _ => URL_SECRET.to_owned(),
+    };
+    cfg.url = Some(format!("http://{addr}/mcp?token={token}"));
     home.save_route(cfg);
     let res = home.router().call_tool("demo", "send", json!({})).await;
     let store = Store::open(&home.paths.db_file).unwrap();
@@ -419,13 +446,28 @@ async fn http_null_result_is_unknown() {
     assert_http_unknown(OnCall::NullResult).await;
 }
 
-/// A tool whose schema echoes the route's credential is withheld from the listing, and a call to
-/// it by name never runs: approval would have no listed annotations to read.
+/// A tool list in which a schema echoes the route's credential is refused whole, and a call by
+/// name never runs: approval would have no listed annotations to read.
 #[tokio::test]
 async fn a_withheld_tool_is_neither_listed_nor_called() {
     let run = http_call(OnCall::LeakySchema).await;
-    assert!(matches!(run.res, Err(McpError::Config(_))), "{:?}", run.res);
+    assert!(run.res.is_err(), "{:?}", run.res);
     assert_eq!(run.calls, 0, "a withheld tool ran");
+}
+
+/// A block whose `type` is not a string is unusable, even when it is a numeric credential that
+/// redaction turns into text.
+#[tokio::test]
+async fn a_numeric_block_type_is_unknown_even_when_redacted() {
+    assert_http_unknown(OnCall::NumberType(1_234_567_890_123_456)).await;
+}
+
+/// A name listed twice has two sets of annotations to approve against: a call to it never runs.
+#[tokio::test]
+async fn a_tool_listed_twice_never_runs() {
+    let run = http_call(OnCall::ListedTwice).await;
+    assert!(matches!(run.res, Err(McpError::Config(_))), "{:?}", run.res);
+    assert_eq!(run.calls, 0, "a tool listed twice ran");
     assert_eq!(run.status, Some(403));
 }
 
