@@ -106,14 +106,28 @@ never sees, so latch cannot sign each one. Instead:
 connection to its custody provider, set up at pairing with keys on both
 sides. Descriptors go up it; signed decisions, revokes and heartbeats come
 down. The relay host rejects an unsigned or stale decision. With a remote
-Hub, the Hub is the provider and its key is the one pinned.
+Hub, the Hub is the provider and its key is the one pinned. On the wire
+(`ProviderHandshake`): the provider sends `hello` with a nonce, the relay
+host answers `auth` signed by its pinned key, and the provider's `welcome`
+signs the same transcript plus the channel ID and its latest revocation
+sequence. After that each side decodes only what the other may send:
+`HostToProvider` (descriptors, dispatch intents, receipts, receipt
+answers, revocation sync requests) and `ProviderToHost` (decisions,
+approvals, dispatch acks, revokes, revocation log answers, heartbeats,
+receipt acks and queries). [`seam/README.md`](../seam/README.md) gives the
+transcript.
 
 - Built-in mode: the same handshake, with relay's own grants and its own key
   as the provider key.
 - Grants never appear in `browser_status`, argv, environment variables or
   logs. Status reports the Identity, the provider and a lease ID only.
 - Pairing target: one mechanism, a 6-digit SPAKE2+ code also shown as a QR
-  code, replacing manual `cert.pem` exchange. Until the seam lands, relay
+  code, replacing manual `cert.pem` exchange. The side showing the code is
+  the SPAKE2+ verifier, the side the person types it into the prover, and
+  each side's Ed25519 key is its identity in the transcript, so a finished
+  pairing pins both keys. Any failure aborts the pairing and burns the
+  code (`Pairing` in the schema; RFC 9383 with the choices in
+  [`seam/README.md`](../seam/README.md)). Until the seam lands, relay
   keeps its own QR pairing (today one device per viewer) and lane B1 extends
   it to several devices.
 
@@ -196,9 +210,9 @@ Hub, the Hub is the provider and its key is the one pinned.
   a token in a path never leaves Relay by default. Relay applies the same
   URL redaction to accessible names and field labels before truncating
   them. The decoders can refuse only the URL shapes; redacting paths and
-  names is Relay's duty. S2's acceptance tests cover at least a token
-  path (`/reset/TOKEN` reported as `/`), a URL inside an accessible name
-  and a URL inside a field label.
+  names is Relay's duty. The shared suite's `seam/v1/suite/redaction.json`
+  covers at least a token path (`/reset/TOKEN` reported as `/`), a URL
+  inside an accessible name and a URL inside a field label.
   When a site adapter applies, an `action` adds **adapter evidence**:
   amount, currency, destination and account, read from the page.
 - Anything relay cannot classify with confidence is `unknown`, which becomes
@@ -271,8 +285,15 @@ or `unknown`.
 | `unknown` | human step | human step | allow |
 
 Spend caps and OAuth exist only with latch. The shared acceptance suite
-asserts every row above for both providers; latch-only assertions are
-declared by capability (Wire).
+asserts every row above for both providers from
+`seam/v1/suite/policy-matrix.json`; latch-only assertions are declared by
+capability (Wire). Where the table is silent, the suite assumes, pending
+Owen's confirmation: on a site without a grant, `read` at `strict` and
+`input` at `strict` and `default` ask as `navigate` does at that level
+(every time at `strict`; once, then a standing grant, at `default`); input
+to a password field with the type switch off is denied (`policy`) at every
+level; at `trusted`, an operation the person's relaxation does not name is
+decided as at `default`.
 
 ### C4. One approval inbox
 
@@ -294,7 +315,11 @@ declared by capability (Wire).
   silence it stops admitting anything that needs a provider decision
   (everything except `observe`, and a person in the viewer) until the
   channel is back and it has synced the provider's revocation log to the
-  latest sequence number. A partition therefore delays a cut by at most the
+  latest sequence number. A heartbeat, revoke or revocation log answer
+  that shows a missed entry (`meaning.sequence_gap`) has the same effect:
+  the relay host refuses it, asks with `revocation_sync` and admits
+  nothing the provider decides until the log is synced (the fixtures'
+  `revocation_sync_required`). A partition therefore delays a cut by at most the
   heartbeat timeout plus operations already past `dispatching`; it never
   lets new ones through. P1 states this bound.
 - Revoking a parent lease revokes its children. Revoking one agent cuts only
@@ -318,9 +343,12 @@ declared by capability (Wire).
   timer, not the 15-second ordinary watchdog (`luau/src/main.rs:20`). Status
   is reported while a person acts; cancellation is supported for calls, not
   only events.
-- Caller metadata: only an allowlisted set of `org.job-harness/*` keys
-  (session tag, job and card IDs), bounded in size and defined in
-  `seam/v1/`, is forwarded and recorded. Other keys are dropped.
+- Caller metadata: only an allowlisted set of `org.job-harness/*` keys,
+  bounded in size and defined in `seam/v1/` (`CallerMeta`, capability
+  `seam.caller_meta`), is forwarded and recorded. Other keys are dropped.
+  v1 defines `org.job-harness/acp-session`, an opaque correlation tag of at
+  most 128 characters; job and card IDs join with a later capability once
+  Job Harness sends them.
 - Relay's event stream is forwarded concurrently with calls, with cursor
   recovery after reconnect.
 
@@ -335,7 +363,8 @@ topology (C1). Both tools must:
 - keep its launcher, host pin, bare names, event shape and verification
   policy working unchanged, with or without latch; with latch, Relay's
   adapter gets its lease from the local latch daemon;
-- pass `ACP_SESSION_TAG` and the allowlisted `org.job-harness/*` keys
+- pass `ACP_SESSION_TAG` (as `org.job-harness/acp-session`) and the
+  allowlisted `org.job-harness/*` keys
   through to relay and into receipts, so operator cards match browser
   events;
 - treat tags as correlation only. ACP permission answers never decide latch
@@ -460,7 +489,12 @@ rejected fixture names the stage that must reject it, the error tag and the
 state afterwards (for example "connection closed, no operation recorded").
 Rejected cases include malformed input, duplicate fields, numeric limits,
 stale tickets, replay, invalid signatures, version skew and fields that
-would carry a secret.
+would carry a secret. When one frame has several faults, the first failing
+check answers, in stage order and then the order
+[`seam/README.md`](../seam/README.md) lists within each stage; the
+`precedence-*` fixtures pin each pair. Ed25519 verification is also
+checked against C2SP's edge-case vectors, committed under their BSD
+3-Clause licence.
 
 **Versioning.** `seam/v1` is a protocol generation. Within it, peers
 negotiate capabilities at connect: each lists what it supports and only the
