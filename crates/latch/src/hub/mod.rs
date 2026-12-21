@@ -10,6 +10,7 @@ pub mod custody_sync_client;
 pub mod dpop;
 pub mod obo;
 pub mod oidc;
+pub mod oidc_route;
 pub(crate) mod passkey;
 pub mod proxy;
 pub mod roles;

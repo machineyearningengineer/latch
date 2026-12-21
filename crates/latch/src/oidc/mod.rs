@@ -6,10 +6,18 @@
 //! host; they are never served from the Hub's private port. Tokens never
 //! leave latch: there is no command or endpoint that exports one.
 
+mod exchange;
 mod issuer;
 mod key;
+#[cfg(test)]
+pub(crate) mod mock_sts;
 mod store;
+mod sts_xml;
 
+pub use exchange::{
+    AWS_SESSION_SECS, AwsCredentials, Credentials, Exchanger, LeaseContext, Provider, Subject,
+    Target, sts_endpoint, validate_region,
+};
 pub use issuer::{
     CLOCK_SKEW_SECS, Issuer, KeyState, MAX_NAME_LEN, TOKEN_TTL_SECS, TokenRequest,
     validate_issuer_url, validate_name,
@@ -40,4 +48,8 @@ pub enum OidcError {
     NotInitialized,
     #[error("an OIDC issuer already exists here")]
     AlreadyInitialized,
+    #[error("{0}")]
+    Exchange(String),
+    #[error("the lease was revoked")]
+    Revoked,
 }

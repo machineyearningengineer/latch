@@ -18,7 +18,7 @@ use zeroize::Zeroizing;
 use crate::custody::crypto::MasterKey;
 use crate::custody::http::{build_safe_client, validate_outbound_url};
 use crate::custody::oauth::now_unix_ms;
-use crate::hub::config::{ExternalVaultConfig, GitHubAppRouteConfig, OidcUpstreamConfig};
+use crate::hub::config::{ExternalVaultConfig, GitHubAppRouteConfig};
 use crate::process::scrubbed_command;
 use crate::secret::SecretBytes;
 use crate::store::{Store, UpsertAccount};
@@ -104,97 +104,6 @@ pub async fn mint_github_app_token(
     Ok(MintedUpstreamToken {
         access_token: token,
         expires_at_ms: now_unix_ms() + 50 * 60 * 1_000,
-    })
-}
-
-/// Exchanges a workload subject token for a short-lived GCP STS (RFC 8693) or AWS STS token.
-pub async fn exchange_cloud_oidc_token(
-    cfg: &OidcUpstreamConfig,
-    allow_loopback: bool,
-) -> Result<MintedUpstreamToken, CustodyExtError> {
-    let env_name = cfg
-        .subject_token_env
-        .as_deref()
-        .ok_or_else(|| CustodyExtError::Exchange("missing subject_token_env".to_owned()))?;
-    let subject_token = Zeroizing::new(std::env::var(env_name).map_err(|_| {
-        CustodyExtError::Exchange(format!("subject token env '{env_name}' not set"))
-    })?);
-
-    let url =
-        Url::parse(&cfg.token_endpoint).map_err(|e| CustodyExtError::Exchange(e.to_string()))?;
-    validate_outbound_url(&url, allow_loopback)
-        .await
-        .map_err(|e| CustodyExtError::Exchange(e.to_string()))?;
-    let client = build_safe_client(std::time::Duration::from_secs(30))
-        .map_err(|e| CustodyExtError::Exchange(e.to_string()))?;
-
-    let form = match cfg.provider.to_ascii_lowercase().as_str() {
-        "aws" => {
-            let role_arn = cfg.role_arn.as_deref().ok_or_else(|| {
-                CustodyExtError::Exchange("aws oidc requires role_arn".to_owned())
-            })?;
-            vec![
-                ("Action", "AssumeRoleWithWebIdentity".to_owned()),
-                ("Version", "2011-06-15".to_owned()),
-                ("RoleArn", role_arn.to_owned()),
-                ("RoleSessionName", "latch-hub".to_owned()),
-                ("WebIdentityToken", subject_token.as_str().to_owned()),
-            ]
-        }
-        _ => {
-            // Default: RFC 8693 / GCP Security Token Service.
-            vec![
-                (
-                    "grant_type",
-                    "urn:ietf:params:oauth:grant-type:token-exchange".to_owned(),
-                ),
-                ("audience", cfg.audience.clone()),
-                (
-                    "requested_token_type",
-                    "urn:ietf:params:oauth:token-type:access_token".to_owned(),
-                ),
-                (
-                    "subject_token_type",
-                    "urn:ietf:params:oauth:token-type:jwt".to_owned(),
-                ),
-                ("subject_token", subject_token.as_str().to_owned()),
-            ]
-        }
-    };
-
-    let resp = client
-        .post(url)
-        .header("Accept", "application/json")
-        .form(&form)
-        .send()
-        .await
-        .map_err(|e| CustodyExtError::Exchange(e.to_string()))?;
-    if !resp.status().is_success() {
-        return Err(CustodyExtError::Exchange(format!(
-            "cloud oidc exchange HTTP {}",
-            resp.status()
-        )));
-    }
-    let body: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| CustodyExtError::Exchange(e.to_string()))?;
-    let token = body
-        .get("access_token")
-        .or_else(|| body.get("SessionToken"))
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| {
-            CustodyExtError::Exchange("missing access_token in STS response".to_owned())
-        })?
-        .to_owned();
-    let expires_in = body
-        .get("expires_in")
-        .and_then(serde_json::Value::as_i64)
-        .unwrap_or(3_600);
-
-    Ok(MintedUpstreamToken {
-        access_token: token,
-        expires_at_ms: now_unix_ms() + expires_in * 1_000,
     })
 }
 
