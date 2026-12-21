@@ -58,9 +58,10 @@ pub struct OidcRoute<'a> {
 }
 
 impl OidcRoute<'_> {
-    /// Checks the settings and, except on the older GCP form, the
-    /// destination. Run at config load and again before each exchange, so a
-    /// route url changed later never receives the credential.
+    /// Checks the settings and the destination, on both GCP forms. Run at
+    /// config load and again before each exchange, so a route url changed
+    /// later never receives the credential. Loopback destinations must be
+    /// numeric (`127.0.0.1`, `[::1]`): `localhost` is refused.
     pub fn validate(&self) -> Result<(), String> {
         let route = self.key;
         let cfg = self.cfg;

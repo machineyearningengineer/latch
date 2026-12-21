@@ -30,6 +30,33 @@ async fn two_routes_never_share_credentials() {
 }
 
 #[tokio::test]
+async fn a_role_sts_would_refuse_reserves_no_grant_name() {
+    let master = MasterKey::generate().unwrap();
+    let (home, _) = issuer_home(&master);
+    let sts = MockSts::start("/", |_, n| (200, aws_reply(n))).await;
+    let ex = Exchanger::new(home.path().to_path_buf());
+    for role in [
+        "arn:aws:iam::123456789012:role//r",
+        "arn:aws-cn:iam::123456789012:role/r",
+    ] {
+        let target = Target {
+            role_arn: Some(role),
+            ..aws(&sts.url)
+        };
+        let l = lease(2, "*");
+        assert!(
+            ex.credentials(&master, &client(), &l, &target, &never(), T0_MS)
+                .await
+                .is_err(),
+            "{role}"
+        );
+    }
+    assert_eq!((sts.calls(), ex.cached()), (0, 0));
+    let issuer = Issuer::load(home.path()).unwrap().unwrap();
+    assert_eq!(issuer.grants().count(), 0);
+}
+
+#[tokio::test]
 async fn a_revoke_while_waiting_to_sign_sends_nothing() {
     let master = MasterKey::generate().unwrap();
     let (home, _) = issuer_home(&master);

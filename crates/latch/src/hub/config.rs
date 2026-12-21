@@ -655,6 +655,14 @@ stripe = 'billing.sops.yaml#["stripe"]["secret"]'
                     "arn:aws-cn:iam::123456789012:role/r",
                 ),
             ),
+            s3_route(
+                S3,
+                "",
+                &aws.replace(
+                    "arn:aws:iam::123456789012:role/r",
+                    "arn:aws:iam::123456789012:role//r",
+                ),
+            ),
             // A base path with an empty segment would be sent differently.
             s3_route(&format!("{S3}/reports//"), "", aws),
             s3_route(&format!("{S3}/a//b"), "", aws),

@@ -16,7 +16,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::sts_xml::parse_assume_role;
-use super::{Issuer, OidcError, TokenRequest};
+use super::{Issuer, OidcError, RoleArn, TokenRequest};
 use crate::custody::crypto::MasterKey;
 use crate::custody::http::validate_outbound_url;
 
@@ -253,10 +253,11 @@ impl Exchanger {
         // `now_ms` is when the call began; the revoke checks and the
         // exchange take time, so expiry is checked against the time since.
         let entered = std::time::Instant::now();
-        let expired = || {
+        let now = || {
             let elapsed = u64::try_from(entered.elapsed().as_millis()).unwrap_or(u64::MAX);
-            lease.expires_at_ms <= now_ms.saturating_add(elapsed)
+            now_ms.saturating_add(elapsed)
         };
+        let expired = || lease.expires_at_ms <= now();
         let mut chain = vec![lease.root_id];
         chain.extend_from_slice(&lease.lineage);
         chain.push(lease.lease_id);
@@ -283,12 +284,24 @@ impl Exchanger {
         };
         {
             let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-            cache.retain(|_, c| c.expires_at_ms > now_ms);
+            let now = now();
+            cache.retain(|_, c| c.expires_at_ms > now);
             if expired() {
                 return Err(OidcError::Exchange("the lease has expired".to_owned()));
             }
             if let Some(hit) = cache.get(&key) {
                 return Ok(Arc::clone(&hit.credentials));
+            }
+        }
+        // A role STS would refuse must not reserve a grant name.
+        if target.provider == Provider::Aws {
+            let role = target
+                .role_arn
+                .ok_or_else(|| OidcError::Invalid("aws OIDC routes need role_arn".to_owned()))?;
+            if RoleArn::parse(role)?.partition == "aws-cn" {
+                return Err(OidcError::Invalid(
+                    "aws-cn roles are not supported".to_owned(),
+                ));
             }
         }
         validate_outbound_url(&target.endpoint, target.allow_loopback)
@@ -337,7 +350,7 @@ impl Exchanger {
         if expired() {
             return Err(OidcError::Exchange("the lease has expired".to_owned()));
         }
-        if expires_at_ms > now_ms {
+        if expires_at_ms > now() {
             cache.insert(
                 key,
                 Cached {
