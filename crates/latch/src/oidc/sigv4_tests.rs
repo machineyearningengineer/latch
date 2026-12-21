@@ -304,6 +304,7 @@ fn requests_policy_cannot_match_unchanged_are_refused() {
         ("/a", None, &[("x-amz-mfa", "serial 123456")]),
         ("/a", None, &[("x-amz-meta-a", "\u{e9}")]),
         ("/a", None, &[("if-match", "\u{e9}")]),
+        ("/a", None, &[("if-range", "\u{e9}")]),
     ] {
         assert!(
             try_sign(base, path, query, caller).is_err(),
@@ -340,6 +341,9 @@ fn destination_limits() {
         ("http://127.0.0.1:9000/a/%2e%2e/bucket", true),
         ("https://s3.eu-west-2.amazonaws.com/a/../bucket", false),
         ("https://s3.eu-west-2.amazonaws.com/b%75cket", false),
+        ("https://s3.eu-west-2.amazonaws.com/bucket/a\\..\\b", false),
+        ("https://s3.eu-west-2.amazonaws.com/bucket/a\t/b", false),
+        ("https://s3.eu-west-2.amazonaws.com/bucket/a b", false),
     ] {
         assert!(ok(u, loopback).is_err(), "{u}");
     }
@@ -353,7 +357,11 @@ fn ranges_and_conditions_are_signed_and_debug_shows_no_values() {
         "https://s3.eu-west-2.amazonaws.com/bucket",
         "/a",
         None,
-        &[("Range", "bytes=0-9"), ("If-Match", "\"e1\"")],
+        &[
+            ("Range", "bytes=0-9"),
+            ("If-Match", "\"e1\""),
+            ("If-Range", "\"e1\""),
+        ],
     )
     .unwrap();
     let auth = signed
@@ -366,7 +374,7 @@ fn ranges_and_conditions_are_signed_and_debug_shows_no_values() {
         .unwrap();
     assert!(
         auth.contains(
-            "SignedHeaders=host;if-match;range;x-amz-content-sha256;x-amz-date;x-amz-security-token,"
+            "SignedHeaders=host;if-match;if-range;range;x-amz-content-sha256;x-amz-date;x-amz-security-token,"
         ),
         "{auth}"
     );
@@ -392,4 +400,30 @@ fn s3_replies_keep_only_safe_parts() {
         |n: &str| keep_s3_response_header(&http::HeaderName::from_bytes(n.as_bytes()).unwrap());
     assert!(keep("etag") && keep("x-amz-meta-note") && keep("content-type"));
     assert!(!keep("set-cookie") && !keep("x-amz-id-2") && !keep("x-amz-security-token"));
+}
+
+#[test]
+fn s3_error_bodies_are_held_and_capped() {
+    use http::StatusCode;
+    assert!(S3ErrorBody::for_reply(false, StatusCode::OK).is_none());
+
+    // A code past the first 64 KiB never reaches the reply.
+    let mut held = S3ErrorBody::for_reply(false, StatusCode::FORBIDDEN).unwrap();
+    held.push(&vec![b' '; 65_530]);
+    held.push(b"<Error><Code>LeakedCode</Code></Error>");
+    let body = held.finish();
+    assert!(
+        String::from_utf8_lossy(&body).contains("<Code>UpstreamError</Code>"),
+        "{body:?}"
+    );
+
+    // Replies without a body stay empty.
+    for (head, status) in [
+        (true, StatusCode::NOT_FOUND),
+        (false, StatusCode::NOT_MODIFIED),
+    ] {
+        let mut held = S3ErrorBody::for_reply(head, status).unwrap();
+        held.push(b"<Error><Code>NoSuchKey</Code></Error>");
+        assert!(held.finish().is_empty());
+    }
 }

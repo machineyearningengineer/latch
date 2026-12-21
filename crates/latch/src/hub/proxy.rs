@@ -580,9 +580,10 @@ pub async fn handle_hub_upstream_proxy(
     };
 
     let status = upstream_resp.status();
-    if signed.is_some() && !status.is_success() {
-        return super::oidc_route::s3_error(status, upstream_resp).await;
-    }
+    // S3 error bodies can echo the canonical request, session token included.
+    let is_signed = signed.is_some();
+    let head = method == HttpMethod::Head;
+    let mut held = crate::oidc::S3ErrorBody::for_reply(head, status).filter(|_| is_signed);
     tracing::info!(
         route = %route_key.as_str(),
         subject = %resolved.principal.subject,
@@ -598,14 +599,14 @@ pub async fn handle_hub_upstream_proxy(
     for (k, v) in upstream_resp.headers() {
         // A fixed length lets a client observe EOF and retry before settlement.
         // Let the downstream transport signal EOF when the sender drops instead.
-        if (reservation.is_some() && *k == http::header::CONTENT_LENGTH)
+        if ((reservation.is_some() || held.is_some()) && *k == http::header::CONTENT_LENGTH)
             || *k == SET_COOKIE
             || *k == WWW_AUTHENTICATE
             || *k == AUTHORIZATION
             || *k == COOKIE
             || *k == ORIGIN
             || *k == REFERER
-            || (signed.is_some() && !crate::oidc::keep_s3_response_header(k))
+            || (is_signed && !crate::oidc::keep_s3_response_header(k))
         {
             continue;
         }
@@ -639,6 +640,7 @@ pub async fn handle_hub_upstream_proxy(
                 c = upstream_resp.chunk() => c,
             };
             match next_chunk {
+                Ok(Some(chunk)) if held.is_some() => held.iter_mut().for_each(|h| h.push(&chunk)),
                 Ok(Some(chunk)) => {
                     if is_sse {
                         if let Ok(s) = std::str::from_utf8(&chunk) {
@@ -657,6 +659,9 @@ pub async fn handle_hub_upstream_proxy(
                     }
                 }
                 Ok(None) => {
+                    if let Some(h) = held.take() {
+                        let _ = tx.send(Ok(Frame::data(h.finish()))).await;
+                    }
                     complete = true;
                     break;
                 }

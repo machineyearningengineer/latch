@@ -171,7 +171,9 @@ pub fn validate_destination(
     // segments and keep escapes, so the path sent would differ from it.
     let written = url.split_once("://").map_or(url, |(_, rest)| rest);
     let written_path = written.find('/').map_or("", |i| &written[i..]);
-    if written_path.contains('%')
+    if written_path
+        .bytes()
+        .any(|b| matches!(b, b'%' | b'\\') || !b.is_ascii_graphic())
         || written_path.split('/').any(|seg| seg == "." || seg == "..")
         || !matches!(u.scheme(), "https" | "http")
     {
@@ -365,6 +367,7 @@ fn is_signed_header(name: &str) -> bool {
             "content-md5"
                 | "content-type"
                 | "range"
+                | "if-range"
                 | "if-match"
                 | "if-none-match"
                 | "if-modified-since"
@@ -383,6 +386,47 @@ fn is_printable(value: &[u8]) -> bool {
 pub fn keep_s3_response_header(name: &http::HeaderName) -> bool {
     let name = name.as_str();
     KEPT_RESPONSE_HEADERS.contains(&name) || name.starts_with("x-amz-meta-")
+}
+
+/// Holds back an S3 error reply's body so only its code reaches the caller.
+/// It runs inside the normal reply stream, so budget settlement, audit and
+/// revocation apply as for any reply.
+pub struct S3ErrorBody {
+    held: Vec<u8>,
+    bodyless: bool,
+}
+
+impl S3ErrorBody {
+    const LIMIT: usize = 64 * 1024;
+
+    /// `None` for a success, which passes through. A reply that carries no
+    /// body (to HEAD, or a 304) stays empty.
+    #[must_use]
+    pub fn for_reply(head: bool, status: http::StatusCode) -> Option<Self> {
+        (!status.is_success()).then(|| Self {
+            held: Vec::new(),
+            bodyless: head || status == http::StatusCode::NOT_MODIFIED,
+        })
+    }
+
+    /// Keeps at most the first 64 KiB of the upstream body.
+    pub fn push(&mut self, chunk: &[u8]) {
+        let room = Self::LIMIT.saturating_sub(self.held.len());
+        if !self.bodyless {
+            self.held
+                .extend_from_slice(chunk.get(..room.min(chunk.len())).unwrap_or_default());
+        }
+    }
+
+    /// The body to send in place of the upstream one.
+    #[must_use]
+    pub fn finish(self) -> bytes::Bytes {
+        if self.bodyless {
+            bytes::Bytes::new()
+        } else {
+            s3_error_body(&self.held).into()
+        }
+    }
 }
 
 /// The body latch returns for an S3 error: the error code alone. S3 error

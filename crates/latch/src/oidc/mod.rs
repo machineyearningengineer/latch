@@ -27,8 +27,8 @@ pub use issuer::{
 };
 pub use key::{IssuerKey, KeyBackend, SIGNATURE_LEN};
 pub use sigv4::{
-    Destination, SignedRequest, UnsignedRequest, keep_s3_response_header, prepare, s3_error_body,
-    validate_destination,
+    Destination, S3ErrorBody, SignedRequest, UnsignedRequest, keep_s3_response_header, prepare,
+    s3_error_body, validate_destination,
 };
 pub use store::IssuerLock;
 

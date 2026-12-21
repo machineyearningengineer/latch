@@ -244,12 +244,10 @@ async fn an_aws_route_signs_with_per_lease_credentials_and_stops_on_revoke() {
         .unwrap();
     // An S3 error reaches the caller as its code alone, never the echo.
     let resp = send_raw(again).await;
-    let reply = s3_error(resp.status(), resp).await;
-    assert_eq!(reply.status(), 404);
-    let body = http_body_util::BodyExt::collect(reply.into_body())
-        .await
-        .unwrap()
-        .to_bytes();
+    assert_eq!(resp.status(), 404);
+    let mut held = crate::oidc::S3ErrorBody::for_reply(false, resp.status()).unwrap();
+    held.push(&resp.bytes().await.unwrap());
+    let body = held.finish();
     let body = String::from_utf8_lossy(&body);
     assert!(body.contains("<Code>NoSuchKey</Code>"), "{body}");
     assert!(
