@@ -422,15 +422,9 @@ async fn handle_tools_call(
 }
 
 fn is_repo_blocked_tool(blocked: &BTreeSet<String>, wire_name: &str, bare_tool: &str) -> bool {
-    if blocked.contains(wire_name) || blocked.contains(bare_tool) {
-        return true;
-    }
-    if let Some((_, suffix)) = wire_name.split_once("__")
-        && blocked.contains(suffix)
-    {
-        return true;
-    }
-    false
+    blocked.contains(wire_name)
+        || blocked.contains(bare_tool)
+        || ToolId::parse_wire(wire_name).is_ok_and(|id| blocked.contains(id.tool().as_str()))
 }
 
 async fn fetch_all_visible_tools(
@@ -593,5 +587,19 @@ fn clean_result(result: &mut Value) {
         .and_then(Value::as_object_mut)
     {
         data.remove("_meta");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bare_repo_block_covers_a_route_ending_in_an_underscore() {
+        let blocked = BTreeSet::from(["b".to_owned()]);
+        for wire in ["a__b", "a___b"] {
+            assert!(is_repo_blocked_tool(&blocked, wire, wire), "{wire}");
+        }
+        assert!(!is_repo_blocked_tool(&blocked, "a___c", "a___c"));
     }
 }
