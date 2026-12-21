@@ -7,7 +7,7 @@
 
 use crate::types::{
     AdapterEvidence, Approval, Capability, ConsequenceClass, Decision, DispatchAck, ErrorTag,
-    Heartbeat, Receipt, Revoke,
+    Heartbeat, LeaseReply, LeaseRequest, Receipt, Revoke,
 };
 
 /// Version and capability negotiation for an `auth` frame against the
@@ -372,4 +372,50 @@ pub fn check_receipt_ack(
         return Err(ErrorTag::MeaningUnknownOperation);
     }
     Ok(())
+}
+
+/// Latch's check of a `lease_request` against its own generation and
+/// capabilities: the request's lists must negotiate and include
+/// `seam.lease`. Returns the capabilities both sides use, in latch's order,
+/// which a `lease` reply carries. A failure here is an `error` reply and
+/// closes the channel; a refusal (`LeaseRefusal`) is decided after it.
+pub fn check_lease_request(
+    request: &LeaseRequest,
+    generation: &str,
+    capabilities: &[Capability],
+) -> Result<Vec<Capability>, ErrorTag> {
+    negotiate_for(
+        "seam.lease",
+        generation,
+        capabilities,
+        &request.generation,
+        &request.capabilities.0,
+    )
+}
+
+/// The adapter's check of a lease reply against the request it has open:
+/// a `lease` or `refused` reply must name that request
+/// (`meaning.unknown_operation`), and a `lease` reply's capabilities must
+/// include `seam.lease` (`meaning.no_common_capability`). The adapter does
+/// not open the lease; the relay host verifies it in the agent handshake.
+pub fn check_lease_reply(reply: &LeaseReply, open_request_id: &str) -> Result<(), ErrorTag> {
+    match reply {
+        LeaseReply::Lease {
+            request_id,
+            capabilities,
+            ..
+        } => {
+            if request_id.as_str() != open_request_id {
+                return Err(ErrorTag::MeaningUnknownOperation);
+            }
+            if !capabilities.0.iter().any(|c| c.as_str() == "seam.lease") {
+                return Err(ErrorTag::MeaningNoCommonCapability);
+            }
+            Ok(())
+        }
+        LeaseReply::Refused { request_id, .. } if request_id.as_str() != open_request_id => {
+            Err(ErrorTag::MeaningUnknownOperation)
+        }
+        LeaseReply::Refused { .. } | LeaseReply::Error { .. } => Ok(()),
+    }
 }

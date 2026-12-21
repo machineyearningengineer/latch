@@ -81,6 +81,13 @@ The provider channel splits by direction after `welcome`: the provider
 decodes `HostToProvider` and the relay host decodes `ProviderToHost`, so
 each side accepts only what the other may send.
 
+The lease channel (SEAM C1) also splits by direction: latch decodes
+`LeaseRequest` and the adapter decodes `LeaseReply`. Latch negotiates
+first (generation, then `seam.lease` in common); the adapter checks that a
+reply names its open request (`meaning.unknown_operation`), then that a
+lease's capabilities include `seam.lease`. Every reject closes the
+channel.
+
 ## Signatures
 
 Ed25519. A key ID is the unpadded base64url of SHA-256 over the 32-byte

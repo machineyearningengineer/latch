@@ -600,3 +600,23 @@ export function checkReceiptAnswer(answer, query, approvals) {
 export function checkReceiptAck(operationId, seq, pending) {
   if (!pending.some(([op, s]) => op === operationId && s === seq)) fail('meaning.unknown_operation')
 }
+
+/**
+ * Latch's check of a lease_request against its own generation and
+ * capabilities: they must negotiate and include seam.lease. Returns the
+ * capabilities in use, in latch's order.
+ */
+export function checkLeaseRequest(request, generation, capabilities) {
+  return negotiateFor('seam.lease', generation, capabilities, request.generation, request.capabilities)
+}
+
+/**
+ * The adapter's check of a lease reply against its open request: lease and
+ * refused must name it (meaning.unknown_operation), and a lease's
+ * capabilities must include seam.lease (meaning.no_common_capability).
+ */
+export function checkLeaseReply(reply, openRequestId) {
+  if (reply.type === 'error') return
+  if (reply.request_id !== openRequestId) fail('meaning.unknown_operation')
+  if (reply.type === 'lease' && !reply.capabilities.includes('seam.lease')) fail('meaning.no_common_capability')
+}

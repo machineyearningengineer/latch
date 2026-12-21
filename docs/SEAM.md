@@ -76,7 +76,7 @@ agent session, alone or together.
 
 ### C1. Proof, topology and pairing
 
-**Proof is per connection, not per request.** One `browser_run` becomes many
+**Proof is per connection, not per request.** One `run_workflow` becomes many
 socket operations inside Relay's adapter (`client.ts:102-148`), which latch
 never sees, so latch cannot sign each one. Instead:
 1. The client generates its session key and obtains a lease or grant
@@ -99,8 +99,43 @@ never sees, so latch cannot sign each one. Instead:
 
 | Topology | Path | Tool names | How the adapter gets its lease |
 |---|---|---|---|
-| Fronted | agent → `latch mcp serve` → Relay's adapter → agent socket | `<route>__<tool>` | latch starts the adapter and hands it a provider channel on an inherited file descriptor (never argv or env); the adapter asks for its lease there |
-| Direct | agent → Relay's adapter (for example `jh browser mcp`) → agent socket | bare (`browser_status`) | the adapter asks the local latch daemon over latch's socket, naming the agent from its launch config; attribution is per OS user plus that name |
+| Fronted | agent → `latch mcp serve` → Relay's adapter → agent socket | `<route>__<tool>` | latch starts the adapter with a lease channel on inherited fd 3 (never argv or env); the adapter sends `lease_request` there, naming no agent |
+| Direct | agent → Relay's adapter (for example `jh browser mcp`) → agent socket | bare (`get_status`) | the adapter sends `lease_request` to the local latch daemon over latch's socket, naming the agent from its launch config; attribution is per OS user plus that name |
+
+**Lease channel.** One request and reply serve both topologies
+(`LeaseRequest`, `LeaseReply`, capability `seam.lease`):
+- Framing: one JSON object per line, ended by LF, as on the agent socket;
+  each line is at most 1 MiB and goes through the four decoding stages
+  (Wire).
+- Fronted: latch starts the adapter with fd 3 open on one end of a
+  connected Unix stream socket pair, the lease channel. The adapter treats fd 3 as the lease channel
+  only if it is a Unix stream socket when the adapter starts; otherwise it
+  takes the direct path. The channel is bound to the one agent session
+  latch started the adapter for, so the request names no `agent`. The
+  adapter may send more requests on the same channel, for example to renew
+  before `expires_at_ms`, each with a new `request_id`.
+- Direct: the adapter connects to the latch daemon's socket for adapters
+  (lane E1 gives its path in latch PLAN L3), sends one `lease_request`
+  with `agent` set from its launch config, reads one reply and closes.
+- The request carries the adapter's generation, tool, capabilities, a
+  `request_id`, its session public key, and the scopes and (optionally) the
+  Identities it wants; absent `identities` means every Identity the agent's
+  grant covers. It never carries a grant or token.
+- Latch first negotiates (`meaning.version_mismatch`, then
+  `meaning.no_common_capability` unless `seam.lease` is in common); a
+  failure is an `error` reply and closes the channel. Then it refuses, in
+  this order: `unknown_agent` (direct: `agent` absent or unknown),
+  `wrong_agent` (fronted: `agent` present and not the channel's), `revoked`,
+  `not_granted` (an Identity or scope outside the grant), `unavailable`
+  (latch cannot sign now, for example while locked). Otherwise it replies
+  `lease` with the negotiated capabilities and a `session_lease` envelope
+  delegated to the request's session key, for no more than the grant.
+- The adapter checks only that a reply names its open request
+  (`meaning.unknown_operation`) and that a lease's capabilities include
+  `seam.lease`; it does not open the lease, which the relay host verifies
+  in the agent handshake (step 3). Any reject closes the channel.
+- `fixtures/{accept,reject}/lease-*` pin each case; both runners check
+  them.
 
 **Provider channel.** Separately, the relay host keeps one authenticated
 connection to its custody provider, set up at pairing with keys on both
@@ -119,7 +154,7 @@ transcript.
 
 - Built-in mode: the same handshake, with relay's own grants and its own key
   as the provider key.
-- Grants never appear in `browser_status`, argv, environment variables or
+- Grants never appear in `get_status`, argv, environment variables or
   logs. Status reports the Identity, the provider and a lease ID only.
 - Pairing target: one mechanism, a 6-digit SPAKE2+ code also shown as a QR
   code, replacing manual `cert.pem` exchange. The side showing the code is
@@ -172,7 +207,7 @@ transcript.
 
 - Policy is enforced on the relay host for **every** operation: clicks,
   keys, typing, form fills, uploads, navigation, redirects and each step
-  inside a Luau `browser_run`. Nothing bypasses it. A script is not admitted
+  inside a Luau `run_workflow`. Nothing bypasses it. A script is not admitted
   as a whole: there is no script decision, and each operation it makes is
   authorized on its own.
 - Policy also covers what the page does by itself: relay intercepts
@@ -264,7 +299,7 @@ transcript.
   never exceed its caller's). Only a person raises a level; an agent's
   request to do so is refused.
 - Argument rules (latch PLAN L9) apply to browser tools too: for example
-  `browser_goto.url` limited to listed origins.
+  `open_url`'s `url` limited to listed origins.
 - Without a site adapter, generic clicks and keys cannot prove what they buy.
   Those steps are human steps ("you do this"), never guaranteed transaction
   approval.
@@ -350,7 +385,7 @@ decided as at `default`.
   authorized agent session and never retries a call that may have acted
   (latch PLAN L3). A lost reply is `unknown`.
 - No fixed timeout on a whole workflow: relay's 120 seconds is per Luau
-  handoff. A gated operation inside `browser_run` waits under that handoff
+  handoff. A gated operation inside `run_workflow` waits under that handoff
   timer, not the 15-second ordinary watchdog (`luau/src/main.rs:20`). Status
   is reported while a person acts; cancellation is supported for calls, not
   only events.
@@ -368,12 +403,26 @@ decided as at `default`.
 Job Harness is a third consumer, not a third owner. It does not start
 `latch mcp serve` for the browser: `jh browser mcp` launches `browser-relay`
 directly (`crates/harness-cli/src/browser.rs:11-16, 187-205`), uses bare tool
-names such as `browser_status`, reads `events/stream` (359-395) and applies
-its own verification-handoff policy (290-300). It stays on the direct
-topology (C1). Both tools must:
-- keep its launcher, host pin, bare names, event shape and verification
-  policy working unchanged, with or without latch; with latch, Relay's
-  adapter gets its lease from the local latch daemon;
+names, reads `events/stream` (359-395) and applies its own
+verification-handoff policy (290-300). It stays on the direct topology (C1).
+
+**Tool names.** Relay serves these names (`tools.ts` on Relay `main`, since
+Relay #59): `get_status`, `inspect_page` and `capture_screenshot`
+(observe); `open_url`, `go_back`, `switch_tab` and `close_tab` (navigate);
+`click_element`, `click_point`, `scroll_page`, `press_key`, `type_text`,
+`fill_form` and `upload_file` (interact); `hand_off` (control);
+`run_workflow` (workflow). Relay #59 replaced the earlier `browser_*`
+names (`browser_status`, `browser_run` and the rest) without an alias,
+which broke the bare names Job Harness used; Job Harness now accepts both
+sets. From now on a rename keeps working for one supported window (Wire,
+Versioning: the current and previous release): Relay still accepts the old
+name in `tools/call` without listing it in `tools/list`, names the rename
+in its release notes, and lane S updates this list in the same change.
+
+Both tools must:
+- keep its launcher, host pin, bare names (as above), event shape and
+  verification policy working, with or without latch; with latch, Relay's
+  adapter gets its lease from the local latch daemon (C1, lease channel);
 - pass `ACP_SESSION_TAG` (as `org.job-harness/acp-session`) and the
   allowlisted `org.job-harness/*` keys
   through to relay and into receipts, so operator cards match browser
@@ -634,7 +683,7 @@ We do not fork Chromium for WebAuthn, as Executor Browse does.
   jars meanwhile), stops restoring
   stored jars and offers to delete them. A strict install can lock it off so
   a later prompt or config change cannot turn it on.
-  `browser-relay doctor` and `browser_status` show the setting.
+  `browser-relay doctor` and `get_status` show the setting.
   v5: loading a jar into a third-party browser (Relay R6) is an explicit
   exception, granted per provider, site and Identity (C2), off by default.
 - **D2. Where synced logins live: on the relay host, never in the Hub.**

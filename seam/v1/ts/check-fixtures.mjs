@@ -15,14 +15,14 @@ const keys = Object.fromEntries(Object.entries(keysJson.keys).map(([label, k]) =
 
 /**
  * What the receiver is left with after a reject, from its situation: a
- * handshake reject closes the connection; a pairing reject aborts the
+ * handshake or lease-channel reject closes the connection; a pairing reject aborts the
  * pairing; a reject for an operation it holds, or one waiting on a dispatch
  * ack, refuses that operation; a provider message showing the host missed
  * revocation entries makes it sync first; anything else refuses the message
  * alone.
  */
 const disposition = (f, tag) =>
-  f.message === 'Handshake' || f.message === 'ProviderHandshake'
+  ['Handshake', 'ProviderHandshake', 'LeaseRequest', 'LeaseReply'].includes(f.message)
     ? 'connection_closed_no_operation'
     : f.message === 'Pairing'
       ? 'pairing_aborted'
@@ -75,6 +75,10 @@ function run(f) {
     else if (value.type === 'receipt_answer') seam.checkReceiptAnswer(value, ctx.query, ctx.approvals)
   } else if (f.message === 'Pairing') {
     runPairing(value, ctx)
+  } else if (f.message === 'LeaseRequest') {
+    seam.checkLeaseRequest(value, ctx.latch.generation, ctx.latch.capabilities)
+  } else if (f.message === 'LeaseReply') {
+    seam.checkLeaseReply(value, ctx.request_id)
   }
 }
 

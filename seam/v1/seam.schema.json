@@ -158,7 +158,7 @@
       "type": "string",
       "maxLength": 64,
       "pattern": "^[a-z][a-z0-9_.-]{0,63}$",
-      "description": "A capability name. Unknown names are ignored; only the intersection of both lists is used. seam/v1 defines seam.core (agent connections, descriptors, decisions, approvals, receipts), seam.money (adapter evidence and spend), seam.provider (the provider channel), seam.pairing (SPAKE2+ pairing) and seam.caller_meta (the caller field)."
+      "description": "A capability name. Unknown names are ignored; only the intersection of both lists is used. seam/v1 defines seam.core (agent connections, descriptors, decisions, approvals, receipts), seam.money (adapter evidence and spend), seam.provider (the provider channel), seam.pairing (SPAKE2+ pairing), seam.caller_meta (the caller field) and seam.lease (the lease request)."
     },
     "ChannelBinding": {
       "description": "What the handshake proof binds besides the nonce: unix (a local or SSH-forwarded Unix socket; nothing else) or tls-exporter (the pinned TLS connection's exporter value).",
@@ -577,7 +577,7 @@
       "maxItems": 256
     },
     "ErrorTag": {
-      "description": "Why a message was rejected. The prefix is the decoding stage that rejected it. The set is closed: a new tag arrives only with a new capability. seam.pairing adds auth.bad_share and auth.bad_confirmation; seam.provider adds meaning.wrong_channel, meaning.stale_sequence, meaning.sequence_gap, meaning.unknown_operation and meaning.approval_consumed.",
+      "description": "Why a message was rejected. The prefix is the decoding stage that rejected it. The set is closed: a new tag arrives only with a new capability. seam.pairing adds auth.bad_share and auth.bad_confirmation; seam.provider adds meaning.wrong_channel, meaning.stale_sequence, meaning.sequence_gap, meaning.unknown_operation and meaning.approval_consumed; seam.lease uses meaning.unknown_operation.",
       "enum": [
         "parse.too_large",
         "parse.malformed",
@@ -1528,6 +1528,133 @@
             }
           }
         }
+      ]
+    },
+    "LeaseRequest": {
+      "description": "Relay's adapter to latch: asks for a session lease delegated to the adapter's own session key (SEAM C0, C1). The same message serves both topologies: on the lease channel latch hands a fronted adapter on fd 3, agent is absent, because the channel is already bound to one agent session; on the latch daemon's socket in the direct topology, agent names the agent from the adapter's launch config. Needs seam.lease.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "generation",
+        "tool",
+        "capabilities",
+        "request_id",
+        "session_key",
+        "scopes"
+      ],
+      "properties": {
+        "type": {
+          "const": "lease_request"
+        },
+        "generation": {
+          "$ref": "#/$defs/Generation"
+        },
+        "tool": {
+          "$ref": "#/$defs/Tool"
+        },
+        "capabilities": {
+          "$ref": "#/$defs/Capabilities"
+        },
+        "request_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "session_key": {
+          "$ref": "#/$defs/PublicKey"
+        },
+        "agent": {
+          "$ref": "#/$defs/AgentName"
+        },
+        "identities": {
+          "$ref": "#/$defs/IdentityNames"
+        },
+        "scopes": {
+          "$ref": "#/$defs/Scopes"
+        }
+      }
+    },
+    "LeaseReply": {
+      "description": "Latch to Relay's adapter: the answer to one lease_request (SEAM C1).",
+      "oneOf": [
+        {
+          "description": "The lease, a signed session_lease envelope delegated to the request's session_key. The adapter does not open it: the relay host verifies it in the agent handshake. capabilities is the negotiated intersection, in latch's order.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "request_id",
+            "capabilities",
+            "lease"
+          ],
+          "properties": {
+            "type": {
+              "const": "lease"
+            },
+            "request_id": {
+              "$ref": "#/$defs/Id"
+            },
+            "capabilities": {
+              "$ref": "#/$defs/Capabilities"
+            },
+            "lease": {
+              "$ref": "#/$defs/Envelope"
+            }
+          }
+        },
+        {
+          "description": "Latch decoded the request and will not issue a lease for it. The channel stays open for another request.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "request_id",
+            "reason"
+          ],
+          "properties": {
+            "type": {
+              "const": "refused"
+            },
+            "request_id": {
+              "$ref": "#/$defs/Id"
+            },
+            "reason": {
+              "$ref": "#/$defs/LeaseRefusal"
+            }
+          }
+        },
+        {
+          "description": "Either side: a frame failed to decode or negotiate, and the channel closes.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "tag"
+          ],
+          "properties": {
+            "type": {
+              "const": "error"
+            },
+            "tag": {
+              "$ref": "#/$defs/ErrorTag"
+            },
+            "message": {
+              "$ref": "#/$defs/ErrorText"
+            },
+            "supported": {
+              "$ref": "#/$defs/Generations"
+            }
+          }
+        }
+      ]
+    },
+    "LeaseRefusal": {
+      "description": "Why latch refused a lease_request, checked in this order: unknown_agent (direct: agent absent or not one latch knows), wrong_agent (fronted: agent present and not the channel's), revoked (the agent session is revoked), not_granted (an Identity or scope the agent's grant does not cover), unavailable (latch cannot sign now, for example while it is locked).",
+      "enum": [
+        "unknown_agent",
+        "wrong_agent",
+        "revoked",
+        "not_granted",
+        "unavailable"
       ]
     },
     "PublicKey": {

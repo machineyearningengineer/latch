@@ -166,3 +166,9 @@ export function checkReceiptAnswer(
 ): void
 /** `pending` is a list of [operation_id, seq]. */
 export function checkReceiptAck(operationId: string, seq: number, pending: [string, number][]): void
+export function checkLeaseRequest(
+  request: { generation: string; capabilities: string[] },
+  generation: string,
+  capabilities: string[],
+): string[]
+export function checkLeaseReply(reply: { type: string; request_id?: string; capabilities?: string[] }, openRequestId: string): void
