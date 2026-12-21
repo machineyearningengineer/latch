@@ -22,7 +22,7 @@ use thiserror::Error;
 use zeroize::Zeroizing;
 
 use crate::custody::crypto::MasterKey;
-use crate::oidc::{Issuer, KeyBackend, KeyState};
+use crate::oidc::{Issuer, IssuerKey, KeyBackend, KeyState};
 use crate::store::Store;
 
 const DR_MAGIC: &[u8; 16] = b"LATCH-HUB-DR-V1\0";
@@ -142,46 +142,22 @@ pub fn create_hub_backup(
     let _ = std::fs::remove_file(&tmp_snap);
 
     let seed = Zeroizing::new(hub_identity.to_bytes());
+    let oidc_issuer = Issuer::load(state_dir)?;
     let payload = BackupPayload {
-        version: 1,
+        // An archive with an issuer is version 2, so a binary that predates
+        // the issuer refuses it rather than restoring without it.
+        version: if oidc_issuer.is_some() { 2 } else { 1 },
         master_key_bytes: master_key.as_bytes().to_vec(),
         hub_identity_seed: seed.to_vec(),
         sqlite_db_bytes: sqlite_db_bytes.clone(),
         enrollment: crate::presence::load(&db_path)?,
-        oidc_issuer: Issuer::load(state_dir)?,
+        oidc_issuer,
     };
     let plaintext = Zeroizing::new(
         serde_json::to_vec(&payload).map_err(|e| BackupError::Crypto(e.to_string()))?,
     );
 
-    let mut salt = [0u8; SALT_LEN];
-    let mut nonce_bytes = [0u8; NONCE_LEN];
-    getrandom::fill(&mut salt).map_err(|e| BackupError::Crypto(format!("salt rng failed: {e}")))?;
-    getrandom::fill(&mut nonce_bytes)
-        .map_err(|e| BackupError::Crypto(format!("nonce rng failed: {e}")))?;
-
-    let derived = derive_passphrase_key(passphrase.as_bytes(), &salt)?;
-    let cipher = ChaCha20Poly1305::new_from_slice(&*derived)
-        .map_err(|_| BackupError::Crypto("invalid derived key".to_owned()))?;
-    let mut aad = Vec::with_capacity(DR_MAGIC.len() + SALT_LEN);
-    aad.extend_from_slice(DR_MAGIC);
-    aad.extend_from_slice(&salt);
-
-    let ciphertext = cipher
-        .encrypt(
-            Nonce::from_slice(&nonce_bytes),
-            Payload {
-                msg: &plaintext,
-                aad: &aad,
-            },
-        )
-        .map_err(|_| BackupError::Crypto("backup encryption failed".to_owned()))?;
-
-    let mut archive = Vec::with_capacity(DR_MAGIC.len() + SALT_LEN + NONCE_LEN + ciphertext.len());
-    archive.extend_from_slice(DR_MAGIC);
-    archive.extend_from_slice(&salt);
-    archive.extend_from_slice(&nonce_bytes);
-    archive.extend_from_slice(&ciphertext);
+    let archive = seal_archive(&plaintext, passphrase)?;
 
     if let Some(parent) = out_file.parent() {
         std::fs::create_dir_all(parent)?;
@@ -241,8 +217,9 @@ pub fn restore_hub_backup(
 
     let payload: BackupPayload =
         serde_json::from_slice(&plaintext).map_err(|_| BackupError::InvalidArchive)?;
-    if payload.version != 1 {
-        return Err(BackupError::InvalidArchive);
+    match (payload.version, payload.oidc_issuer.is_some()) {
+        (1, false) | (2, true) => {}
+        _ => return Err(BackupError::InvalidArchive),
     }
     let mk_bytes: [u8; 32] = payload
         .master_key_bytes
@@ -269,6 +246,20 @@ pub fn restore_hub_backup(
     // The issuer goes in first, so a restore that fails later still leaves
     // its tombstones in place and `oidc init` refused.
     let issuer_lock = Issuer::lock(target_state_dir)?;
+    // Every check that can refuse runs before the first write, so a refused
+    // restore leaves the target as it was.
+    let db_path = target_state_dir.join("state.db");
+    let enroll = match payload.enrollment {
+        None => None,
+        Some(e) if !matches!(e, crate::presence::Enrollment::Hub { .. }) => {
+            return Err(BackupError::InvalidArchive);
+        }
+        Some(e) => match crate::presence::load(&db_path)? {
+            None => Some(e),
+            Some(key) if serde_json::to_vec(&key).ok() == serde_json::to_vec(&e).ok() => None,
+            Some(_) => return Err(BackupError::InvalidArchive),
+        },
+    };
     match (issuer_lock.load()?, &payload.oidc_issuer) {
         (Some(existing), Some(issuer)) if same_issuer(&existing, issuer) => {}
         (Some(_), _) => {
@@ -280,17 +271,9 @@ pub fn restore_hub_backup(
         (None, None) => {}
     }
 
-    let db_path = target_state_dir.join("state.db");
     // Install the pin before replacing the database. Never import live assertions.
-    if let Some(enrollment) = payload.enrollment {
-        if !matches!(enrollment, crate::presence::Enrollment::Hub { .. }) {
-            return Err(BackupError::InvalidArchive);
-        }
-        match crate::presence::load(&db_path)? {
-            None => crate::presence::enroll(&db_path, &enrollment)?,
-            Some(key) if serde_json::to_vec(&key).ok() == serde_json::to_vec(&enrollment).ok() => {}
-            Some(_) => return Err(BackupError::InvalidArchive),
-        }
+    if let Some(enrollment) = enroll {
+        crate::presence::enroll(&db_path, &enrollment)?;
     }
     let _ = std::fs::remove_file(target_state_dir.join("state.db-wal"));
     let _ = std::fs::remove_file(target_state_dir.join("state.db-shm"));
@@ -329,16 +312,65 @@ pub fn restore_hub_backup(
     })
 }
 
-/// The same issuer with the same keys and grant history; publication
-/// times may differ.
+/// The same issuer with the same keys, key material included, and grant
+/// history; publication times may differ.
 fn same_issuer(a: &Issuer, b: &Issuer) -> bool {
-    let keys = |i: &Issuer| -> Vec<(String, KeyState)> {
-        i.keys().map(|(k, s)| (k.kid().to_owned(), s)).collect()
+    let keys = |i: &Issuer| -> Vec<(IssuerKey, KeyState)> {
+        i.keys().map(|(k, s)| (k.clone(), s)).collect()
     };
     a.issuer() == b.issuer()
         && a.instance() == b.instance()
         && keys(a) == keys(b)
         && a.grants().eq(b.grants())
+}
+
+/// What `hub restore` tells the operator after restoring into `dir`.
+#[must_use]
+pub fn restore_notes(rep: &BackupReport, dir: &Path) -> Vec<String> {
+    let app = latch_kernel::brand::APP_NAME;
+    let q = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
+    let (dir_q, key_q) = (q(dir), q(&dir.join("master.key")));
+    let mut notes = Vec::new();
+    if cfg!(target_os = "macos") {
+        notes.push(format!(
+            "the restored master key is {key_q}; this Mac uses its Keychain key unless told \
+             otherwise, so pass --master-key-file {key_q} to hub serve and oidc commands"
+        ));
+    }
+    if rep.oidc_issuer {
+        let live = if rep.live_grants.is_empty() {
+            "none".to_owned()
+        } else {
+            rep.live_grants.join(", ")
+        };
+        notes.push(format!(
+            "restored the OIDC issuer with the grant names retired as of this backup. Before \
+             serving, retire again every grant retired since, listed here or not: {app} oidc \
+             retire-grant --hub --state-dir {dir_q} --grant <name>. Grants this backup still \
+             signs for: {live}"
+        ));
+    } else {
+        notes.push(
+            "this archive has no OIDC issuer; if the Hub had one, its retired grant names are \
+             not restored, so do not reuse them"
+                .to_owned(),
+        );
+    }
+    let key_flag = if cfg!(target_os = "macos") {
+        format!(" --master-key-file {key_q}")
+    } else {
+        String::new()
+    };
+    for kid in &rep.enclave_keys {
+        notes.push(format!(
+            "issuer key {kid} lives in the Secure Enclave of the Mac that made this backup and \
+             signs nowhere else. On any other machine run `{app} oidc rotate --prepare --hub \
+             --state-dir {dir_q}{key_flag}` (it replaces a pending Enclave key), `{app} oidc \
+             publish --hub --state-dir {dir_q}{key_flag} --out <dir>`, upload the files, then `{app} oidc rotate --activate --hub --state-dir \
+             {dir_q}{key_flag}`"
+        ));
+    }
+    notes
 }
 
 /// Grant names the issuer can still sign for.
@@ -361,6 +393,39 @@ fn enclave_keys(issuer: Option<&Issuer>) -> Vec<String> {
         })
         .map(|(key, _)| key.kid().to_owned())
         .collect()
+}
+
+/// Encrypts a serialized payload into a `LATCH-HUB-DR-V1` archive.
+fn seal_archive(plaintext: &[u8], passphrase: &str) -> Result<Vec<u8>, BackupError> {
+    let mut salt = [0u8; SALT_LEN];
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    getrandom::fill(&mut salt).map_err(|e| BackupError::Crypto(format!("salt rng failed: {e}")))?;
+    getrandom::fill(&mut nonce_bytes)
+        .map_err(|e| BackupError::Crypto(format!("nonce rng failed: {e}")))?;
+
+    let derived = derive_passphrase_key(passphrase.as_bytes(), &salt)?;
+    let cipher = ChaCha20Poly1305::new_from_slice(&*derived)
+        .map_err(|_| BackupError::Crypto("invalid derived key".to_owned()))?;
+    let mut aad = Vec::with_capacity(DR_MAGIC.len() + SALT_LEN);
+    aad.extend_from_slice(DR_MAGIC);
+    aad.extend_from_slice(&salt);
+
+    let ciphertext = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: plaintext,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| BackupError::Crypto("backup encryption failed".to_owned()))?;
+
+    let mut archive = Vec::with_capacity(DR_MAGIC.len() + SALT_LEN + NONCE_LEN + ciphertext.len());
+    archive.extend_from_slice(DR_MAGIC);
+    archive.extend_from_slice(&salt);
+    archive.extend_from_slice(&nonce_bytes);
+    archive.extend_from_slice(&ciphertext);
+    Ok(archive)
 }
 
 fn derive_passphrase_key(
@@ -555,6 +620,104 @@ mod tests {
         for file in ["state.db", "master.key", "hub-identity.sealed"] {
             assert!(!dst.join(file).exists(), "{file} was written");
         }
+    }
+
+    const PASS: &str = "correct-horse-battery-staple";
+
+    fn write_archive(path: &Path, payload: &BackupPayload) {
+        let plain = serde_json::to_vec(payload).unwrap();
+        std::fs::write(path, seal_archive(&plain, PASS).unwrap()).unwrap();
+    }
+
+    fn payload(mk: &MasterKey, version: u8, issuer: Option<Issuer>) -> BackupPayload {
+        BackupPayload {
+            version,
+            master_key_bytes: mk.as_bytes().to_vec(),
+            hub_identity_seed: vec![0x11; 32],
+            sqlite_db_bytes: Vec::new(),
+            enrollment: None,
+            oidc_issuer: issuer,
+        }
+    }
+
+    #[test]
+    fn a_refused_restore_leaves_the_target_unchanged() {
+        let base = tempfile::tempdir().unwrap();
+        let (src, dst) = (base.path().join("src"), base.path().join("dst"));
+        let archive = base.path().join("hub.dr");
+        std::fs::create_dir_all(&src).unwrap();
+        let mk = hub_with_retired_grant(&src);
+        let issuer = Issuer::load(&src).unwrap().unwrap();
+        // The issuer checks pass; the enrollment is refused after them.
+        let mut bad_pin = payload(&mk, 2, Some(issuer.clone()));
+        bad_pin.enrollment = Some(crate::presence::Enrollment::Mac {
+            public: vec![1],
+            wrapped: vec![2],
+        });
+        // The version says whether an issuer is present, so a binary that
+        // predates it refuses an archive with one instead of dropping it.
+        let refused = [
+            bad_pin,
+            payload(&mk, 1, Some(issuer.clone())),
+            payload(&mk, 2, None),
+            payload(&mk, 3, Some(issuer)),
+        ];
+        for (i, p) in refused.iter().enumerate() {
+            write_archive(&archive, p);
+            let err = restore_hub_backup(&archive, PASS, &dst).unwrap_err();
+            assert!(
+                matches!(err, BackupError::InvalidArchive),
+                "case {i}: {err}"
+            );
+            assert!(Issuer::load(&dst).unwrap().is_none(), "case {i}");
+            for file in ["state.db", "master.key", "hub-identity.sealed"] {
+                assert!(!dst.join(file).exists(), "case {i}: {file} was written");
+            }
+        }
+        create_hub_backup(&src, &mk, PASS, &archive).unwrap();
+        restore_hub_backup(&archive, PASS, &dst).unwrap();
+        assert!(Issuer::load(&dst).unwrap().is_some());
+    }
+
+    #[test]
+    fn restore_refuses_the_same_key_id_with_other_material() {
+        let base = tempfile::tempdir().unwrap();
+        let (src, dst) = (base.path().join("src"), base.path().join("dst"));
+        let archive = base.path().join("hub.dr");
+        std::fs::create_dir_all(&src).unwrap();
+        let mk = hub_with_retired_grant(&src);
+        create_hub_backup(&src, &mk, PASS, &archive).unwrap();
+        let mut state = serde_json::to_value(Issuer::load(&src).unwrap().unwrap()).unwrap();
+        state["keys"][0]["key"]["material"] = "ZGFtYWdlZA==".into();
+        let damaged: Issuer = serde_json::from_value(state).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        Issuer::lock(&dst).unwrap().save(&damaged).unwrap();
+        let err = restore_hub_backup(&archive, PASS, &dst).unwrap_err();
+        assert!(matches!(err, BackupError::IssuerConflict(_)), "{err}");
+        assert!(!dst.join("master.key").exists());
+    }
+
+    #[test]
+    fn restore_notes_always_ask_for_later_retirements_and_quote_paths() {
+        let rep = BackupReport {
+            archive_bytes: 0,
+            sqlite_bytes: 0,
+            hub_public_key_hex: String::new(),
+            oidc_issuer: true,
+            enclave_keys: vec!["k1".to_owned()],
+            live_grants: Vec::new(),
+        };
+        let notes = restore_notes(&rep, Path::new("/srv/hub's state")).join("\n");
+        assert!(
+            notes.contains("retire again every grant retired since"),
+            "{notes}"
+        );
+        assert!(notes.contains("still signs for: none"), "{notes}");
+        assert!(
+            notes.contains("--state-dir '/srv/hub'\\''s state'"),
+            "{notes}"
+        );
+        assert!(notes.contains("rotate --prepare"), "{notes}");
     }
 
     #[test]

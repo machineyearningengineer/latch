@@ -126,8 +126,8 @@ fn rotation_publishes_before_signing_and_retires_after_expiry() {
     let old_kid = issuer.keys().next().unwrap().0.kid().to_owned();
     let old_token = issuer.mint(&master, &request(), T0).unwrap();
 
-    issuer.prepare(software(&master), T0 + 10).unwrap();
-    assert!(issuer.prepare(software(&master), T0 + 10).is_err());
+    issuer.prepare(&master, software(&master), T0 + 10).unwrap();
+    assert!(issuer.prepare(&master, software(&master), T0 + 10).is_err());
     let token = issuer.mint(&master, &request(), T0 + 10).unwrap();
     assert_eq!(
         part(&token, 0)["kid"],
@@ -172,7 +172,7 @@ fn activation_needs_the_whole_published_jwks_and_a_key_that_signs_here() {
     let master = MasterKey::generate().unwrap();
     let out = tempfile::tempdir().unwrap();
     let mut issuer = active(&master);
-    issuer.prepare(software(&master), T0 + 10).unwrap();
+    issuer.prepare(&master, software(&master), T0 + 10).unwrap();
     issuer.publish(out.path(), T0 + 20).unwrap();
     let live = issuer.jwks(T0 + 20).unwrap();
     let keys = live["keys"].as_array().unwrap();
@@ -206,6 +206,39 @@ fn activation_needs_the_whole_published_jwks_and_a_key_that_signs_here() {
     assert!(err.to_string().contains("stays next"), "{err}");
     assert_eq!(issuer.keys().nth(1).unwrap().1, KeyState::Next);
     assert_eq!(issuer.activate(&master, &live, T0 + 30).unwrap(), next_kid);
+}
+
+#[test]
+fn a_next_enclave_key_that_cannot_sign_here_is_replaced() {
+    let master = MasterKey::generate().unwrap();
+    let mut issuer = active(&master);
+    issuer.prepare(&master, software(&master), T0 + 10).unwrap();
+    // A software next key under another master key stays: that is a wrong
+    // master key, not a stranded key.
+    let other = MasterKey::generate().unwrap();
+    assert!(issuer.prepare(&other, software(&other), T0 + 11).is_err());
+    // The same key held by an Enclave this machine cannot use is replaced.
+    let mut state = serde_json::to_value(&issuer).unwrap();
+    let next = state["keys"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|k| k["state"] == "next")
+        .unwrap();
+    next["key"]["backend"] = "enclave".into();
+    next["key"]["material"] = "bm90LWEtd3JhcHBlZC1rZXk=".into();
+    let stranded = next["key"]["kid"].as_str().unwrap().to_owned();
+    let mut issuer: Issuer = serde_json::from_value(state).unwrap();
+    let fresh = software(&master);
+    let fresh_kid = fresh.kid().to_owned();
+    let replaced = issuer.prepare(&master, fresh, T0 + 12).unwrap();
+    assert_eq!(replaced.as_deref(), Some(stranded.as_str()));
+    let next: Vec<_> = issuer
+        .keys()
+        .filter(|(_, s)| *s == KeyState::Next)
+        .map(|(k, _)| k.kid().to_owned())
+        .collect();
+    assert_eq!(next, vec![fresh_kid]);
 }
 
 #[test]

@@ -146,9 +146,12 @@ async fn rotate(args: &[String]) -> CliResult {
     if prepare {
         let lock = Issuer::lock(&target.state_dir)?;
         let mut issuer = loaded(lock.load()?)?;
-        let key = new_key(args, &target.master()?)?;
+        let master = target.master()?;
+        let key = new_key(args, &master)?;
         let kid = key.kid().to_owned();
-        issuer.prepare(key, now())?;
+        if let Some(old) = issuer.prepare(&master, key, now())? {
+            println!("replaced next key {old}, which cannot sign on this machine");
+        }
         lock.save(&issuer)?;
         println!("prepared {kid}");
         println!(

@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use super::OidcError;
-use super::key::IssuerKey;
+use super::key::{IssuerKey, KeyBackend};
 use super::store::write_atomic;
 use crate::custody::crypto::MasterKey;
 
@@ -327,12 +327,29 @@ impl Issuer {
     }
 
     /// Adds a next key. It is published by the next `publish` and signs
-    /// nothing until `activate`.
-    pub fn prepare(&mut self, key: IssuerKey, now: u64) -> Result<(), OidcError> {
-        if self.keys.iter().any(|e| e.state == KeyState::Next) {
-            return Err(OidcError::Rotation(
-                "a next key is already prepared; publish it, then activate it".to_owned(),
-            ));
+    /// nothing until `activate`. A next Secure Enclave key that cannot sign
+    /// here (restored onto another Mac) has signed nothing and never could,
+    /// so it is replaced; its kid is returned. Any other next key stays.
+    pub fn prepare(
+        &mut self,
+        master: &MasterKey,
+        key: IssuerKey,
+        now: u64,
+    ) -> Result<Option<String>, OidcError> {
+        let mut replaced = None;
+        if let Some(i) = self.keys.iter().position(|e| e.state == KeyState::Next) {
+            let next = &self.keys[i].key;
+            let stranded = next.backend() == KeyBackend::Enclave
+                && next
+                    .sign(master, b"latch oidc issuer key prepare probe")
+                    .is_err();
+            if !stranded {
+                return Err(OidcError::Rotation(
+                    "a next key is already prepared; publish it, then activate it".to_owned(),
+                ));
+            }
+            replaced = Some(next.kid().to_owned());
+            self.keys.remove(i);
         }
         self.prune(now);
         self.keys.push(KeyEntry {
@@ -341,7 +358,7 @@ impl Issuer {
             created: now,
             published: None,
         });
-        Ok(())
+        Ok(replaced)
     }
 
     /// Switches signing to the next key, but only when it has been
