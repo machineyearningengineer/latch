@@ -665,6 +665,15 @@ fn cmd_hub_backup(args: &[String]) -> ExitCode {
                 rep.archive_bytes,
                 rep.hub_public_key_hex
             );
+            if rep.oidc_issuer {
+                println!("included the OIDC issuer and its retired grant names");
+            }
+            for kid in &rep.unusable_keys {
+                eprintln!(
+                    "warning: issuer key {kid} does not open with this master key, so no restore \
+                     can sign with it; fix it before relying on this backup"
+                );
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -698,6 +707,9 @@ fn cmd_hub_restore(args: &[String]) -> ExitCode {
                 rep.sqlite_bytes,
                 rep.hub_public_key_hex
             );
+            for note in crate::hub::backup::restore_notes(&rep, &state_dir) {
+                println!("{note}");
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {
