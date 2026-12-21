@@ -6,9 +6,26 @@
         "seam.lease"
       ],
       "generation": "seam/v1"
+    },
+    "lease_state": {
+      "channel": "direct",
+      "grant": {
+        "agent": "claude-code",
+        "direct": true,
+        "expired": false,
+        "identities": [
+          "work"
+        ],
+        "revoked": false,
+        "scopes": [
+          "act",
+          "observe"
+        ]
+      },
+      "unavailable": false
     }
   },
-  "description": "A direct adapter asks the latch daemon, naming the agent from its launch config, one Identity and both scopes.",
+  "description": "A direct adapter asks the latch daemon, naming the agent from its launch config, one Identity and both scopes. Latch issues it.",
   "expect": {
     "accept": true
   },

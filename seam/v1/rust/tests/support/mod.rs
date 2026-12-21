@@ -278,10 +278,18 @@ pub fn run(fixture: &Value, keys: &BTreeMap<String, VerifyingKey>) -> Result<(),
             let capabilities: Vec<Capability> = from(&latch["capabilities"]);
             let generation = latch["generation"].as_str().expect("generation");
             check_lease_request(&request, generation, &capabilities)?;
+            if let Some(st) = ctx.get("lease_state") {
+                lease::check_refusal(&request, st, ctx.get("refusal"));
+            }
         }
         Target::LeaseReply => {
             let reply: LeaseReply = from(&value);
-            check_lease_reply(&reply, ctx["request_id"].as_str().expect("request_id"))?;
+            let offered: Vec<Capability> = from(&ctx["offered"]);
+            check_lease_reply(
+                &reply,
+                ctx["request_id"].as_str().expect("request_id"),
+                &offered,
+            )?;
         }
         _ => {}
     }

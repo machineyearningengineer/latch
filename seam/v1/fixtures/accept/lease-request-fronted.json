@@ -6,9 +6,27 @@
         "seam.lease"
       ],
       "generation": "seam/v1"
+    },
+    "lease_state": {
+      "channel": "fronted",
+      "channel_agent": "claude-code",
+      "grant": {
+        "agent": "claude-code",
+        "direct": true,
+        "expired": false,
+        "identities": [
+          "work"
+        ],
+        "revoked": false,
+        "scopes": [
+          "act",
+          "observe"
+        ]
+      },
+      "unavailable": false
     }
   },
-  "description": "A fronted adapter asks on fd 3 for an act lease for its own session key; it names no agent.",
+  "description": "A fronted adapter asks on fd 3 for an act lease for its own session key; it names no agent. Latch issues it.",
   "expect": {
     "accept": true
   },

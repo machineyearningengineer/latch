@@ -103,39 +103,78 @@ never sees, so latch cannot sign each one. Instead:
 | Direct | agent → Relay's adapter (for example `jh browser mcp`) → agent socket | bare (`get_status`) | the adapter sends `lease_request` to the local latch daemon over latch's socket, naming the agent from its launch config; attribution is per OS user plus that name |
 
 **Lease channel.** One request and reply serve both topologies
-(`LeaseRequest`, `LeaseReply`, capability `seam.lease`):
-- Framing: one JSON object per line, ended by LF, as on the agent socket;
-  each line is at most 1 MiB and goes through the four decoding stages
-  (Wire).
-- Fronted: latch starts the adapter with fd 3 open on one end of a
-  connected Unix stream socket pair, the lease channel. The adapter treats fd 3 as the lease channel
-  only if it is a Unix stream socket when the adapter starts; otherwise it
-  takes the direct path. The channel is bound to the one agent session
-  latch started the adapter for, so the request names no `agent`. The
-  adapter may send more requests on the same channel, for example to renew
-  before `expires_at_ms`, each with a new `request_id`.
-- Direct: the adapter connects to the latch daemon's socket for adapters
-  (lane E1 gives its path in latch PLAN L3), sends one `lease_request`
-  with `agent` set from its launch config, reads one reply and closes.
+(`LeaseRequest`, `LeaseReply`, capability `seam.lease`).
+
+*Transport.*
+- Framing: JSON lines, one object per line ended by LF, each line at most
+  1 MiB and decoded through the four stages (Wire).
+- Fronted: `latch mcp serve` starts Relay's adapter with fd 3 open on one
+  end of a connected Unix stream socket pair and passes `--lease-fd 3`.
+  The flag names a descriptor, not a grant, so it may be in argv. The
+  adapter reads a lease channel only when given the flag, and exits with
+  an error if that descriptor is not a Unix stream socket; it never guesses
+  from an inherited descriptor and never falls back to the direct path.
+  Latch closes fd 3 in every other child. The channel is bound to the one
+  agent session latch started the adapter for. If it closes, the adapter
+  stops admitting new connections and exits once its lease expires.
+- Direct: the adapter connects to the latch daemon's lease socket,
+  `lease.sock` in latch's state directory (`$LATCH_HOME`, else
+  `~/.latch`, which latch keeps at mode 0700). The daemon accepts a
+  connection only from its own OS user, checked with the socket's peer
+  credentials. The adapter sends one `lease_request` with `agent` set from
+  its launch config, reads one reply, and latch closes the connection. If
+  the socket is missing or refuses, the adapter fails closed and tells the
+  person to start latch. There is no silent fallback to built-in mode
+  (Wire, Versioning).
+
+*Request and reply.*
 - The request carries the adapter's generation, tool, capabilities, a
-  `request_id`, its session public key, and the scopes and (optionally) the
-  Identities it wants; absent `identities` means every Identity the agent's
-  grant covers. It never carries a grant or token.
-- Latch first negotiates (`meaning.version_mismatch`, then
-  `meaning.no_common_capability` unless `seam.lease` is in common); a
-  failure is an `error` reply and closes the channel. Then it refuses, in
-  this order: `unknown_agent` (direct: `agent` absent or unknown),
-  `wrong_agent` (fronted: `agent` present and not the channel's), `revoked`,
-  `not_granted` (an Identity or scope outside the grant), `unavailable`
-  (latch cannot sign now, for example while locked). Otherwise it replies
-  `lease` with the negotiated capabilities and a `session_lease` envelope
-  delegated to the request's session key, for no more than the grant.
-- The adapter checks only that a reply names its open request
-  (`meaning.unknown_operation`) and that a lease's capabilities include
-  `seam.lease`; it does not open the lease, which the relay host verifies
-  in the agent handshake (step 3). Any reject closes the channel.
-- `fixtures/{accept,reject}/lease-*` pin each case; both runners check
-  them.
+  `request_id`, its session public key, the scopes it wants and optionally
+  the Identities; absent `identities` means every Identity the grant
+  covers. It never carries a grant or token.
+- At most one request is outstanding on a channel. The adapter sends the
+  next only after the reply, and replies come in request order.
+- Latch first negotiates the request: `meaning.version_mismatch`, then
+  `meaning.no_common_capability` unless `seam.lease` is in common. A
+  failure is an `error` reply and latch closes the channel.
+- Then latch decides, in this order: `unavailable` (it cannot sign now,
+  for example while locked); fronted only, `wrong_agent` (the request
+  names an agent other than the channel's) and `revoked` (the channel's
+  agent session is revoked); then `not_granted` for anything else about
+  authority. A lease is never longer, wider or older than its grant: an
+  expired grant, an Identity or scope outside it, and a request after the
+  grant's revoke is logged are all refused.
+- **Direct authority.** The daemon issues a direct lease only from a grant
+  the person made eligible for direct use with that agent name (lane E1
+  names the setting in latch PLAN L3). A grant for a fronted agent session
+  is never issued on the lease socket. Every other refusal on the direct
+  path is `not_granted`: an unknown agent, a grant not eligible, or a
+  revoked or expired one. So a caller under the same OS user learns
+  nothing about which agents exist or were revoked. Under one OS user an
+  agent name is attribution, not a boundary (C0).
+- A `lease` reply carries the negotiated capabilities, a `session_lease`
+  envelope delegated to the request's session key, and copies of the
+  lease's `lease_id` and `expires_at_ms`. The adapter uses the copies only
+  to schedule renewal and does not open the lease; the relay host verifies
+  it in the agent handshake (step 3).
+- The adapter rejects a reply that names another request
+  (`meaning.unknown_operation`), or a lease whose capabilities lack
+  `seam.lease` or name one the request did not offer
+  (`meaning.no_common_capability`). It then closes the channel.
+
+*Renewal and revocation.*
+- Fronted: before `expires_at_ms` the adapter asks again on the same
+  channel with a new `request_id`. A renewed lease takes effect at the
+  adapter's next agent connection: an open connection stays bound to the
+  lease it was opened with until that lease expires or is revoked. Direct:
+  the adapter opens a new connection and asks again.
+- A revoke (C5) applies to every lease issued for its target, whenever it
+  was issued. Latch logs the revoke before it refuses further requests,
+  so a lease issued after the revoke is logged never exists, and one
+  issued before it is cut with the rest.
+
+`fixtures/{accept,reject}/lease-*` pin each check and each refusal in
+order; both runners check them.
 
 **Provider channel.** Separately, the relay host keeps one authenticated
 connection to its custody provider, set up at pairing with keys on both
@@ -413,11 +452,14 @@ Relay #59): `get_status`, `inspect_page` and `capture_screenshot`
 `fill_form` and `upload_file` (interact); `hand_off` (control);
 `run_workflow` (workflow). Relay #59 replaced the earlier `browser_*`
 names (`browser_status`, `browser_run` and the rest) without an alias,
-which broke the bare names Job Harness used; Job Harness now accepts both
-sets. From now on a rename keeps working for one supported window (Wire,
-Versioning: the current and previous release): Relay still accepts the old
-name in `tools/call` without listing it in `tools/list`, names the rename
-in its release notes, and lane S updates this list in the same change.
+which broke the bare names Job Harness used. A Job Harness change that
+accepts both sets is in progress (job-harness `ddccd7c`, not yet on its
+`main`). From now on a rename keeps working for one supported window
+(Wire, Versioning: the current and previous release): Relay still accepts
+the old name in `tools/call` and in a configured tool allowlist
+(`BROWSER_RELAY_MCP_TOOLS`) without listing it in `tools/list`, names the
+rename in its release notes, and lane S updates this list in the same
+change.
 
 Both tools must:
 - keep its launcher, host pin, bare names (as above), event shape and

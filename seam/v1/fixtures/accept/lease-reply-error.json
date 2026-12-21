@@ -1,5 +1,9 @@
 {
   "context": {
+    "offered": [
+      "seam.core",
+      "seam.lease"
+    ],
     "request_id": "lr-1"
   },
   "description": "Latch could not negotiate the request; the channel closes.",

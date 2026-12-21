@@ -745,7 +745,7 @@ export type ProviderToHost =
  */
 export type Scopes = [Scope, ...Scope[]];
 /**
- * Latch to Relay's adapter: the answer to one lease_request (SEAM C1).
+ * Latch to Relay's adapter: the answer to the one outstanding lease_request (SEAM C1). The adapter sends nothing but lease_request, and closes the channel on any reply it rejects.
  *
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "LeaseReply".
@@ -755,6 +755,8 @@ export type LeaseReply =
       type: "lease";
       request_id: Id;
       capabilities: Capabilities;
+      lease_id: Id;
+      expires_at_ms: Uint53;
       lease: Envelope;
     }
   | {
@@ -769,12 +771,12 @@ export type LeaseReply =
       supported?: Generations;
     };
 /**
- * Why latch refused a lease_request, checked in this order: unknown_agent (direct: agent absent or not one latch knows), wrong_agent (fronted: agent present and not the channel's), revoked (the agent session is revoked), not_granted (an Identity or scope the agent's grant does not cover), unavailable (latch cannot sign now, for example while it is locked).
+ * Why latch refused a lease_request, checked in this order: unavailable (latch cannot sign now, for example while locked), wrong_agent (fronted: agent present and not the channel's), revoked (fronted: the channel's agent session is revoked), not_granted (anything else about authority: on the direct path an unknown agent, a grant not eligible for direct issuance, a revoked or expired grant; on either path an expired grant, or an Identity or scope the grant does not cover). The direct path never answers wrong_agent or revoked, so a caller learns nothing about which agents exist.
  *
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "LeaseRefusal".
  */
-export type LeaseRefusal = "unknown_agent" | "wrong_agent" | "revoked" | "not_granted" | "unavailable";
+export type LeaseRefusal = "unavailable" | "wrong_agent" | "revoked" | "not_granted";
 /**
  * What a revoke cuts (SEAM C5).
  *
@@ -947,7 +949,7 @@ export interface Receipt {
   caller?: CallerMeta;
 }
 /**
- * Relay's adapter to latch: asks for a session lease delegated to the adapter's own session key (SEAM C0, C1). The same message serves both topologies: on the lease channel latch hands a fronted adapter on fd 3, agent is absent, because the channel is already bound to one agent session; on the latch daemon's socket in the direct topology, agent names the agent from the adapter's launch config. Needs seam.lease.
+ * Relay's adapter to latch: asks for a session lease delegated to the adapter's own session key (SEAM C1, lease channel). Fronted: on fd 3, which latch names with --lease-fd 3; agent is absent, because the channel is bound to one agent session. Direct: on the latch daemon's lease socket; agent names the agent from the adapter's launch config. At most one request is outstanding on a channel. Needs seam.lease.
  *
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "LeaseRequest".

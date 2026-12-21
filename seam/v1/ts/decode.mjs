@@ -611,12 +611,40 @@ export function checkLeaseRequest(request, generation, capabilities) {
 }
 
 /**
- * The adapter's check of a lease reply against its open request: lease and
- * refused must name it (meaning.unknown_operation), and a lease's
- * capabilities must include seam.lease (meaning.no_common_capability).
+ * Latch's decision on a negotiated lease_request: the LeaseRefusal, in the
+ * order the schema lists, or null to issue. `state` is {channel: 'fronted'
+ * | 'direct', channelAgent (fronted), grant ({agent, identities, scopes,
+ * direct, revoked, expired}) or undefined, unavailable}. The direct path
+ * answers only unavailable or not_granted.
  */
-export function checkLeaseReply(reply, openRequestId) {
+export function leaseRefusal(request, state) {
+  if (state.unavailable) return 'unavailable'
+  let grant
+  if (state.channel === 'fronted') {
+    if (request.agent !== undefined && request.agent !== state.channelAgent) return 'wrong_agent'
+    grant = state.grant?.agent === state.channelAgent ? state.grant : undefined
+    if (!grant) return 'not_granted'
+    if (grant.revoked) return 'revoked'
+  } else {
+    grant = state.grant
+    if (!grant || grant.agent !== request.agent || !grant.direct || grant.revoked) return 'not_granted'
+  }
+  const identitiesCovered = (request.identities ?? []).every((id) => grant.identities.includes(id))
+  const scopesCovered = request.scopes.every((sc) => grant.scopes.includes(sc))
+  if (grant.expired || !identitiesCovered || !scopesCovered) return 'not_granted'
+  return null
+}
+
+/**
+ * The adapter's check of a lease reply against its open request: lease and
+ * refused must name it (meaning.unknown_operation); a lease's capabilities
+ * must include seam.lease and name only capabilities the request offered
+ * (meaning.no_common_capability).
+ */
+export function checkLeaseReply(reply, openRequestId, offered) {
   if (reply.type === 'error') return
   if (reply.request_id !== openRequestId) fail('meaning.unknown_operation')
-  if (reply.type === 'lease' && !reply.capabilities.includes('seam.lease')) fail('meaning.no_common_capability')
+  if (reply.type === 'lease' && (!reply.capabilities.includes('seam.lease') || !reply.capabilities.every((c) => offered.includes(c)))) {
+    fail('meaning.no_common_capability')
+  }
 }

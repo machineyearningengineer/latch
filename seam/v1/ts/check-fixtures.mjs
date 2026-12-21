@@ -77,8 +77,13 @@ function run(f) {
     runPairing(value, ctx)
   } else if (f.message === 'LeaseRequest') {
     seam.checkLeaseRequest(value, ctx.latch.generation, ctx.latch.capabilities)
+    if (ctx.lease_state) {
+      const st = ctx.lease_state
+      const refusal = seam.leaseRefusal(value, { channel: st.channel, channelAgent: st.channel_agent, grant: st.grant, unavailable: st.unavailable })
+      if (refusal !== (ctx.refusal ?? null)) throw new Error(`lease refusal: got ${refusal}, expected ${ctx.refusal ?? null}`)
+    }
   } else if (f.message === 'LeaseReply') {
-    seam.checkLeaseReply(value, ctx.request_id)
+    seam.checkLeaseReply(value, ctx.request_id, ctx.offered)
   }
 }
 
@@ -238,6 +243,18 @@ function checkPairingVector(v) {
     same(name, verifier[key])
   }
   return problems
+}
+
+// decode.d.mts is written by hand: every message decodeBytes accepts must
+// be in its Message union, or TypeScript consumers cannot decode it.
+{
+  const dts = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'decode.d.mts'), 'utf8')
+  const union = dts.slice(dts.indexOf('export type Message ='), dts.indexOf('\n\n', dts.indexOf('export type Message =')))
+  const missing = seam.MESSAGES.filter((m) => !union.includes(`'${m}'`))
+  if (missing.length) {
+    console.error(`decode.d.mts: Message lacks ${missing.join(', ')}`)
+    process.exit(1)
+  }
 }
 
 const failures = []

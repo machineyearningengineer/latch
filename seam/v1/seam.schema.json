@@ -1531,7 +1531,7 @@
       ]
     },
     "LeaseRequest": {
-      "description": "Relay's adapter to latch: asks for a session lease delegated to the adapter's own session key (SEAM C0, C1). The same message serves both topologies: on the lease channel latch hands a fronted adapter on fd 3, agent is absent, because the channel is already bound to one agent session; on the latch daemon's socket in the direct topology, agent names the agent from the adapter's launch config. Needs seam.lease.",
+      "description": "Relay's adapter to latch: asks for a session lease delegated to the adapter's own session key (SEAM C1, lease channel). Fronted: on fd 3, which latch names with --lease-fd 3; agent is absent, because the channel is bound to one agent session. Direct: on the latch daemon's lease socket; agent names the agent from the adapter's launch config. At most one request is outstanding on a channel. Needs seam.lease.",
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -1574,16 +1574,18 @@
       }
     },
     "LeaseReply": {
-      "description": "Latch to Relay's adapter: the answer to one lease_request (SEAM C1).",
+      "description": "Latch to Relay's adapter: the answer to the one outstanding lease_request (SEAM C1). The adapter sends nothing but lease_request, and closes the channel on any reply it rejects.",
       "oneOf": [
         {
-          "description": "The lease, a signed session_lease envelope delegated to the request's session_key. The adapter does not open it: the relay host verifies it in the agent handshake. capabilities is the negotiated intersection, in latch's order.",
+          "description": "The lease, a signed session_lease envelope delegated to the request's session key. lease_id and expires_at_ms copy the signed lease's fields so the adapter can schedule renewal without opening it; the relay host verifies the lease itself in the agent handshake. capabilities is the negotiated intersection, in latch's order, and never names a capability the request did not offer.",
           "type": "object",
           "additionalProperties": false,
           "required": [
             "type",
             "request_id",
             "capabilities",
+            "lease_id",
+            "expires_at_ms",
             "lease"
           ],
           "properties": {
@@ -1596,13 +1598,19 @@
             "capabilities": {
               "$ref": "#/$defs/Capabilities"
             },
+            "lease_id": {
+              "$ref": "#/$defs/Id"
+            },
+            "expires_at_ms": {
+              "$ref": "#/$defs/Uint53"
+            },
             "lease": {
               "$ref": "#/$defs/Envelope"
             }
           }
         },
         {
-          "description": "Latch decoded the request and will not issue a lease for it. The channel stays open for another request.",
+          "description": "Latch decoded the request and will not issue a lease for it. A fronted channel stays open for another request; latch closes a direct connection after its one reply.",
           "type": "object",
           "additionalProperties": false,
           "required": [
@@ -1623,7 +1631,7 @@
           }
         },
         {
-          "description": "Either side: a frame failed to decode or negotiate, and the channel closes.",
+          "description": "Latch: the request failed to decode or negotiate, and latch closes the channel.",
           "type": "object",
           "additionalProperties": false,
           "required": [
@@ -1648,13 +1656,12 @@
       ]
     },
     "LeaseRefusal": {
-      "description": "Why latch refused a lease_request, checked in this order: unknown_agent (direct: agent absent or not one latch knows), wrong_agent (fronted: agent present and not the channel's), revoked (the agent session is revoked), not_granted (an Identity or scope the agent's grant does not cover), unavailable (latch cannot sign now, for example while it is locked).",
+      "description": "Why latch refused a lease_request, checked in this order: unavailable (latch cannot sign now, for example while locked), wrong_agent (fronted: agent present and not the channel's), revoked (fronted: the channel's agent session is revoked), not_granted (anything else about authority: on the direct path an unknown agent, a grant not eligible for direct issuance, a revoked or expired grant; on either path an expired grant, or an Identity or scope the grant does not cover). The direct path never answers wrong_agent or revoked, so a caller learns nothing about which agents exist.",
       "enum": [
-        "unknown_agent",
+        "unavailable",
         "wrong_agent",
         "revoked",
-        "not_granted",
-        "unavailable"
+        "not_granted"
       ]
     },
     "PublicKey": {

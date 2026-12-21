@@ -7,7 +7,7 @@
 
 use crate::types::{
     AdapterEvidence, Approval, Capability, ConsequenceClass, Decision, DispatchAck, ErrorTag,
-    Heartbeat, LeaseReply, LeaseRequest, Receipt, Revoke,
+    Heartbeat, LeaseRefusal, LeaseReply, LeaseRequest, Receipt, Revoke, Scope,
 };
 
 /// Version and capability negotiation for an `auth` frame against the
@@ -393,12 +393,88 @@ pub fn check_lease_request(
     )
 }
 
+/// The lease channel a request arrived on.
+#[derive(Clone, Copy, Debug)]
+pub enum LeaseChannel<'a> {
+    /// fd 3 from `latch mcp serve`, bound to this agent session.
+    Fronted { agent: &'a str },
+    /// The latch daemon's lease socket.
+    Direct,
+}
+
+/// The grant latch holds for the agent a request names (direct) or the
+/// channel is bound to (fronted).
+#[derive(Clone, Debug)]
+pub struct LeaseGrant<'a> {
+    pub agent: &'a str,
+    pub identities: &'a [&'a str],
+    pub scopes: &'a [Scope],
+    /// The person made this grant eligible for direct issuance.
+    pub direct: bool,
+    pub revoked: bool,
+    pub expired: bool,
+}
+
+/// What latch knows when it decides a negotiated `lease_request`.
+#[derive(Clone, Debug)]
+pub struct LeaseState<'a> {
+    pub channel: LeaseChannel<'a>,
+    /// The grant for the named or bound agent, if latch has one.
+    pub grant: Option<LeaseGrant<'a>>,
+    /// Latch cannot sign now, for example while it is locked.
+    pub unavailable: bool,
+}
+
+/// Latch's decision on a negotiated `lease_request`: the refusal, in the
+/// order `LeaseRefusal` lists, or `None` to issue the lease. The direct path
+/// answers only `unavailable` or `not_granted`, so a caller learns nothing
+/// about which agents exist or were revoked.
+pub fn lease_refusal(request: &LeaseRequest, state: &LeaseState<'_>) -> Option<LeaseRefusal> {
+    if state.unavailable {
+        return Some(LeaseRefusal::Unavailable);
+    }
+    let grant = match state.channel {
+        LeaseChannel::Fronted { agent } => {
+            if request.agent.as_ref().is_some_and(|a| a.as_str() != agent) {
+                return Some(LeaseRefusal::WrongAgent);
+            }
+            let grant = state.grant.as_ref().filter(|g| g.agent == agent)?;
+            if grant.revoked {
+                return Some(LeaseRefusal::Revoked);
+            }
+            grant
+        }
+        LeaseChannel::Direct => {
+            let named = request.agent.as_ref().map(|a| a.as_str());
+            match state.grant.as_ref() {
+                Some(g) if Some(g.agent) == named && g.direct && !g.revoked => g,
+                _ => return Some(LeaseRefusal::NotGranted),
+            }
+        }
+    };
+    let identities_covered = request.identities.as_ref().is_none_or(|ids| {
+        ids.0
+            .iter()
+            .all(|id| grant.identities.contains(&id.as_str()))
+    });
+    let scopes_covered = request.scopes.0.iter().all(|s| grant.scopes.contains(s));
+    if grant.expired || !identities_covered || !scopes_covered {
+        return Some(LeaseRefusal::NotGranted);
+    }
+    None
+}
+
 /// The adapter's check of a lease reply against the request it has open:
 /// a `lease` or `refused` reply must name that request
 /// (`meaning.unknown_operation`), and a `lease` reply's capabilities must
-/// include `seam.lease` (`meaning.no_common_capability`). The adapter does
-/// not open the lease; the relay host verifies it in the agent handshake.
-pub fn check_lease_reply(reply: &LeaseReply, open_request_id: &str) -> Result<(), ErrorTag> {
+/// include `seam.lease` and name only capabilities the request offered
+/// (`meaning.no_common_capability`). The adapter does not open the lease;
+/// the relay host verifies it in the agent handshake.
+pub fn check_lease_reply(
+    reply: &LeaseReply,
+    open_request_id: &str,
+    offered: &[Capability],
+) -> Result<(), ErrorTag> {
     match reply {
         LeaseReply::Lease {
             request_id,
@@ -408,7 +484,9 @@ pub fn check_lease_reply(reply: &LeaseReply, open_request_id: &str) -> Result<()
             if request_id.as_str() != open_request_id {
                 return Err(ErrorTag::MeaningUnknownOperation);
             }
-            if !capabilities.0.iter().any(|c| c.as_str() == "seam.lease") {
+            if !capabilities.0.iter().any(|c| c.as_str() == "seam.lease")
+                || !capabilities.0.iter().all(|c| offered.contains(c))
+            {
                 return Err(ErrorTag::MeaningNoCommonCapability);
             }
             Ok(())
