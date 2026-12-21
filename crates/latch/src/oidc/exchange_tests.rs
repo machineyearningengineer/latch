@@ -158,8 +158,9 @@ async fn credentials_are_cached_per_lease_and_scope_only() {
     assert_eq!(get(lease(2, "*"), T0_MS).await, "ASIAFAKE2");
     // Nor does the same lease under another scope.
     assert_eq!(get(lease(1, "s3"), T0_MS).await, "ASIAFAKE3");
-    // Nor another role.
+    // Nor another role (a grant name keeps one role, so another grant too).
     let other_role = Target {
+        subject: Subject::Grant("other-reports"),
         role_arn: Some("arn:aws:iam::123456789012:role/other"),
         ..aws(&sts.url)
     };
@@ -621,4 +622,76 @@ fn the_xml_reader_takes_the_documented_shape_only() {
     assert_eq!(err.to_string(), "AWS STS refused: IDPRejectedClaim");
     let err = parse_assume_role(&aws_error("Bad Code")).err();
     assert_eq!(err.unwrap().to_string(), "AWS STS refused: unknown");
+}
+
+#[tokio::test]
+async fn a_grant_name_keeps_its_first_role_and_a_retired_one_signs_nothing() {
+    let master = MasterKey::generate().unwrap();
+    let (home, _) = issuer_home(&master);
+    let sts = MockSts::start("/", |_, n| (200, aws_reply(n))).await;
+    let ex = Exchanger::new(home.path().to_path_buf());
+
+    // A request that cannot be signed reserves nothing.
+    let mut unsignable = aws(&sts.url);
+    unsignable.audience = "not an audience";
+    let err = ex
+        .credentials(
+            &master,
+            &client(),
+            &lease(1, "*"),
+            &unsignable,
+            &never(),
+            T0_MS,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("audience"), "{err}");
+    assert_eq!(
+        Issuer::load(home.path()).unwrap().unwrap().grants().count(),
+        0
+    );
+
+    ex.credentials(
+        &master,
+        &client(),
+        &lease(1, "*"),
+        &aws(&sts.url),
+        &never(),
+        T0_MS,
+    )
+    .await
+    .unwrap();
+    let issuer = Issuer::load(home.path()).unwrap().unwrap();
+    let (name, record) = issuer.grants().next().unwrap();
+    assert_eq!(name, "s3-reports");
+    assert_eq!(record.binding, format!("aws:{ROLE}"));
+
+    // The same name for another role is refused before anything is signed.
+    let mut other = aws(&sts.url);
+    other.role_arn = Some("arn:aws:iam::123456789012:role/admin");
+    let err = ex
+        .credentials(&master, &client(), &lease(2, "*"), &other, &never(), T0_MS)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("is reserved for aws:"), "{err}");
+    assert_eq!(sts.calls(), 1);
+
+    let lock = Issuer::lock(home.path()).unwrap();
+    let mut issuer = lock.load().unwrap().unwrap();
+    issuer.retire_grant("s3-reports", T0_MS / 1_000).unwrap();
+    lock.save(&issuer).unwrap();
+    drop(lock);
+    let err = ex
+        .credentials(
+            &master,
+            &client(),
+            &lease(3, "*"),
+            &aws(&sts.url),
+            &never(),
+            T0_MS,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("was retired"), "{err}");
+    assert_eq!(sts.calls(), 1);
 }
