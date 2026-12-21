@@ -479,12 +479,32 @@ pub async fn handle_hub_upstream_proxy(
 
     let lease_ctx =
         super::oidc_route::lease_context(&caller.lease, &caller.lineage, hop.lease_id().0);
-    let injected_auth = match state
-        .resolve_upstream_auth(&route_cfg, account.as_ref(), &lease_ctx)
+    // AWS routes: sign the exact request sent, after any body rewrite.
+    let signed = match state
+        .sign_aws_request(
+            &route_cfg,
+            account.as_ref(),
+            &lease_ctx,
+            method,
+            upstream_path_raw,
+            raw_query.as_deref(),
+            &caller_headers,
+            &forward_body,
+        )
         .await
     {
-        Ok(a) => a,
-        Err(e) => return json_error(StatusCode::BAD_GATEWAY, &e),
+        Ok(s) => s,
+        Err((status, e)) => return json_error(status, &e),
+    };
+    let injected_auth = match &signed {
+        Some(_) => None,
+        None => match state
+            .resolve_upstream_auth(&route_cfg, account.as_ref(), &lease_ctx)
+            .await
+        {
+            Ok(a) => a,
+            Err(e) => return json_error(StatusCode::BAD_GATEWAY, &e),
+        },
     };
 
     let base_trimmed = route_cfg.url.trim_end_matches('/');
@@ -493,7 +513,10 @@ pub async fn handle_hub_upstream_proxy(
         full_url.push('?');
         full_url.push_str(&q);
     }
-    let Ok(upstream_url) = Url::parse(&full_url) else {
+    let parsed = signed
+        .as_ref()
+        .map_or_else(|| Url::parse(&full_url).ok(), |s| Some(s.url.clone()));
+    let Some(upstream_url) = parsed else {
         return json_error(StatusCode::BAD_REQUEST, "invalid upstream URL");
     };
     if let Err(e) = validate_outbound_url(&upstream_url, route_cfg.allow_loopback).await {
@@ -504,7 +527,10 @@ pub async fn handle_hub_upstream_proxy(
         return json_error(StatusCode::METHOD_NOT_ALLOWED, "invalid method");
     };
     let mut builder = state.client.build_request(&hop, req_method, upstream_url);
-    for (k, v) in &caller_headers {
+    for (k, v) in signed.iter().flat_map(|s| &s.headers) {
+        builder = builder.header(k, v);
+    }
+    for (k, v) in caller_headers.iter().filter(|_| signed.is_none()) {
         let lower = k.as_str().to_ascii_lowercase();
         if matches!(
             lower.as_str(),

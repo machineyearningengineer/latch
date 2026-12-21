@@ -88,3 +88,41 @@ async fn read_form(stream: &mut tokio::net::TcpStream) -> Form {
         .into_owned()
         .collect()
 }
+
+/// AWS's documented `AssumeRoleWithWebIdentity` reply, with fake values.
+pub(crate) fn aws_reply(n: usize) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<AssumeRoleWithWebIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">
+  <AssumeRoleWithWebIdentityResult>
+    <SubjectFromWebIdentityToken>latch:hub-1:grant:s3-reports</SubjectFromWebIdentityToken>
+    <Audience>sts.amazonaws.com</Audience>
+    <AssumedRoleUser>
+      <Arn>arn:aws:sts::123456789012:assumed-role/reports-reader/session</Arn>
+      <AssumedRoleId>AROACLKWSDQRAOEXAMPLE:session</AssumedRoleId>
+    </AssumedRoleUser>
+    <Credentials>
+      <SessionToken>FAKE+session/token=={n}</SessionToken>
+      <SecretAccessKey>fakeSecret&amp;{n}</SecretAccessKey>
+      <Expiration>2026-12-20T12:15:00Z</Expiration>
+      <AccessKeyId>ASIAFAKE{n}</AccessKeyId>
+    </Credentials>
+    <SourceIdentity>latch</SourceIdentity>
+    <Provider>issuer.example.com/latch</Provider>
+  </AssumeRoleWithWebIdentityResult>
+  <ResponseMetadata>
+    <RequestId>ad4156e9-bce1-11e2-82e6-6b6efEXAMPLE</RequestId>
+  </ResponseMetadata>
+</AssumeRoleWithWebIdentityResponse>
+"#
+    )
+}
+
+/// Secret and session token `aws_reply(n)` issued for `ASIAFAKE{n}`.
+pub(crate) fn aws_keys(akid: &str) -> Option<(String, String)> {
+    let n = akid.strip_prefix("ASIAFAKE")?;
+    Some((
+        format!("fakeSecret&{n}"),
+        format!("FAKE+session/token=={n}"),
+    ))
+}

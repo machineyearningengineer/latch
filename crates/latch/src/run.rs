@@ -330,6 +330,11 @@ pub fn build_http_policy(
             .split_once(' ')
             .ok_or_else(|| format!("gate spec must be '<METHOD> <path>', got '{spec}'"))?;
         let method = HttpMethod::parse(m_raw).map_err(|e| e.to_string())?;
+        // Policy compares escapes as written, so a gate on `/b/%61dmin` would
+        // not gate `/b/admin`. Gates name paths in plain characters.
+        if p_raw.contains('%') {
+            return Err(format!("gate path must not contain '%', got '{spec}'"));
+        }
         let path_prefix = CanonicalPath::parse(p_raw.trim()).map_err(|e| e.to_string())?;
         rules.push(PolicyRule {
             matcher: RuleMatcher::Http {
@@ -416,4 +421,28 @@ async fn start_ephemeral_proxy(
         addr.to_string(),
         Some((tx, handle)),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn a_gate_path_with_escapes_is_refused() {
+        // Policy compares escapes as written: this gate would miss `/b/admin`.
+        let gate = |p: &str| {
+            let routes = [RouteKey::parse("s3").unwrap()];
+            build_http_policy(
+                &routes,
+                &[format!("DELETE {p}")],
+                &[],
+                &BTreeSet::new(),
+                None,
+                true,
+            )
+        };
+        assert!(gate("/b/admin").is_ok());
+        assert!(gate("/b/%61dmin").is_err());
+    }
 }
