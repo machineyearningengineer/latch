@@ -356,6 +356,9 @@ fn grant_names_are_tombstoned_and_survive_a_reload() {
         let err = loaded.check_grant(grant, binding).unwrap_err().to_string();
         assert!(err.contains("was retired"), "{err}");
     }
+    // Any copy of the state refuses to sign for a retired name.
+    let err = loaded.mint(&master, &request(), T0 + 6).unwrap_err();
+    assert!(err.to_string().contains("was retired"), "{err}");
     let mut again = loaded.clone();
     assert!(again.bind_grant("never-used", "aws:x", T0).is_err());
     assert!(again.check_grant("bad:name", role).is_err());

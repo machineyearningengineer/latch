@@ -10,7 +10,7 @@
 #   2. activate                                  start signing once the files are live
 #   3. iam      <role-name> <bucket> <prefix>     provider, role and read-only policy
 #   4. smoke    <role-arn> <bucket> <region> <key>  read via latch run, revoke, read again
-#   5. cleanup  <role-name>                       delete the role (provider kept)
+#   5. cleanup  <role-name>                       delete the role iam created (provider kept)
 #
 # On a Mac the issuer key is created in the Secure Enclave; allow it once if
 # macOS asks. Results are appended to <home>/oidc-live.log.
@@ -22,6 +22,9 @@ LATCH="${LATCH:-latch}"
 GRANT="${GRANT:-s3-smoke}"
 KEY="${KEY:-auto}"
 LOG="$LATCH_HOME/oidc-live.log"
+# The role `iam` created: account, name and IAM role ID. `cleanup` deletes
+# only that role.
+CREATED="$LATCH_HOME/iam-role"
 
 log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$LOG"; }
 die() { echo "error: $*" >&2; exit 1; }
@@ -57,6 +60,7 @@ case "$cmd" in
     role="$1" bucket="$2" prefix="$3"
     url="$(issuer_url)"
     host="${url#https://}"
+    [ ! -e "$CREATED" ] || die "$CREATED records a role already; run cleanup first"
     account="$(aws sts get-caller-identity --query Account --output text)"
     provider="arn:aws:iam::$account:oidc-provider/$host"
     if ! aws iam get-open-id-connect-provider --open-id-connect-provider-arn "$provider" >/dev/null 2>&1; then
@@ -66,7 +70,9 @@ case "$cmd" in
     work="$(mktemp -d)"
     trap 'rm -rf "$work"' EXIT
     "$LATCH" oidc trust aws --role "arn:aws:iam::$account:role/$role" --grant "$GRANT" >"$work/trust.json"
-    aws iam create-role --role-name "$role" --assume-role-policy-document "file://$work/trust.json" >/dev/null
+    role_id="$(aws iam create-role --role-name "$role" --assume-role-policy-document "file://$work/trust.json" \
+      --query Role.RoleId --output text)"
+    printf '%s %s %s\n' "$account" "$role" "$role_id" >"$CREATED"
     printf '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::%s/%s*"}]}' \
       "$bucket" "$prefix" >"$work/read.json"
     aws iam put-role-policy --role-name "$role" --policy-name latch-oidc-smoke-read \
@@ -105,12 +111,14 @@ TOML
     work="$(mktemp -d)"
     trap '"$LATCH" up --stop >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
     "$LATCH" up
-    # latch run clears the agent's environment, so the paths are written in.
-    agent="get() { curl -s -o /dev/null -w '%{http_code}' \"\$S3_BASE_URL/$key\" > '$work/'\$1; }
-get first; touch '$work/ready'
-n=0; while [ ! -f '$work/go' ] && [ \$n -lt 600 ]; do sleep 0.1; n=\$((n + 1)); done
-get after"
-    "$LATCH" run --route s3 -- /bin/sh -c "$agent" &
+    # latch run clears the agent's environment, so the paths go in as arguments.
+    # shellcheck disable=SC2016 # expanded by the agent's shell
+    agent='work=$1 key=$2
+get() { curl -s -o /dev/null -w "%{http_code}" "$S3_BASE_URL/$key" >"$work/$1"; }
+get first; touch "$work/ready"
+n=0; while [ ! -f "$work/go" ] && [ $n -lt 600 ]; do sleep 0.1; n=$((n + 1)); done
+get after'
+    "$LATCH" run --route s3 -- /bin/sh -c "$agent" agent "$work" "$key" &
     pid=$!
     n=0
     while [ ! -f "$work/ready" ] && [ $n -lt 300 ]; do sleep 0.1; n=$((n + 1)); done
@@ -126,9 +134,20 @@ get after"
     ;;
   cleanup)
     [ $# -eq 1 ] || usage
-    aws iam delete-role-policy --role-name "$1" --policy-name latch-oidc-smoke-read || true
+    [ -e "$CREATED" ] || die "no role recorded in $CREATED; this script deletes only a role it created"
+    read -r c_account c_role c_id <"$CREATED"
+    [ "$c_role" = "$1" ] || die "$CREATED records role $c_role, not $1"
+    account="$(aws sts get-caller-identity --query Account --output text)"
+    [ "$account" = "$c_account" ] || die "these credentials are for account $account; the role is in $c_account"
+    role_id="$(aws iam get-role --role-name "$1" --query Role.RoleId --output text)"
+    [ "$role_id" = "$c_id" ] || die "role $1 is $role_id now, not the $c_id this script created"
+    if aws iam list-role-policies --role-name "$1" --query PolicyNames --output text \
+      | tr '\t' '\n' | grep -qx latch-oidc-smoke-read; then
+      aws iam delete-role-policy --role-name "$1" --policy-name latch-oidc-smoke-read
+    fi
     aws iam delete-role --role-name "$1"
-    log "deleted role $1; the OIDC provider stays until you delete it"
+    rm -f "$CREATED"
+    log "deleted role $1 ($c_id); the OIDC provider stays until you delete it"
     ;;
   *) usage ;;
 esac

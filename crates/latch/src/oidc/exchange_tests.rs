@@ -631,6 +631,26 @@ async fn a_grant_name_keeps_its_first_role_and_a_retired_one_signs_nothing() {
     let sts = MockSts::start("/", |_, n| (200, aws_reply(n))).await;
     let ex = Exchanger::new(home.path().to_path_buf());
 
+    // A request that cannot be signed reserves nothing.
+    let mut unsignable = aws(&sts.url);
+    unsignable.audience = "not an audience";
+    let err = ex
+        .credentials(
+            &master,
+            &client(),
+            &lease(1, "*"),
+            &unsignable,
+            &never(),
+            T0_MS,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("audience"), "{err}");
+    assert_eq!(
+        Issuer::load(home.path()).unwrap().unwrap().grants().count(),
+        0
+    );
+
     ex.credentials(
         &master,
         &client(),

@@ -78,6 +78,30 @@ fn trust_prints_a_pinned_policy_and_a_retired_grant_stays_reserved() {
     );
     assert!(text(&out.stderr).contains("changes no IAM"));
 
+    // A role under an IAM path keeps it, so the ARN created is the one bound.
+    let pathed = "arn:aws:iam::123456789012:role/team/reports";
+    let out = latch(
+        h,
+        &["oidc", "trust", "aws", "--role", pathed, "--grant", "team"],
+        "",
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("--role-name reports --path /team/"));
+
+    // Nothing is printed for an audience the issuer would refuse to sign,
+    // or for a flag with no value.
+    for args in [
+        &["--audience", "example team"][..],
+        &["--audience"][..],
+        &["--help"][..],
+    ] {
+        let mut all = vec!["oidc", "trust", "aws", "--role", ROLE, "--grant", "g2"];
+        all.extend_from_slice(args);
+        let out = latch(h, &all, "");
+        assert!(!out.status.success(), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+    }
+
     let bad = latch(
         h,
         &[
@@ -93,6 +117,16 @@ fn trust_prints_a_pinned_policy_and_a_retired_grant_stays_reserved() {
     );
     assert!(!bad.status.success());
     assert!(bad.stdout.is_empty());
+
+    // Help or a stray argument retires nothing.
+    let help = latch(
+        h,
+        &["oidc", "retire-grant", "--grant", "unused", "--help"],
+        "",
+    );
+    assert!(!help.status.success());
+    let status = latch(h, &["oidc", "status"], "");
+    assert!(!text(&status.stdout).contains("unused"));
 
     let retire = latch(h, &["oidc", "retire-grant", "--grant", "s3-reports"], "");
     assert!(retire.status.success(), "{}", text(&retire.stderr));

@@ -183,6 +183,15 @@ impl Issuer {
         }
     }
 
+    /// The `sub` for `grant`, refused once the grant is retired, so no
+    /// copy of the issuer state can sign for a retired name.
+    fn signable_subject(&self, grant: &str) -> Result<String, OidcError> {
+        if self.grants.get(grant).is_some_and(|r| r.retired.is_some()) {
+            return Err(OidcError::Invalid(format!("grant '{grant}' was retired")));
+        }
+        self.subject(grant)
+    }
+
     /// Ties an unused grant name to `binding` for good.
     pub fn bind_grant(&mut self, grant: &str, binding: &str, now: u64) -> Result<(), OidcError> {
         if self.check_grant(grant, binding)? {
@@ -253,7 +262,7 @@ impl Issuer {
         let header = json!({ "alg": "ES256", "kid": key.kid(), "typ": "JWT" });
         let claims = json!({
             "iss": self.issuer,
-            "sub": self.subject(req.grant)?,
+            "sub": self.signable_subject(req.grant)?,
             "aud": validate_audience(req.audience)?,
             "iat": now,
             "nbf": now,
@@ -448,7 +457,7 @@ pub fn validate_name(name: &str) -> Result<(), OidcError> {
     }
 }
 
-fn validate_audience(aud: &str) -> Result<&str, OidcError> {
+pub fn validate_audience(aud: &str) -> Result<&str, OidcError> {
     if aud.is_empty() || aud.len() > 256 || !aud.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(OidcError::Invalid(
             "audience must be 1-256 printable characters".to_owned(),

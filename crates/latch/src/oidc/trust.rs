@@ -15,6 +15,8 @@ pub struct RoleArn {
     pub account: String,
     /// The role name, without its path.
     pub name: String,
+    /// The IAM path: `/`, or `/team/` for `role/team/<name>`.
+    pub path: String,
 }
 
 impl RoleArn {
@@ -54,6 +56,7 @@ impl RoleArn {
             partition: partition.to_owned(),
             account: account.to_owned(),
             name: name.to_owned(),
+            path: format!("/{}", &path[..path.len() - name.len()]),
         })
     }
 }
@@ -133,7 +136,9 @@ mod tests {
         let role = RoleArn::parse(ROLE).unwrap();
         assert_eq!(role.account, "123456789012");
         assert_eq!(role.name, "latch-s3-reports");
-        RoleArn::parse("arn:aws-us-gov:iam::123456789012:role/r").unwrap();
+        assert_eq!(role.path, "/team/");
+        let plain = RoleArn::parse("arn:aws-us-gov:iam::123456789012:role/r").unwrap();
+        assert_eq!(plain.path, "/");
         for bad in [
             "",
             "arn:aws:iam::12345678901:role/r",

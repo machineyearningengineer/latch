@@ -25,7 +25,7 @@ pub use exchange::{
 };
 pub use issuer::{
     CLOCK_SKEW_SECS, GrantRecord, Issuer, KeyState, MAX_NAME_LEN, TOKEN_TTL_SECS, TokenRequest,
-    validate_issuer_url, validate_name,
+    validate_audience, validate_issuer_url, validate_name,
 };
 pub use key::{IssuerKey, KeyBackend, SIGNATURE_LEN};
 pub use route::{AuthHeader, OidcRoute, OidcUpstreamConfig, lease_context, sign_aws};

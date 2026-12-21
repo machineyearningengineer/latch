@@ -18,7 +18,7 @@ use crate::custody::crypto::{MasterKey, load_hub_master_key, load_or_create_mast
 use crate::custody::http::{build_safe_client, validate_outbound_url};
 use crate::oidc::{
     Issuer, IssuerKey, KeyBackend, KeyState, OidcError, REVOKE_POLICY_NAME, RoleArn,
-    aws_revoke_sessions_policy, aws_trust_policy, validate_issuer_url,
+    aws_revoke_sessions_policy, aws_trust_policy, validate_audience, validate_issuer_url,
 };
 use crate::process::ensure_not_inside_lease;
 
@@ -214,28 +214,32 @@ fn trust(args: &[String]) -> CliResult {
     if args.get(1).map(String::as_str) != Some("aws") {
         return Err("usage: oidc trust aws --role <arn> --grant <name> [--audience <aud>]".into());
     }
+    check_args(&args[2..], &["--role", "--grant", "--audience"])?;
     let raw_role = flag_value(args, "--role").ok_or("provide --role <arn>")?;
     let role = RoleArn::parse(&raw_role)?;
     let grant = flag_value(args, "--grant").ok_or("provide --grant <name>")?;
     let audience = flag_value(args, "--audience").unwrap_or_else(|| "sts.amazonaws.com".to_owned());
+    validate_audience(&audience)?;
     let target = Target::resolve(args)?;
     let issuer = loaded(Issuer::load(&target.state_dir)?)?;
     issuer.check_grant(&grant, &format!("aws:{raw_role}"))?;
     let policy = aws_trust_policy(issuer.issuer(), &role, &audience, &issuer.subject(&grant)?);
     println!("{}", serde_json::to_string_pretty(&policy)?);
     eprintln!(
-        "latch changes no IAM. Once: aws iam create-open-id-connect-provider --url {} --client-id-list {audience}",
-        issuer.issuer()
+        "latch changes no IAM. Once: aws iam create-open-id-connect-provider --url {} --client-id-list {}",
+        sh_quote(issuer.issuer()),
+        sh_quote(&audience)
     );
     eprintln!(
-        "then: aws iam create-role --role-name {} --assume-role-policy-document file://trust.json",
-        role.name
+        "then: aws iam create-role --role-name {} --path {} --assume-role-policy-document file://trust.json",
+        role.name, role.path
     );
     Ok(())
 }
 
 /// Retires a grant name for good.
 fn retire_grant(args: &[String]) -> CliResult {
+    check_args(&args[1..], &["--grant"])?;
     let grant = flag_value(args, "--grant").ok_or("provide --grant <name>")?;
     let target = Target::resolve(args)?;
     let lock = Issuer::lock(&target.state_dir)?;
@@ -250,6 +254,7 @@ fn retire_grant(args: &[String]) -> CliResult {
 /// ends every older session of the role, latch's or not, so it says so and
 /// asks first, then prints the policy for the person to attach.
 fn revoke_role_sessions(args: &[String]) -> CliResult {
+    check_args(&args[1..], &["--role"])?;
     let raw_role = flag_value(args, "--role").ok_or("provide --role <arn>")?;
     let role = RoleArn::parse(&raw_role)?;
     ensure_not_inside_lease()?;
@@ -274,6 +279,30 @@ fn revoke_role_sessions(args: &[String]) -> CliResult {
         role.name
     );
     Ok(())
+}
+
+/// Refuses anything but `valued` flags with a value and the Hub flags,
+/// before a command changes anything (`--help` included).
+fn check_args(args: &[String], valued: &[&str]) -> CliResult {
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        let arg = arg.as_str();
+        if arg == "--hub" {
+            continue;
+        }
+        if !valued.contains(&arg) && !matches!(arg, "--state-dir" | "--master-key-file") {
+            return Err(format!("unexpected argument '{arg}'").into());
+        }
+        if rest.next().is_none_or(|v| v.starts_with('-')) {
+            return Err(format!("{arg} needs a value").into());
+        }
+    }
+    Ok(())
+}
+
+/// Single-quotes `s` for a shell.
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 fn new_key(args: &[String], master: &MasterKey) -> Result<IssuerKey, OidcError> {

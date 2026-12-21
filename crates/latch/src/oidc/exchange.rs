@@ -357,21 +357,24 @@ impl Exchanger {
         let binding = grant_binding(target);
         let lease_id = lease.rendered_id();
         tokio::task::spawn_blocking(move || {
-            let mut issuer = Issuer::load(&state_dir)?.ok_or(OidcError::NotInitialized)?;
-            if issuer.check_grant(&grant, &binding)? {
-                // First use: reserve the name under the lock, so two routes
-                // racing for one new grant cannot both claim it.
-                let lock = Issuer::lock(&state_dir)?;
-                issuer = lock.load()?.ok_or(OidcError::NotInitialized)?;
-                issuer.bind_grant(&grant, &binding, now_ms / 1_000)?;
-                lock.save(&issuer)?;
-            }
+            // Check, sign and reserve under one lock: a retire or a second
+            // route racing for a new name sees either all of it or none.
+            let lock = Issuer::lock(&state_dir)?;
+            let mut issuer = lock.load()?.ok_or(OidcError::NotInitialized)?;
+            let first_use = issuer.check_grant(&grant, &binding)?;
             let request = TokenRequest {
                 grant: &grant,
                 audience: &audience,
                 lease_id: &lease_id,
             };
-            issuer.mint(&master, &request, now_ms / 1_000)
+            let token = issuer.mint(&master, &request, now_ms / 1_000)?;
+            if first_use {
+                // Reserve the name only once a token was signed; if that
+                // fails the token is dropped unused.
+                issuer.bind_grant(&grant, &binding, now_ms / 1_000)?;
+                lock.save(&issuer)?;
+            }
+            Ok(token)
         })
         .await
         .map_err(|_| OidcError::Key("token signing stopped".to_owned()))?
