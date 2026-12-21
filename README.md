@@ -95,11 +95,11 @@ latch up --oidc --hub https://hub.example.com:8443 --jwt-env LATCH_OIDC_TOKEN
 | Human approval gates | Plain-English `latch gate` bound to exact payload | Not covered | Not covered | Not covered | Not covered |
 | Kill switch & offboarding | `<100 ms` active stream cut per route, lease, or user | Rotate upstream keys manually | Rotate virtual keys | Kill processes manually | Edit the provider's trust policy or remove the binding and redeploy |
 
-Running inside Cloudflare Workers? Use Cloudflare's [`federated_credentials` binding](https://blog.cloudflare.com/oidc-workers-bindings/): it removes static keys for AWS, Google Cloud, Anthropic, and OpenAI. latch covers the agents, laptops, CI runners, and VMs outside Workers, and adds what a binding leaves to the provider's IAM: per-route policy, spend caps, approval gates, and instant cut.
+Running inside Cloudflare Workers? Use Cloudflare's [`federated_credentials` binding](https://blog.cloudflare.com/oidc-workers-bindings/): it removes static keys for AWS, Google Cloud, Anthropic, and OpenAI. latch covers the agents, laptops, CI runners, and VMs outside Workers, and adds what a binding leaves to the provider's IAM: per-route policy, spend caps, approval gates, and instant cut. latch does the same exchange itself for AWS and Google Cloud, with no cloud key stored: see [cloud credentials without stored keys](./docs/OIDC.md).
 
 ## Learn more
 
-[Agent setup](./docs/AGENT-SETUP.md) / [Install](./docs/INSTALL.md) / [Remote Hub](./docs/HUB.md) / [Commands](./docs/COMMANDS.md) / [Architecture](./ARCHITECTURE.md) /
+[Agent setup](./docs/AGENT-SETUP.md) / [Install](./docs/INSTALL.md) / [Remote Hub](./docs/HUB.md) / [Cloud OIDC](./docs/OIDC.md) / [Commands](./docs/COMMANDS.md) / [Architecture](./ARCHITECTURE.md) /
 [Design](./DESIGN.md) / [Benchmarks](./bench/_pin_/v0.md) / [Security](./SECURITY.md) / [Contributing](./CONTRIBUTING.md) / [Changelog](./CHANGELOG.md)
 
 `crates/latch-kernel` is licensed under **Apache-2.0** ([LICENSE-APACHE](./LICENSE-APACHE)). `crates/latch` (`latch-cli` and `latch hub`) is licensed under **AGPL-3.0-only** ([LICENSE-AGPL-3.0](./LICENSE-AGPL-3.0)); programs and agents run through `latch` are not affected. See [TRADEMARKS.md](./TRADEMARKS.md) for brand usage.

@@ -45,9 +45,12 @@ browser, which reaches the many sites that have no API.
 - Hub: 6-digit SPAKE2+ pairing, inbound CI OIDC (`hub/oidc.rs`), Ed25519
   leases with DPoP, PQC TLS 1.3, org spend caps, Touch ID and passkey gate
   approvals, revocation in under 100 ms.
-- Existing upstream exchange code (`hub/custody_ext.rs:110`) expects a
-  bearer-like token and caches by route (`hub/state.rs:584`). L1 replaces
-  both for cloud providers.
+- OIDC upstream (L1) is built: latch is an ES256 issuer, exchanges with AWS
+  STS and Google STS per lease, and signs S3 requests with SigV4 on a
+  laptop and on a Hub. The older per-route exchange cache is gone; the
+  older GCP `subject_token_env` form still loads and now exchanges per
+  lease. Setup: [OIDC.md](OIDC.md). Real-cloud checks are Owen's
+  (`scripts/live/oidc-aws.sh`, `scripts/live/oidc-gcp.sh`).
 - `latch mcp serve` filters and gates MCP servers at tool-name granularity.
   **It is not yet safe in front of Browser Relay**: the default stdio mode
   starts a process per call, which loses Relay's session; keep-alive mode
@@ -93,20 +96,22 @@ machine.
    OIDC signatures, not EdDSA. Where it lives: the Secure Enclave on a Mac
    that has one (P-256 is the only curve it supports, and the key can never
    be extracted), the Keychain otherwise, and a software key on a Linux
-   Hub. Lane A first proves an ad-hoc-signed latch can create and use an
-   Enclave key without an Apple Developer account (D3), and that it signs
-   unattended, with no Touch ID prompt: a separate key from the approval
-   key in `presence/enclave.swift:14-21`, which requires user presence. If
-   it cannot, the Keychain is the Mac default. The JWKS can also publish an RS256 key if a
-   future provider needs one.
+   Hub. Lane A proved an ad-hoc-signed latch creates and uses an Enclave
+   key without an Apple Developer account (D3) and signs unattended, with
+   no Touch ID prompt, so the Enclave is the Mac default (result in
+   [OIDC.md](OIDC.md#secure-enclave-result)). It is a separate key from
+   the approval key in `presence/enclave.swift`, which requires user
+   presence. The JWKS can also publish an RS256 key if a future provider
+   needs one.
 3. Key rotation: publish the next key before using it, keep the old key
    until every token it signed has expired, and test a rotation with a mock
    provider.
 4. Exchange: AWS STS `AssumeRoleWithWebIdentity` returns three values (access
    key ID, secret key, session token). Latch signs each forwarded AWS request
    with SigV4; the agent sees none of them. Google Cloud workload identity
-   federation next. Anthropic and OpenAI only after reading their federation
-   docs; unverified here.
+   federation exchanges at Google's STS and sends the federated token as a
+   bearer token (no service-account impersonation). Anthropic and OpenAI
+   only after reading their federation docs; unverified here.
 5. Cache key: lease, provider, role, audience and effective scope (a lease
    can cover several routes, `lease.rs:31`). Two agents never share
    credentials. Expire the cache with the lease.
@@ -124,8 +129,9 @@ machine.
    (today Hub custody resolves to one header first, 480-529).
 8. Where routes live: OIDC routes work on a laptop-only latch as well as on
    a Hub. Existing GCP OIDC configuration migrates to the new form with a
-   test. Precedence when a route has several credential sources: OIDC, then
-   stored secret, never both. A grant name used in `sub` is never reused
+   test. A route with OIDC never also uses a stored secret: if both are
+   configured, its requests are refused until one is removed, so a
+   migration cannot leave a long-lived key in use. A grant name used in `sub` is never reused
    after deletion; a tombstone keeps it reserved.
 9. Revoke: latch stops forwarding at once and refuses new exchanges. The AWS
    session itself lives at least 15 minutes, but only latch holds it. AWS's

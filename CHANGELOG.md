@@ -4,6 +4,15 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ## [Unreleased]
 
+### Added
+- Cloud routes with no stored key: latch is an OIDC issuer and exchanges its own token with AWS STS (S3 requests signed with SigV4) or Google STS, per lease, on a laptop or a Hub. See [OIDC.md](docs/OIDC.md).
+- `latch hub backup` includes the OIDC issuer and its retired grant names.
+
+### Changed
+- An older GCP `oidc_exchange` route (`subject_token_env`) must point at `https://<service>.googleapis.com`, like the `grant` form.
+- `latch oidc retire-grant` also stops credentials already exchanged for the grant.
+- A Hub no longer forwards a caller's `proxy-authorization`, `x-api-key` or `x-goog-api-key` headers, as the laptop proxy already did.
+
 ## [0.2.1] - 2026-12-16
 
 ### Operator approvals
