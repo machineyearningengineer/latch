@@ -413,7 +413,7 @@ impl Exchanger {
         // route racing for a new name sees either all of it or none.
         let (lock, mut issuer, token, first_use) = tokio::task::spawn_blocking(move || {
             let lock = Issuer::lock(&state_dir)?;
-            let mut issuer = lock.load()?.ok_or(OidcError::NotInitialized)?;
+            let issuer = lock.load()?.ok_or(OidcError::NotInitialized)?;
             // The lock may have been held a while: a lease that expired
             // meanwhile reserves no name.
             let elapsed = u64::try_from(entered.elapsed().as_millis()).unwrap_or(u64::MAX);

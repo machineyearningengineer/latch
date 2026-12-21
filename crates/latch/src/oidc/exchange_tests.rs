@@ -326,11 +326,11 @@ async fn a_revoke_landing_after_the_last_check_still_purges() {
     let ex = Arc::new(Exchanger::new(home.path().to_path_buf()));
     let calls = std::sync::atomic::AtomicUsize::new(0);
     let purger = Mutex::new(None);
-    // On the last check (the third: before signing, before STS, under the
-    // cache lock), a revoke starts on another thread: it marks the lease
-    // and purges, as `broadcast_revocations` does.
+    // On the last check (the fourth: on entry, after signing, before STS,
+    // under the cache lock), a revoke starts on another thread: it marks
+    // the lease and purges, as `broadcast_revocations` does.
     let revoked = || {
-        if calls.fetch_add(1, Ordering::SeqCst) == 2 {
+        if calls.fetch_add(1, Ordering::SeqCst) == 3 {
             let ex = Arc::clone(&ex);
             *purger.lock().unwrap() = Some(std::thread::spawn(move || ex.purge(&[[0xAA; 16]])));
             std::thread::sleep(std::time::Duration::from_millis(50));
