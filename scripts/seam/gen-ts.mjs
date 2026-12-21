@@ -38,7 +38,22 @@ const strip = (v) =>
     ? Object.fromEntries(Object.entries(v).filter(([k]) => k !== 'description').map(([k, x]) => [k, strip(x)]))
     : v
 ajv.addSchema(strip(schema))
-const messages = ['Handshake', 'Envelope', 'SessionLease', 'Decision', 'Approval', 'Descriptor', 'Receipt']
+const messages = [
+  'Handshake',
+  'Envelope',
+  'SessionLease',
+  'Decision',
+  'Approval',
+  'Descriptor',
+  'Receipt',
+  'ProviderHandshake',
+  'HostToProvider',
+  'ProviderToHost',
+  'DispatchAck',
+  'Revoke',
+  'Heartbeat',
+  'Pairing',
+]
 // Inline Ajv's runtime helpers so the file needs no dependency. ucs2length
 // counts code points, as the schema's maxLength means; equal compares JSON
 // values for uniqueItems.

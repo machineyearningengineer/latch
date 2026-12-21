@@ -200,8 +200,11 @@ export function decodeBytes(message, bytes) {
   if (!check) throw new Error(`unknown message ${message}`)
   const value = parse(bytes)
   if (!check(value)) fail('schema.invalid')
-  if (ORIGIN_MESSAGES.has(message) && ![value.origin, value.initiator].every((o) => typeof o !== 'string' || canonicalOrigin(o))) fail('schema.invalid')
-  if (message === 'Descriptor' && !urlAtOrigin(value)) fail('schema.invalid')
+  // A describe message carries a descriptor, checked as one.
+  const checked = ORIGIN_MESSAGES.has(message) ? value : message === 'HostToProvider' && value.type === 'describe' ? value.descriptor : null
+  if (checked && !([checked.origin, checked.initiator].every((o) => typeof o !== 'string' || canonicalOrigin(o)) && urlAtOrigin(checked))) {
+    fail('schema.invalid')
+  }
   return value
 }
 
@@ -373,7 +376,7 @@ export function verifyAuth(ctx, auth) {
   const lease = decodeBytes('SessionLease', payload)
   if (ctx.nowMs < lease.issued_at_ms) fail('auth.not_yet_valid')
   if (ctx.nowMs >= lease.expires_at_ms) fail('auth.expired')
-  if (ctx.bindingValue.length !== BINDING_LENGTH[ctx.binding]) fail('auth.bad_signature')
+  checkBindingLength(ctx.binding, ctx.bindingValue)
   const transcript = transcriptBytes({
     generation: auth.generation,
     nonce: ctx.nonce,
@@ -389,6 +392,58 @@ export function verifyAuth(ctx, auth) {
   return lease
 }
 
+function checkBindingLength(binding, value) {
+  if (value.length !== BINDING_LENGTH[binding]) fail('auth.bad_signature')
+}
+
+const PROVIDER_CONTEXT = Buffer.from('latch-seam/v1/provider\0')
+
+/**
+ * The bytes a provider-channel proof signs. `role` is 'host' (auth) or
+ * 'provider' (welcome); `welcome` is {channelId, revocationSeq} for the
+ * provider's proof and absent for the host's. `t` holds generation,
+ * providerNonce, hostNonce, binding, bindingValue, helloCapabilities,
+ * authCapabilities and hostKid.
+ */
+export function providerTranscriptBytes(t, role, welcome) {
+  const capabilities = (list) => Buffer.concat(list.map((c) => field(Buffer.from(c))))
+  return Buffer.concat([
+    PROVIDER_CONTEXT,
+    ...[
+      Buffer.from(role),
+      Buffer.from(t.generation),
+      t.providerNonce,
+      t.hostNonce,
+      Buffer.from(t.binding),
+      t.bindingValue,
+      capabilities(t.helloCapabilities),
+      capabilities(t.authCapabilities),
+      Buffer.from(t.hostKid),
+      Buffer.from(welcome ? welcome.channelId : ''),
+      Buffer.from(welcome ? String(welcome.revocationSeq) : ''),
+    ].map(field),
+  ])
+}
+
+/**
+ * The provider's check of a host's `auth`: auth.unknown_key, then the
+ * binding length and proof (auth.bad_signature). Returns the host's key.
+ */
+export function verifyProviderAuth(hostKeys, t, proof) {
+  const key = hostKeys.find((k) => keyId(k) === t.hostKid)
+  if (!key) fail('auth.unknown_key')
+  checkBindingLength(t.binding, t.bindingValue)
+  if (!ed25519Verify(key, providerTranscriptBytes(t, 'host'), b64urlDecode(proof))) fail('auth.bad_signature')
+  return key
+}
+
+/** The host's check of the provider's `welcome` (auth.bad_signature). */
+export function verifyProviderWelcome(providerKey, t, channelId, revocationSeq, proof) {
+  checkBindingLength(t.binding, t.bindingValue)
+  const bytes = providerTranscriptBytes(t, 'provider', { channelId, revocationSeq })
+  if (!ed25519Verify(providerKey, bytes, b64urlDecode(proof))) fail('auth.bad_signature')
+}
+
 // ---- meaning -------------------------------------------------------------
 
 /** Generation and capability negotiation; returns the capabilities in use. */
@@ -396,6 +451,13 @@ export function negotiate(hostGeneration, hostCapabilities, clientGeneration, cl
   if (hostGeneration !== clientGeneration) fail('meaning.version_mismatch')
   const common = hostCapabilities.filter((c) => clientCapabilities.includes(c))
   if (common.length === 0) fail('meaning.no_common_capability')
+  return common
+}
+
+/** As negotiate, and the capabilities in common must include `required`. */
+export function negotiateFor(required, hostGeneration, hostCapabilities, clientGeneration, clientCapabilities) {
+  const common = negotiate(hostGeneration, hostCapabilities, clientGeneration, clientCapabilities)
+  if (!common.includes(required)) fail('meaning.no_common_capability')
   return common
 }
 
@@ -441,4 +503,60 @@ export function checkApproval(a, held, clock) {
   if (a.epoch !== held.epoch) fail('meaning.stale_epoch')
   if (a.ticket !== (held.ticket ?? null)) fail('meaning.stale_ticket')
   if (clock.consumed.includes(a.approval_id)) fail('meaning.replay')
+}
+
+/**
+ * Checks a verified dispatch ack against the intent the host sent
+ * ({operation_id, epoch, evidence}).
+ */
+export function checkDispatchAck(ack, intent, nowMs) {
+  if (nowMs >= ack.expires_at_ms) fail('meaning.expired')
+  if (ack.operation_id !== intent.operation_id || !jsonEqual(ack.evidence, intent.evidence)) fail('meaning.wrong_operation')
+  if (ack.epoch !== intent.epoch) fail('meaning.stale_epoch')
+}
+
+/**
+ * Checks a verified heartbeat against the channel ({channel_id,
+ * heartbeat_seq, revocation_seq}): a revocation_seq ahead of the host's
+ * means it missed revokes and must sync.
+ */
+export function checkHeartbeat(hb, channel) {
+  if (hb.channel_id !== channel.channel_id) fail('meaning.wrong_channel')
+  if (hb.seq <= channel.heartbeat_seq) fail('meaning.stale_sequence')
+  if (hb.revocation_seq > channel.revocation_seq) fail('meaning.sequence_gap')
+  if (hb.revocation_seq < channel.revocation_seq) fail('meaning.stale_sequence')
+}
+
+/** Checks a verified revoke is exactly the next after `lastSeq`. */
+export function checkRevoke(revoke, lastSeq) {
+  if (revoke.seq <= lastSeq) fail('meaning.stale_sequence')
+  if (revoke.seq !== lastSeq + 1) fail('meaning.sequence_gap')
+}
+
+/** Checks a revocation sync answer; returns the new last sequence. */
+export function checkRevocations(revokes, latestSeq, lastSeq) {
+  let last = lastSeq
+  for (const r of revokes) {
+    checkRevoke(r, last)
+    last = r.seq
+  }
+  if (latestSeq > last) fail('meaning.sequence_gap')
+  if (latestSeq < last) fail('meaning.stale_sequence')
+  return last
+}
+
+/**
+ * Checks a receipt against the host's ledger: an approval_id must name an
+ * approval the host issued for this same operation. `approvals` is a list of
+ * [approval_id, operation_id].
+ */
+export function checkReceipt(receipt, approvals) {
+  if (receipt.approval_id === undefined) return
+  const bound = approvals.find(([id]) => id === receipt.approval_id)
+  if (!bound || bound[1] !== receipt.operation_id) fail('meaning.approval_consumed')
+}
+
+/** Checks a receipt ack names a receipt still pending ([operation_id, seq]). */
+export function checkReceiptAck(operationId, seq, pending) {
+  if (!pending.some(([op, s]) => op === operationId && s === seq)) fail('meaning.unknown_operation')
 }

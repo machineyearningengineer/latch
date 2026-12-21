@@ -1,0 +1,27 @@
+{
+  "context": {
+    "intent": {
+      "epoch": 4,
+      "evidence": {
+        "account": "card ending 4242",
+        "adapter": "stripe-checkout",
+        "amount": "4999",
+        "currency": "USD",
+        "destination": "Example Shop LLC"
+      },
+      "operation_id": "op-7"
+    },
+    "keys": [
+      "provider"
+    ],
+    "now_ms": 1800000000000
+  },
+  "description": "An ack signed by a provider the relay host never paired with.",
+  "expect": {
+    "error": "auth.unknown_key",
+    "stage": "auth",
+    "state": "operation_refused"
+  },
+  "input": "{\"ack\":{\"kid\":\"vDMV1CSTV4MAfp1TTRdD21id77IpK8_-b7296PW11go\",\"payload\":\"eyJlcG9jaCI6NCwiZXZpZGVuY2UiOnsiYWNjb3VudCI6ImNhcmQgZW5kaW5nIDQyNDIiLCJhZGFwdGVyIjoic3RyaXBlLWNoZWNrb3V0IiwiYW1vdW50IjoiNDk5OSIsImN1cnJlbmN5IjoiVVNEIiwiZGVzdGluYXRpb24iOiJFeGFtcGxlIFNob3AgTExDIn0sImV4cGlyZXNfYXRfbXMiOjE4MDAwMDAwMzAwMDAsImhvbGRfaWQiOiJob2xkLTEiLCJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTkwMDAsIm9wZXJhdGlvbl9pZCI6Im9wLTciLCJvdXRjb21lIjp7InR5cGUiOiJyZXNlcnZlZCJ9LCJ0eXBlIjoiZGlzcGF0Y2hfYWNrIn0\",\"payload_type\":\"dispatch_ack\",\"sig\":\"-sIKLmTZ_z1PWqZLW5xGQFH-T7s4WG7EmdUIYsbxlln--dMT21TS3TrIE_ueyqpdDeCzAvAKi_sVnK-7DQLXDw\"},\"type\":\"dispatch_ack\"}",
+  "message": "ProviderToHost"
+}

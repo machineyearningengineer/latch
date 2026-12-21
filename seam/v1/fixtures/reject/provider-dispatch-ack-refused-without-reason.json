@@ -1,0 +1,27 @@
+{
+  "context": {
+    "intent": {
+      "epoch": 4,
+      "evidence": {
+        "account": "card ending 4242",
+        "adapter": "stripe-checkout",
+        "amount": "4999",
+        "currency": "USD",
+        "destination": "Example Shop LLC"
+      },
+      "operation_id": "op-7"
+    },
+    "keys": [
+      "provider"
+    ],
+    "now_ms": 1800000000000
+  },
+  "description": "A refusal always names its reason; the payload is checked against its schema after the signature.",
+  "expect": {
+    "error": "schema.invalid",
+    "stage": "schema",
+    "state": "operation_refused"
+  },
+  "input": "{\"ack\":{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJlcG9jaCI6NCwiZXZpZGVuY2UiOnsiYWNjb3VudCI6ImNhcmQgZW5kaW5nIDQyNDIiLCJhZGFwdGVyIjoic3RyaXBlLWNoZWNrb3V0IiwiYW1vdW50IjoiNDk5OSIsImN1cnJlbmN5IjoiVVNEIiwiZGVzdGluYXRpb24iOiJFeGFtcGxlIFNob3AgTExDIn0sImV4cGlyZXNfYXRfbXMiOjE4MDAwMDAwMzAwMDAsImhvbGRfaWQiOiJob2xkLTEiLCJpc3N1ZWRfYXRfbXMiOjE3OTk5OTk5OTkwMDAsIm9wZXJhdGlvbl9pZCI6Im9wLTciLCJvdXRjb21lIjp7InR5cGUiOiJyZWZ1c2VkIn0sInR5cGUiOiJkaXNwYXRjaF9hY2sifQ\",\"payload_type\":\"dispatch_ack\",\"sig\":\"F9j1YNMu1KQdSuwSxrD4WdWcCdA6HAaE6-JyiQun-drmkBrpqQc8Edm3Z9wnPT0dR_c7Mwj6zNZlkIwhMPkCCg\"},\"type\":\"dispatch_ack\"}",
+  "message": "ProviderToHost"
+}
