@@ -229,6 +229,17 @@ impl HttpMcpClient {
                 }
                 Ok(result)
             }
+            Err(McpError::Upstream(emsg))
+                if method == "tools/call"
+                    && session_id.is_some()
+                    && emsg.to_ascii_lowercase().contains("session")
+                    && names_dead_session(&emsg.to_ascii_lowercase()) =>
+            {
+                // Not resent, but the next call starts a fresh session.
+                let store = Store::open(db_path)?;
+                let _ = store.delete_upstream_session(route_key, DEFAULT_CLIENT_KEY);
+                Err(McpError::Upstream(emsg))
+            }
             Err(McpError::SessionExpired) => {
                 // Auto-reinit on expired Mcp-Session-Id (HTTP 404 or session error) and retry once.
                 let store = Store::open(db_path)?;
@@ -429,13 +440,26 @@ impl HttpMcpClient {
 
         if !status.is_success() {
             let lower = body.to_ascii_lowercase();
-            if session_id.is_some()
-                && (lower.contains("session") || status == StatusCode::BAD_REQUEST)
-                && (lower.contains("invalid")
-                    || lower.contains("expired")
-                    || lower.contains("not found"))
-            {
+            // The transport refuses an unknown session with 400 before any tool runs. A `tools/call`
+            // resends only then, never on a later error that happens to mention a session.
+            let refused = if acts {
+                status == StatusCode::BAD_REQUEST && lower.contains("session")
+            } else {
+                lower.contains("session") || status == StatusCode::BAD_REQUEST
+            };
+            if session_id.is_some() && refused && names_dead_session(&lower) {
                 return Err(McpError::SessionExpired);
+            }
+            // A gateway lost the upstream's reply.
+            if acts
+                && matches!(
+                    status,
+                    StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT
+                )
+            {
+                return Err(McpError::OutcomeUnknown(format!(
+                    "HTTP {status} from {url}"
+                )));
             }
             return Err(McpError::Upstream(format!(
                 "HTTP {status} from {url}: {}",
@@ -456,11 +480,11 @@ impl HttpMcpClient {
                 .and_then(Value::as_str)
                 .unwrap_or("upstream JSON-RPC error");
             let lower = emsg.to_ascii_lowercase();
+            // The server answered a `tools/call`, which may have run: report it, never resend.
             if session_id.is_some()
+                && !acts
                 && lower.contains("session")
-                && (lower.contains("expired")
-                    || lower.contains("invalid")
-                    || lower.contains("not found"))
+                && names_dead_session(&lower)
             {
                 return Err(McpError::SessionExpired);
             }
@@ -469,6 +493,10 @@ impl HttpMcpClient {
 
         Ok((msg.get("result").cloned().unwrap_or(Value::Null), resp_sid))
     }
+}
+
+fn names_dead_session(lower: &str) -> bool {
+    lower.contains("invalid") || lower.contains("expired") || lower.contains("not found")
 }
 
 fn build_mcp_headers(

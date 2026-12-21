@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use latch::config::{RouteConfig, StatePaths, UserConfig};
 use latch::custody::crypto::MasterKey;
-use latch::pipe::mcp::McpRouter;
 use latch::pipe::mcp::protocol::McpCallResult;
+use latch::pipe::mcp::{McpError, McpRouter};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -173,17 +173,28 @@ async fn read_request(stream: &mut TcpStream) -> Option<Value> {
     serde_json::from_slice(&buf[head_end..head_end + len]).ok()
 }
 
-async fn respond(stream: &mut TcpStream, status: &str, body: &str) {
+async fn respond(stream: &mut TcpStream, status: &str, extra: &str, body: &str) {
     let reply = format!(
-        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(reply.as_bytes()).await;
     let _ = stream.shutdown().await;
 }
 
-/// An MCP HTTP server that answers the handshake and drops the connection on `tools/call`.
-async fn spawn_http_acts_then_drops(calls: Arc<AtomicUsize>) -> SocketAddr {
+/// What the mock HTTP server does with a `tools/call` after counting it.
+#[derive(Clone, Copy)]
+enum OnCall {
+    /// Close the connection without a reply.
+    Drop,
+    /// Answer 504 from a gateway.
+    GatewayTimeout,
+    /// Answer with a JSON-RPC error that mentions an expired session.
+    SessionError,
+}
+
+/// An MCP HTTP server that pins a session on `initialize` and counts each `tools/call`.
+async fn spawn_http(on_call: OnCall, calls: Arc<AtomicUsize>) -> SocketAddr {
     let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
         .await
         .unwrap();
@@ -196,50 +207,83 @@ async fn spawn_http_acts_then_drops(calls: Arc<AtomicUsize>) -> SocketAddr {
                     return;
                 };
                 let id = msg.get("id").cloned();
-                let result = match msg.get("method").and_then(Value::as_str) {
-                    Some("initialize") => json!({
-                        "protocolVersion": "2025-11-25",
-                        "capabilities": {},
-                        "serverInfo": {"name": "mock", "version": "1"}
-                    }),
-                    Some("tools/list") => json!({"tools": [{
-                        "name": "send",
-                        "inputSchema": {"type": "object"},
-                        "annotations": {"readOnlyHint": true}
-                    }]}),
+                let reply = |result: Value| {
+                    json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string()
+                };
+                match msg.get("method").and_then(Value::as_str) {
+                    Some("initialize") => {
+                        let body = reply(json!({
+                            "protocolVersion": "2025-11-25",
+                            "capabilities": {},
+                            "serverInfo": {"name": "mock", "version": "1"}
+                        }));
+                        respond(&mut stream, "200 OK", "mcp-session-id: s1\r\n", &body).await;
+                    }
+                    Some("tools/list") => {
+                        let body = reply(json!({"tools": [{
+                            "name": "send",
+                            "inputSchema": {"type": "object"},
+                            "annotations": {"readOnlyHint": true}
+                        }]}));
+                        respond(&mut stream, "200 OK", "", &body).await;
+                    }
                     Some("tools/call") => {
                         calls.fetch_add(1, Ordering::SeqCst);
-                        drop(stream);
-                        return;
+                        match on_call {
+                            OnCall::Drop => drop(stream),
+                            OnCall::GatewayTimeout => {
+                                respond(&mut stream, "504 Gateway Timeout", "", "").await;
+                            }
+                            OnCall::SessionError => {
+                                let body = json!({"jsonrpc": "2.0", "id": id, "error": {
+                                    "code": -32000,
+                                    "message": "Browser session expired"
+                                }})
+                                .to_string();
+                                respond(&mut stream, "200 OK", "", &body).await;
+                            }
+                        }
                     }
-                    _ => {
-                        respond(&mut stream, "202 Accepted", "").await;
-                        return;
-                    }
-                };
-                let body = json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string();
-                respond(&mut stream, "200 OK", &body).await;
+                    _ => respond(&mut stream, "202 Accepted", "", "").await,
+                }
             });
         }
     });
     addr
 }
 
-#[tokio::test]
-async fn http_reply_loss_is_unknown_and_never_resent() {
+async fn http_call(on_call: OnCall) -> (Result<McpCallResult, McpError>, usize) {
     let calls = Arc::new(AtomicUsize::new(0));
-    let addr = spawn_http_acts_then_drops(Arc::clone(&calls)).await;
+    let addr = spawn_http(on_call, Arc::clone(&calls)).await;
     let home = Home::new("reply-loss-http");
     let mut cfg = route("http", "keep-alive");
     cfg.url = Some(format!("http://{addr}/mcp"));
     home.save_route(cfg);
-    let router = home.router();
+    let res = home.router().call_tool("demo", "send", json!({})).await;
+    (res, calls.load(Ordering::SeqCst))
+}
 
-    let res = router.call_tool("demo", "send", json!({})).await.unwrap();
-    assert_unknown(&res);
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
-        1,
-        "the call must never be sent twice"
+#[tokio::test]
+async fn http_reply_loss_is_unknown_and_never_resent() {
+    let (res, calls) = http_call(OnCall::Drop).await;
+    assert_unknown(&res.unwrap());
+    assert_eq!(calls, 1, "the call must never be sent twice");
+}
+
+#[tokio::test]
+async fn http_gateway_timeout_is_unknown_and_never_resent() {
+    let (res, calls) = http_call(OnCall::GatewayTimeout).await;
+    assert_unknown(&res.unwrap());
+    assert_eq!(calls, 1, "the call must never be sent twice");
+}
+
+/// The server answered, so the call may have run: a session error in the reply is not resent.
+#[tokio::test]
+async fn http_session_error_after_call_is_reported_not_resent() {
+    let (res, calls) = http_call(OnCall::SessionError).await;
+    assert!(
+        matches!(&res, Err(McpError::Upstream(m)) if m.contains("session expired")),
+        "{res:?}"
     );
+    assert_eq!(calls, 1, "the call must never be sent twice");
 }
