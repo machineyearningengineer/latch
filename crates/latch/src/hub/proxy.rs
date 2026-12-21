@@ -477,8 +477,7 @@ pub async fn handle_hub_upstream_proxy(
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
 
-    let lease_ctx =
-        super::oidc_route::lease_context(&caller.lease, &caller.lineage, hop.lease_id().0);
+    let lease_ctx = crate::oidc::lease_context(&caller.lease, &caller.lineage, hop.lease_id().0);
     // AWS routes: sign the exact request sent, after any body rewrite.
     let signed = match state
         .sign_aws_request(

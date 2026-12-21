@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use super::*;
 use crate::custody::crypto::MasterKey;
-use crate::oidc::SignedRequest;
+use crate::custody::oauth::now_unix_ms;
+
 use crate::oidc::mock_s3::MockS3;
 use crate::oidc::mock_sts::{MockSts, aws_keys, aws_reply};
 use crate::oidc::{Issuer, IssuerKey, KeyBackend};
