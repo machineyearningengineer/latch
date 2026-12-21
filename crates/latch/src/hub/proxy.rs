@@ -477,8 +477,10 @@ pub async fn handle_hub_upstream_proxy(
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
 
+    let lease_ctx =
+        super::oidc_route::lease_context(&caller.lease, &caller.lineage, hop.lease_id().0);
     let injected_auth = match state
-        .resolve_upstream_auth(&route_cfg, account.as_ref())
+        .resolve_upstream_auth(&route_cfg, account.as_ref(), &lease_ctx)
         .await
     {
         Ok(a) => a,
