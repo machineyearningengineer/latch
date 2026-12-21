@@ -522,7 +522,14 @@ only through checks that run, so each model has:
    driver and its tests together.
 
 P4 models Relay's actor as it is today (lane C); lanes G and H2 update it
-when they change behaviour. Each model states its bounds. Bounded checks do
+when they change behaviour. P6 is in [spec/p6](../spec/p6/README.md) with its
+CI job; it has no driver yet, so replay comes with lanes G and D1. Where
+the prose was silent, P6 decides that moving to `dispatching` needs the
+same freshness as admission (control, the operation's epoch, a synced
+revocation log, a recent heartbeat), that after a relay host restart
+`reserved` becomes `unknown` and earlier stages `refused`, that a `refused`
+receipt releases a hold, and that a dispatch ack counts only for an
+operation still `ready` in the epoch its intent named. Each model states its bounds. Bounded checks do
 not prove arbitrary sizes or that the code refines the spec; the plans say
 so where they make claims.
 
