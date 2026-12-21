@@ -49,8 +49,9 @@ impl McpRouter {
         tool: &str,
         arguments: Value,
         acp_session: Option<&str>,
+        selection: Option<&str>,
     ) -> Result<McpCallResult, McpError> {
-        self.call_gated(route, tool, arguments, acp_session, OnGate::Wait)
+        self.call_gated(route, tool, arguments, acp_session, selection, OnGate::Wait)
             .await?
             .ok_or_else(|| McpError::Upstream("gate left open".into()))
     }
@@ -62,6 +63,7 @@ impl McpRouter {
         tool: &str,
         arguments: Value,
         acp_session: Option<&str>,
+        selection: Option<&str>,
         on_gate: OnGate,
     ) -> Result<Option<McpCallResult>, McpError> {
         let start = Instant::now();
@@ -104,6 +106,18 @@ impl McpRouter {
 
         // Ensure upstream tool annotations (e.g. `destructiveHint`) are cached before authorizing.
         let catalog = self.catalog_tools(route, &route_cfg, &slot).await?;
+        if let Some(expected) = selection {
+            let mut found = catalog.iter().filter(|t| t.name == tool);
+            if !found
+                .next()
+                .is_some_and(|def| crate::mcp_serve::catalog::matches_selection(def, expected))
+                || found.next().is_some()
+            {
+                return Err(McpError::Config(
+                    "Tool definition changed. Refresh tools/list before retrying.".into(),
+                ));
+            }
+        }
         let cached_annotations = catalog
             .iter()
             .find(|t| t.name == tool)

@@ -36,7 +36,14 @@ wording about order disagrees with this file, this file wins.
   its Astra 6.3 xHigh review has no open P0 or P1 finding. Owen decided this
   on 2026-12-21. Stacked PRs merge bottom-up. Owen still merges anything
   that publishes or spends.
-- Relay's #15 approval flake is fixed (Relay #40). Every CI failure blocks.
+- Relay's #15 approval flake is fixed (Relay #40). Every CI failure blocks. A
+  macOS job that GitHub cancels before it gets a runner has not passed: rerun
+  it.
+- Work outside the lanes that touches a running lane's files is agreed with
+  that lane first. latch #56 landed in E1's files while #47 was open and left
+  it in conflict; Relay #59 renamed tools that Job Harness calls by name.
+- A lane that renames or removes something another repository calls updates
+  that caller first, or keeps the old name working.
 - On Owen's Mac, a lane never launches a local browser, fresh-install test
   or fake-HOME test; those run in Linux CI or a container. Any Chrome a test
   launches on macOS passes `--use-mock-keychain` (`--password-store=basic`
@@ -78,7 +85,7 @@ Stage 6  Live checks
 | **E2** Browser policy and tool rules | latch | E1, A's request type | Kernel `policy.rs`, authorization in `hub/proxy.rs` and `pipe/http_proxy/mod.rs` | PLAN L4 and L9 | L9's done-when; S2's policy-matrix vectors pass |
 | **N** Approval inbox | latch | E1, S2 | Hub inbox, web push and approval page | PLAN L5 | Inbox end-to-end with a software authenticator and mock push; standing grants listed and revocable |
 | **D1** Latch provider | latch | E2, N | Provider channel server, decisions, revoke push, receipt intake | PLAN L2 | S2 fixtures; latch's side of the shared suite |
-| **D2** Relay seam client | browser-relay | G (final run needs D1) | Provider client, capability negotiation | Relay PLAN R4's seam client | Shared suite passes against built-in, reference and real latch, with latch built from the pinned commit in CI |
+| **D2** Relay seam client | browser-relay | G (final run needs D1) | Provider client, capability negotiation | Relay PLAN R4's seam client | Shared suite passes against built-in, reference and real latch, with latch built from the pinned commit in CI; SEAM's nightly compatibility job runs in both repositories |
 | **D3** Job Harness | job-harness | D2 | `crates/harness-cli/src/browser.rs` and its tests | SEAM C7 | A real `jh browser mcp` and watch test on a disposable Identity, built-in and with latch |
 | **B2** Relay acceptance | browser-relay | G | Fresh-VM test, upgrade path | First risky-step approval, multi-device migration, idle upgrade | Relay-alone fresh-VM CI passes the full promise: paste one line, pair, sign in once, approve the first risky step |
 | **H2** Backends and reach | browser-relay | G | New `backends/`, proxy settings, detection suite | Relay PLAN R6 and R9 | Mock Kernel, Browserbase and Browser Use APIs; a borrowed disposable Chrome over CDP WebSocket; stop-what-we-created tests; CAPTCHA steps 2–3 against providers' published test site keys; a nightly detection score recorded |
@@ -111,9 +118,10 @@ not part of engineering done.
 
 | Lane | Check |
 |---|---|
-| A | Host the issuer files publicly; create the IAM identity provider and role from `latch oidc trust aws`; run the recorded S3 smoke test. Allow the Enclave key once if macOS asks. |
+| A | Host the issuer files publicly; create the IAM identity provider and role from `latch oidc trust aws`; run the recorded S3 smoke test. Allow the Enclave key once if macOS asks. Confirm Google Cloud accepts the exchange request #40 changed. |
 | B1, B2 | Sign in once on the desk browser's Identity; one real desk run through it; pair a real phone; allow notifications from the Home Screen on iOS. The desk keeps its own browser by default; `mac-chrome` is opt-in only (Owen, 2026-12-21, henny-linux#61). Logins reach the desk browser through F1's login sync. |
-| B1 | Publish the first Relay release and the tap update. |
+| B1 | Publish the first Relay release and the tap update. Update Job Harness before Relay on every machine: Relay #59 renamed the tools its CAPTCHA guard matches. |
+| SDK | On npmjs.com, add a trusted publisher to `@machineyearningengineer/latch-kernel`: repository `machineyearningengineer/latch`, workflow `release.yml`, no environment. Then run the Release workflow on `main`. |
 | H2 | Optional: provider accounts, keys and billing limits for live cloud-browser tests; a proxy provider; Cloudflare signed-agent registration. |
 | X, I1, I2 | Set the forwarding policy on the Mac; enrol a real passkey; unlock a password manager in an Identity's profile. |
 | F1 | Chrome Web Store registration ($5, D5), publication and review; consent before using a real site's login in tests. |

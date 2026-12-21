@@ -384,9 +384,9 @@ for line in sys.stdin:
     let serve_out = serve.wait_with_output().unwrap();
     assert!(serve_out.status.success());
     let serve_text = String::from_utf8_lossy(&serve_out.stdout);
-    assert!(serve_text.contains("\"name\":\"search\""));
-    assert!(serve_text.contains("\"name\":\"call\""));
-    assert!(serve_text.contains("\"name\":\"eval\""));
+    assert!(serve_text.contains("\"name\":\"search_tools\""));
+    assert!(serve_text.contains("\"name\":\"write_tool\""));
+    assert!(!serve_text.contains("\"name\":\"eval\""));
     assert!(serve_text.contains("pong:ping:sampling_denied=True"));
     assert!(serve_text.contains("\"chained\":\"pong:ping:sampling_denied=True\""));
     assert!(serve_text.contains("forbidden"));

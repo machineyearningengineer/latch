@@ -19,19 +19,19 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 
 use crate::config::StatePaths;
-use crate::custody::CustodyError;
 use crate::custody::crypto::load_or_create_master_key;
 use crate::custody::oauth::now_unix_ms;
 use crate::daemon::ipc::{
-    CtlRequest, CtlResponse, DataRequest, DataResponse, OUTCOME_UNKNOWN_CODE, PendingGateSummary,
-    TopEventRow, TopSnapshot,
+    CtlRequest, CtlResponse, DataRequest, DataResponse, PendingGateSummary, TopEventRow,
+    TopSnapshot,
 };
 use crate::gate::{format_gate_id, parse_gate_id};
 use crate::pipe::http_proxy::{HttpProxyState, MintLeaseRequest, bind_http_proxy};
+use crate::pipe::mcp::McpRouter;
 use crate::pipe::mcp::tasks::CallOrTask;
-use crate::pipe::mcp::{McpError, McpRouter};
 use crate::run::build_http_policy;
 use crate::store::Store;
+use ipc::{map_mcp_err, task_reply};
 
 /// Runs the local daemon until shutdown is requested via `ctl.sock` or `SIGINT`/`SIGTERM`.
 pub async fn run_daemon(paths: StatePaths) -> Result<(), String> {
@@ -597,9 +597,16 @@ async fn handle_data_conn(
             route,
             tool,
             arguments,
+            selection,
             acp_session,
         }) => match router
-            .call_with_context(&route, &tool, arguments, acp_session.as_deref())
+            .call_with_context(
+                &route,
+                &tool,
+                arguments,
+                acp_session.as_deref(),
+                selection.as_deref(),
+            )
             .await
         {
             Ok(result) => DataResponse::CallResult { result },
@@ -609,9 +616,10 @@ async fn handle_data_conn(
             route,
             tool,
             arguments,
+            selection,
             acp_session,
         }) => match router
-            .call_or_task(&route, &tool, arguments, acp_session, peer)
+            .call_selected_task(&route, &tool, arguments, acp_session, peer, selection)
             .await
         {
             Ok(CallOrTask::Result(result)) => DataResponse::CallResult { result },
@@ -690,27 +698,6 @@ async fn handle_data_conn(
     };
 
     let _ = write_json_line(reader.into_inner(), &resp).await;
-}
-
-fn task_reply(task: Result<serde_json::Value, McpError>) -> DataResponse {
-    task.map_or_else(map_mcp_err, |task| DataResponse::Task { task })
-}
-
-fn map_mcp_err(err: McpError) -> DataResponse {
-    let code = match &err {
-        McpError::Unauthorized | McpError::Custody(CustodyError::AuthRequired { .. }) => {
-            "auth_required"
-        }
-        McpError::UnknownRoute(_) => "unknown_route",
-        McpError::UnknownTask(_) => "unknown_task",
-        McpError::Authorize(_) => "denied",
-        McpError::OutcomeUnknown(_) => OUTCOME_UNKNOWN_CODE,
-        _ => "error",
-    };
-    DataResponse::Error {
-        code: code.to_owned(),
-        message: err.to_string(),
-    }
 }
 
 fn bind_private_socket(path: &Path) -> Result<UnixListener, String> {

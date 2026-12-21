@@ -154,13 +154,13 @@ pub const EXPIRE_LEASE_GATES: &str =
 // A task this daemon creates is stored as `open` and reported as `working`. A daemon that does
 // not claim before it dispatches stores and matches only `working`, so it never sees an `open`
 // task, and a `working` row here is one such a daemon may have run.
-pub const INSERT_TASK: &str = "INSERT INTO mcp_tasks (id, route, tool, arguments, acp_session, lease_expires_at_ms, status, outcome, created_at_ms, updated_at_ms, agent_pid) \
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', NULL, ?7, ?7, ?8)";
+pub const INSERT_TASK: &str = "INSERT INTO mcp_tasks (id, route, tool, arguments, acp_session, lease_expires_at_ms, status, outcome, created_at_ms, updated_at_ms, agent_pid, selection) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', NULL, ?7, ?7, ?8, ?9)";
 
-pub const SELECT_TASK: &str = "SELECT id, route, tool, arguments, acp_session, lease_expires_at_ms, status, outcome, created_at_ms, updated_at_ms, agent_pid \
+pub const SELECT_TASK: &str = "SELECT id, route, tool, arguments, acp_session, lease_expires_at_ms, status, outcome, created_at_ms, updated_at_ms, agent_pid, selection \
      FROM mcp_tasks WHERE id = ?1";
 
-pub const LIST_WORKING_TASKS: &str = "SELECT id, route, tool, arguments, acp_session, lease_expires_at_ms, status, outcome, created_at_ms, updated_at_ms, agent_pid \
+pub const LIST_WORKING_TASKS: &str = "SELECT id, route, tool, arguments, acp_session, lease_expires_at_ms, status, outcome, created_at_ms, updated_at_ms, agent_pid, selection \
      FROM mcp_tasks WHERE status IN ('open', 'working')";
 
 /// Settles a working task once; a cancelled or settled task keeps its outcome.

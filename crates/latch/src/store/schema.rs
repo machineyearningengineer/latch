@@ -233,6 +233,21 @@ pub(super) fn initialize_file(
     migrate(conn, path, daemon_start)?;
     if daemon_start {
         conn.execute_batch(TASKS_DDL)?;
+        add_task_selection(conn)?;
+    }
+    Ok(())
+}
+
+/// The tool selection a task was started under, rechecked when it resumes. A separate column, so
+/// `outcome` stays empty until the task is claimed or settled. Older binaries ignore it.
+fn add_task_selection(conn: &Connection) -> Result<(), StoreError> {
+    let present: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM pragma_table_info('mcp_tasks') WHERE name = 'selection'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !present {
+        conn.execute_batch("ALTER TABLE mcp_tasks ADD COLUMN selection TEXT")?;
     }
     Ok(())
 }
