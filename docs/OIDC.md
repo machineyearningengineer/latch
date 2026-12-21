@@ -207,17 +207,26 @@ for you to attach. latch does not change IAM.
 ## Backups
 
 `latch hub backup` stores the Hub's issuer (`oidc/issuer.json`) with the
-rest of the Hub, and `latch hub restore` writes it back first, so a
-restored Hub keeps the grant names retired when the backup was taken.
-A restore cannot know about names retired after that: it lists the grants
-still signing, so retire again any of them you retired since. Restore refuses a state directory
-that already holds an issuer, unless it is the same one. Both the backup
-and the restore need a current binary; an older one drops the issuer, and
-`hub restore` says when an archive has none.
+rest of the Hub, and `latch hub restore` writes it back, so a restored Hub
+keeps the grant names retired when the backup was taken. A restore cannot
+know about names retired after that, and the list of grants still signing
+that it prints comes from the backup, so it cannot name them: retire again
+every grant you retired since, before the Hub serves.
+
+Restore refuses a state directory that already holds an issuer, unless it
+is the same one with the same keys, and a refused restore writes nothing.
+An archive with an issuer is refused by binaries older than this release
+rather than restored without it; `hub restore` says when an archive has no
+issuer.
+
+On a Mac, latch uses the Keychain's master key unless told otherwise. Pass
+`--master-key-file <dir>/master.key` to `hub serve` and to the `oidc`
+commands below so they use the restored one.
 
 A Secure Enclave key cannot leave the Mac that created it. A restore on
 that Mac keeps signing. On any other machine the key refuses to sign, every
-exchange fails, and `latch hub restore` says so. Replace the key there:
+exchange fails, and `latch hub restore` says so. Replace the key there;
+`rotate --prepare` also replaces a pending Enclave key that cannot sign:
 
 ```sh
 latch oidc rotate --prepare --hub --state-dir <dir> --key software
