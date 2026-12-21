@@ -204,8 +204,9 @@ impl fmt::Display for CanonicalPath {
 /// Validated route identifier (e.g., `vertex`, `executor-google`, `openaiDeveloperDocs`).
 ///
 /// ASCII `[A-Za-z0-9_-]`, starting with `[A-Za-z0-9]`, and forbidden from
-/// containing `__` or `.` so `<route>__<tool>` wire names remain strictly bijective
-/// and LLM-regex safe.
+/// containing `__` or `.` or ending in `_`, so `<route>__<tool>` wire names remain
+/// strictly bijective and LLM-regex safe: a trailing `_` would merge with the
+/// separator (`a_` + `b` gives `a___b`, which splits back as `a` and `_b`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RouteKey(String);
 
@@ -224,7 +225,7 @@ impl RouteKey {
         if !bytes.first().is_some_and(u8::is_ascii_alphanumeric) {
             return Err(CanonicalError::InvalidCharacter);
         }
-        if raw.contains(TOOL_WIRE_SEPARATOR) {
+        if raw.contains(TOOL_WIRE_SEPARATOR) || raw.ends_with('_') {
             return Err(CanonicalError::InvalidCharacter);
         }
         for &b in bytes {

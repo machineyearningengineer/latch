@@ -54,6 +54,12 @@ fn canonical_boundaries_and_wire_text() {
         assert!(CanonicalPath::parse(path).is_err(), "{path}");
     }
     assert_eq!(route("a_b").to_string(), "a_b");
+    assert!(RouteKey::parse("a-").is_ok());
+    assert_eq!(RouteKey::parse("a_"), Err(CanonicalError::InvalidCharacter));
+    assert_eq!(
+        ToolId::parse_wire("a___b"),
+        Err(CanonicalError::InvalidCharacter)
+    );
     assert!(RouteKey::parse(&"a".repeat(64)).is_ok());
     assert!(RouteKey::parse(&"a".repeat(65)).is_err());
     assert!(ToolName::parse(&"a".repeat(128)).is_ok());

@@ -13,6 +13,12 @@ use latch_kernel::{
 };
 use proptest::prelude::*;
 
+/// Every route key the parser accepts, including ones ending in `-` or `_`.
+fn arb_any_route_key() -> impl Strategy<Value = RouteKey> {
+    "[A-Za-z0-9][A-Za-z0-9_-]{0,63}"
+        .prop_filter_map("not a route key", |raw| RouteKey::parse(&raw).ok())
+}
+
 fn arb_route_key() -> impl Strategy<Value = RouteKey> {
     prop::sample::select(vec![
         "vertex",
@@ -350,7 +356,7 @@ proptest! {
     }
 
     #[test]
-    fn law_tool_id_wire_bijective(route in arb_route_key(), tool in arb_tool_name()) {
+    fn law_tool_id_wire_bijective(route in arb_any_route_key(), tool in arb_tool_name()) {
         let id = ToolId::new(route, tool);
         let wire = id.wire_name();
         prop_assert!(!wire.contains('.'));
