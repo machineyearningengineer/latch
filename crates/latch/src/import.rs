@@ -146,6 +146,7 @@ pub fn import_mcporter(
         };
 
         cfg.routes.insert(name.clone(), route_cfg);
+        cfg.oidc_exchange.remove(&name);
         if !cfg.defaults.routes.contains(&name) {
             cfg.defaults.routes.push(name.clone());
         }

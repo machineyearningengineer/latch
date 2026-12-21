@@ -14,7 +14,7 @@ use crate::custody::oauth::now_unix_ms;
 use crate::custody::{AUTH_REQUIRED_EXIT_CODE, CustodyError};
 use crate::daemon::ipc::{DataRequest, DataResponse, is_daemon_alive, send_data};
 use crate::gate::{GATE_WAIT, format_gate_id};
-use crate::mcp_serve::run_mcp_stdio_server;
+
 use crate::pipe::mcp::protocol::McpCallResult;
 use crate::pipe::mcp::{McpError, McpRouter, NamespacedTool, RouteSummary};
 use crate::store::Store;
@@ -24,7 +24,7 @@ use crate::store::m2::GateRow;
 pub async fn cmd_mcp(args: &[String]) -> ExitCode {
     let Some(sub) = args.first().map(String::as_str) else {
         eprintln!(
-            "usage: {} mcp <list [server] [--schema] [--json] [--refresh] | call <server>.<tool> [--args '<json>'] [--json] | nanocode --servers <a,b> [--profile <name>] | serve [--servers <a,b>] [--profile <name>] [--compact]>",
+            "usage: {} mcp <list [server] [--schema] [--json] [--refresh] | call <server>.<tool> [--args '<json>'] [--json] | nanocode --servers <a,b> [--profile <name>] | serve [--servers <a,b>] [--profile <name>] [--compact] [--read-only] [--toolsets <a,b>]>",
             brand::APP_NAME
         );
         return ExitCode::from(2);
@@ -42,6 +42,8 @@ pub async fn cmd_mcp(args: &[String]) -> ExitCode {
         "call" => cmd_mcp_call(&paths, &args[1..]).await,
         "serve" | "nanocode" => {
             let mut compact = false;
+            let mut read_only = false;
+            let mut toolsets = None;
             let mut servers: Option<Vec<String>> = None;
             let mut profile: Option<String> = None;
             let rest = &args[1..];
@@ -49,6 +51,29 @@ pub async fn cmd_mcp(args: &[String]) -> ExitCode {
             while i < rest.len() {
                 match rest[i].as_str() {
                     "--compact" => compact = true,
+                    "--read-only" if sub == "serve" => read_only = true,
+                    query if sub == "serve" && query.starts_with('?') => {
+                        for (key, value) in url::form_urlencoded::parse(&query.as_bytes()[1..]) {
+                            match key.as_ref() {
+                                "read_only" if value == "true" => read_only = true,
+                                "read_only" if value == "false" => {}
+                                "toolsets" if toolsets.is_none() => {
+                                    toolsets = Some(value.into_owned())
+                                }
+                                _ => {
+                                    eprintln!("error: expected ?read_only=true&toolsets=a,b");
+                                    return ExitCode::from(2);
+                                }
+                            }
+                        }
+                    }
+                    "--toolsets" if sub == "serve" && toolsets.is_none() => {
+                        i += 1;
+                        let Some(value) = rest.get(i) else {
+                            return ExitCode::from(2);
+                        };
+                        toolsets = Some(value.clone());
+                    }
                     "--servers" => {
                         i += 1;
                         let Some(raw) = rest.get(i) else {
@@ -99,7 +124,22 @@ pub async fn cmd_mcp(args: &[String]) -> ExitCode {
                 println!("{config}");
                 return ExitCode::SUCCESS;
             }
-            match run_mcp_stdio_server(paths, compact, servers, profile).await {
+            if let Some(raw) = toolsets {
+                let list: Vec<_> = raw.split(',').map(str::trim).map(str::to_owned).collect();
+                if list
+                    .iter()
+                    .any(|r| latch_kernel::RouteKey::parse(r).is_err())
+                {
+                    eprintln!("error: invalid toolset");
+                    return ExitCode::from(2);
+                }
+                if let Some(routes) = &mut servers {
+                    routes.retain(|r| list.contains(r));
+                } else {
+                    servers = Some(list);
+                }
+            }
+            match crate::mcp_serve::serve(paths, compact, servers, profile, read_only).await {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("error: {e}");
@@ -319,6 +359,7 @@ async fn call_tool_via_daemon_or_local(
     let acp_session = std::env::var("ACP_SESSION_TAG").ok();
     if is_daemon_alive(&paths.data_sock).await {
         let request = DataRequest::CallTool {
+            selection: None,
             acp_session,
             route: route.to_owned(),
             tool: tool.to_owned(),
@@ -347,7 +388,7 @@ async fn call_tool_via_daemon_or_local(
         .map_err(|e| (1u8, e.to_string()))?;
     let router = McpRouter::new(paths.clone(), key).map_err(|e| (1u8, e.to_string()))?;
     let res = router
-        .call_with_context(route, tool, arguments, acp_session.as_deref())
+        .call_with_context(route, tool, arguments, acp_session.as_deref(), None)
         .await
         .map_err(mcp_err_to_exit);
     router.shutdown().await;

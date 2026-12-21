@@ -5,6 +5,7 @@ mod hub;
 mod hub_ops;
 mod m2;
 mod mcp;
+mod oidc;
 mod spend;
 mod sync;
 
@@ -71,6 +72,7 @@ pub async fn dispatch(args: Vec<String>) -> ExitCode {
         "send" => sync::cmd_send(&args[1..]).await,
         "receive" => sync::cmd_receive(&args[1..]).await,
         "hub" => cmd_hub(&args[1..]).await,
+        "oidc" => oidc::cmd_oidc(&args[1..]).await,
         other => {
             eprintln!("{}: unknown command '{other}'", brand::APP_NAME);
             print_usage();
@@ -743,7 +745,16 @@ async fn cmd_revoke(args: &[String]) -> ExitCode {
                 .filter(|a| a.kind == "oauth2")
                 .and_then(|a| store.delete_secret(a.id).ok())
                 .unwrap_or(false);
-            if s || k {
+            // With no daemon the store cannot tell which routes a lease
+            // reaches, so every local lease stops.
+            let l = owner.map_or(0, |o| {
+                store
+                    .revoke_leases_by_principal(o, now_unix_ms())
+                    .unwrap_or(0)
+            });
+            if l > 0 {
+                println!("revoked '{target}' and every local lease ({l}); no daemon is running");
+            } else if s || k {
                 println!("revoked '{target}'");
             } else {
                 println!("no active session or token for '{target}'");
@@ -780,7 +791,8 @@ fn print_usage() {
            {app} up <code>@<host> | --oidc --hub <url> | --grant-stdin | --grant-file <path>\n  \
            {app} pull <alias> | push <alias> [routes...] [--dry-run] [--keep-oauth]\n  \
            {app} grant --hub <alias> [--route <r>] [--budget <amount>] [--read-only] [--holder-pk <pk> | --save-as <alias>]\n  \
-           {app} hub <init|serve|pair|pull|push|spend|gate|status|reload|revoke|sync-vault|backup|restore|install-service|stop>",
+           {app} hub <init|serve|pair|pull|push|spend|gate|status|reload|revoke|sync-vault|backup|restore|install-service|stop>\n  \
+           {app} oidc <init|publish|rotate|status> [--hub]",
         env!("CARGO_PKG_VERSION")
     );
 }

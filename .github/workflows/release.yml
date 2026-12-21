@@ -1,6 +1,8 @@
 name: Release
 
 on:
+  # Manual runs only retry the SDK from the release matching main.
+  workflow_dispatch:
   push:
     tags:
       - "v*"
@@ -13,6 +15,7 @@ env:
 
 jobs:
   versions:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -281,25 +284,34 @@ jobs:
 
   sdk:
     needs: publish
+    if: >-
+      !cancelled() && (needs.publish.result == 'success' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
     runs-on: ubuntu-latest
     permissions:
       contents: read
       id-token: write
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: wasm-sdk
-          path: artifacts
       - uses: actions/setup-node@v6
         with:
           node-version: "24"
           package-manager-cache: false
           registry-url: "https://registry.npmjs.org"
+      - name: Fetch the released SDK and its checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(node -p "require('./npm/latch/package.json').version")
+          archive="machineyearningengineer-latch-kernel-$version-preview.1.tgz"
+          mkdir -p artifacts
+          cd artifacts
+          gh release download "v$version" --pattern "$archive" --pattern SHA256SUMS.txt
+          awk -v file="$archive" '$2 == file { print }' SHA256SUMS.txt | sha256sum --check --strict
       - name: Publish the tested SDK tarball using npm trusted publishing
         run: |
           npm install -g npm@11
-          npm publish artifacts/machineyearningengineer-latch-kernel-*.tgz --access public --tag preview --provenance
+          scripts/wasm/publish.sh --provenance
 
   crates:
     needs: publish

@@ -175,17 +175,7 @@ fn default_github_api() -> String {
     "https://api.github.com".to_owned()
 }
 
-/// Cloud STS / RFC 8693 OIDC token exchange configuration for a Hub route (GCP / AWS).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OidcUpstreamConfig {
-    pub provider: String,
-    pub token_endpoint: String,
-    pub audience: String,
-    #[serde(default)]
-    pub role_arn: Option<String>,
-    #[serde(default)]
-    pub subject_token_env: Option<String>,
-}
+pub use crate::oidc::OidcUpstreamConfig;
 
 /// Zero-secret CI workload OIDC rule (`[[workloads]]`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -291,6 +281,22 @@ impl HubConfig {
                     "duplicate route key '{}'",
                     route.key
                 )));
+            }
+            if let Some(oidc) = route.oidc_exchange.as_ref() {
+                if route.secret_env.is_some() || route.github_app.is_some() {
+                    return Err(HubConfigError::Invalid(format!(
+                        "route '{}' sets oidc_exchange with another credential; keep one",
+                        route.key
+                    )));
+                }
+                crate::oidc::OidcRoute {
+                    key: &route.key,
+                    url: &route.url,
+                    allow_loopback: route.allow_loopback,
+                    cfg: oidc,
+                }
+                .validate()
+                .map_err(HubConfigError::Invalid)?;
             }
         }
         for wl in &self.workloads {
@@ -514,5 +520,97 @@ stripe = 'billing.sops.yaml#["stripe"]["secret"]'
             ext.items.get("openai").map(String::as_str),
             Some(r#"["openai"]["api_key"]"#)
         );
+    }
+
+    fn oidc_route(extra: &str, oidc: &str) -> String {
+        format!(
+            "[[routes]]\nkey = \"cloud\"\nurl = \"https://storage.googleapis.com\"\n{extra}\n[routes.oidc_exchange]\n{oidc}\n"
+        )
+    }
+
+    fn s3_route(url: &str, extra: &str, oidc: &str) -> String {
+        format!(
+            "[[routes]]\nkey = \"cloud\"\nurl = \"{url}\"\n{extra}\n[routes.oidc_exchange]\n{oidc}\n"
+        )
+    }
+
+    const S3: &str = "https://s3.eu-west-2.amazonaws.com";
+
+    #[test]
+    fn oidc_routes_keep_the_old_gcp_form_and_pin_the_endpoint() {
+        // The pre-issuer GCP form still loads, endpoint and all.
+        let old = oidc_route(
+            "",
+            "provider = \"gcp\"\ntoken_endpoint = \"https://sts.googleapis.com/v1/token\"\n\
+             audience = \"//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/x\"\n\
+             subject_token_env = \"GCP_OIDC_TOKEN\"",
+        );
+        let cfg = HubConfig::parse_str(&old).unwrap();
+        let oidc = cfg.routes[0].oidc_exchange.as_ref().unwrap();
+        assert_eq!(oidc.grant, None);
+        assert_eq!(
+            oidc.token_endpoint.as_deref(),
+            Some("https://sts.googleapis.com/v1/token")
+        );
+
+        let aws = "provider = \"aws\"\naudience = \"sts.amazonaws.com\"\ngrant = \"s3-reports\"\n\
+                   role_arn = \"arn:aws:iam::123456789012:role/r\"\nregion = \"eu-west-2\"";
+        HubConfig::parse_str(&s3_route(S3, "", aws)).unwrap();
+        HubConfig::parse_str(&s3_route(&format!("{S3}/reports"), "", aws)).unwrap();
+        HubConfig::parse_str(&s3_route(
+            "https://reports.s3.eu-west-2.amazonaws.com",
+            "",
+            aws,
+        ))
+        .unwrap();
+        let gcp = "provider = \"gcp\"\naudience = \"//iam.googleapis.com/x\"\ngrant = \"bq\"";
+        HubConfig::parse_str(&oidc_route("", gcp)).unwrap();
+        let mock = format!("{aws}\ntoken_endpoint = \"http://127.0.0.1:9/\"");
+        HubConfig::parse_str(&s3_route(S3, "allow_loopback = true", &mock)).unwrap();
+        HubConfig::parse_str(&s3_route(
+            "http://127.0.0.1:9/b",
+            "allow_loopback = true",
+            aws,
+        ))
+        .unwrap();
+
+        let refused = [
+            s3_route(S3, "", &mock),
+            s3_route(S3, "secret_env = \"KEY\"", aws),
+            s3_route(
+                S3,
+                "",
+                &aws.replace("grant = \"s3-reports\"", "subject_token_env = \"T\""),
+            ),
+            s3_route(
+                S3,
+                "",
+                &aws.replace("role_arn = \"arn:aws:iam::123456789012:role/r\"", ""),
+            ),
+            s3_route(
+                S3,
+                "",
+                &format!("{aws}\ntoken_endpoint = \"https://evil.example/\""),
+            ),
+            s3_route(S3, "", &aws.replace("s3-reports", "S3 Reports")),
+            s3_route(S3, "", &aws.replace("\"aws\"", "\"azure\"")),
+            // Destination limits: an S3 host in the route's own region.
+            s3_route(S3, "", &aws.replace("region = \"eu-west-2\"", "")),
+            oidc_route("", aws),
+            s3_route("https://s3.us-east-1.amazonaws.com", "", aws),
+            s3_route("http://s3.eu-west-2.amazonaws.com", "", aws),
+            s3_route("https://s3.eu-west-2.amazonaws.com:8443", "", aws),
+            s3_route("https://s3.eu-west-2.amazonaws.com.evil.example", "", aws),
+            s3_route("http://127.0.0.1:9/b", "", aws),
+            oidc_route("", &format!("{gcp}\nsubject_token_env = \"T\"")),
+            old.replace(
+                "https://sts.googleapis.com/v1/token",
+                "https://evil.example/token",
+            ),
+            oidc_route("", "provider = \"gcp\"\naudience = \"x\""),
+        ];
+        for (i, toml) in refused.iter().enumerate() {
+            assert!(HubConfig::parse_str(toml).is_err(), "case {i} loaded");
+        }
     }
 }
