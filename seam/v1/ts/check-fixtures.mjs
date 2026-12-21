@@ -93,8 +93,24 @@ function runEnvelope(envelope, want, ctx, trusted, nowMs) {
   if (want === 'decision') seam.checkDecision(payload, ctx.held, clock)
   else if (want === 'approval') seam.checkApproval(payload, ctx.held, clock)
   else if (want === 'dispatch_ack') seam.checkDispatchAck(payload, ctx.intent, nowMs)
-  else if (want === 'heartbeat') seam.checkHeartbeat(payload, ctx.channel, ctx.revocation)
-  else if (want === 'revoke') seam.checkRevoke(payload, ctx.revocation.applied)
+  else if (want === 'heartbeat') gapPosition(() => seam.checkHeartbeat(payload, ctx.channel, ctx.revocation), payload.revocation_seq, ctx)
+  else if (want === 'revoke') gapPosition(() => seam.checkRevoke(payload, ctx.revocation.applied), payload.seq, ctx)
+}
+
+/** After a sequence gap the host raises head to the position named; `after` pins it. */
+function gapPosition(check, seq, ctx) {
+  try {
+    check()
+  } catch (e) {
+    if (e?.tag === 'meaning.sequence_gap' && ctx.after) samePosition(seam.namedLog(ctx.revocation, seq), ctx.after, 'a gap')
+    throw e
+  }
+}
+
+function samePosition(log, after, what) {
+  if (log.applied !== after.applied || log.head !== after.head) {
+    throw new Error(`position after ${what}: got ${JSON.stringify(log)}, expected ${JSON.stringify(after)}`)
+  }
 }
 
 function runProviderHandshake(value, ctx, trusted) {
@@ -113,6 +129,8 @@ function runProviderHandshake(value, ctx, trusted) {
     const auth = ctx.auth
     Object.assign(t, { generation: auth.generation, hostNonce: b64(auth.nonce), authCapabilities: auth.capabilities, hostKid: auth.host_kid })
     seam.verifyProviderWelcome(trusted[0], t, value.channel_id, value.revocation_seq, value.proof)
+    const log = seam.checkWelcome(value.revocation_seq, ctx.revocation ?? { applied: 0, head: 0 })
+    if (ctx.after) samePosition(log, ctx.after, 'welcome')
   }
 }
 
@@ -123,10 +141,7 @@ function runProviderToHost(value, ctx, trusted, nowMs) {
     runEnvelope(value[signed[value.type]], value.type, ctx, trusted, nowMs)
   } else if (value.type === 'revocations') {
     const revokes = value.revokes.map((e) => seam.openAs(e, trusted, 'revoke', 'Revoke'))
-    const log = seam.checkRevocations(revokes, value.latest_seq, ctx.revocation)
-    if (log.applied !== ctx.after.applied || log.head !== ctx.after.head) {
-      throw new Error(`position after this page: got ${JSON.stringify(log)}, expected ${JSON.stringify(ctx.after)}`)
-    }
+    samePosition(seam.checkRevocations(revokes, value.latest_seq, ctx.revocation), ctx.after, 'this page')
   } else if (value.type === 'receipt_ack') {
     seam.checkReceiptAck(value.operation_id, value.seq, ctx.pending)
   }

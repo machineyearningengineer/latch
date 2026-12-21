@@ -32,7 +32,7 @@ use latch_seam::decode::{b64url_decode, b64url_encode, decode_value};
 use latch_seam::meaning::{
     Channel, Clock, Held, Intent, Ledger, Query, RevocationLog, check_approval, check_decision,
     check_dispatch_ack, check_heartbeat, check_receipt, check_receipt_ack, check_receipt_answer,
-    check_revocations, check_revoke, negotiate, negotiate_for,
+    check_revocations, check_revoke, check_welcome, negotiate, negotiate_for,
 };
 use latch_seam::pairing::{
     Keys, Parties, Point, Secrets, check_confirmation, context as pairing_context, prover_finish,
@@ -337,11 +337,16 @@ fn run_envelope(
                 heartbeat_seq: ch["heartbeat_seq"].as_u64().expect("heartbeat_seq"),
                 log: revocation_log(&ctx["revocation"]),
             };
-            check_heartbeat(&hb, &channel)
+            let result = check_heartbeat(&hb, &channel);
+            gap_position(&result, channel.log, *hb.revocation_seq, ctx);
+            result
         }
         PayloadType::Revoke => {
             let r: Revoke = open_as(envelope, trusted, want, Target::Revoke)?;
-            check_revoke(&r, revocation_log(&ctx["revocation"]).applied)
+            let log = revocation_log(&ctx["revocation"]);
+            let result = check_revoke(&r, log.applied);
+            gap_position(&result, log, *r.seq, ctx);
+            result
         }
     }
 }
@@ -406,6 +411,14 @@ fn run_provider_handshake(
             };
             let provider = trusted.first().expect("provider key");
             verify_provider_welcome(provider, &transcript, &channel_id, *revocation_seq, &proof)?;
+            let kept = ctx
+                .get("revocation")
+                .map(revocation_log)
+                .unwrap_or_default();
+            let log = check_welcome(*revocation_seq, kept)?;
+            if let Some(after) = ctx.get("after") {
+                assert_eq!(log, revocation_log(after), "the position after welcome");
+            }
         }
         _ => {}
     }
@@ -455,6 +468,20 @@ fn run_provider_to_host(
             check_receipt_ack(&operation_id, *seq, &pending)
         }
         _ => Ok(()),
+    }
+}
+
+/// After a sequence gap the relay host raises `head` to the position the
+/// message named; a fixture that pins it says so in `after`.
+fn gap_position(result: &Result<(), ErrorTag>, log: RevocationLog, seq: u64, ctx: &Value) {
+    if *result == Err(ErrorTag::MeaningSequenceGap)
+        && let Some(after) = ctx.get("after")
+    {
+        assert_eq!(
+            log.named(seq),
+            revocation_log(after),
+            "the position after a gap"
+        );
     }
 }
 

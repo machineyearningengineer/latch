@@ -238,6 +238,16 @@ pub fn channel_context(heartbeat_seq: u64, applied: u64, head: u64) -> Value {
     })
 }
 
+/// A context with the revocation log position the relay host kept, and
+/// the one it must reach (`after`).
+pub fn kept(mut ctx: Value, before: (u64, u64), after: Option<(u64, u64)>) -> Value {
+    ctx["revocation"] = json!({ "applied": before.0, "head": before.1 });
+    if let Some((applied, head)) = after {
+        ctx["after"] = json!({ "applied": applied, "head": head });
+    }
+    ctx
+}
+
 /// The relay host's position in the revocation log.
 pub fn revocation_context(applied: u64, head: u64) -> Value {
     json!({ "keys": ["provider"], "revocation": { "applied": applied, "head": head } })
@@ -350,6 +360,20 @@ pub fn accept_cases() -> Vec<Case> {
             "The provider's welcome, checked by the relay host against the provider key it paired with.",
             unix.welcome(),
             Some(unix.welcome_context()),
+        ),
+        ok(
+            "provider-welcome-reconnect",
+            ProviderHandshake,
+            "A welcome on reconnect at the position the relay host kept: still synced.",
+            unix.welcome(),
+            Some(kept(unix.welcome_context(), (3, 3), Some((3, 3)))),
+        ),
+        ok(
+            "provider-welcome-log-moved-on",
+            ProviderHandshake,
+            "The provider revoked while the channel was down: the welcome raises head, and the relay host syncs before admitting.",
+            unix.welcome(),
+            Some(kept(unix.welcome_context(), (2, 2), Some((2, 3)))),
         ),
         ok(
             "provider-handshake-error",
@@ -710,6 +734,15 @@ fn handshake_rejects() -> Vec<Case> {
             "provider-welcome-other-channel",
             "The proof binds another channel ID than the welcome states.",
             &other_channel,
+        ),
+        no(
+            "provider-welcome-behind-head",
+            ProviderHandshake,
+            E::MeaningStaleSequence,
+            "A signed welcome naming entry 3 after an earlier connection named 4: the log never shrinks.",
+            base.welcome(),
+            kept(base.welcome_context(), (3, 4), None),
+            CLOSED,
         ),
         welcome(
             "provider-welcome-other-revocation-seq",

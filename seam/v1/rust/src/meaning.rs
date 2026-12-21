@@ -174,7 +174,7 @@ pub fn check_dispatch_ack(
 /// The relay host is synced, and may admit operations, only while
 /// `applied == head`; otherwise it asks for the entries after `applied`
 /// with `revocation_sync`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RevocationLog {
     /// The last entry applied.
     pub applied: u64,
@@ -187,6 +187,29 @@ impl RevocationLog {
     pub fn synced(&self) -> bool {
         self.applied == self.head
     }
+
+    /// The position after a provider message named `seq`: `head` only
+    /// ever rises. A relay host records this even when it refuses the
+    /// message with `meaning.sequence_gap`.
+    pub fn named(self, seq: u64) -> Self {
+        Self {
+            applied: self.applied,
+            head: self.head.max(seq),
+        }
+    }
+}
+
+/// The relay host's check of the revocation position in a verified
+/// `welcome` against the position it kept from earlier connections
+/// (`{0, 0}` the first time): below `head` is `meaning.stale_sequence`,
+/// since the log never shrinks, and closes the connection. Otherwise it
+/// returns the new position, which is not synced if the provider's log
+/// moved on while the channel was down.
+pub fn check_welcome(revocation_seq: u64, log: RevocationLog) -> Result<RevocationLog, ErrorTag> {
+    if revocation_seq < log.head {
+        return Err(ErrorTag::MeaningStaleSequence);
+    }
+    Ok(log.named(revocation_seq))
 }
 
 /// The relay host's state for one provider channel.

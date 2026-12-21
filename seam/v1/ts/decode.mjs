@@ -551,9 +551,28 @@ export function checkRevocations(revokes, latestSeq, log) {
 }
 
 /**
- * Checks a receipt against the host's ledger: an approval_id must name an
- * approval the host issued for this same operation. `approvals` is a list of
- * [approval_id, operation_id].
+ * The position after a provider message named `seq`: head only rises. The
+ * host records it even when it refuses the message with
+ * meaning.sequence_gap.
+ */
+export function namedLog(log, seq) {
+  return { applied: log.applied, head: Math.max(log.head, seq) }
+}
+
+/**
+ * Checks a verified welcome's revocation position against the one the host
+ * kept from earlier connections ({applied: 0, head: 0} the first time).
+ * Below head is meaning.stale_sequence. Returns the new position.
+ */
+export function checkWelcome(revocationSeq, log) {
+  if (revocationSeq < log.head) fail('meaning.stale_sequence')
+  return namedLog(log, revocationSeq)
+}
+
+/**
+ * The provider's check of a receipt against its approval ledger: an
+ * approval_id must name an approval the provider issued for this same
+ * operation. `approvals` is a list of [approval_id, operation_id].
  */
 export function checkReceipt(receipt, approvals) {
   if (receipt.approval_id === undefined) return

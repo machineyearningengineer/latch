@@ -1,5 +1,9 @@
 {
   "context": {
+    "after": {
+      "applied": 3,
+      "head": 5
+    },
     "keys": [
       "provider"
     ],
@@ -8,7 +12,7 @@
       "head": 3
     }
   },
-  "description": "A revoke that skips an entry.",
+  "description": "A revoke that skips an entry; head rises to 5.",
   "expect": {
     "error": "meaning.sequence_gap",
     "stage": "meaning",

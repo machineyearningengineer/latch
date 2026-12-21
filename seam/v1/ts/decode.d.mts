@@ -151,6 +151,10 @@ export function checkHeartbeat(
   log: RevocationLog,
 ): void
 export function checkRevoke(revoke: Revoke, lastSeq: number): void
+/** The position after a message named `seq`: head only rises. */
+export function namedLog(log: RevocationLog, seq: number): RevocationLog
+/** Checks welcome's position against the one kept; returns the new one. */
+export function checkWelcome(revocationSeq: number, log: RevocationLog): RevocationLog
 /** Returns the new position; not synced (applied < head) means ask again. */
 export function checkRevocations(revokes: Revoke[], latestSeq: number, log: RevocationLog): RevocationLog
 /** `approvals` is a list of [approval_id, operation_id]. */

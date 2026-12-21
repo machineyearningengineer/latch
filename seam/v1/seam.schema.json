@@ -182,7 +182,7 @@
       ]
     },
     "LoginKind": {
-      "description": "For a login action: restore loads a session the provider already holds; credentials enters them. Absent means credentials.",
+      "description": "For a login action: restore loads a login the relay host already holds; credentials enters them. Absent means credentials.",
       "enum": [
         "restore",
         "credentials"

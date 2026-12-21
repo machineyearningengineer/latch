@@ -191,7 +191,7 @@ transcript.
     accessible name, field names (never values), consequence class, epoch,
     ticket and `operation_id`. An input to a password field carries
     `password_field: true`; a login carries `login: restore` when it loads
-    a session the provider already holds, and `credentials` (the default)
+    a login the relay host already holds (C2), and `credentials` (the default)
     when it enters them. Sent before dispatch.
   - `observe`: reads, screenshots, snapshots and status. No ticket;
     attributed to the connection and its `lease_id`.

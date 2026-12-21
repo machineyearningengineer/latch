@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 use super::build::{self, Auth, EPOCH, OPERATION};
 use super::provider::{
     REVOCATION_SEQ, ack_message, channel_context, dispatch_ack, heartbeat, heartbeat_message,
-    hello, intent_context, lease_revoke, ledger_context, no, pending_context, query_context,
-    revocation_context, revoke, revoke_message, signed,
+    hello, intent_context, kept, lease_revoke, ledger_context, no, pending_context, query_context,
+    revocation_context, revoke, revoke_message, signed, sync_context,
 };
 use super::reject::{auth, flip_first, value, with, without};
 use super::{
@@ -215,11 +215,18 @@ pub fn message_rejects() -> Vec<Case> {
             "A heartbeat whose sequence number is not above the last.",
             hb(&heartbeat(7, REVOCATION_SEQ)),
         ),
-        hb_no(
+        no(
             "provider-heartbeat-revocation-ahead",
+            ProviderToHost,
             E::MeaningSequenceGap,
-            "The provider's log is ahead of what the relay host applied; the heartbeat does not count until the gap is synced.",
+            "The provider's log is ahead of what the relay host applied; the heartbeat does not count until the gap is synced, and head rises to 4.",
             hb(&heartbeat(8, REVOCATION_SEQ + 1)),
+            kept(
+                channel_context(7, REVOCATION_SEQ, REVOCATION_SEQ),
+                (REVOCATION_SEQ, REVOCATION_SEQ),
+                Some((REVOCATION_SEQ, REVOCATION_SEQ + 1)),
+            ),
+            REVOCATION_SYNC,
         ),
         no(
             "provider-heartbeat-revocation-behind-head",
@@ -242,11 +249,17 @@ pub fn message_rejects() -> Vec<Case> {
             "A revoke already applied.",
             rv(&lease_revoke(REVOCATION_SEQ)),
         ),
-        rv_no(
+        no(
             "provider-revoke-gap",
+            ProviderToHost,
             E::MeaningSequenceGap,
-            "A revoke that skips an entry.",
+            "A revoke that skips an entry; head rises to 5.",
             rv(&lease_revoke(REVOCATION_SEQ + 2)),
+            sync_context(
+                (REVOCATION_SEQ, REVOCATION_SEQ),
+                (REVOCATION_SEQ, REVOCATION_SEQ + 2),
+            ),
+            REVOCATION_SYNC,
         ),
         no(
             "provider-revocations-gap",
@@ -352,7 +365,7 @@ pub fn message_rejects() -> Vec<Case> {
             answer(
                 "q-1",
                 vec![build::receipt(json!({ "type": "done" }))],
-                &["op-9", "op-7"],
+                &["op-9", "op-10"],
             ),
             query_context(),
             MESSAGE_REFUSED,

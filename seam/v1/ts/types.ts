@@ -130,7 +130,7 @@ export type ChannelBinding = "unix" | "tls-exporter";
 export type ConsequenceClass =
   "read" | "navigate" | "input" | "submit" | "login" | "pay" | "send" | "delete" | "unknown";
 /**
- * For a login action: restore loads a session the provider already holds; credentials enters them. Absent means credentials.
+ * For a login action: restore loads a login the relay host already holds; credentials enters them. Absent means credentials.
  *
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "LoginKind".
