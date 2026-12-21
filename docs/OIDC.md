@@ -214,7 +214,9 @@ that it prints comes from the backup, so it cannot name them: retire again
 every grant you retired since, before the Hub serves.
 
 Restore refuses a state directory that already holds an issuer, unless it
-is the same one with the same keys, and a refused restore writes nothing.
+is the same one with the same keys, and a refused restore leaves the Hub's
+state as it was. `hub backup` warns about an issuer key its master key
+cannot open.
 An archive with an issuer is refused by binaries older than this release
 rather than restored without it; `hub restore` says when an archive has no
 issuer.
@@ -225,8 +227,10 @@ commands below so they use the restored one.
 
 A Secure Enclave key cannot leave the Mac that created it. A restore on
 that Mac keeps signing. On any other machine the key refuses to sign, every
-exchange fails, and `latch hub restore` says so. Replace the key there;
-`rotate --prepare` also replaces a pending Enclave key that cannot sign:
+exchange fails, and `latch hub restore` prints the steps. If a software key
+is already pending, publish it and run `rotate --activate`. Otherwise
+replace the key there; add `--replace-next` to `rotate --prepare` when the
+pending key is the Enclave's:
 
 ```sh
 latch oidc rotate --prepare --hub --state-dir <dir> --key software
