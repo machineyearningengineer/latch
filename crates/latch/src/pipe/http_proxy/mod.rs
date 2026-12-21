@@ -540,6 +540,9 @@ async fn dispatch_authorized_http<'frame>(
         builder = builder.body(body_bytes);
     }
 
+    if active_lease.verified.expires_at_ms() <= u64::try_from(now_unix_ms()).unwrap_or(u64::MAX) {
+        return error_response(StatusCode::FORBIDDEN, "lease expired");
+    }
     let mut revoke_rx = active_lease.revoke_rx.clone();
     let send_res = tokio::select! {
         biased;

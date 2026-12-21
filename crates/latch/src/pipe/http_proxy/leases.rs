@@ -67,6 +67,9 @@ pub(super) struct ActiveLease {
     pub(super) revoke_rx: watch::Receiver<bool>,
 }
 
+/// How often a proxy with no daemon checks the store for revoked leases.
+const STORE_REVOKE_TICK: Duration = Duration::from_millis(100);
+
 /// Shared state for the authenticated loopback HTTP/2 reverse proxy.
 pub struct HttpProxyState {
     pub(crate) activity: Arc<tokio::sync::RwLock<()>>,
@@ -281,6 +284,49 @@ impl HttpProxyState {
         revoked
     }
 
+    /// Signals each lease here that the store records as revoked, until
+    /// `stop` changes. A `latch run` with no daemon serves its own proxy, and
+    /// `latch revoke` reaches it only through the store; this cuts its
+    /// streams within a tick.
+    pub fn follow_store_revocations(self: &Arc<Self>, mut stop: watch::Receiver<bool>) {
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(STORE_REVOKE_TICK);
+            loop {
+                tokio::select! {
+                    _ = stop.changed() => break,
+                    _ = tick.tick() => {}
+                }
+                let ids: Vec<[u8; 16]> = state
+                    .token_by_lease_id
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .keys()
+                    .copied()
+                    .collect();
+                if ids.is_empty() {
+                    continue;
+                }
+                let db = state.paths.db_file.clone();
+                let revoked = tokio::task::spawn_blocking(move || {
+                    let Ok(store) = Store::open(&db) else {
+                        return Vec::new();
+                    };
+                    ids.into_iter()
+                        .filter(|id| {
+                            matches!(store.get_lease(*id), Ok(Some(r)) if r.revoked_at_ms.is_some())
+                        })
+                        .collect()
+                })
+                .await
+                .unwrap_or_default();
+                for id in revoked {
+                    state.revoke_lease(id);
+                }
+            }
+        });
+    }
+
     /// Revokes every active lease whose route scope includes `route` (<100 ms stream kill).
     pub fn revoke_leases_for_route(&self, route: &str) -> usize {
         let Ok(rk) = RouteKey::parse(route) else {
@@ -322,5 +368,49 @@ impl HttpProxyState {
             return None;
         }
         Some(active)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[tokio::test]
+    async fn a_revoke_recorded_in_the_store_reaches_the_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StatePaths::from_root(dir.path().join("s"), Some(dir.path().join("k")));
+        let state = HttpProxyState::new(paths, MasterKey::generate().unwrap()).unwrap();
+        let routes = [RouteKey::parse("s3").unwrap()];
+        let policy =
+            crate::run::build_http_policy(&routes, &[], &[], &BTreeSet::new(), None, true).unwrap();
+        let minted = state
+            .mint_lease(MintLeaseRequest {
+                routes: routes.to_vec(),
+                hub_alias: None,
+                ephemeral_hub_session: None,
+                policy,
+                budget_micros: None,
+                ttl_ms: 600_000,
+                needs: BTreeSet::new(),
+                repo_scope_id: None,
+                repo_budget_micros: None,
+                gate_wait_timeout: None,
+            })
+            .unwrap();
+        let mut rx = state.lookup_lease(&minted.token).unwrap().revoke_rx;
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        state.follow_store_revocations(stop_rx);
+
+        // As `latch revoke <lease-id>` records it when no daemon runs.
+        Store::open(&state.paths.db_file)
+            .unwrap()
+            .revoke_lease_by_root(minted.lease_id, now_unix_ms())
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), rx.wait_for(|r| *r))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(state.lookup_lease(&minted.token).is_none());
     }
 }

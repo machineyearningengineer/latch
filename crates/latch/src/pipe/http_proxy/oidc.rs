@@ -87,11 +87,6 @@ pub(super) async fn oidc_auth(
         .credentials(&state.oidc, &state.master_key, &context, &revoked)
         .await
         .map_err(bad_gateway)?;
-    // An exchange can be slow: the lease may have lapsed meanwhile.
-    let now = u64::try_from(crate::custody::oauth::now_unix_ms()).unwrap_or(u64::MAX);
-    if lease.verified.expires_at_ms() <= now {
-        return Err((StatusCode::FORBIDDEN, "lease expired".to_owned()));
-    }
     match unsigned {
         Some(unsigned) => {
             crate::oidc::sign_aws(unsigned, &credentials, req.body).map(OidcAuth::Signed)

@@ -140,23 +140,10 @@ fn an_agent_reads_s3_with_no_key_stored_and_revoke_stops_it() {
 }
 
 /// With no daemon, `latch run` serves its own proxy and `latch revoke`
-/// records the lease in the store alone; that still stops the agent.
+/// records the revoke in the store alone; that still stops the agent.
 #[test]
 fn revoke_stops_an_agent_whose_run_has_no_daemon() {
     run_agent(false);
-}
-
-/// The one lease `latch run` minted, as `latch revoke` takes it.
-fn only_lease(env: &Env) -> String {
-    let db = rusqlite::Connection::open(env.tmp.join("s").join("state.db")).unwrap();
-    let id: Vec<u8> = db
-        .query_row(
-            "SELECT id FROM leases WHERE revoked_at_ms IS NULL",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    uuid::Uuid::from_slice(&id).unwrap().to_string()
 }
 
 fn run_agent(daemon: bool) {
@@ -230,12 +217,7 @@ fn run_agent(daemon: bool) {
     );
     assert_eq!(sts.calls(), 1, "the same lease reuses its session");
 
-    let target = if daemon {
-        "s3".to_owned()
-    } else {
-        only_lease(&env)
-    };
-    assert_ok(&env.latch(&["revoke", &target]), "revoke");
+    assert_ok(&env.latch(&["revoke", "s3"]), "revoke");
     std::fs::write(env.tmp.join("go"), b"").unwrap();
     assert!(agent.0.wait().unwrap().code().is_some());
     let after = env.read("after.code");
