@@ -530,20 +530,7 @@ pub async fn handle_hub_upstream_proxy(
         builder = builder.header(k, v);
     }
     for (k, v) in caller_headers.iter().filter(|_| signed.is_none()) {
-        let lower = k.as_str().to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "host"
-                | "authorization"
-                | "dpop"
-                | "x-latch-obo-user"
-                | "cookie"
-                | "origin"
-                | "referer"
-                | "content-length"
-                | "connection"
-                | "transfer-encoding"
-        ) {
+        if DROPPED_CALLER_HEADERS.contains(&k.as_str().to_ascii_lowercase().as_str()) {
             continue;
         }
         builder = builder.header(k, v);
@@ -728,6 +715,15 @@ pub async fn handle_hub_upstream_proxy(
         .body(ProxyBody::stream(rx))
         .unwrap_or_else(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "response build error"))
 }
+
+/// Caller headers never forwarded: hop-by-hop, the caller's own proof, and
+/// any credential the caller sent (the Hub's custody supplies the route's).
+#[rustfmt::skip]
+const DROPPED_CALLER_HEADERS: &[&str] = &[
+    "host", "authorization", "proxy-authorization", "x-api-key", "x-goog-api-key", "dpop",
+    "x-latch-obo-user", "cookie", "origin", "referer", "content-length", "connection",
+    "transfer-encoding",
+];
 
 pub(crate) async fn wait_hub_revoked(
     state: &HubState,

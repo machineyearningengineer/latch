@@ -14,8 +14,8 @@ use latch_kernel::{HttpMethod, RouteScope, VerifiedLease};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Credentials, Destination, Exchanger, LeaseContext, OidcError, Provider, SignedRequest, Subject,
-    Target, UnsignedRequest, prepare, sts_endpoint, validate_destination, validate_name,
+    Credentials, Destination, Exchanger, LeaseContext, OidcError, Provider, RoleArn, SignedRequest,
+    Subject, Target, UnsignedRequest, prepare, sts_endpoint, validate_destination, validate_name,
 };
 use crate::custody::crypto::MasterKey;
 use crate::custody::http::build_safe_client;
@@ -87,8 +87,15 @@ impl OidcRoute<'_> {
                 return bad("gcp oidc_exchange needs a grant or subject_token_env");
             }
         }
-        if provider == Provider::Aws && cfg.role_arn.is_none() {
-            return bad("aws oidc_exchange needs role_arn");
+        if provider == Provider::Aws {
+            // The role is checked before any token is signed or a grant
+            // name is reserved for it.
+            let role = cfg.role_arn.as_deref().unwrap_or_default();
+            let parsed =
+                RoleArn::parse(role).map_err(|e| format!("route '{route}': role_arn: {e}"))?;
+            if parsed.partition == "aws-cn" {
+                return bad("aws-cn roles are not supported; latch signs only for amazonaws.com");
+            }
         }
         sts_endpoint(
             provider,
@@ -101,10 +108,7 @@ impl OidcRoute<'_> {
             Provider::Aws => {
                 validate_destination(self.url, cfg.region.as_deref(), self.allow_loopback)
             }
-            Provider::Gcp if cfg.grant.is_some() => {
-                validate_gcp_destination(self.url, self.allow_loopback)
-            }
-            Provider::Gcp => Ok(()),
+            Provider::Gcp => validate_gcp_destination(self.url, self.allow_loopback),
         }
         .map_err(|e| format!("route '{route}': {e}"))
     }
@@ -176,6 +180,7 @@ impl OidcRoute<'_> {
         )
         .map_err(|e| e.to_string())?;
         let target = Target {
+            route: self.key,
             provider,
             subject,
             audience: &cfg.audience,

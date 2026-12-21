@@ -179,6 +179,8 @@ pub enum Subject<'a> {
 /// Where and as whom one route exchanges.
 #[derive(Debug, Clone)]
 pub struct Target<'a> {
+    /// The route the credentials are for; two routes never share them.
+    pub route: &'a str,
     pub provider: Provider,
     pub subject: Subject<'a>,
     /// AWS: the token audience (`sts.amazonaws.com`). GCP: the workload
@@ -196,6 +198,7 @@ struct CacheKey {
     /// Root, then every lease down to this one: a lease ID alone can repeat
     /// under another root.
     chain: Vec<[u8; 16]>,
+    route: String,
     provider: Provider,
     subject: String,
     role: String,
@@ -260,6 +263,7 @@ impl Exchanger {
         }
         let key = CacheKey {
             chain: chain.clone(),
+            route: target.route.to_owned(),
             provider: target.provider,
             subject: match target.subject {
                 Subject::Grant(grant) => format!("grant:{grant}"),
@@ -280,6 +284,7 @@ impl Exchanger {
                 return Ok(Arc::clone(&hit.credentials));
             }
         }
+        let started = std::time::Instant::now();
         validate_outbound_url(&target.endpoint, target.allow_loopback)
             .await
             .map_err(|e| OidcError::Exchange(e.to_string()))?;
@@ -297,11 +302,23 @@ impl Exchanger {
                     .ok_or_else(|| OidcError::Exchange(format!("{name} is not set")))?,
             ),
         };
+        // Signing can wait on the issuer lock; a revoke in that time stops
+        // the token before it reaches the provider.
+        if revoked() {
+            return Err(OidcError::Revoked);
+        }
         let (credentials, lifetime_ms) = match target.provider {
             Provider::Aws => aws_exchange(client, lease, target, &token).await?,
             Provider::Gcp => gcp_exchange(client, target, &token).await?,
         };
         let credentials = Arc::new(credentials);
+        // The exchange took time; a lease that expired meanwhile gets
+        // nothing. The cache lifetime still counts from the start (sooner).
+        let after_ms =
+            now_ms.saturating_add(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+        if lease.expires_at_ms <= after_ms {
+            return Err(OidcError::Exchange("the lease has expired".to_owned()));
+        }
         let expires_at_ms = (now_ms + lifetime_ms)
             .saturating_sub(REFRESH_MARGIN_MS)
             .min(lease.expires_at_ms);

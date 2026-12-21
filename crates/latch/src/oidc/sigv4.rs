@@ -175,6 +175,7 @@ pub fn validate_destination(
         .bytes()
         .any(|b| matches!(b, b'%' | b'\\') || !b.is_ascii_graphic())
         || written_path.split('/').any(|seg| seg == "." || seg == "..")
+        || written_path.contains("//")
         || !matches!(u.scheme(), "https" | "http")
     {
         return Err("route url must be a plain http(s) origin and path".to_owned());
@@ -268,7 +269,7 @@ fn upstream_request<'h>(
     UpstreamRequest::new(
         method,
         host,
-        base.path().trim_end_matches('/'),
+        base.path().strip_suffix('/').unwrap_or(base.path()),
         path,
         query,
         headers,
