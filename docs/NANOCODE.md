@@ -12,13 +12,17 @@ latch mcp nanocode --servers github,linear
 
 Merge the printed `mcpServers.latch` entry into [Nanocode's MCP configuration](https://github.com/nanocodexyz/nanocode/blob/master/bin/nanocode/src/mcp_config.rs) at `<Nanocode home>/mcp.json`. Keep any existing server entries. The command prints JSON and leaves your files untouched. The launching process needs `latch` on its PATH. Use `--profile <name>` to select a configured profile. Check the working directory too, since Latch applies repository restrictions there.
 
-The client sees three tools. Use `search` to find visible tools, `call` to run one, and `eval` to combine results. Discovery only contacts enabled routes. An explicit route narrows it further. A cold search can launch a stdio process. The daemon shares listings across sessions and applies each session's filters separately. To force a fresh listing, run `latch mcp list github --refresh`.
+Use `search_tools` to find a tool by keyword or route. Pass the result's `name` as `tool` and its inputs as `arguments` to the returned `caller`. For example, `read_tool` accepts `{"tool":"alpha__ping"}`. Only applicable callers appear. `write_tool` includes tools with unknown effects. `run_destructive_tool` handles destructive hints and common destructive verbs when that hint is missing. Follow `nextOffset` with `offset` for another page.
+
+To narrow a stdio session, append `--read-only --toolsets github` or a single argument `?read_only=true&toolsets=github` to the generated command. Toolsets are comma-separated route names intersected with existing restrictions. Read-only discovery requires an upstream read hint. Only use trusted upstream servers as hints are self-reported. Credentials stay in Latch. Discovery can start enabled servers.
+
+Without `--compact`, Latch lists up to 24 tools directly with the route last (`ping_alpha`, with `alpha__ping` still accepted) and switches to compact discovery at 5,500 catalog bytes or 25 tools. Calls return at most 32 KiB. If a response is too large, check for side effects before retrying.
 
 For stateful stdio servers, `lifecycle = "keep-alive"` keeps the process running between calls. Use `lifecycle = "idle"` for stateless servers that can restart after five idle minutes. The default `on-demand` launches a separate process per call and caches tool listings.
 
 ## Return only what the agent needs
 
-Pass this Luau script to `eval` to find tool names on one route without returning the entire schema catalog.
+Older compact clients can still call `search`, `call` and, outside read-only sessions, `eval`. These names are omitted from discovery. Pass this Luau script to `eval` to find tool names on one route without returning the entire schema catalog.
 
 ```lua
 local tools = latch.search("list", "github")
@@ -59,4 +63,4 @@ On the Hub host, `latch hub spend --tree` shows the delegated budget and spend. 
 
 ## Reproduce the integration test
 
-Run [`scripts/nanocode/check.sh`](../scripts/nanocode/check.sh) with Rust 1.97 or newer, Git and Python 3. It builds a pinned Nanocode v1.0.0 client in a temporary checkout, reads the generated configuration with the upstream parser, discovers all three tools and runs a scoped search and parallel ping through a local test server. No model account or paid inference is required.
+Run [`scripts/nanocode/check.sh`](../scripts/nanocode/check.sh) with Rust 1.97 or newer, Git and Python 3. It builds a pinned Nanocode v1.0.0 client in a temporary checkout, reads the generated configuration with the upstream parser, discovers the read-only tools and runs a scoped ping through a local test server. No model account or paid inference is required.

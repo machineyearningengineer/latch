@@ -34,12 +34,11 @@ fn main() {
         let tools = provider.prepared_snapshot(std::time::Duration::from_secs(10)).await.unwrap();
         let mut names: Vec<_> = tools.iter().map(|t| t.remote_name()).collect();
         names.sort_unstable();
-        assert_eq!(names, ["call", "eval", "search"]);
-        let eval = tools.iter().find(|t| t.remote_name() == "eval").unwrap();
-        let script = "local tools = latch.search('ping','alpha') return latch.parallel({{tool=tools[1].wire_name}})[1].content[1].text";
-        let response = eval.call(serde_json::from_value(serde_json::json!({"script": script})).unwrap()).await.unwrap();
+        assert_eq!(names, ["read_tool", "search_tools"]);
+        let read = tools.iter().find(|t| t.remote_name() == "read_tool").unwrap();
+        let response = read.call(serde_json::from_value(serde_json::json!({"tool":"alpha__ping"})).unwrap()).await.unwrap();
         assert!(!response.is_error(), "{response:?}");
-        assert_eq!(response.structured_content, Some(serde_json::json!("pong")));
-        println!("Nanocode discovered call, eval and search. Scoped parallel ping returned pong.");
+        assert!(format!("{response:?}").contains("pong"));
+        println!("Nanocode discovered search_tools and read_tool. Scoped ping returned pong.");
     });
 }

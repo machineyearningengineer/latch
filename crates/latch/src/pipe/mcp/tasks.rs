@@ -37,6 +37,19 @@ impl McpRouter {
         acp_session: Option<String>,
         caller: Option<u32>,
     ) -> Result<CallOrTask, McpError> {
+        self.call_selected_task(route, tool, arguments, acp_session, caller, None)
+            .await
+    }
+
+    pub(crate) async fn call_selected_task(
+        self: &Arc<Self>,
+        route: &str,
+        tool: &str,
+        arguments: Value,
+        acp_session: Option<String>,
+        caller: Option<u32>,
+        selection: Option<String>,
+    ) -> Result<CallOrTask, McpError> {
         let mut id = [0u8; 16];
         getrandom::fill(&mut id).map_err(|e| McpError::Config(format!("task id: {e}")))?;
         let now = now_unix_ms();
@@ -46,7 +59,14 @@ impl McpRouter {
         };
         let open = OnGate::Open(lease);
         let gated = self
-            .call_gated(route, tool, arguments.clone(), acp_session.as_deref(), open)
+            .call_gated(
+                route,
+                tool,
+                arguments.clone(),
+                acp_session.as_deref(),
+                selection.as_deref(),
+                open,
+            )
             .await?;
         if let Some(result) = gated {
             return Ok(CallOrTask::Result(result));
@@ -63,7 +83,9 @@ impl McpRouter {
             acp_session,
             lease_expires_at_ms: i64::try_from(lease.expires_at_ms).unwrap_or(i64::MAX),
             status: "working".to_owned(),
-            outcome: None,
+            // While working, keep the selection across restart. Settlement replaces
+            // this private value with the result or error exposed by task_json.
+            outcome: selection,
             created_at_ms: now,
             updated_at_ms: now,
             agent_pid,
@@ -126,7 +148,14 @@ impl McpRouter {
             let acp = task.acp_session.as_deref();
             let resume = OnGate::Resume(lease);
             let outcome = router
-                .call_gated(&task.route, &task.tool, arguments, acp, resume)
+                .call_gated(
+                    &task.route,
+                    &task.tool,
+                    arguments,
+                    acp,
+                    task.outcome.as_deref(),
+                    resume,
+                )
                 .await;
             let (status, body) = match outcome {
                 Ok(Some(result)) => {
