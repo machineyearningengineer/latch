@@ -124,6 +124,18 @@ pub(crate) async fn serve(
 
         let ext_ref = local_router.as_ref().map_or(&local_ext, |r| r.extensions());
 
+        // Every reply echoes the id. A long one could push a call's reply, an unknown outcome
+        // included, past the reply bound, so nothing runs under it, not even a task cancel.
+        if serde_json::to_string(&id).map_or(true, |text| text.len() > MAX_ID_BYTES) {
+            let mut refusal = rpc_error(&Value::Null, -32600, "Request id too long.").to_string();
+            refusal.push('\n');
+            if stdout.write_all(refusal.as_bytes()).await.is_err() {
+                break;
+            }
+            let _ = stdout.flush().await;
+            continue;
+        }
+
         let (era, mut early) = match modern::negotiate(&id, method, &params, legacy_session) {
             Ok(Some(era)) => {
                 let early = modern::handle(&id, method, &params, task_sock).await;
@@ -134,11 +146,6 @@ pub(crate) async fn serve(
         };
         legacy_session |= method == "initialize";
         let tasks = era.as_ref().is_some_and(|era| era.tasks);
-        // Every reply echoes the id. A long one could push a call's reply, an unknown outcome
-        // included, past the reply bound, so nothing is sent under it.
-        if serde_json::to_string(&id).map_or(true, |text| text.len() > MAX_ID_BYTES) {
-            early = Some(rpc_error(&Value::Null, -32600, "Request id too long."));
-        }
 
         if compact
             && method == "tools/call"
