@@ -119,7 +119,14 @@ impl McpRouter {
             },
             &payload_bytes,
         );
-        let policy = (self.ungated_calls).policy(&route_cfg, &route_key, route, tool, &arguments);
+        // A resumed task was gated when it began: it never spends the ungated allowance, which a
+        // restart resets, and it runs only on an operator's approval.
+        let policy = if resumed_task.is_some() {
+            route_cfg.compile_policy(&route_key, None)
+        } else {
+            (self.ungated_calls).policy(&route_cfg, &route_key, route, tool, &arguments)
+        };
+        let mut approved = false;
         let ctx = current_env_context(&route_cfg);
 
         let hop = match authorize_hop(&verified_lease, &policy, None, &frame, &ctx, None) {
@@ -182,6 +189,7 @@ impl McpRouter {
                 };
                 match waited {
                     Ok(proof) => {
+                        approved = true;
                         let current = Store::open(&self.paths.db_file)?.get_lease(lease_id.0)?;
                         let fresh = chain
                             .verify(
@@ -236,6 +244,12 @@ impl McpRouter {
             self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start);
             return Err(McpError::Config(
                 "route revoked or reloaded during request".into(),
+            ));
+        }
+        if resumed_task.is_some() && !approved {
+            self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start);
+            return Err(McpError::Upstream(
+                "the task was not approved; the call did not run".into(),
             ));
         }
         // A task dispatches once, even if a restart finds it again with its gate still live.

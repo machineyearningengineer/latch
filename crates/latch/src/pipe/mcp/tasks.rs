@@ -90,6 +90,11 @@ impl McpRouter {
                     self.gates.note_task_agent(pid);
                 }
                 self.spawn_task(task);
+            } else if store.lease_has_consumed_gate(task.id)? {
+                // Approved but never claimed: a daemon from before claims existed may have sent
+                // the call, so it is reported as possibly run, never as failed or run again.
+                let unknown = settled_unknown("the daemon stopped after the approval");
+                store.finish_task(task.id, "completed", Some(&unknown), now)?;
             } else {
                 let error = rpc_error("interrupted when the daemon stopped");
                 store.finish_task(task.id, "failed", Some(&error), now)?;
@@ -120,16 +125,8 @@ impl McpRouter {
 
     /// Claims a task for its one dispatch. False if it was settled, cancelled or already run.
     pub(crate) fn claim_task(&self, id: [u8; 16]) -> Result<bool, McpError> {
-        let mut unknown = serde_json::to_value(McpCallResult::outcome_unknown(
-            "the daemon stopped before the reply",
-        ))
-        .unwrap_or_default();
-        unknown["resultType"] = "complete".into();
-        let claimed = Store::open(&self.paths.db_file)?.claim_task(
-            id,
-            &unknown.to_string(),
-            now_unix_ms(),
-        )?;
+        let unknown = settled_unknown("the daemon stopped before the reply");
+        let claimed = Store::open(&self.paths.db_file)?.claim_task(id, &unknown, now_unix_ms())?;
         if claimed {
             self.gates.notify_update();
         }
@@ -171,6 +168,14 @@ fn parse_task_id(task_id: &str) -> Result<[u8; 16], McpError> {
     uuid::Uuid::parse_str(task_id)
         .map(|u| *u.as_bytes())
         .map_err(|_| McpError::UnknownTask(task_id.to_owned()))
+}
+
+/// A completed task's stored result saying the call may have run.
+fn settled_unknown(reason: &str) -> String {
+    let mut unknown =
+        serde_json::to_value(McpCallResult::outcome_unknown(reason)).unwrap_or_default();
+    unknown["resultType"] = "complete".into();
+    unknown.to_string()
 }
 
 fn rpc_error(message: &str) -> String {

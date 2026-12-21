@@ -65,7 +65,7 @@ impl Env {
 
     /// Writes a stdio MCP server with one gated tool and starts the daemon.
     fn up_with_gated_tool(&self) {
-        self.write_gated_tool();
+        self.write_gated_tool("");
         let up = self.run(&["up"]);
         assert!(
             up.status.success(),
@@ -74,8 +74,8 @@ impl Env {
         );
     }
 
-    /// Writes a stdio MCP server with one gated tool to the config.
-    fn write_gated_tool(&self) {
+    /// Writes a stdio MCP server with one gated tool to the config, plus `extra` route settings.
+    fn write_gated_tool(&self, extra: &str) {
         let server = self.tmp.join("srv.py");
         std::fs::write(
             &server,
@@ -103,7 +103,7 @@ for line in sys.stdin:
         std::fs::write(
             self.state.join(brand::CONFIG_FILE),
             format!(
-                "[routes.mock]\nkind = \"stdio\"\ncommand = \"/usr/bin/python3\"\nargs = [\"{}\", \"{}\"]\nlifecycle = \"keep-alive\"\ngate_tools = [\"write_thing\"]\n",
+                "[routes.mock]\nkind = \"stdio\"\ncommand = \"/usr/bin/python3\"\nargs = [\"{}\", \"{}\"]\nlifecycle = \"keep-alive\"\ngate_tools = [\"write_thing\"]\n{extra}",
                 server.display(),
                 self.upstream_calls().display()
             ),
@@ -488,6 +488,147 @@ fn mcp_serve_2026_07_28_tasks_wait_for_the_operator_across_a_daemon_restart() {
             .count(),
         1
     );
+    serve.close();
+}
+
+impl Env {
+    fn restart(&self) {
+        for args in [&["up", "--stop"][..], &["up"]] {
+            let out = self.run(args);
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    fn upstream_count(&self) -> usize {
+        std::fs::read_to_string(self.upstream_calls())
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    }
+}
+
+impl Serve {
+    fn settled(&mut self, task_id: &str) -> serde_json::Value {
+        let start = Instant::now();
+        loop {
+            let task = self.task(task_id);
+            if task["status"] != "working" {
+                return task;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "task never settled"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// A task gated because the ungated allowance was spent still needs the operator after a restart
+/// resets that allowance, and a denied task never reaches the upstream.
+#[test]
+fn a_resumed_task_runs_only_on_approval() {
+    let env = Env::new();
+    env.write_gated_tool(
+        "ungated_operations.write_thing = [\"list\"]\nungated_limits.write_thing = { per_day = 1 }\n",
+    );
+    let up = env.run(&["up"]);
+    assert!(
+        up.status.success(),
+        "{}",
+        String::from_utf8_lossy(&up.stderr)
+    );
+    let mut serve = Serve::spawn(&env, "");
+    let list = serde_json::json!({"name": "mock__write_thing", "arguments": {"operation": "list"}});
+    let first = serve.modern("tools/call", list.clone());
+    assert_eq!(first["result"]["resultType"], "complete", "{first}");
+    assert_eq!(env.upstream_count(), 1);
+    let second = serve.modern("tools/call", list);
+    assert_eq!(second["result"]["resultType"], "task", "{second}");
+    let task_id = second["result"]["taskId"].as_str().unwrap().to_owned();
+    let gate = env.wait_pending(1).remove(0);
+    serve.close();
+
+    env.restart();
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(
+        env.upstream_count(),
+        1,
+        "a resumed task ran without approval"
+    );
+    let mut serve = Serve::spawn(&env, "");
+    assert_eq!(serve.task(&task_id)["status"], "working");
+    let deny = env.run(&[
+        "approve",
+        &uuid::Uuid::from_bytes(gate.id).to_string(),
+        "--deny",
+    ]);
+    assert!(
+        deny.status.success(),
+        "{}",
+        String::from_utf8_lossy(&deny.stderr)
+    );
+    let done = serve.settled(&task_id);
+    assert_eq!(done["status"], "failed", "{done}");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        env.upstream_count(),
+        1,
+        "a denied task reached the upstream"
+    );
+    serve.close();
+}
+
+/// A task an older daemon approved but never recorded as claimed may have run: after the upgrade
+/// it reports an unknown outcome and is neither run again nor reported as failed.
+#[test]
+fn an_approved_unclaimed_task_from_an_older_daemon_is_unknown() {
+    let env = Env::new();
+    env.up_with_gated_tool();
+    let mut serve = Serve::spawn(&env, "");
+    let call = serve.modern(
+        "tools/call",
+        serde_json::json!({"name": "mock__write_thing", "arguments": {"x": 1}}),
+    );
+    let task_id = call["result"]["taskId"].as_str().unwrap().to_owned();
+    let gate = env.wait_pending(1).remove(0);
+    serve.close();
+
+    let stop = env.run(&["up", "--stop"]);
+    assert!(
+        stop.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stop.stderr)
+    );
+    // What an older daemon leaves when it stops after spending the approval on a dispatch.
+    let db = rusqlite::Connection::open(env.state.join("state.db")).unwrap();
+    let consumed = db
+        .execute(
+            "UPDATE gates SET status = 3 WHERE id = ?1",
+            [gate.id.as_slice()],
+        )
+        .unwrap();
+    assert_eq!(consumed, 1);
+    drop(db);
+    let up = env.run(&["up"]);
+    assert!(
+        up.status.success(),
+        "{}",
+        String::from_utf8_lossy(&up.stderr)
+    );
+
+    let mut serve = Serve::spawn(&env, "");
+    let done = serve.settled(&task_id);
+    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(
+        done["result"]["structuredContent"]["outcome"], "unknown",
+        "{done}"
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(env.upstream_count(), 0, "the task was run again");
     serve.close();
 }
 

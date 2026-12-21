@@ -147,6 +147,10 @@ pub const CONSUME_APPROVED_GATE: &str = "UPDATE gates SET status = 3, consumed_a
 pub const COUNT_LIVE_LEASE_GATES: &str =
     "SELECT COUNT(*) FROM gates WHERE lease_id = ?1 AND status IN (0, 1) AND expires_at_ms > ?2";
 
+/// Gates of a lease the daemon consumed: an approval was spent and a call may have run.
+pub const COUNT_CONSUMED_LEASE_GATES: &str =
+    "SELECT COUNT(*) FROM gates WHERE lease_id = ?1 AND status = 3";
+
 pub const EXPIRE_LEASE_GATES: &str =
     "UPDATE gates SET expires_at_ms = ?2 WHERE lease_id = ?1 AND status = 0 AND expires_at_ms > ?2";
 
@@ -592,6 +596,11 @@ pub const REGISTERED_QUERIES: &[RegisteredQuery] = &[
     RegisteredQuery {
         name: "COUNT_LIVE_LEASE_GATES",
         sql: COUNT_LIVE_LEASE_GATES,
+        explainable: true,
+    },
+    RegisteredQuery {
+        name: "COUNT_CONSUMED_LEASE_GATES",
+        sql: COUNT_CONSUMED_LEASE_GATES,
         explainable: true,
     },
     RegisteredQuery {

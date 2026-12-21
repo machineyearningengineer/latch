@@ -14,7 +14,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use futures_util::{StreamExt, TryStreamExt, stream};
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use mlua::{Lua, LuaOptions, LuaSerdeExt, StdLib, Value as LuaValue, VmState};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -164,8 +165,64 @@ pub enum EvalError {
     OutcomeUnknown(String),
 }
 
-/// Set on a VM once a sub-call's outcome is unknown; no later call in it is dispatched.
-struct UnknownOutcome(String);
+/// What a script's calls did, kept outside the VM so a timeout can still read it. Once a call's
+/// outcome is unknown, no later call in the script is dispatched.
+#[derive(Default)]
+struct CallLedger {
+    unknown: std::sync::Mutex<Option<String>>,
+    in_flight: AtomicUsize,
+}
+
+impl CallLedger {
+    fn unknown(&self) -> Option<String> {
+        self.unknown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn mark_unknown(&self, reason: String) {
+        self.unknown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert(reason);
+    }
+
+    /// Why the script must report an unknown outcome if it stops now, if it must.
+    fn unknown_if_stopped(&self) -> Option<String> {
+        self.unknown().or_else(|| {
+            (self.in_flight.load(Ordering::SeqCst) > 0)
+                .then(|| "the script stopped while a call was in flight".to_owned())
+        })
+    }
+}
+
+/// A call inside the host. Dropped before its reply (a timeout, a failed sibling), it may still
+/// have reached the upstream, so the script's outcome becomes unknown.
+struct InFlightCall {
+    ledger: Arc<CallLedger>,
+    answered: bool,
+}
+
+impl InFlightCall {
+    fn enter(ledger: &Arc<CallLedger>) -> Self {
+        ledger.in_flight.fetch_add(1, Ordering::SeqCst);
+        Self {
+            ledger: Arc::clone(ledger),
+            answered: false,
+        }
+    }
+}
+
+impl Drop for InFlightCall {
+    fn drop(&mut self) {
+        if !self.answered {
+            self.ledger
+                .mark_unknown("a call was stopped before its reply".to_owned());
+        }
+        self.ledger.in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 /// Host bridge invoked by Luau `latch.call(...)` and `latch.search(...)`.
 ///
@@ -290,19 +347,21 @@ impl EvalPool {
             calls: 0,
         });
         let (cancel, mut cancelled) = tokio::sync::oneshot::channel::<()>();
+        let ledger = Arc::new(CallLedger::default());
+        let vm_ledger = Arc::clone(&ledger);
         let join = tokio::task::spawn_blocking(move || {
             let _active_guard = _active_guard;
             let local = tokio::task::LocalSet::new();
             rt_handle.block_on(local.run_until(TIMER.scope(tx.clone(), async move {
-                let lua = build_sandboxed_vm(host, tx.subscribe())?;
+                let lua = build_sandboxed_vm(host, tx.subscribe(), Arc::clone(&vm_ledger))?;
                 let res = tokio::select! {
                     biased;
                     _ = &mut cancelled => Err(EvalError::TimedOut),
                     res = evaluate(&lua, &script_owned) => res,
                 };
                 // Whatever the script did after, the caller must learn the call may have run.
-                if let Some(unknown) = lua.app_data_ref::<UnknownOutcome>() {
-                    return Err(EvalError::OutcomeUnknown(unknown.0.clone()));
+                if let Some(reason) = vm_ledger.unknown() {
+                    return Err(EvalError::OutcomeUnknown(reason));
                 }
                 res
             })))
@@ -312,7 +371,11 @@ impl EvalPool {
             result = join => result,
             () = deadline(rx) => {
                 let _ = cancel.send(());
-                return Err(EvalError::TimedOut);
+                // A call cut off by the deadline may already have acted.
+                return Err(match ledger.unknown_if_stopped() {
+                    Some(reason) => EvalError::OutcomeUnknown(reason),
+                    None => EvalError::TimedOut,
+                });
             }
         }
         .map_err(|e| EvalError::Runtime(format!("eval worker panicked: {e}")))?
@@ -343,6 +406,7 @@ impl Drop for ActiveVmGuard {
 fn build_sandboxed_vm(
     host: Arc<dyn EvalHost>,
     timer: tokio::sync::watch::Receiver<Timer>,
+    ledger: Arc<CallLedger>,
 ) -> Result<Lua, EvalError> {
     let libs = StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8;
     let lua = Lua::new_with(libs, LuaOptions::default())
@@ -426,18 +490,20 @@ fn build_sandboxed_vm(
 
     let host_call = Arc::clone(&host);
     let sub_calls_ref = Arc::clone(&sub_calls);
+    let call_ledger = Arc::clone(&ledger);
     let call_fn = lua
         .create_async_function(
             move |lua, (wire_tool, maybe_args): (String, Option<LuaValue>)| {
                 let host = Arc::clone(&host_call);
                 let counter = Arc::clone(&sub_calls_ref);
+                let ledger = Arc::clone(&call_ledger);
                 async move {
                     if is_recursive_meta_tool(&wire_tool) {
                         return Err(mlua::Error::RuntimeError(format!(
                             "recursive meta-tool call '{wire_tool}' is forbidden inside eval"
                         )));
                     }
-                    if lua.app_data_ref::<UnknownOutcome>().is_some() {
+                    if ledger.unknown().is_some() {
                         return Err(mlua::Error::RuntimeError(
                             "an earlier call's outcome is unknown; no further calls run".into(),
                         ));
@@ -448,17 +514,18 @@ fn build_sandboxed_vm(
                         Some(v) => bounded_value(&lua, v)?,
                         None => json!({}),
                     };
-                    let res = host
-                        .call_tool(wire_tool, args_json)
-                        .await
-                        .map_err(mlua::Error::RuntimeError)?;
+                    let mut in_flight = InFlightCall::enter(&ledger);
+                    let res = host.call_tool(wire_tool, args_json).await;
+                    in_flight.answered = true;
+                    drop(in_flight);
+                    let res = res.map_err(mlua::Error::RuntimeError)?;
                     if McpCallResult::is_outcome_unknown(&res) {
                         let reason = res["structuredContent"]["reason"]
                             .as_str()
                             .unwrap_or_default()
                             .to_owned();
                         let message = format!("outcome unknown: {reason}");
-                        lua.set_app_data(UnknownOutcome(reason));
+                        ledger.mark_unknown(reason);
                         return Err(mlua::Error::RuntimeError(message));
                     }
                     counter.encode(&lua, res)
@@ -490,7 +557,7 @@ fn build_sandboxed_vm(
     latch_tbl
         .set("search", search_fn)
         .map_err(|e| EvalError::Runtime(e.to_string()))?;
-    install_parallel(&lua, &latch_tbl).map_err(|e| EvalError::Runtime(e.to_string()))?;
+    install_parallel(&lua, &latch_tbl, ledger).map_err(|e| EvalError::Runtime(e.to_string()))?;
     globals
         .set(latch_kernel::brand::APP_NAME, latch_tbl)
         .map_err(|e| EvalError::Runtime(e.to_string()))?;
@@ -502,7 +569,7 @@ fn build_sandboxed_vm(
     Ok(lua)
 }
 
-fn install_parallel(lua: &Lua, api: &mlua::Table) -> mlua::Result<()> {
+fn install_parallel(lua: &Lua, api: &mlua::Table, ledger: Arc<CallLedger>) -> mlua::Result<()> {
     // One batch at a time per VM. Futures are polled locally, never detached.
     let busy = std::rc::Rc::new(tokio::sync::Semaphore::new(1));
     let map =
@@ -514,6 +581,7 @@ fn install_parallel(lua: &Lua, api: &mlua::Table) -> mlua::Result<()> {
                 Option<mlua::Table>,
             )| {
                 let busy = busy.clone();
+                let ledger = Arc::clone(&ledger);
                 async move {
                     let _permit = busy.try_acquire().map_err(|_| {
                         mlua::Error::RuntimeError("nested parallel batches are disabled".into())
@@ -532,11 +600,48 @@ fn install_parallel(lua: &Lua, api: &mlua::Table) -> mlua::Result<()> {
                     let jobs: Vec<_> = (1..=items.raw_len())
                         .map(|i| items.raw_get::<LuaValue>(i))
                         .collect::<mlua::Result<_>>()?;
-                    let results: Vec<LuaValue> = stream::iter(jobs)
-                        .map(|item| callback.call_async::<LuaValue>(item))
-                        .buffered(concurrency)
-                        .try_collect()
-                        .await?;
+                    // Items finish in any order. An unknown outcome stops the batch at once: the
+                    // rest are dropped before they dispatch. Any other error waits for the items
+                    // already running, so a call that went out is never dropped and run again.
+                    let mut results = vec![LuaValue::Nil; jobs.len()];
+                    let mut queued = jobs.into_iter().enumerate();
+                    let mut running = FuturesUnordered::new();
+                    let mut failed = None;
+                    let mut completed = 0usize;
+                    loop {
+                        while failed.is_none() && running.len() < concurrency {
+                            let Some((i, item)) = queued.next() else {
+                                break;
+                            };
+                            let callback = callback.clone();
+                            running.push(async move {
+                                (i, callback.call_async::<LuaValue>(item).await)
+                            });
+                        }
+                        let Some((i, done)) = running.next().await else {
+                            break;
+                        };
+                        match done {
+                            Ok(value) => {
+                                results[i] = value;
+                                completed += 1;
+                            }
+                            Err(e) => {
+                                failed.get_or_insert((i + 1, e));
+                            }
+                        }
+                        if let Some(reason) = ledger.unknown() {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "outcome unknown: {reason}"
+                            )));
+                        }
+                    }
+                    if let Some((item, e)) = failed {
+                        // The items that ran are not returned, so say they ran.
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "parallel item {item} failed after {completed} other item(s) completed: {e}"
+                        )));
+                    }
                     lua.create_sequence_from(
                         results
                             .into_iter()

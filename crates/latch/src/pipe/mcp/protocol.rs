@@ -71,6 +71,20 @@ pub const OUTCOME_UNKNOWN_TEXT: &str =
     "Outcome unknown: the upstream may have acted. Check outcome before continuing.";
 
 impl McpCallResult {
+    /// Reads an upstream's `tools/call` result. The upstream answered, so it may have acted: a
+    /// result that is not a tool result (no `content` list, a non-boolean `isError`) is
+    /// `OutcomeUnknown`, never success and never resent. The reason is fixed, because a parse
+    /// error could quote whatever the upstream echoed back.
+    pub fn from_reply(raw: Value) -> Result<Self, super::McpError> {
+        let unusable = || super::McpError::OutcomeUnknown("unusable tools/call result".to_owned());
+        let shaped = raw.get("content").is_some_and(Value::is_array)
+            && raw.get("isError").is_none_or(Value::is_boolean);
+        if !shaped {
+            return Err(unusable());
+        }
+        serde_json::from_value(raw).map_err(|_| unusable())
+    }
+
     /// The result for a call that reached the upstream with no reply. It is never sent again.
     #[must_use]
     pub fn outcome_unknown(reason: &str) -> Self {
