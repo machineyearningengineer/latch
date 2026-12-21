@@ -26,13 +26,35 @@ jobs:
           quint typecheck spec/p6/p6.qnt
           quint test spec/p6/p6.qnt
           quint run spec/p6/p6.qnt --invariant SAFETY --max-steps 50 --max-samples 100000 --n-threads 4
-      - name: Witnesses are reachable
+      - name: Observations are reached under SAFETY
+        # --observation stops at the first trace that reaches the state and
+        # exits 0; it exits non-zero if no trace reaches it, if a trace
+        # violates SAFETY first, or if the name is unknown. So a typo or a
+        # tool failure fails the job instead of counting as coverage.
         run: |
           eval "$(sh scripts/formal-tools.sh env)"
-          for w in noSpendSent noSettled noReleased noReconciled noReceiptAcked noDispatchAfterRevoke noPagedCut; do
-            if quint run spec/p6/p6.qnt --invariant "$w" --max-steps 50 --max-samples 100000 --n-threads 4 > /dev/null; then
-              echo "::error::P6 witness $w was never reached, so SAFETY was checked over traces that miss it"
+          for o in spendSent settled released reconciled receiptAcked dispatchAfterRevoke pagedCut heldByQuery; do
+            if ! quint run spec/p6/p6.qnt --invariant SAFETY --observation "$o" --max-steps 50 --max-samples 100000 --n-threads 4 > /dev/null; then
+              echo "::error::P6 observation $o was not reached under SAFETY"
               exit 1
             fi
-            echo "$w reached"
+            echo "$o reached"
           done
+  # Each mutant drops one guard from p6.qnt; the checks above must catch all.
+  mutants:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/cache@v4
+        with:
+          path: target/formal
+          key: formal-${{ runner.os }}-${{ hashFiles('scripts/formal-tools.sh', 'spec/tools/package-lock.json') }}
+      - run: sh scripts/formal-tools.sh quint
+      - name: Every mutant is caught
+        run: |
+          eval "$(sh scripts/formal-tools.sh env)"
+          node spec/p6/mutants.mjs
