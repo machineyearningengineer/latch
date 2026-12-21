@@ -188,8 +188,8 @@ else. Credentials already exchanged for the grant are dropped at their
 next use. The AWS or Google session itself stays valid at the provider
 until it expires (15 minutes on AWS), but only latch ever held it.
 
-`latch hub backup` includes the issuer and its retired names; see
-[Backups](#backups).
+`latch hub backup` includes the issuer and the names retired by then;
+see [Backups](#backups).
 
 ## Revoking
 
@@ -207,20 +207,22 @@ for you to attach. latch does not change IAM.
 ## Backups
 
 `latch hub backup` stores the Hub's issuer (`oidc/issuer.json`) with the
-rest of the Hub, and `latch hub restore` puts it back, so a restored Hub
-keeps its retired grant names. Restore refuses a state directory that
-already holds a different issuer. Archives from before this change have no
-issuer; restore them with a current binary and the issuer will be missing,
-so retire any grant names you had retired before you sign again.
+rest of the Hub, and `latch hub restore` writes it back first, so a
+restored Hub keeps the grant names retired when the backup was taken.
+A restore cannot know about names retired after that: it lists the grants
+still signing, so retire again any of them you retired since. Restore refuses a state directory
+that already holds an issuer, unless it is the same one. Both the backup
+and the restore need a current binary; an older one drops the issuer, and
+`hub restore` says when an archive has none.
 
 A Secure Enclave key cannot leave the Mac that created it. A restore on
 that Mac keeps signing. On any other machine the key refuses to sign, every
 exchange fails, and `latch hub restore` says so. Replace the key there:
 
 ```sh
-latch oidc rotate --prepare --hub --key software
-latch oidc publish --hub --out ./site   # upload
-latch oidc rotate --activate --hub
+latch oidc rotate --prepare --hub --state-dir <dir> --key software
+latch oidc publish --hub --state-dir <dir> --out ./site   # upload
+latch oidc rotate --activate --hub --state-dir <dir>
 ```
 
 ## Secure Enclave result
