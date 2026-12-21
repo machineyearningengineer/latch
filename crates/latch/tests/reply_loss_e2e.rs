@@ -677,6 +677,13 @@ mod lost_daemon {
                     if op == "ping" {
                         let pong = json!({"status": "pong", "pid": 1}).to_string() + "\n";
                         let _ = stream.write_all(pong.as_bytes());
+                    } else if op == "search_tools" {
+                        // Discovery answers, so serve lists the tool it then calls.
+                        let tools = json!({"status": "tools", "tools": [{
+                            "route": "demo", "tool": "send", "wire_name": "demo__send",
+                            "description": null, "input_schema": {"type": "object"}
+                        }]});
+                        let _ = stream.write_all((tools.to_string() + "\n").as_bytes());
                     } else {
                         seen.lock().unwrap().push(op);
                     }
