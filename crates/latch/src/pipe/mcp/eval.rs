@@ -11,10 +11,11 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
+use futures_util::future::{AbortHandle, Aborted, abortable};
 use futures_util::stream::FuturesUnordered;
 use mlua::{Lua, LuaOptions, LuaSerdeExt, StdLib, Value as LuaValue, VmState};
 use serde_json::{Value, json};
@@ -166,61 +167,93 @@ pub enum EvalError {
 }
 
 /// What a script's calls did, kept outside the VM so a timeout can still read it. Once a call's
-/// outcome is unknown, no later call in the script is dispatched.
+/// outcome is unknown, no later call in the script is dispatched. One lock keeps the reason and
+/// the count of dispatched calls consistent for a reader racing the last reply.
 #[derive(Default)]
-struct CallLedger {
-    unknown: std::sync::Mutex<Option<String>>,
-    in_flight: AtomicUsize,
+struct CallLedger(std::sync::Mutex<LedgerState>);
+
+#[derive(Default)]
+struct LedgerState {
+    unknown: Option<String>,
+    /// Calls dispatched upstream and not yet answered.
+    dispatched: usize,
 }
 
 impl CallLedger {
-    fn unknown(&self) -> Option<String> {
-        self.unknown
+    fn state(&self) -> std::sync::MutexGuard<'_, LedgerState> {
+        self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+    }
+
+    fn unknown(&self) -> Option<String> {
+        self.state().unknown.clone()
     }
 
     fn mark_unknown(&self, reason: String) {
-        self.unknown
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get_or_insert(reason);
+        self.state().unknown.get_or_insert(reason);
     }
 
     /// Why the script must report an unknown outcome if it stops now, if it must.
     fn unknown_if_stopped(&self) -> Option<String> {
-        self.unknown().or_else(|| {
-            (self.in_flight.load(Ordering::SeqCst) > 0)
+        let state = self.state();
+        state.unknown.clone().or_else(|| {
+            (state.dispatched > 0)
                 .then(|| "the script stopped while a call was in flight".to_owned())
         })
     }
 }
 
-/// A call inside the host. Dropped before its reply (a timeout, a failed sibling), it may still
-/// have reached the upstream, so the script's outcome becomes unknown.
-struct InFlightCall {
-    ledger: Arc<CallLedger>,
-    answered: bool,
+tokio::task_local! {
+    /// The call the host is running, so the router can say when it dispatches.
+    static DISPATCH: Arc<CallMark>;
+    /// Set once any call of the current parallel item dispatches.
+    static ITEM_DISPATCHED: Arc<AtomicBool>;
 }
 
-impl InFlightCall {
-    fn enter(ledger: &Arc<CallLedger>) -> Self {
-        ledger.in_flight.fetch_add(1, Ordering::SeqCst);
-        Self {
-            ledger: Arc::clone(ledger),
-            answered: false,
+/// One `latch.call`: whether it has gone upstream yet.
+struct CallMark {
+    ledger: Arc<CallLedger>,
+    dispatched: AtomicBool,
+    item: Option<Arc<AtomicBool>>,
+}
+
+impl CallMark {
+    fn dispatch(&self) {
+        if !self.dispatched.swap(true, Ordering::SeqCst) {
+            self.ledger.state().dispatched += 1;
+            if let Some(item) = &self.item {
+                item.store(true, Ordering::SeqCst);
+            }
         }
     }
 }
 
+/// Called by the router right before a call leaves for its upstream (after any gate), so a call
+/// withdrawn before that point is known not to have run.
+pub(crate) fn note_dispatch() {
+    let _ = DISPATCH.try_with(|mark| mark.dispatch());
+}
+
+/// A call inside the host. Dropped before its reply (a timeout, a failed sibling) after it
+/// dispatched, it may have reached the upstream, so the script's outcome becomes unknown.
+struct InFlightCall {
+    mark: Arc<CallMark>,
+    answered: bool,
+}
+
 impl Drop for InFlightCall {
     fn drop(&mut self) {
-        if !self.answered {
-            self.ledger
-                .mark_unknown("a call was stopped before its reply".to_owned());
+        if !self.mark.dispatched.load(Ordering::SeqCst) {
+            return;
         }
-        self.ledger.in_flight.fetch_sub(1, Ordering::SeqCst);
+        let mut state = self.mark.ledger.state();
+        if !self.answered {
+            state
+                .unknown
+                .get_or_insert_with(|| "a call was stopped before its reply".to_owned());
+        }
+        state.dispatched = state.dispatched.saturating_sub(1);
     }
 }
 
@@ -240,6 +273,12 @@ pub trait EvalHost: Send + Sync + 'static {
         query: String,
         route: Option<String>,
     ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>>;
+
+    /// Whether [`call_tool`](Self::call_tool) calls [`note_dispatch`] before a call leaves. If
+    /// not, every call counts as dispatched once it starts.
+    fn reports_dispatch(&self) -> bool {
+        false
+    }
 }
 
 /// Pool bounding concurrent/parked Luau VMs (`MAX_PARKED_VMS = 8`) and tracking parked count.
@@ -514,20 +553,43 @@ fn build_sandboxed_vm(
                         Some(v) => bounded_value(&lua, v)?,
                         None => json!({}),
                     };
-                    let mut in_flight = InFlightCall::enter(&ledger);
-                    let res = host.call_tool(wire_tool, args_json).await;
+                    let mark = Arc::new(CallMark {
+                        ledger: Arc::clone(&ledger),
+                        dispatched: AtomicBool::new(false),
+                        item: ITEM_DISPATCHED.try_with(Arc::clone).ok(),
+                    });
+                    if !host.reports_dispatch() {
+                        mark.dispatch();
+                    }
+                    let mut in_flight = InFlightCall {
+                        mark: Arc::clone(&mark),
+                        answered: false,
+                    };
+                    let res = DISPATCH
+                        .scope(mark, host.call_tool(wire_tool, args_json))
+                        .await;
+                    // Record an unknown outcome before the call stops counting as in flight, so
+                    // a deadline in between still sees one or the other.
+                    let unknown = match &res {
+                        Ok(value) if McpCallResult::is_outcome_unknown(value) => Some(
+                            value["structuredContent"]["reason"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_owned(),
+                        ),
+                        _ => None,
+                    };
+                    if let Some(reason) = &unknown {
+                        ledger.mark_unknown(reason.clone());
+                    }
                     in_flight.answered = true;
                     drop(in_flight);
-                    let res = res.map_err(mlua::Error::RuntimeError)?;
-                    if McpCallResult::is_outcome_unknown(&res) {
-                        let reason = res["structuredContent"]["reason"]
-                            .as_str()
-                            .unwrap_or_default()
-                            .to_owned();
-                        let message = format!("outcome unknown: {reason}");
-                        ledger.mark_unknown(reason);
-                        return Err(mlua::Error::RuntimeError(message));
+                    if let Some(reason) = unknown {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "outcome unknown: {reason}"
+                        )));
                     }
+                    let res = res.map_err(mlua::Error::RuntimeError)?;
                     counter.encode(&lua, res)
                 }
             },
@@ -601,34 +663,51 @@ fn install_parallel(lua: &Lua, api: &mlua::Table, ledger: Arc<CallLedger>) -> ml
                         .map(|i| items.raw_get::<LuaValue>(i))
                         .collect::<mlua::Result<_>>()?;
                     // Items finish in any order. An unknown outcome stops the batch at once: the
-                    // rest are dropped before they dispatch. Any other error waits for the items
-                    // already running, so a call that went out is never dropped and run again.
+                    // rest are dropped before they dispatch. Any other error withdraws the items
+                    // that have dispatched nothing (one waiting on a gate, say) and waits for the
+                    // rest, so a call that went out is never dropped and run again.
                     let mut results = vec![LuaValue::Nil; jobs.len()];
                     let mut queued = jobs.into_iter().enumerate();
                     let mut running = FuturesUnordered::new();
+                    let mut started: Vec<(Arc<AtomicBool>, AbortHandle)> = Vec::new();
                     let mut failed = None;
                     let mut completed = 0usize;
+                    let mut withdrawn = 0usize;
                     loop {
                         while failed.is_none() && running.len() < concurrency {
                             let Some((i, item)) = queued.next() else {
                                 break;
                             };
                             let callback = callback.clone();
-                            running.push(async move {
-                                (i, callback.call_async::<LuaValue>(item).await)
-                            });
+                            let dispatched = Arc::new(AtomicBool::new(false));
+                            let (item_future, abort) = abortable(ITEM_DISPATCHED.scope(
+                                Arc::clone(&dispatched),
+                                async move { callback.call_async::<LuaValue>(item).await },
+                            ));
+                            started.push((dispatched, abort));
+                            running.push(async move { (i, item_future.await) });
                         }
                         let Some((i, done)) = running.next().await else {
                             break;
                         };
                         match done {
-                            Ok(value) => {
+                            Ok(Ok(value)) => {
                                 results[i] = value;
                                 completed += 1;
                             }
-                            Err(e) => {
+                            Ok(Err(e)) => {
+                                if failed.is_none() {
+                                    // Nothing polls the items between here and the next poll,
+                                    // so one that has not dispatched yet never will.
+                                    for (dispatched, abort) in &started {
+                                        if !dispatched.load(Ordering::SeqCst) {
+                                            abort.abort();
+                                        }
+                                    }
+                                }
                                 failed.get_or_insert((i + 1, e));
                             }
+                            Err(Aborted) => withdrawn += 1,
                         }
                         if let Some(reason) = ledger.unknown() {
                             return Err(mlua::Error::RuntimeError(format!(
@@ -639,7 +718,7 @@ fn install_parallel(lua: &Lua, api: &mlua::Table, ledger: Arc<CallLedger>) -> ml
                     if let Some((item, e)) = failed {
                         // The items that ran are not returned, so say they ran.
                         return Err(mlua::Error::RuntimeError(format!(
-                            "parallel item {item} failed after {completed} other item(s) completed: {e}"
+                            "parallel item {item} failed after {completed} other item(s) completed, {withdrawn} withdrawn before dispatch: {e}"
                         )));
                     }
                     lua.create_sequence_from(

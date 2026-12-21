@@ -642,3 +642,86 @@ async fn a_timeout_during_a_call_is_unknown() {
         "{idle:?}"
     );
 }
+
+/// `demo__a` waits on its gate, then dispatches (when `approved`) and never replies; `demo__b`
+/// fails. Like the router, it says when a call dispatches.
+struct Gated {
+    approved: bool,
+    dispatched: AtomicUsize,
+}
+
+impl EvalHost for Gated {
+    fn call_tool(
+        &self,
+        wire_tool: String,
+        _arguments: Value,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
+        Box::pin(async move {
+            if wire_tool == "demo__a" {
+                if self.approved {
+                    super::note_dispatch();
+                    self.dispatched.fetch_add(1, Ordering::SeqCst);
+                }
+                std::future::pending::<()>().await;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Err("denied".to_owned())
+        })
+    }
+
+    fn search_tools(
+        &self,
+        _query: String,
+        _route: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
+        Box::pin(async { Ok(json!([])) })
+    }
+
+    fn reports_dispatch(&self) -> bool {
+        true
+    }
+}
+
+/// A sibling still waiting on its gate is withdrawn when another item fails: it never runs, and
+/// the failure is an ordinary one.
+#[tokio::test]
+async fn a_failed_item_withdraws_a_sibling_waiting_on_its_gate() {
+    let host = Arc::new(Gated {
+        approved: false,
+        dispatched: AtomicUsize::new(0),
+    });
+    let res = EvalPool::new()
+        .run_script(BATCH, host.clone(), Duration::from_secs(5))
+        .await
+        .unwrap();
+    let message = res.as_str().unwrap();
+    assert!(
+        message.contains(
+            "parallel item 2 failed after 0 other item(s) completed, 1 withdrawn before dispatch"
+        ),
+        "{message}"
+    );
+    assert_eq!(host.dispatched.load(Ordering::SeqCst), 0);
+}
+
+/// A timeout is unknown only if a call had dispatched: one still waiting on its gate never ran.
+#[tokio::test]
+async fn a_timeout_is_unknown_only_after_a_dispatch() {
+    for approved in [false, true] {
+        let res = EvalPool::new()
+            .run_script(
+                r#"return latch.call("demo__a", {})"#,
+                Arc::new(Gated {
+                    approved,
+                    dispatched: AtomicUsize::new(0),
+                }),
+                Duration::from_millis(200),
+            )
+            .await;
+        if approved {
+            assert!(matches!(&res, Err(EvalError::OutcomeUnknown(_))), "{res:?}");
+        } else {
+            assert!(matches!(&res, Err(EvalError::TimedOut)), "{res:?}");
+        }
+    }
+}

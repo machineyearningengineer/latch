@@ -58,6 +58,11 @@ impl McpRouter {
                 })
             }
 
+            /// The call runs inline, so `dispatch_authorized` marks its dispatch.
+            fn reports_dispatch(&self) -> bool {
+                true
+            }
+
             fn search_tools(
                 &self,
                 query: String,

@@ -253,7 +253,14 @@ pub async fn send_ctl(ctl_sock: &Path, req: &CtlRequest) -> Result<CtlResponse, 
 
 /// Sends a data-plane request to `data_sock`.
 pub async fn send_data(data_sock: &Path, req: &DataRequest) -> Result<DataResponse, IpcError> {
-    send_json_line(data_sock, req).await
+    match send_json_line(data_sock, req).await? {
+        // An older daemon passed any upstream result through: one with no `content` list says
+        // nothing about the call, which may still have run.
+        DataResponse::CallResult { result } if !result.content.is_array() => Err(
+            IpcError::ReplyLost("the daemon relayed an unusable call result".to_owned()),
+        ),
+        reply => Ok(reply),
+    }
 }
 
 /// Returns `(pid, version, ipc_protocol)` if a live daemon responds on `data_sock`.
@@ -358,5 +365,35 @@ mod tests {
         let err = send_data(&sock, &call).await.unwrap_err();
         assert!(matches!(err, IpcError::ReplyLost(_)), "{err}");
         assert!(err.after_send());
+    }
+
+    /// An older daemon's result with no `content` list is no answer, whatever its `isError`.
+    #[tokio::test]
+    async fn an_unusable_relayed_result_is_lost() {
+        for result in [
+            r#"{}"#,
+            r#"{"content":null}"#,
+            r#"{"content":{},"isError":false}"#,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("data.sock");
+            let listener = UnixListener::bind(&sock).unwrap();
+            let reply = format!("{{\"status\":\"call_result\",\"result\":{result}}}\n");
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                reader.get_mut().write_all(reply.as_bytes()).await.unwrap();
+            });
+            let call = DataRequest::CallTool {
+                route: "demo".into(),
+                tool: "write".into(),
+                arguments: serde_json::json!({}),
+                acp_session: None,
+            };
+            let err = send_data(&sock, &call).await.unwrap_err();
+            assert!(matches!(err, IpcError::ReplyLost(_)), "{result}: {err}");
+        }
     }
 }

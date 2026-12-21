@@ -579,54 +579,87 @@ fn a_resumed_task_runs_only_on_approval() {
     serve.close();
 }
 
-/// A task an older daemon approved but never recorded as claimed may have run: after the upgrade
-/// it reports an unknown outcome and is neither run again nor reported as failed.
+/// A task an older daemon created carries no mark: that daemon may have run it without a claim
+/// (an ungated allowance, a spent approval). After the upgrade it reports an unknown outcome,
+/// whether its gate was spent or still pending, and a later approval never runs it.
 #[test]
-fn an_approved_unclaimed_task_from_an_older_daemon_is_unknown() {
-    let env = Env::new();
-    env.up_with_gated_tool();
-    let mut serve = Serve::spawn(&env, "");
-    let call = serve.modern(
-        "tools/call",
-        serde_json::json!({"name": "mock__write_thing", "arguments": {"x": 1}}),
-    );
-    let task_id = call["result"]["taskId"].as_str().unwrap().to_owned();
-    let gate = env.wait_pending(1).remove(0);
-    serve.close();
+fn a_task_from_an_older_daemon_is_unknown_and_never_runs() {
+    for spent in [true, false] {
+        let env = Env::new();
+        env.up_with_gated_tool();
+        let mut serve = Serve::spawn(&env, "");
+        let call = serve.modern(
+            "tools/call",
+            serde_json::json!({"name": "mock__write_thing", "arguments": {"x": 1}}),
+        );
+        let task_id = call["result"]["taskId"].as_str().unwrap().to_owned();
+        let gate = env.wait_pending(1).remove(0);
+        serve.close();
 
-    let stop = env.run(&["up", "--stop"]);
-    assert!(
-        stop.status.success(),
-        "{}",
-        String::from_utf8_lossy(&stop.stderr)
-    );
-    // What an older daemon leaves when it stops after spending the approval on a dispatch.
-    let db = rusqlite::Connection::open(env.state.join("state.db")).unwrap();
-    let consumed = db
-        .execute(
-            "UPDATE gates SET status = 3 WHERE id = ?1",
-            [gate.id.as_slice()],
-        )
-        .unwrap();
-    assert_eq!(consumed, 1);
-    drop(db);
-    let up = env.run(&["up"]);
-    assert!(
-        up.status.success(),
-        "{}",
-        String::from_utf8_lossy(&up.stderr)
-    );
+        let stop = env.run(&["up", "--stop"]);
+        assert!(
+            stop.status.success(),
+            "{}",
+            String::from_utf8_lossy(&stop.stderr)
+        );
+        // What an older daemon leaves: no mark, and the gate spent or still pending.
+        let db = rusqlite::Connection::open(env.state.join("state.db")).unwrap();
+        let unmarked = db
+            .execute(
+                "DELETE FROM mcp_task_marks WHERE id = ?1",
+                [uuid::Uuid::parse_str(&task_id)
+                    .unwrap()
+                    .as_bytes()
+                    .as_slice()],
+            )
+            .unwrap();
+        assert_eq!(unmarked, 1);
+        if spent {
+            let consumed = db
+                .execute(
+                    "UPDATE gates SET status = 3 WHERE id = ?1",
+                    [gate.id.as_slice()],
+                )
+                .unwrap();
+            assert_eq!(consumed, 1);
+        }
+        drop(db);
+        let up = env.run(&["up"]);
+        assert!(
+            up.status.success(),
+            "{}",
+            String::from_utf8_lossy(&up.stderr)
+        );
 
-    let mut serve = Serve::spawn(&env, "");
-    let done = serve.settled(&task_id);
-    assert_eq!(done["status"], "completed", "{done}");
-    assert_eq!(
-        done["result"]["structuredContent"]["outcome"], "unknown",
-        "{done}"
-    );
-    std::thread::sleep(Duration::from_millis(500));
-    assert_eq!(env.upstream_count(), 0, "the task was run again");
-    serve.close();
+        let mut serve = Serve::spawn(&env, "");
+        let done = serve.settled(&task_id);
+        assert_eq!(done["status"], "completed", "spent={spent}: {done}");
+        assert_eq!(
+            done["result"]["structuredContent"]["outcome"], "unknown",
+            "spent={spent}: {done}"
+        );
+        if !spent {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis();
+            let open = Store::open(&env.state.join("state.db"))
+                .unwrap()
+                .list_pending_gates(i64::try_from(now).unwrap(), 50)
+                .unwrap();
+            assert!(open.is_empty(), "the gate is still open");
+            // Approving the closed gate fails, and runs nothing either way.
+            let _ = env.run(&[
+                "approve",
+                &uuid::Uuid::from_bytes(gate.id).to_string(),
+                "--yes",
+            ]);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(env.upstream_count(), 0, "spent={spent}: the task ran");
+        assert_eq!(serve.task(&task_id)["status"], "completed");
+        serve.close();
+    }
 }
 
 #[test]
