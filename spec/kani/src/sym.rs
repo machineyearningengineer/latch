@@ -187,9 +187,13 @@ pub fn policy<const RULES: usize>() -> Policy {
     Policy::from_layer(layer::<RULES>())
 }
 
-/// Need `z`, and any subset of `{x, y}`: `v` and `w` stand in for an absent
-/// `x` and `y`, so the set always has three members.
+/// The empty context, or need `z` and any subset of `{x, y}`: `v` and `w`
+/// stand in for an absent `x` and `y`, so a non-empty set always has three
+/// members.
 pub fn ctx() -> EvalContext {
+    if kani::any() {
+        return EvalContext::default();
+    }
     EvalContext {
         satisfied_needs: set([
             pick(&["x", "v"]).to_owned(),

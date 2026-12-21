@@ -34,13 +34,15 @@ const ROOT_ID: LeaseId = LeaseId([10; 16]);
 struct Delegation {
     root_exp: u64,
     root_budget: Option<u64>,
-    root_routes: RouteScope,
+    child_routes: RouteScope,
     root_ro: bool,
     widening: bool,
     attenuated: Result<LeaseChain, LeaseError>,
 }
 
-fn delegate(root_routes: RouteScope, child_routes: RouteScope) -> Delegation {
+/// `narrows` states, independently of `RouteScope::is_subset_of`, whether
+/// `child_routes` is within `root_routes`; each harness spells it out.
+fn delegate(root_routes: RouteScope, child_routes: RouteScope, narrows: bool) -> Delegation {
     let root_exp: u64 = kani::any();
     let child_exp: u64 = kani::any();
     kani::assume(root_exp > 1_000 && child_exp > 1_000);
@@ -68,7 +70,7 @@ fn delegate(root_routes: RouteScope, child_routes: RouteScope) -> Delegation {
             (Some(_), None) => true,
             _ => false,
         }
-        || !child_routes.is_subset_of(&root_routes)
+        || !narrows
         || (root_ro && !child_ro);
     let attenuated = LeaseChain::from_root(root).attenuate(
         &key(PARENT),
@@ -77,7 +79,7 @@ fn delegate(root_routes: RouteScope, child_routes: RouteScope) -> Delegation {
             next_holder_pk: pk(CHILD),
             expires_at_ms: child_exp,
             budget_micros: child_budget,
-            routes: child_routes,
+            routes: child_routes.clone(),
             read_only_only: child_ro,
             extra_needs: BTreeSet::new(),
         },
@@ -85,7 +87,7 @@ fn delegate(root_routes: RouteScope, child_routes: RouteScope) -> Delegation {
     Delegation {
         root_exp,
         root_budget,
-        root_routes,
+        child_routes,
         root_ro,
         widening,
         attenuated,
@@ -95,7 +97,7 @@ fn delegate(root_routes: RouteScope, child_routes: RouteScope) -> Delegation {
 /// A non-widening delegation's chain, from routes `{a, b}` to `{a}`: the
 /// longest signed payloads the scopes allow, with a real narrowing.
 fn narrowed() -> LeaseChain {
-    let delegation = delegate(only(&["a", "b"]), only(&["a"]));
+    let delegation = delegate(only(&["a", "b"]), only(&["a"]), true);
     kani::assume(!delegation.widening);
     delegation.attenuated.unwrap()
 }
@@ -106,8 +108,12 @@ fn verify(chain: &LeaseChain, presenter: PublicKeyBytes) -> Result<(), LeaseErro
         .map(|_| ())
 }
 
-fn widening_refused_and_authority_bounded(root_routes: RouteScope, child_routes: RouteScope) {
-    let d = delegate(root_routes, child_routes);
+fn widening_refused_and_authority_bounded(
+    root_routes: RouteScope,
+    child_routes: RouteScope,
+    narrows: bool,
+) {
+    let d = delegate(root_routes, child_routes, narrows);
     if d.widening {
         assert_eq!(d.attenuated.unwrap_err(), LeaseError::WideningAttempt);
         return;
@@ -120,7 +126,9 @@ fn widening_refused_and_authority_bounded(root_routes: RouteScope, child_routes:
     if let Some(root_budget) = d.root_budget {
         assert!(lease.budget_micros().is_some_and(|b| b <= root_budget));
     }
-    assert!(lease.routes().is_subset_of(&d.root_routes));
+    // The verified routes are the caveat's, which `narrows` puts within the
+    // root's.
+    assert_eq!(lease.routes(), &d.child_routes);
     assert!(!d.root_ro || lease.read_only_only());
 }
 
@@ -134,26 +142,37 @@ fn only(routes: &[&str]) -> RouteScope {
 }
 
 /// One harness per pair of root and caveat route scopes, so signed payload
-/// lengths vary only with the budgets.
+/// lengths vary only with the budgets. The last argument is whether the
+/// caveat's routes are within the root's, written out by hand.
 macro_rules! widening {
-    ($name:ident, $root:expr, $child:expr) => {
+    ($name:ident, $root:expr, $child:expr, $narrows:expr) => {
         ideal_crypto! {
             #[kani::unwind(4)]
             fn $name() {
-                widening_refused_and_authority_bounded($root, $child);
+                widening_refused_and_authority_bounded($root, $child, $narrows);
             }
         }
     };
 }
 
-widening!(law6_widening_all_to_all, RouteScope::All, RouteScope::All);
-widening!(law6_widening_all_to_a, RouteScope::All, only(&["a"]));
-widening!(law6_widening_a_to_all, only(&["a"]), RouteScope::All);
-widening!(law6_widening_a_to_a, only(&["a"]), only(&["a"]));
-widening!(law6_widening_ab_to_b, only(&["a", "b"]), only(&["b"]));
-widening!(law6_widening_a_to_ab, only(&["a"]), only(&["a", "b"]));
-widening!(law6_widening_a_to_b, only(&["a"]), only(&["b"]));
-widening!(law6_widening_a_to_none, only(&["a"]), only(&[]));
+widening!(
+    law6_widening_all_to_all,
+    RouteScope::All,
+    RouteScope::All,
+    true
+);
+widening!(law6_widening_all_to_a, RouteScope::All, only(&["a"]), true);
+widening!(law6_widening_a_to_all, only(&["a"]), RouteScope::All, false);
+widening!(law6_widening_a_to_a, only(&["a"]), only(&["a"]), true);
+widening!(law6_widening_ab_to_b, only(&["a", "b"]), only(&["b"]), true);
+widening!(
+    law6_widening_a_to_ab,
+    only(&["a"]),
+    only(&["a", "b"]),
+    false
+);
+widening!(law6_widening_a_to_b, only(&["a"]), only(&["b"]), false);
+widening!(law6_widening_a_to_none, only(&["a"]), only(&[]), true);
 
 ideal_crypto! {
     #[kani::unwind(4)]

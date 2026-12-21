@@ -3,8 +3,7 @@
 //! hop with `UnsatisfiedNeed`.
 //!
 //! Bounds: the missing need is any ASCII string of 1 to 3 bytes; the context
-//! holds one other need of 1 to 3 bytes, which covers the empty context,
-//! since a need that differs is never consulted; the target is any HTTP or
+//! is empty or holds one other need of 1 to 3 bytes; the target is any HTTP or
 //! MCP request over routes `{a, b}`; the payload is `{}`. The lease is the
 //! fixed root grant in `grant.rs`, verified under ideal signatures.
 
@@ -25,7 +24,11 @@ ideal_crypto! {
         let missing = ascii::<3>(1);
         let other = ascii::<3>(1);
         kani::assume(other != missing);
-        let ctx = EvalContext { satisfied_needs: set([other]) };
+        let ctx = if kani::any() {
+            EvalContext::default()
+        } else {
+            EvalContext { satisfied_needs: set([other]) }
+        };
         let policy = Policy::from_layer(PolicyLayer {
             rules: vec![
                 PolicyRule {

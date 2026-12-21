@@ -42,19 +42,17 @@ function, or a chain of real signatures; the proptests and the
 | 2 Fail-closed need | `law2_fail_closed_need` | missing need: any 1–3 byte ASCII string; the context holds one other need of 1–3 bytes | both |
 | 3 Canonical path | `law3_canonical_path_idempotent_and_safe` | any 1–5 byte ASCII input, not only valid paths; also proves accepted paths hold no empty, `.` or `..` segment and no `\`, `?`, `#`, control byte or space | none |
 | 4 Traversal | `law4_dotdot` … `law4_space`, one per attack | any valid 1–3 byte prefix with each of the 16 attack strings | none |
-| 5 Tool ID wire | `law5_tool_id_wire_bijective_without_trailing_underscore` | route key and tool name: any valid 1–3 byte ASCII string | none |
+| 5 Tool ID wire | `law5_tool_id_wire_bijective` | route key and tool name: any valid 1–3 byte ASCII string, including route keys that end in `_` (issue #52) | none |
 | 6 Attenuation | `law6_widening_*` (8 scope pairs), `law6_codec_round_trip`, `law6_stripped_caveat_refused`, `law6_tampered_signature_refused`, `law6_revoked_root_refused` | any `u64` expiries after the check time, any `Option<u64>` budgets, either read-only flag; widening over 8 root/caveat scope pairs (`All`, subsets of `{a, b}`, disjoint, to empty), the rest over `{a, b}` to `{a}`; fixed distinct keys; any non-zero change to any one signature byte | both |
 | 7 Hop witness | `law7_witness_soundness_without_obo`, `law7_witness_soundness_with_obo` | policy and OBO policy of one layer and one rule; any target and context; any 2-byte payload; any wrong proof | both |
 | 8 Money | `law8_money_decimal_parse_format_exact` | amounts below 1,000 units (`10^9` micros); currencies of 3–4 uppercase letters | none |
 
 ## Known failing
 
-`cargo xtask kani` skips the harnesses in `KNOWN_FAILING` (`xtask/src/kani.rs`).
-Each one states a law as written that the kernel does not satisfy yet:
-
-- `law5_tool_id_wire_bijective`: a route key may end in `_`, so `a_` and `b`
-  give the wire name `a___b`, which does not parse back (issue #52, lane A).
-  The lane that fixes it deletes the entry in the same PR.
+`cargo xtask kani` skips the harnesses in `KNOWN_FAILING` (`xtask/src/kani.rs`):
+a harness that states a law the kernel does not satisfy yet, with the issue
+that tracks the fix. The list is empty. The lane that fixes such a law
+deletes its entry in the same PR.
 
 ## Gaps
 

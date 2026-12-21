@@ -10,7 +10,10 @@
 //! - `kani --kernel`: prove the harnesses inside `latch-kernel` itself
 //!   (`policy.rs`, verdict combination).
 //!
-//! A missing or different Kani fails the task; it never skips.
+//! Harnesses come from `cargo kani list`, which reads them from the compiled
+//! crate, so a harness the compiler sees is never left out. Every law must
+//! have at least one harness, and `--kernel` at least one. A missing or
+//! different Kani fails the task; it never skips.
 
 use std::fs;
 use std::path::Path;
@@ -19,15 +22,13 @@ use std::process::Command;
 use crate::run_cmd;
 
 const KANI_VERSION: &str = "0.68.0";
-const HARNESS_DIR: &str = "spec/kani/src";
+const HARNESS_CRATE: &str = "spec/kani";
+const KERNEL_CRATE: &str = "crates/latch-kernel";
 
 /// Harnesses that state a law the kernel does not satisfy yet, with the issue
 /// that tracks the fix. They are skipped here so a fix cannot break `main`;
 /// the lane that fixes the law deletes its entry in the same PR.
-const KNOWN_FAILING: &[(&str, &str)] = &[(
-    "law5_tool_wire::law5_tool_id_wire_bijective",
-    "route keys ending in `_` break the wire bijection; lane A, issue #52",
-)];
+const KNOWN_FAILING: &[(&str, &str)] = &[];
 
 /// The `memcmp` unwind bound for each law's harnesses, by module prefix.
 /// Every other loop is bounded by the harness's `#[kani::unwind]`; `memcmp`
@@ -70,11 +71,14 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
         }
         ["--harness", name] => {
             check_version(root)?;
+            if !law_harnesses(root)?.iter().any(|h| h == name) {
+                return Err(format!("`{name}` is not a harness in {HARNESS_CRATE}"));
+            }
             prove(root, &[name])
         }
         ["--kernel"] => {
             check_version(root)?;
-            run_cmd(root, "cargo", &["kani", "-p", "latch-kernel"])
+            prove_kernel(root)
         }
         _ => Err(
             "expected: kani | kani setup | kani version | kani --law N | kani --harness NAME | kani --kernel"
@@ -118,7 +122,7 @@ fn check_version(root: &Path) -> Result<(), String> {
 /// Proves every harness whose module starts with `module_prefix` (all of
 /// them for `""`), skipping [`KNOWN_FAILING`].
 fn prove_all(root: &Path, module_prefix: &str) -> Result<(), String> {
-    let harnesses = harnesses(root)?;
+    let harnesses = law_harnesses(root)?;
     for (name, why) in KNOWN_FAILING {
         if !harnesses.iter().any(|h| h == name) {
             return Err(format!(
@@ -193,48 +197,88 @@ fn prove_group(root: &Path, harnesses: &[&str], memcmp_bound: u32) -> Result<(),
     run_cmd(root, "cargo", &args)
 }
 
-/// Every `fn law…` in the harness sources, qualified by its module.
-/// The harness a source line declares: `fn law…(` directly, or `name!(law…,`
-/// through a macro that expands to one `#[kani::proof]` fn per call.
-fn harness_name(line: &str) -> Option<&str> {
-    let line = line.trim_start();
-    let (rest, end) = match line.strip_prefix("fn ") {
-        Some(rest) => (rest, '('),
-        None => (&line[line.find("!(")? + 2..], ','),
-    };
-    let name = &rest[..rest.find(end)?];
-    let law = name.strip_prefix("law")?;
-    let digits = law.bytes().take_while(u8::is_ascii_digit).count();
-    let valid = digits > 0
-        && law[digits..].starts_with('_')
-        && name.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric());
-    valid.then_some(name)
+/// latch-kernel's own harnesses, each named, so an empty list fails instead
+/// of passing: Kani 0.68 reports success when nothing matches.
+fn prove_kernel(root: &Path) -> Result<(), String> {
+    let harnesses = list(root, KERNEL_CRATE)?;
+    if harnesses.is_empty() {
+        return Err(format!("no Kani harnesses in {KERNEL_CRATE}"));
+    }
+    let mut args = vec!["kani", "-p", "latch-kernel", "--exact"];
+    for harness in &harnesses {
+        args.extend(["--harness", harness.as_str()]);
+    }
+    run_cmd(root, "cargo", &args)
 }
 
-fn harnesses(root: &Path) -> Result<Vec<String>, String> {
-    let dir = root.join(HARNESS_DIR);
-    let mut found = Vec::new();
-    let entries = fs::read_dir(&dir).map_err(|e| format!("read {}: {e}", dir.display()))?;
-    for entry in entries {
-        let path = entry.map_err(|e| e.to_string())?.path();
-        let Some(module) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if !module.starts_with("law") {
-            continue;
-        }
-        let text =
-            fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
-        for line in text.lines() {
-            if let Some(name) = harness_name(line) {
-                found.push(format!("{module}::{name}"));
-            }
+/// Every harness in `spec/kani`, checked to belong to a law with a `memcmp`
+/// bound, with every law 1 to 8 present.
+fn law_harnesses(root: &Path) -> Result<Vec<String>, String> {
+    let found = list(root, HARNESS_CRATE)?;
+    check_inventory(&found)?;
+    Ok(found)
+}
+
+fn check_inventory(found: &[String]) -> Result<(), String> {
+    if let Some(stray) = found
+        .iter()
+        .find(|h| !MEMCMP_BOUNDS.iter().any(|(law, _)| h.starts_with(law)))
+    {
+        return Err(format!(
+            "`{stray}` is not in a `lawN_` module with a MEMCMP_BOUNDS entry"
+        ));
+    }
+    for law in 1..=8 {
+        if !found.iter().any(|h| h.starts_with(&format!("law{law}_"))) {
+            return Err(format!("law {law} has no Kani harness"));
         }
     }
+    Ok(())
+}
+
+/// The harnesses `cargo kani list` finds in the crate at `crate_dir`. It
+/// writes `kani-list.json` into the directory it runs in; this reads and
+/// removes it.
+fn list(root: &Path, crate_dir: &str) -> Result<Vec<String>, String> {
+    let dir = root.join(crate_dir);
+    let out = dir.join("kani-list.json");
+    let _ = fs::remove_file(&out);
+    let flags: &[&str] = if crate_dir == HARNESS_CRATE {
+        &["kani", "list", "-Z", "stubbing", "--format", "json"]
+    } else {
+        &["kani", "list", "--format", "json"]
+    };
+    run_cmd(&dir, "cargo", flags)?;
+    let text = fs::read_to_string(&out).map_err(|e| format!("read {}: {e}", out.display()))?;
+    let _ = fs::remove_file(&out);
+    parse_list(&text)
+}
+
+/// The harness names in a `kani-list.json`: every string in its
+/// `standard-harnesses` object that is a path (`module::name`). A contract
+/// harness is refused, since nothing here runs one.
+fn parse_list(text: &str) -> Result<Vec<String>, String> {
+    let section = |key: &str| -> Result<&str, String> {
+        let start = text
+            .find(&format!("\"{key}\""))
+            .ok_or_else(|| format!("kani-list.json has no `{key}`"))?;
+        let body = &text[start..];
+        let open = body.find('{').ok_or("kani-list.json is malformed")?;
+        let close = body.find('}').ok_or("kani-list.json is malformed")?;
+        Ok(&body[open + 1..close])
+    };
+    if section("contract-harnesses")?.contains("::") {
+        return Err("contract harnesses are not run by cargo xtask kani".to_owned());
+    }
+    let mut found: Vec<String> = section("standard-harnesses")?
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .filter(|s| s.contains("::"))
+        .map(str::to_owned)
+        .collect();
     found.sort();
-    if found.is_empty() {
-        return Err(format!("no `fn law…` harnesses under {HARNESS_DIR}"));
-    }
+    found.dedup();
     Ok(found)
 }
 
@@ -242,44 +286,59 @@ fn harnesses(root: &Path) -> Result<Vec<String>, String> {
 mod tests {
     use super::*;
 
+    const LIST: &str = r#"{
+  "kani-version": "0.68.0",
+  "file-version": "0.1",
+  "standard-harnesses": {
+    "spec/kani/src/ideal.rs": [
+      "law2_fail_closed::law2_fail_closed_need",
+      "law6_attenuation::law6_codec_round_trip"
+    ],
+    "spec/kani/src/law4_traversal.rs": [
+      "law4_traversal::law4_dotdot"
+    ]
+  },
+  "contract-harnesses": {},
+  "contracts": [],
+  "totals": { "standard-harnesses": 3 }
+}"#;
+
     #[test]
-    fn harness_names_come_from_fns_and_macro_calls() {
+    fn list_gives_every_standard_harness_and_no_paths() {
         assert_eq!(
-            harness_name("    fn law1_associative() {"),
-            Some("law1_associative")
+            parse_list(LIST).unwrap(),
+            [
+                "law2_fail_closed::law2_fail_closed_need",
+                "law4_traversal::law4_dotdot",
+                "law6_attenuation::law6_codec_round_trip",
+            ]
         );
-        assert_eq!(
-            harness_name("attack!(law4_dotdot, 8, \"/..\");"),
-            Some("law4_dotdot")
-        );
-        assert_eq!(
-            harness_name("fn witness_soundness(obo: Option<Policy>) {"),
-            None
-        );
-        assert_eq!(harness_name("let x = vec![law];"), None);
-        assert_eq!(harness_name("assert!(law_ok(x));"), None);
     }
 
     #[test]
-    fn every_harness_has_a_memcmp_bound_and_known_failing_exists() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let found = harnesses(root).unwrap();
-        for harness in &found {
-            assert!(
-                MEMCMP_BOUNDS
-                    .iter()
-                    .any(|(law, _)| harness.starts_with(law)),
-                "{harness} has no memcmp bound"
-            );
-        }
+    fn list_refuses_contract_harnesses() {
+        let with_contract = LIST.replace(
+            r#""contract-harnesses": {}"#,
+            r#""contract-harnesses": { "a.rs": ["law1_x::law1_y"] }"#,
+        );
+        assert!(parse_list(&with_contract).is_err());
+    }
+
+    #[test]
+    fn inventory_needs_every_law_and_a_bound() {
+        let mut all: Vec<String> = (1..=8).map(|n| format!("law{n}_m::law{n}_h")).collect();
+        assert!(check_inventory(&all).is_ok());
+        all.push("other::harness".to_owned());
+        assert!(check_inventory(&all).is_err());
+        all.pop();
+        all.remove(3);
+        assert!(check_inventory(&all).is_err());
+    }
+
+    #[test]
+    fn known_failing_names_law_harnesses() {
         for (name, _) in KNOWN_FAILING {
-            assert!(found.iter().any(|h| h == name), "{name} is not a harness");
-        }
-        for law in 1..=8 {
-            assert!(
-                found.iter().any(|h| h.starts_with(&format!("law{law}_"))),
-                "law {law} has no harness"
-            );
+            assert!(name.starts_with("law"), "{name}");
         }
     }
 }

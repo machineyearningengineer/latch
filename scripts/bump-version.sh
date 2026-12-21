@@ -33,6 +33,11 @@ for consumer, crate in (("latch", "latch-disclaim"), ("latch", "latch-kernel"), 
         f'{crate} = {{ version = "{version}", path = "../{crate}" }}',
     )
 replace_once(
+    "spec/kani/Cargo.toml",
+    r'^latch-kernel = \{ version = "[^"]+", path = "\.\./\.\./crates/latch-kernel" \}$',
+    f'latch-kernel = {{ version = "{version}", path = "../../crates/latch-kernel" }}',
+)
+replace_once(
     "npm/latch/package.json",
     r'^  "version": "[^"]+",$',
     f'  "version": "{version}",',

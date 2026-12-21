@@ -14,6 +14,6 @@ description = "Kani proofs of latch-kernel's eight laws (run with cargo xtask ka
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [dependencies]
-latch-kernel = { path = "../../crates/latch-kernel" }
+latch-kernel = { version = "0.2.1", path = "../../crates/latch-kernel" }
 blake3.workspace = true
 ed25519-dalek.workspace = true
