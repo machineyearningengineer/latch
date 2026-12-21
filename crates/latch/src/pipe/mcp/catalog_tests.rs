@@ -114,7 +114,7 @@ lifecycle="keep-alive"
     let router = McpRouter::new(paths.clone(), MasterKey::generate().unwrap()).unwrap();
     use crate::mcp_serve::catalog::{Catalog, Dispatch};
     let catalog = Catalog::new(router.list_tools("demo").await.unwrap(), true, true);
-    let Some(Dispatch::Call(_, args, selection)) =
+    let Ok(Dispatch::Call(_, args, selection)) =
         catalog.resolve("read_tool", json!({"tool":"demo__ping"}), false)
     else {
         panic!("read missing")

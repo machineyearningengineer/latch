@@ -57,15 +57,13 @@ impl McpRouter {
                         .into_iter()
                         .find(|t| t.wire_name == wire_tool)
                         .ok_or("tool not enabled")?;
-                    if !crate::mcp_serve::catalog::normalize(&mut entry)
-                        || !crate::mcp_serve::catalog::valid(&entry.input_schema, &arguments)
-                    {
-                        return Err("invalid tool arguments".into());
-                    }
                     let selection = crate::mcp_serve::catalog::fingerprint(
                         &entry.input_schema,
                         &entry.annotations,
                     );
+                    crate::mcp_serve::catalog::normalize(&mut entry)
+                        .map_err(|why| format!("tool '{wire_tool}' is hidden: {why}"))?;
+                    crate::mcp_serve::schema::check(&entry.input_schema, &arguments)?;
                     let res = self
                         .router
                         .call_with_context(
@@ -98,7 +96,7 @@ impl McpRouter {
                     if !self.blocked_tools.is_empty() {
                         tools.retain(|t| !self.is_blocked(&t.wire_name, &t.tool));
                     }
-                    tools.retain_mut(crate::mcp_serve::catalog::normalize);
+                    tools.retain_mut(|t| crate::mcp_serve::catalog::normalize(t).is_ok());
                     serde_json::to_value(tools).map_err(|e| e.to_string())
                 })
             }

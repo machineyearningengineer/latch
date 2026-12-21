@@ -1,4 +1,5 @@
 //! One session view drives discovery, compact search and dispatch.
+use super::schema;
 use crate::pipe::mcp::NamespacedTool;
 use serde_json::{Value, json};
 
@@ -7,163 +8,71 @@ const READ: &str = "read_tool";
 const WRITE: &str = "write_tool";
 const DESTROY: &str = "run_destructive_tool";
 
-fn credential(key: &str) -> bool {
-    let key = key.to_ascii_lowercase().replace(['_', '-'], "");
-    key == "token"
-        || [
-            "password",
-            "passwd",
-            "apikey",
-            "accesstoken",
-            "refreshtoken",
-            "authtoken",
-            "bearertoken",
-            "secret",
-            "authorization",
-            "privatekey",
-            "cookie",
-            "credential",
-            "credentials",
-        ]
-        .iter()
-        .any(|suffix| key.ends_with(suffix))
+/// A tool this session can call, with the fingerprint of the definition it was chosen from.
+struct Entry {
+    tool: NamespacedTool,
+    /// The upstream's own description. `tool.description` holds the short form.
+    full: String,
+    selection: String,
 }
 
-fn strict_schema(s: &mut Value) -> bool {
-    if !s.is_object()
-        || ["anyOf", "oneOf", "allOf", "$ref", "if", "patternProperties"]
+impl Entry {
+    fn new(mut tool: NamespacedTool) -> Result<Self, (String, &'static str)> {
+        // Taken before the schema is tightened, so a later release can tighten differently
+        // and still agree with a daemon on an older one.
+        let selection = fingerprint(&tool.input_schema, &tool.annotations);
+        let full = tool.description.clone().unwrap_or_default();
+        match normalize(&mut tool) {
+            Ok(()) => Ok(Self {
+                tool,
+                full,
+                selection,
+            }),
+            Err(why) => Err((tool.wire_name, why)),
+        }
+    }
+
+    /// How well the search terms fit. A term in the name outweighs any in the description.
+    fn score(&self, terms: &[String]) -> usize {
+        let name = self.tool.wire_name.to_lowercase();
+        let text = self.full.to_lowercase();
+        terms
             .iter()
-            .any(|k| s.get(k).is_some())
-        || s["format"] == "password"
-        || s["writeOnly"] == true
-    {
-        return false;
-    }
-    if let Some(types) = s["type"].as_array()
-        && (types.is_empty()
-            || !types.iter().all(|x| {
-                matches!(
-                    x.as_str(),
-                    Some("integer" | "number" | "boolean" | "string" | "null")
-                )
-            }))
-    {
-        return false;
-    }
-    if let Some(items) = s.get_mut("items")
-        && !strict_schema(items)
-    {
-        return false;
-    }
-    if s["type"] == "object" || s.get("properties").is_some() {
-        if s.get("properties").is_none() {
-            s["properties"] = json!({});
-        }
-        let Some(props) = s["properties"].as_object_mut() else {
-            return false;
-        };
-        if props
-            .iter_mut()
-            .any(|(k, v)| credential(k) || !strict_schema(v))
-        {
-            return false;
-        }
-        if let Some(keys) = s.get("required")
-            && !keys.as_array().is_some_and(|keys| {
-                keys.iter()
-                    .all(|k| k.as_str().is_some_and(|k| s["properties"].get(k).is_some()))
+            .map(|term| {
+                if name.contains(term) {
+                    terms.len() + 1
+                } else {
+                    usize::from(text.contains(term))
+                }
             })
-        {
-            return false;
-        }
-        s["type"] = json!("object");
-        s["additionalProperties"] = json!(false);
+            .sum()
     }
-    true
 }
 
-pub(crate) fn normalize(t: &mut NamespacedTool) -> bool {
+pub(crate) fn normalize(t: &mut NamespacedTool) -> Result<(), &'static str> {
     if !latch_kernel::ToolId::parse_wire(&t.wire_name)
         .is_ok_and(|id| id.route().as_str() == t.route && id.tool().as_str() == t.tool)
     {
-        return false;
+        return Err("its name cannot be called through Latch");
     }
-    let s = &mut t.input_schema;
-    if s["type"] != "object" || !strict_schema(s) || s.to_string().len() > 10000 {
-        return false;
-    }
+    schema::strict(&mut t.input_schema)?;
     t.description = Some(
         t.description
             .as_deref()
             .filter(|d| !d.is_empty())
-            .map_or_else(|| format!("Run {} on {}.", t.tool, t.route), str::to_owned)
-            .chars()
-            .take(249)
-            .collect(),
+            .map_or_else(|| format!("Run {} on {}.", t.tool, t.route), shorten),
     );
-    true
+    Ok(())
 }
 
-pub(crate) fn valid(schema: &Value, v: &Value) -> bool {
-    if schema["enum"]
-        .as_array()
-        .is_some_and(|choices| !choices.contains(v))
-        || schema.get("const").is_some_and(|c| c != v)
-    {
-        return false;
+/// Fits a description under 250 characters, ending on a word.
+fn shorten(text: &str) -> String {
+    if text.chars().count() < 250 {
+        return text.to_owned();
     }
-    if let Some(types) = schema["type"].as_array() {
-        return types.iter().any(|kind| {
-            let mut branch = schema.clone();
-            branch["type"] = kind.clone();
-            valid(&branch, v)
-        });
-    }
-    if let Some(n) = v.as_f64()
-        && (schema["minimum"].as_f64().is_some_and(|m| n < m)
-            || schema["maximum"].as_f64().is_some_and(|m| n > m)
-            || schema["exclusiveMinimum"].as_f64().is_some_and(|m| n <= m)
-            || schema["exclusiveMaximum"].as_f64().is_some_and(|m| n >= m))
-    {
-        return false;
-    }
-    match schema["type"].as_str() {
-        Some("object") => {
-            let Some(obj) = v.as_object() else {
-                return false;
-            };
-            obj.iter().all(|(k, v)| {
-                !credential(k)
-                    && schema["properties"].get(k).map_or_else(
-                        || schema["additionalProperties"] != false,
-                        |sub| valid(sub, v),
-                    )
-            }) && schema["required"].as_array().is_none_or(|a| {
-                a.iter()
-                    .all(|k| k.as_str().is_some_and(|k| obj.contains_key(k)))
-            })
-        }
-        Some("array") => v.as_array().is_some_and(|a| {
-            in_range(a.len(), &schema["minItems"], &schema["maxItems"])
-                && a.iter().all(|x| valid(&schema["items"], x))
-        }),
-        Some("string") => v.as_str().is_some_and(|s| {
-            in_range(
-                s.chars().count(),
-                &schema["minLength"],
-                &schema["maxLength"],
-            )
-        }),
-        Some("integer") => v.is_u64() || v.is_i64(),
-        Some("number") => v.is_number(),
-        Some("boolean") => v.is_boolean(),
-        Some("null") => v.is_null(),
-        _ => !v.is_object() && !v.is_array(),
-    }
-}
-
-fn in_range(n: usize, min: &Value, max: &Value) -> bool {
-    min.as_u64().is_none_or(|m| n as u64 >= m) && max.as_u64().is_none_or(|m| n as u64 <= m)
+    let cut: String = text.chars().take(248).collect();
+    let end = cut.rfind(char::is_whitespace).unwrap_or(cut.len());
+    format!("{}…", cut[..end].trim_end())
 }
 
 fn group(t: &NamespacedTool) -> &'static str {
@@ -213,7 +122,7 @@ fn direct(t: &NamespacedTool) -> Value {
     )
 }
 
-// Bind the selection to the schema and effect hints seen by the caller.
+// Bind the selection to the upstream schema and effect hints seen by the caller.
 // Descriptions may change independently without invalidating a selection.
 pub(crate) fn fingerprint(
     schema: &Value,
@@ -228,8 +137,7 @@ pub(crate) fn matches_selection(
     def: &crate::pipe::mcp::protocol::McpToolDef,
     expected: &str,
 ) -> bool {
-    let mut schema = def.input_schema.clone();
-    strict_schema(&mut schema) && fingerprint(&schema, &def.annotations) == expected
+    fingerprint(&def.input_schema, &def.annotations) == expected
 }
 
 pub enum Dispatch {
@@ -239,8 +147,10 @@ pub enum Dispatch {
 
 #[derive(Default)]
 pub struct Catalog {
-    tools: Vec<NamespacedTool>,
+    tools: Vec<Entry>,
     pub listed: Vec<Value>,
+    /// Tools left out because they cannot be called safely, and why. For the operator only.
+    pub hidden: Vec<(String, &'static str)>,
     compact: bool,
 }
 impl Catalog {
@@ -250,19 +160,31 @@ impl Catalog {
             .iter()
             .filter_map(|t| (!seen.insert(&t.wire_name)).then_some(t.wire_name.clone()))
             .collect();
-        tools.retain(|t| !duplicates.contains(&t.wire_name));
-        tools.retain_mut(|t| (!read_only || group(t) == READ) && normalize(t));
+        tools.retain(|t| !duplicates.contains(&t.wire_name) && (!read_only || group(t) == READ));
+        let mut hidden: Vec<_> = duplicates
+            .into_iter()
+            .map(|name| (name, "its upstream lists it twice"))
+            .collect();
+        let mut entries = Vec::with_capacity(tools.len());
+        for tool in tools {
+            match Entry::new(tool) {
+                Ok(entry) => entries.push(entry),
+                Err(left_out) => hidden.push(left_out),
+            }
+        }
+        let tools = entries;
 
         if !compact && tools.len() < 25 {
             let listed: Vec<Value> = tools
                 .iter()
-                .map(|t| {
-                    let mut d = direct(t);
-                    d["name"] = json!(alias(t));
+                .map(|e| {
+                    let mut d = direct(&e.tool);
+                    d["name"] = json!(alias(&e.tool));
                     d
                 })
                 .collect();
-            let names: std::collections::BTreeSet<_> = tools.iter().map(alias).collect();
+            let names: std::collections::BTreeSet<_> =
+                tools.iter().map(|e| alias(&e.tool)).collect();
             if names.len() == tools.len()
                 && names.iter().all(|n| n.len() <= 64 && !n.contains("__"))
                 && json!(listed).to_string().len() < 5500
@@ -270,6 +192,7 @@ impl Catalog {
                 return Self {
                     tools,
                     listed,
+                    hidden,
                     compact: false,
                 };
             }
@@ -278,11 +201,12 @@ impl Catalog {
             .into_iter()
             .filter_map(|mut d| {
                 let kind = d.name.as_str();
-                if tools.is_empty() || (kind != SEARCH && !tools.iter().any(|t| group(t) == kind)) {
+                let mut callable = tools.iter().map(|e| &e.tool).filter(|t| group(t) == kind);
+                if tools.is_empty() || (kind != SEARCH && callable.clone().next().is_none()) {
                     return None;
                 }
                 if let Some(a) = &mut d.annotations {
-                    a.open_world_hint = Some(tools.iter().any(|t| group(t) == kind && open(t)));
+                    a.open_world_hint = Some(callable.any(open));
                 }
                 serde_json::to_value(d).ok()
             })
@@ -290,6 +214,7 @@ impl Catalog {
         Self {
             tools,
             listed,
+            hidden,
             compact: true,
         }
     }
@@ -303,7 +228,10 @@ impl Catalog {
             "Call a listed tool by its exact ID. Never include credentials.".into()
         }
     }
-    pub fn resolve(&self, name: &str, args: Value, legacy: bool) -> Option<Dispatch> {
+    /// Turns a client's call into a search result or one upstream call. The error tells the
+    /// caller what to fix; nothing has reached an upstream yet.
+    pub fn resolve(&self, name: &str, args: Value, legacy: bool) -> Result<Dispatch, String> {
+        const UNKNOWN: &str = "Unknown tool. Check the listed name and caller.";
         let (id, inner) = if self.compact {
             let alias = legacy && name == "call";
             let key = if legacy && name == "search" {
@@ -314,81 +242,97 @@ impl Catalog {
             let def = self
                 .listed
                 .iter()
-                .find(|d| d["name"] == key || (alias && d["name"] != SEARCH))?;
-            if !valid(&def["inputSchema"], &args) {
-                return None;
-            }
+                .find(|d| d["name"] == key || (alias && d["name"] != SEARCH))
+                .ok_or(UNKNOWN)?;
+            schema::check(&def["inputSchema"], &args)?;
             if key == SEARCH {
-                let query = args["query"].as_str().unwrap_or_default().to_lowercase();
-                let offset = args.get("offset").map_or(Some(0), Value::as_u64)?;
-                let mut results = Vec::new();
-                let mut size = 0;
-                let mut next = None;
-                for t in self
-                    .tools
-                    .iter()
-                    .filter(|t| {
-                        args["route"].as_str().is_none_or(|r| r == t.route)
-                            && (t.wire_name.to_lowercase().contains(&query)
-                                || t.description
-                                    .as_deref()
-                                    .unwrap_or_default()
-                                    .to_lowercase()
-                                    .contains(&query))
-                    })
-                    .skip(usize::try_from(offset).unwrap_or(usize::MAX))
-                {
-                    let row = if name == "search" {
-                        json!(t)
-                    } else {
-                        let mut row = direct(t);
-                        row["caller"] = json!(group(t));
-                        row
-                    };
-                    size += row.to_string().len();
-                    if size > 12000 && !results.is_empty() {
-                        let cursor = offset + results.len() as u64;
-                        if name == "search" {
-                            next = Some(cursor);
-                        } else {
-                            results.push(json!({"nextOffset":cursor}));
-                        }
-                        break;
-                    }
-                    results.push(row);
-                }
-                let mut response =
-                    json!({"content":[{"type":"text","text":json!(results).to_string()}]});
-                if let Some(offset) = next {
-                    response["nextOffset"] = json!(offset);
-                }
-                return Some(Dispatch::Search(response));
+                return Ok(Dispatch::Search(self.search(&args, name == "search")));
             }
             (
-                args["tool"].as_str()?.to_owned(),
+                args["tool"].as_str().ok_or(UNKNOWN)?.to_owned(),
                 args.get("arguments").cloned().unwrap_or_else(|| json!({})),
             )
         } else {
-            (
-                self.tools
-                    .iter()
-                    .find(|t| t.wire_name == name || alias(t) == name)?
-                    .wire_name
-                    .clone(),
-                args,
-            )
+            let found = self
+                .tools
+                .iter()
+                .find(|e| e.tool.wire_name == name || alias(&e.tool) == name)
+                .ok_or(UNKNOWN)?;
+            (found.tool.wire_name.clone(), args)
         };
-        let t = self.tools.iter().find(|t| t.wire_name == id)?;
-        if (self.compact && name != group(t) && !(legacy && name == "call"))
-            || !valid(&t.input_schema, &inner)
-        {
-            return None;
+        let entry = self
+            .tools
+            .iter()
+            .find(|e| e.tool.wire_name == id)
+            .ok_or("Unknown tool ID. Use a name returned by search_tools.")?;
+        let caller = group(&entry.tool);
+        if self.compact && name != caller && !(legacy && name == "call") {
+            return Err(format!("Call this tool with {caller}."));
         }
-        Some(Dispatch::Call(
-            id,
-            inner,
-            fingerprint(&t.input_schema, &t.annotations),
-        ))
+        schema::check(&entry.tool.input_schema, &inner)?;
+        Ok(Dispatch::Call(id, inner, entry.selection.clone()))
+    }
+
+    fn search(&self, args: &Value, legacy: bool) -> Value {
+        let terms: Vec<String> = args["query"]
+            .as_str()
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect();
+        let mut found: Vec<(usize, &Entry)> = self
+            .tools
+            .iter()
+            .filter(|e| args["route"].as_str().is_none_or(|r| r == e.tool.route))
+            .map(|e| (e.score(&terms), e))
+            .filter(|(score, _)| terms.is_empty() || *score > 0)
+            .collect();
+        if let [term] = terms.as_slice()
+            && let Some(exact) = found
+                .iter()
+                .find(|(_, e)| e.tool.wire_name.to_lowercase() == *term)
+                .copied()
+        {
+            found = vec![exact];
+        }
+        // Stable, so equal matches keep catalog order and offsets stay valid between pages.
+        found.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+        let single = found.len() == 1;
+        let offset = args["offset"].as_u64().unwrap_or(0);
+        let mut results = Vec::new();
+        let mut size = 0;
+        let mut next = None;
+        for (_, entry) in found
+            .into_iter()
+            .skip(usize::try_from(offset).unwrap_or(usize::MAX))
+        {
+            let mut row = if legacy {
+                json!(entry.tool)
+            } else {
+                let mut row = direct(&entry.tool);
+                row["caller"] = json!(group(&entry.tool));
+                row
+            };
+            if single && !entry.full.is_empty() {
+                row["description"] = json!(entry.full.chars().take(4000).collect::<String>());
+            }
+            size += row.to_string().len();
+            if size > 12000 && !results.is_empty() {
+                let cursor = offset + results.len() as u64;
+                if legacy {
+                    next = Some(cursor);
+                } else {
+                    results.push(json!({"nextOffset":cursor}));
+                }
+                break;
+            }
+            results.push(row);
+        }
+        let mut response = json!({"content":[{"type":"text","text":json!(results).to_string()}]});
+        if let Some(offset) = next {
+            response["nextOffset"] = json!(offset);
+        }
+        response
     }
 }
 
@@ -403,7 +347,7 @@ pub fn compact_definitions() -> Vec<crate::pipe::mcp::protocol::McpToolDef> {
         "properties":{"tool":{"type":"string"},"arguments":{"type":"object","description":"Fields from the selected input schema. Defaults to {}."}}
     });
     [
-        (SEARCH,"Find tool IDs, input schemas and the matching caller by keyword. Omit filters to browse all enabled routes."),
+        (SEARCH,"Find tool IDs, input schemas and the matching caller by keyword, best match first. Search an exact ID for its full description. Omit filters to browse all enabled routes."),
         (READ,"Fetch data with a read-only tool found by search_tools."),
         (WRITE,"Run a tool that may change data. Use the caller returned by search_tools."),
         (DESTROY,"Run a destructive action found by search_tools. Check the target before proceeding.")
@@ -431,5 +375,5 @@ pub fn valid_wrapper(params: &Value, read_only: bool) -> bool {
     };
     compact_definitions()
         .iter()
-        .any(|d| d.name == name && valid(&d.input_schema, &args))
+        .any(|d| d.name == name && schema::check(&d.input_schema, &args).is_ok())
 }

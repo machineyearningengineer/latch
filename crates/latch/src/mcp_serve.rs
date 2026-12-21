@@ -18,9 +18,14 @@ use crate::store::Store;
 use crate::trust::{RepoManifest, compose_narrowing_scopes, verify_repo_if_present};
 
 pub(crate) mod catalog;
+mod limit;
 mod modern;
+pub(crate) mod schema;
 mod skills;
 use catalog::{Catalog, Dispatch};
+
+/// Room for the JSON-RPC and protocol fields around a bounded result.
+const ENVELOPE_BYTES: usize = 1024;
 
 /// Serves an aggregated MCP JSON-RPC 2.0 server over stdio.
 ///
@@ -99,7 +104,7 @@ pub(crate) async fn serve(
     let mut legacy_session = false;
 
     let empty = Catalog::default();
-    let mut catalog = None;
+    let mut catalog: Option<Catalog> = None;
     while let Ok(Some(line)) = stdin.next_line().await {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -154,7 +159,18 @@ pub(crate) async fn serve(
             )
             .await
             {
-                Ok(tools) => catalog = Some(Catalog::new(tools, compact, read_only)),
+                Ok(tools) => {
+                    let fresh = Catalog::new(tools, compact, read_only);
+                    if catalog
+                        .as_ref()
+                        .is_none_or(|old| old.hidden != fresh.hidden)
+                    {
+                        for (tool, why) in &fresh.hidden {
+                            eprintln!("latch: {tool} is hidden: {why}");
+                        }
+                    }
+                    catalog = Some(fresh);
+                }
                 Err(e) => {
                     catalog = None;
                     early = Some(rpc_error(&id, -32000, &e));
@@ -272,11 +288,17 @@ pub(crate) async fn serve(
             reply["result"]["instructions"] = json!(view.instructions());
         }
         let bounded = matches!(method, "tools/call" | "tasks/get");
+        let mut fits = true;
         if bounded && let Some(result) = reply.get_mut("result") {
             clean_result(result);
-            if let Some(nested) = result.get_mut("result") {
+            let target = if result["result"].is_object() {
+                let nested = &mut result["result"];
                 clean_result(nested);
-            }
+                nested
+            } else {
+                result
+            };
+            fits = limit::shrink(target, limit::MAX_BYTES - ENVELOPE_BYTES);
         }
         let reply = if era.is_some() {
             modern::decorate(reply)
@@ -285,7 +307,7 @@ pub(crate) async fn serve(
         };
 
         if let Ok(mut encoded) = serde_json::to_string(&reply) {
-            if bounded && encoded.len() > 32768 {
+            if !fits {
                 encoded = rpc_error(
                     &id,
                     -32000,
@@ -359,15 +381,9 @@ async fn handle_tools_call(
     }
 
     let (wire_target, call_args, selection) = match catalog.resolve(tool_name, args, compact) {
-        Some(Dispatch::Call(target, args, selection)) => (target, args, selection),
-        None => {
-            return rpc_error(
-                id,
-                -32602,
-                "Unknown tool or invalid arguments. Check the listed schema and caller.",
-            );
-        }
-        Some(Dispatch::Search(result)) => return json!({"jsonrpc":"2.0","id":id,"result":result}),
+        Ok(Dispatch::Call(target, args, selection)) => (target, args, selection),
+        Err(why) => return rpc_error(id, -32602, &why),
+        Ok(Dispatch::Search(result)) => return json!({"jsonrpc":"2.0","id":id,"result":result}),
     };
     let Ok(tool_id) = ToolId::parse_wire(&wire_target) else {
         return rpc_error(
