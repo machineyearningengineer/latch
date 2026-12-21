@@ -579,8 +579,9 @@ fn a_resumed_task_runs_only_on_approval() {
     serve.close();
 }
 
-/// A task an older daemon created carries no mark: that daemon may have run it without a claim
-/// (an ungated allowance, a spent approval). After the upgrade it reports an unknown outcome,
+/// An older daemon matches only tasks stored as `working`, and may have run one without a claim
+/// (an ungated allowance, a spent approval). A task this daemon stores is never `working`, so an
+/// older daemon never resumes it. A `working` task reports an unknown outcome after the upgrade,
 /// whether its gate was spent or still pending, and a later approval never runs it.
 #[test]
 fn a_task_from_an_older_daemon_is_unknown_and_never_runs() {
@@ -602,18 +603,27 @@ fn a_task_from_an_older_daemon_is_unknown_and_never_runs() {
             "{}",
             String::from_utf8_lossy(&stop.stderr)
         );
-        // What an older daemon leaves: no mark, and the gate spent or still pending.
         let db = rusqlite::Connection::open(env.state.join("state.db")).unwrap();
-        let unmarked = db
-            .execute(
-                "DELETE FROM mcp_task_marks WHERE id = ?1",
-                [uuid::Uuid::parse_str(&task_id)
-                    .unwrap()
-                    .as_bytes()
-                    .as_slice()],
+        let id = *uuid::Uuid::parse_str(&task_id).unwrap().as_bytes();
+        let older_daemon_sees: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM mcp_tasks WHERE id = ?1 AND status = 'working'",
+                [id.as_slice()],
+                |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(unmarked, 1);
+        assert_eq!(
+            older_daemon_sees, 0,
+            "an older daemon could resume the task"
+        );
+        // What an older daemon leaves: a `working` task, its gate spent or still pending.
+        let legacy = db
+            .execute(
+                "UPDATE mcp_tasks SET status = 'working' WHERE id = ?1",
+                [id.as_slice()],
+            )
+            .unwrap();
+        assert_eq!(legacy, 1);
         if spent {
             let consumed = db
                 .execute(

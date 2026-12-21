@@ -254,9 +254,9 @@ pub async fn send_ctl(ctl_sock: &Path, req: &CtlRequest) -> Result<CtlResponse, 
 /// Sends a data-plane request to `data_sock`.
 pub async fn send_data(data_sock: &Path, req: &DataRequest) -> Result<DataResponse, IpcError> {
     match send_json_line(data_sock, req).await? {
-        // An older daemon passed any upstream result through: one with no `content` list says
-        // nothing about the call, which may still have run.
-        DataResponse::CallResult { result } if !result.content.is_array() => Err(
+        // An older daemon passed any upstream result through: one with no list of content
+        // blocks says nothing about the call, which may still have run.
+        DataResponse::CallResult { result } if !McpCallResult::is_content(&result.content) => Err(
             IpcError::ReplyLost("the daemon relayed an unusable call result".to_owned()),
         ),
         reply => Ok(reply),
@@ -374,6 +374,8 @@ mod tests {
             r#"{}"#,
             r#"{"content":null}"#,
             r#"{"content":{},"isError":false}"#,
+            r#"{"content":[null]}"#,
+            r#"{"content":[{"text":"no type"}]}"#,
         ] {
             let dir = tempfile::tempdir().unwrap();
             let sock = dir.path().join("data.sock");

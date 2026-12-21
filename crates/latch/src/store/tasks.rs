@@ -5,6 +5,7 @@ use rusqlite::{OptionalExtension, params};
 use crate::store::{Store, StoreError, decode_uuid, queries};
 
 /// One `mcp_tasks` row. `status` holds the wire name (`working`, `completed`, ...).
+/// `legacy` marks a working task stored by a daemon that did not claim before it dispatched.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskRow {
     pub id: [u8; 16],
@@ -20,10 +21,18 @@ pub struct TaskRow {
     pub updated_at_ms: i64,
     /// The agent that started the task. It may not approve the task's gate.
     pub agent_pid: Option<u32>,
+    pub legacy: bool,
 }
 
 fn map_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<TaskRow, StoreError>> {
     let id: Vec<u8> = row.get(0)?;
+    let stored: String = row.get(6)?;
+    let legacy = stored == "working";
+    let status = if stored == "open" {
+        "working".to_owned()
+    } else {
+        stored
+    };
     let task = TaskRow {
         id: [0; 16],
         route: row.get(1)?,
@@ -31,20 +40,20 @@ fn map_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<TaskRow, Sto
         arguments: row.get(3)?,
         acp_session: row.get(4)?,
         lease_expires_at_ms: row.get(5)?,
-        status: row.get(6)?,
+        status,
         outcome: row.get(7)?,
         created_at_ms: row.get(8)?,
         updated_at_ms: row.get(9)?,
         agent_pid: row.get(10)?,
+        legacy,
     };
     Ok(decode_uuid(&id, "mcp_tasks.id").map(|id| TaskRow { id, ..task }))
 }
 
 impl Store {
-    /// Stores a new task with its mark, in one transaction.
+    /// Stores a new working task. Its stored status hides it from a daemon that does not claim.
     pub(crate) fn insert_task(&self, task: &TaskRow) -> Result<(), StoreError> {
-        let tx = self.conn.unchecked_transaction()?;
-        tx.execute(
+        self.conn.execute(
             queries::INSERT_TASK,
             params![
                 task.id.as_slice(),
@@ -57,22 +66,7 @@ impl Store {
                 task.agent_pid,
             ],
         )?;
-        tx.execute(
-            queries::INSERT_TASK_MARK,
-            params![task.id.as_slice(), task.created_at_ms],
-        )?;
-        tx.commit()?;
         Ok(())
-    }
-
-    /// Whether this task was created by a daemon that claims each task before it dispatches.
-    pub(crate) fn task_is_marked(&self, id: [u8; 16]) -> Result<bool, StoreError> {
-        let n: i64 =
-            self.conn
-                .query_row(queries::COUNT_TASK_MARKS, params![id.as_slice()], |r| {
-                    r.get(0)
-                })?;
-        Ok(n > 0)
     }
 
     pub(crate) fn get_task(&self, id: [u8; 16]) -> Result<Option<TaskRow>, StoreError> {
@@ -104,10 +98,8 @@ impl Store {
     }
 
     pub(crate) fn delete_tasks_before(&self, cutoff_ms: i64) -> Result<(), StoreError> {
-        let tx = self.conn.unchecked_transaction()?;
-        tx.execute(queries::DELETE_TASKS_BEFORE, params![cutoff_ms])?;
-        tx.execute(queries::DELETE_TASK_MARKS_BEFORE, params![cutoff_ms])?;
-        tx.commit()?;
+        self.conn
+            .execute(queries::DELETE_TASKS_BEFORE, params![cutoff_ms])?;
         Ok(())
     }
 

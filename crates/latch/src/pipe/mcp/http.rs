@@ -170,16 +170,22 @@ impl HttpMcpClient {
                 }
                 Err(McpError::Unauthorized) if acts => {
                     if cfg.kind == "oauth2" {
-                        self.resolve_auth_header(
-                            db_path,
-                            master_key,
-                            owner_id,
-                            route_key,
-                            cfg,
-                            allow_loopback,
-                            true,
-                        )
-                        .await?;
+                        let refreshed = self
+                            .resolve_auth_header(
+                                db_path,
+                                master_key,
+                                owner_id,
+                                route_key,
+                                cfg,
+                                allow_loopback,
+                                true,
+                            )
+                            .await;
+                        // The call's answer stands: a failed refresh only means the next call
+                        // asks again.
+                        if refreshed.is_err() {
+                            tracing::debug!(route = route_key, "OAuth refresh after a 401 failed");
+                        }
                     }
                     // Not resent: the refresh readies the next call, and the agent learns to log in.
                     return Err(McpError::Unauthorized);
@@ -540,8 +546,14 @@ fn answer_to_call(
         || (status == StatusCode::BAD_REQUEST
             && lower.contains("session")
             && names_dead_session(&lower));
-    if has_session && dead_session {
-        return Err(McpError::SessionExpired);
+    if dead_session {
+        // With no session to blame, the refusal may come from anything past the upstream's
+        // door: the call may have run.
+        return Err(if has_session {
+            McpError::SessionExpired
+        } else {
+            McpError::OutcomeUnknown(format!("HTTP {status} without this call's answer"))
+        });
     }
     if status.is_server_error() {
         return Err(McpError::OutcomeUnknown(format!("HTTP {status}")));
@@ -554,8 +566,9 @@ const MAX_ERROR_TEXT: usize = 240;
 
 /// The parts of a request that may hold a credential, which an upstream may echo back. Errors
 /// lose every candidate: the route URL's user info, query, fragment and query values, and the
-/// bearer token. A result the agent acts on loses only the credential-like ones, so ordinary data
-/// such as `json` from `?format=json` survives.
+/// bearer token. A result the agent acts on loses the credential-like ones, in keys and values:
+/// a query value that is long or named like a credential (`key`, `token`, `sig`, ...). Ordinary
+/// data such as `json` from `?format=json` survives.
 struct Secrets {
     /// Scrubbed from results and errors.
     strong: Vec<String>,
@@ -563,22 +576,37 @@ struct Secrets {
     all: Vec<String>,
 }
 
-/// Shortest query value a result is scrubbed of: shorter ones are rarely credentials.
+/// Shortest query value a result is scrubbed of whatever its name: shorter ones are rarely
+/// credentials unless named like one.
 const MIN_RESULT_SECRET: usize = 16;
+
+/// Parts of a query parameter's name that mark its value as a credential.
+const CREDENTIAL_NAMES: [&str; 12] = [
+    "key", "token", "secret", "pass", "pwd", "sig", "auth", "code", "cred", "session", "access",
+    "jwt",
+];
+
+fn names_credential(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    CREDENTIAL_NAMES.iter().any(|part| name.contains(part))
+}
 
 impl Secrets {
     fn of(url: &Url, auth_header: Option<&HeaderValue>) -> Self {
         let mut strong: Vec<String> = vec![url.as_str().to_owned()];
         let mut weak = Vec::new();
         strong.extend(url.password().map(str::to_owned));
-        if !url.username().is_empty() {
+        if url.password().is_none() {
+            // A user name with no password is often the credential itself.
+            strong.push(url.username().to_owned());
+        } else {
             weak.push(url.username().to_owned());
         }
         for part in [url.query(), url.fragment()].into_iter().flatten() {
             strong.push(part.to_owned());
         }
-        for (_, value) in url.query_pairs() {
-            if value.len() >= MIN_RESULT_SECRET {
+        for (name, value) in url.query_pairs() {
+            if value.len() >= MIN_RESULT_SECRET || names_credential(&name) {
                 strong.push(value.into_owned());
             } else {
                 weak.push(value.into_owned());
@@ -610,12 +638,26 @@ impl Secrets {
         })
     }
 
-    /// Scrubs every string value in a result. Keys are names, not data, and stay as they are.
+    /// Scrubs every key and string value in a result. Two keys that scrub alike stay apart.
     fn scrub_value(&self, value: &mut Value) {
         match value {
             Value::String(text) => *text = Self::scrub(&self.strong, text),
             Value::Array(items) => items.iter_mut().for_each(|v| self.scrub_value(v)),
-            Value::Object(map) => map.values_mut().for_each(|v| self.scrub_value(v)),
+            Value::Object(map) => {
+                let mut clean = serde_json::Map::with_capacity(map.len());
+                for (key, mut item) in std::mem::take(map) {
+                    self.scrub_value(&mut item);
+                    let base = Self::scrub(&self.strong, &key);
+                    let mut name = base.clone();
+                    let mut n = 1;
+                    while clean.contains_key(&name) {
+                        n += 1;
+                        name = format!("{base} {n}");
+                    }
+                    clean.insert(name, item);
+                }
+                *map = clean;
+            }
             _ => {}
         }
     }
@@ -743,11 +785,12 @@ mod tests {
         let mut value = json!({
             "content": [{"type": "text", "text": format!("bad {url} with token-secret")}],
             "query-secret-0123456789": {"note": "pw-secret query-secret-0123456789"},
+            "[redacted]": "a key that scrubs alike stays apart",
             "released": "2024-10-01",
             "isError": true
         });
         secrets.scrub_value(&mut value);
-        let flat = value["content"].to_string() + &value["query-secret-0123456789"].to_string();
+        let flat = value.to_string();
         for secret in [
             "pw-secret",
             "query-secret",
@@ -756,7 +799,24 @@ mod tests {
         ] {
             assert!(!flat.contains(secret), "{secret} in {flat}");
         }
+        assert_eq!(value.as_object().unwrap().len(), 5, "{flat}");
         assert_eq!(value["released"], "2024-10-01", "ordinary data survives");
         assert_eq!(value["isError"], json!(true));
+    }
+
+    #[test]
+    fn a_short_value_named_like_a_credential_leaves_results() {
+        let url = Url::parse("https://tok9@up.example/mcp?format=json&sig=ab12&code=77xq").unwrap();
+        let secrets = Secrets::of(&url, None);
+        let mut value = json!({
+            "ab12": "sig ab12, code 77xq, user tok9",
+            "format": "json"
+        });
+        secrets.scrub_value(&mut value);
+        let flat = value.to_string();
+        for secret in ["ab12", "77xq", "tok9"] {
+            assert!(!flat.contains(secret), "{secret} in {flat}");
+        }
+        assert_eq!(value["format"], "json", "ordinary data survives");
     }
 }
