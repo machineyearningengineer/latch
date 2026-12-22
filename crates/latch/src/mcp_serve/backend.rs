@@ -1,0 +1,194 @@
+//! Where a served session's calls run: in this process under a local session lease, or in
+//! the daemon over the session's own connection (PLAN L3).
+
+use std::sync::Arc;
+
+use latch_kernel::{RouteScope, ToolId};
+use serde_json::Value;
+
+use super::catalog::Seen;
+use super::modern;
+use crate::config::StatePaths;
+use crate::daemon::ipc::{DataRequest, DataResponse, IpcError, OUTCOME_UNKNOWN_CODE, send_data};
+use crate::daemon::session_client::DaemonSession;
+use crate::pipe::mcp::protocol::McpCallResult;
+use crate::pipe::mcp::session::{Caller, SessionGrant, SessionKey};
+use crate::pipe::mcp::{McpError, McpRouter};
+
+/// A served session's principal: its lease, held here or by the daemon connection.
+pub(super) enum SessionLink {
+    /// No daemon: this process's router issued the lease to a key generated here.
+    Local(SessionGrant),
+    /// The daemon issued the lease to a key generated here, proven on the connection.
+    Daemon(DaemonSession),
+}
+
+impl SessionLink {
+    /// Opens the session limited to `routes` (`scope` as a lease scope).
+    pub(super) async fn open(
+        paths: &StatePaths,
+        local_router: Option<&Arc<McpRouter>>,
+        routes: Option<&Vec<String>>,
+        scope: &RouteScope,
+    ) -> Result<Self, String> {
+        match local_router {
+            Some(router) => {
+                let key = SessionKey::generate().map_err(|e| e.to_string())?;
+                let grant = router
+                    .open_session(key.public(), scope.clone())
+                    .map_err(|e| e.to_string())?;
+                Ok(Self::Local(grant))
+            }
+            None => DaemonSession::open(paths.data_sock.clone(), routes.cloned())
+                .await
+                .map(Self::Daemon)
+                .map_err(|e| e.to_string()),
+        }
+    }
+
+    /// The session's lease, when this process holds it.
+    pub(super) fn grant(&self) -> Option<&SessionGrant> {
+        match self {
+            Self::Local(grant) => Some(grant),
+            Self::Daemon(_) => None,
+        }
+    }
+
+    async fn data(&self, paths: &StatePaths, req: DataRequest) -> Result<DataResponse, IpcError> {
+        match self {
+            Self::Daemon(session) => session.request(req).await,
+            Self::Local(_) => send_data(&paths.data_sock, &req).await,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn call_tool(
+    paths: &StatePaths,
+    local_router: Option<&Arc<McpRouter>>,
+    link: &SessionLink,
+    target: &ToolId,
+    arguments: Value,
+    selection: String,
+    acp_session: Option<String>,
+    tasks: bool,
+) -> Result<Value, String> {
+    let route = target.route().as_str();
+    let tool = target.tool().as_str();
+    if let Some(router) = local_router {
+        let result = router
+            .call_as(
+                route,
+                tool,
+                arguments,
+                acp_session.as_deref(),
+                Some(&selection),
+                link.grant(),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        return serde_json::to_value(result).map_err(|e| e.to_string());
+    }
+    if tasks {
+        let request = DataRequest::StartTask {
+            selection: Some(selection.clone()),
+            acp_session: acp_session.clone(),
+            route: route.to_owned(),
+            tool: tool.to_owned(),
+            arguments: arguments.clone(),
+        };
+        if let Some(result) = modern::start_task(&paths.data_sock, request).await? {
+            return Ok(result);
+        }
+    }
+    let reply = link
+        .data(
+            paths,
+            DataRequest::CallTool {
+                selection: Some(selection),
+                acp_session,
+                route: route.to_owned(),
+                tool: tool.to_owned(),
+                arguments,
+            },
+        )
+        .await;
+    let reply = match reply {
+        Ok(reply) => reply,
+        // The daemon got the call and may have run it. Never send it again.
+        Err(e) if e.after_send() => {
+            let unknown = McpCallResult::outcome_unknown(&e.to_string());
+            return serde_json::to_value(unknown).map_err(|e| e.to_string());
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    match reply {
+        DataResponse::CallResult { result } => {
+            serde_json::to_value(result).map_err(|e| e.to_string())
+        }
+        DataResponse::Error { message, .. } => Err(message),
+        _ => Err("unexpected daemon response".to_owned()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_eval_luau(
+    paths: &StatePaths,
+    local_router: Option<&Arc<McpRouter>>,
+    link: &SessionLink,
+    script: &str,
+    allowed_slice: Option<&[String]>,
+    blocked_tools: &[String],
+    acp_session: Option<String>,
+    seen: &Seen,
+) -> Result<(Value, Seen), EvalFailed> {
+    let allowed_routes = allowed_slice.map(<[String]>::to_vec);
+    let blocked_vec = blocked_tools.to_vec();
+    if let Some(router) = local_router {
+        return router
+            .eval_luau_as(
+                script,
+                allowed_routes,
+                blocked_vec,
+                Caller {
+                    acp_session,
+                    session: link.grant().cloned(),
+                },
+                seen.clone(),
+            )
+            .await
+            .map_err(|e| match e {
+                McpError::OutcomeUnknown(reason) => EvalFailed::Unknown(reason),
+                other => EvalFailed::Error(other.to_string()),
+            });
+    }
+    let reply = link
+        .data(
+            paths,
+            DataRequest::EvalLuau {
+                script: script.to_owned(),
+                allowed_routes,
+                blocked_tools: blocked_vec,
+                seen: seen.clone(),
+                acp_session,
+            },
+        )
+        .await;
+    match reply {
+        Ok(DataResponse::EvalResult { value, shown }) => Ok((value, shown)),
+        Ok(DataResponse::Error { code, message }) if code == OUTCOME_UNKNOWN_CODE => {
+            Err(EvalFailed::Unknown(message))
+        }
+        Ok(DataResponse::Error { message, .. }) => Err(EvalFailed::Error(message)),
+        Ok(_) => Err(EvalFailed::Error("unexpected daemon response".to_owned())),
+        // The script may have made calls before its reply was lost.
+        Err(e) if e.after_send() => Err(EvalFailed::Unknown(e.to_string())),
+        Err(e) => Err(EvalFailed::Error(e.to_string())),
+    }
+}
+
+/// Why a compact `eval` has no value: a call in it may have run, or it failed.
+pub(super) enum EvalFailed {
+    Unknown(String),
+    Error(String),
+}

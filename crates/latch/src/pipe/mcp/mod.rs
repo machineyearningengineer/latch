@@ -10,6 +10,7 @@ mod eval_host;
 pub mod extensions;
 pub mod http;
 pub mod protocol;
+pub mod session;
 pub mod stdio;
 pub mod tasks;
 mod ungated;

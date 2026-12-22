@@ -64,10 +64,12 @@ browser, which reaches the many sites that have no API.
 - With a `tools/call` it forwards the tool name, the arguments and the one
   `CallerMeta` key, `org.job-harness/acp-session`, when it is a valid
   `CallerTag`; every other `_meta` key is dropped.
-- It has no stable agent identity: each ordinary call mints a fresh one-route
-  lease signed by the router's own key (`pipe/mcp/call.rs:71-95`). Its events
-  are `events/list` and `events/poll` (`mcp_serve.rs:195-228`); Job Harness
-  needs a live event stream. L3 fixes both.
+- Each `latch mcp serve` session has its own key and a lease delegated to it
+  (`pipe/mcp/session.rs`), held over one proven daemon connection
+  (`daemon/session.rs`); its direct calls and `eval` run under that lease.
+  Durable tasks and `latch mcp call` still mint a lease per call. Its events
+  are `events/list` and `events/poll`; Job Harness needs a live event stream,
+  which L3 still has to add.
 - The README comparison with Cloudflare `federated_credentials` is in #36.
 - Daemon IPC opens one connection per request with a fixed total deadline
   (`daemon/ipc.rs:16-18, 263-283`); the HTTP MCP pipe keeps sessions under a
