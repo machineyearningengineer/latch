@@ -10,6 +10,7 @@ mod eval_host;
 pub mod events;
 pub mod extensions;
 pub mod http;
+mod listing;
 pub mod progress;
 pub mod protocol;
 pub mod session;
@@ -72,6 +73,9 @@ pub enum McpError {
     Transport(String),
     #[error("protocol error: {0}")]
     Protocol(String),
+    /// An upstream's tool list that no call may be checked against.
+    #[error("tool list refused: {0}")]
+    CatalogRefused(String),
     #[error("upstream error: {0}")]
     Upstream(String),
     /// A `tools/call` reached the upstream and its reply was lost. It is never sent again.

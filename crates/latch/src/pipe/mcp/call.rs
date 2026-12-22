@@ -168,27 +168,33 @@ impl McpRouter {
         };
 
         // Ensure upstream tool annotations (e.g. `destructiveHint`) are cached before authorizing.
-        let catalog = self.catalog_tools(route, &route_cfg, &slot).await?;
-        if let Some(expected) = selection {
-            let mut found = catalog.iter().filter(|t| t.name == tool);
-            if !found
-                .next()
-                .is_some_and(|def| crate::mcp_serve::catalog::matches_selection(def, expected))
-                || found.next().is_some()
-            {
-                return Err(McpError::Config(crate::mcp_serve::catalog::CHANGED.into()));
-            }
-        }
+        let refused = |why: McpError| {
+            self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start);
+            Err(why)
+        };
+        let catalog = match self.catalog_tools(route, &route_cfg, &slot).await {
+            Ok(catalog) => catalog,
+            Err(why @ McpError::CatalogRefused(_)) => return refused(why),
+            Err(e) => return Err(e),
+        };
         // Approval reads the listed annotations. A tool the catalog lacks (never listed, or
         // withheld because its list echoed a credential) has none to read, and one listed twice
         // has two: neither runs.
+        let changed = || McpError::Config(crate::mcp_serve::catalog::CHANGED.into());
         let mut listed = catalog.iter().filter(|t| t.name == tool);
-        let (Some(def), None) = (listed.next(), listed.next()) else {
-            self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start);
-            return Err(McpError::Config(format!(
-                "tool '{tool}' is not listed exactly once by route '{route}'"
-            )));
+        let def = match (listed.next(), listed.next()) {
+            (Some(def), None) => def,
+            // The agent chose it from an earlier list.
+            (None, _) if selection.is_some() => return refused(changed()),
+            _ => {
+                return refused(McpError::Config(format!(
+                    "tool '{tool}' is not listed exactly once by route '{route}'"
+                )));
+            }
         };
+        if selection.is_some_and(|s| !crate::mcp_serve::catalog::matches_selection(def, s)) {
+            return refused(changed());
+        }
         let cached_annotations = def.kernel_annotations();
 
         let payload_bytes = serde_json::to_vec(&arguments).unwrap_or_default();
