@@ -574,7 +574,8 @@ pub async fn forward_via_paired_hub(
     upstream_path: &str,
     raw_query: Option<&str>,
     method_str: &str,
-    caller_headers: &HeaderMap,
+    headers: &latch_kernel::AllowedHeaders,
+    obo_user: Option<&http::HeaderValue>,
     body_bytes: Bytes,
     narrow_routes: &latch_kernel::RouteScope,
     narrow_budget_micros: Option<u64>,
@@ -592,7 +593,8 @@ pub async fn forward_via_paired_hub(
         upstream_path,
         raw_query,
         method_str,
-        caller_headers,
+        headers,
+        obo_user,
         body_bytes,
         narrow_routes,
         narrow_budget_micros,
@@ -610,7 +612,8 @@ pub async fn forward_via_hub_session(
     upstream_path: &str,
     raw_query: Option<&str>,
     method_str: &str,
-    caller_headers: &HeaderMap,
+    headers: &latch_kernel::AllowedHeaders,
+    obo_user: Option<&http::HeaderValue>,
     body_bytes: Bytes,
     narrow_routes: &latch_kernel::RouteScope,
     narrow_budget_micros: Option<u64>,
@@ -697,17 +700,9 @@ pub async fn forward_via_hub_session(
         path_and_query.push_str(q);
     }
 
-    let mut fwd_headers = HeaderMap::new();
-    for (k, v) in caller_headers {
-        let lower = k.as_str().to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "host" | "authorization" | "dpop" | "cookie" | "origin" | "referer" | "content-length"
-        ) {
-            continue;
-        }
-        fwd_headers.insert(k.clone(), v.clone());
-    }
+    let Some(fwd_headers) = crate::pipe::http_proxy::helpers::hub_headers(headers, obo_user) else {
+        return err_resp(StatusCode::BAD_REQUEST, "invalid request header");
+    };
 
     let resp = match client
         .send_dpop_request(

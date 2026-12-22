@@ -26,9 +26,19 @@ pub struct ProxyBody {
     pub(super) activity: Option<super::leases::Share>,
 }
 
+/// Asked before each queued frame is handed to the connection: `true` once
+/// the lease is revoked.
+pub type RevokeCheck = Box<dyn FnMut() -> bool + Send>;
+
 enum ProxyBodyInner {
     Full(Full<Bytes>),
     Stream(mpsc::Receiver<Result<Frame<Bytes>, std::io::Error>>),
+    /// A stream that stops at the revoke, frames already queued included.
+    Guarded {
+        rx: mpsc::Receiver<Result<Frame<Bytes>, std::io::Error>>,
+        revoked: RevokeCheck,
+        cut: bool,
+    },
 }
 
 impl ProxyBody {
@@ -49,6 +59,31 @@ impl ProxyBody {
             inner: ProxyBodyInner::Stream(rx),
         }
     }
+
+    /// A stream cut at the revoke: once `revoked` returns `true` no further
+    /// frame is written, not even one queued before the revoke (P1
+    /// `noBytesAfterRevoke`). The body then ends with an error, so the
+    /// connection closes without the response's end.
+    pub fn stream_until_revoked(
+        rx: mpsc::Receiver<Result<Frame<Bytes>, std::io::Error>>,
+        revoked: RevokeCheck,
+    ) -> Self {
+        Self {
+            activity: None,
+            inner: ProxyBodyInner::Guarded {
+                rx,
+                revoked,
+                cut: false,
+            },
+        }
+    }
+}
+
+fn cut_error() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::ConnectionAborted,
+        "lease revoked mid-stream",
+    )
 }
 
 impl Body for ProxyBody {
@@ -62,6 +97,20 @@ impl Body for ProxyBody {
         match &mut self.get_mut().inner {
             ProxyBodyInner::Full(f) => Pin::new(f).poll_frame(cx).map_err(|never| match never {}),
             ProxyBodyInner::Stream(rx) => rx.poll_recv(cx),
+            ProxyBodyInner::Guarded { rx, revoked, cut } => {
+                if *cut {
+                    return Poll::Ready(None);
+                }
+                // Asked after the frame is taken, so a revoke that lands
+                // while this waited still stops it.
+                let next = rx.poll_recv(cx);
+                if revoked() {
+                    *cut = true;
+                    rx.close();
+                    return Poll::Ready(Some(Err(cut_error())));
+                }
+                next
+            }
         }
     }
 }
@@ -181,11 +230,67 @@ pub(super) fn parse_capability_route(
     Some((token, hub.to_owned(), route, upstream_path))
 }
 
+/// A header map as the name and value pairs the kernel reads.
+pub(crate) fn header_pairs(map: &http::HeaderMap) -> impl Iterator<Item = (&str, &[u8])> {
+    map.iter().map(|(k, v)| (k.as_str(), v.as_bytes()))
+}
+
+/// Names the user a Hub request acts for. The Hub reads and checks it, and
+/// never forwards it upstream.
+pub(crate) const OBO_USER_HEADER: &str = "x-latch-obo-user";
+
+/// The headers a laptop sends its Hub: those authorization bound, repeats
+/// kept, and the user the request acts for. `None` if one is not a valid
+/// HTTP header.
+pub(crate) fn hub_headers(
+    bound: &latch_kernel::AllowedHeaders,
+    obo_user: Option<&http::HeaderValue>,
+) -> Option<http::HeaderMap> {
+    let mut out = http::HeaderMap::new();
+    for (name, value) in bound.iter() {
+        let name = http::HeaderName::from_bytes(name.as_bytes()).ok()?;
+        out.append(name, http::HeaderValue::from_bytes(value).ok()?);
+    }
+    if let Some(user) = obo_user {
+        out.insert(OBO_USER_HEADER, user.clone());
+    }
+    Some(out)
+}
+
 pub(super) async fn wait_revoked(rx: &mut watch::Receiver<bool>) {
     while !*rx.borrow() {
         if rx.changed().await.is_err() {
             std::future::pending::<()>().await;
         }
+    }
+}
+
+/// `next`'s output, or `None` once the lease is revoked. A revoke ready at
+/// the same moment as `next` wins, so nothing is taken after it (#73).
+pub(super) async fn unless_revoked<F: std::future::Future>(
+    rx: &mut watch::Receiver<bool>,
+    next: F,
+) -> Option<F::Output> {
+    tokio::select! {
+        biased;
+        () = wait_revoked(rx) => None,
+        out = next => Some(out),
+    }
+}
+
+/// Sends a stream's last frame unless `revoked` finishes first, so a client
+/// that stopped reading never holds the worker after a revoke. False when
+/// the revoke won.
+pub(crate) async fn send_last<R: std::future::Future>(
+    revoked: R,
+    tx: &tokio::sync::mpsc::Sender<Result<Frame<Bytes>, std::io::Error>>,
+    frame: Option<Result<Frame<Bytes>, std::io::Error>>,
+) -> bool {
+    let Some(frame) = frame else { return true };
+    tokio::select! {
+        biased;
+        _ = revoked => false,
+        _ = tx.send(frame) => true,
     }
 }
 
@@ -241,4 +346,134 @@ pub(super) fn current_eval_context(
         }
     }
     latch_kernel::EvalContext { satisfied_needs }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::future::poll_fn;
+
+    use super::*;
+
+    async fn next(body: &mut ProxyBody) -> Option<Result<Frame<Bytes>, std::io::Error>> {
+        poll_fn(|cx| Pin::new(&mut *body).poll_frame(cx)).await
+    }
+
+    #[tokio::test]
+    async fn a_revoke_ready_with_a_chunk_wins_every_time() {
+        let (tx, mut rx) = watch::channel(false);
+        tx.send(true).unwrap();
+        // An unbiased choice would take the chunk about half the time.
+        for _ in 0..200 {
+            let next = unless_revoked(&mut rx, std::future::ready("chunk")).await;
+            assert_eq!(next, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn frames_queued_before_the_revoke_are_never_yielded() {
+        let (frames, queue) = mpsc::channel(16);
+        for i in 0..3 {
+            frames
+                .send(Ok(Frame::data(Bytes::from(format!("c{i}")))))
+                .await
+                .unwrap();
+        }
+        let (revoke, seen) = watch::channel(false);
+        let mut body = ProxyBody::stream_until_revoked(queue, Box::new(move || *seen.borrow()));
+
+        let first = next(&mut body).await.unwrap().unwrap();
+        assert_eq!(first.into_data().unwrap(), Bytes::from("c0"));
+        // The client stopped reading with two frames queued; then the revoke.
+        revoke.send(true).unwrap();
+        let cut = next(&mut body).await.unwrap().unwrap_err();
+        assert_eq!(cut.kind(), std::io::ErrorKind::ConnectionAborted);
+        assert!(next(&mut body).await.is_none());
+        // The sender sees the body gone.
+        assert!(
+            frames
+                .send(Ok(Frame::data(Bytes::from("c3"))))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unrevoked_guarded_stream_ends_cleanly() {
+        let (frames, queue) = mpsc::channel(4);
+        frames
+            .send(Ok(Frame::data(Bytes::from("c0"))))
+            .await
+            .unwrap();
+        drop(frames);
+        let mut body = ProxyBody::stream_until_revoked(queue, Box::new(|| false));
+        assert_eq!(
+            next(&mut body).await.unwrap().unwrap().into_data().unwrap(),
+            "c0"
+        );
+        assert!(next(&mut body).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_revoke_frees_a_worker_whose_last_frame_has_no_room() {
+        // The client stopped reading with the queue full; then the upstream
+        // read fails and the lease is revoked.
+        let (frames, _queue) = mpsc::channel(1);
+        frames
+            .send(Ok(Frame::data(Bytes::from("c0"))))
+            .await
+            .unwrap();
+        let (revoke, mut seen) = watch::channel(false);
+        let error = Some(Err(std::io::Error::other("upstream read failed")));
+        let send = send_last(wait_revoked(&mut seen), &frames, error);
+        let cut = async {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            revoke.send(true).unwrap();
+        };
+        let (sent, ()) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(send, cut)
+        })
+        .await
+        .expect("the worker must not wait on a client that stopped reading");
+        assert!(!sent);
+    }
+
+    #[tokio::test]
+    async fn the_last_frame_goes_out_while_unrevoked() {
+        let (frames, mut queue) = mpsc::channel(1);
+        let (_revoke, mut seen) = watch::channel(false);
+        let last = Some(Ok(Frame::data(Bytes::from("tail"))));
+        assert!(send_last(wait_revoked(&mut seen), &frames, last).await);
+        let tail = queue.recv().await.unwrap().unwrap();
+        assert_eq!(tail.into_data().unwrap(), "tail");
+        // Nothing to send never waits on the revoke.
+        assert!(send_last(std::future::pending::<()>(), &frames, None).await);
+    }
+
+    #[test]
+    fn a_hub_gets_the_bound_headers_and_nothing_else() {
+        let mut caller = http::HeaderMap::new();
+        for (name, value) in [
+            ("accept", "a/b"),
+            ("accept", "c/d"),
+            ("x-api-key", "k"),
+            ("proxy-authorization", "p"),
+            ("x-latch-protocol", "99"),
+            (OBO_USER_HEADER, "alice"),
+        ] {
+            caller.append(name, value.parse().unwrap());
+        }
+        let bound = latch_kernel::AllowedHeaders::from_caller(header_pairs(&caller)).unwrap();
+        let sent = hub_headers(&bound, caller.get(OBO_USER_HEADER)).unwrap();
+        let sent: Vec<_> = header_pairs(&sent).collect();
+        assert_eq!(
+            sent,
+            [
+                ("accept", b"a/b".as_slice()),
+                ("accept", b"c/d"),
+                (OBO_USER_HEADER, b"alice"),
+            ]
+        );
+    }
 }
