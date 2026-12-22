@@ -400,8 +400,12 @@ lacks. Two gaps:
   not merged. Leaving a tool out of a profile's catalog is not the kernel's
   `Hide` decision, which denies dispatch; both are tested. For HTTP routes,
   query parameters are part of what rules check and what approval digests
-  bind. Approval digests bind the query and forwarded headers since #62;
-  argument rules on the query are still to come.
+  bind. Approval digests bind the query and forwarded headers since #62.
+- **Built in the kernel** (`argument.rs`): `PolicyLayer::argument_rules`,
+  applied by `authorize_hop` before a gate opens, for MCP arguments and HTTP
+  query parameters. The law is `law_argument_rules_never_widen`. HTTP bodies
+  are not read. Still to come: writing the rules in config, and virtual
+  tools.
 
 Done when a `cve-patching` profile exposes only read tools plus `open_pr`,
 cannot reach `merge_pull_request`, and a call with a forbidden argument value
