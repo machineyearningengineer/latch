@@ -76,6 +76,13 @@ macro_rules! entry {
 
 /// The first entry that matches a harness applies.
 const LOOP_BOUNDS: &[Entry] = &[
+    // These reach no signature or digest, so they compare only short names,
+    // or for the codec a chain's 64-byte fields or its whole encoding.
+    entry!("law2_fail_closed::law2_missing_", 8, &[]),
+    entry!("law6_attenuation::law6_subset_", 8, &[]),
+    entry!("law6_attenuation::law6_encodes_", 360, &[]),
+    entry!("law6_attenuation::law6_written_", 66, &[]),
+    entry!("law7_witness::law7_every_", 8, &[]),
     entry!("law3_path::law3_accepted_", 4, path_loops!(6, 4)),
     entry!("law3_path::law3_canonical_", 4, path_loops!(6, 4)),
     entry!("law3_path::law3_leading_", 4, path_loops!(6, 4)),
