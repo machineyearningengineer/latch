@@ -123,3 +123,57 @@ async fn a_call_that_went_silent_before_it_was_written_never_leaves() {
     let _ = proc.child.kill().await;
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A child that answers `initialize`, then, reading nothing more, keeps answering requests it
+/// was never sent.
+const EARLY_REPLIER: &str = r#"
+import json, sys, time
+msg = json.loads(sys.stdin.readline())
+res = {"protocolVersion": "2025-11-25", "capabilities": {}, "serverInfo": {"name": "s", "version": "1"}}
+sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": res}) + "\n")
+sys.stdout.flush()
+while True:
+    for n in range(1, 50):
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": n, "result": {"early": True}}) + "\n")
+    sys.stdout.flush()
+    time.sleep(0.2)
+"#;
+
+/// Replies to a request not yet written are passed over, and do not hold the call past its
+/// silence window.
+#[tokio::test]
+async fn replies_to_an_unsent_request_never_extend_its_silence() {
+    let dir = std::env::temp_dir().join(format!("latch-stdio-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("early.py");
+    std::fs::write(&script, EARLY_REPLIER).unwrap();
+    let cfg: RouteConfig = serde_json::from_value(json!({
+        "kind": "stdio",
+        "command": "python3",
+        "args": [script.display().to_string()],
+        "silence_secs": 1,
+    }))
+    .unwrap();
+    let ring = Arc::new(Mutex::new(VecDeque::new()));
+    let mut proc = StdioProcess::spawn_and_init("early", &cfg, ring)
+        .await
+        .unwrap();
+    // The child reads nothing more: a line of latch's own fills the pipe, so the call waits.
+    let filler = format!(
+        "{{\"method\":\"filler\",\"pad\":\"{}\"}}\n",
+        "z".repeat(512 << 10)
+    );
+    proc.stdin.queue(filler.into_bytes());
+    let (id, line) = proc
+        .frame("tools/call", Some(json!({"name": "t"})))
+        .unwrap();
+    let res = tokio::time::timeout(
+        Duration::from_secs(5),
+        proc.exchange(id, line, "tools/call", None, None),
+    )
+    .await
+    .expect("early replies held the call past its silence window");
+    assert!(matches!(res, Err(McpError::OutcomeUnknown(_))), "{res:?}");
+    let _ = proc.child.kill().await;
+    let _ = std::fs::remove_dir_all(dir);
+}

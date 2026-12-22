@@ -177,8 +177,10 @@ impl StdioProcess {
         let write = stdin.write(line, recheck, Some(Arc::clone(&started)));
         tokio::pin!(write);
         let mut written = false;
+        // Kept across replies passed over: they are not being heard from.
+        let mut heard = tokio::time::Instant::now();
         loop {
-            let read = self.read_response(id, method);
+            let read = self.read_response(id, method, &mut heard);
             tokio::pin!(read);
             loop {
                 tokio::select! {
@@ -218,8 +220,14 @@ impl StdioProcess {
 
     /// Reads until the reply to `id`. A lost reply is `OutcomeUnknown`, and so is silence: the
     /// route's silence window passing with neither the reply nor progress on this request.
-    /// Other output, noise or notifications, does not count as being heard from.
-    async fn read_response(&mut self, id: u64, method: &str) -> Result<Value, McpError> {
+    /// Other output, noise or notifications, does not count as being heard from. `heard` is when
+    /// the call was last heard from.
+    async fn read_response(
+        &mut self,
+        id: u64,
+        method: &str,
+        heard: &mut tokio::time::Instant,
+    ) -> Result<Value, McpError> {
         let silence = self.silence;
         let silent = || {
             McpError::OutcomeUnknown(format!(
@@ -227,7 +235,6 @@ impl StdioProcess {
                 silence.as_secs()
             ))
         };
-        let mut heard = tokio::time::Instant::now();
         loop {
             // A read dropped before its newline, as when the agent cancels, keeps its half line.
             let read = io::read_line(
@@ -235,7 +242,7 @@ impl StdioProcess {
                 &mut self.partial,
                 super::MAX_UPSTREAM_MESSAGE,
             );
-            let line = match tokio::time::timeout_at(heard + silence, read)
+            let line = match tokio::time::timeout_at(*heard + silence, read)
                 .await
                 .map_err(|_| silent())?
                 .map_err(|e| McpError::OutcomeUnknown(format!("stdout read failed: {e}")))?
@@ -260,7 +267,7 @@ impl StdioProcess {
                 continue;
             };
             if super::reports_progress(&msg, id) {
-                heard = tokio::time::Instant::now();
+                *heard = tokio::time::Instant::now();
                 continue;
             }
 
