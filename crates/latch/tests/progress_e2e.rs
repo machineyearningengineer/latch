@@ -76,6 +76,7 @@ fn a_waiting_call_reports_its_gate(daemon: bool) {
     let gate = env.wait_pending(1).remove(0);
     let gate = uuid::Uuid::from_bytes(gate.id).to_string();
     let note = serve.rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let first = Instant::now();
     assert_eq!(
         note["method"], "notifications/progress",
         "daemon={daemon}: {note}"
@@ -86,17 +87,26 @@ fn a_waiting_call_reports_its_gate(daemon: bool) {
     );
     let message = note["params"]["message"].as_str().unwrap();
     assert!(message.contains(&gate), "daemon={daemon}: {message}");
-    // Still waiting: it says so again.
+    // Still waiting ten seconds on: it says so again, about the same gate.
     let again = serve.rx.recv_timeout(Duration::from_secs(15)).unwrap();
+    assert!(
+        first.elapsed() >= Duration::from_secs(8),
+        "repeated at once"
+    );
     assert_eq!(
         again["method"], "notifications/progress",
         "daemon={daemon}: {again}"
     );
+    assert_eq!(again["params"]["progressToken"], "t-1");
+    assert_eq!(again["params"]["message"], note["params"]["message"]);
     assert!(again["params"]["progress"].as_f64() > note["params"]["progress"].as_f64());
     // Denied, which needs no person at the keyboard without the daemon; the wait ends.
     deny(&env, &gate);
     let (_, reply) = until_reply(&serve, 1, Duration::from_secs(20));
-    assert_eq!(reply["id"], 1, "daemon={daemon}: {reply}");
+    assert!(
+        reply["error"].is_object() || reply["result"]["isError"] == true,
+        "daemon={daemon}: {reply}"
+    );
 
     // A call that did not ask hears nothing while it waits.
     call(&mut serve, 2, &json!({"x": 2}), None);
@@ -157,4 +167,37 @@ fn upstream_progress_reaches_the_agent_without_the_daemon() {
 #[test]
 fn upstream_progress_reaches_the_agent_through_the_daemon() {
     upstream_progress_reaches_the_agent(true);
+}
+
+/// Calls a compact `eval` script makes report to the request running it, each counted on from
+/// the last: two calls reporting 0 to 3 reach the agent as eight increasing notes.
+fn a_scripts_calls_report_to_its_request(daemon: bool) {
+    let env = setup(daemon, UNGATED);
+    let mut serve = Serve::spawn_as(&env, r#""$BIN" mcp serve --compact"#, "");
+    let one = r#"latch.call("mock__write_thing", {operation = "list", input = {progress = 2}})"#;
+    let script = format!("{one}\nreturn {one}");
+    let msg = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": "eval", "arguments": {"script": script},
+        "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {}, "progressToken": "s-1"}}});
+    writeln!(serve.stdin, "{msg}").unwrap();
+    let (notes, reply) = until_reply(&serve, 1, Duration::from_secs(30));
+    assert!(reply["result"].is_object(), "daemon={daemon}: {reply}");
+    assert_eq!(notes.len(), 8, "daemon={daemon}: {notes:?}");
+    assert!(
+        notes.iter().all(|n| n["progressToken"] == "s-1"),
+        "{notes:?}"
+    );
+    assert!(increasing(&notes), "daemon={daemon}: {notes:?}");
+    serve.close();
+}
+
+#[test]
+fn a_scripts_calls_report_to_its_request_without_the_daemon() {
+    a_scripts_calls_report_to_its_request(false);
+}
+
+#[test]
+fn a_scripts_calls_report_to_its_request_through_the_daemon() {
+    a_scripts_calls_report_to_its_request(true);
 }

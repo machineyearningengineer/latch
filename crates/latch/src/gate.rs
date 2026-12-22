@@ -339,7 +339,11 @@ impl GateBroker {
                 let now = now_unix_ms();
                 if tokio::time::Instant::now() >= tell {
                     tell += WAITING_STATUS;
-                    if let Some(gate) = store.get_gate_by_lease_digest(lease_id, request_digest)? {
+                    // Only while it still waits: not once decided, nor past its expiry.
+                    if let Some(gate) = store
+                        .get_gate_by_lease_digest(lease_id, request_digest)?
+                        .filter(|g| g.status == GateStatus::Pending as i64 && g.expires_at_ms > now)
+                    {
                         crate::pipe::mcp::progress::status(&format!(
                             "waiting for approval of gate {}",
                             uuid::Uuid::from_bytes(gate.id)

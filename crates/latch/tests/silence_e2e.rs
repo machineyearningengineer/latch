@@ -275,6 +275,7 @@ fn http_calls_time_out_on_silence_not_length() {
     loop {
         let got = one.0.rx.recv_timeout(Duration::from_secs(20)).unwrap();
         if got["id"] == 104 {
+            assert_eq!(got["result"]["content"][0]["text"], "streamed", "{got}");
             break;
         }
         if got["method"] == "notifications/progress" {

@@ -294,7 +294,8 @@ pub(super) async fn serve<F, Fut>(
         let reporter = (progress && call.progress).then(|| {
             let (tx, id) = (tx.downgrade(), call.id);
             Reporter::new(move |params| {
-                if let Some(tx) = tx.upgrade() {
+                // Half the writer stays for replies, which a noisy upstream never holds up.
+                if let Some(tx) = tx.upgrade().filter(|tx| tx.capacity() > MAX_IN_FLIGHT / 2) {
                     let report = SessionProgress {
                         progress: id,
                         params,

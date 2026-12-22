@@ -279,9 +279,12 @@ impl StdioProcess {
                 // Ignore stray non-JSON stdout noise emitted by buggy MCP servers.
                 continue;
             };
-            if super::progress::heard(&msg, id) {
+            if super::reports_progress(&msg, id) {
                 // Progress on a request not yet sent reports nothing this call asked.
                 if started.get() {
+                    if method == "tools/call" {
+                        super::progress::upstream(&msg, id);
+                    }
                     *heard = tokio::time::Instant::now();
                 }
                 continue;

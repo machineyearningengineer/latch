@@ -173,10 +173,30 @@ fn request_key(id: &Value) -> String {
 /// written, so a repeat under its id never runs while the reply is unwritten, and a cancel
 /// finds it until then. While it is written, a repeat waits ([`Refusal::Writing`]). Ends when
 /// stdout fails.
-pub(super) fn spawn_writer(mut out_rx: mpsc::Receiver<(Value, Option<Ticket>)>) -> JoinHandle<()> {
+/// A progress report, written only while its request is still live.
+pub(super) type Note = (Value, Arc<std::sync::atomic::AtomicBool>);
+
+/// Writes replies, ahead of any progress waiting, and progress while its request is live.
+pub(super) fn spawn_writer(
+    mut out_rx: mpsc::Receiver<(Value, Option<Ticket>)>,
+    mut notes_rx: mpsc::Receiver<Note>,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
-        while let Some((reply, mut ticket)) = out_rx.recv().await {
+        loop {
+            let (reply, mut ticket) = tokio::select! {
+                biased;
+                out = out_rx.recv() => match out {
+                    Some(out) => out,
+                    None => return,
+                },
+                Some((note, live)) = notes_rx.recv() => {
+                    if !live.load(std::sync::atomic::Ordering::SeqCst) {
+                        continue;
+                    }
+                    (note, None)
+                }
+            };
             let written = match ticket.as_mut().map(Ticket::start_writing) {
                 Some(None) => continue,
                 Some(written) => written,

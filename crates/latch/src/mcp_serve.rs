@@ -133,7 +133,9 @@ pub(crate) async fn serve(
     // until the reply is written: a repeated request under it is refused, and a cancel still
     // finds it. A reply whose request was cancelled while it waited is dropped.
     let (out_tx, out_rx) = mpsc::channel::<(Value, Option<Ticket>)>(MAX_IN_FLIGHT);
-    let mut writer = admission::spawn_writer(out_rx);
+    // Progress waits in a queue of its own, so it never holds up a reply.
+    let (notes_tx, notes_rx) = mpsc::channel::<admission::Note>(MAX_IN_FLIGHT);
+    let mut writer = admission::spawn_writer(out_rx, notes_rx);
 
     let late = tokio::spawn(Arc::clone(&serve).announce_late_routes(out_tx.clone()));
 
@@ -217,10 +219,13 @@ pub(crate) async fn serve(
         let serve = Arc::clone(&serve);
         let out = out_tx.clone();
         let tracked = id.clone();
-        let reporter = progress_to(&params, &out);
+        let reporter = progress_to(&params, &notes_tx);
         let work = handlers.spawn(async move {
+            // Answered or cancelled, the request reports nothing more, queued reports included.
+            let ending = reporter.as_ref().map(progress::Reporter::ending);
             let answering = serve.answer(&id, &method, &params, negotiated, shown, legacy_session);
             let (reply, announce, received) = progress::scope(reporter, answering).await;
+            drop(ending);
             if !received.is_empty() {
                 ticket.on_delivery(serve.deliver(received));
             }
@@ -242,6 +247,7 @@ pub(crate) async fn serve(
     late.abort();
     let _ = late.await;
     drop(out_tx);
+    drop(notes_tx);
     if !writer_done {
         let _ = writer.await;
     }
@@ -260,22 +266,26 @@ pub(crate) async fn serve(
 }
 
 /// Where a request that asked for progress (`_meta.progressToken`) hears it: ahead of its
-/// reply, on the same writer. A report the writer has no room for is dropped.
+/// reply, on the same writer. A report the writer has no room for is dropped, before it is
+/// built.
 fn progress_to(
     params: &Value,
-    out: &mpsc::Sender<(Value, Option<Ticket>)>,
+    notes: &mpsc::Sender<admission::Note>,
 ) -> Option<Arc<progress::Reporter>> {
-    let token = params["_meta"]["progressToken"].clone();
-    if !(token.is_string() || token.is_i64() || token.is_u64()) {
-        return None;
-    }
-    let out = out.downgrade();
-    Some(progress::Reporter::new(move |mut report| {
+    let token = progress::token(params)?;
+    let notes = notes.downgrade();
+    let live = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let queued = Arc::clone(&live);
+    Some(progress::Reporter::with_live(live, move |mut report| {
+        let Some(permit) = notes
+            .upgrade()
+            .and_then(|notes| notes.try_reserve_owned().ok())
+        else {
+            return;
+        };
         report["progressToken"] = token.clone();
         let note = json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": report});
-        if let Some(out) = out.upgrade() {
-            let _ = out.try_send((note, None));
-        }
+        permit.send((note, Arc::clone(&queued)));
     }))
 }
 

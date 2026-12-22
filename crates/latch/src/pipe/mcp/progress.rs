@@ -4,16 +4,33 @@
 //!
 //! Each report goes to the [`Reporter`] of the request being answered, held in a task-local,
 //! so the gate and the pipes report without being handed one. Progress only ever increases, as
-//! MCP requires: latch's own reports count up from 1, and the upstream's are added on top of the
-//! last one sent before the upstream first reported.
+//! MCP requires: latch's own reports count up from 1, and each upstream request's are added on
+//! top of the last one sent before that request first reported. A request's reports stop once
+//! it is answered or cancelled, even those already queued.
 
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
 /// Longest progress message forwarded, in characters.
 const MAX_MESSAGE: usize = 512;
+
+/// Longest progress token accepted, in bytes as JSON. A longer one gets no progress: every
+/// report repeats it.
+const MAX_TOKEN_BYTES: usize = 256;
+
+/// The progress token a request asked for, if it is one latch reports to.
+pub fn token(params: &Value) -> Option<Value> {
+    let token = params.get("_meta")?.get("progressToken")?;
+    let fits = match token {
+        Value::String(text) => text.len() <= MAX_TOKEN_BYTES - 2,
+        Value::Number(n) => n.is_i64() || n.is_u64(),
+        _ => false,
+    };
+    fits.then(|| token.clone())
+}
 
 tokio::task_local! {
     static REPORTER: Option<Arc<Reporter>>;
@@ -23,24 +40,55 @@ tokio::task_local! {
 pub struct Reporter {
     send: Box<dyn Fn(Value) + Send + Sync>,
     state: Mutex<State>,
+    live: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
 struct State {
     /// The last progress sent.
     last: f64,
-    /// What the upstream's progress is added to: one past the last progress sent before it
-    /// first reported, so its first report, often 0, still increases.
-    base: Option<f64>,
+    /// What the upstream's progress is added to: one past the last progress sent before the
+    /// upstream request reporting first reported, so its first report, often 0, still
+    /// increases. A script's calls each report from their own start.
+    base: f64,
+    /// The upstream request `base` is for.
+    source: Option<u64>,
 }
 
 impl Reporter {
     /// `send` receives each report as `notifications/progress` params, without the token.
     pub fn new(send: impl Fn(Value) + Send + Sync + 'static) -> Arc<Self> {
+        Self::with_live(Arc::new(AtomicBool::new(true)), send)
+    }
+
+    /// As [`Reporter::new`], ending when `live` turns false: `send` can check it again later,
+    /// as a writer does for a report it queued.
+    pub fn with_live(
+        live: Arc<AtomicBool>,
+        send: impl Fn(Value) + Send + Sync + 'static,
+    ) -> Arc<Self> {
         Arc::new(Self {
             send: Box::new(send),
             state: Mutex::default(),
+            live,
         })
+    }
+
+    /// False once the request is answered or cancelled. A report queued before then is
+    /// written only while this holds.
+    pub fn live(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.live)
+    }
+
+    /// Ends the request's reports, when it is answered or dropped.
+    pub fn ending(self: &Arc<Self>) -> Ending {
+        Ending(Arc::clone(self))
+    }
+
+    fn send(&self, report: Value) {
+        if self.live.load(Ordering::SeqCst) {
+            (self.send)(report);
+        }
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -53,18 +101,21 @@ impl Reporter {
     pub fn status(&self, message: &str) {
         let mut state = self.state();
         state.last += 1.0;
-        (self.send)(json!({ "progress": state.last, "message": bounded(message) }));
+        self.send(json!({ "progress": state.last, "message": bounded(message) }));
     }
 
-    /// The upstream's `notifications/progress` params for this request. A report that does not
-    /// increase is dropped.
-    pub fn upstream(&self, params: &Value) {
+    /// The upstream's `notifications/progress` params for its request `source`, sent on this
+    /// request's behalf. A report that does not increase is dropped.
+    pub fn upstream(&self, params: &Value, source: u64) {
         let Some(progress) = params.get("progress").and_then(Value::as_f64) else {
             return;
         };
         let mut state = self.state();
-        let next = state.last + 1.0;
-        let base = *state.base.get_or_insert(next);
+        if state.source != Some(source) {
+            state.source = Some(source);
+            state.base = state.last + 1.0;
+        }
+        let base = state.base;
         let total = params
             .get("total")
             .and_then(Value::as_f64)
@@ -94,7 +145,16 @@ impl Reporter {
         if let Some(message) = params.get("message").and_then(Value::as_str) {
             out["message"] = json!(bounded(message));
         }
-        (self.send)(out);
+        self.send(out);
+    }
+}
+
+/// Ends a request's reports when dropped: answered, or its task aborted.
+pub struct Ending(Arc<Reporter>);
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        self.0.live.store(false, Ordering::SeqCst);
     }
 }
 
@@ -122,15 +182,12 @@ pub fn status(message: &str) {
     }
 }
 
-/// Forwards `msg` if it is the upstream's progress on its request `id`. True if it was.
-pub(crate) fn heard(msg: &Value, id: u64) -> bool {
-    if !super::reports_progress(msg, id) {
-        return false;
-    }
+/// Forwards an upstream's progress note on its `tools/call` `id` to the request being
+/// answered, if it asked for progress. Only a call's: it is what the agent asked about.
+pub(crate) fn upstream(msg: &Value, id: u64) {
     if let (Some(reporter), Some(params)) = (current(), msg.get("params")) {
-        reporter.upstream(params);
+        reporter.upstream(params, id);
     }
-    true
 }
 
 #[cfg(test)]
@@ -149,12 +206,15 @@ mod tests {
         let (reporter, sent) = collect();
         reporter.status("waiting for approval");
         reporter.status("waiting for approval");
-        reporter.upstream(&json!({"progress": 0, "total": 10, "message": "starting"}));
-        reporter.upstream(&json!({"progress": 3, "total": 10}));
-        reporter.upstream(&json!({"progress": 3}));
-        reporter.upstream(&json!({"progress": 1}));
-        reporter.upstream(&json!({"progress": "x"}));
-        reporter.upstream(&json!({"progress": 5, "message": "y".repeat(2000)}));
+        reporter.upstream(
+            &json!({"progress": 0, "total": 10, "message": "starting"}),
+            1,
+        );
+        reporter.upstream(&json!({"progress": 3, "total": 10}), 1);
+        reporter.upstream(&json!({"progress": 3}), 1);
+        reporter.upstream(&json!({"progress": 1}), 1);
+        reporter.upstream(&json!({"progress": "x"}), 1);
+        reporter.upstream(&json!({"progress": 5, "message": "y".repeat(2000)}), 1);
         let sent = sent.lock().unwrap();
         let progress: Vec<f64> = sent
             .iter()
@@ -185,10 +245,49 @@ mod tests {
     async fn only_a_request_that_asked_hears_progress() {
         let (reporter, sent) = collect();
         let note = json!({"method": "notifications/progress", "params": {"progressToken": 7, "progress": 1}});
-        assert!(scope(None, async { heard(&note, 7) }).await);
-        assert!(scope(Some(Arc::clone(&reporter)), async { heard(&note, 7) }).await);
-        assert!(!scope(Some(reporter), async { heard(&note, 8) }).await);
+        scope(None, async { upstream(&note, 7) }).await;
+        scope(Some(Arc::clone(&reporter)), async { upstream(&note, 7) }).await;
         status("outside any request");
         assert_eq!(sent.lock().unwrap().len(), 1);
+    }
+
+    /// A script's calls each report from 0; the agent still hears progress increase.
+    #[test]
+    fn each_upstream_call_reports_from_its_own_start() {
+        let (reporter, sent) = collect();
+        reporter.upstream(&json!({"progress": 0}), 1);
+        reporter.upstream(&json!({"progress": 1}), 1);
+        reporter.upstream(&json!({"progress": 0}), 2);
+        reporter.upstream(&json!({"progress": 1}), 2);
+        let progress: Vec<f64> = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|v| v["progress"].as_f64().unwrap())
+            .collect();
+        assert_eq!(progress, [1.0, 2.0, 3.0, 4.0]);
+    }
+
+    /// Nothing is reported once the request ended, and a report already queued is written only
+    /// while the request is live.
+    #[test]
+    fn an_ended_request_reports_nothing() {
+        let (reporter, sent) = collect();
+        let live = reporter.live();
+        drop(reporter.ending());
+        assert!(!live.load(Ordering::SeqCst));
+        reporter.status("late");
+        reporter.upstream(&json!({"progress": 1}), 1);
+        assert!(sent.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_a_short_token_is_reported_to() {
+        let meta = |token: Value| json!({"_meta": {"progressToken": token}});
+        assert_eq!(token(&meta(json!(7))), Some(json!(7)));
+        assert_eq!(token(&meta(json!("abc"))), Some(json!("abc")));
+        assert_eq!(token(&meta(json!("x".repeat(4096)))), None);
+        assert_eq!(token(&meta(json!(1.5))), None);
+        assert_eq!(token(&json!({})), None);
     }
 }
