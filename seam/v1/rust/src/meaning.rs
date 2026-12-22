@@ -263,21 +263,37 @@ pub fn check_revoke(revoke: &Revoke, last_seq: u64) -> Result<(), ErrorTag> {
 }
 
 /// The relay host's check of a `revocations` answer, one page of at most
-/// 256 entries. Each verified entry applies in order, as [`check_revoke`].
-/// Then `latest_seq` below the last entry or below `head` is
-/// `meaning.stale_sequence`, and an empty page while `latest_seq` is
-/// above `applied` is `meaning.sequence_gap`. Returns the new position:
-/// when it is not synced, the page was partial and the relay host sends
-/// `revocation_sync` again from the new `applied`.
+/// 256 entries in order with no gaps between them. A page may answer an
+/// older request and repeat entries the relay host has since applied from
+/// live revokes: those at or below `applied` are skipped. The rest apply in
+/// order, as [`check_revoke`]. Then `latest_seq` below the last entry or
+/// below `head` is `meaning.stale_sequence`, and an empty page while
+/// `latest_seq` is above `applied` is `meaning.sequence_gap`. Returns the
+/// new position, and the relay host applies only the entries above the old
+/// `applied`: when it is not synced, the page was partial and the relay
+/// host sends `revocation_sync` again from the new `applied`.
 pub fn check_revocations(
     revokes: &[Revoke],
     latest_seq: u64,
     log: RevocationLog,
 ) -> Result<RevocationLog, ErrorTag> {
     let mut last = log.applied;
+    let mut previous: Option<u64> = None;
     for revoke in revokes {
+        let seq = *revoke.seq;
+        // The log starts at 1; nothing is ever applied at 0.
+        if seq == 0 {
+            return Err(ErrorTag::MeaningStaleSequence);
+        }
+        if let Some(p) = previous {
+            check_revoke(revoke, p)?;
+        }
+        previous = Some(seq);
+        if seq <= log.applied {
+            continue;
+        }
         check_revoke(revoke, last)?;
-        last = *revoke.seq;
+        last = seq;
     }
     if latest_seq < last || latest_seq < log.head {
         return Err(ErrorTag::MeaningStaleSequence);
@@ -330,12 +346,15 @@ pub struct Query<'a> {
 
 /// The provider's check of a `receipt_answer`. Order: a query ID other
 /// than the open query's (`meaning.unknown_operation`); then the
-/// operations the receipts and `missing` name together must be exactly
-/// the ones asked about, each once (`meaning.wrong_operation`); then each
-/// receipt as [`check_receipt`].
+/// operations the receipts, `pending` and `missing` name together must be
+/// exactly the ones asked about, each once (`meaning.wrong_operation`);
+/// then each receipt as [`check_receipt`]. The provider keeps a pending
+/// operation's hold as it is and asks again later; only a missing one,
+/// which the relay host can never dispatch, waits for a person.
 pub fn check_receipt_answer(
     query_id: &str,
     receipts: &[Receipt],
+    pending: &[&str],
     missing: &[&str],
     query: &Query<'_>,
     ledger: &Ledger<'_>,
@@ -347,6 +366,7 @@ pub fn check_receipt_answer(
     let named = receipts
         .iter()
         .map(|r| r.operation_id.as_str())
+        .chain(pending.iter().copied())
         .chain(missing.iter().copied());
     for op in named {
         if !query.operation_ids.contains(&op) || seen.contains(&op) {

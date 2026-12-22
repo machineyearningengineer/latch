@@ -639,6 +639,44 @@ stripe = 'billing.sops.yaml#["stripe"]["secret"]'
                 "https://evil.example/token",
             ),
             oidc_route("", "provider = \"gcp\"\naudience = \"x\""),
+            // A role that is not an IAM role ARN never reaches STS or
+            // reserves a grant name, nor does a partition latch cannot sign for.
+            s3_route(S3, "", &aws.replace("arn:aws:iam::123456789012:role/r", "")),
+            s3_route(
+                S3,
+                "",
+                &aws.replace("arn:aws:iam::123456789012:role/r", "r"),
+            ),
+            s3_route(
+                S3,
+                "",
+                &aws.replace(
+                    "arn:aws:iam::123456789012:role/r",
+                    "arn:aws-cn:iam::123456789012:role/r",
+                ),
+            ),
+            s3_route(
+                S3,
+                "",
+                &aws.replace(
+                    "arn:aws:iam::123456789012:role/r",
+                    "arn:aws:iam::123456789012:role//r",
+                ),
+            ),
+            // A role in another partition than the region's STS.
+            s3_route(
+                S3,
+                "",
+                &aws.replace(
+                    "arn:aws:iam::123456789012:role/r",
+                    "arn:aws-us-gov:iam::123456789012:role/r",
+                ),
+            ),
+            // A base path with an empty segment would be sent differently.
+            s3_route(&format!("{S3}/reports//"), "", aws),
+            s3_route(&format!("{S3}/a//b"), "", aws),
+            // The older GCP form has the same destination limits.
+            old.replace("https://storage.googleapis.com", "https://evil.example"),
         ];
         for (i, toml) in refused.iter().enumerate() {
             assert!(HubConfig::parse_str(toml).is_err(), "case {i} loaded");

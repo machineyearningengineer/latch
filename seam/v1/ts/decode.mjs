@@ -536,12 +536,21 @@ export function checkRevoke(revoke, lastSeq) {
 
 /**
  * Checks one page of a revocation sync answer against the host's position
- * ({applied, head}); returns the new position. When applied < head after
- * it, the page was partial and the host asks again after applied.
+ * ({applied, head}); returns the new position. Entries must be in order
+ * with no gaps; those at or below applied answered an older request and
+ * are skipped, and the host applies only the ones above it. When
+ * applied < head after it, the page was partial and the host asks again
+ * after applied.
  */
 export function checkRevocations(revokes, latestSeq, log) {
   let last = log.applied
+  let previous
   for (const r of revokes) {
+    // The log starts at 1; nothing is ever applied at 0.
+    if (r.seq === 0) fail('meaning.stale_sequence')
+    if (previous !== undefined) checkRevoke(r, previous)
+    previous = r.seq
+    if (r.seq <= log.applied) continue
     checkRevoke(r, last)
     last = r.seq
   }
@@ -582,13 +591,15 @@ export function checkReceipt(receipt, approvals) {
 
 /**
  * Checks a receipt_answer against the open query ({query_id,
- * operation_ids}): the query ID, then that the receipts and missing name
- * exactly the operations asked about, each once, then each receipt.
+ * operation_ids}): the query ID, then that the receipts, pending and
+ * missing name exactly the operations asked about, each once, then each
+ * receipt. A pending operation keeps its hold; only a missing one waits
+ * for a person.
  */
 export function checkReceiptAnswer(answer, query, approvals) {
   if (answer.query_id !== query.query_id) fail('meaning.unknown_operation')
   const seen = new Set()
-  for (const op of [...answer.receipts.map((r) => r.operation_id), ...answer.missing]) {
+  for (const op of [...answer.receipts.map((r) => r.operation_id), ...answer.pending, ...answer.missing]) {
     if (!query.operation_ids.includes(op) || seen.has(op)) fail('meaning.wrong_operation')
     seen.add(op)
   }

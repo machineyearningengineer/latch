@@ -236,7 +236,8 @@ fn trust(args: &[String]) -> CliResult {
     );
     eprintln!(
         "then: aws iam create-role --role-name {} --path {} --assume-role-policy-document file://trust.json",
-        role.name, role.path
+        sh_quote(&role.name),
+        sh_quote(&role.path)
     );
     Ok(())
 }
@@ -251,6 +252,9 @@ fn retire_grant(args: &[String]) -> CliResult {
     issuer.retire_grant(&grant, now())?;
     lock.save(&issuer)?;
     println!("retired grant {grant}; the name stays reserved");
+    println!(
+        "credentials latch already holds for it stop at their next use; the cloud session itself ends on its own (15 minutes on AWS, up to an hour on Google Cloud), and only latch held it"
+    );
     Ok(())
 }
 
