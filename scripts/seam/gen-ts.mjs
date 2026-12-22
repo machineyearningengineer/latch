@@ -55,6 +55,11 @@ const messages = [
   'Pairing',
   'LeaseRequest',
   'LeaseReply',
+  'SyncToHost',
+  'SyncToExtension',
+  'SyncFrame',
+  'SyncReply',
+  'Member',
 ]
 // Inline Ajv's runtime helpers so the file needs no dependency. ucs2length
 // counts code points, as the schema's maxLength means; equal compares JSON

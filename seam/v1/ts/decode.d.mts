@@ -15,6 +15,10 @@ import type {
   Receipt,
   Revoke,
   SessionLease,
+  SyncFrame,
+  SyncOutcome,
+  SyncReply,
+  Member,
 } from './types.js'
 
 export const GENERATION: 'seam/v1'
@@ -40,6 +44,11 @@ export type Message =
   | 'Pairing'
   | 'LeaseRequest'
   | 'LeaseReply'
+  | 'SyncToHost'
+  | 'SyncToExtension'
+  | 'SyncFrame'
+  | 'SyncReply'
+  | 'Member'
 
 export class SeamError extends Error {
   readonly tag: ErrorTag
@@ -192,3 +201,24 @@ export function checkLeaseReply(
   openRequestId: string,
   offered: string[],
 ): void
+export const SYNC_QUEUE_LIMIT_MS: number
+export interface SyncHost {
+  member: boolean
+  last_seq: number
+  logouts: number
+  sync_on: boolean
+  current: boolean
+  checking: boolean
+  sealing_key: string
+  recipe_versions: number[]
+  epoch: number
+  selected: boolean
+  valid_session: boolean
+  now_ms: number
+}
+export function decideSync(frame: SyncFrame, host: SyncHost): SyncOutcome | null
+export function checkSyncReply(
+  reply: SyncReply,
+  open: { key_id: string; seqs: number[]; nonces: string[]; state_seq: number },
+): void
+export function checkMember(member: Member, requested: string[]): void
