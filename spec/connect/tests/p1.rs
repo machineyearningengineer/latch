@@ -210,7 +210,13 @@ impl P1Driver {
     fn feed(&mut self, r: i64, feed: Feed) {
         let rt = self.rt.handle().clone();
         let w = self.world();
-        let sender = w.feeds.lock().unwrap().get(&r).cloned().expect("stream reached upstream");
+        let sender = w
+            .feeds
+            .lock()
+            .unwrap()
+            .get(&r)
+            .cloned()
+            .expect("stream reached upstream");
         // The upstream may already be gone after a cut; the client decides.
         let _ = sender.send(feed);
         let stream = w.streams.get_mut(&r).expect("stream opened");
@@ -263,7 +269,10 @@ impl P1Driver {
                 w.exchange = outcome(status);
                 return;
             }
-            assert!(Instant::now() < deadline, "the exchange neither ended nor reached the provider");
+            assert!(
+                Instant::now() < deadline,
+                "the exchange neither ended nor reached the provider"
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -324,7 +333,8 @@ impl World {
             .unwrap()
             .as_secs();
         let key = IssuerKey::create(KeyBackend::Software, &master).unwrap();
-        let mut issuer = Issuer::new("https://issuer.example.com/latch", "laptop-1", key, now).unwrap();
+        let mut issuer =
+            Issuer::new("https://issuer.example.com/latch", "laptop-1", key, now).unwrap();
         issuer.publish(&dir.path().join("site"), now).unwrap();
         let jwks = issuer.jwks(now).unwrap();
         issuer.activate(&master, &jwks, now).unwrap();
@@ -364,7 +374,10 @@ impl World {
         )
         .await
         .unwrap();
-        let routes = vec![RouteKey::parse("stream").unwrap(), RouteKey::parse("s3").unwrap()];
+        let routes = vec![
+            RouteKey::parse("stream").unwrap(),
+            RouteKey::parse("s3").unwrap(),
+        ];
         let policy = build_http_policy(&routes, &[], &[], &BTreeSet::new(), None, true).unwrap();
         let minted = state
             .mint_lease(MintLeaseRequest {
@@ -428,7 +441,9 @@ async fn upstream() -> (SocketAddr, Feeds) {
                 let mut buf = vec![0u8; 8192];
                 let mut n = 0;
                 while !buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
-                    let Ok(m) = sock.read(&mut buf[n..]).await else { return };
+                    let Ok(m) = sock.read(&mut buf[n..]).await else {
+                        return;
+                    };
                     if m == 0 {
                         return;
                     }

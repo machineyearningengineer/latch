@@ -677,8 +677,10 @@ only through checks that run, so each model has:
 
 P4 models Relay's actor as it is today (lane C); lanes G and H2 update it
 when they change behaviour. P6 is in [spec/p6](../spec/p6/README.md) with its
-CI job; it has no driver yet, so replay comes with lanes G and D1. Where
-the prose was silent, P6 decides:
+CI job; it has no driver yet, so replay comes with lanes G and D1. P1 is in
+[spec/p1](../spec/p1/README.md) with its CI job; its latch half is replayed
+against the laptop proxy by `spec/connect`, and its relay half waits for D1.
+Where the prose was silent, P6 decides:
 - moving to `dispatching` needs the same freshness as admission: control,
   the operation's epoch, a synced revocation log, a recent heartbeat and a
   connected provider channel, for every class;

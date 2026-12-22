@@ -238,7 +238,8 @@ fn run_gate_repo(root: &Path) -> Result<(), String> {
 
         let meta = fs::metadata(&path).map_err(|e| format!("stat failed for {rel}: {e}"))?;
         let byte_len = meta.len() as usize;
-        if byte_len > MAX_ANY_TRACKED_BYTES {
+        // Cargo writes the lockfile; its size follows the dependency tree.
+        if byte_len > MAX_ANY_TRACKED_BYTES && rel != "Cargo.lock" {
             violations.push(format!(
                 "{rel}: {byte_len} bytes exceeds max {MAX_ANY_TRACKED_BYTES}"
             ));
