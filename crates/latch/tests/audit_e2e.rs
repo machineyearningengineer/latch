@@ -1,7 +1,7 @@
 //! Cross-boundary end-to-end audit tests proving every Wave 1 + Wave 2 fix.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -777,25 +777,13 @@ fn route(
     url: Option<String>,
     args: Vec<String>,
 ) -> RouteConfig {
-    RouteConfig {
-        kind: kind.to_owned(),
-        description: description.map(str::to_owned),
-        url,
-        command: (kind == "stdio").then(|| "python3".to_owned()),
-        args,
-        cwd: None,
-        lifecycle: "on-demand".to_owned(),
-        blocked_tools: Vec::new(),
-        gate_tools: Vec::new(),
-        ungated_operations: BTreeMap::new(),
-        ungated_listing: std::collections::BTreeSet::new(),
-        ungated_limits: BTreeMap::new(),
-        allow_destructive: false,
-        require_env: Vec::new(),
-        oauth: None,
-        actions: BTreeMap::new(),
-        silence_secs: None,
-        lease_channel: false,
-        argument_rules: Vec::new(),
-    }
+    serde_json::from_value(json!({
+        "kind": kind,
+        "description": description,
+        "url": url,
+        "command": (kind == "stdio").then_some("python3"),
+        "args": args,
+        "lifecycle": "on-demand",
+    }))
+    .unwrap()
 }
