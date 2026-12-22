@@ -577,7 +577,7 @@
       "maxItems": 256
     },
     "ErrorTag": {
-      "description": "Why a message was rejected. The prefix is the decoding stage that rejected it. The set is closed: a new tag arrives only with a new capability. seam.pairing adds auth.bad_share and auth.bad_confirmation; seam.provider adds meaning.wrong_channel, meaning.stale_sequence, meaning.sequence_gap, meaning.unknown_operation and meaning.approval_consumed; seam.lease uses meaning.unknown_operation.",
+      "description": "Why a message was rejected. The prefix is the decoding stage that rejected it. The set is closed: a new tag arrives only with a new capability. seam.pairing adds auth.bad_share and auth.bad_confirmation; seam.provider adds meaning.wrong_channel, meaning.stale_sequence, meaning.sequence_gap, meaning.unknown_operation and meaning.approval_consumed; seam.lease uses meaning.unknown_operation; seam.sync uses meaning.unknown_operation and meaning.stale_sequence and adds meaning.not_in_recipe.",
       "enum": [
         "parse.too_large",
         "parse.malformed",
@@ -604,7 +604,8 @@
         "meaning.stale_sequence",
         "meaning.sequence_gap",
         "meaning.unknown_operation",
-        "meaning.approval_consumed"
+        "meaning.approval_consumed",
+        "meaning.not_in_recipe"
       ]
     },
     "ErrorText": {
@@ -2200,6 +2201,472 @@
     "Flag": {
       "description": "A yes or no.",
       "type": "boolean"
+    },
+    "SiteRecipe": {
+      "description": "A checked-in site recipe (SEAM C2): what holds the site's login, and how to tell logged in from logged out. Only a site with a recipe syncs. Storage the recipe does not name never leaves the browser, and a jar holding any is refused (meaning.not_in_recipe). Every origin and partition key is https and canonical, every storage item is at one of origins, and every cookie domain is the host of one of origins or a parent domain of one (meaning.not_in_recipe).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "site",
+        "version",
+        "origins",
+        "cookies",
+        "local_storage",
+        "indexed_db",
+        "opfs",
+        "logged_in"
+      ],
+      "properties": {
+        "type": {
+          "const": "site_recipe"
+        },
+        "site": {
+          "$ref": "#/$defs/SiteId"
+        },
+        "version": {
+          "$ref": "#/$defs/RecipeVersion"
+        },
+        "origins": {
+          "$ref": "#/$defs/RecipeOrigins"
+        },
+        "cookies": {
+          "$ref": "#/$defs/CookieSpecs"
+        },
+        "local_storage": {
+          "$ref": "#/$defs/LocalStorageKeys"
+        },
+        "indexed_db": {
+          "$ref": "#/$defs/IndexedDbKeys"
+        },
+        "opfs": {
+          "$ref": "#/$defs/OpfsFiles"
+        },
+        "logged_in": {
+          "$ref": "#/$defs/LoginCheck"
+        }
+      }
+    },
+    "RecipeOrigins": {
+      "description": "The origins whose storage the recipe covers, at most 8, each once.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Origin"
+      },
+      "maxItems": 8,
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "CookieSpecs": {
+      "description": "The cookies that hold the login, at most 64.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/CookieSpec"
+      },
+      "maxItems": 64,
+      "minItems": 1
+    },
+    "CookieSpec": {
+      "description": "A cookie by name, domain, path and partition key. host_only is true for a cookie set without a Domain attribute, which only domain itself receives. partition_key, present only for a partitioned (CHIPS) cookie, is the top-level site it is partitioned under.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "domain",
+        "host_only",
+        "path"
+      ],
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/CookieName"
+        },
+        "domain": {
+          "$ref": "#/$defs/CookieDomain"
+        },
+        "host_only": {
+          "$ref": "#/$defs/Flag"
+        },
+        "path": {
+          "$ref": "#/$defs/CookiePath"
+        },
+        "partition_key": {
+          "$ref": "#/$defs/Origin"
+        }
+      }
+    },
+    "CookieName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^[!#-'*+.0-9A-Z^-z|~-]{1,256}$",
+      "description": "A cookie name: an RFC 6265 token."
+    },
+    "CookieDomain": {
+      "type": "string",
+      "maxLength": 253,
+      "pattern": "^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$",
+      "description": "A cookie's domain: a lowercase host, without a leading dot."
+    },
+    "CookiePath": {
+      "type": "string",
+      "maxLength": 1024,
+      "pattern": "^/[!-:<-~]{0,1023}$",
+      "description": "A cookie path: starts with /, printable ASCII without ; or spaces."
+    },
+    "LocalStorageKeys": {
+      "description": "The localStorage keys that hold the login, at most 64.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/LocalStorageKey"
+      },
+      "maxItems": 64
+    },
+    "LocalStorageKey": {
+      "description": "One localStorage key at an origin.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "origin",
+        "key"
+      ],
+      "properties": {
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "key": {
+          "$ref": "#/$defs/StorageKey"
+        }
+      }
+    },
+    "IndexedDbKeys": {
+      "description": "The IndexedDB records that hold the login, at most 64.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/IndexedDbKey"
+      },
+      "maxItems": 64
+    },
+    "IndexedDbKey": {
+      "description": "One IndexedDB record at an origin, by database, object store and key (the key as the extension writes it in JSON).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "origin",
+        "database",
+        "store",
+        "key"
+      ],
+      "properties": {
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "database": {
+          "$ref": "#/$defs/StorageName"
+        },
+        "store": {
+          "$ref": "#/$defs/StorageName"
+        },
+        "key": {
+          "$ref": "#/$defs/StorageKey"
+        }
+      }
+    },
+    "OpfsFiles": {
+      "description": "The origin private file system files that hold the login, at most 16.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/OpfsFile"
+      },
+      "maxItems": 16
+    },
+    "OpfsFile": {
+      "description": "One file in an origin's private file system, by path.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "origin",
+        "path"
+      ],
+      "properties": {
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "path": {
+          "$ref": "#/$defs/OpfsPath"
+        }
+      }
+    },
+    "StorageKey": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "pattern": "^[^\\u0000-\\u001f\\u007f]{1,1024}$",
+      "description": "A storage key, without control characters."
+    },
+    "StorageName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^[^\\u0000-\\u001f\\u007f]{1,256}$",
+      "description": "An IndexedDB database or object store name, without control characters."
+    },
+    "OpfsPath": {
+      "type": "string",
+      "maxLength": 1024,
+      "pattern": "^(/[^/\\u0000-\\u001f\\u007f]{1,255}){1,16}$",
+      "description": "A file's path in the origin private file system: one to 16 names, each after a /."
+    },
+    "LoginCheck": {
+      "description": "How the relay host tells logged in from logged out after an import: it fetches url (at one of the recipe's origins) with the imported session; logged in means a status in status, without a redirect to signed_out_path when one is given.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "url",
+        "status"
+      ],
+      "properties": {
+        "type": {
+          "const": "fetch"
+        },
+        "url": {
+          "$ref": "#/$defs/Url"
+        },
+        "status": {
+          "$ref": "#/$defs/HttpStatuses"
+        },
+        "signed_out_path": {
+          "$ref": "#/$defs/CookiePath"
+        }
+      }
+    },
+    "HttpStatuses": {
+      "description": "HTTP statuses, at most 8, each once.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/HttpStatus"
+      },
+      "maxItems": 8,
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "HttpStatus": {
+      "type": "integer",
+      "minimum": 100,
+      "maximum": 599,
+      "description": "An HTTP status code."
+    },
+    "JarContents": {
+      "description": "The plaintext a sealed jar carries (SealedJar): the site's login as its recipe names it, never more. The relay host checks every item against the recipe it holds for that site and version before it imports (meaning.not_in_recipe). Values are secret: they never appear in a message the agent reads, in logs, argv or audit events.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "site",
+        "recipe_version",
+        "cookies",
+        "local_storage",
+        "indexed_db",
+        "opfs"
+      ],
+      "properties": {
+        "type": {
+          "const": "jar_contents"
+        },
+        "site": {
+          "$ref": "#/$defs/SiteId"
+        },
+        "recipe_version": {
+          "$ref": "#/$defs/RecipeVersion"
+        },
+        "cookies": {
+          "$ref": "#/$defs/JarCookies"
+        },
+        "local_storage": {
+          "$ref": "#/$defs/JarLocalStorage"
+        },
+        "indexed_db": {
+          "$ref": "#/$defs/JarIndexedDb"
+        },
+        "opfs": {
+          "$ref": "#/$defs/JarOpfs"
+        }
+      }
+    },
+    "JarCookies": {
+      "description": "At most 64 cookies.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/JarCookie"
+      },
+      "maxItems": 64
+    },
+    "JarCookie": {
+      "description": "A cookie the recipe names, with its value and attributes. expires_at_ms is absent for a session cookie.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "domain",
+        "host_only",
+        "path",
+        "value",
+        "secure",
+        "http_only",
+        "same_site"
+      ],
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/CookieName"
+        },
+        "domain": {
+          "$ref": "#/$defs/CookieDomain"
+        },
+        "host_only": {
+          "$ref": "#/$defs/Flag"
+        },
+        "path": {
+          "$ref": "#/$defs/CookiePath"
+        },
+        "partition_key": {
+          "$ref": "#/$defs/Origin"
+        },
+        "value": {
+          "$ref": "#/$defs/CookieValue"
+        },
+        "expires_at_ms": {
+          "$ref": "#/$defs/Uint53"
+        },
+        "secure": {
+          "$ref": "#/$defs/Flag"
+        },
+        "http_only": {
+          "$ref": "#/$defs/Flag"
+        },
+        "same_site": {
+          "$ref": "#/$defs/SameSite"
+        }
+      }
+    },
+    "CookieValue": {
+      "type": "string",
+      "maxLength": 4096,
+      "pattern": "^[!#-+--:<-\\[\\]-~]{0,4096}$",
+      "description": "A cookie value: RFC 6265 cookie-octets."
+    },
+    "SameSite": {
+      "description": "A cookie's SameSite attribute.",
+      "enum": [
+        "strict",
+        "lax",
+        "none"
+      ]
+    },
+    "JarLocalStorage": {
+      "description": "At most 64 localStorage items.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/JarLocalStorageItem"
+      },
+      "maxItems": 64
+    },
+    "JarLocalStorageItem": {
+      "description": "A localStorage key the recipe names, with its value.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "origin",
+        "key",
+        "value"
+      ],
+      "properties": {
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "key": {
+          "$ref": "#/$defs/StorageKey"
+        },
+        "value": {
+          "$ref": "#/$defs/StorageValue"
+        }
+      }
+    },
+    "JarIndexedDb": {
+      "description": "At most 64 IndexedDB records.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/JarIndexedDbItem"
+      },
+      "maxItems": 64
+    },
+    "JarIndexedDbItem": {
+      "description": "An IndexedDB record the recipe names, with its value as JSON text.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "origin",
+        "database",
+        "store",
+        "key",
+        "value"
+      ],
+      "properties": {
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "database": {
+          "$ref": "#/$defs/StorageName"
+        },
+        "store": {
+          "$ref": "#/$defs/StorageName"
+        },
+        "key": {
+          "$ref": "#/$defs/StorageKey"
+        },
+        "value": {
+          "$ref": "#/$defs/StorageValue"
+        }
+      }
+    },
+    "JarOpfs": {
+      "description": "At most 16 files.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/JarOpfsFile"
+      },
+      "maxItems": 16
+    },
+    "JarOpfsFile": {
+      "description": "An origin private file system file the recipe names, with its bytes.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "origin",
+        "path",
+        "content"
+      ],
+      "properties": {
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "path": {
+          "$ref": "#/$defs/OpfsPath"
+        },
+        "content": {
+          "$ref": "#/$defs/FileBytes"
+        }
+      }
+    },
+    "StorageValue": {
+      "type": "string",
+      "maxLength": 65536,
+      "description": "A stored value as text, at most 65536 code points."
+    },
+    "FileBytes": {
+      "type": "string",
+      "maxLength": 174763,
+      "pattern": "^([A-Za-z0-9_-]{4})*([A-Za-z0-9_-]{2}[AEIMQUYcgkosw048]|[A-Za-z0-9_-][AQgw])?$",
+      "description": "A file's bytes, at most 128 KiB, canonical unpadded base64url."
     },
     "PublicKey": {
       "type": "string",

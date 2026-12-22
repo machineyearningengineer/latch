@@ -7,8 +7,8 @@
 
 use crate::types::{
     AdapterEvidence, Approval, Capability, ConsequenceClass, Decision, DispatchAck, ErrorTag,
-    Heartbeat, LeaseRefusal, LeaseReply, LeaseRequest, Member, Receipt, Revoke, Scope, SyncFrame,
-    SyncOutcome, SyncReply,
+    Heartbeat, JarContents, LeaseRefusal, LeaseReply, LeaseRequest, Member, Receipt, Revoke, Scope,
+    SiteRecipe, SyncFrame, SyncOutcome, SyncReply,
 };
 
 /// Version and capability negotiation for an `auth` frame against the
@@ -662,5 +662,108 @@ pub fn check_member(member: &Member, requested: &[&str]) -> Result<(), ErrorTag>
         Ok(())
     } else {
         Err(ErrorTag::MeaningUnknownOperation)
+    }
+}
+
+/// The host of a canonical origin: no scheme, no port.
+fn origin_host(origin: &str) -> &str {
+    let authority = origin.split_once("://").map_or(origin, |(_, a)| a);
+    match authority.rfind(':') {
+        Some(i) if !authority[i..].contains(']') => &authority[..i],
+        _ => authority,
+    }
+}
+
+/// A site recipe's own rules (SEAM C2), after the schema stage: every
+/// origin and partition key is https and one of the recipe's origins; every
+/// storage item is at one of them; a host-only cookie's domain is the host
+/// of one, and any other cookie's domain is that host or a parent domain of
+/// it; the logged-in check's URL is at one of them. Anything else is
+/// `meaning.not_in_recipe`.
+pub fn check_recipe(recipe: &SiteRecipe) -> Result<(), ErrorTag> {
+    let origins: Vec<&str> = recipe.origins.0.iter().map(|o| o.as_str()).collect();
+    let listed = |o: &str| origins.contains(&o);
+    let https = origins.iter().all(|o| o.starts_with("https://"));
+    let cookies = recipe.cookies.0.iter().all(|c| {
+        let domain = c.domain.as_str();
+        let partition = c.partition_key.as_ref().is_none_or(|p| listed(p.as_str()));
+        partition
+            && origins.iter().any(|o| {
+                let host = origin_host(o);
+                host == domain
+                    || (!c.host_only.0
+                        && host
+                            .strip_suffix(domain)
+                            .is_some_and(|rest| rest.ends_with('.')))
+            })
+    });
+    let storage = recipe
+        .local_storage
+        .0
+        .iter()
+        .all(|k| listed(k.origin.as_str()))
+        && recipe
+            .indexed_db
+            .0
+            .iter()
+            .all(|k| listed(k.origin.as_str()))
+        && recipe.opfs.0.iter().all(|f| listed(f.origin.as_str()));
+    let url = recipe.logged_in.url.as_str();
+    let check_at = origins.iter().any(|o| {
+        url.strip_prefix(o)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    });
+    if https && cookies && storage && check_at {
+        Ok(())
+    } else {
+        Err(ErrorTag::MeaningNotInRecipe)
+    }
+}
+
+/// The relay host's check of an opened jar against the recipe it holds for
+/// the jar's site (SEAM C2): the same site and recipe version, and every
+/// item one the recipe names: a cookie by name, domain, host-only flag, path
+/// and partition key; a localStorage key, an IndexedDB record or an OPFS
+/// file by origin and name. Anything else is `meaning.not_in_recipe`, and
+/// the host imports nothing from the jar.
+pub fn check_jar_contents(jar: &JarContents, recipe: &SiteRecipe) -> Result<(), ErrorTag> {
+    let cookies = jar.cookies.0.iter().all(|c| {
+        recipe.cookies.0.iter().any(|s| {
+            s.name == c.name
+                && s.domain == c.domain
+                && s.host_only == c.host_only
+                && s.path == c.path
+                && s.partition_key == c.partition_key
+        })
+    });
+    let local = jar.local_storage.0.iter().all(|i| {
+        recipe
+            .local_storage
+            .0
+            .iter()
+            .any(|k| k.origin == i.origin && k.key == i.key)
+    });
+    let idb = jar.indexed_db.0.iter().all(|i| {
+        recipe.indexed_db.0.iter().any(|k| {
+            k.origin == i.origin && k.database == i.database && k.store == i.store && k.key == i.key
+        })
+    });
+    let opfs = jar.opfs.0.iter().all(|i| {
+        recipe
+            .opfs
+            .0
+            .iter()
+            .any(|f| f.origin == i.origin && f.path == i.path)
+    });
+    if jar.site == recipe.site
+        && jar.recipe_version == recipe.version
+        && cookies
+        && local
+        && idb
+        && opfs
+    {
+        Ok(())
+    } else {
+        Err(ErrorTag::MeaningNotInRecipe)
     }
 }

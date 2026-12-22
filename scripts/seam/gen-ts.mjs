@@ -60,6 +60,8 @@ const messages = [
   'SyncFrame',
   'SyncReply',
   'Member',
+  'SiteRecipe',
+  'JarContents',
 ]
 // Inline Ajv's runtime helpers so the file needs no dependency. ucs2length
 // counts code points, as the schema's maxLength means; equal compares JSON

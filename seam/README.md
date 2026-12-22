@@ -101,6 +101,14 @@ than the last it applied (`meaning.stale_sequence`). On the provider
 channel, a `member` grant must name a key the host asked about
 (`meaning.unknown_operation`). Rejects on both refuse the message alone.
 
+A `SiteRecipe` is a checked-in file, not a message, but it decodes through
+the same stages: its origins (and every `origin` and `partition_key`) must
+be canonical at the schema stage, and `check_recipe` applies the rules a
+schema cannot state (`meaning.not_in_recipe`). The relay host checks an
+opened `JarContents` against the recipe for its site with
+`check_jar_contents`: anything the recipe does not name is
+`meaning.not_in_recipe`.
+
 ## Signatures
 
 Ed25519. A key ID is the unpadded base64url of SHA-256 over the 32-byte
@@ -185,7 +193,9 @@ query (`query`) and the provider's approvals. A sync frame fixture's context
 holds the relay host's state (`sync_host`) and the `outcome` both runners
 must decide (`null` for a state read); a sync reply fixture's holds what
 the extension has open (`open`); a `member` fixture's holds the keys the
-host asked about (`requested`).
+host asked about (`requested`). A `SiteRecipe` fixture's context asks for the
+recipe's own check (`recipe_check`); a `JarContents` fixture's holds the
+recipe it is checked against (`recipe`).
 
 Each builder states the state it expects; each runner works it out from
 the fixture (the message, the error, and whether `context` holds an

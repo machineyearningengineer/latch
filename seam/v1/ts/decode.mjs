@@ -206,6 +206,7 @@ export function decodeBytes(message, bytes) {
     fail('schema.invalid')
   }
   if (message === 'SyncReply' && !syncStateConsistent(value.state)) fail('schema.invalid')
+  if ((message === 'SiteRecipe' || message === 'JarContents') && !recipeOriginsCanonical(value)) fail('schema.invalid')
   return value
 }
 
@@ -217,6 +218,20 @@ function syncStateConsistent(state) {
 }
 
 const ORIGIN_MESSAGES = new Set(['Decision', 'Approval', 'Descriptor'])
+
+/**
+ * Every origin in a site recipe or jar (`origins`, and each `origin` and
+ * `partition_key` at any depth) is canonical.
+ */
+function recipeOriginsCanonical(value) {
+  if (Array.isArray(value)) return value.every(recipeOriginsCanonical)
+  if (value === null || typeof value !== 'object') return true
+  return Object.entries(value).every(([key, v]) => {
+    if ((key === 'origin' || key === 'partition_key') && typeof v === 'string') return canonicalOrigin(v)
+    if (key === 'origins' && Array.isArray(v)) return v.every((o) => typeof o === 'string' && canonicalOrigin(o))
+    return recipeOriginsCanonical(v)
+  })
+}
 
 /**
  * Whether a schema-valid origin is exactly how the WHATWG URL standard
@@ -719,4 +734,54 @@ export function checkSyncReply(reply, open) {
 /** The relay host's check of a member grant: it names a key it asked about. */
 export function checkMember(member, requested) {
   if (!requested.includes(member.key_id)) fail('meaning.unknown_operation')
+}
+
+/** The host of a canonical origin: no scheme, no port. */
+function originHost(origin) {
+  const authority = origin.slice(origin.indexOf('://') + 3)
+  const i = authority.lastIndexOf(':')
+  return i !== -1 && !authority.slice(i).includes(']') ? authority.slice(0, i) : authority
+}
+
+/**
+ * A site recipe's own rules (SEAM C2): every origin and partition key is
+ * https and one of the recipe's origins; every storage item is at one of
+ * them; a host-only cookie's domain is an origin's host, any other cookie's
+ * that host or a parent domain of it; the logged-in check's URL is at one of
+ * them (meaning.not_in_recipe).
+ */
+export function checkRecipe(recipe) {
+  const origins = recipe.origins
+  const listed = (o) => origins.includes(o)
+  const https = origins.every((o) => o.startsWith('https://'))
+  const cookies = recipe.cookies.every(
+    (c) =>
+      (c.partition_key === undefined || listed(c.partition_key)) &&
+      origins.some((o) => {
+        const host = originHost(o)
+        return host === c.domain || (!c.host_only && host.endsWith(`.${c.domain}`))
+      }),
+  )
+  const storage = [...recipe.local_storage, ...recipe.indexed_db, ...recipe.opfs].every((i) => listed(i.origin))
+  const url = recipe.logged_in.url
+  const checkAt = origins.some((o) => url.startsWith(o) && (url.length === o.length || url[o.length] === '/'))
+  if (!(https && cookies && storage && checkAt)) fail('meaning.not_in_recipe')
+}
+
+/**
+ * The relay host's check of an opened jar against the recipe it holds for
+ * the jar's site: same site and version, and every item one the recipe
+ * names (meaning.not_in_recipe).
+ */
+export function checkJarContents(jar, recipe) {
+  const same = (a, b, keys) => keys.every((k) => a[k] === b[k])
+  const named = (items, specs, keys) => items.every((i) => specs.some((s) => same(i, s, keys)))
+  const ok =
+    jar.site === recipe.site &&
+    jar.recipe_version === recipe.version &&
+    named(jar.cookies, recipe.cookies, ['name', 'domain', 'host_only', 'path', 'partition_key']) &&
+    named(jar.local_storage, recipe.local_storage, ['origin', 'key']) &&
+    named(jar.indexed_db, recipe.indexed_db, ['origin', 'database', 'store', 'key']) &&
+    named(jar.opfs, recipe.opfs, ['origin', 'path'])
+  if (!ok) fail('meaning.not_in_recipe')
 }

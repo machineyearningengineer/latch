@@ -19,6 +19,8 @@ import type {
   SyncOutcome,
   SyncReply,
   Member,
+  SiteRecipe,
+  JarContents,
 } from './types.js'
 
 export const GENERATION: 'seam/v1'
@@ -49,6 +51,8 @@ export type Message =
   | 'SyncFrame'
   | 'SyncReply'
   | 'Member'
+  | 'SiteRecipe'
+  | 'JarContents'
 
 export class SeamError extends Error {
   readonly tag: ErrorTag
@@ -222,3 +226,5 @@ export function checkSyncReply(
   open: { key_id: string; seqs: number[]; nonces: string[]; state_seq: number },
 ): void
 export function checkMember(member: Member, requested: string[]): void
+export function checkRecipe(recipe: SiteRecipe): void
+export function checkJarContents(jar: JarContents, recipe: SiteRecipe): void

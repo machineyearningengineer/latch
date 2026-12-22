@@ -217,6 +217,28 @@ transcript.
   a site without a recipe never syncs; it uses live sign-in. Unknown storage
   is rejected. Recipes are versioned; a jar records the recipe version it
   was exported under, and the host refuses a version it does not have.
+- **Recipe schema.** A recipe is a `SiteRecipe` (`seam/v1`): the site, its
+  version, its https origins (at most 8), the cookies by name, domain,
+  host-only flag, path and partition key (a CHIPS cookie's top-level site),
+  localStorage keys, IndexedDB records (database, store, key) and OPFS
+  files by origin, and a logged-in check: fetch a URL at one of the
+  origins, logged in on a listed status and no redirect to the signed-out
+  path. The schema refuses any other kind of storage. `check_recipe` /
+  `checkRecipe` then refuses an http origin, a partition key that is not
+  one of the origins, storage at another origin, a host-only cookie whose
+  domain is not an origin's host or another cookie whose domain is neither
+  that host nor a parent domain of it, and a check URL elsewhere
+  (`meaning.not_in_recipe`). A recipe names no DBSC cookie, passkey or
+  rotating OAuth refresh token; review of each checked-in recipe keeps it
+  so, since the schema cannot tell those apart.
+- **Jar contents.** A sealed jar's plaintext is a `JarContents`: the site,
+  the recipe version and the values of the items the recipe names, with
+  each cookie's attributes. The host opens it, then refuses it whole unless
+  its site and version are the recipe's and every item matches one the
+  recipe names (`check_jar_contents` / `checkJarContents`,
+  `meaning.not_in_recipe`). A jar may hold fewer items than its recipe.
+- `fixtures/{accept,reject}/{recipe,jar}-*` pin good and bad recipes and
+  jars, with synthetic values.
 - Import accepts a jar only for its recipe's origins. Latch decides who may
   use jars and can revoke; it never receives the values.
 - If the host's browser already has a valid session for the site, an
@@ -277,8 +299,8 @@ what they mean (Formal models).
   device that sealed it; `seq` and `replace` are bound by the frame's
   signature, not the seal. The host opens it only when it decides
   `import`; if it does not open, the host replies `error` with
-  `auth.bad_signature` and imports nothing. The plaintext's shape comes
-  with the site recipe schema.
+  `auth.bad_signature` and imports nothing. The plaintext is a
+  `JarContents`, checked against the recipe (above) before import.
 - Membership: after a device key pairs, the host sends the provider
   `member_request` (`HostToProvider`) with the key and the device's label,
   again after every `welcome` until the provider grants or revokes it. The
