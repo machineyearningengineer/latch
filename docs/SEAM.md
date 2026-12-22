@@ -711,15 +711,27 @@ decides:
   the provider's member grant for that key; removal is a `device` revoke in
   the revocation log and is permanent for that key, so a late grant never
   undoes it; device key rotation is removal plus a new pairing. The
-  membership epoch is the revocation log position the host has applied;
-- the host takes a sync frame only while it could admit an agent operation
-  (provider channel up, revocation log synced, a fresh heartbeat), so a
-  removed device's jar gets in at most the heartbeat timeout after the
-  removal (P1's bound);
-- every frame carries a per-key sequence number; the host records it for
-  every frame whose key it accepts, whatever the outcome, and refuses one
-  not above the last; an extension signs each send afresh and requeues a
-  frame refused as busy or unavailable;
+  revocation log position the host has applied is the membership's removal
+  fence; grants only add, and revocation sync fetches them too, so a lost
+  grant only delays admission;
+- the host takes a jar, select or delete only while it could admit an agent
+  operation (provider channel up, revocation log synced, a fresh
+  heartbeat), so a removed device's jar gets in at most the heartbeat
+  timeout after the removal (P1's bound). Until then a stolen device is a
+  member, and its consent to replace a session counts like any member's;
+  the provider channel's welcome and heartbeats raise the head as in P6;
+- every frame carries a per-key sequence number; the host keeps the highest
+  it has seen from each key and refuses a jar or select not above it. An
+  extension signs each send afresh and never resends a refused jar or
+  select: it exports its current session again, or the person selects
+  again. It queues a delete refused as busy or unavailable again while it
+  still knows that epoch;
+- every frame carries the device's logout count, and the host stores it
+  with a jar. A logout applies by that count, whatever its sequence number,
+  its arrival order or the switch: the host deletes the stored jar, the
+  browser session, the previous copies and an import in progress that came
+  from that device with a lower count, and leaves another device's session
+  or a live sign-in. The extension drops queued jars at logout;
 - a jar names its sealing key generation, site epoch, recipe version and
   export time; the host refuses a retired sealing key (destroyed at
   rotation, with no grace period: the extension re-exports), another site
@@ -729,18 +741,17 @@ decides:
   site epoch moves on, the stored jar and a browser session that came from
   sync are deleted (a live sign-in stays), and the site stays closed until a
   member re-selects it under the new epoch; an extension that sees a new
-  epoch drops its queued jars and its selection;
-- a logout in a device's browser is sent to the host, which deletes the
-  stored jar and the browser session if they came from that device and
-  leaves another device's or a live sign-in; sequence numbers order it
-  after every jar that device sent before it, and the extension drops its
-  queued jars;
+  epoch drops its queued jars and its selection. A delete applies by the
+  epoch it names, whatever its sequence number;
 - an import never replaces a valid session unless the person asked; one
   import at a time per site, checked by the recipe's logged-in check and
-  then committed or rolled back to the previous jar and session; a restart
-  mid-import rolls back;
-- `sync = off` refuses every jar, select and delete; logouts still apply,
-  because they only remove.
+  then committed or rolled back to the previous jar and session, after which
+  the previous copies are deleted; a restart, turning sync off or the lock
+  mid-import rolls back at once;
+- `sync = off` refuses every jar and select; logouts and deletes still
+  apply, because they only remove;
+- the host's sync state reply carries a state counter, and an extension
+  ignores a reply older than the last it applied.
 
 Each model states its bounds. Bounded checks do
 not prove arbitrary sizes or that the code refines the spec; the plans say

@@ -27,33 +27,44 @@
  * Abstractions:
  *   - One site, with a checked-in recipe. A jar's `recipe` field is false
  *     when the extension used a recipe version the host does not have (or a
- *     site with none); the host must refuse it.
+ *     site with none); the host must refuse it. With several sites the
+ *     per-key sequence number is shared, so one site's frame can make
+ *     another's older in-flight jar or select a replay: that costs only
+ *     progress, because logouts and deletes do not depend on it.
  *   - A session is a token. A jar carries the token of the device browser's
  *     session; the host's browser holds a token; the site accepts the tokens
  *     in `valid`. A copy shares its token, so the site invalidating it
  *     (logout, rotation) invalidates every copy.
  *   - The revocation log sync of C5 is one atomic `pull`; P6 checks the
- *     paging protocol. A heartbeat names the log's head when issued and
- *     counts from its issue time, as in P6. Membership changes ride that
- *     log: a member grant admits a key, and a `device` revoke removes it for
- *     good. The membership epoch is the log position the host has applied.
+ *     paging protocol. `pull` also fetches the member grants, so a lost
+ *     grant frame only delays admission. A heartbeat names the log's head
+ *     when issued and counts from its issue time; the channel's welcome
+ *     names the head when it connects; both as in P6. A member grant admits
+ *     a key and a `device` revoke in the log removes it for good, so the log
+ *     position the host has applied is the membership's removal fence.
  *   - Time is one counter (`now`) for every process. QMAX stands for the 24
  *     hour offline queue limit and TIMEOUT for C5's 15 seconds of silence.
  *   - Extension-to-host transport is a lossy, reordering set of signed
- *     frames, which an attacker may replay (`replay`). A contact (the
- *     extension reading the host's sync state) is atomic.
+ *     frames, which an attacker may replay (`replay`). The host's reply to a
+ *     frame arrives with its decision, or is lost; a lost reply means no
+ *     retry. A contact (the extension reading the host's signed sync state)
+ *     is atomic: the reply carries a state counter and an extension ignores
+ *     one older than the last it applied (F1's obligation).
  *   - A device whose key the provider revoked is treated as stolen: it keeps
- *     its key and may send a jar with any fields (`rogueJar`).
+ *     its key and may send a jar with any fields (`rogueJar`), including the
+ *     person's consent to replace a session. Until the host hears of the
+ *     removal it is a member like any other, so its consent counts within
+ *     P1's bound (removalBound), and never after.
  *   - Member devices are honest: they follow the extension rules below.
  *     Every host-side rule holds whatever an extension does; the rules
  *     marked "extension" are F1's obligations, checked by the device
  *     invariants.
  *
  * Ghost fields (never compared with an implementation): a jar's `dels` (how
- * many deletions the host had made when it was exported) and `lo` (how many
- * logouts its device had made), a session slot's `del` and `lo` copied from
- * its jar, `imports`, `taken`, `loSeen`, `selDel`, `jarOk`, and the
- * flags `loadedOff` and `clobbered`.
+ * many deletions the host had made when it was exported), a session slot's
+ * `del` copied from its jar, `seen`, `imports`, `taken`, `reordered`,
+ * `loSeen`, `delHeard`, `selDel`, `jarOk`, `prevOk`, and the flags
+ * `loadedOff`, `clobbered`, `rolledBack`, `kept` and `loCleared`.
  *
  * Decisions this model makes where the prose was silent (SEAM.md records
  * them):
@@ -64,13 +75,21 @@
  *     the provider's member grant for that key. Removal is a `device` revoke
  *     in the revocation log and is permanent for that key; a late grant
  *     never undoes it. Re-pairing makes a new key.
- *   - The host accepts a sync message only while it could admit an agent
- *     operation: provider channel up, revocation log synced, heartbeat
+ *   - The host accepts a jar, select or delete only while it could admit an
+ *     agent operation: provider channel up, revocation log synced, heartbeat
  *     fresh. So a removed device's jar is accepted at most TIMEOUT after the
  *     removal, however the channel behaves (P1's bound).
- *   - Every message carries a per-key sequence number. The host records it
- *     for every message that passes the key check, whatever the outcome, and
- *     refuses one not above the last; an extension signs each send afresh.
+ *   - Every frame carries a per-key sequence number. The host keeps the
+ *     highest it has seen from each key and refuses a jar or select not
+ *     above it; an extension signs each send afresh.
+ *   - Every frame carries the device's logout count, and the host stores it
+ *     with a jar. A logout applies by that count, whatever its sequence
+ *     number, its arrival order or the switch: it deletes the stored jar,
+ *     the browser session and an import in progress that came from that
+ *     device with a lower count, and leaves a session from another device or
+ *     a live sign-in. Extension: queued jars are dropped at logout.
+ *   - A delete names the site epoch it was made under and applies by it,
+ *     whatever its sequence number and the switch.
  *   - A jar names the host sealing key generation, the site epoch and the
  *     recipe version it was made under, and its export time. The host
  *     refuses a retired sealing key (it destroyed it at rotation), another
@@ -80,18 +99,19 @@
  *     session that came from sync, and refuses the site until a member
  *     re-selects it under the new epoch. An extension that sees a new epoch
  *     at contact drops its queued jars and its selection.
- *   - Logout on a device is sent to the host. The host deletes the stored
- *     jar and the browser session if they came from that device, and leaves
- *     a session from another device or a live sign-in. Per-key sequence
- *     numbers order a logout after every jar the device sent before it; the
- *     extension drops queued jars when the person logs out.
+ *   - Extension: a refused jar or select is not resent: the extension
+ *     exports afresh, or the person selects again. A delete refused as busy
+ *     or unavailable is queued again while the extension still knows that
+ *     epoch. The extension decides from its own state and the reply.
  *   - An import never replaces a valid browser session unless the jar says
  *     the person asked (`replace`). One import at a time per site; it is
  *     checked with the recipe's logged-in check, then committed or rolled
- *     back to the previous jar and session; a restart mid-import rolls back.
- *   - `sync = off` refuses every jar, select and delete; logouts still apply
- *     because they only remove. The strict lock forces off and nothing in
- *     the model turns it back on.
+ *     back to the previous jar and session. Either way the previous copies
+ *     are deleted. A restart, turning sync off or the lock mid-import rolls
+ *     back at once.
+ *   - `sync = off` refuses every jar and select; logouts and deletes still
+ *     apply, because they only remove. The strict lock forces off and
+ *     nothing in the model turns it back on.
  *
  * Checks (spec/p5/README.md): `quint test` runs every scenario below,
  * `quint run --invariant SAFETY` checks random traces, each observation must
@@ -120,10 +140,11 @@ module p5 {
   pure val KIDS = Set(11, 12, 21, 22)
 
   // A frame from an extension to the relay host: jar, logout, select or
-  // delete. epoch is the site epoch the extension knew. For a jar: hk the
-  // sealing key generation, recipe whether the host has its recipe version,
-  // t its export time, tok the session inside it and replace whether the
-  // person asked to replace a valid session. dels and lo are ghost fields.
+  // delete. epoch is the site epoch the extension knew and lo the device's
+  // logout count. For a jar: hk the sealing key generation, recipe whether
+  // the host has its recipe version, t its export time, tok the session
+  // inside it and replace whether the person asked to replace a valid
+  // session. dels is a ghost field.
   type Msg = {
     kind: str, d: int, gen: int, seq: int, epoch: int, hk: int, recipe: bool,
     t: int, tok: int, replace: bool, dels: int, lo: int,
@@ -133,7 +154,8 @@ module p5 {
   type PMsg = { kind: str, n: int, k: int, t: int }
 
   // A session: in the host's browser, or the stored jar. src is the device
-  // whose jar it came from, LIVE, or 0 for none.
+  // whose jar it came from, LIVE, or 0 for none; lo the logout count its jar
+  // carried. del is a ghost field.
   type Slot = { tok: int, src: int, del: int, lo: int }
   pure val EMPTY: Slot = { tok: 0, src: 0, del: 0, lo: 0 }
 
@@ -173,9 +195,11 @@ module p5 {
     paired: Set[int],
     grants: Set[int],
     revoked: Set[int],
+    // The highest sequence number seen from each key.
     lastSeq: int -> int,
-    // The last revocation entry applied, the highest any provider frame
-    // named, and the newest counted heartbeat's issue time.
+    // The last revocation entry applied, the highest position the welcome or
+    // any provider frame named, and the newest counted heartbeat's issue
+    // time.
     known: int,
     head: int,
     lastHb: int,
@@ -190,7 +214,11 @@ module p5 {
     revokedAt: int -> int,
   }
 
-  type Imp = { k: int, at: int, t: int, hk: int, hostHk: int, recipe: bool, head: int }
+  // An import: its key, time, export time, sealing key generations (jar and
+  // host), whether the host had the recipe, whether the host was behind a
+  // log position it had heard of, and whether the provider had revoked the
+  // key.
+  type Imp = { k: int, at: int, t: int, hk: int, hostHk: int, recipe: bool, behind: bool, revoked: bool }
 
   type State = {
     dev: int -> Device,
@@ -203,9 +231,14 @@ module p5 {
     toHostP: Set[PMsg],
     // Every frame an extension sent, for replay.
     wire: Set[Msg],
-    // Ghosts.
+    // Ghosts. The highest revocation log position the host has been told
+    // of; deletions made; the highest logout count received from each
+    // device; one past the newest epoch a member's delete was decided in;
+    // the deletions made when the open selection was.
+    seen: int,
     dels: int,
     loSeen: int -> int,
+    delHeard: int,
     selDel: int,
     jarOk: bool,
     prevOk: bool,
@@ -218,6 +251,7 @@ module p5 {
     clobbered: bool,
     rolledBack: bool,
     kept: bool,
+    loCleared: bool,
     faults: int,
     budget: int,
   }
@@ -263,8 +297,10 @@ module p5 {
     toHost: Set(),
     toHostP: Set(),
     wire: Set(),
+    seen: 0,
     dels: 0,
     loSeen: DEVICES.mapBy(_ => 0),
+    delHeard: 0,
     selDel: 0,
     jarOk: true,
     prevOk: true,
@@ -275,6 +311,7 @@ module p5 {
     clobbered: false,
     rolledBack: false,
     kept: false,
+    loCleared: false,
     faults: 0,
     budget: MAX_FAULTS,
   }
@@ -292,7 +329,7 @@ module p5 {
   val current = h.up and synced and fresh
   val canFault = s.faults < s.budget
   def isValid(tok: int): bool = tok != 0 and s.valid.contains(tok)
-  def member(k: int): bool = h.grants.contains(k) and not(h.revoked.contains(k))
+  def member(k: int): bool = h.paired.contains(k) and h.grants.contains(k) and not(h.revoked.contains(k))
   def setDev(d: int, dv: Device): int -> Device = s.dev.set(d, dv)
 
   action init = all { s' = INIT, act' = mk("init", 0, "") }
@@ -358,7 +395,7 @@ module p5 {
   // Extension: the person selects the site for sync on this device.
   action selectSite(d: int): bool =
     val dv = s.dev.get(d)
-    val m = { ...NOMSG, kind: "select", d: d, gen: dv.gen, epoch: dv.epoch, dels: s.dels }
+    val m = { ...NOMSG, kind: "select", d: d, gen: dv.gen, epoch: dv.epoch, dels: s.dels, lo: dv.logouts }
     all {
       dv.paired, dv.contacted, dv.syncOn, not(dv.selected),
       s' = { ...s, dev: setDev(d, { ...dv, selected: true, queue: dv.queue.union(Set(m)) }) },
@@ -368,9 +405,10 @@ module p5 {
   // Extension: the person deletes the site from sync.
   action deleteFrom(d: int): bool =
     val dv = s.dev.get(d)
-    val m = { ...NOMSG, kind: "delete", d: d, gen: dv.gen, epoch: dv.epoch, dels: s.dels }
+    val m = { ...NOMSG, kind: "delete", d: d, gen: dv.gen, epoch: dv.epoch, dels: s.dels, lo: dv.logouts }
     all {
       dv.paired, dv.contacted, dv.syncOn, dv.selected,
+      s.dels < MAX_DEL,
       canFault,
       s' = faulted({ ...s, dev: setDev(d, { ...dv, selected: false,
         queue: dv.queue.filter(q => q.kind != "jar").union(Set(m)) }) }),
@@ -435,13 +473,14 @@ module p5 {
 
   // The relay host.
 
-  // Roll an unfinished import back to the previous jar and session. A
-  // previous session the site has since ended is not restored: the person
-  // signs in live.
+  // Roll an unfinished import back to the previous jar and session, and
+  // delete the copies. A previous session the site has since ended is not
+  // restored: the person signs in live.
   def rollback(st: State): State =
     { ...st,
       host: { ...st.host, checking: false, jar: st.host.prevJar,
-        brw: if (isValid(st.host.prevBrw.tok)) st.host.prevBrw else EMPTY },
+        brw: if (isValid(st.host.prevBrw.tok)) st.host.prevBrw else EMPTY,
+        prevJar: EMPTY, prevBrw: EMPTY },
       jarOk: st.prevOk,
       rolledBack: true }
 
@@ -451,17 +490,34 @@ module p5 {
         brw: if (DEVICES.contains(st.host.brw.src)) EMPTY else st.host.brw },
       dels: st.dels + 1 }
 
+  // A session from device d made before its logout number lo.
+  pure def loggedOut(x: Slot, d: int, lo: int): bool = x.src == d and x.lo < lo
+  pure def clean(x: Slot, d: int, lo: int): Slot = if (loggedOut(x, d, lo)) EMPTY else x
+
+  // Apply device d's logout number lo: delete its sessions from before it
+  // in the stored jar, the browser and the previous copies. An import being
+  // checked that was one of them then fails its check and rolls back to
+  // what is left.
+  def logout(st: State, d: int, lo: int): State =
+    val hh = st.host
+    val pj = clean(hh.prevJar, d, lo)
+    { ...st,
+      host: { ...hh, jar: clean(hh.jar, d, lo), brw: clean(hh.brw, d, lo), prevJar: pj,
+        prevBrw: clean(hh.prevBrw, d, lo) },
+      prevOk: if (pj == hh.prevJar) st.prevOk else true,
+      loCleared: st.loCleared or loggedOut(hh.brw, d, lo) or loggedOut(hh.jar, d, lo) }
+
   // Decide a frame from an extension. The order is the wire's precedence.
   action receive(m: Msg): bool =
     val k = kid(m.d, m.gen)
     val fresh2 = m.seq > h.lastSeq.get(k)
     val outcome =
       if (not(member(k))) "unknown_key"
-      else if (not(fresh2)) "replay"
-      else if (m.kind != "logout" and not(h.syncOn)) "sync_off"
+      else if (m.kind == "logout") "logout"
+      else if (m.kind != "delete" and not(fresh2)) "replay"
+      else if (m.kind != "delete" and not(h.syncOn)) "sync_off"
       else if (not(current)) "unavailable"
       else if (h.checking and m.kind != "select") "busy"
-      else if (m.kind == "logout") "logout"
       else if (m.kind == "jar" and m.hk != h.hk) "stale_host_key"
       else if (m.kind == "jar" and not(m.recipe)) "unknown_recipe"
       else if (m.epoch != h.epoch) "stale_epoch"
@@ -471,20 +527,26 @@ module p5 {
       else if (s.now - m.t > QMAX) "expired"
       else if (isValid(h.brw.tok) and not(m.replace)) "kept"
       else "import"
-    val authed = member(k) and fresh2
-    // Extension: a frame refused for a reason that passes (busy, unavailable)
-    // goes back in the queue, unsigned, to be signed afresh; a newer queued
-    // jar wins. The stolen device's frames are the attacker's (rogueJar).
+    val authed = member(k)
+    // Extension: a delete refused for a reason that passes goes back in the
+    // queue, unsigned, while the extension still knows that epoch.
     val dv = s.dev.get(m.d)
-    val retry = Set("busy", "unavailable").contains(outcome) and dv.gen == m.gen
-      and s.provider.revokedSeq.get(k) == NONE
-      and (m.kind != "jar" or dv.queue.forall(q => q.kind != "jar"))
+    val retry = m.kind == "delete" and Set("busy", "unavailable").contains(outcome)
+      and dv.paired and dv.gen == m.gen and dv.epoch == m.epoch
+    // Ghosts: what took effect in sequence order, the logouts and deletes
+    // the host was given, and whether it was behind a log position it had
+    // been told of.
+    val ordered = outcome == "import" or outcome == "select"
+    val behind = s.provider.log.keys().exists(n => n <= s.seen and not(h.revoked.contains(s.provider.log.get(n))))
     val st0 = { ...s,
       toHost: s.toHost.exclude(Set(m)),
       dev: if (retry) setDev(m.d, { ...dv, queue: dv.queue.union(Set({ ...m, seq: 0 })) }) else s.dev,
-      host: { ...h, lastSeq: if (authed) h.lastSeq.set(k, m.seq) else h.lastSeq },
-      taken: if (authed) s.taken.set(k, max(s.taken.get(k), m.seq)) else s.taken,
-      reordered: s.reordered or (authed and m.seq <= s.taken.get(k)),
+      host: { ...h, lastSeq: if (authed) h.lastSeq.set(k, max(h.lastSeq.get(k), m.seq)) else h.lastSeq },
+      taken: if (ordered) s.taken.set(k, max(s.taken.get(k), m.seq)) else s.taken,
+      reordered: s.reordered or (ordered and m.seq <= s.taken.get(k)),
+      loSeen: if (authed and m.kind == "logout") s.loSeen.set(m.d, max(s.loSeen.get(m.d), m.lo)) else s.loSeen,
+      delHeard: if (authed and m.kind == "delete" and not(Set("busy", "unavailable").contains(outcome)))
+        max(s.delHeard, m.epoch + 1) else s.delHeard,
       kept: s.kept or outcome == "kept" }
     val h0 = st0.host
     val slot = { tok: m.tok, src: m.d, del: m.dels, lo: m.lo }
@@ -494,14 +556,10 @@ module p5 {
         prevOk: st0.jarOk,
         jarOk: false,
         imports: st0.imports.union(Set({ k: k, at: s.now, t: m.t, hk: m.hk, hostHk: h.hk,
-          recipe: m.recipe, head: h.head })),
+          recipe: m.recipe, behind: behind, revoked: s.provider.revokedSeq.get(k) != NONE })),
         loadedOff: st0.loadedOff or not(h.syncOn),
         clobbered: st0.clobbered or (isValid(h.brw.tok) and not(m.replace)) }
-      else if (outcome == "logout") { ...st0,
-        host: { ...h0,
-          jar: if (h0.jar.src == m.d) EMPTY else h0.jar,
-          brw: if (h0.brw.src == m.d) EMPTY else h0.brw },
-        loSeen: st0.loSeen.set(m.d, max(st0.loSeen.get(m.d), m.lo)) }
+      else if (outcome == "logout") logout(st0, m.d, m.lo)
       else if (outcome == "select") { ...st0, host: { ...h0, selected: true }, selDel: m.dels }
       else if (outcome == "delete") tombstone(st0)
       else st0
@@ -512,11 +570,16 @@ module p5 {
     }
 
   // The recipe's logged-in check after an import: commit, or roll back.
-  action check: bool = all {
-    h.checking,
-    s' = if (isValid(h.brw.tok)) { ...s, host: { ...h, checking: false }, jarOk: true } else rollback(s),
-    act' = mk("check", 0, if (isValid(h.brw.tok)) "commit" else "rollback"),
-  }
+  // Either way the previous copies are deleted.
+  action check: bool =
+    val ok = isValid(h.brw.tok)
+    all {
+      h.checking,
+      s' = if (ok) { ...s, host: { ...h, checking: false, prevJar: EMPTY, prevBrw: EMPTY },
+          jarOk: isValid(h.brw.tok), loadedOff: s.loadedOff or not(h.syncOn) }
+        else rollback(s),
+      act' = mk("check", 0, if (ok) "commit" else "rollback"),
+    }
 
   // Load the stored jar when the browser has lost the session (C4: a missing
   // login loads a synced jar first). Only while sync is on, and only a jar
@@ -529,6 +592,15 @@ module p5 {
     isValid(h.jar.tok),
     s' = { ...s, host: { ...h, brw: h.jar }, loadedOff: s.loadedOff or not(h.syncOn) },
     act' = mk("restore", 0, ""),
+  }
+
+  // The host's browser loses the session without the site ending it: its
+  // profile is reset, or it drops the cookies.
+  action loseSession: bool = all {
+    not(h.checking),
+    h.brw != EMPTY,
+    s' = { ...s, host: { ...h, brw: EMPTY } },
+    act' = mk("loseSession", 0, ""),
   }
 
   // The person signs in on the host through the viewer.
@@ -572,19 +644,24 @@ module p5 {
   }
 
   // The person turns sync on or off. Nothing turns it on under the lock.
-  action setSync(on: bool): bool = all {
-    on implies not(h.locked),
-    canFault,
-      s' = faulted({ ...s, host: { ...h, syncOn: on } }),
-    act' = mk("setSync", 0, if (on) "on" else "off"),
-  }
+  // Turning it off mid-import rolls the import back.
+  action setSync(on: bool): bool =
+    val st = if (not(on) and h.checking) rollback(s) else s
+    all {
+      on implies not(h.locked),
+      canFault,
+      s' = faulted({ ...st, host: { ...st.host, syncOn: on } }),
+      act' = mk("setSync", 0, if (on) "on" else "off"),
+    }
 
   // A strict install locks sync off.
-  action lock: bool = all {
-    canFault,
-      s' = faulted({ ...s, host: { ...h, locked: true, syncOn: false } }),
-    act' = mk("lock", 0, ""),
-  }
+  action lock: bool =
+    val undone = if (h.checking) rollback(s) else s
+    all {
+      canFault,
+      s' = faulted({ ...undone, host: { ...undone.host, locked: true, syncOn: false } }),
+      act' = mk("lock", 0, ""),
+    }
 
   // A new sealing key; the old private key is destroyed.
   action rotateHostKey: bool = all {
@@ -594,31 +671,34 @@ module p5 {
     act' = mk("rotateHostKey", 0, ""),
   }
 
-  // Provider frames.
+  // Provider frames. Revokes and heartbeats as in P6: a heartbeat naming a
+  // position behind the head is old and ignored; one past what the host has
+  // applied raises the head; otherwise it counts from its issue time.
   action hostProvider(p: PMsg): bool =
     val h1 =
       if (p.kind == "grant") { ...h, grants: if (h.revoked.contains(p.k)) h.grants else h.grants.union(Set(p.k)) }
       else if (p.kind == "revoke")
         (if (p.n == h.known + 1) { ...h, revoked: h.revoked.union(Set(p.k)), known: p.n, head: max(h.head, p.n) }
          else { ...h, head: max(h.head, p.n) })
-      else if (p.n <= h.known) { ...h, head: max(h.head, p.n), lastHb: max(h.lastHb, p.t) }
-      else { ...h, head: max(h.head, p.n) }
+      else if (p.n < h.head) h
+      else if (p.n > h.known) { ...h, head: p.n }
+      else { ...h, lastHb: max(h.lastHb, p.t) }
     all {
       s.toHostP.contains(p),
       h.up,
-      s' = { ...s, host: h1, toHostP: s.toHostP.exclude(Set(p)) },
+      s' = { ...s, host: h1, toHostP: s.toHostP.exclude(Set(p)), seen: max(s.seen, p.n) },
       act' = mkp("hostProvider", p),
     }
 
-  // Revocation sync (C5), as one step.
+  // Revocation sync (C5), as one step; it also fetches the member grants.
   action pull: bool =
     val p = s.provider
+    val revoked = h.revoked.union(p.log.keys().filter(i => i > h.known).map(i => p.log.get(i)))
     all {
       h.up,
-      h.known < p.rev or h.known < h.head,
-      s' = { ...s, host: { ...h,
-        revoked: h.revoked.union(p.log.keys().filter(i => i > h.known).map(i => p.log.get(i))),
-        known: p.rev, head: max(h.head, p.rev) } },
+      h.known < p.rev or h.known < h.head or not(p.granted.subseteq(h.grants)),
+      s' = { ...s, host: { ...h, revoked: revoked, grants: h.grants.union(p.granted),
+        known: p.rev, head: max(h.head, p.rev) }, seen: max(s.seen, p.rev) },
       act' = mk("pull", 0, ""),
     }
 
@@ -684,9 +764,11 @@ module p5 {
     act' = mk("goOnline", d, ""),
   }
 
+  // The provider channel's handshake: its welcome names the provider's
+  // newest revocation log position (C5), as in P6.
   action connect: bool = all {
     not(h.up),
-    s' = { ...s, host: { ...h, up: true } },
+    s' = { ...s, host: { ...h, up: true, head: max(h.head, s.provider.rev) }, seen: max(s.seen, s.provider.rev) },
     act' = mk("connect", 0, ""),
   }
 
@@ -759,7 +841,7 @@ module p5 {
     nondet k = KIDS.oneOf()
     any {
       deviceLogout(d, yes), deviceRotate(d), selectSite(d), pair(d), grant(k), goOnline(d), connect,
-      restore, liveSignIn, hostRotate, hostSignOut, tick,
+      restore, loseSession, liveSignIn, hostRotate, hostSignOut, tick,
       all { s.dev.get(d).queue != Set(), nondet m = s.dev.get(d).queue.oneOf() dropOld(d, m) },
     }
   }
@@ -804,13 +886,13 @@ module p5 {
   // after the removal, however the channel behaves (P1's bound) ...
   val removalBound = s.imports.forall(i =>
     s.provider.revokedAt.get(i.k) == NONE or i.at - s.provider.revokedAt.get(i.k) <= TIMEOUT)
-  // ... and never once any provider frame the host accepted has named a log
-  // position at or past the removal.
-  val removalHeard = s.imports.forall(i =>
-    s.provider.revokedSeq.get(i.k) == NONE or s.provider.revokedSeq.get(i.k) > i.head)
+  // ... and nothing is imported while the host has been told of a log
+  // position (by the welcome or any provider frame) whose removal it has not
+  // applied, whichever key that removal names.
+  val removalHeard = s.imports.forall(i => not(i.behind))
 
-  // Replay: each signed frame takes effect once, and a key's frames in the
-  // order it sent them.
+  // Replay: each signed jar or select takes effect once, and a key's in the
+  // order it sent them. (Logouts and deletes apply by count and epoch.)
   val noReplay = not(s.reordered)
 
   // Key rotation: a jar is opened only with the sealing key current at
@@ -825,24 +907,36 @@ module p5 {
   // Deletion tombstones: no session made before a deletion survives it or is
   // imported after it, and only a select made after the last deletion
   // re-opens the site.
+  // A member's delete, once decided, has moved the site past its epoch,
+  // however it was ordered against the device's other frames.
   def afterDeletions(x: Slot): bool = DEVICES.contains(x.src) implies x.del == s.dels
-  val noDeletedSession = afterDeletions(h.jar) and afterDeletions(h.brw)
+  val noDeletedSession = and {
+    afterDeletions(h.jar), afterDeletions(h.brw), afterDeletions(h.prevJar), afterDeletions(h.prevBrw),
+  }
   val deletionHolds = h.selected implies s.selDel == s.dels
+  val deleteHeard = h.epoch >= s.delHeard
 
   // Logout propagation: once the host has the device's logout, it holds no
-  // session from that device made before it.
+  // session from that device made before it, in any copy, however the
+  // logout was ordered against the device's other frames.
   def afterLogouts(x: Slot): bool = DEVICES.contains(x.src) implies x.lo >= s.loSeen.get(x.src)
-  val noLoggedOutSession = afterLogouts(h.jar) and afterLogouts(h.brw)
+  val noLoggedOutSession = and {
+    afterLogouts(h.jar), afterLogouts(h.brw), afterLogouts(h.prevJar), afterLogouts(h.prevBrw),
+  }
 
   // Concurrent session rotation and atomic replace: an import never replaces
-  // a valid session unless the person asked, and outside an import the
-  // stored jar is one that passed the logged-in check (or none).
+  // a valid session unless a member's frame says the person asked (a stolen
+  // device is a member until the host hears of its removal: removalBound),
+  // outside an import the stored jar is one that passed the logged-in check
+  // when it was committed (or none), and no previous copy outlives its
+  // import.
   val validKept = not(s.clobbered)
   val storedChecked = not(h.checking) implies s.jarOk
+  val backupsCleared = not(h.checking) implies (h.prevJar == EMPTY and h.prevBrw == EMPTY)
 
-  // The strict switch: nothing is imported or restored while sync is off,
-  // and the lock keeps it off.
-  val offNoLoad = not(s.loadedOff)
+  // The strict switch: nothing is imported, committed or restored while sync
+  // is off, no import is in progress then, and the lock keeps it off.
+  val offNoLoad = not(s.loadedOff) and (not(h.syncOn) implies not(h.checking))
   val lockHolds = h.locked implies not(h.syncOn)
 
   // Offline devices (extension rules): a device that learned sync is off
@@ -856,8 +950,8 @@ module p5 {
 
   val SAFETY = and {
     grantedOnly, removalBound, removalHeard, noReplay, currentKey, importFresh,
-    recipeOnly, noDeletedSession, deletionHolds, noLoggedOutSession, validKept, storedChecked,
-    offNoLoad, lockHolds, offQueueEmpty, removedWiped,
+    recipeOnly, noDeletedSession, deletionHolds, deleteHeard, noLoggedOutSession, validKept,
+    storedChecked, backupsCleared, offNoLoad, lockHolds, offQueueEmpty, removedWiped,
   }
 
   // Observations. Each is a state SAFETY constrains; CI fails unless some
@@ -865,14 +959,13 @@ module p5 {
   val imported = s.imports != Set() and not(h.checking) and DEVICES.contains(h.jar.src)
   val rolledBack = s.rolledBack
   val keptValid = s.kept
-  val importAfterRemoval = s.imports.exists(i =>
-    s.provider.revokedAt.get(i.k) != NONE and i.at >= s.provider.revokedAt.get(i.k))
+  val importAfterRemoval = s.imports.exists(i => i.revoked)
   // A re-paired key (device key rotation) admitted while the old one is
   // revoked. An import from it is deeper than random runs reach; repairTest
   // covers that.
   val secondKey = DEVICES.exists(d => member(kid(d, 2)) and h.revoked.contains(kid(d, 1)))
   val reselected = s.dels > 0 and h.selected
-  val logoutCleared = DEVICES.exists(d => s.loSeen.get(d) > 0) and s.imports != Set() and h.brw.src == 0
+  val logoutCleared = s.loCleared
   val rotatedImport = s.imports.exists(i => i.hk == 2)
 
   pure def jarOf(d: int, gen: int, seq: int, epoch: int, hk: int, t: int, tok: int, replace: bool, dels: int, lo: int): Msg =
@@ -895,7 +988,7 @@ module p5 {
     host: { ...INIT.host,
       jar: { tok: 1, src: 1, del: 0, lo: 0 }, brw: { tok: 1, src: 1, del: 0, lo: 0 },
       lastSeq: INIT.host.lastSeq.set(11, 1) },
-    imports: Set({ k: 11, at: 0, t: 0, hk: 1, hostHk: 1, recipe: true, head: 0 }),
+    imports: Set({ k: 11, at: 0, t: 0, hk: 1, hostHk: 1, recipe: true, behind: false, revoked: false }),
     taken: INIT.taken.set(11, 1),
     wire: Set({ ...NOMSG, kind: "jar", d: 1, gen: 1, seq: 1, hk: 1, recipe: true, tok: 1 }) }
 
@@ -927,7 +1020,7 @@ module p5 {
       jar: { tok: 2, src: 1, del: 0, lo: 0 }, brw: { tok: 2, src: 1, del: 0, lo: 0 },
       lastSeq: SYNCED.host.lastSeq.set(11, 2) },
     jarOk: false,
-    imports: SYNCED.imports.union(Set({ k: 11, at: 0, t: 0, hk: 1, hostHk: 1, recipe: true, head: 0 })),
+    imports: SYNCED.imports.union(Set({ k: 11, at: 0, t: 0, hk: 1, hostHk: 1, recipe: true, behind: false, revoked: false })),
     taken: SYNCED.taken.set(11, 2),
     wire: SYNCED.wire.union(Set(jarOf(1, 1, 2, 0, 1, 0, 2, true, 0, 0))),
     toHost: Set(jarOf(1, 1, 1, 0, 1, 0, 1, false, 0, 0)) }
@@ -982,7 +1075,9 @@ module p5 {
       .then(exportJar(1, false, true)).then(deliver(1))
       .expect(act.arg == "kept" and h.brw.src == LIVE and SAFETY)
       .then(exportJar(1, true, true)).then(deliver(1)).then(check)
-      .expect(h.brw.src == 1 and h.brw.tok == 2 and SAFETY)
+      .expect(h.brw.src == 1 and h.brw.tok == 2 and h.prevBrw == EMPTY and SAFETY)
+      .then(deleteSite)
+      .expect(h.jar == EMPTY and h.brw == EMPTY and h.prevJar == EMPTY and h.prevBrw == EMPTY and SAFETY)
 
   // The site rotated the host's copy, so the device's older copy is dead: it
   // is kept out because the host's session is valid; forced in with
@@ -1176,7 +1271,7 @@ module p5 {
       .then(exportJar(1, false, true).fail())
 
   run syncOffRestoreTest =
-    begin.then(syncOne).then(all { s' = { ...s, host: { ...h, brw: EMPTY } }, act' = act })
+    begin.then(syncOne).then(loseSession)
       .then(setSync(false))
       .then(restore.fail())
 
@@ -1219,7 +1314,7 @@ module p5 {
 
   // Restore loads the stored jar after the browser lost the session.
   run restoreTest =
-    begin.then(syncOne).then(all { s' = { ...s, host: { ...h, brw: EMPTY } }, act' = act })
+    begin.then(syncOne).then(loseSession)
       .then(restore)
       .expect(h.brw.tok == 1 and SAFETY)
 
@@ -1249,12 +1344,129 @@ module p5 {
     begin.then(login(1)).then(exportJar(1, false, true)).then(deviceLogout(1, false))
       .expect(s.dev.get(1).queue.forall(q => q.kind != "jar") and SAFETY)
 
-  // A frame refused while the host is busy goes back in the queue and is
-  // signed afresh.
-  run retryTest =
-    begin.then(login(1)).then(exportJar(1, false, true)).then(deliver(1))
+  // A logout during an import of that device's session ends it: the
+  // session and both copies go, and the check rolls back to nothing.
+  run logoutEndsImportTest =
+    begin.then(syncOne).then(login(1)).then(exportJar(1, true, true)).then(deliver(1))
+      .expect(h.checking and h.brw.tok == 2 and h.prevBrw.tok == 1)
       .then(deviceLogout(1, false)).then(deliver(1))
-      .expect(act.arg == "busy" and queued(1).kind == "logout")
-      .then(check).then(deliver(1))
-      .expect(act.arg == "logout" and h.brw == EMPTY and h.lastSeq.get(11) == 3 and SAFETY)
+      .expect(act.arg == "logout" and h.brw == EMPTY and h.prevBrw == EMPTY and logoutCleared and SAFETY)
+      .then(check)
+      .expect(act.arg == "rollback" and h.jar == EMPTY and h.brw == EMPTY and SAFETY)
+
+  // A delete refused while the host is behind goes back in the queue and is
+  // signed afresh.
+  run deleteRetryTest =
+    begin.then(syncOne).then(deleteFrom(1)).then(disconnect).then(deliver(1))
+      .expect(act.arg == "unavailable" and queued(1).kind == "delete" and h.lastSeq.get(11) == 2)
+      .then(connect).then(deliver(1))
+      .expect(act.arg == "delete" and h.epoch == 1 and h.jar == EMPTY and h.lastSeq.get(11) == 3 and SAFETY)
+
+  // A jar refused while the host is behind is not resent, so it never comes
+  // back beside a later logout; the old frame replayed is refused.
+  run noJarRetryTest =
+    begin.then(login(1)).then(exportJar(1, false, true)).then(send(1, queued(1)))
+      .then(deviceLogout(1, false)).then(disconnect).then(receive(inflight))
+      .expect(act.arg == "unavailable" and s.dev.get(1).queue.forall(q => q.kind != "jar"))
+      .then(connect).then(deliver(1))
+      .expect(act.arg == "logout")
+      .then(replay(jarOf(1, 1, 1, 0, 1, 0, 1, false, 0, 0))).then(receive(inflight))
+      .expect(act.arg == "replay" and h.jar == EMPTY and SAFETY)
+
+  // ... nor after the extension learned sync is off.
+  run offNoRetryTest =
+    begin.then(login(1)).then(exportJar(1, false, true)).then(send(1, queued(1)))
+      .then(setSync(false)).then(contact(1)).then(setSync(true)).then(disconnect)
+      .then(receive(inflight))
+      .expect(act.arg == "unavailable" and s.dev.get(1).queue == Set() and SAFETY)
+
+  // Of two jars refused in turn, neither comes back: the extension exports
+  // its current session afresh.
+  run freshExportTest =
+    begin.then(login(1)).then(exportJar(1, false, true)).then(send(1, queued(1)))
+      .then(deviceRotate(1)).then(exportJar(1, false, true)).then(send(1, queued(1)))
+      .then(disconnect)
+      .then(receive(s.toHost.filter(q => q.seq == 1).fold(NOMSG, (a, q) => q)))
+      .then(receive(inflight))
+      .expect(act.arg == "unavailable" and s.dev.get(1).queue == Set())
+      .then(connect).then(exportJar(1, false, true)).then(deliver(1))
+      .expect(act.arg == "import" and h.brw.tok == 2 and SAFETY)
+
+  // A logout overtaken by the device's next jar still applies: it goes by
+  // its logout count, not its sequence number.
+  run overtakenLogoutTest =
+    begin.then(syncOne).then(deviceLogout(1, false)).then(send(1, queued(1)))
+      .then(login(1)).then(exportJar(1, false, true)).then(send(1, queued(1)))
+      .then(receive(s.toHost.filter(q => q.kind == "jar").fold(NOMSG, (a, q) => q)))
+      .expect(act.arg == "kept" and h.lastSeq.get(11) == 3)
+      .then(receive(inflight))
+      .expect(act.arg == "logout" and h.jar == EMPTY and h.brw == EMPTY and SAFETY)
+      .then(exportJar(1, false, true)).then(deliver(1))
+      .expect(act.arg == "import" and h.brw.tok == 2 and SAFETY)
+
+  // A delete overtaken by the device's next select still applies: it goes by
+  // its epoch.
+  run overtakenDeleteTest =
+    begin.then(syncOne).then(deleteFrom(1)).then(send(1, queued(1)))
+      .then(selectSite(1)).then(send(1, queued(1)))
+      .then(receive(s.toHost.filter(q => q.kind == "select").fold(NOMSG, (a, q) => q)))
+      .expect(act.arg == "select")
+      .then(receive(inflight))
+      .expect(act.arg == "delete" and h.epoch == 1 and h.jar == EMPTY and not(h.selected) and SAFETY)
+
+  // The welcome on reconnect names a removal made while the channel was
+  // down, so the host is behind until it pulls.
+  run reconnectTest =
+    begin.then(syncOne).then(disconnect).then(removeDevice(1)).then(connect)
+      .expect(h.head == 1 and not(synced))
+      .then(rogueJar(1)).then(receive(inflight))
+      .expect(act.arg == "unavailable" and SAFETY)
+      .then(pull).then(rogueJar(1)).then(receive(s.toHost.filter(q => q.seq == 3).fold(NOMSG, (a, q) => q)))
+      .expect(act.arg == "unknown_key" and SAFETY)
+
+  // A heartbeat that names a position behind the head is old: it does not
+  // count, as in P6.
+  run oldHeartbeatTest =
+    begin.then(syncOne).then(tick).then(heartbeat).then(removeDevice(1))
+      .then(hostProvider({ kind: "revoke", n: 1, k: 11, t: 1 })).then(tick).then(tick)
+      .then(hostProvider({ kind: "heartbeat", n: 0, k: 0, t: 1 }))
+      .expect(h.lastHb == 0 and not(fresh) and SAFETY)
+
+  // Another key's removal the host has heard of but not applied stops every
+  // import, not just that key's.
+  run otherKeyBehindTest =
+    begin.then(syncOne).then(pair(2)).then(grant(21)).then(hostProvider(inflightP))
+      .then(removeDevice(2)).then(dropProvider(inflightP)).then(heartbeat).then(hostProvider(inflightP))
+      .expect(h.head == 1 and h.known == 0)
+      .then(exportJar(1, true, true)).then(deliver(1))
+      .expect(act.arg == "unavailable" and SAFETY)
+
+  // A stolen device's replace counts until the host hears of its removal,
+  // within P1's bound, and never after.
+  run stolenConsentTest =
+    begin.then(liveSignIn).then(removeDevice(1)).then(dropProvider(inflightP))
+      .then(rogueJar(1)).then(receive(inflight))
+      .expect(act.arg == "import" and importAfterRemoval and SAFETY)
+      .then(tick).then(tick).then(tick).then(check)
+      .then(rogueJar(1)).then(receive(inflight))
+      .expect(act.arg == "unavailable" and SAFETY)
+
+  // A lost grant frame only delays admission: pull fetches the grants.
+  run lostGrantTest =
+    begin.then(pair(2)).then(grant(21)).then(dropProvider(inflightP))
+      .expect(not(member(21)))
+      .then(pull)
+      .expect(member(21) and SAFETY)
+
+  // Turning sync off or locking it mid-import rolls back at once.
+  run offDuringImportTest =
+    begin.then(syncOne).then(hostSignOut).then(login(1)).then(exportJar(1, false, true)).then(deliver(1))
+      .expect(h.checking and h.jar.tok == 2)
+      .then(setSync(false))
+      .expect(not(h.checking) and h.jar.tok == 1 and h.brw == EMPTY and SAFETY)
+
+  run lockDuringImportTest =
+    begin.then(syncOne).then(hostSignOut).then(login(1)).then(exportJar(1, false, true)).then(deliver(1))
+      .then(lock)
+      .expect(not(h.checking) and h.jar.tok == 1 and h.brw == EMPTY and SAFETY)
 }
