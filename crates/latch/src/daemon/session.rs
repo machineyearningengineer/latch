@@ -16,9 +16,10 @@ use latch_kernel::{RouteKey, RouteScope};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, mpsc, watch};
 
-use super::ipc::{DataRequest, DataResponse};
+use super::ipc::{DataRequest, DataResponse, restarting};
+use crate::pipe::http_proxy::Share;
 use crate::pipe::mcp::McpRouter;
 use crate::pipe::mcp::session::{SessionGrant, parse_presenter, proof_holds};
 
@@ -28,14 +29,25 @@ const MAX_IN_FLIGHT: usize = 64;
 /// Longest request line a session may send.
 const MAX_LINE: usize = 16 * 1024 * 1024;
 
-/// The daemon's activity lock, which its updater takes whole to replace it, and the share this
-/// connection was admitted with.
+/// What a request holds while it runs and its reply is written, so the daemon is not replaced
+/// under it.
 pub(super) struct Activity {
+    /// The daemon's updater takes it whole to replace the daemon. Asking for it whole makes new
+    /// requests wait.
     pub lock: Arc<tokio::sync::RwLock<()>>,
-    pub opening: tokio::sync::OwnedRwLockReadGuard<()>,
+    /// The share this connection was admitted with.
+    pub opening: Share,
+    /// Taken whole once the daemon stops, so replies already due are written first.
+    pub replies: Arc<tokio::sync::RwLock<()>>,
+    /// The daemon is stopping: a request not yet running is refused.
+    pub stop: watch::Receiver<bool>,
 }
 
-type Guard = Option<tokio::sync::OwnedRwLockReadGuard<()>>;
+/// What a line holds until it is written.
+type Held = (
+    Option<tokio::sync::OwnedRwLockReadGuard<()>>,
+    Option<tokio::sync::OwnedRwLockReadGuard<()>>,
+);
 
 /// How long a session has to answer the daemon's challenge.
 const PROOF_WAIT: Duration = Duration::from_secs(10);
@@ -162,6 +174,8 @@ pub(super) async fn serve<F, Fut>(
     let Activity {
         lock,
         opening: held,
+        replies,
+        stop,
     } = activity;
     let (read, mut write) = reader.into_inner().into_split();
     let mut read = BufReader::new(read);
@@ -177,7 +191,7 @@ pub(super) async fn serve<F, Fut>(
     // holds its own share while it runs and its reply is written.
     drop(held);
 
-    let (tx, mut rx) = mpsc::channel::<(Outgoing, Guard)>(MAX_IN_FLIGHT);
+    let (tx, mut rx) = mpsc::channel::<(Outgoing, Held)>(MAX_IN_FLIGHT);
     // A request that panicked has no reply, and the call may have run: the connection ends,
     // so every request still waiting on it learns its reply is lost.
     let broken = Arc::new(tokio::sync::Notify::new());
@@ -189,7 +203,7 @@ pub(super) async fn serve<F, Fut>(
                     next = rx.recv() => next,
                     () = broken.notified() => None,
                 };
-                let Some((reply, _active)) = next else { break };
+                let Some((reply, _held)) = next else { break };
                 if write_line(&mut write, &reply).await.is_err() {
                     break;
                 }
@@ -209,7 +223,7 @@ pub(super) async fn serve<F, Fut>(
                 let Some(tx) = tx.upgrade() else { break };
                 let working = running.load(std::sync::atomic::Ordering::SeqCst);
                 if working > 0 {
-                    let _ = tx.try_send((Outgoing::Working(Working { working }), None));
+                    let _ = tx.try_send((Outgoing::Working(Working { working }), (None, None)));
                 }
             }
         });
@@ -253,38 +267,38 @@ pub(super) async fn serve<F, Fut>(
                 },
             };
             // A session that has stopped reading its replies is closed, not queued for.
-            if tx.try_send((Outgoing::Reply(refused), None)).is_err() {
+            if tx
+                .try_send((Outgoing::Reply(refused), (None, None)))
+                .is_err()
+            {
                 break;
             }
             continue;
         };
-        // The daemon is being replaced: this request does not run, and the session reconnects.
-        let Ok(active) = Arc::clone(&lock).try_read_owned() else {
-            let refused = SessionReply {
-                id: call.id,
-                response: DataResponse::Error {
-                    code: "daemon_restarting".to_owned(),
-                    message: "the daemon is restarting; the request did not run".to_owned(),
-                },
-            };
-            if let Ok(permit) = tx.reserve().await {
-                permit.send((Outgoing::Reply(refused), None));
-            }
-            break;
-        };
+        let replying = Arc::clone(&replies).try_read_owned().ok();
         let (answer, grant, tx) = (answer.clone(), Arc::clone(&grant), tx.clone());
         let attached = Arc::clone(&attached);
         let running = Running::start(&running);
         let broken = Arc::clone(&broken);
-        let answering = tokio::spawn(answer(call.request, grant));
+        let (lock, mut stop) = (Arc::clone(&lock), stop.clone());
+        let answering = tokio::spawn(async move {
+            // An updater waiting for the running requests holds this one back. If the daemon is
+            // then replaced, it never ran, and the session sends it to the next daemon.
+            let active = tokio::select! {
+                biased;
+                _ = stop.wait_for(|stop| *stop) => return (restarting(), None),
+                active = lock.read_owned() => active,
+            };
+            (answer(call.request, grant).await, Some(active))
+        });
         lock_work(&work).insert(call.id, answering.abort_handle());
         let work = Arc::clone(&work);
         tokio::spawn(async move {
             let _attached = attached;
             let answered = answering.await;
             lock_work(&work).remove(&call.id);
-            let response = match answered {
-                Ok(response) => response,
+            let (response, active) = match answered {
+                Ok(answered) => answered,
                 // Cancelled by the session, which waits for no reply.
                 Err(e) if e.is_cancelled() => return,
                 Err(_) => {
@@ -296,7 +310,7 @@ pub(super) async fn serve<F, Fut>(
                 id: call.id,
                 response,
             };
-            let _ = tx.send((Outgoing::Reply(reply), Some(active))).await;
+            let _ = tx.send((Outgoing::Reply(reply), (active, replying))).await;
             drop(running);
             drop(slot);
         });

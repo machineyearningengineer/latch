@@ -9,6 +9,7 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - `latch hub backup` includes the OIDC issuer and its retired grant names.
 
 ### Changed
+- The daemon switches to a newly installed build while agents keep calling tools. Before, it needed a moment with no request running.
 - An older GCP `oidc_exchange` route (`subject_token_env`) must point at `https://<service>.googleapis.com`, like the `grant` form, and its `token_endpoint` must be omitted, empty, or name `https://sts.googleapis.com/v1/token`; a regional STS endpoint is refused (a loopback test route may still name a local mock).
 - An AWS `oidc_exchange` route needs a `grant` and a `role_arn`; `subject_token_env` is GCP only.
 - `latch oidc retire-grant` also stops credentials already exchanged for the grant.

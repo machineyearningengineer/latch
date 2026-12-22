@@ -5,9 +5,9 @@ mod leases;
 mod oidc;
 
 pub use helpers::ProxyBody;
+pub(crate) use leases::Share;
 pub use leases::{HttpProxyState, MintLeaseRequest, MintedLease};
 
-use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
@@ -23,8 +23,8 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
 use latch_kernel::{
-    AuthorizeError, AuthorizedHop, CanonicalPath, EvalContext, HttpMethod, RequestFrame,
-    RequestTarget, RouteKey, Verdict, authorize_hop,
+    AuthorizeError, AuthorizedHop, CanonicalPath, HttpMethod, RequestFrame, RequestTarget,
+    RouteKey, Verdict, authorize_hop,
 };
 use serde_json::Value;
 use tokio::net::TcpListener;
@@ -37,7 +37,7 @@ use crate::config::UserConfig;
 use crate::custody::http::validate_outbound_url;
 use crate::custody::oauth::now_unix_ms;
 use crate::pipe::http_proxy::helpers::{
-    error_response, extract_sse_usage_incremental, is_allowed_loopback_host,
+    current_eval_context, error_response, extract_sse_usage_incremental, is_allowed_loopback_host,
     load_route_auth_header, parse_capability_route, record_http_audit, wait_revoked,
 };
 use crate::pipe::http_proxy::leases::ActiveLease;
@@ -93,7 +93,7 @@ pub async fn bind_http_proxy(
                                     return Ok::<_, std::convert::Infallible>(error_response(
                                         StatusCode::SERVICE_UNAVAILABLE, "daemon restarting"));
                                 };
-                                let mut response = handle_request(req, st).await;
+                                let mut response = handle_request(req, st, Arc::clone(&active)).await;
                                 response.body_mut().activity = Some(active);
                                 Ok(response)
                             }
@@ -112,7 +112,11 @@ pub async fn bind_http_proxy(
     Ok((local_addr, handle))
 }
 
-async fn handle_request(req: Request<Incoming>, state: Arc<HttpProxyState>) -> Response<ProxyBody> {
+async fn handle_request(
+    req: Request<Incoming>,
+    state: Arc<HttpProxyState>,
+    active: Share,
+) -> Response<ProxyBody> {
     let start = Instant::now();
 
     let Some(host_val) = req.headers().get(HOST).and_then(|v| v.to_str().ok()) else {
@@ -343,6 +347,7 @@ async fn handle_request(req: Request<Incoming>, state: Arc<HttpProxyState>) -> R
         &upstream_path_raw,
         raw_query,
         start,
+        active,
     )
     .await
 }
@@ -357,6 +362,7 @@ async fn dispatch_authorized_http<'frame>(
     upstream_path_raw: &str,
     raw_query: Option<String>,
     start: Instant,
+    active: Share,
 ) -> Response<ProxyBody> {
     let RequestTarget::Http {
         route,
@@ -614,9 +620,8 @@ async fn dispatch_authorized_http<'frame>(
     let is_err = !status.is_success();
 
     // A client can disconnect before the final upstream charge is recorded.
-    let settlement = state.activity.clone().read_owned().await;
     tokio::spawn(async move {
-        let _settlement = settlement;
+        let _active = active;
         let mut usage = TokenUsage::default();
         let mut sse_buf = String::new();
         let mut json_buf = Vec::new();
@@ -784,14 +789,4 @@ async fn reserve_pre_stream_budget(
 
     let resv = state.budgets.reserve_async(scopes, est_micros).await?;
     Ok(Some(resv))
-}
-
-fn current_eval_context(lease: &latch_kernel::VerifiedLease) -> EvalContext {
-    let mut satisfied_needs = BTreeSet::new();
-    for need in lease.needs() {
-        if std::env::var_os(need).is_some() {
-            satisfied_needs.insert(need.clone());
-        }
-    }
-    EvalContext { satisfied_needs }
 }

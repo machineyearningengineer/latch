@@ -1,7 +1,7 @@
 //! Split control-plane (`ctl.sock`) and data-plane (`data.sock`) Unix socket IPC.
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -322,15 +322,107 @@ pub async fn send_ctl(ctl_sock: &Path, req: &CtlRequest) -> Result<CtlResponse, 
     send_json_line(ctl_sock, req).await
 }
 
-/// Sends a data-plane request to `data_sock`.
+/// Sends a data-plane request to `data_sock`, again if the daemon was restarting and did not
+/// run it.
 pub async fn send_data(data_sock: &Path, req: &DataRequest) -> Result<DataResponse, IpcError> {
-    match send_json_line(data_sock, req).await? {
+    let mut returning: Option<Returning> = None;
+    let reply = loop {
+        let reply = send_json_line(data_sock, req).await;
+        let again = match &reply {
+            Ok(reply) if is_restarting(reply) => {
+                returning.get_or_insert_with(|| Returning::new(true))
+            }
+            // Nothing was sent. Before a daemon said that it is restarting, none is running.
+            Err(IpcError::DaemonUnavailable | IpcError::Io(_)) => match returning.as_mut() {
+                Some(returning) => returning,
+                None => break reply?,
+            },
+            _ => break reply?,
+        };
+        if !again.wait(data_sock).await {
+            break reply?;
+        }
+    };
+    match reply {
         // An older daemon passed any upstream result through: one with no list of content
         // blocks says nothing about the call, which may still have run.
         DataResponse::CallResult { result } if !McpCallResult::is_content(&result.content) => Err(
             IpcError::ReplyLost("the daemon relayed an unusable call result".to_owned()),
         ),
         reply => Ok(reply),
+    }
+}
+
+/// `DataResponse::Error` code from a daemon that is stopping, usually to switch to a new build.
+/// The request did not run, so it is safe to send again. A connection that drops without this
+/// reply says nothing of the kind.
+pub const DAEMON_RESTARTING_CODE: &str = "daemon_restarting";
+
+const RESTARTING: &str = "the daemon is restarting; the request did not run";
+
+pub(super) fn restarting() -> DataResponse {
+    DataResponse::Error {
+        code: DAEMON_RESTARTING_CODE.to_owned(),
+        message: RESTARTING.to_owned(),
+    }
+}
+
+pub(super) fn ctl_restarting() -> CtlResponse {
+    CtlResponse::Error {
+        code: DAEMON_RESTARTING_CODE.to_owned(),
+        message: RESTARTING.to_owned(),
+    }
+}
+
+pub(super) fn is_restarting(reply: &DataResponse) -> bool {
+    matches!(reply, DataResponse::Error { code, .. } if code == DAEMON_RESTARTING_CODE)
+}
+
+/// Longest a daemon that said it is restarting takes to come back: it first finishes credential
+/// refreshes and upstream cancels.
+const RESTART_WAIT: Duration = Duration::from_secs(90);
+
+/// Longest a daemon is away with nothing to show for it: between removing its sockets and
+/// binding them again, or before it said that it is restarting.
+const RESTART_GAP: Duration = Duration::from_secs(5);
+
+/// How long to keep looking for a daemon that went away.
+pub(super) struct Returning {
+    since: Instant,
+    told: bool,
+    /// When its socket was first found removed.
+    gone: Option<Instant>,
+}
+
+impl Returning {
+    pub(super) fn new(told: bool) -> Self {
+        Self {
+            since: Instant::now(),
+            told,
+            gone: None,
+        }
+    }
+
+    /// The daemon said that it is restarting.
+    pub(super) fn told(&mut self) {
+        self.told = true;
+    }
+
+    /// Pauses before another try. False once the daemon should have been back.
+    pub(super) async fn wait(&mut self, sock: &Path) -> bool {
+        if sock.exists() {
+            self.gone = None;
+        } else {
+            self.gone.get_or_insert_with(Instant::now);
+        }
+        let limit = if self.told { RESTART_WAIT } else { RESTART_GAP };
+        if self.since.elapsed() >= limit
+            || self.gone.is_some_and(|gone| gone.elapsed() >= RESTART_GAP)
+        {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        true
     }
 }
 

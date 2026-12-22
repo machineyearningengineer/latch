@@ -157,6 +157,13 @@ impl Replacement {
     }
 }
 
+/// Longest new requests are held back for the running ones to finish.
+const HOLD: Duration = Duration::from_secs(5);
+
+/// How soon to hold them back again when a request ran longer than that. Doubles each time.
+const HOLD_EVERY: Duration = Duration::from_secs(60);
+const HOLD_EVERY_MOST: Duration = Duration::from_secs(15 * 60);
+
 pub(super) async fn when_idle(
     state: Arc<HttpProxyState>,
     router: &crate::pipe::mcp::McpRouter,
@@ -171,6 +178,17 @@ pub(super) async fn when_idle(
     else {
         return std::future::pending().await;
     };
+    // A call waiting for a person, or a lease in use, can last for hours. Holding new requests
+    // back would not end it.
+    let waits_long = || {
+        router.parked_eval_vms() > 0
+            || !state.active_lease_summaries().is_empty()
+            || !Store::open(&state.paths.db_file)
+                .and_then(|store| store.list_pending_gates(now_unix_ms(), 1))
+                .is_ok_and(|gates| gates.is_empty())
+    };
+    let mut hold_every = HOLD_EVERY;
+    let mut hold_at = tokio::time::Instant::now();
     let mut checked: Option<(Identity, bool)> = None;
     let mut retry_at = tokio::time::Instant::now();
     loop {
@@ -195,16 +213,25 @@ pub(super) async fn when_idle(
         }
         // Admission and idle check must be indivisible. IPC connections,
         // HTTP bodies and upstream settlement tasks hold the read side.
-        let Ok(idle) = state.activity.clone().try_write_owned() else {
+        if waits_long() {
             continue;
+        }
+        let idle = match state.activity.clone().try_write_owned() {
+            Ok(idle) => idle,
+            Err(_) if tokio::time::Instant::now() < hold_at => continue,
+            // Busy agents may leave no quiet moment. Asking for the lock holds new requests back
+            // while the running ones finish; giving up lets them all go on.
+            Err(_) => {
+                let whole = state.activity.clone().write_owned();
+                let Ok(idle) = tokio::time::timeout(HOLD, whole).await else {
+                    hold_at = tokio::time::Instant::now() + hold_every;
+                    hold_every = (hold_every * 2).min(HOLD_EVERY_MOST);
+                    continue;
+                };
+                idle
+            }
         };
-        if router.parked_eval_vms() == 0
-            && state.active_lease_summaries().is_empty()
-            && Store::open(&state.paths.db_file)
-                .and_then(|store| store.list_pending_gates(now_unix_ms(), 1))
-                .is_ok_and(|gates| gates.is_empty())
-            && identity(&path) == Some(id)
-        {
+        if !waits_long() && identity(&path) == Some(id) {
             return Replacement {
                 path,
                 id,

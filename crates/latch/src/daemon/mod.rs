@@ -14,6 +14,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use latch_kernel::{RouteKey, brand};
 use serde::Serialize;
@@ -91,6 +92,10 @@ async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String
         (Some(bound.to_string()), Some(handle))
     };
 
+    // Held for each reply due, so a daemon being replaced writes them all first.
+    let replies: Arc<tokio::sync::RwLock<()>> = Arc::default();
+    let ctl_replies = Arc::clone(&replies);
+    let data_replies = Arc::clone(&replies);
     let ctl_router = Arc::clone(&router);
     let ctl_http = Arc::clone(&http_state);
     let ctl_http_addr = http_addr_str.clone();
@@ -106,14 +111,18 @@ async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String
                 }
                 accepted = ctl_listener.accept() => {
                     if let Ok((stream, _)) = accepted {
-                        let Some(active) = ctl_http.admit(&mut ctl_rx).await else { break };
                         let r = Arc::clone(&ctl_router);
                         let hs = Arc::clone(&ctl_http);
                         let ha = ctl_http_addr.clone();
                         let tx = ctl_shutdown.clone();
+                        let mut stop = ctl_rx.clone();
+                        let replying = ctl_replies.clone().try_read_owned();
                         tokio::spawn(async move {
-                            let _active = active;
-                            handle_ctl_conn(stream, r, hs, ha, tx).await;
+                            let _replying = replying;
+                            match hs.clone().admit(&mut stop).await {
+                                Some(_active) => handle_ctl_conn(stream, r, hs, ha, tx).await,
+                                None => refuse_conn(stream, &ipc::ctl_restarting()).await,
+                            }
                         });
                     }
                 }
@@ -136,13 +145,21 @@ async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String
                 }
                 accepted = data_listener.accept() => {
                     if let Ok((stream, _)) = accepted {
-                        let Some(active) = data_http.admit(&mut data_rx).await else { break };
                         let r = Arc::clone(&data_router);
                         let hs = Arc::clone(&data_http);
                         let db = data_db.clone();
                         let ha = data_http_addr.clone();
+                        let mut stop = data_rx.clone();
+                        let replies = Arc::clone(&data_replies);
                         tokio::spawn(async move {
-                            handle_data_conn(stream, r, hs, db, ha, active).await;
+                            let replying = Arc::clone(&replies).try_read_owned();
+                            let Some(opening) = hs.admit(&mut stop).await else {
+                                refuse_conn(stream, &ipc::restarting()).await;
+                                return;
+                            };
+                            let lock = Arc::clone(&hs.activity);
+                            let activity = session::Activity { lock, opening, replies, stop };
+                            handle_data_conn(stream, r, hs, db, ha, activity, replying.ok()).await;
                         });
                     }
                 }
@@ -182,6 +199,9 @@ async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String
         eprintln!("warning: a token refresh was still running when the daemon stopped");
     }
     router.shutdown().await;
+    if replacement.is_some() {
+        let _ = tokio::time::timeout(Duration::from_secs(2), replies.write()).await;
+    }
     for (path, ours) in owned_sockets {
         remove_owned_socket(path, ours);
     }
@@ -557,7 +577,8 @@ async fn handle_data_conn(
     http_state: Arc<HttpProxyState>,
     db_path: PathBuf,
     http_addr: Option<String>,
-    active: tokio::sync::OwnedRwLockReadGuard<()>,
+    activity: session::Activity,
+    replying: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
 ) {
     let peer = peer_pid(&stream);
     let mut reader = BufReader::new(stream);
@@ -593,10 +614,8 @@ async fn handle_data_conn(
             cancels,
         };
         let router = Arc::clone(&ctx.router);
-        let activity = session::Activity {
-            lock: Arc::clone(&ctx.http_state.activity),
-            opening: active,
-        };
+        // From here each of the session's requests holds its own.
+        drop(replying);
         session::serve(reader, opening, router, activity, move |req, grant| {
             let ctx = Arc::clone(&ctx);
             async move { data::answer(Ok(req), &ctx, Some(&grant)).await }
@@ -606,7 +625,16 @@ async fn handle_data_conn(
     }
     let resp = data::answer(request, &ctx, None).await;
     let _ = write_json_line(reader.into_inner(), &resp).await;
-    drop(active);
+    drop((activity, replying));
+}
+
+/// Tells a client that connected as the daemon stopped that its request did not run.
+async fn refuse_conn<T: Serialize>(stream: UnixStream, refusal: &T) {
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    // Read first: closing with the request unread would reset the connection.
+    let _ = tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut line)).await;
+    let _ = write_json_line(reader.into_inner(), refusal).await;
 }
 
 fn bind_private_socket(path: &Path) -> Result<UnixListener, String> {
