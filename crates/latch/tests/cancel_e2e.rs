@@ -318,6 +318,35 @@ fn spawn_http(seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> u16 {
 /// the server got.
 #[test]
 fn a_sent_http_call_is_cancelled_upstream() {
+    a_sent_http_call_is_cancelled(false);
+}
+
+/// A call whose agent session was revoked after the call was sent sends nothing more: its
+/// cancel never reaches the server.
+#[test]
+fn a_revoked_sessions_cancel_is_never_sent() {
+    a_sent_http_call_is_cancelled(true);
+}
+
+/// Revokes every root lease: the agent sessions' own.
+fn revoke_sessions(env: &Env) {
+    let db = rusqlite::Connection::open(env.state.join("state.db")).unwrap();
+    let mut roots = db
+        .prepare("SELECT id FROM leases WHERE parent_id IS NULL AND revoked_at_ms IS NULL")
+        .unwrap();
+    let roots: Vec<Vec<u8>> = roots
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(!roots.is_empty());
+    for root in roots {
+        let id = uuid::Uuid::from_slice(&root).unwrap().to_string();
+        assert!(env.run(&["revoke", &id]).status.success());
+    }
+}
+
+fn a_sent_http_call_is_cancelled(revoked: bool) {
     let env = Env::new();
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let port = spawn_http(std::sync::Arc::clone(&seen));
@@ -345,6 +374,19 @@ fn a_sent_http_call_is_cancelled_upstream() {
     writeln!(one.0.stdin, "{msg}").unwrap();
     let called = || seen.lock().unwrap().iter().any(|s| s.starts_with("called"));
     assert!(wait_for(called));
+    if revoked {
+        revoke_sessions(&env);
+        cancel(&mut one.0, 101);
+        std::thread::sleep(Duration::from_secs(4));
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(
+            seen.len(),
+            1,
+            "a revoked session reached the server: {seen:?}"
+        );
+        stop(one);
+        return;
+    }
     cancel(&mut one.0, 101);
     assert!(wait_for(|| seen.lock().unwrap().len() == 2));
     let seen = seen.lock().unwrap().clone();

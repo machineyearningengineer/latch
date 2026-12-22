@@ -160,6 +160,12 @@ pub(crate) fn mark_dispatch() -> Result<(), McpError> {
     Ok(())
 }
 
+/// What checks the running call's agent session again, if it has one, as [`mark_dispatch`]
+/// does: for anything sent upstream on the call's behalf after it left.
+pub(crate) fn dispatch_check() -> Option<session::SessionCheck> {
+    SESSION.try_with(Clone::clone).ok().flatten()
+}
+
 /// Asks the upstream to report progress on a `tools/call`, so a long call that keeps reporting
 /// never goes silent. The token is the request's own id, unique on its connection.
 pub(crate) fn ask_progress(method: &str, params: Option<Value>, id: u64) -> Option<Value> {

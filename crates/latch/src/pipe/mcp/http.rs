@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use http::header::CONTENT_TYPE;
@@ -539,24 +539,25 @@ impl HttpMcpClient {
     ) -> Result<(Value, Option<String>), McpError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let headers = build_mcp_headers(auth_header, session_id, protocol_ver)?;
-        // Dropped before its answer, a call is cancelled upstream. One never sent names an id
-        // the server never saw, which it ignores.
+        // Dropped before its answer once it was sent, a call is cancelled upstream.
+        let dispatched = Arc::new(AtomicBool::new(false));
         let mut abandoned = (method == "tools/call").then(|| cancel::Abandoned {
             client: self.client.clone(),
             url: to.url.clone(),
             headers,
             id,
             armed: true,
+            dispatched: Arc::clone(&dispatched),
+            check: super::dispatch_check(),
         });
         let answered = self
             .post_request(
                 to,
-                auth_header,
-                session_id,
-                protocol_ver,
+                (auth_header, session_id, protocol_ver),
                 method,
                 params,
                 id,
+                &dispatched,
             )
             .await;
         if let Some(abandoned) = abandoned.as_mut() {
@@ -565,17 +566,15 @@ impl HttpMcpClient {
         answered
     }
 
-    /// [`Self::post_jsonrpc`] as request `id`.
-    #[allow(clippy::too_many_arguments)]
+    /// [`Self::post_jsonrpc`] as request `id`, setting `dispatched` once a `tools/call` leaves.
     async fn post_request(
         &self,
         to: &Target,
-        auth_header: Option<&HeaderValue>,
-        session_id: Option<&str>,
-        protocol_ver: &str,
+        (auth_header, session_id, protocol_ver): (Option<&HeaderValue>, Option<&str>, &str),
         method: &str,
         params: Option<Value>,
         id: u64,
+        dispatched: &AtomicBool,
     ) -> Result<(Value, Option<String>), McpError> {
         let (url, silence) = (&to.url, to.silence);
         let req = JsonRpcRequest::new(id, method, super::ask_progress(method, params, id));
@@ -594,6 +593,7 @@ impl HttpMcpClient {
 
         if acts {
             super::mark_dispatch()?;
+            dispatched.store(true, Ordering::SeqCst);
         }
         let silent = || {
             lost(format!(
