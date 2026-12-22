@@ -613,6 +613,7 @@ async fn handle_data_conn(
         heartbeats,
         cancels,
         progress,
+        returns,
     }) = request
     {
         let opening = session::Opening {
@@ -622,6 +623,7 @@ async fn handle_data_conn(
             heartbeats,
             cancels,
             progress,
+            returns,
         };
         let router = Arc::clone(&ctx.router);
         // From here each of the session's requests holds its own.

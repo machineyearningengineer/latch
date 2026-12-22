@@ -1,6 +1,7 @@
 //! An agent session's persistent connection to the daemon (PLAN L3, SEAM C0).
 //!
-//! The session key is generated here and never leaves this process. The connection opens with
+//! The session key is generated here and never leaves this process, which may switch to a new
+//! build of latch and keep the session. The connection opens with
 //! a proof that this process holds the key; requests then share it, each numbered, so many can
 //! wait at once. If the daemon restarts, the next request reconnects and presents the lease
 //! again. A request written before the connection dropped is never resent: its reply is lost.
@@ -20,11 +21,14 @@ use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::{mpsc, oneshot};
 
 use super::ipc::{
-    DataRequest, DataResponse, IPC_TIMEOUT, IpcError, Returning, is_restarting, send_data,
+    DataRequest, DataResponse, IPC_TIMEOUT, IpcError, RESTART_WAIT, Returning, is_restarting,
+    send_data,
 };
 use super::session::{
-    HEARTBEAT, SessionCancel, SessionProgress, SessionProof, SessionReply, Working,
+    HEARTBEAT, SessionCancel, SessionProgress, SessionProof, SessionReply, SessionReturning,
+    Working,
 };
+use crate::pipe::mcp::progress::{self, Reporter};
 use crate::pipe::mcp::session::{SessionKey, encode_presenter};
 use crate::pipe::mcp::stdio::io::{Unsent, start_write};
 
@@ -68,6 +72,8 @@ struct Conn {
     cancels: bool,
     /// The daemon sends progress for requests that ask for it.
     progress: bool,
+    /// The daemon keeps what the session uses upstream while it reconnects.
+    returns: bool,
 }
 
 /// Tells the daemon to stop a request this session no longer waits for, unless its reply came.
@@ -127,11 +133,19 @@ struct CallRef<'a> {
 }
 
 /// The lease a session holds, as the daemon issued it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct HeldLease {
     pub token: String,
     pub lease_id: String,
     pub expires_at_ms: u64,
+}
+
+/// A session as its process hands it to the build it switches to.
+#[derive(Serialize, serde::Deserialize)]
+pub(crate) struct HeldSession {
+    /// The session key, in base64.
+    key: zeroize::Zeroizing<String>,
+    lease: HeldLease,
 }
 
 /// An agent session's connection to the daemon.
@@ -143,6 +157,8 @@ pub struct DaemonSession {
     /// The daemon predates sessions: each request opens its own connection, as before.
     legacy: AtomicBool,
     conn: tokio::sync::Mutex<Option<Arc<Conn>>>,
+    /// When the daemon said that it is restarting, until the session is open again.
+    restarting: Mutex<Option<std::time::Instant>>,
     next_id: AtomicU64,
 }
 
@@ -150,16 +166,71 @@ impl DaemonSession {
     /// Opens a session limited to `routes` (all if `None`) on the daemon at `sock`.
     pub async fn open(sock: PathBuf, routes: Option<Vec<String>>) -> Result<Self, IpcError> {
         let key = SessionKey::generate().map_err(|e| IpcError::Io(std::io::Error::other(e)))?;
-        let session = Self {
+        let session = Self::with(sock, routes, key, None);
+        let mut returning = Returning::new();
+        loop {
+            match session.live().await {
+                Err(IpcError::DaemonUnavailable | IpcError::Io(_))
+                    if returning.may_be_back(&session.sock)
+                        && returning.wait(&session.sock).await => {}
+                opened => return opened.map(|_| session),
+            }
+        }
+    }
+
+    fn with(
+        sock: PathBuf,
+        routes: Option<Vec<String>>,
+        key: SessionKey,
+        lease: Option<HeldLease>,
+    ) -> Self {
+        Self {
             sock,
             key,
             routes,
-            lease: Mutex::default(),
+            lease: Mutex::new(lease),
             legacy: AtomicBool::new(false),
             conn: tokio::sync::Mutex::default(),
+            restarting: Mutex::default(),
             next_id: AtomicU64::new(1),
+        }
+    }
+
+    /// Readies the session to go on in the build this process switches to. `None` with a daemon
+    /// that predates sessions. An error means that switching now would lose what the session
+    /// has open upstream.
+    pub(crate) async fn hand_over(
+        &self,
+        wait: std::time::Duration,
+    ) -> Result<Option<HeldSession>, String> {
+        let Some(lease) = self.lease() else {
+            return Ok(None);
         };
-        session.live().await?;
+        let conn = self.conn.lock().await.clone();
+        if let Some(conn) = conn.filter(|conn| !conn.closed()) {
+            if !conn.returns {
+                return Err("the running daemon is older and would end the session".to_owned());
+            }
+            let line = frame(&SessionReturning { returning: true }).map_err(|e| e.to_string())?;
+            let _ = conn.writer.send((line, None));
+            self.flush(wait).await;
+        }
+        let key = self.key.to_base64();
+        Ok(Some(HeldSession { key, lease }))
+    }
+
+    /// Goes on with the session the last build handed over. Its lease is kept whatever happens:
+    /// one that was revoked or has expired is refused, never replaced.
+    pub(crate) async fn resume(
+        sock: PathBuf,
+        routes: Option<Vec<String>>,
+        held: HeldSession,
+    ) -> Result<Self, String> {
+        let key = SessionKey::from_base64(&held.key).ok_or("its key is not valid")?;
+        let session = Self::with(sock, routes, key, Some(held.lease));
+        // At once, while the daemon keeps what the session has open upstream. If it is away,
+        // the first request looks for it again.
+        let _ = session.live().await;
         Ok(session)
     }
 
@@ -173,7 +244,7 @@ impl DaemonSession {
 
     /// Sends `req` on the session and waits for its reply.
     pub async fn request(&self, req: DataRequest) -> Result<DataResponse, IpcError> {
-        let mut returning = Returning::new(false);
+        let mut returning = Returning::new();
         // A connection found ended before the request was written is replaced once.
         let mut replaced = 0;
         while replaced < 2 {
@@ -182,7 +253,7 @@ impl DaemonSession {
                 Ok(live) => live,
                 // The daemon this session was open on may be switching to a new build.
                 Err(IpcError::DaemonUnavailable | IpcError::Io(_))
-                    if self.lease().is_some() && returning.wait(&self.sock).await =>
+                    if self.lease().is_some() && self.away(&mut returning).await =>
                 {
                     continue;
                 }
@@ -264,8 +335,7 @@ impl DaemonSession {
             // The daemon did not run it, so the next one can.
             if answered.as_ref().is_ok_and(is_restarting) {
                 self.leave(&conn).await;
-                returning.told();
-                if returning.wait(&self.sock).await {
+                if self.away(&mut returning).await {
                     continue;
                 }
             }
@@ -292,6 +362,16 @@ impl DaemonSession {
         if slot.as_ref().is_some_and(|open| Arc::ptr_eq(open, conn)) {
             *slot = None;
         }
+        *lock(&self.restarting) = Some(std::time::Instant::now());
+    }
+
+    /// Pauses before looking for the daemon again. One that told any of the session's requests
+    /// that it is restarting is given longer. False once it should have been back.
+    async fn away(&self, returning: &mut Returning) -> bool {
+        if lock(&self.restarting).is_some_and(|told| told.elapsed() < RESTART_WAIT) {
+            returning.told();
+        }
+        returning.wait(&self.sock).await
     }
 
     /// The open connection, reconnecting if the last one dropped. `None` for an old daemon.
@@ -314,6 +394,7 @@ impl DaemonSession {
             }
         };
         *slot = Some(Arc::clone(&conn));
+        *lock(&self.restarting) = None;
         Ok(Some(conn))
     }
 
@@ -332,6 +413,7 @@ impl DaemonSession {
             heartbeats: true,
             cancels: true,
             progress: true,
+            returns: true,
         };
         write_line(&mut write, &open).await?;
         let nonce = match read_reply(&mut read).await? {
@@ -350,7 +432,7 @@ impl DaemonSession {
         };
         let signature = self.key.prove(&nonce, token.as_deref());
         write_line(&mut write, &SessionProof { signature }).await?;
-        let (lease, heartbeats, cancels, progress) = match read_reply(&mut read).await? {
+        let (lease, heartbeats, cancels, progress, returns) = match read_reply(&mut read).await? {
             DataResponse::SessionOpened {
                 lease,
                 lease_id,
@@ -358,6 +440,7 @@ impl DaemonSession {
                 heartbeats,
                 cancels,
                 progress,
+                returns,
             } => (
                 HeldLease {
                     token: lease,
@@ -367,6 +450,7 @@ impl DaemonSession {
                 heartbeats,
                 cancels,
                 progress,
+                returns,
             ),
             DataResponse::Error { message, .. } => return Err(refused(&message)),
             _ => return Err(refused("unexpected daemon response")),
@@ -387,6 +471,7 @@ impl DaemonSession {
             heartbeats,
             cancels,
             progress,
+            returns,
         }))
     }
 }
@@ -621,6 +706,8 @@ mod tests {
             expires_at_ms: 0,
             heartbeats: true,
             cancels: true,
+            progress: false,
+            returns: false,
         };
         write_line(&mut write, &opened).await.unwrap();
         let request = lines.next_line().await.unwrap().unwrap();

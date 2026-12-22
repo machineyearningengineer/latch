@@ -10,7 +10,7 @@ use super::catalog::Seen;
 use super::modern;
 use crate::config::StatePaths;
 use crate::daemon::ipc::{DataRequest, DataResponse, IpcError, OUTCOME_UNKNOWN_CODE, send_data};
-use crate::daemon::session_client::DaemonSession;
+use crate::daemon::session_client::{DaemonSession, HeldSession};
 use crate::pipe::mcp::protocol::McpCallResult;
 use crate::pipe::mcp::session::{Attachment, Caller, SessionGrant, SessionKey};
 use crate::pipe::mcp::{McpError, McpRouter};
@@ -53,6 +53,26 @@ impl SessionLink {
                 .await
                 .map(Self::Daemon)
                 .map_err(|e| e.to_string()),
+        }
+    }
+
+    /// Goes on with the session the last build of this process had.
+    pub(super) async fn resume(
+        paths: &StatePaths,
+        routes: Option<&Vec<String>>,
+        held: HeldSession,
+    ) -> Result<Self, String> {
+        DaemonSession::resume(paths.data_sock.clone(), routes.cloned(), held)
+            .await
+            .map(Self::Daemon)
+    }
+
+    /// The session for the next build. This process owns its upstream servers when there is no
+    /// daemon, so it does not switch.
+    pub(super) async fn hand_over(&self) -> Result<Option<HeldSession>, String> {
+        match self {
+            Self::Daemon(session) => session.hand_over(std::time::Duration::from_secs(2)).await,
+            Self::Local { .. } => Err("no daemon".to_owned()),
         }
     }
 

@@ -23,6 +23,20 @@ pub(super) struct Shown {
     arriving: Option<Arriving>,
 }
 
+impl Published {
+    /// Nothing fetched yet, for a client that has read `seen` from the last build.
+    pub(super) fn resumed(seen: Seen) -> Self {
+        Self {
+            seen: Arc::new(seen),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn seen(&self) -> Seen {
+        Seen::clone(&self.seen)
+    }
+}
+
 impl Shown {
     pub(super) fn empty() -> Self {
         Self {

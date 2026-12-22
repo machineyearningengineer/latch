@@ -113,6 +113,7 @@ pub(super) struct Opening {
     pub heartbeats: bool,
     pub cancels: bool,
     pub progress: bool,
+    pub returns: bool,
 }
 
 /// Stops the request with this id: it gets no reply. Whatever it waited on is let go, and a
@@ -122,12 +123,23 @@ pub struct SessionCancel {
     pub cancel: u64,
 }
 
+/// The session is about to reconnect, as when its process switches to a new build: what it uses
+/// upstream is kept for [`RETURN_WAIT`].
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SessionReturning {
+    pub returning: bool,
+}
+
+/// How long a session that said it is coming back has to do so.
+const RETURN_WAIT: Duration = Duration::from_secs(15);
+
 /// A line a session writes once open.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Incoming {
     Call(SessionCall),
     Cancel(SessionCancel),
+    Returning(SessionReturning),
 }
 
 /// The requests running on a connection, by id, so a cancel can stop one.
@@ -278,6 +290,14 @@ pub(super) async fn serve<F, Fut>(
                 }
                 continue;
             }
+            Ok(Incoming::Returning(SessionReturning { returning })) => {
+                let kept = returning.then(|| Arc::clone(&attached));
+                tokio::spawn(async move {
+                    tokio::time::sleep(RETURN_WAIT).await;
+                    drop(kept);
+                });
+                continue;
+            }
             Err(_) => break,
         };
         // At most `MAX_IN_FLIGHT` requests run at once. One past that is refused at once, so
@@ -408,6 +428,7 @@ async fn open(
         expires_at_ms: grant.expires_at_ms(),
         heartbeats: opening.heartbeats,
         cancels: opening.cancels,
+        returns: opening.returns,
         progress: opening.progress,
     };
     write_line(write, &opened).await.ok()?;

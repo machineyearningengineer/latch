@@ -26,14 +26,20 @@ mod backend;
 use backend::{EvalFailed, SessionLink};
 pub(crate) mod catalog;
 mod discovery;
+pub(crate) mod handover;
+mod input;
 mod limit;
 mod modern;
+mod output;
 pub(crate) mod schema;
 mod skills;
 use catalog::{Catalog, Dispatch, Seen};
 
 use admission::{Admission, Refusal, Ticket};
 use discovery::{Published, Shown, list_changed, stale};
+use handover::{Handover, State};
+use input::Input;
+use output::{Output, progress_to};
 
 /// Serves an aggregated MCP JSON-RPC 2.0 server over stdio.
 ///
@@ -57,35 +63,18 @@ pub(crate) async fn serve(
     profile: Option<String>,
     read_only: bool,
 ) -> Result<(), String> {
-    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-    let trusted_repo = {
-        paths.ensure_dirs().map_err(|e| e.to_string())?;
-        let store = Store::open(&paths.db_file).map_err(|e| e.to_string())?;
-        verify_repo_if_present(&store, &cwd).map_err(|e| e.to_string())?
+    // Set when this process ran an older build until now, for the same client.
+    let resumed = State::take()?;
+    let (effective_servers, repo_blocked) = match &resumed {
+        Some(state) => (
+            state.servers.clone(),
+            state.blocked.iter().cloned().collect(),
+        ),
+        None => compose_scope(&paths, servers, profile)?,
     };
-
-    let user_cfg = UserConfig::load(&paths.config_file).map_err(|e| e.to_string())?;
-    let mut scope_layers: Vec<&RepoManifest> = user_cfg.matching_scopes(&cwd);
-    if let Some(profile_name) = profile.as_deref() {
-        scope_layers.push(user_cfg.require_profile(profile_name)?);
-    }
-    if let Some(repo) = &trusted_repo {
-        scope_layers.push(&repo.manifest);
-    }
-    let composed = compose_narrowing_scopes(&scope_layers, None)?;
-
-    let repo_blocked: BTreeSet<String> = composed.blocked_tools;
     let repo_blocked_vec: Vec<String> = repo_blocked.iter().cloned().collect();
-
-    // Intersect `--servers` with composed `[scopes]` ∩ `--profile` ∩ repo manifest routes.
-    let effective_servers: Option<Vec<String>> = match (servers, composed.routes) {
-        (Some(cli), Some(scoped)) => Some(cli.into_iter().filter(|r| scoped.contains(r)).collect()),
-        (Some(cli), None) => Some(cli),
-        (None, Some(scoped)) => Some(scoped),
-        (None, None) => None,
-    };
-
-    let use_daemon = is_daemon_alive(&paths.data_sock).await;
+    // Resumed, this session is the daemon's, even if the daemon is itself switching builds.
+    let use_daemon = resumed.is_some() || is_daemon_alive(&paths.data_sock).await;
     let local_router: Option<Arc<McpRouter>> = if use_daemon {
         None
     } else {
@@ -106,55 +95,82 @@ pub(crate) async fn serve(
         None => RouteScope::All,
     };
 
-    let link = SessionLink::open(
-        &paths,
-        local_router.as_ref(),
-        effective_servers.as_ref(),
-        &lease_scope,
-    )
-    .await?;
+    let (held, mut legacy_session, shown_compact, seen) = match resumed {
+        Some(state) => (
+            state.session,
+            state.legacy_session,
+            state.compact,
+            state.seen,
+        ),
+        None => (None, false, None, Seen::new()),
+    };
+    let link = match held {
+        Some(held) => SessionLink::resume(&paths, effective_servers.as_ref(), held).await?,
+        None => {
+            SessionLink::open(
+                &paths,
+                local_router.as_ref(),
+                effective_servers.as_ref(),
+                &lease_scope,
+            )
+            .await?
+        }
+    };
+    // The new build may list the tools this client was shown differently.
+    let relist = legacy_session && shown_compact.is_some();
     let serve = Arc::new(Serve {
         paths,
         read_only,
         link,
-        published: std::sync::Mutex::default(),
+        published: std::sync::Mutex::new(Published::resumed(seen)),
         refresh: tokio::sync::Mutex::default(),
         waiting: Notify::default(),
         local_router,
         local_ext,
         compact,
+        shown_compact,
         allowed_set,
         effective_servers,
         repo_blocked,
         repo_blocked_vec,
         lease_scope,
     });
-    // Replies leave in the order they finish. Each carries its ticket, so its id stays taken
-    // until the reply is written: a repeated request under it is refused, and a cancel still
-    // finds it. A reply whose request was cancelled while it waited is dropped.
-    let (out_tx, out_rx) = mpsc::channel::<(Value, Option<Ticket>)>(MAX_IN_FLIGHT);
-    // Progress waits in a queue of its own, so it never holds up a reply.
-    let (notes_tx, notes_rx) = mpsc::channel::<admission::Note>(MAX_IN_FLIGHT);
-    let mut writer = admission::spawn_writer(out_rx, notes_rx);
-
-    let late = tokio::spawn(Arc::clone(&serve).announce_late_routes(out_tx.clone()));
-
+    let mut output = Output::start(&serve);
+    if relist {
+        let _ = output.replies.send((list_changed(), None)).await;
+    }
     let admission = Admission::new(MAX_IN_FLIGHT);
     let mut handlers = JoinSet::new();
-    let mut stdin = admission::stdin_lines();
-    let mut legacy_session = false;
-    let mut writer_done = false;
+    let mut stdin = Input::start().map_err(|e| e.to_string())?;
+    let mut told = false;
+    let mut handover = Handover::watch(serve.local_router.is_none() && stdin.pausable());
 
     loop {
         // Nobody can read a reply once stdout fails: take on no more work. Checked first, so a
         // line already waiting never wins over a failed writer.
         let line = tokio::select! {
             biased;
-            _ = &mut writer => {
-                writer_done = true;
-                break;
+            _ = &mut output.writer => break,
+            build = handover.ready(&admission) => {
+                handover.postpone(Duration::from_secs(1));
+                // Anything the client has just sent is handled first.
+                if !stdin.pause().await.map_err(|e| e.to_string())? {
+                    continue;
+                }
+                while handlers.join_next().await.is_some() {}
+                if !output.finish().await {
+                    return Ok(());
+                }
+                let Err(why) = serve.switch(&build, legacy_session).await;
+                if !std::mem::replace(&mut told, true) {
+                    eprintln!("latch: still on the build it started with: {why}");
+                }
+                handover.postpone(Duration::from_secs(60));
+                output = Output::start(&serve);
+                stdin.resume().map_err(|e| e.to_string())?;
+                continue;
             }
-            line = stdin.recv() => line,
+            line = stdin.next() => line,
         };
         let Some(line) = line else {
             break;
@@ -184,7 +200,7 @@ pub(crate) async fn serve(
         // included, past the reply bound, so nothing runs under it.
         if serde_json::to_string(&id).map_or(true, |text| text.len() > MAX_ID_BYTES) {
             let refusal = rpc_error(&Value::Null, -32600, "Request id too long.");
-            if out_tx.send((refusal, None)).await.is_err() {
+            if output.replies.send((refusal, None)).await.is_err() {
                 break;
             }
             continue;
@@ -196,7 +212,8 @@ pub(crate) async fn serve(
                     Refusal::Full => (-32000, "too many requests in flight; retry later"),
                     _ => (-32600, "request id already in flight"),
                 };
-                if out_tx
+                if output
+                    .replies
                     .send((rpc_error(&id, code, message), None))
                     .await
                     .is_err()
@@ -208,8 +225,7 @@ pub(crate) async fn serve(
         };
         // Negotiation depends on the order of admitted messages, so it stays in this loop.
         // The writer may have failed while this line was read.
-        if writer.is_finished() {
-            writer_done = true;
+        if output.writer.is_finished() {
             break;
         }
         let negotiated = modern::negotiate(&id, &method, &params, legacy_session);
@@ -217,9 +233,9 @@ pub(crate) async fn serve(
         let shown = serve.published();
 
         let serve = Arc::clone(&serve);
-        let out = out_tx.clone();
+        let out = output.replies.clone();
         let tracked = id.clone();
-        let reporter = progress_to(&params, &notes_tx);
+        let reporter = progress_to(&params, &output.notes);
         let work = handlers.spawn(async move {
             // Answered or cancelled, the request reports nothing more, queued reports included.
             let ending = reporter.as_ref().map(progress::Reporter::ending);
@@ -243,14 +259,7 @@ pub(crate) async fn serve(
     // The client closed stdin, or stdout failed. Finish what was already asked, then stop.
     while handlers.join_next().await.is_some() {}
     serve.link.flush().await;
-    // It holds a sender, and the writer ends once every sender is gone.
-    late.abort();
-    let _ = late.await;
-    drop(out_tx);
-    drop(notes_tx);
-    if !writer_done {
-        let _ = writer.await;
-    }
+    output.finish().await;
     if let Some(router) = &serve.local_router {
         // A hung server must not keep the session alive after its client has gone.
         // A credential refresh the client's cancel left running still stores its result.
@@ -265,26 +274,37 @@ pub(crate) async fn serve(
     Ok(())
 }
 
-/// Where a request that asked for progress (`_meta.progressToken`) hears it: ahead of its
-/// reply, on the same writer. A report the writer has no room for is dropped, before it is
-/// built.
-fn progress_to(
-    params: &Value,
-    notes: &mpsc::Sender<admission::Note>,
-) -> Option<Arc<progress::Reporter>> {
-    let token = progress::token(params)?;
-    let notes = notes.downgrade();
-    Some(progress::Reporter::new(move |mut report, alive| {
-        let Some(permit) = notes
-            .upgrade()
-            .and_then(|notes| notes.try_reserve_owned().ok())
-        else {
-            return;
-        };
-        report["progressToken"] = token.clone();
-        let note = json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": report});
-        permit.send((note, alive));
-    }))
+/// The routes a new client may use (all if `None`), and the tools its repo and scopes block.
+fn compose_scope(
+    paths: &StatePaths,
+    servers: Option<Vec<String>>,
+    profile: Option<String>,
+) -> Result<(Option<Vec<String>>, BTreeSet<String>), String> {
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let trusted_repo = {
+        paths.ensure_dirs().map_err(|e| e.to_string())?;
+        let store = Store::open(&paths.db_file).map_err(|e| e.to_string())?;
+        verify_repo_if_present(&store, &cwd).map_err(|e| e.to_string())?
+    };
+
+    let user_cfg = UserConfig::load(&paths.config_file).map_err(|e| e.to_string())?;
+    let mut scope_layers: Vec<&RepoManifest> = user_cfg.matching_scopes(&cwd);
+    if let Some(profile_name) = profile.as_deref() {
+        scope_layers.push(user_cfg.require_profile(profile_name)?);
+    }
+    if let Some(repo) = &trusted_repo {
+        scope_layers.push(&repo.manifest);
+    }
+    let composed = compose_narrowing_scopes(&scope_layers, None)?;
+
+    // Intersect `--servers` with composed `[scopes]` ∩ `--profile` ∩ repo manifest routes.
+    let effective_servers = match (servers, composed.routes) {
+        (Some(cli), Some(scoped)) => Some(cli.into_iter().filter(|r| scoped.contains(r)).collect()),
+        (Some(cli), None) => Some(cli),
+        (None, Some(scoped)) => Some(scoped),
+        (None, None) => None,
+    };
+    Ok((effective_servers, composed.blocked_tools))
 }
 
 /// Most requests one client may have in flight; past it, a request is refused at once so the
@@ -308,6 +328,8 @@ struct Serve {
     link: SessionLink,
     local_ext: McpExtensions,
     compact: bool,
+    /// How the last build of this process showed its catalog, if it did.
+    shown_compact: Option<bool>,
     allowed_set: Option<BTreeSet<String>>,
     effective_servers: Option<Vec<String>>,
     repo_blocked: BTreeSet<String>,
@@ -316,6 +338,28 @@ struct Serve {
 }
 
 impl Serve {
+    /// Runs the installed build in this process, for the same client and session. Returns only
+    /// if it could not. Nothing may be in flight, and every reply written.
+    async fn switch(
+        &self,
+        build: &crate::daemon::update::Approved,
+        legacy_session: bool,
+    ) -> Result<std::convert::Infallible, String> {
+        let session = self.link.hand_over().await?;
+        let state = State {
+            session,
+            legacy_session,
+            servers: self.effective_servers.clone(),
+            blocked: self.repo_blocked_vec.clone(),
+            compact: self
+                .published()
+                .map(|shown| shown.catalog.compact)
+                .or(self.shown_compact),
+            seen: self.state().seen(),
+        };
+        state.exec(build)
+    }
+
     /// The reply, whether the client should be told that the tool list changed, and the tool
     /// definitions the client has once it reads the reply.
     /// `admitted` is the catalog published when the request was admitted.
@@ -330,7 +374,11 @@ impl Serve {
     ) -> (Value, bool, Seen) {
         let paths = &self.paths;
         let local_router = &self.local_router;
-        let compact = self.compact;
+        // A call names tools as the client was shown them, until it lists them again.
+        let compact = match self.shown_compact {
+            Some(shown) if method == "tools/call" => shown,
+            _ => self.compact,
+        };
         let read_only = self.read_only;
         let allowed_set = &self.allowed_set;
         let effective_servers = &self.effective_servers;

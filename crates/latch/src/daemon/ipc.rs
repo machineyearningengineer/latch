@@ -147,6 +147,9 @@ pub enum DataRequest {
         /// The session reads `{"progress": id, "params": ...}` for requests that ask for it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         progress: bool,
+        /// The session may say that it is about to reconnect.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        returns: bool,
     },
     ListRoutes,
     ListTools {
@@ -316,6 +319,9 @@ pub enum DataResponse {
         /// The daemon sends progress, as the session asked.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         progress: bool,
+        /// The daemon reads that the session is about to reconnect.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        returns: bool,
     },
 }
 
@@ -449,7 +455,7 @@ impl Returning {
 
     /// Whether a daemon that did not answer is there, between two builds. A crashed one leaves
     /// its socket too, but its process is gone.
-    fn may_be_back(&self, sock: &Path) -> bool {
+    pub(super) fn may_be_back(&self, sock: &Path) -> bool {
         self.told || self.gone.is_some() || (sock.exists() && daemon_process_lives(sock))
     }
 

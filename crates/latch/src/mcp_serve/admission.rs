@@ -107,6 +107,17 @@ impl Admission {
         }
     }
 
+    /// Waits until no request is in flight and every reply is written.
+    pub(super) async fn quiet(&self) {
+        loop {
+            let freed = self.freed.notified();
+            if lock(&self.ids).is_empty() {
+                return;
+            }
+            freed.await;
+        }
+    }
+
     /// Records the work answering `id`, so a cancel can stop it. Work for a request already
     /// cancelled stops at once.
     pub(super) fn track(&self, id: &Value, work: tokio::task::AbortHandle) {
@@ -222,22 +233,6 @@ fn spawn_writer_to<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
             drop(ticket);
         }
     })
-}
-
-/// Lines from stdin, read on a plain thread: a read still blocked when `serve` stops must not keep
-/// the process alive, as one on tokio's blocking pool would.
-pub(super) fn stdin_lines() -> mpsc::Receiver<String> {
-    let (tx, rx) = mpsc::channel(1);
-    std::thread::spawn(move || {
-        use std::io::BufRead;
-        for line in std::io::stdin().lock().lines() {
-            let Ok(line) = line else { break };
-            if tx.blocking_send(line).is_err() {
-                break;
-            }
-        }
-    });
-    rx
 }
 
 #[cfg(test)]
