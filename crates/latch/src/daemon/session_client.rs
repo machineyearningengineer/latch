@@ -19,7 +19,10 @@ use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::{mpsc, oneshot};
 
 use super::ipc::{DataRequest, DataResponse, IPC_TIMEOUT, IpcError, send_data};
-use super::session::{HEARTBEAT, SessionCancel, SessionProof, SessionReply, Working};
+use super::session::{
+    HEARTBEAT, SessionCancel, SessionProgress, SessionProof, SessionReply, Working,
+};
+use crate::pipe::mcp::progress::{self, Reporter};
 use crate::pipe::mcp::session::{SessionKey, encode_presenter};
 use crate::pipe::mcp::stdio::io::{Unsent, start_write};
 
@@ -32,6 +35,7 @@ const SILENCE: std::time::Duration = HEARTBEAT.saturating_mul(6);
 #[serde(untagged)]
 enum Incoming {
     Reply(SessionReply),
+    Progress(SessionProgress),
     Working(#[allow(dead_code)] Working),
 }
 
@@ -39,7 +43,13 @@ enum Incoming {
 type Heard = Arc<Mutex<std::time::Instant>>;
 
 /// Requests waiting for their reply; `None` once the connection has ended.
-type Pending = Arc<Mutex<Option<HashMap<u64, oneshot::Sender<DataResponse>>>>>;
+type Pending = Arc<Mutex<Option<HashMap<u64, Waiter>>>>;
+
+/// A request waiting for its reply, and where its progress goes if its agent asked for it.
+struct Waiter {
+    reply: oneshot::Sender<DataResponse>,
+    progress: Option<Arc<Reporter>>,
+}
 
 /// A line for the connection's writer, and who waits to learn it was written.
 type Frame = (Vec<u8>, Option<oneshot::Sender<std::io::Result<()>>>);
@@ -54,6 +64,8 @@ struct Conn {
     heartbeats: bool,
     /// The daemon reads cancels.
     cancels: bool,
+    /// The daemon sends progress for requests that ask for it.
+    progress: bool,
 }
 
 /// Tells the daemon to stop a request this session no longer waits for, unless its reply came.
@@ -108,6 +120,8 @@ impl Drop for Waiting<'_> {
 struct CallRef<'a> {
     id: u64,
     request: &'a DataRequest,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    progress: bool,
 }
 
 /// The lease a session holds, as the daemon issued it.
@@ -171,12 +185,24 @@ impl DaemonSession {
             };
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = oneshot::channel();
+            // The request's agent asked for progress, and the daemon sends it.
+            let progress = progress::current().filter(|_| conn.progress);
+            let asks = progress.is_some();
+            let waiter = Waiter {
+                reply: tx,
+                progress,
+            };
             match lock(&conn.pending).as_mut() {
-                Some(map) => map.insert(id, tx),
+                Some(map) => map.insert(id, waiter),
                 None => continue,
             };
             let _waiting = Waiting { conn: &conn, id };
-            let line = frame(&CallRef { id, request: &req }).map_err(IpcError::Io)?;
+            let call = CallRef {
+                id,
+                request: &req,
+                progress: asks,
+            };
+            let line = frame(&call).map_err(IpcError::Io)?;
             // Dropped before its reply, as when the agent cancels the call, the request is
             // stopped in the daemon too, even if it is dropped while its line is written.
             let mut cancel = CancelOnDrop {
@@ -273,6 +299,7 @@ impl DaemonSession {
             routes: self.routes.clone(),
             heartbeats: true,
             cancels: true,
+            progress: true,
         };
         write_line(&mut write, &open).await?;
         let nonce = match read_reply(&mut read).await? {
@@ -290,13 +317,14 @@ impl DaemonSession {
         };
         let signature = self.key.prove(&nonce, token.as_deref());
         write_line(&mut write, &SessionProof { signature }).await?;
-        let (lease, heartbeats, cancels) = match read_reply(&mut read).await? {
+        let (lease, heartbeats, cancels, progress) = match read_reply(&mut read).await? {
             DataResponse::SessionOpened {
                 lease,
                 lease_id,
                 expires_at_ms,
                 heartbeats,
                 cancels,
+                progress,
             } => (
                 HeldLease {
                     token: lease,
@@ -305,6 +333,7 @@ impl DaemonSession {
                 },
                 heartbeats,
                 cancels,
+                progress,
             ),
             DataResponse::Error { message, .. } => return Err(refused(&message)),
             _ => return Err(refused("unexpected daemon response")),
@@ -324,6 +353,7 @@ impl DaemonSession {
             heard,
             heartbeats,
             cancels,
+            progress,
         }))
     }
 }
@@ -344,6 +374,17 @@ async fn read_replies(
         }
         let reply = match serde_json::from_str::<Incoming>(line.trim()) {
             Ok(Incoming::Reply(reply)) => reply,
+            Ok(Incoming::Progress(report)) => {
+                *lock(&heard) = std::time::Instant::now();
+                let to = lock(&pending)
+                    .as_ref()
+                    .and_then(|map| map.get(&report.progress))
+                    .and_then(|w| w.progress.clone());
+                if let Some(to) = to {
+                    to.relay(&report.params);
+                }
+                continue;
+            }
             Ok(Incoming::Working(_)) => {
                 *lock(&heard) = std::time::Instant::now();
                 continue;
@@ -354,8 +395,8 @@ async fn read_replies(
         let waiter = lock(&pending)
             .as_mut()
             .and_then(|map| map.remove(&reply.id));
-        if let Some(tx) = waiter {
-            let _ = tx.send(reply.response);
+        if let Some(waiter) = waiter {
+            let _ = waiter.reply.send(reply.response);
         }
     }
     lock(&pending).take();
