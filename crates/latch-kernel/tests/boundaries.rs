@@ -440,9 +440,14 @@ fn a_gate_covers_every_spelling_of_its_path() {
     ] {
         assert_eq!(verdict(gated), Verdict::Gate, "{gated}");
     }
-    for other in ["/b", "/b/admins", "/b/%61dmins", "/b/%2561dmin"] {
-        if CanonicalPath::parse(other).is_ok() {
-            assert_eq!(verdict(other), Verdict::Allow, "{other}");
-        }
+    for other in ["/b", "/b/admins", "/b/%61dmins"] {
+        assert_eq!(verdict(other), Verdict::Allow, "{other}");
+    }
+    // The rule may be the escaped side.
+    let path = |raw| CanonicalPath::parse(raw).unwrap();
+    for (prefix, matches) in [("/b/%61dmin", true), ("/b/%61dm", false)] {
+        assert_eq!(path("/b/admin").matches_prefix(&path(prefix)), matches);
+        assert_eq!(path("/b/admin/x").matches_prefix(&path(prefix)), matches);
+        assert_eq!(path("/b/%61dmin").matches_prefix(&path(prefix)), matches);
     }
 }

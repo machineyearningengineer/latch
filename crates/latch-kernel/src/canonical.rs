@@ -179,6 +179,12 @@ impl CanonicalPath {
         &self.0
     }
 
+    /// The path with its escapes decoded, for comparing. Send [`Self::as_str`].
+    #[must_use]
+    pub fn decoded(&self) -> Cow<'_, str> {
+        decode(&self.0)
+    }
+
     /// Segment-boundary prefix match.
     ///
     /// `/v1/users` matches `/v1/users` and `/v1/users/42`, never `/v1/users_admin`.
@@ -190,7 +196,7 @@ impl CanonicalPath {
         if prefix.0 == "/" {
             return true;
         }
-        let (path, prefix) = (decode(&self.0), decode(&prefix.0));
+        let (path, prefix) = (self.decoded(), prefix.decoded());
         path.strip_prefix(&*prefix)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     }
