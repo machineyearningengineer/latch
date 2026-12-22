@@ -17,7 +17,7 @@ the revocation log and never receives a jar. It is P5 in SEAM.md.
   mapping they implement. Until then, nothing here shows that code does what
   the model does.
 - The agent passkey's one-assertion window is the second part of P5, in its
-  own model (lane S3's next pull request).
+  own model, [passkey.qnt](passkey.qnt): see [Agent passkey](#agent-passkey).
 
 ## Topics
 
@@ -38,7 +38,7 @@ Each topic SEAM.md lists for P5, and what checks it. A property is in
 | Logout propagation | `noLoggedOutSession`, `logoutOwnKeys` | `logoutTest`, `logoutOtherDeviceTest`, `logoutOvertakesJarTest`, `overtakenLogoutTest`, `pendingLogoutTest`, `logoutEndsImportTest`, `lostReplyLogoutTest`, `staleLogoutReplayTest`, `noJarRetryTest`, `logoutDropsQueueTest`, `syncOffLogoutTest`, `removedKeyLogoutTest`, `newKeyLogoutTest`, `copyLogoutTest`; window `initImporting` | `logout-noclear`, `logout-keeps-copy`, `logout-by-seq`, `logout-le`, `logout-any-key`, `pending-logout`, `logout-keeps-queue`, `lost-reply-undone`, `lost-logout-undone` |
 | The strict sync-off switch | `offNoLoad`, `lockHolds`, `offQueueEmpty` | `syncOffTest`, `offReplyTest`, `syncOffRestoreTest`, `offDuringImportTest`, `lockDuringImportTest`, `offNoRetryTest`, `offDropsSelectTest`, `offSelectTest`, `lockTest` | `off-jar`, `select-off`, `off-restore`, `off-mid-import`, `lock-mid-import`, `unlock`, `off-keeps-queue`, `off-keeps-select`, `off-reply-ignored`, `retry-jar` |
 | Offline devices | `offQueueEmpty`, `removedWiped`, `importFresh` | `tombstoneTest`, `staleCopyTest`, `deleteRetryTest`, `lostReplyTest`, `offlineReplyTest`, `offNoRetryTest`, `inflightSelectTest`, `overtakenSelectTest`; window `initStale` | `off-keeps-queue`, `removed-keeps-queue`, `retry-jar`, `retry-no-reply`, `inflight-select`, `no-expiry` |
-| Agent passkey, one assertion per approval | Next pull request | | |
+| Agent passkey, one assertion per approval | `oneAssertion`, `approvedOnly`, `challengeBound`, `withinWindow`, `noAssertAfterRevoke`, `counterIncreases` (in `passkey.qnt`) | `assertOnceTest`, `secondCeremonyTest`, `racingChallengeTest`, `crashAfterAssertTest`, `noRearmAfterCrashTest`, `crashUnloadsTest`, `expiryTest`, `lateArmTest`, `revokeTest`, `cancelTest`, `serialTest`; every trace of up to 8 steps from `init` | `unbound-permit`, `late-remove`, `rearm-after-crash`, `counter-not-reserved`, `arm-expired`, `tick-no-disarm`, `revoke-keeps-loaded`, `crash-keeps-loaded`, `cancel-keeps-loaded`, `two-armed` (in `passkey-mutants.mjs`) |
 
 ## Properties
 
@@ -238,6 +238,88 @@ scenario that reaches it from `init` gives the harness its setup.
 | `act.arg` on `receive` | The reply's outcome tag |
 
 Every other field (`seen`, `dels`, `loSeen`, `delHeard`, `selDel`,
-`imports`, `admits`, `nImp`, `taken`, `reordered`, `checked`, a frame's and a
+`imports`, `admits`, `nImp`, `heard`, `reordered`, `checked`, a frame's and a
 slot's `fromCopy`, a slot's `id`, and the flags) is a ghost
 for the properties and is not compared.
+
+## Agent passkey
+
+[passkey.qnt](passkey.qnt) models SEAM.md's agent passkey (Passkeys and
+WebAuthn): a passkey Relay holds for one Identity and site, which signs only
+for a ceremony a person approved, once per approval, before the approval
+expires and never after a revoke. It states what lane I1's mechanism must
+achieve, not how. Its authenticator has two things CDP's virtual
+authenticator does not obviously have: a permit bound to one challenge, and
+a permit consumed by the assertion itself rather than by Relay after it
+sees `credentialAsserted`. The mutants `unbound-permit` and `late-remove`
+show what goes wrong without each. I1 must show a mechanism with both, or
+the agent passkey stays off (SEAM.md's feasibility gate).
+
+Processes: the person approves (C4); Relay arms one approval at a time,
+marking it consumed and reserving the next signature counter value durably
+before it loads the credential with a permit for the approved challenge,
+and disarms at expiry, on a cancelled ceremony and on a revoke; the page
+starts ceremonies with any challenge, as many as it likes; the
+authenticator signs a live ceremony only while loaded and only for the
+permitted challenge, and drops the credential as it signs. A crash loses the
+authenticator, the live ceremonies and any assertion event not yet seen;
+approvals and the stored counter survive.
+
+| Property | Holds |
+|---|---|
+| `oneAssertion` | At most one assertion per approval, across crashes and racing ceremonies |
+| `approvedOnly` | Every assertion belongs to an approval |
+| `challengeBound` | Every assertion signs its approval's challenge |
+| `withinWindow` | Every assertion falls before its approval expires |
+| `noAssertAfterRevoke` | Nothing is signed after a revoke |
+| `counterIncreases` | The signature counter strictly increases, across crashes |
+
+Checks (CI's `passkey` job in `.github/workflows/p5.yml` runs them all):
+
+```sh
+quint typecheck spec/p5/passkey.qnt
+quint test spec/p5/passkey.qnt
+quint run spec/p5/passkey.qnt --invariant SAFETY --max-steps 30 --max-samples 100000
+quint run spec/p5/passkey.qnt --invariant SAFETY --observation twoAsserted --max-steps 30 --max-samples 100000
+quint verify spec/p5/passkey.qnt --invariant SAFETY --max-steps 8
+node spec/p5/passkey-mutants.mjs
+```
+
+- **Scenarios.** 11, listed by topic above.
+- **Observations.** Two assertions in one trace (`twoAsserted`) and a crash
+  after an assertion Relay never saw (`crashedAfterAssert`).
+- **Bounded check.** `quint verify` checks SAFETY over every trace of up to
+  8 steps from `init`, over every approval, ceremony slot and challenge.
+- **Mutants.** 10, each removing one guard or rule, through the shared
+  runner; every one is caught by a scenario or the random runs, and three
+  (`unbound-permit`, `late-remove`, `rearm-after-crash`) also by the 8-step
+  check on its own.
+- **Bounds.** Two approvals, three ceremony slots, two challenges, an
+  approval lifetime of two ticks and five ticks in all. A challenge stands
+  for everything an approval binds (challenge, RP ID, origin, account,
+  agent, epoch).
+- **Not modelled.** The private key's custody and encryption, the inbox
+  item's wording, receipts, and CDP itself. Whether a real mechanism has a
+  challenge-bound, self-consuming permit is I1's feasibility question; this
+  model says what follows if it does.
+
+Driver (lane I1, when it builds the mechanism):
+
+| Action | Call |
+|---|---|
+| `approve(a, c)` | A person approves inbox item a for challenge c |
+| `startCeremony(i, c)`, `cancel(i)` | The test page calls `navigator.credentials.get` with challenge c, or aborts it |
+| `arm(a, i)` | Relay arms approval a: marks it consumed, reserves the counter, loads the credential |
+| `assertion(i)` | The authenticator signs ceremony i (observed, not called) |
+| `observe(a)` | Relay handles `credentialAsserted` for approval a |
+| `tick`, `revoke`, `crash` | The harness clock, a lease revoke, killing the browser |
+
+| Variable | Observed field |
+|---|---|
+| `s.ap` | Relay's approval records |
+| `s.loaded`, `s.permitCh`, `s.authCtr` | Whether the credential is in the authenticator, its permit and its counter |
+| `s.armedAp`, `s.stored`, `s.pending`, `s.revoked`, `s.now` | Relay's armed approval, stored counter, unseen events, revoke state and clock |
+| `s.cer` | The test page's live ceremonies |
+
+`asserts`, `lastCtr`, `ctrReused` and `afterRevoke` are ghosts. Not
+replayed yet: I1 has not built the mechanism.

@@ -1,0 +1,52 @@
+#!/usr/bin/env node
+// Mutation check for the agent passkey model (spec/p5/README.md, "Agent
+// passkey"). The runner is spec/tools/mutants.mjs.
+//
+// Usage: node spec/p5/passkey-mutants.mjs [name ...]   (quint on PATH)
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { checkMutants } from '../tools/mutants.mjs'
+
+const here = dirname(fileURLToPath(import.meta.url))
+
+// [name, what it breaks, text in passkey.qnt, replacement, bounded window (optional)]
+const MUTANTS = [
+  ['unbound-permit', 'the authenticator signs a ceremony for any challenge while loaded',
+    '      c.ch == s.permitCh,\n',
+    '', 'init'],
+  ['late-remove', 'the credential stays loaded after it signs, until Relay sees the event',
+    '        loaded: false,\n        asserts:',
+    '        asserts:', 'init'],
+  ['rearm-after-crash', 'an approval armed before a crash is armed again',
+    '      x.st == "open",',
+    '      (x.st == "open" or x.st == "armed"),', 'init'],
+  ['counter-not-reserved', 'arming does not reserve the counter durably, so a crash reuses it',
+    '        stored: s.stored + 1,\n',
+    ''],
+  ['arm-expired', 'an expired approval is armed',
+    '      s.now <= x.exp,\n',
+    ''],
+  ['tick-no-disarm', 'expiry does not disarm',
+    "      s' = if (s.armedAp != NONE and st.now > s.ap.get(s.armedAp).exp) disarm(st) else st,",
+    "      s' = st,"],
+  ['revoke-keeps-loaded', 'a revoke leaves the credential loaded',
+    'val st = disarm({ ...s, revoked: true })',
+    'val st = { ...s, revoked: true }'],
+  ['crash-keeps-loaded', 'a crash leaves the credential loaded without its approval',
+    "    s' = { ...s, loaded: false, permitCh: NONE, armedAp: NONE, pending: Set(),",
+    "    s' = { ...s, armedAp: NONE, pending: Set(),"],
+  ['cancel-keeps-loaded', 'a cancelled ceremony leaves the credential loaded',
+    "      s' = if (s.loaded and s.cer.get(i).ch == s.permitCh) disarm(st) else st,",
+    "      s' = st,"],
+  ['two-armed', 'a second approval is armed while one is',
+    '      s.armedAp == NONE,\n',
+    ''],
+]
+
+// The bounded check's depth; spec/p5/README.md and p5.yml use the same.
+checkMutants({
+  label: 'Passkey',
+  path: join(here, 'passkey.qnt'),
+  mutants: MUTANTS,
+  windowSteps: '8',
+})

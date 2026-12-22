@@ -770,6 +770,21 @@ decides:
   turns its switch off at once) and ignores a state older than the last it
   applied.
 
+The agent passkey half of P5 is
+[spec/p5/passkey.qnt](../spec/p5/README.md#agent-passkey), checked by the
+same workflow. It states what I1's mechanism must do, and decides:
+- Relay arms one approval at a time; arming marks the approval consumed and
+  reserves the next signature counter value, both durably, before the
+  credential is loaded, so a crash never lets an approval sign twice or a
+  counter value repeat;
+- the authenticator's permit names the approved challenge (standing for
+  everything the approval binds) and is consumed by the assertion itself,
+  not by Relay after it sees `credentialAsserted`; without either, a page
+  racing a second ceremony gets a second signature;
+- expiry, a cancelled ceremony, a revoke and a crash each unload the
+  credential at once; an approval armed and then lost to a crash or a
+  cancel is spent, and the person approves again.
+
 Each model states its bounds. Bounded checks do
 not prove arbitrary sizes or that the code refines the spec; the plans say
 so where they make claims.
@@ -817,6 +832,9 @@ then pass adversarial tests: a page racing a second ceremony, concurrent
 requests, cancellation, a crash mid-ceremony and revoke. A finite suite
 cannot prove the property for every page; it checks the mechanism. If no
 mechanism works, the agent passkey stays off, and that is a valid finish.
+P5's [passkey model](../spec/p5/README.md#agent-passkey) states what the
+mechanism must achieve and shows, by its mutants, what fails without a
+challenge-bound permit that the assertion consumes.
 We do not fork Chromium for WebAuthn, as Executor Browse does.
 
 ## Decisions (Owen, 2026-12-20)
