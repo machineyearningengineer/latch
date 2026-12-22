@@ -21,7 +21,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::ipc::{DataRequest, DataResponse, IPC_TIMEOUT, IpcError, send_data};
 use super::session::{HEARTBEAT, SessionCancel, SessionProof, SessionReply, Working};
 use crate::pipe::mcp::session::{SessionKey, encode_presenter};
-use crate::pipe::mcp::stdio::io::start_write;
+use crate::pipe::mcp::stdio::io::{Unsent, start_write};
 
 /// How long a request waits hearing nothing from the daemon, not even that it is still
 /// working, before its reply counts as lost.
@@ -371,21 +371,20 @@ fn spawn_writer(mut write: OwnedWriteHalf, pending: Pending) -> mpsc::UnboundedS
             if lock(&pending).is_none() {
                 break;
             }
+            let always = || Ok::<(), std::convert::Infallible>(());
             let first = match written.as_mut() {
                 // Its request was dropped before a byte of it went out: it is never sent.
-                Some(caller) => match start_write(&mut write, &line, caller.closed()).await {
+                Some(caller) => {
+                    match start_write(&mut write, &line, caller.closed(), always).await {
+                        Ok(first) => first,
+                        Err(Unsent::Left) => continue,
+                        Err(Unsent::Refused(never)) => match never {},
+                    }
+                }
+                None => match start_write(&mut write, &line, std::future::pending(), always).await {
                     Ok(first) => first,
-                    Err(()) => continue,
-                },
-                None => match start_write(
-                    &mut write,
-                    &line,
-                    std::future::pending::<std::convert::Infallible>(),
-                )
-                .await
-                {
-                    Ok(first) => first,
-                    Err(never) => match never {},
+                    Err(Unsent::Left) => continue,
+                    Err(Unsent::Refused(never)) => match never {},
                 },
             };
             // A byte is in: the rest of the line follows, whoever still waits for it.

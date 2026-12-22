@@ -2,8 +2,10 @@
 //! all, and a line half read stays for the next reader.
 
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::Poll;
 
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
@@ -17,14 +19,40 @@ pub(super) type Recheck = Box<dyn Fn() -> Result<(), McpError> + Send + Sync>;
 /// later request at the queue, not in memory.
 const QUEUE_BYTES: usize = 16 << 20;
 
-/// How often a line waiting for room in the pipe checks again that its call may be sent.
-const RECHECK_EVERY: Duration = Duration::from_secs(1);
+/// Most bytes of lines latch queues on its own, cancels and refusals, for one child. Past it the
+/// child is not reading: it takes no further line and is replaced.
+const CONTROL_BYTES: usize = 1 << 20;
 
 struct Frame {
     line: Vec<u8>,
     written: Option<oneshot::Sender<Result<(), McpError>>>,
     recheck: Option<Recheck>,
+    /// Set once a byte of this line went out.
+    started: Option<Arc<AtomicBool>>,
+    /// For a cancel: written only if the line it cancels started.
+    after: Option<Arc<AtomicBool>>,
     _queued: Option<OwnedSemaphorePermit>,
+}
+
+impl Frame {
+    fn control(line: Vec<u8>, after: Option<Arc<AtomicBool>>, held: OwnedSemaphorePermit) -> Self {
+        Self {
+            line,
+            written: None,
+            recheck: None,
+            started: None,
+            after,
+            _queued: Some(held),
+        }
+    }
+}
+
+/// Why a line never started out.
+pub(crate) enum Unsent<G> {
+    /// Its caller stopped waiting.
+    Left,
+    /// Its check refused it.
+    Refused(G),
 }
 
 /// The child's stdin, written by a task of its own in the order lines are queued. A caller
@@ -35,28 +63,40 @@ struct Frame {
 pub(super) struct Stdin {
     tx: mpsc::UnboundedSender<Frame>,
     queued: Arc<Semaphore>,
+    control: Arc<Semaphore>,
     budget: usize,
+    /// Set once latch's own lines overflowed: the child takes no further request.
+    overflowed: Arc<AtomicBool>,
 }
 
 impl Stdin {
     pub(super) fn spawn<W: AsyncWrite + Unpin + Send + 'static>(stdin: W) -> Self {
-        Self::spawn_with(stdin, QUEUE_BYTES)
+        Self::spawn_with(stdin, QUEUE_BYTES, CONTROL_BYTES)
     }
 
-    fn spawn_with<W: AsyncWrite + Unpin + Send + 'static>(mut stdin: W, budget: usize) -> Self {
+    fn spawn_with<W: AsyncWrite + Unpin + Send + 'static>(
+        mut stdin: W,
+        budget: usize,
+        control: usize,
+    ) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel::<Frame>();
         tokio::spawn(async move {
             while let Some(mut frame) = rx.recv().await {
+                // A cancel for a line that never went out cancels nothing.
+                if frame.after.as_ref().is_some_and(|a| !a.load(Ordering::SeqCst)) {
+                    continue;
+                }
                 let first = match frame.written.as_mut() {
                     Some(caller) => {
-                        let left = left(caller, frame.recheck.as_ref());
-                        match start_write(&mut stdin, &frame.line, left).await {
+                        let recheck = frame.recheck.as_ref();
+                        let check = || recheck.map_or(Ok(()), |check| check());
+                        match start_write(&mut stdin, &frame.line, caller.closed(), check).await {
                             Ok(first) => first,
                             // Its caller stopped waiting before a byte went out, as a cancelled
                             // call does: it is never sent.
-                            Err(None) => continue,
+                            Err(Unsent::Left) => continue,
                             // Its session ended while it waited: it is never sent.
-                            Err(Some(refused)) => {
+                            Err(Unsent::Refused(refused)) => {
                                 if let Some(caller) = frame.written.take() {
                                     let _ = caller.send(Err(refused));
                                 }
@@ -64,17 +104,20 @@ impl Stdin {
                             }
                         }
                     }
-                    None => match start_write(
-                        &mut stdin,
-                        &frame.line,
-                        std::future::pending::<std::convert::Infallible>(),
-                    )
-                    .await
-                    {
-                        Ok(first) => first,
-                        Err(never) => match never {},
-                    },
+                    None => {
+                        let always = || Ok::<(), std::convert::Infallible>(());
+                        match start_write(&mut stdin, &frame.line, std::future::pending(), always)
+                            .await
+                        {
+                            Ok(first) => first,
+                            Err(Unsent::Left) => continue,
+                            Err(Unsent::Refused(never)) => match never {},
+                        }
+                    }
                 };
+                if let (Ok(1..), Some(started)) = (&first, &frame.started) {
+                    started.store(true, Ordering::SeqCst);
+                }
                 let res = match first {
                     Ok(0) => Err(McpError::Process("stdin closed".to_owned())),
                     Ok(n) => write_rest(&mut stdin, &frame.line, n).await,
@@ -93,18 +136,25 @@ impl Stdin {
         Self {
             tx,
             queued: Arc::new(Semaphore::new(budget)),
+            control: Arc::new(Semaphore::new(control)),
             budget,
+            overflowed: Arc::new(AtomicBool::new(false)),
         }
     }
 
     /// Writes `line` and waits until it is written. A line that never started is `Process`, or
-    /// what `recheck` returned if it refused the line before it started.
+    /// what `recheck` returned if it refused the line just before it would have started.
+    /// `started` is set once a byte of it went out.
     pub(super) async fn write(
         &self,
         line: Vec<u8>,
         recheck: Option<Recheck>,
+        started: Option<Arc<AtomicBool>>,
     ) -> Result<(), McpError> {
         let unsent = || McpError::Process("stdin closed".to_owned());
+        if self.overflowed.load(Ordering::SeqCst) {
+            return Err(McpError::Process("the server stopped reading".to_owned()));
+        }
         let bytes = u32::try_from(line.len().min(self.budget)).unwrap_or(u32::MAX);
         let queued = Arc::clone(&self.queued)
             .acquire_many_owned(bytes)
@@ -116,66 +166,62 @@ impl Stdin {
                 line,
                 written: Some(written),
                 recheck,
+                started,
+                after: None,
                 _queued: Some(queued),
             })
             .map_err(|_| unsent())?;
         done.await.map_err(|_| unsent())?
     }
 
-    /// Queues `line` without waiting for it.
+    /// Queues `line`, a refusal latch sends on its own, without waiting for it.
     pub(super) fn queue(&self, line: Vec<u8>) {
-        let _ = self.tx.send(Frame {
-            line,
-            written: None,
-            recheck: None,
-            _queued: None,
-        });
+        self.queue_control(line, None);
     }
-}
 
-/// Ends once the caller stops waiting (None) or its call may no longer be sent (the refusal).
-async fn left(
-    caller: &mut oneshot::Sender<Result<(), McpError>>,
-    recheck: Option<&Recheck>,
-) -> Option<McpError> {
-    let refused = || recheck.and_then(|check| check().err());
-    if caller.is_closed() {
-        return None;
+    /// Queues `line`, a cancel, to go out only if the line whose `started` this is went out.
+    pub(super) fn queue_cancel(&self, line: Vec<u8>, started: Arc<AtomicBool>) {
+        self.queue_control(line, Some(started));
     }
-    if let Some(refused) = refused() {
-        return Some(refused);
-    }
-    loop {
-        tokio::select! {
-            () = caller.closed() => return None,
-            () = tokio::time::sleep(RECHECK_EVERY) => {
-                if let Some(refused) = refused() {
-                    return Some(refused);
-                }
+
+    fn queue_control(&self, line: Vec<u8>, after: Option<Arc<AtomicBool>>) {
+        let bytes = u32::try_from(line.len()).unwrap_or(u32::MAX);
+        match Arc::clone(&self.control).try_acquire_many_owned(bytes) {
+            Ok(held) => {
+                let _ = self.tx.send(Frame::control(line, after, held));
             }
+            Err(_) => self.overflowed.store(true, Ordering::SeqCst),
         }
     }
 }
 
-/// Starts writing `line`, unless `gone` ends first, in which case not a byte of it went out.
-/// Once this returns a count, a byte is in and the rest of the line must follow.
+/// Starts writing `line`, unless `gone` ends first or `check` refuses it, in which case not a
+/// byte of it went out. `check` runs each time the line could go, just before it does. Once
+/// this returns a count, a byte is in and the rest of the line must follow.
 pub(crate) async fn start_write<W: AsyncWrite + Unpin, G>(
     w: &mut W,
     line: &[u8],
-    gone: impl Future<Output = G>,
-) -> Result<std::io::Result<usize>, G> {
-    tokio::pin!(gone);
-    loop {
-        tokio::select! {
-            biased;
-            why = &mut gone => return Err(why),
-            // A write that has not finished took nothing, so dropping it here is safe.
-            res = w.write(line) => match res {
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                other => return Ok(other),
-            },
+    gone: impl Future<Output = ()>,
+    mut check: impl FnMut() -> Result<(), G>,
+) -> Result<std::io::Result<usize>, Unsent<G>> {
+    let mut gone = std::pin::pin!(gone);
+    std::future::poll_fn(|cx| {
+        if gone.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(Unsent::Left));
         }
-    }
+        if let Err(refused) = check() {
+            return Poll::Ready(Err(Unsent::Refused(refused)));
+        }
+        loop {
+            // Pending took nothing; a later poll, woken when there is room, checks again.
+            match Pin::new(&mut *w).poll_write(cx, line) {
+                Poll::Ready(Err(e)) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Poll::Ready(res) => return Poll::Ready(Ok(res)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    })
+    .await
 }
 
 /// Writes a request line. Only a write that took no byte is `Process`: the server saw nothing.
@@ -326,7 +372,7 @@ mod tests {
         let writing = tokio::spawn({
             let stdin = stdin.clone();
             let long = long.clone().into_bytes();
-            async move { stdin.write(long, None).await }
+            async move { stdin.write(long, None, None).await }
         });
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         writing.abort();
@@ -371,12 +417,12 @@ mod tests {
         let first = format!("{}\n", "a".repeat(64));
         let blocked = tokio::spawn({
             let (stdin, first) = (stdin.clone(), first.clone().into_bytes());
-            async move { stdin.write(first, None).await }
+            async move { stdin.write(first, None, None).await }
         });
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let dropped = tokio::spawn({
             let stdin = stdin.clone();
-            async move { stdin.write(b"dropped\n".to_vec(), None).await }
+            async move { stdin.write(b"dropped\n".to_vec(), None, None).await }
         });
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         dropped.abort();
@@ -407,7 +453,7 @@ mod tests {
         stdin.queue(b"1234567\n".to_vec());
         let left = tokio::spawn({
             let stdin = stdin.clone();
-            async move { stdin.write(b"dropped\n".to_vec(), None).await }
+            async move { stdin.write(b"dropped\n".to_vec(), None, None).await }
         });
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         left.abort();
@@ -426,7 +472,7 @@ mod tests {
         let first = format!("{}\n", "a".repeat(64));
         let blocked = tokio::spawn({
             let (stdin, first) = (stdin.clone(), first.clone().into_bytes());
-            async move { stdin.write(first, None).await }
+            async move { stdin.write(first, None, None).await }
         });
         let revoked = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let check = Arc::clone(&revoked);
@@ -439,7 +485,7 @@ mod tests {
         });
         let queued = tokio::spawn({
             let stdin = stdin.clone();
-            async move { stdin.write(b"queued\n".to_vec(), Some(recheck)).await }
+            async move { stdin.write(b"queued\n".to_vec(), Some(recheck), None).await }
         });
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         revoked.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -458,13 +504,13 @@ mod tests {
     #[tokio::test]
     async fn queued_lines_are_bounded_in_bytes() {
         let (pipe, far) = tokio::io::duplex(8);
-        let stdin = Stdin::spawn_with(pipe, 128);
+        let stdin = Stdin::spawn_with(pipe, 128, CONTROL_BYTES);
         let mut writers = Vec::new();
         for n in 0..4 {
             let stdin = stdin.clone();
             writers.push(tokio::spawn(async move {
                 stdin
-                    .write(format!("{n}{}\n", "x".repeat(62)).into_bytes(), None)
+                    .write(format!("{n}{}\n", "x".repeat(62)).into_bytes(), None, None)
                     .await
             }));
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -483,5 +529,59 @@ mod tests {
         let lines: Vec<_> = got.lines().map(|l| &l[..1]).collect();
         assert_eq!(lines, ["0", "1", "2", "3"]);
         assert_eq!(queued.available_permits(), 128);
+    }
+
+    /// A line checked while the pipe was full, its session revoked before the pipe had room,
+    /// is checked again when it could go, and never goes.
+    #[tokio::test]
+    async fn a_line_is_checked_again_when_the_pipe_has_room() {
+        let (pipe, far) = tokio::io::duplex(8);
+        let stdin = Stdin::spawn(pipe);
+        stdin.queue(b"1234567\n".to_vec());
+        let revoked = Arc::new(AtomicBool::new(false));
+        let check = Arc::clone(&revoked);
+        let recheck: Recheck = Box::new(move || {
+            if check.load(Ordering::SeqCst) {
+                Err(McpError::Upstream("revoked".to_owned()))
+            } else {
+                Ok(())
+            }
+        });
+        let queued = tokio::spawn({
+            let stdin = stdin.clone();
+            async move { stdin.write(b"queued\n".to_vec(), Some(recheck), None).await }
+        });
+        // Checked and waiting for room; then revoked; then the reader makes room at once.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        revoked.store(true, Ordering::SeqCst);
+        drop(stdin);
+        assert_eq!(read_all(far).await, "1234567\n");
+        assert!(queued.await.unwrap().is_err());
+    }
+
+    /// A cancel goes out only for a line that started out.
+    #[tokio::test]
+    async fn a_cancel_goes_out_only_for_a_line_that_left() {
+        let (pipe, far) = tokio::io::duplex(64);
+        let stdin = Stdin::spawn(pipe);
+        let (sent, unsent) = (Arc::default(), Arc::default());
+        stdin.write(b"call 1\n".to_vec(), None, Some(Arc::clone(&sent))).await.unwrap();
+        stdin.queue_cancel(b"cancel 1\n".to_vec(), sent);
+        stdin.queue_cancel(b"cancel 2\n".to_vec(), unsent);
+        drop(stdin);
+        assert_eq!(read_all(far).await, "call 1\ncancel 1\n");
+    }
+
+    /// Latch's own lines overflowing a child that stopped reading retire it: it takes no
+    /// further request.
+    #[tokio::test]
+    async fn a_child_that_stops_reading_takes_no_request_past_the_control_bound() {
+        let (pipe, _far) = tokio::io::duplex(8);
+        let stdin = Stdin::spawn_with(pipe, QUEUE_BYTES, 16);
+        stdin.queue(b"0123456789\n".to_vec());
+        stdin.queue(b"0123456789\n".to_vec());
+        let write = stdin.write(b"call\n".to_vec(), None, None);
+        let res = tokio::time::timeout(std::time::Duration::from_secs(2), write).await;
+        assert!(matches!(res, Ok(Err(McpError::Process(_)))), "{res:?}");
     }
 }
