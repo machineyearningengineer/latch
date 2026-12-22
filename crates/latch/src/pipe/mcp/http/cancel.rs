@@ -18,14 +18,16 @@ use crate::store::Store;
 /// How long the cancel itself may take.
 pub(crate) const CANCEL_WAIT: Duration = Duration::from_secs(10);
 
-/// Cancels spawned in this process and not yet done.
+/// Cancels spawned in this process and not yet done, and script workers that may still drop a
+/// call and so spawn one.
 static PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Counts a cancel as pending until its task ends, however it ends.
-struct Pending;
+/// Counts as pending until dropped, however it ends: a cancel's task, or a script's worker,
+/// which may drop a call as it winds down after its request was cancelled.
+pub(crate) struct Pending;
 
 impl Pending {
-    fn start() -> Self {
+    pub(crate) fn start() -> Self {
         PENDING.fetch_add(1, Ordering::SeqCst);
         Self
     }
@@ -241,32 +243,22 @@ impl Drop for Hold {
         let Some((holds, client, db)) = self.0.take() else {
             return;
         };
-        let ended = {
-            let mut map = lock(&holds.0);
-            let Some((n, ended)) = map.get_mut(&client) else {
-                return;
-            };
-            *n -= 1;
-            if *n > 0 {
-                return;
-            }
-            let ended = *ended;
-            map.remove(&client);
-            ended
+        // Under the lock a returning client's resume takes, so its new pins are never lost.
+        let mut map = lock(&holds.0);
+        let Some((n, ended)) = map.get_mut(&client) else {
+            return;
         };
-        if ended {
-            let forget = move || {
-                if let Err(error) = Store::open(&db)
-                    .and_then(|store| store.delete_client_upstream_sessions(&client))
-                {
-                    tracing::warn!(%error, "could not clear an ended session's upstream sessions");
-                }
-            };
-            match tokio::runtime::Handle::try_current() {
-                Ok(runtime) => drop(runtime.spawn_blocking(forget)),
-                Err(_) => forget(),
-            }
+        *n -= 1;
+        if *n > 0 {
+            return;
         }
+        if *ended
+            && let Err(error) =
+                Store::open(&db).and_then(|store| store.delete_client_upstream_sessions(&client))
+        {
+            tracing::warn!(%error, "could not clear an ended session's upstream sessions");
+        }
+        map.remove(&client);
     }
 }
 
@@ -357,6 +349,31 @@ mod tests {
             drop(hold);
             assert_eq!(pinned(&store), resumed, "resumed={resumed}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A session that ended and comes straight back after its last cancel keeps the pin it
+    /// makes then: the ended session's cleanup is done before the return is seen.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_that_returns_after_its_cleanup_keeps_its_new_pin() {
+        let dir = std::env::temp_dir().join(format!("latch-holds-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("state.db");
+        let store = Store::open(&db).unwrap();
+        let holds = Holds::default();
+        store
+            .upsert_upstream_session("web", "c", "s-1", "2025-11-25", now_unix_ms())
+            .unwrap();
+        let hold = holds.hold("c", &db);
+        assert!(!holds.may_forget("c"));
+        drop(hold);
+        holds.resume("c");
+        store
+            .upsert_upstream_session("web", "c", "s-2", "2025-11-25", now_unix_ms())
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let pin = store.get_upstream_session("web", "c").unwrap();
+        assert!(pin.is_some(), "the returning session lost its new pin");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

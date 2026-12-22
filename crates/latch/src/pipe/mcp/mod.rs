@@ -166,6 +166,25 @@ pub(crate) fn dispatch_check() -> Option<session::SessionCheck> {
     SESSION.try_with(Clone::clone).ok().flatten()
 }
 
+/// What checks again, just before a call's line starts out, both its agent session and whether
+/// its script may still send it: a call marked and then queued behind another's write.
+pub(crate) fn dispatch_recheck() -> Option<Box<dyn Fn() -> Result<(), McpError> + Send + Sync>> {
+    let session = dispatch_check();
+    let script = eval::dispatch_recheck();
+    if session.is_none() && script.is_none() {
+        return None;
+    }
+    Some(Box::new(move || {
+        if let Some(check) = &session {
+            check.verify()?;
+        }
+        if let Some(script) = &script {
+            script().map_err(|reason| McpError::Upstream(format!("not sent: {reason}")))?;
+        }
+        Ok(())
+    }))
+}
+
 /// Asks the upstream to report progress on a `tools/call`, so a long call that keeps reporting
 /// never goes silent. The token is the request's own id, unique on its connection.
 pub(crate) fn ask_progress(method: &str, params: Option<Value>, id: u64) -> Option<Value> {

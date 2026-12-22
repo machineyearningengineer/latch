@@ -382,14 +382,15 @@ fn spawn_writer(mut write: OwnedWriteHalf, pending: Pending) -> mpsc::UnboundedS
             let first = match written.as_mut() {
                 // Its request was dropped before a byte of it went out: it is never sent.
                 Some(caller) => {
-                    match start_write(&mut write, &line, caller.closed(), always).await {
+                    match start_write(&mut write, &line, caller.closed(), always, None).await {
                         Ok(first) => first,
                         Err(Unsent::Left) => continue,
                         Err(Unsent::Refused(never)) => match never {},
                     }
                 }
                 None => {
-                    match start_write(&mut write, &line, std::future::pending(), always).await {
+                    match start_write(&mut write, &line, std::future::pending(), always, None).await
+                    {
                         Ok(first) => first,
                         Err(Unsent::Left) => continue,
                         Err(Unsent::Refused(never)) => match never {},

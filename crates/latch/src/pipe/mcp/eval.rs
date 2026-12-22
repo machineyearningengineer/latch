@@ -26,8 +26,8 @@ use tokio::sync::Semaphore;
 use super::protocol::McpCallResult;
 
 mod ledger;
-pub(crate) use ledger::note_dispatch;
 use ledger::{CallLedger, CallMark, DISPATCH, ITEM, InFlightCall, ItemState, refuse_reason};
+pub(crate) use ledger::{dispatch_recheck, note_dispatch};
 
 /// Hard memory limit per Luau VM (`4 MB`).
 pub const MAX_VM_MEMORY_BYTES: usize = 4 * 1024 * 1024;
@@ -305,7 +305,11 @@ impl EvalPool {
         // Dropped, as when the agent cancels the request, the script sends nothing more, even
         // a call its VM reaches before it next looks for the cancel.
         let _stop = StopOnDrop(Arc::clone(&ledger));
+        // A worker still winding down after its request was cancelled may yet drop an HTTP call:
+        // a drain before exit waits for it, and so for that call's cancel.
+        let pending = super::http::Pending::start();
         let join = tokio::task::spawn_blocking(move || {
+            let _pending = pending;
             let _active_guard = _active_guard;
             let local = tokio::task::LocalSet::new();
             rt_handle.block_on(local.run_until(TIMER.scope(tx.clone(), async move {

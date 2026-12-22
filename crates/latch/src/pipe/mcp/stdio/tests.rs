@@ -132,17 +132,30 @@ msg = json.loads(sys.stdin.readline())
 res = {"protocolVersion": "2025-11-25", "capabilities": {}, "serverInfo": {"name": "s", "version": "1"}}
 sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": res}) + "\n")
 sys.stdout.flush()
+step = 0
 while True:
+    step += 1
     for n in range(1, 50):
-        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": n, "result": {"early": True}}) + "\n")
+        if sys.argv[1] == "progress":
+            note = {"progressToken": n, "progress": step}
+            out = {"jsonrpc": "2.0", "method": "notifications/progress", "params": note}
+        else:
+            out = {"jsonrpc": "2.0", "id": n, "result": {"early": True}}
+        sys.stdout.write(json.dumps(out) + "\n")
     sys.stdout.flush()
     time.sleep(0.2)
 "#;
 
-/// Replies to a request not yet written are passed over, and do not hold the call past its
-/// silence window.
+/// Replies to a request not yet written are passed over, and neither they nor progress on it
+/// hold the call past its silence window.
 #[tokio::test]
 async fn replies_to_an_unsent_request_never_extend_its_silence() {
+    for kind in ["reply", "progress"] {
+        an_unsent_request_goes_silent(kind).await;
+    }
+}
+
+async fn an_unsent_request_goes_silent(kind: &str) {
     let dir = std::env::temp_dir().join(format!("latch-stdio-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir_all(&dir).unwrap();
     let script = dir.join("early.py");
@@ -150,7 +163,7 @@ async fn replies_to_an_unsent_request_never_extend_its_silence() {
     let cfg: RouteConfig = serde_json::from_value(json!({
         "kind": "stdio",
         "command": "python3",
-        "args": [script.display().to_string()],
+        "args": [script.display().to_string(), kind],
         "silence_secs": 1,
     }))
     .unwrap();
@@ -172,8 +185,43 @@ async fn replies_to_an_unsent_request_never_extend_its_silence() {
         proc.exchange(id, line, "tools/call", None, None),
     )
     .await
-    .expect("early replies held the call past its silence window");
+    .unwrap_or_else(|_| panic!("early {kind} held the call past its silence window"));
     assert!(matches!(res, Err(McpError::OutcomeUnknown(_))), "{res:?}");
     let _ = proc.child.kill().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+const STOPS_READING: &str = r#"
+import json, sys, time
+msg = json.loads(sys.stdin.readline())
+ask = {"jsonrpc": "2.0", "id": "z" * (512 << 10), "method": "roots/list"}
+res = {"protocolVersion": "2025-11-25", "capabilities": {}, "serverInfo": {"name": "s", "version": "1"}}
+sys.stdout.write(json.dumps(ask) + "\n")
+sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": res}) + "\n")
+sys.stdout.flush()
+time.sleep(60)
+"#;
+
+/// A child that stops reading while latch's refusal of its request fills the pipe fails its
+/// start within its silence window, not waiting for ever to be told it started.
+#[tokio::test]
+async fn a_child_that_stops_reading_fails_its_start() {
+    let dir = std::env::temp_dir().join(format!("latch-stdio-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("stops.py");
+    std::fs::write(&script, STOPS_READING).unwrap();
+    let cfg: RouteConfig = serde_json::from_value(json!({
+        "kind": "stdio",
+        "command": "python3",
+        "args": [script.display().to_string()],
+        "silence_secs": 1,
+    }))
+    .unwrap();
+    let ring = Arc::new(Mutex::new(VecDeque::new()));
+    let start = StdioProcess::spawn_and_init("stops", &cfg, ring);
+    let res = tokio::time::timeout(Duration::from_secs(5), start)
+        .await
+        .expect("the start waited past its silence window");
+    assert!(matches!(res, Err(McpError::Process(_))), "{:?}", res.err());
     let _ = std::fs::remove_dir_all(dir);
 }

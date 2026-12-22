@@ -23,19 +23,36 @@ const QUEUE_BYTES: usize = 16 << 20;
 /// child is not reading: it takes no further line and is replaced.
 const CONTROL_BYTES: usize = 1 << 20;
 
+/// Whether a byte of a line went out. Set under the lock its write holds while it goes, so a
+/// reader that saw the child answer the line finds it set, never a write still returning.
+#[derive(Clone, Default)]
+pub(crate) struct Started(Arc<std::sync::Mutex<bool>>);
+
+impl Started {
+    pub(crate) fn get(&self) -> bool {
+        *self.lock()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, bool> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 struct Frame {
     line: Vec<u8>,
     written: Option<oneshot::Sender<Result<(), McpError>>>,
     recheck: Option<Recheck>,
     /// Set once a byte of this line went out.
-    started: Option<Arc<AtomicBool>>,
+    started: Option<Started>,
     /// For a cancel: written only if the line it cancels started.
-    after: Option<Arc<AtomicBool>>,
+    after: Option<Started>,
     _queued: Option<OwnedSemaphorePermit>,
 }
 
 impl Frame {
-    fn control(line: Vec<u8>, after: Option<Arc<AtomicBool>>, held: OwnedSemaphorePermit) -> Self {
+    fn control(line: Vec<u8>, after: Option<Started>, held: OwnedSemaphorePermit) -> Self {
         Self {
             line,
             written: None,
@@ -83,18 +100,17 @@ impl Stdin {
         tokio::spawn(async move {
             while let Some(mut frame) = rx.recv().await {
                 // A cancel for a line that never went out cancels nothing.
-                if frame
-                    .after
-                    .as_ref()
-                    .is_some_and(|a| !a.load(Ordering::SeqCst))
-                {
+                if frame.after.as_ref().is_some_and(|a| !a.get()) {
                     continue;
                 }
                 let first = match frame.written.as_mut() {
                     Some(caller) => {
                         let recheck = frame.recheck.as_ref();
                         let check = || recheck.map_or(Ok(()), |check| check());
-                        match start_write(&mut stdin, &frame.line, caller.closed(), check).await {
+                        let started = frame.started.as_ref();
+                        match start_write(&mut stdin, &frame.line, caller.closed(), check, started)
+                            .await
+                        {
                             Ok(first) => first,
                             // Its caller stopped waiting before a byte went out, as a cancelled
                             // call does: it is never sent.
@@ -110,18 +126,15 @@ impl Stdin {
                     }
                     None => {
                         let always = || Ok::<(), std::convert::Infallible>(());
-                        match start_write(&mut stdin, &frame.line, std::future::pending(), always)
-                            .await
-                        {
+                        let gone = std::future::pending();
+                        let started = frame.started.as_ref();
+                        match start_write(&mut stdin, &frame.line, gone, always, started).await {
                             Ok(first) => first,
                             Err(Unsent::Left) => continue,
                             Err(Unsent::Refused(never)) => match never {},
                         }
                     }
                 };
-                if let (Ok(1..), Some(started)) = (&first, &frame.started) {
-                    started.store(true, Ordering::SeqCst);
-                }
                 let res = match first {
                     Ok(0) => Err(McpError::Process("stdin closed".to_owned())),
                     Ok(n) => write_rest(&mut stdin, &frame.line, n).await,
@@ -153,7 +166,7 @@ impl Stdin {
         &self,
         line: Vec<u8>,
         recheck: Option<Recheck>,
-        started: Option<Arc<AtomicBool>>,
+        started: Option<Started>,
     ) -> Result<(), McpError> {
         let unsent = || McpError::Process("stdin closed".to_owned());
         if self.overflowed.load(Ordering::SeqCst) {
@@ -184,11 +197,11 @@ impl Stdin {
     }
 
     /// Queues `line`, a cancel, to go out only if the line whose `started` this is went out.
-    pub(super) fn queue_cancel(&self, line: Vec<u8>, started: Arc<AtomicBool>) {
+    pub(super) fn queue_cancel(&self, line: Vec<u8>, started: Started) {
         self.queue_control(line, Some(started));
     }
 
-    fn queue_control(&self, line: Vec<u8>, after: Option<Arc<AtomicBool>>) {
+    fn queue_control(&self, line: Vec<u8>, after: Option<Started>) {
         let bytes = u32::try_from(line.len()).unwrap_or(u32::MAX);
         match Arc::clone(&self.control).try_acquire_many_owned(bytes) {
             Ok(held) => {
@@ -201,12 +214,14 @@ impl Stdin {
 
 /// Starts writing `line`, unless `gone` ends first or `check` refuses it, in which case not a
 /// byte of it went out. `check` runs each time the line could go, just before it does. Once
-/// this returns a count, a byte is in and the rest of the line must follow.
+/// this returns a count, a byte is in and the rest of the line must follow, and `started`, if
+/// given, was set before the write that took it returned.
 pub(crate) async fn start_write<W: AsyncWrite + Unpin, G>(
     w: &mut W,
     line: &[u8],
     gone: impl Future<Output = ()>,
     mut check: impl FnMut() -> Result<(), G>,
+    started: Option<&Started>,
 ) -> Result<std::io::Result<usize>, Unsent<G>> {
     let mut gone = std::pin::pin!(gone);
     std::future::poll_fn(|cx| {
@@ -217,10 +232,20 @@ pub(crate) async fn start_write<W: AsyncWrite + Unpin, G>(
             return Poll::Ready(Err(Unsent::Refused(refused)));
         }
         loop {
+            // A caller that left during the check, or a write interrupted, sends nothing.
+            if gone.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(Unsent::Left));
+            }
+            let mut mark = started.map(Started::lock);
             // Pending took nothing; a later poll, woken when there is room, checks again.
             match Pin::new(&mut *w).poll_write(cx, line) {
                 Poll::Ready(Err(e)) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Poll::Ready(res) => return Poll::Ready(Ok(res)),
+                Poll::Ready(res) => {
+                    if let (Ok(1..), Some(mark)) = (&res, mark.as_mut()) {
+                        **mark = true;
+                    }
+                    return Poll::Ready(Ok(res));
+                }
                 Poll::Pending => return Poll::Pending,
             }
         }
@@ -568,9 +593,9 @@ mod tests {
     async fn a_cancel_goes_out_only_for_a_line_that_left() {
         let (pipe, far) = tokio::io::duplex(64);
         let stdin = Stdin::spawn(pipe);
-        let (sent, unsent) = (Arc::default(), Arc::default());
+        let (sent, unsent) = (Started::default(), Started::default());
         stdin
-            .write(b"call 1\n".to_vec(), None, Some(Arc::clone(&sent)))
+            .write(b"call 1\n".to_vec(), None, Some(sent.clone()))
             .await
             .unwrap();
         stdin.queue_cancel(b"cancel 1\n".to_vec(), sent);
@@ -590,5 +615,73 @@ mod tests {
         let write = stdin.write(b"call\n".to_vec(), None, None);
         let res = tokio::time::timeout(std::time::Duration::from_secs(2), write).await;
         assert!(matches!(res, Ok(Err(McpError::Process(_)))), "{res:?}");
+    }
+
+    /// A pipe whose write is in before the call that made it returns, as when the writer's
+    /// thread is preempted: it says when the bytes are in, then takes a while to return.
+    struct SlowToReturn(std::sync::mpsc::Sender<()>);
+
+    impl AsyncWrite for SlowToReturn {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let _ = self.0.send(());
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A line the child has, and may already have answered, reads as started even while the
+    /// write that sent it is still returning: its reply is never passed over.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_line_the_child_has_reads_as_started() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stdin = Stdin::spawn(SlowToReturn(tx));
+        let started = Started::default();
+        let write = tokio::spawn({
+            let (stdin, started) = (stdin.clone(), started.clone());
+            async move { stdin.write(b"call\n".to_vec(), None, Some(started)).await }
+        });
+        tokio::task::spawn_blocking(move || rx.recv().unwrap())
+            .await
+            .unwrap();
+        assert!(started.get());
+        assert!(write.await.unwrap().is_ok());
+    }
+
+    /// A caller that leaves while its line is checked sends none of it.
+    #[tokio::test]
+    async fn a_caller_that_leaves_during_the_check_sends_nothing() {
+        let (mut pipe, far) = tokio::io::duplex(64);
+        let left = AtomicBool::new(false);
+        let gone = std::future::poll_fn(|_| {
+            if left.load(Ordering::SeqCst) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        });
+        let check = || {
+            left.store(true, Ordering::SeqCst);
+            Ok::<(), ()>(())
+        };
+        let res = start_write(&mut pipe, b"call\n", gone, check, None).await;
+        assert!(matches!(res, Err(Unsent::Left)));
+        drop(pipe);
+        assert_eq!(read_all(far).await, "");
     }
 }

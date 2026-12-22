@@ -28,7 +28,7 @@ use crate::store::Store;
 
 mod body;
 mod cancel;
-pub(crate) use cancel::{CANCEL_WAIT, drain_cancels, note_route_revoked};
+pub(crate) use cancel::{CANCEL_WAIT, Pending, drain_cancels, note_route_revoked};
 mod reply;
 mod secrets;
 use reply::{answer_to_call, build_mcp_headers, names_dead_session};

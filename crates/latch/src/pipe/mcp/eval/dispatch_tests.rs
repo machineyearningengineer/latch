@@ -62,6 +62,17 @@ impl EvalHost for Gated {
                 }
                 return Err("stdin write failed".to_owned());
             }
+            if wire_tool == "demo__queued" {
+                // Marked, then queued behind another call's write until the sibling has failed:
+                // its writer, outside the script, asks again when the line could go.
+                assert!(super::note_dispatch().is_ok());
+                let recheck = crate::pipe::mcp::dispatch_recheck().unwrap();
+                self.failed.notified().await;
+                if recheck().is_ok() {
+                    self.dispatched.fetch_add(1, Ordering::SeqCst);
+                }
+                return Err("not sent".to_owned());
+            }
             if wire_tool == "demo__late" {
                 // Decided on its gate only once a sibling's outcome is unknown.
                 self.failed.notified().await;
@@ -301,4 +312,83 @@ async fn a_second_write_after_the_batch_failed_never_leaves() {
         .await;
     assert!(res.is_ok(), "{res:?}");
     assert_eq!(host.dispatched.load(Ordering::SeqCst), 0);
+}
+
+/// A call marked as leaving, then queued behind another's write while a sibling fails, is
+/// refused where its line would start: it never goes.
+#[tokio::test]
+async fn a_call_queued_when_its_sibling_fails_never_leaves() {
+    let host = gated(false);
+    let script = r#"
+        local ok, err = pcall(latch.map, {1, 2}, function(i)
+            if i == 1 then
+                return latch.call("demo__queued", {})
+            end
+            return latch.call("demo__b", {})
+        end)
+        return tostring(err)
+    "#;
+    let res = EvalPool::new()
+        .run_script(script, host.clone(), Duration::from_secs(5))
+        .await;
+    assert!(res.is_ok(), "{res:?}");
+    assert_eq!(host.dispatched.load(Ordering::SeqCst), 0);
+}
+
+/// Its one call never answers, and dropping the call takes a while, as an HTTP call's does.
+#[derive(Default)]
+struct SlowToDrop {
+    called: tokio::sync::Notify,
+    dropped: Arc<AtomicBool>,
+}
+
+struct Dropping(Arc<AtomicBool>);
+
+impl Drop for Dropping {
+    fn drop(&mut self) {
+        std::thread::sleep(Duration::from_millis(200));
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+impl EvalHost for SlowToDrop {
+    fn call_tool(
+        &self,
+        _wire_tool: String,
+        _arguments: Value,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
+        Box::pin(async move {
+            let _call = Dropping(Arc::clone(&self.dropped));
+            self.called.notify_one();
+            std::future::pending().await
+        })
+    }
+
+    fn search_tools(
+        &self,
+        _query: String,
+        _route: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
+        Box::pin(async { Ok(json!([])) })
+    }
+}
+
+/// A drain before exit waits for a cancelled script's worker to drop its call, so the cancel
+/// that drop sends is not lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_drain_waits_for_a_cancelled_scripts_call_to_drop() {
+    let host = Arc::new(SlowToDrop::default());
+    let run = tokio::spawn({
+        let host = Arc::clone(&host);
+        async move {
+            let script = r#"return latch.call("demo__a", {})"#;
+            EvalPool::new()
+                .run_script(script, host, Duration::from_secs(30))
+                .await
+        }
+    });
+    host.called.notified().await;
+    run.abort();
+    assert!(crate::pipe::mcp::http::drain_cancels(Duration::from_secs(5)).await);
+    assert!(host.dropped.load(Ordering::SeqCst));
 }

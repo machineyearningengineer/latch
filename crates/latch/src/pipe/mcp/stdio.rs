@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -128,9 +128,14 @@ impl StdioProcess {
         let msg = JsonRpcNotification::new(method, params);
         let mut line = serde_json::to_vec(&msg).map_err(|e| McpError::Protocol(e.to_string()))?;
         line.push(b'\n');
-        match self.stdin.write(line, None, None).await {
-            Err(McpError::OutcomeUnknown(e)) => Err(McpError::Process(e)),
-            other => other,
+        // A child that stops reading, a refusal it never took ahead of this, fails its start.
+        let write = tokio::time::timeout(self.silence, self.stdin.write(line, None, None));
+        match write.await {
+            Err(_) => Err(McpError::Process(format!(
+                "stdio MCP server stopped reading before '{method}'"
+            ))),
+            Ok(Err(McpError::OutcomeUnknown(e))) => Err(McpError::Process(e)),
+            Ok(other) => other,
         }
     }
 
@@ -169,18 +174,18 @@ impl StdioProcess {
         line: Vec<u8>,
         method: &str,
         recheck: Option<io::Recheck>,
-        started: Option<Arc<AtomicBool>>,
+        started: Option<io::Started>,
     ) -> Result<Value, McpError> {
         let silence = self.silence;
         let started = started.unwrap_or_default();
         let stdin = self.stdin.clone();
-        let write = stdin.write(line, recheck, Some(Arc::clone(&started)));
+        let write = stdin.write(line, recheck, Some(started.clone()));
         tokio::pin!(write);
         let mut written = false;
         // Kept across replies passed over: they are not being heard from.
         let mut heard = tokio::time::Instant::now();
         loop {
-            let read = self.read_response(id, method, &mut heard);
+            let read = self.read_response(id, method, &mut heard, &started);
             tokio::pin!(read);
             loop {
                 tokio::select! {
@@ -193,7 +198,7 @@ impl StdioProcess {
                         if written || !answered {
                             return reply;
                         }
-                        if !started.load(Ordering::SeqCst) {
+                        if !started.get() {
                             break;
                         }
                         // Going out: the answer is the call's once the line is whole.
@@ -227,6 +232,7 @@ impl StdioProcess {
         id: u64,
         method: &str,
         heard: &mut tokio::time::Instant,
+        started: &io::Started,
     ) -> Result<Value, McpError> {
         let silence = self.silence;
         let silent = || {
@@ -267,7 +273,10 @@ impl StdioProcess {
                 continue;
             };
             if super::reports_progress(&msg, id) {
-                *heard = tokio::time::Instant::now();
+                // Progress on a request not yet sent reports nothing this call asked.
+                if started.get() {
+                    *heard = tokio::time::Instant::now();
+                }
                 continue;
             }
 
@@ -311,7 +320,7 @@ struct Abandoned {
     id: u64,
     armed: bool,
     /// Set once a byte of the request went out: a request that never did needs no cancel.
-    started: Arc<AtomicBool>,
+    started: io::Started,
 }
 
 impl Drop for Abandoned {
@@ -325,7 +334,7 @@ impl Drop for Abandoned {
         );
         if let Ok(mut line) = serde_json::to_vec(&note) {
             line.push(b'\n');
-            self.stdin.queue_cancel(line, Arc::clone(&self.started));
+            self.stdin.queue_cancel(line, self.started.clone());
         }
     }
 }
@@ -520,10 +529,7 @@ impl StdioMcpPool {
             "arguments": arguments,
         });
         super::caller_meta::UpstreamMeta::attach(meta, &mut params);
-        let recheck = || {
-            super::dispatch_check()
-                .map(|check| Box::new(move || check.verify().map(drop)) as io::Recheck)
-        };
+        let recheck = super::dispatch_recheck;
 
         let raw = if cfg.is_keep_alive() {
             let slot = self.slot_for(route_key, session, cfg).await;
@@ -554,12 +560,12 @@ impl StdioMcpPool {
                 // again here whether its script may still send it.
                 super::mark_dispatch()?;
                 let (id, line) = proc.frame("tools/call", Some(params.clone()))?;
-                let started = Arc::new(AtomicBool::new(false));
+                let started = io::Started::default();
                 let mut abandoned = Abandoned {
                     stdin: proc.stdin.clone(),
                     id,
                     armed: true,
-                    started: Arc::clone(&started),
+                    started: started.clone(),
                 };
                 // A call queued behind a sibling's write checks its session once more when its line
                 // can start, not only when it took the lock.
