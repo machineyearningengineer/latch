@@ -151,5 +151,5 @@ fn gate_sql_all_registered_queries_indexed() {
 
     conn.execute_batch("ANALYZE;").unwrap();
     let plans = audit_query_plans(&conn).unwrap();
-    assert_eq!(plans.len(), 57);
+    assert_eq!(plans.len(), 60);
 }

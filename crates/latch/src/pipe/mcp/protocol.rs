@@ -68,6 +68,68 @@ pub struct McpCallResult {
     pub structured_content: Option<Value>,
 }
 
+/// What an agent is told when a `tools/call` was sent but its reply was lost.
+pub const OUTCOME_UNKNOWN_TEXT: &str =
+    "Outcome unknown: the upstream may have acted. Check outcome before continuing.";
+
+impl McpCallResult {
+    /// Reads an upstream's `tools/call` result. The upstream answered, so it may have acted: a
+    /// result that is not a tool result (no list of typed content blocks, a non-boolean
+    /// `isError`) is `OutcomeUnknown`, never success and never resent. The reason is fixed,
+    /// because a parse error could quote whatever the upstream echoed back.
+    pub fn from_reply(raw: Value) -> Result<Self, super::McpError> {
+        let unusable = || super::McpError::OutcomeUnknown("unusable tools/call result".to_owned());
+        if !Self::is_usable(&raw) {
+            return Err(unusable());
+        }
+        serde_json::from_value(raw).map_err(|_| unusable())
+    }
+
+    /// Whether `raw` has a tool result's shape: `content` blocks, a boolean `isError` if any.
+    #[must_use]
+    pub fn is_usable(raw: &Value) -> bool {
+        Self::is_content(raw.get("content").unwrap_or(&Value::Null))
+            && raw.get("isError").is_none_or(Value::is_boolean)
+    }
+
+    /// Whether `content` is a tool result's content: a list of blocks, each with a `type`.
+    #[must_use]
+    pub fn is_content(content: &Value) -> bool {
+        content
+            .as_array()
+            .is_some_and(|blocks| blocks.iter().all(|b| b["type"].is_string()))
+    }
+
+    /// The result for a call that reached the upstream with no reply. It is never sent again.
+    #[must_use]
+    pub fn outcome_unknown(reason: &str) -> Self {
+        Self {
+            content: json!([{ "type": "text", "text": OUTCOME_UNKNOWN_TEXT }]),
+            is_error: true,
+            structured_content: Some(json!({ "outcome": "unknown", "reason": bounded(reason) })),
+        }
+    }
+
+    /// Whether `value` is the wire form of [`Self::outcome_unknown`].
+    #[must_use]
+    pub fn is_outcome_unknown(value: &Value) -> bool {
+        value["isError"] == true
+            && value["structuredContent"]["outcome"] == "unknown"
+            && value["content"][0]["text"] == OUTCOME_UNKNOWN_TEXT
+    }
+}
+
+/// Longest reason an unknown outcome carries.
+const MAX_REASON_BYTES: usize = 200;
+
+fn bounded(reason: &str) -> &str {
+    let mut end = reason.len().min(MAX_REASON_BYTES);
+    while !reason.is_char_boundary(end) {
+        end -= 1;
+    }
+    &reason[..end]
+}
+
 /// JSON-RPC 2.0 outbound request.
 #[derive(Debug, Clone, Serialize)]
 pub struct JsonRpcRequest {

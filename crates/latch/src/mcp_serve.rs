@@ -10,10 +10,14 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::config::{StatePaths, UserConfig};
 use crate::custody::crypto::load_or_create_master_key;
-use crate::daemon::ipc::{DataRequest, DataResponse, is_daemon_alive, send_data};
-use crate::pipe::mcp::McpRouter;
+use crate::daemon::ipc::{
+    DataRequest, DataResponse, OUTCOME_UNKNOWN_CODE, is_daemon_alive, send_data,
+};
 use crate::pipe::mcp::extensions::{McpExtensions, load_lease_filtered_skills};
-use crate::pipe::mcp::protocol::{DEFAULT_INIT_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS};
+use crate::pipe::mcp::protocol::{
+    DEFAULT_INIT_PROTOCOL_VERSION, McpCallResult, SUPPORTED_PROTOCOL_VERSIONS,
+};
+use crate::pipe::mcp::{McpError, McpRouter};
 use crate::store::Store;
 use crate::trust::{RepoManifest, compose_narrowing_scopes, verify_repo_if_present};
 
@@ -119,6 +123,18 @@ pub(crate) async fn serve(
         let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
 
         let ext_ref = local_router.as_ref().map_or(&local_ext, |r| r.extensions());
+
+        // Every reply echoes the id. A long one could push a call's reply, an unknown outcome
+        // included, past the reply bound, so nothing runs under it, not even a task cancel.
+        if serde_json::to_string(&id).map_or(true, |text| text.len() > MAX_ID_BYTES) {
+            let mut refusal = rpc_error(&Value::Null, -32600, "Request id too long.").to_string();
+            refusal.push('\n');
+            if stdout.write_all(refusal.as_bytes()).await.is_err() {
+                break;
+            }
+            let _ = stdout.flush().await;
+            continue;
+        }
 
         let (era, mut early) = match modern::negotiate(&id, method, &params, legacy_session) {
             Ok(Some(era)) => {
@@ -354,7 +370,12 @@ async fn handle_tools_call(
                     }
                 })
             }
-            Err(e) => rpc_error(id, -32000, &e),
+            Err(EvalFailed::Unknown(reason)) => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": McpCallResult::outcome_unknown(&reason)
+            }),
+            Err(EvalFailed::Error(e)) => rpc_error(id, -32000, &e),
         };
     }
 
@@ -509,7 +530,7 @@ async fn call_tool(
             return Ok(result);
         }
     }
-    match send_data(
+    let reply = send_data(
         &paths.data_sock,
         &DataRequest::CallTool {
             selection: Some(selection),
@@ -519,9 +540,17 @@ async fn call_tool(
             arguments,
         },
     )
-    .await
-    .map_err(|e| e.to_string())?
-    {
+    .await;
+    let reply = match reply {
+        Ok(reply) => reply,
+        // The daemon got the call and may have run it. Never send it again.
+        Err(e) if e.after_send() => {
+            let unknown = McpCallResult::outcome_unknown(&e.to_string());
+            return serde_json::to_value(unknown).map_err(|e| e.to_string());
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    match reply {
         DataResponse::CallResult { result } => {
             serde_json::to_value(result).map_err(|e| e.to_string())
         }
@@ -536,16 +565,19 @@ async fn run_eval_luau(
     script: &str,
     allowed_slice: Option<&[String]>,
     blocked_tools: &[String],
-) -> Result<Value, String> {
+) -> Result<Value, EvalFailed> {
     let allowed_routes = allowed_slice.map(<[String]>::to_vec);
     let blocked_vec = blocked_tools.to_vec();
     if let Some(router) = local_router {
         return router
             .eval_luau(script, allowed_routes, blocked_vec)
             .await
-            .map_err(|e| e.to_string());
+            .map_err(|e| match e {
+                McpError::OutcomeUnknown(reason) => EvalFailed::Unknown(reason),
+                other => EvalFailed::Error(other.to_string()),
+            });
     }
-    match send_data(
+    let reply = send_data(
         &paths.data_sock,
         &DataRequest::EvalLuau {
             script: script.to_owned(),
@@ -553,14 +585,28 @@ async fn run_eval_luau(
             blocked_tools: blocked_vec,
         },
     )
-    .await
-    .map_err(|e| e.to_string())?
-    {
-        DataResponse::EvalResult { value } => Ok(value),
-        DataResponse::Error { message, .. } => Err(message),
-        _ => Err("unexpected daemon response".to_owned()),
+    .await;
+    match reply {
+        Ok(DataResponse::EvalResult { value }) => Ok(value),
+        Ok(DataResponse::Error { code, message }) if code == OUTCOME_UNKNOWN_CODE => {
+            Err(EvalFailed::Unknown(message))
+        }
+        Ok(DataResponse::Error { message, .. }) => Err(EvalFailed::Error(message)),
+        Ok(_) => Err(EvalFailed::Error("unexpected daemon response".to_owned())),
+        // The script may have made calls before its reply was lost.
+        Err(e) if e.after_send() => Err(EvalFailed::Unknown(e.to_string())),
+        Err(e) => Err(EvalFailed::Error(e.to_string())),
     }
 }
+
+/// Why a compact `eval` has no value: a call in it may have run, or it failed.
+enum EvalFailed {
+    Unknown(String),
+    Error(String),
+}
+
+/// Longest request id, as JSON, a request may carry.
+const MAX_ID_BYTES: usize = 256;
 
 fn rpc_error(id: &Value, code: i32, message: &str) -> Value {
     json!({
