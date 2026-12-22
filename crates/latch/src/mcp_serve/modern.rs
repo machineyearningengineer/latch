@@ -118,9 +118,11 @@ pub fn decorate(mut reply: Value) -> Value {
     reply
 }
 
-/// A `tools/call` as a task. `Ok(None)` if this daemon predates tasks.
-pub async fn start_task(data_sock: &Path, request: DataRequest) -> Result<Option<Value>, String> {
-    let reply = match send_data(data_sock, &request).await {
+/// The `tools/call` result for the daemon's reply to `StartTask`; `None` if it predates tasks.
+pub fn task_started(
+    reply: Result<DataResponse, crate::daemon::ipc::IpcError>,
+) -> Result<Option<Value>, String> {
+    let reply = match reply {
         Ok(reply) => reply,
         // An ungated call may have run before the reply was lost. Never send it again.
         Err(e) if e.after_send() => {

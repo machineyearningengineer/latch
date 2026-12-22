@@ -19,15 +19,53 @@ use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::oneshot;
 
 use super::ipc::{DataRequest, DataResponse, IPC_TIMEOUT, IpcError, send_data};
-use super::session::{SessionCall, SessionProof, SessionReply};
+use super::session::{SessionProof, SessionReply};
 use crate::pipe::mcp::session::{SessionKey, encode_presenter};
 
-type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<DataResponse>>>>;
+/// Requests waiting for their reply; `None` once the connection has ended.
+type Pending = Arc<Mutex<Option<HashMap<u64, oneshot::Sender<DataResponse>>>>>;
 
 struct Conn {
     write: tokio::sync::Mutex<OwnedWriteHalf>,
     pending: Pending,
-    closed: Arc<AtomicBool>,
+}
+
+impl Conn {
+    fn closed(&self) -> bool {
+        lock(&self.pending).is_none()
+    }
+
+    /// Ends the connection for every request still waiting: their replies are lost.
+    fn close(&self) {
+        lock(&self.pending).take();
+    }
+
+    /// Whether request `id` still waits here. False once the connection has ended.
+    fn waits(&self, id: u64) -> bool {
+        lock(&self.pending)
+            .as_ref()
+            .is_some_and(|map| map.contains_key(&id))
+    }
+}
+
+/// Removes its request from the waiting set when the request finishes or is dropped.
+struct Waiting<'a> {
+    conn: &'a Conn,
+    id: u64,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        if let Some(map) = lock(&self.conn.pending).as_mut() {
+            map.remove(&self.id);
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct CallRef<'a> {
+    id: u64,
+    request: &'a DataRequest,
 }
 
 /// The lease a session holds, as the daemon issued it.
@@ -77,35 +115,44 @@ impl DaemonSession {
 
     /// Sends `req` on the session and waits for its reply.
     pub async fn request(&self, req: DataRequest) -> Result<DataResponse, IpcError> {
-        // Nothing of `req` is sent while reconnecting, so no failure there is after sending.
-        let live = self.live().await.map_err(|e| match e {
-            IpcError::Timeout | IpcError::ReplyLost(_) => IpcError::Io(std::io::Error::other(e)),
-            other => other,
-        })?;
-        let Some(conn) = live else {
-            return send_data(&self.sock, &req).await;
-        };
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        lock(&conn.pending).insert(id, tx);
-        let sent = {
-            let mut write = conn.write.lock().await;
-            write_line(&mut write, &SessionCall { id, request: req }).await
-        };
-        if let Err(e) = sent {
-            // Some of the request may have reached the daemon.
-            conn.closed.store(true, Ordering::Release);
-            lock(&conn.pending).remove(&id);
-            return Err(IpcError::ReplyLost(e.to_string()));
-        }
-        match tokio::time::timeout(IPC_TIMEOUT, rx).await {
-            Ok(Ok(reply)) => Ok(reply),
-            Ok(Err(_)) => Err(IpcError::ReplyLost("daemon closed the session".to_owned())),
-            Err(_) => {
-                lock(&conn.pending).remove(&id);
-                Err(IpcError::Timeout)
+        // A connection found ended before the request was written is replaced once.
+        for _ in 0..2 {
+            // Nothing of `req` is sent while reconnecting, so no failure there is after sending.
+            let live = self.live().await.map_err(|e| match e {
+                IpcError::Timeout | IpcError::ReplyLost(_) => {
+                    IpcError::Io(std::io::Error::other(e))
+                }
+                other => other,
+            })?;
+            let Some(conn) = live else {
+                return send_data(&self.sock, &req).await;
+            };
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let (tx, rx) = oneshot::channel();
+            match lock(&conn.pending).as_mut() {
+                Some(map) => map.insert(id, tx),
+                None => continue,
+            };
+            let _waiting = Waiting { conn: &conn, id };
+            {
+                let mut write = conn.write.lock().await;
+                // The connection ended while this request waited to be written: none of it was.
+                if !conn.waits(id) {
+                    continue;
+                }
+                if let Err(e) = write_line(&mut write, &CallRef { id, request: &req }).await {
+                    // Some of the request may have reached the daemon.
+                    conn.close();
+                    return Err(IpcError::ReplyLost(e.to_string()));
+                }
             }
+            return match tokio::time::timeout(IPC_TIMEOUT, rx).await {
+                Ok(Ok(reply)) => Ok(reply),
+                Ok(Err(_)) => Err(IpcError::ReplyLost("daemon closed the session".to_owned())),
+                Err(_) => Err(IpcError::Timeout),
+            };
         }
+        Err(IpcError::DaemonUnavailable)
     }
 
     /// The open connection, reconnecting if the last one dropped. `None` for an old daemon.
@@ -115,7 +162,7 @@ impl DaemonSession {
         }
         let mut slot = self.conn.lock().await;
         if let Some(conn) = slot.as_ref()
-            && !conn.closed.load(Ordering::Acquire)
+            && !conn.closed()
         {
             return Ok(Some(Arc::clone(conn)));
         }
@@ -178,28 +225,18 @@ impl DaemonSession {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(lease);
 
-        let pending: Pending = Arc::default();
-        let closed = Arc::new(AtomicBool::new(false));
-        tokio::spawn(read_replies(
-            read,
-            Arc::clone(&pending),
-            Arc::clone(&closed),
-        ));
+        let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
+        tokio::spawn(read_replies(read, Arc::clone(&pending)));
         Ok(Some(Conn {
             write: tokio::sync::Mutex::new(write),
             pending,
-            closed,
         }))
     }
 }
 
 /// Routes each reply to its request. When the connection ends, every request still waiting
 /// learns its reply is lost.
-async fn read_replies(
-    mut read: BufReader<tokio::net::unix::OwnedReadHalf>,
-    pending: Pending,
-    closed: Arc<AtomicBool>,
-) {
+async fn read_replies(mut read: BufReader<tokio::net::unix::OwnedReadHalf>, pending: Pending) {
     let mut line = String::new();
     loop {
         line.clear();
@@ -210,12 +247,14 @@ async fn read_replies(
         let Ok(reply) = serde_json::from_str::<SessionReply>(line.trim()) else {
             break;
         };
-        if let Some(tx) = lock(&pending).remove(&reply.id) {
+        let waiter = lock(&pending)
+            .as_mut()
+            .and_then(|map| map.remove(&reply.id));
+        if let Some(tx) = waiter {
             let _ = tx.send(reply.response);
         }
     }
-    closed.store(true, Ordering::Release);
-    lock(&pending).clear();
+    lock(&pending).take();
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

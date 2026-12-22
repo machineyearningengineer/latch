@@ -140,8 +140,7 @@ async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String
                         let db = data_db.clone();
                         let ha = data_http_addr.clone();
                         tokio::spawn(async move {
-                            let _active = active;
-                            handle_data_conn(stream, r, hs, db, ha).await;
+                            handle_data_conn(stream, r, hs, db, ha, active).await;
                         });
                     }
                 }
@@ -539,6 +538,7 @@ async fn handle_data_conn(
     http_state: Arc<HttpProxyState>,
     db_path: PathBuf,
     http_addr: Option<String>,
+    active: tokio::sync::OwnedRwLockReadGuard<()>,
 ) {
     let peer = peer_pid(&stream);
     let mut reader = BufReader::new(stream);
@@ -570,7 +570,11 @@ async fn handle_data_conn(
             routes,
         };
         let router = Arc::clone(&ctx.router);
-        session::serve(reader, opening, router, move |req, grant| {
+        let activity = session::Activity {
+            lock: Arc::clone(&ctx.http_state.activity),
+            opening: active,
+        };
+        session::serve(reader, opening, router, activity, move |req, grant| {
             let ctx = Arc::clone(&ctx);
             async move { data::answer(Ok(req), &ctx, Some(&grant)).await }
         })
@@ -579,6 +583,7 @@ async fn handle_data_conn(
     }
     let resp = data::answer(request, &ctx, None).await;
     let _ = write_json_line(reader.into_inner(), &resp).await;
+    drop(active);
 }
 
 fn bind_private_socket(path: &Path) -> Result<UnixListener, String> {

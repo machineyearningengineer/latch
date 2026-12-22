@@ -78,7 +78,7 @@ impl Env {
         let server = self.tmp.join("srv.py");
         std::fs::write(
             &server,
-            r#"import json, sys
+            r#"import json, sys, time
 for line in sys.stdin:
     msg = json.loads(line)
     mid, method = msg.get("id"), msg.get("method")
@@ -87,8 +87,9 @@ for line in sys.stdin:
     if method == "initialize":
         res = {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}, "serverInfo": {"name": "m", "version": "1"}}
     elif method == "tools/list":
-        res = {"tools": [{"name": "write_thing", "inputSchema": {"type": "object", "properties":{"x":{"type":"integer"},"operation":{"type":"string"}}}}]}
+        res = {"tools": [{"name": "write_thing", "inputSchema": {"type": "object", "properties":{"x":{"type":"integer"},"operation":{"type":"string"},"input":{"type":"object"}}}}]}
     elif method == "tools/call":
+        time.sleep((msg["params"].get("arguments") or {}).get("input", {}).get("sleep", 0))
         open(sys.argv[1], "a").write("called " + json.dumps(msg["params"].get("_meta")) + "\n")
         res = {"content": [{"type": "text", "text": "wrote:" + json.dumps(msg["params"].get("arguments"))}], "isError": False}
     else:

@@ -112,7 +112,15 @@ pub(super) async fn answer(
             selection,
             acp_session,
         }) => match router
-            .call_selected_task(&route, &tool, arguments, acp_session, peer, selection)
+            .call_selected_task(
+                &route,
+                &tool,
+                arguments,
+                acp_session,
+                peer,
+                selection,
+                session,
+            )
             .await
         {
             Ok(CallOrTask::Result(result)) => DataResponse::CallResult { result },

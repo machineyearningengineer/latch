@@ -17,8 +17,12 @@ use crate::pipe::mcp::{McpError, McpRouter};
 
 /// A served session's principal: its lease, held here or by the daemon connection.
 pub(super) enum SessionLink {
-    /// No daemon: this process's router issued the lease to a key generated here.
-    Local(SessionGrant),
+    /// No daemon: this process's router issued the lease to a key generated here, which this
+    /// process keeps for the session's life.
+    Local {
+        grant: SessionGrant,
+        _key: SessionKey,
+    },
     /// The daemon issued the lease to a key generated here, proven on the connection.
     Daemon(DaemonSession),
 }
@@ -37,7 +41,7 @@ impl SessionLink {
                 let grant = router
                     .open_session(key.public(), scope.clone())
                     .map_err(|e| e.to_string())?;
-                Ok(Self::Local(grant))
+                Ok(Self::Local { grant, _key: key })
             }
             None => DaemonSession::open(paths.data_sock.clone(), routes.cloned())
                 .await
@@ -49,7 +53,7 @@ impl SessionLink {
     /// The session's lease, when this process holds it.
     pub(super) fn grant(&self) -> Option<&SessionGrant> {
         match self {
-            Self::Local(grant) => Some(grant),
+            Self::Local { grant, .. } => Some(grant),
             Self::Daemon(_) => None,
         }
     }
@@ -57,7 +61,7 @@ impl SessionLink {
     async fn data(&self, paths: &StatePaths, req: DataRequest) -> Result<DataResponse, IpcError> {
         match self {
             Self::Daemon(session) => session.request(req).await,
-            Self::Local(_) => send_data(&paths.data_sock, &req).await,
+            Self::Local { .. } => send_data(&paths.data_sock, &req).await,
         }
     }
 }
@@ -97,7 +101,8 @@ pub(super) async fn call_tool(
             tool: tool.to_owned(),
             arguments: arguments.clone(),
         };
-        if let Some(result) = modern::start_task(&paths.data_sock, request).await? {
+        // On the session's connection, so the call is refused once the session is revoked.
+        if let Some(result) = modern::task_started(link.data(paths, request).await)? {
             return Ok(result);
         }
     }

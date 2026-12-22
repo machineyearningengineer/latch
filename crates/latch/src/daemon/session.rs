@@ -14,13 +14,28 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use latch_kernel::{RouteKey, RouteScope};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 
 use super::ipc::{DataRequest, DataResponse};
 use crate::pipe::mcp::McpRouter;
 use crate::pipe::mcp::session::{SessionGrant, parse_presenter, proof_holds};
+
+/// Most requests one session runs at once, as `latch mcp serve` admits.
+const MAX_IN_FLIGHT: usize = 64;
+
+/// Longest request line a session may send.
+const MAX_LINE: usize = 16 * 1024 * 1024;
+
+/// The daemon's activity lock, which its updater takes whole to replace it, and the share this
+/// connection was admitted with.
+pub(super) struct Activity {
+    pub lock: Arc<tokio::sync::RwLock<()>>,
+    pub opening: tokio::sync::OwnedRwLockReadGuard<()>,
+}
+
+type Guard = Option<tokio::sync::OwnedRwLockReadGuard<()>>;
 
 /// How long a session has to answer the daemon's challenge.
 const PROOF_WAIT: Duration = Duration::from_secs(10);
@@ -77,44 +92,81 @@ pub(super) async fn serve<F, Fut>(
     reader: BufReader<UnixStream>,
     opening: Opening,
     router: Arc<McpRouter>,
+    activity: Activity,
     answer: F,
 ) where
     F: Fn(DataRequest, Arc<SessionGrant>) -> Fut + Clone + Send + 'static,
     Fut: Future<Output = DataResponse> + Send + 'static,
 {
+    let Activity {
+        lock,
+        opening: held,
+    } = activity;
     let (read, mut write) = reader.into_inner().into_split();
     let mut read = BufReader::new(read);
     let Some(grant) = open(&mut read, &mut write, opening, &router).await else {
         return;
     };
     let grant = Arc::new(grant);
+    // An idle session holds nothing that keeps the daemon from being replaced; each request
+    // holds its own share while it runs and its reply is written.
+    drop(held);
 
-    let (tx, mut rx) = mpsc::unbounded_channel::<SessionReply>();
+    let (tx, mut rx) = mpsc::channel::<(SessionReply, Guard)>(MAX_IN_FLIGHT);
     let writer = tokio::spawn(async move {
-        while let Some(reply) = rx.recv().await {
+        while let Some((reply, _active)) = rx.recv().await {
             if write_line(&mut write, &reply).await.is_err() {
                 break;
             }
         }
     });
+    let slots = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
     let mut line = String::new();
     loop {
+        // At most `MAX_IN_FLIGHT` requests run at once; past that, the session waits to be read.
+        let slot = tokio::select! {
+            _ = tx.closed() => break,
+            slot = Arc::clone(&slots).acquire_owned() => slot,
+        };
+        let Ok(slot) = slot else { break };
         line.clear();
-        // Only a whole line is a request: one cut off by a hang-up never runs.
-        match read.read_line(&mut line).await {
-            Ok(n) if n > 0 && line.ends_with('\n') => {}
-            _ => break,
+        // Only a whole line, no longer than a message may be, is a request: one cut off by a
+        // hang-up never runs.
+        let mut limited = (&mut read).take(MAX_LINE as u64 + 1);
+        let read_one = tokio::select! {
+            _ = tx.closed() => None,
+            n = limited.read_line(&mut line) => Some(n),
+        };
+        let ended = !matches!(read_one, Some(Ok(n)) if n > 0 && line.ends_with('\n'));
+        if ended {
+            break;
         }
         let Ok(call) = serde_json::from_str::<SessionCall>(line.trim()) else {
+            break;
+        };
+        // The daemon is being replaced: this request does not run, and the session reconnects.
+        let Ok(active) = Arc::clone(&lock).try_read_owned() else {
+            let refused = SessionReply {
+                id: call.id,
+                response: DataResponse::Error {
+                    code: "daemon_restarting".to_owned(),
+                    message: "the daemon is restarting; the request did not run".to_owned(),
+                },
+            };
+            if let Ok(permit) = tx.reserve().await {
+                permit.send((refused, None));
+            }
             break;
         };
         let (answer, grant, tx) = (answer.clone(), Arc::clone(&grant), tx.clone());
         tokio::spawn(async move {
             let response = answer(call.request, grant).await;
-            let _ = tx.send(SessionReply {
+            let reply = SessionReply {
                 id: call.id,
                 response,
-            });
+            };
+            let _ = tx.send((reply, Some(active))).await;
+            drop(slot);
         });
     }
     // Calls already running finish; their replies go out while the session still reads.

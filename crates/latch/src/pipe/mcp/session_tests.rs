@@ -96,3 +96,22 @@ fn a_proof_binds_the_key_the_nonce_and_the_lease() {
     assert_eq!(parse_presenter(&pk), Some(key.public()));
     assert_eq!(parse_presenter("short"), None);
 }
+
+/// A lease the session could not present again after a reconnect is never issued.
+#[tokio::test]
+async fn a_lease_too_large_to_present_again_is_refused() {
+    let root = std::env::temp_dir().join(uuid::Uuid::now_v7().to_string());
+    let router = router(&root, MasterKey::generate().unwrap());
+    let key = SessionKey::generate().unwrap();
+    let routes = |n: usize| {
+        RouteScope::Only(
+            (0..n)
+                .map(|i| latch_kernel::RouteKey::parse(&format!("r{i}")).unwrap())
+                .collect(),
+        )
+    };
+    let fits = router.open_session(key.public(), routes(256)).unwrap();
+    assert!(router.resume_session(&fits.token(), key.public()).is_ok());
+    assert!(router.open_session(key.public(), routes(257)).is_err());
+    let _ = std::fs::remove_dir_all(&root);
+}

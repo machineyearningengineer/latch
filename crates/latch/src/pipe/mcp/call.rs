@@ -35,11 +35,10 @@ pub(crate) struct TaskLease {
 }
 
 /// What a call does when its policy requires the operator's approval.
-pub(crate) enum OnGate<'a> {
-    /// Wait under a fresh lease. Dropping the call abandons its gate.
+pub(crate) enum OnGate {
+    /// Wait under a fresh lease, or the call's agent session's. Dropping the call abandons its
+    /// gate.
     Wait,
-    /// Wait under an agent session's lease. Dropping the call abandons its gate.
-    Session(&'a SessionGrant),
     /// Open the gate under the task's lease and return `None` at once.
     Open(TaskLease),
     /// Wait under the task's lease. The gate outlives this call, so a restart can resume it.
@@ -70,16 +69,25 @@ impl McpRouter {
         selection: Option<&str>,
         session: Option<&SessionGrant>,
     ) -> Result<McpCallResult, McpError> {
-        let on_gate = match session {
-            Some(session) => OnGate::Session(session),
-            None => OnGate::Wait,
-        };
-        self.call_gated(route, tool, arguments, acp_session, selection, on_gate)
-            .await?
-            .ok_or_else(|| McpError::Upstream("gate left open".into()))
+        self.call_gated(
+            route,
+            tool,
+            arguments,
+            acp_session,
+            selection,
+            session,
+            OnGate::Wait,
+        )
+        .await?
+        .ok_or_else(|| McpError::Upstream("gate left open".into()))
     }
 
     /// Authorizes and runs a call. `None` means the gate is open and the call has not run.
+    ///
+    /// A call from an agent `session` is refused once its lease is revoked or expired, checked
+    /// on arrival, after any gate and again just before the call is written. Waiting there, it
+    /// runs under the session's lease; a task keeps its own lease.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn call_gated(
         &self,
         route: &str,
@@ -87,7 +95,8 @@ impl McpRouter {
         arguments: Value,
         acp_session: Option<&str>,
         selection: Option<&str>,
-        on_gate: OnGate<'_>,
+        session: Option<&SessionGrant>,
+        on_gate: OnGate,
     ) -> Result<Option<McpCallResult>, McpError> {
         let start = Instant::now();
         // Only a valid ACP session tag is shown on an approval card or forwarded upstream.
@@ -96,7 +105,7 @@ impl McpRouter {
         let meta = super::caller_meta::UpstreamMeta::for_session(acp_session);
         let resumed_task = match &on_gate {
             OnGate::Resume(t) => Some(t.id),
-            OnGate::Wait | OnGate::Session(_) | OnGate::Open(_) => None,
+            OnGate::Wait | OnGate::Open(_) => None,
         };
         let route_key =
             RouteKey::parse(route).map_err(|e| McpError::Config(format!("invalid route: {e}")))?;
@@ -106,23 +115,31 @@ impl McpRouter {
 
         let now_ms = u64::try_from(now_unix_ms()).unwrap_or(0);
         let pk = PublicKeyBytes(self.local_root_key.verifying_key().to_bytes());
-        let (lease_id, lease_expires_ms) = match &on_gate {
-            OnGate::Wait => (
+        let check = session.map(|s| self.session_check(s));
+        // Each waiting call in a session has its own lease row, under the session's lease, so
+        // its gate is its own and `latch revoke <session lease>` reaches it.
+        let session = session.filter(|_| matches!(on_gate, OnGate::Wait));
+        let (lease_id, lease_expires_ms) = match (&on_gate, session) {
+            (OnGate::Wait, None) => (
                 LeaseId(*uuid::Uuid::now_v7().as_bytes()),
                 now_ms.saturating_add(MCP_LEASE_MS),
             ),
-            // Each call in a session has its own lease row, under the session's lease, so its
-            // gate is its own and `latch revoke <session lease>` reaches it.
-            OnGate::Session(s) => (
+            (OnGate::Wait, Some(s)) => (
                 LeaseId(*uuid::Uuid::now_v7().as_bytes()),
                 now_ms.saturating_add(MCP_LEASE_MS).min(s.expires_at_ms()),
             ),
-            OnGate::Open(t) | OnGate::Resume(t) => (LeaseId(t.id), t.expires_at_ms),
+            (OnGate::Open(t) | OnGate::Resume(t), _) => (LeaseId(t.id), t.expires_at_ms),
         };
-        let session = match &on_gate {
-            OnGate::Session(s) => Some(*s),
-            _ => None,
-        };
+        // A refused session call is audited under its own lease row, beneath the session's.
+        if let Some(s) = session {
+            self.store_call_lease(lease_id.0, s, lease_expires_ms);
+        }
+        if let Some(check) = &check
+            && let Err(e) = check.verify()
+        {
+            self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start);
+            return Err(e);
+        }
         let root = RootGrant::mint(
             &self.local_root_key,
             RootGrantSpec {
@@ -137,16 +154,15 @@ impl McpRouter {
             },
         );
         let chain = LeaseChain::from_root(root);
-        let verified_lease = match session {
-            // Checked on every call: a revoked or expired session runs nothing more.
-            Some(session) => match self.verify_session(session) {
+        let verified_lease = match (session, &check) {
+            (Some(_), Some(check)) => match check.verify() {
                 Ok(lease) => lease,
                 Err(e) => {
                     self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start);
                     return Err(e);
                 }
             },
-            None => chain
+            _ => chain
                 .verify(&pk, &pk, now_ms, |_, _| false)
                 .map_err(|e| McpError::Config(format!("local lease verify failed: {e}")))?,
         };
@@ -197,18 +213,17 @@ impl McpRouter {
         let hop = match authorize_hop(&verified_lease, &policy, None, &frame, &ctx, None) {
             Ok(h) => h,
             Err(AuthorizeError::GateRequired { request_digest }) => {
-                // Ensure the MCP lease exists in `leases` so `gates.lease_id` FK holds.
-                if let Ok(store) = Store::open(&self.paths.db_file) {
+                // Ensure the MCP lease exists in `leases` so `gates.lease_id` FK holds. A session
+                // call's row was stored when it arrived.
+                if session.is_none()
+                    && let Ok(store) = Store::open(&self.paths.db_file)
+                {
                     let policy_hash = policy.content_hash();
                     let _ = store.put_policy(policy_hash, &policy_hash);
-                    let (root_lease_id, parent_id) = match session {
-                        Some(s) => (s.lease_id(), Some(s.jti())),
-                        None => (lease_id.0, None),
-                    };
                     let _ = store.insert_lease(&NewLease {
                         id: lease_id.0,
-                        root_lease_id,
-                        parent_id,
+                        root_lease_id: lease_id.0,
+                        parent_id: None,
                         principal_id: self.owner_id,
                         policy_hash,
                         budget_micros: None,
@@ -227,7 +242,7 @@ impl McpRouter {
                 });
                 let summary = card.encode_storage();
                 let waited = match on_gate {
-                    OnGate::Wait | OnGate::Session(_) => {
+                    OnGate::Wait => {
                         self.gates
                             .wait_for_mcp_approval(lease_id.0, route, request_digest, &summary)
                             .await
@@ -270,9 +285,21 @@ impl McpRouter {
                 match waited {
                     Ok(proof) => {
                         approved = true;
-                        let fresh = match session {
-                            Some(session) => self.verify_session(session)?,
-                            None => {
+                        let fresh = match (session, &check) {
+                            (Some(_), Some(check)) => match check.verify() {
+                                Ok(lease) => lease,
+                                Err(e) => {
+                                    self.record_audit(
+                                        lease_id.0,
+                                        route,
+                                        Verdict::Deny as i64,
+                                        403,
+                                        start,
+                                    );
+                                    return Err(e);
+                                }
+                            },
+                            _ => {
                                 let current =
                                     Store::open(&self.paths.db_file)?.get_lease(lease_id.0)?;
                                 chain
@@ -366,13 +393,19 @@ impl McpRouter {
             sent: std::sync::Arc::clone(&sent),
             settled: false,
         };
+        let dispatch = self.dispatch_authorized(hop, &route_cfg, arguments, meta.as_ref());
         let result = super::SENT
-            .scope(
-                sent,
-                self.dispatch_authorized(hop, &route_cfg, arguments, meta.as_ref()),
-            )
+            .scope(sent, super::SESSION.scope(check.clone(), dispatch))
             .await;
         unanswered.settled = true;
+        // The session was revoked or expired while the call waited: nothing was sent.
+        if check
+            .as_ref()
+            .is_some_and(|c| c.refused.load(std::sync::atomic::Ordering::SeqCst))
+        {
+            self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start);
+            return result.map(Some);
+        }
         let status_code = match &result {
             Ok(r) if !r.is_error => 200,
             Ok(_) => 500,

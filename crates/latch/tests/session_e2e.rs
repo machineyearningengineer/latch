@@ -262,3 +262,127 @@ fn only_the_sessions_key_can_present_its_lease() {
     let (_, revoked) = Raw::open(&env, &a, &a, Some(&lease));
     assert_eq!(revoked["code"], "session_refused", "{revoked}");
 }
+
+const UNGATED: &str =
+    "ungated_operations.write_thing = [\"list\"]\nungated_limits.write_thing = { per_day = 99 }\n";
+
+/// Sends an ungated `tools/call`, as a client that takes tasks when `tasks`.
+fn send_list(serve: &mut Serve, id: u64, sleep: f64, tasks: bool) {
+    let caps = if tasks {
+        json!({"extensions": {"io.modelcontextprotocol/tasks": {}}})
+    } else {
+        json!({})
+    };
+    let msg = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
+        "name": "mock__write_thing", "arguments": {"operation": "list", "input": {"sleep": sleep}},
+        "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": caps}}});
+    writeln!(serve.stdin, "{msg}").unwrap();
+}
+
+/// This session's lease, found through a gate one of its calls opens.
+fn session_lease(env: &Env, serve: &mut Serve, id: u64) -> [u8; 16] {
+    let before = env.pending_gates().len();
+    send_call(serve, id, 1);
+    let gates = env.wait_pending(before + 1);
+    session_of(env, gates.last().unwrap())
+}
+
+fn assert_revoked(reply: &Value) {
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("session lease no longer valid")),
+        "{reply}"
+    );
+}
+
+/// A client that takes tasks makes its calls through the daemon's task path; revoking its
+/// session stops those too, even an ungated one that would finish at once.
+#[test]
+fn a_revoked_session_runs_no_task_call() {
+    let env = Env::new();
+    env.write_gated_tool(UNGATED);
+    let mut one = serve(&env, "one.pid");
+    send_list(&mut one.0, 1, 0.0, true);
+    let first = reply(&one.0);
+    assert!(first["result"].is_object(), "{first}");
+    assert_eq!(env.upstream_count(), 1);
+    let session = session_lease(&env, &mut one.0, 2);
+    assert!(env.run(&["revoke", &uuid(session)]).status.success());
+    send_list(&mut one.0, 3, 0.0, true);
+    let refused = loop {
+        let next = reply(&one.0);
+        if next["id"] == 3 {
+            break next;
+        }
+    };
+    assert_revoked(&refused);
+    assert_eq!(env.upstream_count(), 1);
+    stop(one);
+}
+
+/// A call that passed its checks and then waited for the upstream process sends nothing once
+/// its session is revoked meanwhile.
+fn a_call_waiting_to_be_written_sees_the_revoke(daemon: bool) {
+    let env = Env::new();
+    env.write_gated_tool(UNGATED);
+    if !daemon {
+        assert!(env.run(&["up", "--stop"]).status.success());
+    }
+    let mut one = serve(&env, "one.pid");
+    let session = session_lease(&env, &mut one.0, 1);
+    // The first call holds the keep-alive process; the second waits for it.
+    send_list(&mut one.0, 2, 2.0, false);
+    std::thread::sleep(Duration::from_millis(500));
+    send_list(&mut one.0, 3, 0.0, false);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(env.run(&["revoke", &uuid(session)]).status.success());
+    let mut replies = [reply(&one.0), reply(&one.0)];
+    replies.sort_by_key(|r| r["id"].as_u64());
+    assert!(replies[0]["result"].is_object(), "{}", replies[0]);
+    assert_revoked(&replies[1]);
+    assert_eq!(env.upstream_count(), 1, "daemon={daemon}");
+    // Both calls are audited under leases of their own beneath the session's: the one that
+    // ran, and the refused one as a 403.
+    let store = store(&env);
+    let events = store.list_recent_events(10).unwrap();
+    let statuses = events
+        .iter()
+        .map(|ev| {
+            let call = store.get_lease(ev.lease_id).unwrap().unwrap();
+            assert_eq!(call.root_lease_id, session);
+            ev.status
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(statuses, [200, 403].into(), "daemon={daemon}");
+    stop(one);
+}
+
+#[test]
+fn a_call_waiting_to_be_written_sees_the_revoke_without_the_daemon() {
+    a_call_waiting_to_be_written_sees_the_revoke(false);
+}
+
+#[test]
+fn a_call_waiting_to_be_written_sees_the_revoke_through_the_daemon() {
+    a_call_waiting_to_be_written_sees_the_revoke(true);
+}
+
+/// A request line longer than the daemon reads ends the session; nothing of it runs.
+#[test]
+fn a_request_past_the_line_limit_ends_the_session() {
+    let env = Env::new();
+    env.write_gated_tool("");
+    let key = SessionKey::generate().unwrap();
+    let (mut raw, opened) = Raw::open(&env, &key, &key, None);
+    assert_eq!(opened["status"], "session_opened", "{opened}");
+    let huge = "x".repeat(17 * 1024 * 1024);
+    let sent = writeln!(
+        raw.write,
+        "{{\"id\":1,\"request\":{{\"op\":\"ping\",\"pad\":\"{huge}\"}}}}"
+    );
+    let mut line = String::new();
+    let read = raw.read.read_line(&mut line);
+    assert!(sent.is_err() || matches!(read, Ok(0) | Err(_)), "{line}");
+}

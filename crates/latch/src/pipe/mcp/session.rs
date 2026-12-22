@@ -141,6 +141,44 @@ impl SessionGrant {
     }
 }
 
+/// Checks a session's lease: signatures, its key, expiry, and both stored links unrevoked.
+#[derive(Clone)]
+pub(crate) struct SessionCheck {
+    db: std::path::PathBuf,
+    issuer: PublicKeyBytes,
+    grant: SessionGrant,
+    /// Set once a check fails, so the call is audited as refused, not as an upstream error.
+    pub(crate) refused: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl SessionCheck {
+    pub(crate) fn verify(&self) -> Result<VerifiedLease, McpError> {
+        let checked = self.check();
+        if checked.is_err() {
+            self.refused
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        checked
+    }
+
+    fn check(&self) -> Result<VerifiedLease, McpError> {
+        let store = Store::open(&self.db)?;
+        let live = |id: [u8; 16]| {
+            store
+                .get_lease(id)
+                .ok()
+                .flatten()
+                .is_some_and(|row| row.revoked_at_ms.is_none())
+        };
+        let revoked = !(live(self.grant.lease_id()) && live(self.grant.jti()));
+        let now = u64::try_from(now_unix_ms()).unwrap_or(u64::MAX);
+        self.grant
+            .chain
+            .verify(&self.issuer, &self.grant.presenter, now, |_, _| revoked)
+            .map_err(|e| McpError::Config(format!("session lease no longer valid: {e}")))
+    }
+}
+
 impl McpRouter {
     /// Mints a lease for a new session whose key is `presenter`, limited to `routes`.
     pub fn open_session(
@@ -189,6 +227,12 @@ impl McpRouter {
                 },
             )
             .map_err(|e| McpError::Config(format!("session lease: {e}")))?;
+        // A lease is only good if the session can present it again after a reconnect.
+        if decode_lease_chain(&encode_lease_chain(&chain)).is_err() {
+            return Err(McpError::Config(
+                "session lease cannot be encoded: too many routes or needs".into(),
+            ));
+        }
 
         // Both links are stored, so `latch revoke <lease-id>` revokes the session by its root.
         // Each call is still checked against its route's policy; the row's policy only names
@@ -229,20 +273,34 @@ impl McpRouter {
 
     /// Checks `grant` now: signatures, its key, expiry, and both stored links unrevoked.
     pub(crate) fn verify_session(&self, grant: &SessionGrant) -> Result<VerifiedLease, McpError> {
-        let store = Store::open(&self.paths.db_file)?;
-        let live = |id: [u8; 16]| {
-            store
-                .get_lease(id)
-                .ok()
-                .flatten()
-                .is_some_and(|row| row.revoked_at_ms.is_none())
-        };
-        let revoked = !(live(grant.lease_id()) && live(grant.jti()));
-        let now = u64::try_from(now_unix_ms()).unwrap_or(u64::MAX);
-        grant
-            .chain
-            .verify(&self.issuer_pk(), &grant.presenter, now, |_, _| revoked)
-            .map_err(|e| McpError::Config(format!("session lease no longer valid: {e}")))
+        self.session_check(grant).verify()
+    }
+
+    /// What checks `grant` again later, apart from the router: just before a call is written.
+    pub(crate) fn session_check(&self, grant: &SessionGrant) -> SessionCheck {
+        SessionCheck {
+            db: self.paths.db_file.clone(),
+            issuer: self.issuer_pk(),
+            grant: grant.clone(),
+            refused: std::sync::Arc::default(),
+        }
+    }
+
+    /// Stores a call's own lease beneath the session's, so its gate and audit events join it.
+    pub(crate) fn store_call_lease(&self, id: [u8; 16], session: &SessionGrant, expires_ms: u64) {
+        if let Ok(store) = Store::open(&self.paths.db_file) {
+            let policy_hash = Policy::deny_all().content_hash();
+            let _ = store.put_policy(policy_hash, &policy_hash);
+            let _ = store.insert_lease(&NewLease {
+                id,
+                root_lease_id: session.lease_id(),
+                parent_id: Some(session.jti()),
+                principal_id: self.owner_id,
+                policy_hash,
+                budget_micros: None,
+                expires_at_ms: i64::try_from(expires_ms).unwrap_or(i64::MAX),
+            });
+        }
     }
 
     fn session_issuer(&self) -> SigningKey {
