@@ -14,6 +14,7 @@
 //! So the proofs hold for every policy, request and digest, not only small
 //! ones. Laws 1 and 2 cover what the evaluator itself decides.
 
+use std::mem::ManuallyDrop;
 use std::ptr;
 
 use latch_kernel::{
@@ -22,7 +23,6 @@ use latch_kernel::{
 };
 
 use crate::grant::verified;
-use crate::sym;
 
 struct Expected {
     effective: Policy,
@@ -102,15 +102,17 @@ impl<'a> Hop<'a> {
     }
 }
 
-/// Runs `check` on a hop whose effective policy evaluates to `evaluation`.
+/// Runs `check` on a hop for `target` whose effective policy evaluates to `evaluation`.
 pub fn authorize<R>(
     policy: &Policy,
     obo: Option<&Policy>,
+    target: RequestTarget,
     evaluation: Evaluation,
     check: impl FnOnce(&Hop<'_>) -> R,
 ) -> R {
     let payload: [u8; 2] = kani::any();
-    let frame = RequestFrame::new(sym::target(), &payload);
+    let frame = ManuallyDrop::new(RequestFrame::new(target, &payload));
+    let frame = &*frame;
     let ctx = EvalContext::default();
     let digest = kani::any();
     let effective = match obo {
@@ -121,9 +123,9 @@ pub fn authorize<R>(
     unsafe {
         EXPECTED = Some(Expected {
             effective,
-            target: &raw const frame.target,
-            ctx: &raw const ctx,
-            frame: (&raw const frame).cast(),
+            target: ptr::from_ref(&frame.target),
+            ctx: ptr::from_ref(&ctx),
+            frame: ptr::from_ref(frame).cast(),
             evaluation,
             digest,
         });
@@ -133,7 +135,7 @@ pub fn authorize<R>(
         digest,
         policy,
         obo,
-        frame: &frame,
+        frame,
         ctx: &ctx,
     })
 }

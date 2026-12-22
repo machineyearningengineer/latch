@@ -6,10 +6,11 @@
 //! reads a layer only through `Ord` and `Clone`, and `Policy::evaluate` only
 //! through `PolicyLayer::evaluate`. That splits the law in three:
 //!
-//! 1. `law1_union_*`: the algebra over layers told apart by any
-//!    `Option<u64>` cap and either `allow_unpriced`, as equality of the
-//!    composed `Policy`. Verdicts, caps and `content_hash` are functions of
-//!    that value, so they agree too.
+//! 1. `law1_union_*`: the algebra for every order two or three layers can
+//!    stand in, some equal or none, each with any `Option<u64>` cap and
+//!    either `allow_unpriced` (`sym::ranked`). It is stated as equality of
+//!    the composed `Policy`; verdicts, caps and `content_hash` are functions
+//!    of that value, so they agree too.
 //! 2. `law1_order_*`: the one thing the union needs from a layer is a total
 //!    order that agrees with equality. Each field a layer or a rule holds has
 //!    one, over every variant with one-letter names and sets of at most one
@@ -28,44 +29,87 @@ use std::collections::BTreeSet;
 use std::mem::ManuallyDrop;
 
 use latch_kernel::{
-    CanonicalPath, DecisionReason, EvalContext, Evaluation, HttpMethod, MethodMatcher, Policy,
-    PolicyLayer, PolicyRule, RequestTarget, RouteKey, RouteMatcher, RuleMatcher, ToolId,
-    ToolMatcher, ToolName, Verdict,
+    CanonicalPath, EvalContext, Evaluation, HttpMethod, MethodMatcher, Policy, PolicyLayer,
+    PolicyRule, RequestTarget, RouteKey, RouteMatcher, RuleMatcher, ToolId, ToolMatcher, Verdict,
 };
 
 use crate::alloc::allocating;
-use crate::sym::{self, flat_layer, flat_policy, letter, set, text};
+use crate::sym::{self, any_route, any_tool, letter, ranked, set, text};
+
+const LOW: Verdict = Verdict::Allow;
+const MID: Verdict = Verdict::Gate;
+const HIGH: Verdict = Verdict::Deny;
+
+/// Runs `check` on two layers in each order they can stand in: the first
+/// lower, the first higher, and equal.
+fn every_pair(check: impl Fn(PolicyLayer, PolicyLayer)) {
+    check(ranked(LOW), ranked(HIGH));
+    check(ranked(HIGH), ranked(LOW));
+    let same = ranked(LOW);
+    check(same.clone(), same);
+}
+
+fn policy(layer: PolicyLayer) -> ManuallyDrop<Policy> {
+    ManuallyDrop::new(Policy::from_layer(layer))
+}
+
+fn union(a: &Policy, b: &Policy) -> ManuallyDrop<Policy> {
+    ManuallyDrop::new(a.intersect(b))
+}
 
 allocating! {
     #[kani::unwind(5)]
     fn law1_union_is_commutative_and_idempotent() {
-        let (a, b) = (flat_policy(), flat_policy());
-        let ab = a.intersect(&b);
-        assert!(ab == b.intersect(&a));
-        assert!(a.intersect(&a) == a);
-        assert!(ab.intersect(&b) == ab);
-        kani::cover!(a == b, "equal layers");
-        kani::cover!(a != b, "different layers");
+        every_pair(|a, b| {
+            let (a, b) = (policy(a), policy(b));
+            let ab = union(&a, &b);
+            assert!(*ab == *union(&b, &a));
+            assert!(*union(&a, &a) == *a);
+            assert!(*union(&ab, &b) == *ab);
+        });
+        kani::cover!(true, "every order of two layers");
+    }
+}
+
+fn associative(a: PolicyLayer, b: PolicyLayer, c: PolicyLayer) {
+    let (a, b, c) = (policy(a), policy(b), policy(c));
+    let left = union(&union(&a, &b), &c);
+    let right = union(&a, &union(&b, &c));
+    assert!(*left == *right);
+}
+
+allocating! {
+    #[kani::unwind(5)]
+    fn law1_union_is_associative_different() {
+        associative(ranked(LOW), ranked(MID), ranked(HIGH));
+        associative(ranked(LOW), ranked(HIGH), ranked(MID));
+        associative(ranked(MID), ranked(LOW), ranked(HIGH));
+        associative(ranked(MID), ranked(HIGH), ranked(LOW));
+        associative(ranked(HIGH), ranked(LOW), ranked(MID));
+        associative(ranked(HIGH), ranked(MID), ranked(LOW));
+        kani::cover!(true, "every order of three different layers");
     }
 }
 
 allocating! {
     #[kani::unwind(5)]
-    fn law1_union_is_associative() {
-        let (a, b, c) = (flat_policy(), flat_policy(), flat_policy());
-        assert!(a.intersect(&b).intersect(&c) == a.intersect(&b.intersect(&c)));
-        kani::cover!(a != b && b != c && a != c, "three different layers");
-        kani::cover!(a == c && a != b, "a layer met twice");
+    fn law1_union_is_associative_repeated() {
+        every_pair(|twice, once| {
+            associative(twice.clone(), twice.clone(), once.clone());
+            associative(twice.clone(), once.clone(), twice.clone());
+            associative(once, twice.clone(), twice);
+        });
+        kani::cover!(true, "every order with a layer met twice or three times");
     }
 }
 
-/// Any three values compare the same way from both sides, as equal exactly
-/// when they are, and transitively. Returns how the first two compare.
-fn total_order<T: Ord>(any: impl Fn() -> T) -> Ordering {
+/// Three values compare the same way from both sides, as equal exactly when
+/// they are, and transitively. Returns how the first two compare.
+fn total_order<T: Ord>(x: T, y: T, z: T) -> Ordering {
     let (x, y, z) = (
-        ManuallyDrop::new(any()),
-        ManuallyDrop::new(any()),
-        ManuallyDrop::new(any()),
+        ManuallyDrop::new(x),
+        ManuallyDrop::new(y),
+        ManuallyDrop::new(z),
     );
     let (xy, yz, xz) = (x.cmp(&y), y.cmp(&z), x.cmp(&z));
     assert!(y.cmp(&x) == xy.reverse());
@@ -74,34 +118,39 @@ fn total_order<T: Ord>(any: impl Fn() -> T) -> Ordering {
     xy
 }
 
+/// `total_order` for three values of each mix of two shapes, so a set is
+/// always empty or always not. Returns how two of the second shape compare.
+fn total_order_of_shapes<T: Ord>(any: impl Fn(bool) -> T) -> Ordering {
+    total_order(any(false), any(false), any(false));
+    total_order(any(false), any(false), any(true));
+    total_order(any(false), any(true), any(false));
+    total_order(any(false), any(true), any(true));
+    total_order(any(true), any(false), any(false));
+    total_order(any(true), any(false), any(true));
+    total_order(any(true), any(true), any(false));
+    total_order(any(true), any(true), any(true))
+}
+
 fn name() -> String {
     text(&[letter()]).to_owned()
 }
 
-fn route() -> RouteKey {
-    RouteKey::parse(text(&[letter()])).unwrap()
-}
-
-fn tool() -> ToolName {
-    ToolName::parse(text(&[letter()])).unwrap()
-}
-
 /// The set of `member`, or the empty set.
-fn at_most_one<T: Ord>(member: T) -> BTreeSet<T> {
-    if kani::any() {
-        set([member])
+fn at_most_one<T: Ord>(some: bool, member: impl Fn() -> T) -> BTreeSet<T> {
+    if some {
+        set([member()])
     } else {
         BTreeSet::new()
     }
 }
 
 macro_rules! order_proof {
-    ($($name:ident: $any:expr;)+) => {$(
+    ($($name:ident: $order:expr;)+) => {$(
         allocating! {
             #[kani::unwind(5)]
             #[kani::stub(core::slice::memchr::memchr, crate::stubs::memchr)]
             fn $name() {
-                let order = total_order(|| $any);
+                let order = $order;
                 kani::cover!(order == Ordering::Equal, "equal values");
                 kani::cover!(order == Ordering::Less, "different values");
             }
@@ -109,111 +158,117 @@ macro_rules! order_proof {
     )+};
 }
 
+fn any_three<T: Ord>(any: impl Fn() -> T) -> Ordering {
+    total_order(any(), any(), any())
+}
+
 order_proof! {
-    law1_order_of_routes: if kani::any() {
+    law1_order_of_routes: any_three(|| if kani::any() {
         RouteMatcher::Any
     } else {
-        RouteMatcher::Exact(route())
-    };
-    law1_order_of_methods: if kani::any() {
-        MethodMatcher::Any
+        RouteMatcher::Exact(any_route())
+    });
+    law1_order_of_methods: total_order_of_shapes(|one| if one {
+        MethodMatcher::OneOf(set([sym::method()]))
     } else {
-        MethodMatcher::OneOf(at_most_one(sym::method()))
-    };
-    law1_order_of_tools: match kani::any::<u8>() % 3 {
+        MethodMatcher::Any
+    });
+    law1_order_of_method_sets: total_order_of_shapes(|one| at_most_one(one, sym::method));
+    law1_order_of_tools: any_three(|| match kani::any::<u8>() % 3 {
         0 => ToolMatcher::Any,
-        1 => ToolMatcher::Exact(tool()),
+        1 => ToolMatcher::Exact(any_tool()),
         _ => ToolMatcher::Prefix(name()),
-    };
-    law1_order_of_paths: sym::path();
-    law1_order_of_blocked_tools: at_most_one(ToolId::new(route(), tool()));
-    law1_order_of_needs: at_most_one(name());
-    law1_order_of_http_rules: PolicyRule {
+    });
+    law1_order_of_paths: any_three(sym::path);
+    law1_order_of_blocked_tools: total_order_of_shapes(|one| {
+        at_most_one(one, || ToolId::new(any_route(), any_tool()))
+    });
+    law1_order_of_needs: total_order_of_shapes(|one| at_most_one(one, name));
+    law1_order_of_http_rules: any_three(|| PolicyRule {
         matcher: RuleMatcher::Http {
-            route: RouteMatcher::Exact(route()),
+            route: RouteMatcher::Exact(any_route()),
             methods: MethodMatcher::Any,
             path_prefix: sym::path(),
         },
         verdict: sym::verdict(),
-    };
-    law1_order_of_tool_rules: PolicyRule {
+    });
+    law1_order_of_tool_rules: any_three(|| PolicyRule {
         matcher: RuleMatcher::McpTool {
-            route: RouteMatcher::Exact(route()),
-            tool: ToolMatcher::Exact(tool()),
+            route: RouteMatcher::Exact(any_route()),
+            tool: ToolMatcher::Exact(any_tool()),
             require_read_only: kani::any(),
             reject_destructive: kani::any(),
             require_destructive: kani::any(),
         },
         verdict: sym::verdict(),
-    };
+    });
 }
 
-/// What the stubbed layers decide: `DECIDED.0` for a layer equal to
-/// `DECIDED.1`, else `DECIDED.2`.
-static mut DECIDED: Option<(Evaluation, PolicyLayer, Evaluation)> = None;
+/// What the stubbed layers decide, by rank: a layer of rank `LOW` the first,
+/// any other the second.
+static mut DECIDED: Option<(Evaluation, Evaluation)> = None;
 
 /// `PolicyLayer::evaluate` as any function of the layer. A proof with two
 /// layers meets at most two values of it.
 #[allow(dead_code)] // Reached only through `#[kani::stub]`.
 fn decided(layer: &PolicyLayer, _: &RequestTarget, _: &EvalContext) -> Evaluation {
-    #[allow(static_mut_refs)]
     // SAFETY: Kani harnesses are single-threaded.
-    let Some((first, a, second)) = (unsafe { &DECIDED }) else {
+    let Some((low, high)) = (unsafe { DECIDED }) else {
         unreachable!("the harness sets what the layers decide")
     };
-    if layer == a { *first } else { *second }
+    if layer.rules[0].verdict == LOW {
+        low
+    } else {
+        high
+    }
 }
 
 allocating! {
     #[kani::unwind(5)]
     #[kani::stub(latch_kernel::PolicyLayer::evaluate, decided)]
     fn law1_narrowing() {
-        let (a, b) = (flat_layer(), flat_layer());
-        let (first, second) = (sym::evaluation(), sym::evaluation());
-        // SAFETY: Kani harnesses are single-threaded.
-        unsafe { DECIDED = Some((first, a.clone(), second)) };
-        let (a, b) = (Policy::from_layer(a), Policy::from_layer(b));
-        let ab = a.intersect(&b);
-
         // The stub reads neither.
-        let target = RequestTarget::Http {
+        let target = ManuallyDrop::new(RequestTarget::Http {
             route: RouteKey::parse("a").unwrap(),
             method: HttpMethod::Get,
             path: CanonicalPath::parse("/").unwrap(),
-        };
+        });
         let ctx = EvalContext::default();
-        let verdict = ab.evaluate(&target, &ctx).verdict;
-        let (va, vb) = (
-            a.evaluate(&target, &ctx).verdict,
-            b.evaluate(&target, &ctx).verdict,
-        );
-        assert!(verdict >= va);
-        assert!(verdict >= vb);
-        kani::cover!(verdict > va, "stricter than a");
-        kani::cover!(verdict > vb, "stricter than b");
-        kani::cover!(verdict == Verdict::Allow, "both allow");
-        kani::cover!(
-            first.reason == DecisionReason::UnsatisfiedNeed,
-            "a layer with an unsatisfied need"
-        );
+        every_pair(|a, b| {
+            let (low, high) = (sym::evaluation(), sym::evaluation());
+            // SAFETY: Kani harnesses are single-threaded.
+            unsafe { DECIDED = Some((low, high)) };
+            let (a, b) = (policy(a), policy(b));
+            let verdict = union(&a, &b).evaluate(&target, &ctx).verdict;
+            let (va, vb) = (
+                a.evaluate(&target, &ctx).verdict,
+                b.evaluate(&target, &ctx).verdict,
+            );
+            assert!(verdict >= va);
+            assert!(verdict >= vb);
+            kani::cover!(verdict == Verdict::Allow, "both allow");
+        });
+        kani::cover!(true, "every order of two layers");
     }
 }
 
 allocating! {
     #[kani::unwind(5)]
     fn law1_caps_narrow() {
-        let (a, b) = (flat_policy(), flat_policy());
-        let ab = a.intersect(&b);
-        let (ca, cb, cap) = (
-            a.max_budget_micros(),
-            b.max_budget_micros(),
-            ab.max_budget_micros(),
-        );
-        let within = |side: Option<u64>| side.is_none_or(|s| cap.is_some_and(|c| c <= s));
-        assert!(within(ca));
-        assert!(within(cb));
-        assert!(!ab.allow_unpriced() || (a.allow_unpriced() && b.allow_unpriced()));
-        kani::cover!(ca.is_some() && cb.is_some(), "both sides capped");
-        kani::cover!(ab.allow_unpriced(), "both sides allow unpriced");
+        every_pair(|a, b| {
+            let (a, b) = (policy(a), policy(b));
+            let ab = union(&a, &b);
+            let (ca, cb, cap) = (
+                a.max_budget_micros(),
+                b.max_budget_micros(),
+                ab.max_budget_micros(),
+            );
+            let within = |side: Option<u64>| side.is_none_or(|s| cap.is_some_and(|c| c <= s));
+            assert!(within(ca));
+            assert!(within(cb));
+            assert!(!ab.allow_unpriced() || (a.allow_unpriced() && b.allow_unpriced()));
+            kani::cover!(ca.is_some() && cb.is_some(), "both sides capped");
+            kani::cover!(ab.allow_unpriced(), "both sides allow unpriced");
+        });
     }
 }

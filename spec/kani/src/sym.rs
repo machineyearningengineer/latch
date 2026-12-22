@@ -6,9 +6,8 @@
 use std::collections::BTreeSet;
 
 use latch_kernel::{
-    CanonicalPath, DecisionReason, Evaluation, HttpMethod, MethodMatcher, Policy, PolicyLayer,
-    PolicyRule, RequestTarget, RouteKey, RouteMatcher, RuleMatcher, ToolAnnotations, ToolId,
-    ToolMatcher, ToolName, Verdict,
+    CanonicalPath, DecisionReason, Evaluation, HttpMethod, PolicyLayer, PolicyRule, RequestTarget,
+    RouteKey, RouteMatcher, RuleMatcher, ToolAnnotations, ToolMatcher, ToolName, Verdict,
 };
 
 /// Any one of `options`.
@@ -53,11 +52,6 @@ macro_rules! parsed {
     }};
 }
 
-/// `a` or `b`.
-pub fn route() -> RouteKey {
-    parsed!(RouteKey::parse; "a", "b")
-}
-
 pub fn method() -> HttpMethod {
     pick(&[
         HttpMethod::Get,
@@ -75,115 +69,62 @@ pub fn path() -> CanonicalPath {
     parsed!(CanonicalPath::parse; "/", "/p", "/p/q", "/q")
 }
 
-/// `t`, `tu` or `u`, so a `Prefix("t")` matcher both matches and misses.
-pub fn tool() -> ToolName {
-    parsed!(ToolName::parse; "t", "tu", "u")
-}
-
 pub fn verdict() -> Verdict {
     pick(&[Verdict::Allow, Verdict::Gate, Verdict::Deny, Verdict::Hide])
 }
 
-/// An HTTP request or an MCP tool call, with any annotations.
-pub fn target() -> RequestTarget {
-    if kani::any() {
-        RequestTarget::Http {
-            route: route(),
-            method: method(),
-            path: path(),
-        }
-    } else {
-        RequestTarget::McpTool {
-            route: route(),
-            tool: tool(),
-            annotations: ToolAnnotations {
-                read_only_hint: kani::any(),
-                destructive_hint: kani::any(),
+/// A layer that stands for any layer in a proof about code that only
+/// compares, copies or evaluates whole layers: any cap and either
+/// `allow_unpriced`, and one rule whose verdict, `rank`, places it. Layers of
+/// different rank compare as their ranks do, which CBMC then sees as a
+/// constant, so the shape of every set of them is one too.
+pub fn ranked(rank: Verdict) -> PolicyLayer {
+    PolicyLayer {
+        rules: vec![PolicyRule {
+            matcher: RuleMatcher::McpTool {
+                route: RouteMatcher::Any,
+                tool: ToolMatcher::Any,
+                require_read_only: false,
+                reject_destructive: false,
+                require_destructive: false,
             },
-        }
-    }
-}
-
-/// `Any`, `a`, `b` or `z`. No request names route `z`, so `Exact(z)` stands
-/// for a rule that matches nothing.
-fn route_matcher() -> RouteMatcher {
-    if kani::any() {
-        RouteMatcher::Any
-    } else {
-        RouteMatcher::Exact(parsed!(RouteKey::parse; "a", "b", "z"))
-    }
-}
-
-/// Any rule over the alphabets above: either matcher kind, every matcher
-/// variant, every flag, every verdict. `OneOf` holds at most one method. A
-/// rule on route `z` never matches, so a layer of `RULES` rules covers every
-/// layer of fewer.
-pub fn rule() -> PolicyRule {
-    let matcher = if kani::any() {
-        let methods = match kani::any::<u8>() % 3 {
-            0 => MethodMatcher::Any,
-            1 => MethodMatcher::OneOf(BTreeSet::new()),
-            _ => MethodMatcher::OneOf(set([method()])),
-        };
-        RuleMatcher::Http {
-            route: route_matcher(),
-            methods,
-            path_prefix: path(),
-        }
-    } else {
-        let tool = match kani::any::<u8>() % 3 {
-            0 => ToolMatcher::Any,
-            1 => ToolMatcher::Exact(tool()),
-            _ => ToolMatcher::Prefix(pick(&["", "t", "x"]).to_owned()),
-        };
-        RuleMatcher::McpTool {
-            route: route_matcher(),
-            tool,
-            require_read_only: kani::any(),
-            reject_destructive: kani::any(),
-            require_destructive: kani::any(),
-        }
-    };
-    PolicyRule {
-        matcher,
-        verdict: verdict(),
-    }
-}
-
-/// A layer of exactly `RULES` rules, one blocked tool, no need or one, any
-/// budget cap and either `allow_unpriced`. Shapes are fixed and only contents
-/// vary, which keeps the proofs small; absence is a value that never
-/// applies: a rule or blocked tool on route `z`, which no request names.
-/// Need `z` is satisfied by every context except the empty one.
-pub fn layer<const RULES: usize>() -> PolicyLayer {
-    let rules = (0..RULES).map(|_| rule()).collect();
-    let blocked = ToolId::new(parsed!(RouteKey::parse; "a", "b", "z"), tool());
-    PolicyLayer {
-        rules,
-        blocked_tools: set([blocked]),
-        needs: if kani::any() {
-            BTreeSet::new()
-        } else {
-            set([pick(&["x", "y", "z"]).to_owned()])
-        },
-        max_budget_micros: kani::any(),
-        allow_unpriced: kani::any(),
-    }
-}
-
-/// A layer with no rules, tools or needs, any cap and either
-/// `allow_unpriced`. It stands for any layer in a proof about code that only
-/// compares, copies or evaluates whole layers.
-pub fn flat_layer() -> PolicyLayer {
-    PolicyLayer {
+            verdict: rank,
+        }],
         max_budget_micros: kani::any(),
         allow_unpriced: kani::any(),
         ..PolicyLayer::default()
     }
 }
 
-pub fn flat_policy() -> Policy {
-    Policy::from_layer(flat_layer())
+/// A one-letter route key.
+pub fn any_route() -> RouteKey {
+    ok(RouteKey::parse(text(&[letter()])))
+}
+
+/// A one-letter tool name.
+pub fn any_tool() -> ToolName {
+    ok(ToolName::parse(text(&[letter()])))
+}
+
+/// Any HTTP request to a one-letter route and a path of [`path`].
+pub fn http_target() -> RequestTarget {
+    RequestTarget::Http {
+        route: any_route(),
+        method: method(),
+        path: path(),
+    }
+}
+
+/// Any call of a one-letter tool on a one-letter route.
+pub fn tool_target() -> RequestTarget {
+    RequestTarget::McpTool {
+        route: any_route(),
+        tool: any_tool(),
+        annotations: ToolAnnotations {
+            read_only_hint: kani::any(),
+            destructive_hint: kani::any(),
+        },
+    }
 }
 
 /// Any verdict with any reason, including pairs no layer gives.

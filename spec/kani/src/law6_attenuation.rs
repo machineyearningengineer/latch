@@ -10,27 +10,31 @@
 //! copies, signs, encodes and returns them. That splits the law:
 //!
 //! 1. `law6_subset_*`: `is_subset_of` is set inclusion, for scopes of up to
-//!    two routes whose names are any two letters;
+//!    two routes with two-letter names. The first letter is fixed, so the
+//!    order of a set is a constant; the second is any;
 //! 2. `law6_widening_refused_*`: a caveat that widens is refused, whatever
 //!    `is_subset_of` answers and whenever it answers no;
 //! 3. `law6_attenuates_as_written_*`: any other caveat gives exactly the
 //!    chain written out field by field ([`Terms::chain`]), with the two
 //!    signatures the signer made;
-//! 4. `law6_verifies_*`, `law6_codec_round_trip_*`, `law6_stripped_*`,
-//!    `law6_tampered_*`, `law6_revoked_*`: what that chain does.
+//! 4. `law6_verifies_*`, `law6_stripped_*`, `law6_tampered_*` and
+//!    `law6_revoked_*`: what that chain does;
+//! 5. `law6_encodes_as_written_*` and `law6_written_decodes_*`: every chain of
+//!    one caveat encodes as its wire bytes written out, and those decode to
+//!    the chain. Every field is any value here, IDs, keys and signatures
+//!    included, whether or not the caveat narrows.
 //!
 //! In 2 to 4 `is_subset_of` is replaced by one answer, any in 2 and yes in 3
 //! and 4, which also asserts it was asked whether the caveat's scope is
 //! within the root's. The root there grants all routes and the caveat none,
-//! so the two cannot be mistaken for each other. `law6_verifies_a_route` and
-//! `law6_codec_round_trip_a_route` carry a named route through the real
-//! `is_subset_of`.
+//! so the two cannot be mistaken for each other. `law6_verifies_a_route`
+//! carries a named route through the real `is_subset_of`.
 //!
 //! Bounds: root and caveat expiries are any `u64` after the 1000 ms check
 //! time; budgets are any `Option<u64>`; read-only flags are either value.
 //! Which of the two budgets is present is fixed per harness, so signed
 //! payload lengths are constants; the issuer, parent and child keys are fixed
-//! and distinct; the tamper is any non-zero change to any one signature byte.
+//! and distinct; the tampered signature is any other 64 bytes.
 //! Signatures are ideal: these proofs assume Ed25519 is unforgeable and do
 //! not cover the curve arithmetic.
 
@@ -249,13 +253,6 @@ fn verifies(terms: &Terms) {
     assert!(*lease.routes() == *ManuallyDrop::new((terms.scopes.child)()));
 }
 
-fn codec_round_trips(terms: &Terms) {
-    let chain = terms.chain();
-    kani::cover!(true, "a chain to encode");
-    let decoded = ManuallyDrop::new(decode_lease_chain(&encode_lease_chain(&chain)));
-    assert!(matches!(&*decoded, Ok(d) if *d == *chain));
-}
-
 fn stripped_refused(terms: &Terms) {
     let mut chain = terms.chain();
     chain.caveats = Vec::new();
@@ -265,10 +262,9 @@ fn stripped_refused(terms: &Terms) {
 
 fn tampered_refused(terms: &Terms) {
     let mut chain = terms.chain();
-    let byte: usize = kani::any();
-    let mask: u8 = kani::any();
-    kani::assume(byte < 64 && mask != 0);
-    chain.caveats[0].signature.0[byte] ^= mask;
+    let tampered = SignatureBytes(kani::any());
+    kani::assume(tampered != chain.caveats[0].signature);
+    chain.caveats[0].signature = tampered;
     kani::cover!(true, "a tampered signature");
     assert!(verify(&chain, pk(CHILD)) == Err(LeaseError::InvalidSignature));
 }
@@ -281,23 +277,23 @@ fn revoked_refused(terms: &Terms) {
     assert!(matches!(*refused, Err(LeaseError::Revoked)));
 }
 
-/// `Only` the routes with these one-letter names.
-fn only<const N: usize>(names: [u8; N]) -> RouteScope {
+/// `Only` the routes with these names.
+fn only<const N: usize>(names: [[u8; 2]; N]) -> RouteScope {
     let mut set = BTreeSet::new();
     for name in names {
-        set.insert(RouteKey::parse(text(&[name])).unwrap());
+        set.insert(RouteKey::parse(text(&name)).unwrap());
     }
     RouteScope::Only(set)
 }
 
 /// `is_subset_of` for `child` within `parent`, each a list of different
-/// letters.
-fn subset<const C: usize, const P: usize>(child: [u8; C], parent: [u8; P]) -> bool {
+/// names.
+fn subset<const C: usize, const P: usize>(child: [[u8; 2]; C], parent: [[u8; 2]; P]) -> bool {
     let mut expected = true;
     for c in child {
         let mut found = false;
         for p in parent {
-            found |= c == p;
+            found |= c[0] == p[0] && c[1] == p[1];
         }
         expected &= found;
     }
@@ -309,20 +305,37 @@ fn subset<const C: usize, const P: usize>(child: [u8; C], parent: [u8; P]) -> bo
     expected
 }
 
-fn two_letters() -> [u8; 2] {
-    let pair = [letter(), letter()];
-    kani::assume(pair[0] != pair[1]);
-    pair
+fn a() -> [u8; 2] {
+    [b'a', letter()]
 }
 
-allocating! {
-    #[kani::unwind(4)]
-    fn law6_subset_of_all_and_none() {
-        let (one, two) = (
-            ManuallyDrop::new(only([letter()])),
-            ManuallyDrop::new(only(two_letters())),
-        );
-        let none = RouteScope::Only(BTreeSet::new());
+fn b() -> [u8; 2] {
+    [b'b', letter()]
+}
+
+fn c() -> [u8; 2] {
+    [b'c', letter()]
+}
+
+macro_rules! subset_proof {
+    ($($name:ident $body:block)+) => {$(
+        allocating! {
+            #[kani::unwind(5)]
+            #[kani::stub(core::slice::memchr::memchr, crate::stubs::memchr)]
+            #[kani::stub(
+                <&str as core::str::pattern::Pattern>::is_contained_in,
+                crate::stubs::str_contains
+            )]
+            fn $name() $body
+        }
+    )+};
+}
+
+subset_proof! {
+    law6_subset_of_all_and_none {
+        let one = ManuallyDrop::new(only([a()]));
+        let two = ManuallyDrop::new(only([a(), b()]));
+        let none = ManuallyDrop::new(RouteScope::Only(BTreeSet::new()));
         assert!(RouteScope::All.is_subset_of(&RouteScope::All));
         assert!(one.is_subset_of(&RouteScope::All) && two.is_subset_of(&RouteScope::All));
         assert!(none.is_subset_of(&RouteScope::All) && none.is_subset_of(&none));
@@ -332,34 +345,199 @@ allocating! {
         assert!(!one.is_subset_of(&none) && !two.is_subset_of(&none));
         kani::cover!(true, "every pair is checked");
     }
-}
-
-allocating! {
-    #[kani::unwind(4)]
-    fn law6_subset_of_one_route() {
-        let within = subset([letter()], [letter()]);
+    law6_subset_of_one_route {
+        let within = subset([a()], [a()]);
         kani::cover!(within, "the same route");
         kani::cover!(!within, "another route");
-        subset(two_letters(), [letter()]);
+        subset([a()], [b()]);
+        subset([b()], [a()]);
+        subset([a(), b()], [a()]);
+        subset([a(), b()], [b()]);
+        kani::cover!(true, "every order is checked");
     }
-}
-
-allocating! {
-    #[kani::unwind(4)]
-    fn law6_subset_one_of_two_routes() {
-        let within = subset([letter()], two_letters());
-        kani::cover!(within, "one of the two");
-        kani::cover!(!within, "neither");
+    law6_subset_one_of_two_routes {
+        // Below both, the first, between, the second, above both.
+        subset([a()], [b(), c()]);
+        let first = subset([a()], [a(), b()]);
+        kani::cover!(first, "the first of the two");
+        subset([b()], [a(), c()]);
+        let second = subset([b()], [a(), b()]);
+        kani::cover!(second, "the second of the two");
+        kani::cover!(!second, "neither");
+        subset([c()], [a(), b()]);
+        kani::cover!(true, "every order is checked");
     }
-}
-
-allocating! {
-    #[kani::unwind(4)]
-    fn law6_subset_two_of_two_routes() {
-        let within = subset(two_letters(), two_letters());
+    law6_subset_two_of_two_routes {
+        let within = subset([a(), b()], [a(), b()]);
         kani::cover!(within, "the same two");
         kani::cover!(!within, "at least one other");
+        subset([a(), b()], [a(), c()]);
+        subset([a(), b()], [b(), c()]);
+        subset([a(), c()], [a(), b()]);
+        subset([b(), c()], [a(), b()]);
+        subset([a(), c()], [b(), c()]);
+        subset([b(), c()], [a(), c()]);
+        kani::cover!(true, "every order of three names is checked");
     }
+}
+
+/// A chain's wire bytes written out from the codec's format, `len` so far.
+struct Wire {
+    bytes: [u8; 400],
+    len: usize,
+}
+
+impl Wire {
+    fn put<const N: usize>(&mut self, bytes: [u8; N]) {
+        self.bytes[self.len..self.len + N].copy_from_slice(&bytes);
+        self.len += N;
+    }
+
+    fn budget(&mut self, budget: Option<u64>) {
+        match budget {
+            None => self.put([0]),
+            Some(micros) => {
+                self.put([1]);
+                self.put(micros.to_le_bytes());
+            }
+        }
+    }
+
+    /// The tag; for named routes, how many, then each one's length and name.
+    fn scope(&mut self, scope: Shape) {
+        match scope {
+            Shape::All => self.put([0]),
+            Shape::NoRoute => self.put([1, 0, 0]),
+            Shape::Route(name) => self.put([1, 1, 0, 2, 0, name[0], name[1]]),
+        }
+    }
+}
+
+/// What a route scope holds, for writing it out.
+#[derive(Clone, Copy)]
+enum Shape {
+    All,
+    NoRoute,
+    Route([u8; 2]),
+}
+
+fn scope(shape: Shape) -> RouteScope {
+    match shape {
+        Shape::All => RouteScope::All,
+        Shape::NoRoute => RouteScope::Only(BTreeSet::new()),
+        Shape::Route(name) => only([name]),
+    }
+}
+
+/// Any chain of one caveat with these scopes and budgets present, and its
+/// wire bytes.
+fn any_chain(
+    root_scope: Shape,
+    child_scope: Shape,
+    root_budget: bool,
+    child_budget: bool,
+) -> (ManuallyDrop<LeaseChain>, Wire) {
+    let root = RootGrant {
+        alg_id: kani::any(),
+        root_lease_id: LeaseId(kani::any()),
+        jti: LeaseId(kani::any()),
+        issuer_pk: PublicKeyBytes(kani::any()),
+        holder_pk: PublicKeyBytes(kani::any()),
+        expires_at_ms: kani::any(),
+        budget_micros: budget(root_budget),
+        routes: scope(root_scope),
+        read_only_only: kani::any(),
+        needs: BTreeSet::new(),
+        signature: SignatureBytes(kani::any()),
+    };
+    let caveat = CaveatBlock {
+        alg_id: kani::any(),
+        parent_jti: LeaseId(kani::any()),
+        jti: LeaseId(kani::any()),
+        next_holder_pk: PublicKeyBytes(kani::any()),
+        expires_at_ms: kani::any(),
+        budget_micros: budget(child_budget),
+        routes: scope(child_scope),
+        read_only_only: kani::any(),
+        extra_needs: BTreeSet::new(),
+        signature: SignatureBytes(kani::any()),
+    };
+
+    let mut wire = Wire {
+        bytes: [0; 400],
+        len: 0,
+    };
+    wire.put(*b"LCH1");
+    wire.put([root.alg_id]);
+    wire.put(root.root_lease_id.0);
+    wire.put(root.jti.0);
+    wire.put(root.issuer_pk.0);
+    wire.put(root.holder_pk.0);
+    wire.put(root.expires_at_ms.to_le_bytes());
+    wire.budget(root.budget_micros);
+    wire.scope(root_scope);
+    wire.put([u8::from(root.read_only_only)]);
+    wire.put([0, 0]);
+    wire.put(root.signature.0);
+    wire.put([1]);
+    wire.put([caveat.alg_id]);
+    wire.put(caveat.parent_jti.0);
+    wire.put(caveat.jti.0);
+    wire.put(caveat.next_holder_pk.0);
+    wire.put(caveat.expires_at_ms.to_le_bytes());
+    wire.budget(caveat.budget_micros);
+    wire.scope(child_scope);
+    wire.put([u8::from(caveat.read_only_only)]);
+    wire.put([0, 0]);
+    wire.put(caveat.signature.0);
+    let chain = ManuallyDrop::new(LeaseChain {
+        root,
+        caveats: vec![caveat],
+    });
+    (chain, wire)
+}
+
+fn encodes_as_written(chain: &LeaseChain, wire: &Wire) {
+    let encoded = ManuallyDrop::new(encode_lease_chain(chain));
+    assert!(encoded.as_slice() == &wire.bytes[..wire.len]);
+}
+
+fn written_decodes(chain: &LeaseChain, wire: &Wire) {
+    let decoded = ManuallyDrop::new(decode_lease_chain(&wire.bytes[..wire.len]));
+    assert!(matches!(&*decoded, Ok(decoded) if *decoded == *chain));
+}
+
+macro_rules! codec_proof {
+    ($($name:ident: $check:ident($root:expr, $child:expr, $root_budget:literal, $child_budget:literal);)+) => {$(
+        allocating! {
+            #[kani::unwind(5)]
+            #[kani::stub(core::slice::memchr::memchr, crate::stubs::memchr)]
+            #[kani::stub(
+                <&str as core::str::pattern::Pattern>::is_contained_in,
+                crate::stubs::str_contains
+            )]
+            fn $name() {
+                let (chain, wire) = any_chain($root, $child, $root_budget, $child_budget);
+                $check(&chain, &wire);
+                kani::cover!(true, "a chain is checked");
+            }
+        }
+    )+};
+}
+
+codec_proof! {
+    law6_encodes_as_written_0_0: encodes_as_written(Shape::All, Shape::NoRoute, false, false);
+    law6_encodes_as_written_0_1: encodes_as_written(Shape::NoRoute, Shape::All, false, true);
+    law6_encodes_as_written_1_0: encodes_as_written(Shape::All, Shape::NoRoute, true, false);
+    law6_encodes_as_written_1_1: encodes_as_written(Shape::NoRoute, Shape::All, true, true);
+    law6_encodes_as_written_a_route:
+        encodes_as_written(Shape::Route(a()), Shape::Route(a()), true, true);
+    law6_written_decodes_0_0: written_decodes(Shape::All, Shape::NoRoute, false, false);
+    law6_written_decodes_0_1: written_decodes(Shape::NoRoute, Shape::All, false, true);
+    law6_written_decodes_1_0: written_decodes(Shape::All, Shape::NoRoute, true, false);
+    law6_written_decodes_1_1: written_decodes(Shape::NoRoute, Shape::All, true, true);
+    law6_written_decodes_a_route:
+        written_decodes(Shape::Route(a()), Shape::Route(a()), true, true);
 }
 
 /// For the harnesses that replace `is_subset_of`.
@@ -369,8 +547,8 @@ const ALL_TO_NONE: Scopes = Scopes {
 };
 /// One fixed route, so the terms can build the scope again to compare.
 const A_TO_A: Scopes = Scopes {
-    root: || only([b'a']),
-    child: || only([b'a']),
+    root: || only([*b"ab"]),
+    child: || only([*b"ab"]),
 };
 
 macro_rules! terms {
@@ -399,9 +577,6 @@ terms! {
     law6_verifies_0_0: verifies(false, false);
     law6_verifies_0_1: verifies(false, true);
     law6_verifies_1_1: verifies(true, true);
-    law6_codec_round_trip_0_0: codec_round_trips(false, false);
-    law6_codec_round_trip_0_1: codec_round_trips(false, true);
-    law6_codec_round_trip_1_1: codec_round_trips(true, true);
     law6_stripped_0_0: stripped_refused(false, false);
     law6_stripped_0_1: stripped_refused(false, true);
     law6_stripped_1_1: stripped_refused(true, true);
@@ -418,13 +593,5 @@ ideal_crypto! {
     #[kani::stub(std::string::String::push_str, crate::stubs::push_str)]
     fn law6_verifies_a_route() {
         verifies(&Terms::any(A_TO_A, true, true));
-    }
-}
-
-ideal_crypto! {
-    #[kani::unwind(4)]
-    #[kani::stub(std::string::String::push_str, crate::stubs::push_str)]
-    fn law6_codec_round_trip_a_route() {
-        codec_round_trips(&Terms::any(A_TO_A, true, true));
     }
 }

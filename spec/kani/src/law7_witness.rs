@@ -7,41 +7,65 @@
 //! `Denied` with any other; `Hide` yields `Hidden`.
 //!
 //! The evaluation, the digest and the approval are any, for any policy and
-//! request (`crate::hop` says how). `law7_every_verdict_is_reached` runs the
+//! request (`crate::hop` says how). `law7_every_verdict_is_reached_*` run the
 //! real evaluator, so the four cases are ones a policy can produce. The lease
 //! is the fixed root grant in `grant.rs`, under ideal signatures.
 
+use std::collections::BTreeSet;
+use std::mem::ManuallyDrop;
+
 use latch_kernel::{
-    ApprovalProof, AuthorizeError, DecisionReason, EvalContext, LeaseId, Policy, RequestTarget,
-    ToolId, Verdict,
+    ApprovalProof, AuthorizeError, DecisionReason, EvalContext, LeaseId, MethodMatcher, Policy,
+    PolicyLayer, PolicyRule, RequestTarget, RouteMatcher, RuleMatcher, ToolId, ToolMatcher,
+    Verdict,
 };
 
 use crate::alloc::allocating;
 use crate::hop::{self, hop_proof};
-use crate::sym::{self, flat_policy};
+use crate::sym;
 
 hop_proof! {
     fn law7_witness_soundness_without_obo() {
-        witness_soundness(&flat_policy(), None);
+        witness_soundness(&policy(LOW), None, sym::tool_target());
+    }
+}
+
+const LOW: Verdict = Verdict::Allow;
+const HIGH: Verdict = Verdict::Deny;
+
+/// A policy that stands for any; see `sym::ranked`.
+fn policy(rank: Verdict) -> ManuallyDrop<Policy> {
+    ManuallyDrop::new(Policy::from_layer(sym::ranked(rank)))
+}
+
+// The policy and the user's in each order they can stand in.
+hop_proof! {
+    fn law7_witness_soundness_with_obo_lower() {
+        witness_soundness(&policy(LOW), Some(&policy(HIGH)), sym::http_target());
     }
 }
 
 hop_proof! {
-    fn law7_witness_soundness_with_obo() {
-        let (policy, user) = (flat_policy(), flat_policy());
-        kani::cover!(policy != user, "the user's policy differs");
-        witness_soundness(&policy, Some(&user));
+    fn law7_witness_soundness_with_obo_higher() {
+        witness_soundness(&policy(HIGH), Some(&policy(LOW)), sym::http_target());
     }
 }
 
-fn witness_soundness(policy: &Policy, obo: Option<&Policy>) {
+hop_proof! {
+    fn law7_witness_soundness_with_obo_same() {
+        let policy = policy(LOW);
+        witness_soundness(&policy, Some(&policy), sym::http_target());
+    }
+}
+
+fn witness_soundness(policy: &Policy, obo: Option<&Policy>, target: RequestTarget) {
     let evaluation = sym::evaluation();
     let verdict = evaluation.verdict;
     kani::cover!(verdict == Verdict::Allow, "Allow");
     kani::cover!(verdict == Verdict::Gate, "Gate");
     kani::cover!(verdict == Verdict::Deny, "Deny");
     kani::cover!(verdict == Verdict::Hide, "Hide");
-    hop::authorize(policy, obo, evaluation, |hop| {
+    hop::authorize(policy, obo, target, evaluation, |hop| {
         let unapproved = hop.run(None);
         match verdict {
             Verdict::Allow => {
@@ -91,31 +115,68 @@ fn witness_soundness(policy: &Policy, obo: Option<&Policy>) {
     });
 }
 
-allocating! {
-    #[kani::unwind(5)]
-    fn law7_every_verdict_is_reached() {
-        let layer = sym::layer::<1>();
-        let (target, ctx) = (sym::target(), EvalContext::default());
-        let blocked = match &target {
-            RequestTarget::Http { .. } => false,
-            RequestTarget::McpTool { route, tool, .. } => layer
-                .blocked_tools
-                .contains(&ToolId::new(route.clone(), tool.clone())),
-        };
-        let matched = layer.rules[0].matcher.matches(&target);
-        // One rule, and a context that satisfies no need.
-        let expected = if blocked || (matched && layer.rules[0].verdict == Verdict::Hide) {
-            Verdict::Hide
-        } else if !layer.needs.is_empty() || !matched {
-            Verdict::Deny
-        } else {
-            layer.rules[0].verdict
-        };
-        let verdict = Policy::from_layer(layer).evaluate(&target, &ctx).verdict;
-        assert!(verdict == expected);
-        kani::cover!(verdict == Verdict::Allow, "Allow, empty context");
-        kani::cover!(verdict == Verdict::Gate, "Gate, empty context");
-        kani::cover!(verdict == Verdict::Deny, "Deny");
-        kani::cover!(verdict == Verdict::Hide, "Hide");
-    }
+/// The real evaluator on one rule, one blocked tool and one need or none, in
+/// a context that satisfies no need.
+fn verdict_of(matcher: RuleMatcher, target: &RequestTarget, needs: BTreeSet<String>) -> Verdict {
+    let matched = matcher.matches(target);
+    let rule = sym::verdict();
+    let blocked = ToolId::new(sym::any_route(), sym::any_tool());
+    let is_blocked = match target {
+        RequestTarget::Http { .. } => false,
+        RequestTarget::McpTool { route, tool, .. } => {
+            blocked.route() == route && blocked.tool() == tool
+        }
+    };
+    let expected = if is_blocked || (matched && rule == Verdict::Hide) {
+        Verdict::Hide
+    } else if !needs.is_empty() || !matched {
+        Verdict::Deny
+    } else {
+        rule
+    };
+    let policy = ManuallyDrop::new(Policy::from_layer(PolicyLayer {
+        rules: vec![PolicyRule {
+            matcher,
+            verdict: rule,
+        }],
+        blocked_tools: sym::set([blocked]),
+        needs,
+        max_budget_micros: None,
+        allow_unpriced: false,
+    }));
+    let verdict = policy.evaluate(target, &EvalContext::default()).verdict;
+    assert!(verdict == expected);
+    verdict
+}
+
+macro_rules! every_verdict {
+    ($($name:ident: $target:ident, $matcher:expr;)+) => {$(
+        allocating! {
+            #[kani::unwind(5)]
+            fn $name() {
+                let target = ManuallyDrop::new(sym::$target());
+                let verdict = verdict_of($matcher, &target, BTreeSet::new());
+                kani::cover!(verdict == Verdict::Allow, "Allow, empty context");
+                kani::cover!(verdict == Verdict::Gate, "Gate, empty context");
+                kani::cover!(verdict == Verdict::Deny, "Deny");
+                kani::cover!(verdict == Verdict::Hide, "Hide");
+                verdict_of($matcher, &target, sym::set(["x".to_owned()]));
+            }
+        }
+    )+};
+}
+
+every_verdict! {
+    law7_every_verdict_is_reached_http: http_target, RuleMatcher::Http {
+        route: RouteMatcher::Exact(sym::any_route()),
+        methods: MethodMatcher::Any,
+        path_prefix: sym::path(),
+    };
+    law7_every_verdict_is_reached_tool: tool_target, RuleMatcher::McpTool {
+        route: RouteMatcher::Exact(sym::any_route()),
+        tool: ToolMatcher::Exact(sym::any_tool()),
+        require_read_only: kani::any(),
+        reject_destructive: kani::any(),
+        require_destructive: kani::any(),
+    };
 }
