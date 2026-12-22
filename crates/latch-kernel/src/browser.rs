@@ -404,6 +404,19 @@ mod tests {
         }) {
             let lifted = effective_level(level, &facts) == Level::Trusted && facts.caps_lifted;
             let verdict = decide(level, class, &facts).verdict;
+            if lifted {
+                // Lifted caps: the amount and its currency change nothing.
+                let free = Facts {
+                    over_cap: false,
+                    cap_currency_differs: false,
+                    ..facts
+                };
+                assert_eq!(
+                    verdict,
+                    decide(level, class, &free).verdict,
+                    "{level:?} {class:?} {facts:?}"
+                );
+            }
             let expected = if lifted {
                 None
             } else if facts.over_cap {
