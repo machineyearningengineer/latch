@@ -238,8 +238,9 @@ transcript.
   - any other kind of storage;
   - an item named twice;
   - a non-canonical IndexedDB key;
-  - a `.` or `..` path segment;
-  - a `__Host-` cookie that is not host-only at `/`.
+  - a cookie path or signed-out path the browser would rewrite (`%`,
+    `\`, or a `.` or `..` segment), and a `.` or `..` OPFS name;
+  - a `__Host-` or `__Host-Http-` cookie that is not host-only at `/`.
 
   `check_recipe` / `checkRecipe` then refuses (`meaning.not_in_recipe`):
   - an origin that is not https at or below the site;
@@ -259,13 +260,16 @@ transcript.
   ciphertext limit less the tag (`parse.too_large`); the extension checks
   this before it seals. It holds at least one item, each once. Its
   cookies obey the browser's rules: a partitioned, `SameSite=None`,
-  `__Secure-` or `__Host-` cookie is secure, and name and value together
-  are at most 4096 bytes. An IndexedDB value is JSON (`schema.invalid`).
+  `__Secure-`, `__Host-`, `__Http-` or `__Host-Http-` cookie is secure, an
+  `__Http-` or `__Host-Http-` cookie is HttpOnly, and name and value
+  together are at most 4096 bytes. An IndexedDB value is JSON (`schema.invalid`).
   The host opens it, then refuses it whole unless its site and version are
   the recipe's and every item matches one the recipe names
   (`check_jar_contents` / `checkJarContents`, `meaning.not_in_recipe`). A
   jar may hold fewer items than its recipe. For a store with an inline key
-  path, the importer also refuses a record whose value holds another key.
+  path, the importer extracts the key from the value before it writes and
+  refuses the record unless a key is there and equals the declared one; it
+  never lets the store generate a key.
 - `fixtures/{accept,reject}/{recipe,jar}-*` pin good and bad recipes and
   jars, with synthetic values.
 - Import accepts a jar only for its recipe's origins. Latch decides who may

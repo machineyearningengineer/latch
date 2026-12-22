@@ -25,10 +25,14 @@ pub const COOKIE_SIZE_LIMIT: usize = 4096;
 /// host-only flag, path and partition; the rest by origin and name); an
 /// IndexedDB key that is canonical JSON of a string, integer or array of
 /// those; an IndexedDB value that is JSON under the parse stage's rules; no
-/// `.` or `..` in an OPFS path or the signed-out path; a cookie prefix's
-/// rules (`__Secure-` is secure; `__Host-` is secure, host-only and at
-/// `/`); and in a jar, at least one item, a partitioned or `SameSite=None`
-/// cookie is secure and a cookie's name and value fit in 4096 bytes.
+/// `.` or `..` in an OPFS path, a cookie path or the signed-out path (none
+/// of them may hold `%` or `\`, so these are the only spellings); a
+/// cookie prefix's rules (`__Secure-` is secure; `__Host-` is secure,
+/// host-only and at
+/// `/`; `__Http-` and `__Host-Http-` are also HttpOnly); no dot segment in
+/// a cookie path; and in a jar, at least one item, a partitioned or
+/// `SameSite=None` cookie is secure and a cookie's name and value fit in
+/// 4096 bytes.
 pub(crate) fn well_formed(target: Target, value: &Value) -> bool {
     let jar = matches!(target, Target::JarContents);
     let items = |field: &str| value[field].as_array().map_or(&[][..], Vec::as_slice);
@@ -89,15 +93,28 @@ fn identity(v: &Value) -> String {
     }
 }
 
+/// A cookie's prefix rules (names compared without case, as Chromium
+/// does): `__Secure-` is secure; `__Host-` is secure, host-only and at `/`;
+/// `__Http-` is secure and HttpOnly; `__Host-Http-` is all of those. Its
+/// path never has a `.` or `..` segment, so the browser stores it as
+/// written. In a jar, a partitioned or `SameSite=None` cookie is secure and
+/// name and value fit in 4096 bytes.
 fn cookie_ok(c: &Value, jar: bool) -> bool {
     let name = c["name"].as_str().unwrap_or_default().to_ascii_lowercase();
     let host_prefix = name.starts_with("__host-");
-    let prefixed = host_prefix || name.starts_with("__secure-");
+    let http_prefix = name.starts_with("__http-") || name.starts_with("__host-http-");
+    let prefixed = host_prefix || http_prefix || name.starts_with("__secure-");
     if host_prefix && (c["host_only"] != true || c["path"] != "/") {
+        return false;
+    }
+    if !c["path"].as_str().is_some_and(no_dot_segments) {
         return false;
     }
     if !jar {
         return true;
+    }
+    if http_prefix && c["http_only"] != true {
+        return false;
     }
     let secure = c["secure"] == true;
     let needs_secure = prefixed || c.get("partition_key").is_some() || c["same_site"] == "none";

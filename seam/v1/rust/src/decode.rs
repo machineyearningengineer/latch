@@ -104,11 +104,11 @@ fn sync_state_consistent(state: &Value) -> bool {
 }
 
 /// Every origin in a site recipe or jar (`origins`, and each `origin` and
-/// `partition_key` at any depth) is canonical.
+/// partition `top_level_site` at any depth) is canonical.
 fn recipe_origins_canonical(value: &Value) -> bool {
     match value {
         Value::Object(map) => map.iter().all(|(key, v)| match (key.as_str(), v) {
-            ("origin" | "partition_key", Value::String(s)) => canonical_origin(s),
+            ("origin" | "top_level_site", Value::String(s)) => canonical_origin(s),
             ("origins", Value::Array(items)) => items
                 .iter()
                 .all(|o| o.as_str().is_some_and(canonical_origin)),

@@ -224,13 +224,13 @@ const ORIGIN_MESSAGES = new Set(['Decision', 'Approval', 'Descriptor'])
 
 /**
  * Every origin in a site recipe or jar (`origins`, and each `origin` and
- * `partition_key` at any depth) is canonical.
+ * partition `top_level_site` at any depth) is canonical.
  */
 function recipeOriginsCanonical(value) {
   if (Array.isArray(value)) return value.every(recipeOriginsCanonical)
   if (value === null || typeof value !== 'object') return true
   return Object.entries(value).every(([key, v]) => {
-    if ((key === 'origin' || key === 'partition_key') && typeof v === 'string') return canonicalOrigin(v)
+    if ((key === 'origin' || key === 'top_level_site') && typeof v === 'string') return canonicalOrigin(v)
     if (key === 'origins' && Array.isArray(v)) return v.every((o) => typeof o === 'string' && canonicalOrigin(o))
     return recipeOriginsCanonical(v)
   })
@@ -749,8 +749,9 @@ const utf8Encode = new TextEncoder()
 /**
  * The schema-stage rules for a site recipe or jar that the schema cannot
  * state (../rust/src/recipe.rs, well_formed): each item once, canonical
- * IndexedDB keys, JSON IndexedDB values, no . or .. path segments, cookie
- * prefix rules, and in a jar secure partitioned and SameSite=None cookies
+ * IndexedDB keys, JSON IndexedDB values, no . or .. path segments (OPFS,
+ * cookie and signed-out paths), cookie prefix rules (__Secure-, __Host-,
+ * __Http-, __Host-Http-), and in a jar secure partitioned and SameSite=None cookies
  * and a 4096-byte name and value.
  */
 function recipeWellFormed(message, value) {
@@ -792,9 +793,12 @@ function identity(v) {
 function cookieOk(c, jar) {
   const name = c.name.toLowerCase()
   const hostPrefix = name.startsWith('__host-')
-  const prefixed = hostPrefix || name.startsWith('__secure-')
+  const httpPrefix = name.startsWith('__http-') || name.startsWith('__host-http-')
+  const prefixed = hostPrefix || httpPrefix || name.startsWith('__secure-')
   if (hostPrefix && !(c.host_only === true && c.path === '/')) return false
+  if (!noDotSegments(c.path)) return false
   if (!jar) return true
+  if (httpPrefix && c.http_only !== true) return false
   const needsSecure = prefixed || c.partition_key !== undefined || c.same_site === 'none'
   return (c.secure || !needsSecure) && c.name.length + c.value.length <= COOKIE_SIZE_LIMIT
 }

@@ -23,6 +23,7 @@ pub mod pairing;
 pub mod provider;
 pub mod provider_reject;
 pub mod recipe;
+pub mod recipe_reject;
 pub mod reject;
 pub mod reject_more;
 pub mod suite;

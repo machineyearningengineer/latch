@@ -1022,7 +1022,7 @@ export type CookieName = string;
  */
 export type CookieDomain = string;
 /**
- * A cookie path: starts with /, printable ASCII without ; or spaces.
+ * A cookie path exactly as the browser stores it: starts with /, URL path characters without %, \ or a . or .. segment, so canonicalization never changes it.
  *
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "CookiePath".
@@ -1101,7 +1101,7 @@ export type HttpStatuses = [HttpStatus, ...HttpStatus[]];
  */
 export type HttpStatus = number;
 /**
- * A URL path as the WHATWG URL standard serializes it: starts with /, no query, fragment or . or .. segment.
+ * A URL path as the WHATWG URL standard serializes it: starts with /, no query, fragment, %, \ or . or .. segment, so no spelling of a dot segment can hide the path the browser reports.
  *
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "UrlPath".
@@ -1426,7 +1426,7 @@ export interface SiteRecipe {
   logged_in: LoginCheck;
 }
 /**
- * A cookie by name, domain, host-only flag, path and partition. host_only is true for a cookie set without a Domain attribute, which only domain itself receives. partition_key is present only for a partitioned (CHIPS) cookie. A __Host- cookie (prefix in any case) is host-only at path /. A recipe names each cookie once.
+ * A cookie by name, domain, host-only flag, path and partition. host_only is true for a cookie set without a Domain attribute, which only domain itself receives. partition_key is present only for a partitioned (CHIPS) cookie. A __Host- or __Host-Http- cookie (prefix in any case) is host-only at path /. A recipe names each cookie once.
  *
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "CookieSpec".
@@ -1459,7 +1459,7 @@ export interface LocalStorageKey {
   key: StorageKey;
 }
 /**
- * One IndexedDB record at an origin, by database, object store and key. key is the record's key as canonical JSON: a string, an integer or an array of those, with no whitespace and no escape it does not need (dates and binary keys are not supported). For a store with an inline key path, the importer refuses a record whose value holds another key at that path.
+ * One IndexedDB record at an origin, by database, object store and key. key is the record's key as canonical JSON: a string, an integer or an array of those, with no whitespace and no escape it does not need (dates and binary keys are not supported). For a store with an inline key path, the importer extracts the key from the value at that path before it writes, and refuses the record unless a key is there and equals key; it never lets the store generate one.
  *
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "IndexedDbKey".
@@ -1508,7 +1508,7 @@ export interface JarContents {
   opfs: JarOpfs;
 }
 /**
- * A cookie the recipe names, with its value and attributes. expires_at_ms is absent for a session cookie. A partitioned cookie, a SameSite=None cookie and a __Secure- or __Host- cookie are secure; name and value together are at most 4096 bytes.
+ * A cookie the recipe names, with its value and attributes. expires_at_ms is absent for a session cookie. A partitioned cookie, a SameSite=None cookie and a __Secure-, __Host-, __Http- or __Host-Http- cookie are secure; an __Http- or __Host-Http- cookie is HttpOnly; name and value together are at most 4096 bytes.
  *
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "JarCookie".

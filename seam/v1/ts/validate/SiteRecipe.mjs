@@ -287,8 +287,8 @@ return errors === 0;
 }
 validate383.evaluated = {"dynamicProps":false,"dynamicItems":false};
 
-const schema121 = {"type":"string","maxLength":1024,"pattern":"^/[!-:<-~]{0,1023}$"};
-const pattern32 = new RegExp("^/[!-:<-~]{0,1023}$", "u");
+const schema121 = {"type":"string","maxLength":1024,"pattern":"^/[A-Za-z0-9._~!$&'()*+,;=:@/-]{0,1023}$"};
+const pattern32 = new RegExp("^/[A-Za-z0-9._~!$&'()*+,;=:@/-]{0,1023}$", "u");
 
 function validate445(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -308,7 +308,7 @@ return false;
 }
 else {
 if(!pattern32.test(data)){
-validate445.errors = [{instancePath,schemaPath:"#/pattern",keyword:"pattern",params:{pattern: "^/[!-:<-~]{0,1023}$"}}];
+validate445.errors = [{instancePath,schemaPath:"#/pattern",keyword:"pattern",params:{pattern: "^/[A-Za-z0-9._~!$&'()*+,;=:@/-]{0,1023}$"}}];
 return false;
 }
 }
@@ -1192,8 +1192,7 @@ return errors === 0;
 }
 validate479.evaluated = {"items":true,"dynamicProps":false,"dynamicItems":false};
 
-const schema136 = {"type":"string","maxLength":1024,"pattern":"^/[A-Za-z0-9._~!$&'()*+,;=:@%/-]{0,1023}$"};
-const pattern37 = new RegExp("^/[A-Za-z0-9._~!$&'()*+,;=:@%/-]{0,1023}$", "u");
+const schema136 = {"type":"string","maxLength":1024,"pattern":"^/[A-Za-z0-9._~!$&'()*+,;=:@/-]{0,1023}$"};
 
 function validate483(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -1212,8 +1211,8 @@ validate483.errors = [{instancePath,schemaPath:"#/maxLength",keyword:"maxLength"
 return false;
 }
 else {
-if(!pattern37.test(data)){
-validate483.errors = [{instancePath,schemaPath:"#/pattern",keyword:"pattern",params:{pattern: "^/[A-Za-z0-9._~!$&'()*+,;=:@%/-]{0,1023}$"}}];
+if(!pattern32.test(data)){
+validate483.errors = [{instancePath,schemaPath:"#/pattern",keyword:"pattern",params:{pattern: "^/[A-Za-z0-9._~!$&'()*+,;=:@/-]{0,1023}$"}}];
 return false;
 }
 }
