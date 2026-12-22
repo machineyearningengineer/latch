@@ -21,7 +21,7 @@ use crate::pipe::mcp::protocol::{
 use crate::process::disclaimed_command;
 
 mod cache;
-mod io;
+pub(crate) mod io;
 #[cfg(test)]
 mod tests;
 use cache::{launch_fingerprint, read_tool_cache, write_tool_cache};

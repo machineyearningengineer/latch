@@ -21,6 +21,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::ipc::{DataRequest, DataResponse, IPC_TIMEOUT, IpcError, send_data};
 use super::session::{HEARTBEAT, SessionCancel, SessionProof, SessionReply, Working};
 use crate::pipe::mcp::session::{SessionKey, encode_presenter};
+use crate::pipe::mcp::stdio::io::start_write;
 
 /// How long a request waits hearing nothing from the daemon, not even that it is still
 /// working, before its reply counts as lost.
@@ -365,17 +366,29 @@ async fn read_replies(
 fn spawn_writer(mut write: OwnedWriteHalf, pending: Pending) -> mpsc::UnboundedSender<Frame> {
     let (writer, mut frames) = mpsc::unbounded_channel::<Frame>();
     tokio::spawn(async move {
-        while let Some((line, written)) = frames.recv().await {
+        while let Some((line, mut written)) = frames.recv().await {
             // The connection has ended: this line and every later one are never written.
             if lock(&pending).is_none() {
                 break;
             }
-            // Its request was dropped before a byte of it went out: it is never sent.
-            if written.as_ref().is_some_and(oneshot::Sender::is_closed) {
-                continue;
-            }
+            let first = match written.as_mut() {
+                // Its request was dropped before a byte of it went out: it is never sent.
+                Some(caller) => match start_write(&mut write, &line, caller.closed()).await {
+                    Ok(first) => first,
+                    Err(()) => continue,
+                },
+                None => match start_write(&mut write, &line, std::future::pending::<std::convert::Infallible>()).await {
+                    Ok(first) => first,
+                    Err(never) => match never {},
+                },
+            };
+            // A byte is in: the rest of the line follows, whoever still waits for it.
             let res = async {
-                write.write_all(&line).await?;
+                let n = first?;
+                if n == 0 {
+                    return Err(std::io::ErrorKind::WriteZero.into());
+                }
+                write.write_all(&line[n..]).await?;
                 write.flush().await
             }
             .await;
@@ -454,5 +467,31 @@ mod tests {
         far.read_to_end(&mut got).await.unwrap();
         assert_eq!(got.len(), long.len() + 14);
         assert!(got.ends_with(b"\n{\"cancel\":1}\n"));
+    }
+
+    /// A request dropped while its line waits for room on a full connection, not a byte of it
+    /// out, is never sent.
+    #[tokio::test]
+    async fn a_line_left_while_the_connection_is_full_is_never_sent() {
+        let (near, mut far) = UnixStream::pair().unwrap();
+        let (_, write) = near.into_split();
+        let mut filled = 0;
+        let chunk = vec![b'f'; 1 << 16];
+        while let Ok(n) = write.try_write(&chunk) {
+            filled += n;
+        }
+        let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
+        let writer = spawn_writer(write, pending);
+        let (written, done) = oneshot::channel();
+        writer.send((b"dropped\n".to_vec(), Some(written))).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        drop(done);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        writer.send((b"cancel\n".to_vec(), None)).unwrap();
+        drop(writer);
+        let mut got = Vec::new();
+        far.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got.len(), filled + 7, "the dropped line went out");
+        assert!(got.ends_with(b"fcancel\n"));
     }
 }
