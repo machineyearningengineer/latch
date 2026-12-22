@@ -1820,6 +1820,7 @@ dependencies = [
  "blake3",
  "ed25519-dalek 2.2.0",
  "proptest",
+ "serde_json",
  "thiserror",
  "url",
 ]
