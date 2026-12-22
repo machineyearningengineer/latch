@@ -40,7 +40,8 @@ impl Env {
         let mut c = Command::new(self.bin);
         c.env(Self::home_key(), &self.state)
             .env(Self::key_env(), &self.key)
-            .env_remove(brand::LEASE_ENV);
+            .env_remove(brand::LEASE_ENV)
+            .env_remove("ACP_SESSION_TAG");
         c
     }
 
@@ -56,7 +57,8 @@ impl Env {
             .env("T", &self.tmp)
             .env(Self::home_key(), &self.state)
             .env(Self::key_env(), &self.key)
-            .env_remove(brand::LEASE_ENV);
+            .env_remove(brand::LEASE_ENV)
+            .env_remove("ACP_SESSION_TAG");
         c
     }
 
@@ -170,10 +172,15 @@ pub struct Serve {
 impl Serve {
     /// `after` runs in the agent host once `mcp serve` exits.
     pub fn spawn(env: &Env, after: &str) -> Self {
+        Self::spawn_as(env, r#""$BIN" mcp serve"#, after)
+    }
+
+    /// Like [`Self::spawn`], with `serve` as the shell command that runs the server.
+    pub fn spawn_as(env: &Env, serve: &str, after: &str) -> Self {
         use std::io::BufRead;
         use std::process::Stdio;
         let mut child = env
-            .sh(&format!(r#""$BIN" mcp serve; {after} true"#))
+            .sh(&format!("{serve}; {after} true"))
             .current_dir(&env.tmp)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

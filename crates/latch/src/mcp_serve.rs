@@ -495,9 +495,9 @@ async fn handle_tools_call(
         let Some(script) = args.get("script").and_then(Value::as_str) else {
             return rpc_error(id, -32602, "eval requires string argument 'script'");
         };
-        return match run_eval_luau(paths, local_router, script, allowed_slice, repo_blocked_vec)
-            .await
-        {
+        let acp = crate::pipe::mcp::caller_meta::acp_session(params);
+        let blocked = repo_blocked_vec;
+        return match run_eval_luau(paths, local_router, script, allowed_slice, blocked, acp).await {
             Ok(val) => {
                 let text = serde_json::to_string(&val).unwrap_or_else(|_| "null".to_owned());
                 json!({
@@ -568,11 +568,7 @@ async fn handle_tools_call(
         &tool_id,
         call_args,
         selection,
-        std::env::var("ACP_SESSION_TAG").ok().or_else(|| {
-            params["_meta"]["org.job-harness/acp-session"]
-                .as_str()
-                .map(str::to_owned)
-        }),
+        crate::pipe::mcp::caller_meta::acp_session(params),
         tasks,
     )
     .await
@@ -705,12 +701,13 @@ async fn run_eval_luau(
     script: &str,
     allowed_slice: Option<&[String]>,
     blocked_tools: &[String],
+    acp_session: Option<String>,
 ) -> Result<Value, EvalFailed> {
     let allowed_routes = allowed_slice.map(<[String]>::to_vec);
     let blocked_vec = blocked_tools.to_vec();
     if let Some(router) = local_router {
         return router
-            .eval_luau(script, allowed_routes, blocked_vec)
+            .eval_luau_as(script, allowed_routes, blocked_vec, acp_session)
             .await
             .map_err(|e| match e {
                 McpError::OutcomeUnknown(reason) => EvalFailed::Unknown(reason),
@@ -723,6 +720,7 @@ async fn run_eval_luau(
             script: script.to_owned(),
             allowed_routes,
             blocked_tools: blocked_vec,
+            acp_session,
         },
     )
     .await;

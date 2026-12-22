@@ -38,7 +38,6 @@ hyper.workspace = true
 hyper-util.workspace = true
 latch-disclaim = { version = "0.2.1", path = "../latch-disclaim" }
 latch-kernel = { version = "0.2.1", path = "../latch-kernel" }
-latch-seam = { version = "1.0.0", path = "../../seam/v1/rust" }
 mlua.workspace = true
 passkey-auth = "0.3.2"
 rcgen.workspace = true
@@ -61,6 +60,8 @@ uuid.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+# Path only, so packaging drops it: latch-seam is not published.
+latch-seam = { path = "../../seam/v1/rust" }
 tempfile = "3"
 
 [package.metadata.binstall]

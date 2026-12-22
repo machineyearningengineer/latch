@@ -354,16 +354,26 @@ impl StdioMcpPool {
         cfg: &RouteConfig,
         tool_name: &str,
         arguments: Value,
-        meta: Option<&Value>,
+    ) -> Result<McpCallResult, McpError> {
+        self.call_tool_with_meta(route_key, cfg, tool_name, arguments, None)
+            .await
+    }
+
+    /// [`Self::call_tool`] with the caller's allowlisted `_meta`.
+    pub(crate) async fn call_tool_with_meta(
+        &self,
+        route_key: &str,
+        cfg: &RouteConfig,
+        tool_name: &str,
+        arguments: Value,
+        meta: Option<&super::caller_meta::UpstreamMeta>,
     ) -> Result<McpCallResult, McpError> {
         let ring = self.ring_for(route_key).await;
         let mut params = json!({
             "name": tool_name,
             "arguments": arguments,
         });
-        if let Some(meta) = meta {
-            params["_meta"] = meta.clone();
-        }
+        super::caller_meta::UpstreamMeta::attach(meta, &mut params);
 
         let raw = if cfg.is_keep_alive() {
             let slot = self.slot_for(route_key, cfg).await;

@@ -67,3 +67,48 @@ fn caller_meta_reaches_the_upstream_without_the_daemon() {
 fn caller_meta_reaches_the_upstream_through_the_daemon() {
     caller_meta_reaches_the_upstream(true);
 }
+
+const TAG: &str = "0b7c9a52-5d41-4a8e-9f1e-3c2d7e8f9a10";
+
+fn up_ungated() -> Env {
+    let env = Env::new();
+    env.write_gated_tool(
+        "ungated_operations.write_thing = [\"list\"]\nungated_limits.write_thing = { per_day = 9 }\n",
+    );
+    env
+}
+
+/// Each `latch.call` in a compact `eval` carries the caller's tag.
+#[test]
+fn a_compact_eval_forwards_the_callers_tag() {
+    for daemon in [true, false] {
+        let env = up_ungated();
+        if !daemon {
+            assert!(env.run(&["up", "--stop"]).status.success());
+        }
+        let mut serve = Serve::spawn_as(&env, r#""$BIN" mcp serve --compact"#, "");
+        let script = r#"return latch.call("mock__write_thing", {operation = "list"})"#;
+        let params = json!({"name": "eval", "arguments": {"script": script}, "_meta": {
+            ACP: TAG, "org.job-harness/acp-seq": "7",
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {}}});
+        let reply = serve.modern("tools/call", params);
+        assert!(reply["result"].is_object(), "{reply}");
+        assert_eq!(forwarded(&env), vec![json!({ACP: TAG})], "daemon={daemon}");
+        serve.close();
+    }
+}
+
+/// `ACP_SESSION_TAG` in the agent host's environment wins over a call's `_meta`, and is
+/// checked the same way.
+#[test]
+fn the_session_tag_from_the_environment_wins_and_is_checked() {
+    let env = up_ungated();
+    let mut serve = Serve::spawn_as(&env, r#"ACP_SESSION_TAG=env-tag "$BIN" mcp serve"#, "");
+    call(&mut serve, &json!({ACP: TAG}));
+    serve.close();
+    let mut serve = Serve::spawn_as(&env, r#"ACP_SESSION_TAG='bad tag' "$BIN" mcp serve"#, "");
+    call(&mut serve, &json!({ACP: TAG}));
+    serve.close();
+    assert_eq!(forwarded(&env), vec![json!({ACP: "env-tag"}), Value::Null]);
+}
