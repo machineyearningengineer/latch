@@ -122,6 +122,15 @@ pub(crate) fn save(db: &Path, gate: &GateRow, proof: &Proof) -> Result<(), Store
     write(&proof_path(db, gate), proof)
 }
 
+/// Withdraws a saved proof whose approval could not be recorded, so a later ceremony for the
+/// same pending gate can save its own. Removing a proof only ever takes an approval away.
+pub(crate) fn discard(db: &Path, gate: &GateRow) -> Result<(), StoreError> {
+    match fs::remove_file(proof_path(db, gate)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn check(db: Option<&Path>, gate: &GateRow, consume: bool) -> Result<(), StoreError> {
     let Some(db) = db else { return Ok(()) };
     let Some(key) = load(db)? else { return Ok(()) };

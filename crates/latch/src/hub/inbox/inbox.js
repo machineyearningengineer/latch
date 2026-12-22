@@ -12,6 +12,7 @@ const CONTEXT = enc.encode('latch-inbox/v1/request\0')
 let device = null
 let busy = false
 let loaded = false
+let refreshes = 0
 
 function status(text, error = false) {
   el('status').textContent = text
@@ -51,13 +52,20 @@ async function post(path, body, headers = {}) {
 // The Hub says this device's key was unpaired.
 class Unpaired extends Error {}
 
+// Forgets this tab's key only if it is still the stored one: another tab may have paired
+// again since.
+async function forget(kid) {
+  const saved = await stored()
+  if (saved && saved.kid === kid) await stored(null)
+}
+
 async function api(op) {
   const nonce = b64url(crypto.getRandomValues(new Uint8Array(16)))
   const body = JSON.stringify({ kid: device.kid, at: Date.now(), nonce, op })
   const message = concat(CONTEXT, enc.encode(location.origin), Uint8Array.of(0), enc.encode(body))
   const signature = new Uint8Array(await crypto.subtle.sign('Ed25519', device.key, message))
   const reply = await post('/v1/inbox/api', body, { 'X-Latch-Signature': b64url(signature) })
-  if (reply.status === 410) throw new Unpaired()
+  if (reply.status === 410 && reply.data.unpaired === true) throw new Unpaired()
   if (reply.status === 401) {
     // Unpaired, or this device's clock is off by minutes.
     throw new Error('This device is not paired with the Hub, or its clock is wrong.')
@@ -95,7 +103,7 @@ async function pair(code) {
     proverKey: publicKey, verifierKey: hubKey, shareP, shareV,
   })
   if (!same(unb64url(reply.confirm), out.confirmV)) {
-    await post('/v1/inbox/pair', JSON.stringify({ type: 'error', tag: 'auth.bad_confirmation', pairing_id: hello.pairing_id }))
+    await post('/v1/inbox/pair', JSON.stringify({ type: 'error', tag: 'auth.bad_confirmation' }))
     throw new Error('auth.bad_confirmation')
   }
   const done = await pairStep({ type: 'pair_confirm', pairing_id: hello.pairing_id, confirm: b64url(out.confirmP) })
@@ -186,7 +194,7 @@ function pairedDevice(d) {
     act(unpair, async () => {
       await api({ type: 'unpair', kid: d.kid })
       if (d.this) {
-        await stored(null)
+        await forget(d.kid)
         device = null
       }
       status('Unpaired.')
@@ -206,10 +214,11 @@ async function everything() {
   const data = await api({ type: 'list' })
   for (const of of ['items', 'devices']) {
     let next = data.next[of]
-    for (let pages = 0; next && pages < 100; pages += 1) {
+    while (next) {
       const page = await api({ type: 'more', of, after: next })
       data[of].push(...page.entries)
-      next = page.next
+      // A cursor always moves forward; stop rather than loop if it ever does not.
+      next = page.next !== next ? page.next : null
     }
   }
   return data
@@ -222,13 +231,18 @@ async function refresh() {
     loaded = true
     return
   }
+  // Only the newest refresh for the current key may change the page.
+  const asked = device
+  const mine = ++refreshes
   let data
   try {
     data = await everything()
   } catch (error) {
+    if (mine !== refreshes || device !== asked) return
     if (error instanceof Unpaired) {
-      await stored(null)
-      device = null
+      await forget(asked.kid)
+      device = (await stored()) || null
+      if (device) return refresh()
       showPairing()
       status('This device was unpaired. Run latch hub inbox pair and enter the new code to pair it again.', true)
       return
@@ -236,6 +250,7 @@ async function refresh() {
     status(error.message, true)
     return
   }
+  if (mine !== refreshes || device !== asked) return
   el('pairing').hidden = true
   el('inbox').hidden = false
   el('enroll').hidden = data.passkey

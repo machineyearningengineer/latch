@@ -35,6 +35,31 @@ async fn pairing_burns_a_code_on_any_failure_and_pins_one_key() {
     assert_eq!(pair_step(&mut hub, junk).await.1["tag"], "schema.invalid");
     assert!(pair(&mut hub, &code, &phone, Finish::Honest).await.is_err());
 
+    // A share for another pairing attempt aborts the open one (SEAM's reject fixture
+    // pairing-share-other-pairing).
+    let code = open_pairing(&home);
+    let (_, hello) = pair_step(&mut hub, json!({"start": true})).await;
+    let fixture = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../seam/v1/fixtures/reject/pairing-share-other-pairing.json"
+    ))
+    .unwrap();
+    let fixture: Value = serde_json::from_str(&fixture).unwrap();
+    let mut other: Value = serde_json::from_str(fixture["input"].as_str().unwrap()).unwrap();
+    assert_ne!(other["pairing_id"], hello["pairing_id"]);
+    other["tool"]["name"] = "browser-relay".into();
+    let (status, refused) = pair_step(&mut hub, other).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(refused["tag"], fixture["expect"]["error"]);
+    assert!(pair(&mut hub, &code, &phone, Finish::Honest).await.is_err());
+
+    // SEAM's error frame may carry a message; it ends the open pairing.
+    let code = open_pairing(&home);
+    pair_step(&mut hub, json!({"start": true})).await;
+    let quit = json!({"type": "error", "tag": "auth.bad_confirmation", "message": "wrong code"});
+    assert_eq!(pair_step(&mut hub, quit).await.0, StatusCode::OK);
+    assert!(pair(&mut hub, &code, &phone, Finish::Honest).await.is_err());
+
     // A new code replaces an open one, so the page never has to choose between two.
     let stale = open_pairing(&home);
     let code = open_pairing(&home);
@@ -75,9 +100,10 @@ async fn pairing_burns_a_code_on_any_failure_and_pins_one_key() {
     assert!(dash.kid.starts_with('-'));
     let (ok, text) = cli(&home, &["unpair", &dash.kid]);
     assert!(ok, "{text}");
+    let (status, gone) = api(&mut hub, &dash, json!({"type": "list"})).await;
     assert_eq!(
-        api(&mut hub, &dash, json!({"type": "list"})).await.0,
-        StatusCode::GONE
+        (status, gone["unpaired"].clone()),
+        (StatusCode::GONE, json!(true))
     );
     let impostor = Device {
         key: SigningKey::from_bytes(&[200; 32]),

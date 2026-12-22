@@ -195,7 +195,7 @@ pub(crate) async fn pair(
     )
     .is_ok();
     if finish == Finish::GiveUp || (!checks && finish == Finish::Honest) {
-        let frame = json!({"type": "error", "tag": "auth.bad_confirmation", "pairing_id": id});
+        let frame = json!({"type": "error", "tag": "auth.bad_confirmation"});
         assert_eq!(pair_step(hub, frame).await.0, StatusCode::OK);
         return Err(json!({"tag": "auth.bad_confirmation"}));
     }

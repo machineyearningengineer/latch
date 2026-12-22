@@ -223,7 +223,12 @@ fn approve_finish(state: &HubState, kid: &str, ticket: &str, response: Value) ->
     match state.gates.decide(gate.id, true, state.hub_owner_id) {
         Ok(true) => Ok(json!({ "approved": format_gate_id(gate.id) })),
         Ok(false) => Err(fail(StatusCode::CONFLICT, "already decided or expired")),
-        Err(e) => Err(unavailable(e)),
+        Err(e) => {
+            if let Err(error) = presence::discard(&state.db_path, &gate) {
+                tracing::warn!(%error, "could not withdraw the proof of an approval that failed");
+            }
+            Err(unavailable(e))
+        }
     }
 }
 

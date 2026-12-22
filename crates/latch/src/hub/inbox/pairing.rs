@@ -116,24 +116,18 @@ enum Frame {
         share: String,
     },
     PairConfirm {
-        // Read through `Named` before the frame is parsed.
-        #[allow(dead_code)]
         pairing_id: String,
         confirm: String,
     },
+    /// The prover gave up. SEAM's pairing `error` frame names no pairing: it ends the one
+    /// that is open.
     Error {
         #[allow(dead_code)]
         tag: String,
         #[allow(dead_code)]
         #[serde(default)]
-        pairing_id: Option<String>,
+        message: Option<String>,
     },
-}
-
-/// The `pairing_id` a frame names, read without trusting the rest of it.
-#[derive(Deserialize)]
-struct Named {
-    pairing_id: Option<String>,
 }
 
 type Reply = Result<Value, (StatusCode, Value)>;
@@ -149,26 +143,34 @@ pub(super) fn step(state: &HubState, body: &[u8]) -> Reply {
     }
     let mut slots = lock(state);
     slots.retain(|_, s| s.opened.elapsed() < TTL);
-    // Every frame after `pair_hello` consumes the slot it names (or, naming none, the one
-    // slot that is open) unless it moves it on, malformed and `error` frames included.
-    let named = serde_json::from_slice::<Named>(body)
-        .ok()
-        .and_then(|n| n.pairing_id);
-    let id = named.or_else(|| slots.keys().next().cloned());
-    let slot = id.as_ref().and_then(|id| slots.remove(id));
+    // At most one pairing is open. Every frame after `pair_hello` ends it unless it moves it
+    // on: malformed frames, `error` frames and frames for another pairing included (SEAM:
+    // any reject aborts the pairing and burns the code).
+    let open = slots.drain().next();
     let frame: Frame = serde_json::from_slice(body).map_err(|_| error("schema.invalid"))?;
-    if let Frame::Error { .. } = frame {
-        return Ok(json!({}));
-    }
-    let (Some(id), Some(mut slot)) = (id, slot) else {
+    let named = match &frame {
+        Frame::Error { message, .. } => {
+            if message.as_ref().is_some_and(|m| m.chars().count() > 512) {
+                return Err(error("schema.invalid"));
+            }
+            return Ok(json!({}));
+        }
+        Frame::PairShare { pairing_id, .. } | Frame::PairConfirm { pairing_id, .. } => {
+            pairing_id.clone()
+        }
+    };
+    let Some((id, mut slot)) = open else {
         return Err(error("meaning.unknown_operation"));
     };
+    if named != id {
+        return Err(error("meaning.wrong_operation"));
+    }
     let result = match (frame, &slot.stage) {
         (share @ Frame::PairShare { .. }, Stage::Hello) => on_share(state, &mut slot, share),
         (Frame::PairConfirm { confirm, .. }, Stage::Replied { .. }) => {
             return on_confirm(state, slot, &confirm);
         }
-        _ => Err(error("meaning.unknown_operation")),
+        _ => Err(error("meaning.wrong_operation")),
     };
     if result.is_ok() {
         slots.insert(id, slot);

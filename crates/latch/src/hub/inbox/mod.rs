@@ -105,6 +105,10 @@ pub(super) async fn serve(req: Request<Incoming>, state: &HubState) -> Response<
                     match device::verify(state, &origin, signature.as_deref(), &body, now_unix_ms())
                     {
                         Ok(call) => json(api::handle(state, call).await),
+                        // 410 here means this device was unpaired; ended ceremonies are 410 too.
+                        Err(StatusCode::GONE) => {
+                            respond(StatusCode::GONE, "application/json", r#"{"unpaired":true}"#)
+                        }
                         Err(status) => respond(status, "application/json", "{}"),
                     }
                 }
