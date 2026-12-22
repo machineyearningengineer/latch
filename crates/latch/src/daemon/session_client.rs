@@ -44,11 +44,16 @@ struct Conn {
     write: tokio::sync::Mutex<OwnedWriteHalf>,
     pending: Pending,
     heard: Heard,
+    /// The daemon sends heartbeats; one that does not gets the fixed `IPC_TIMEOUT` per request.
+    heartbeats: bool,
 }
 
 impl Conn {
     /// How much longer a request sent at `sent` may wait without hearing from the daemon.
     fn patience(&self, sent: std::time::Instant) -> std::time::Duration {
+        if !self.heartbeats {
+            return IPC_TIMEOUT.saturating_sub(sent.elapsed());
+        }
         let quiet = lock(&self.heard).elapsed().min(sent.elapsed());
         SILENCE.saturating_sub(quiet)
     }
@@ -223,6 +228,7 @@ impl DaemonSession {
             presenter: encode_presenter(&self.key.public()),
             lease: token.clone(),
             routes: self.routes.clone(),
+            heartbeats: true,
         };
         write_line(&mut write, &open).await?;
         let nonce = match read_reply(&mut read).await? {
@@ -240,16 +246,20 @@ impl DaemonSession {
         };
         let signature = self.key.prove(&nonce, token.as_deref());
         write_line(&mut write, &SessionProof { signature }).await?;
-        let lease = match read_reply(&mut read).await? {
+        let (lease, heartbeats) = match read_reply(&mut read).await? {
             DataResponse::SessionOpened {
                 lease,
                 lease_id,
                 expires_at_ms,
-            } => HeldLease {
-                token: lease,
-                lease_id,
-                expires_at_ms,
-            },
+                heartbeats,
+            } => (
+                HeldLease {
+                    token: lease,
+                    lease_id,
+                    expires_at_ms,
+                },
+                heartbeats,
+            ),
             DataResponse::Error { message, .. } => return Err(refused(&message)),
             _ => return Err(refused("unexpected daemon response")),
         };
@@ -265,6 +275,7 @@ impl DaemonSession {
             write: tokio::sync::Mutex::new(write),
             pending,
             heard,
+            heartbeats,
         }))
     }
 }

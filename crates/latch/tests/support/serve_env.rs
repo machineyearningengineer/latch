@@ -91,6 +91,12 @@ for line in sys.stdin:
         res = {"tools": [{"name": "write_thing", "inputSchema": {"type": "object", "properties":{"x":{"type":"integer"},"operation":{"type":"string"},"input":{"type":"object"}}}}]}
     elif method == "tools/call":
         given = (msg["params"].get("arguments") or {}).get("input", {})
+        open(sys.argv[1] + ".received", "a").write("received\n")
+        for _ in range(int(given.get("noise", 0) * 2)):
+            sys.stdout.write("noise\n\n" + json.dumps({"jsonrpc": "2.0", "method": "notifications/message",
+                "params": {"level": "info", "data": "busy"}}) + "\n")
+            sys.stdout.flush()
+            time.sleep(0.5)
         time.sleep(given.get("sleep", 0))
         token = (msg["params"].get("_meta") or {}).get("progressToken")
         for step in range(int(given.get("progress", 0) * 2)):

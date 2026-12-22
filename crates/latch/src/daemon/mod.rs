@@ -562,12 +562,14 @@ async fn handle_data_conn(
         presenter,
         lease,
         routes,
+        heartbeats,
     }) = request
     {
         let opening = session::Opening {
             presenter,
             lease,
             routes,
+            heartbeats,
         };
         let router = Arc::clone(&ctx.router);
         let activity = session::Activity {

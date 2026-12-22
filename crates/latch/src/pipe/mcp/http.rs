@@ -26,6 +26,7 @@ use crate::pipe::mcp::protocol::{
 };
 use crate::store::Store;
 
+mod body;
 mod secrets;
 use secrets::Secrets;
 
@@ -599,16 +600,14 @@ impl HttpMcpClient {
             }
         }
 
-        // A streamed answer may take long; each piece of it resets the silence.
-        let mut bytes = Vec::new();
-        while let Some(chunk) = tokio::time::timeout(silence, resp.chunk())
+        let streamed = content_type.contains("text/event-stream");
+        let body = body::read_body(&mut resp, streamed, id, silence)
             .await
-            .map_err(|_| silent())?
-            .map_err(|e| lost(format!("response read failed: {}", e.without_url())))?
-        {
-            bytes.extend_from_slice(&chunk);
-        }
-        let body = String::from_utf8_lossy(&bytes).into_owned();
+            .map_err(|e| match e {
+                body::BodyError::Silent => silent(),
+                body::BodyError::TooLarge => lost("response too large".to_owned()),
+                body::BodyError::Read(e) => lost(format!("response read failed: {e}")),
+            })?;
 
         if acts {
             let result = answer_to_call(status, session_id.is_some(), &content_type, &body, id)?;

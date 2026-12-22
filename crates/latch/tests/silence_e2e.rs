@@ -98,13 +98,24 @@ fn a_silent_stdio_call_is_unknown(daemon: bool) {
         assert!(env.run(&["up", "--stop"]).status.success());
     }
     let mut one = serve(&env, "one.pid");
+    let received = || {
+        std::fs::read_to_string(env.upstream_calls().with_extension("received"))
+            .map_or(0, |t| t.lines().count())
+    };
     let started = Instant::now();
     let reply = call(&mut one.0, 1, "mock__write_thing", &json!({"sleep": 6}));
     assert!(started.elapsed() < Duration::from_secs(5));
     assert_unknown(&reply);
-    // The silent process was stopped, so its late call never finished, and nothing sent the
+    // Output that is not progress on the call does not count as being heard from: noise,
+    // blank lines and other notifications for six seconds still end it after two.
+    let started = Instant::now();
+    let reply = call(&mut one.0, 2, "mock__write_thing", &json!({"noise": 6}));
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_unknown(&reply);
+    // Each silent process was stopped, so its call never finished, and nothing sent either
     // call again.
     std::thread::sleep(Duration::from_secs(5));
+    assert_eq!(received(), 2);
     assert_eq!(env.upstream_count(), 0);
     stop(one);
 }
@@ -181,9 +192,19 @@ fn answer(mut stream: std::net::TcpStream) {
                 "annotations": {"readOnlyHint": true}}]}),
             ),
         ),
-        Some("tools/call") if msg["params"]["arguments"]["input"]["silent"] == true => {
+        Some("tools/call") if msg["params"]["arguments"]["input"]["silent"] == "headers" => {
             std::thread::sleep(Duration::from_secs(6));
             json_reply(&mut stream, reply(json!({"content": []})));
+        }
+        Some("tools/call") if msg["params"]["arguments"]["input"]["silent"] == "body" => {
+            // Headers, then keep-alives that report nothing, then nothing.
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
+            );
+            for _ in 0..12 {
+                let _ = stream.write_all(b": ping\n\n");
+                std::thread::sleep(Duration::from_millis(500));
+            }
         }
         Some("tools/call") => {
             let token = msg["params"]["_meta"]["progressToken"].clone();
@@ -201,6 +222,11 @@ fn answer(mut stream: std::net::TcpStream) {
             }
             let done = reply(json!({"content": [{"type": "text", "text": "streamed"}]}));
             let _ = write!(stream, "event: message\ndata: {done}\n\n");
+            // The answer is in: whatever follows it must not hold the call.
+            for _ in 0..12 {
+                let _ = stream.write_all(b": ping\n\n");
+                std::thread::sleep(Duration::from_millis(500));
+            }
         }
         _ => json_reply(&mut stream, reply(json!({}))),
     }
@@ -232,14 +258,18 @@ fn http_calls_time_out_on_silence_not_length() {
         found
     });
     assert!(listed);
+    let started = Instant::now();
     let streamed = call(&mut one.0, 101, "web__send", &json!({}));
     assert_eq!(
         streamed["result"]["content"][0]["text"], "streamed",
         "{streamed}"
     );
-    let started = Instant::now();
-    let silent = call(&mut one.0, 102, "web__send", &json!({"silent": true}));
-    assert!(started.elapsed() < Duration::from_secs(5));
-    assert_unknown(&silent);
+    assert!(started.elapsed() < Duration::from_secs(7));
+    for (id, silent) in [(102, "headers"), (103, "body")] {
+        let started = Instant::now();
+        let reply = call(&mut one.0, id, "web__send", &json!({"silent": silent}));
+        assert!(started.elapsed() < Duration::from_secs(5), "{silent}");
+        assert_unknown(&reply);
+    }
     stop(one);
 }

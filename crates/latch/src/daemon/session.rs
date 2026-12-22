@@ -86,6 +86,23 @@ pub(super) struct Opening {
     pub presenter: String,
     pub lease: Option<String>,
     pub routes: Option<Vec<String>>,
+    pub heartbeats: bool,
+}
+
+/// Counts a request as running until it is dropped, however it ends.
+struct Running(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Running {
+    fn start(count: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 fn refused(message: &str) -> DataResponse {
@@ -122,6 +139,7 @@ pub(super) async fn serve<F, Fut>(
     } = activity;
     let (read, mut write) = reader.into_inner().into_split();
     let mut read = BufReader::new(read);
+    let heartbeats = opening.heartbeats;
     let Some(grant) = open(&mut read, &mut write, opening, &router).await else {
         return;
     };
@@ -134,28 +152,42 @@ pub(super) async fn serve<F, Fut>(
     drop(held);
 
     let (tx, mut rx) = mpsc::channel::<(Outgoing, Guard)>(MAX_IN_FLIGHT);
-    let writer = tokio::spawn(async move {
-        while let Some((reply, _active)) = rx.recv().await {
-            if write_line(&mut write, &reply).await.is_err() {
-                break;
+    // A request that panicked has no reply, and the call may have run: the connection ends,
+    // so every request still waiting on it learns its reply is lost.
+    let broken = Arc::new(tokio::sync::Notify::new());
+    let writer = {
+        let broken = Arc::clone(&broken);
+        tokio::spawn(async move {
+            loop {
+                let next = tokio::select! {
+                    next = rx.recv() => next,
+                    () = broken.notified() => None,
+                };
+                let Some((reply, _active)) = next else { break };
+                if write_line(&mut write, &reply).await.is_err() {
+                    break;
+                }
             }
-        }
-    });
+        })
+    };
     let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let beat = {
-        let (tx, running) = (tx.clone(), Arc::clone(&running));
+    // Beats while any request runs, until the last reply is written: it holds no sender, so
+    // it never keeps the connection open itself.
+    if heartbeats {
+        let (tx, running) = (tx.downgrade(), Arc::clone(&running));
         tokio::spawn(async move {
             let mut every = tokio::time::interval(HEARTBEAT);
             every.tick().await;
             loop {
                 every.tick().await;
+                let Some(tx) = tx.upgrade() else { break };
                 let working = running.load(std::sync::atomic::Ordering::SeqCst);
                 if working > 0 {
                     let _ = tx.try_send((Outgoing::Working(Working { working }), None));
                 }
             }
-        })
-    };
+        });
+    }
     let slots = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
     let mut line = String::new();
     loop {
@@ -196,22 +228,27 @@ pub(super) async fn serve<F, Fut>(
         };
         let (answer, grant, tx) = (answer.clone(), Arc::clone(&grant), tx.clone());
         let attached = Arc::clone(&attached);
-        let running = Arc::clone(&running);
-        running.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let running = Running::start(&running);
+        let broken = Arc::clone(&broken);
         tokio::spawn(async move {
             let _attached = attached;
-            let response = answer(call.request, grant).await;
+            let response = match tokio::spawn(answer(call.request, grant)).await {
+                Ok(response) => response,
+                Err(_) => {
+                    broken.notify_one();
+                    return;
+                }
+            };
             let reply = SessionReply {
                 id: call.id,
                 response,
             };
             let _ = tx.send((Outgoing::Reply(reply), Some(active))).await;
-            running.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            drop(running);
             drop(slot);
         });
     }
     // Calls already running finish; their replies go out while the session still reads.
-    beat.abort();
     drop(tx);
     let _ = writer.await;
 }
@@ -262,6 +299,7 @@ async fn open(
         lease: grant.token(),
         lease_id: uuid::Uuid::from_bytes(grant.lease_id()).to_string(),
         expires_at_ms: grant.expires_at_ms(),
+        heartbeats: opening.heartbeats,
     };
     write_line(write, &opened).await.ok()?;
     Some(grant)

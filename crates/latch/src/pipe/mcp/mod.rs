@@ -177,6 +177,20 @@ pub(crate) fn ask_progress(method: &str, params: Option<Value>, id: u64) -> Opti
     Some(params)
 }
 
+/// Longest message read from an upstream: a line on stdio, a body over HTTP.
+pub(crate) const MAX_UPSTREAM_MESSAGE: usize = 16 * 1024 * 1024;
+
+/// Whether `msg` reports progress on the request whose token is `id`: the only message, other
+/// than the answer, that shows the request is still being worked on.
+pub(crate) fn reports_progress(msg: &Value, id: u64) -> bool {
+    msg.get("method").and_then(Value::as_str) == Some("notifications/progress")
+        && msg
+            .get("params")
+            .and_then(|p| p.get("progressToken"))
+            .and_then(Value::as_u64)
+            == Some(id)
+}
+
 tokio::task_local! {
     /// Set once the call the router is running has been written to its upstream, so a call
     /// dropped before its reply is audited as an unknown outcome.

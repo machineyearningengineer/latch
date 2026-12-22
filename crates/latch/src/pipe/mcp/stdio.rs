@@ -166,68 +166,86 @@ impl StdioProcess {
         Ok(id)
     }
 
-    /// Reads until the reply to `id`. A lost reply is `OutcomeUnknown`, and so is silence: no
-    /// line at all, progress or otherwise, for the route's silence window.
+    /// Reads until the reply to `id`. A lost reply is `OutcomeUnknown`, and so is silence: the
+    /// route's silence window passing with neither the reply nor progress on this request.
+    /// Other output, noise or notifications, does not count as being heard from.
     async fn read_response(&mut self, id: u64, method: &str) -> Result<Value, McpError> {
+        use tokio::io::AsyncReadExt as _;
         let silence = self.silence;
-        let read_fut = async {
-            let mut buf = String::new();
-            loop {
-                buf.clear();
-                let n = tokio::time::timeout(silence, self.stdout.read_line(&mut buf))
-                    .await
-                    .map_err(|_| {
-                        McpError::OutcomeUnknown(format!(
-                            "stdio MCP call '{method}' went silent for {}s",
-                            silence.as_secs()
-                        ))
-                    })?
-                    .map_err(|e| McpError::OutcomeUnknown(format!("stdout read failed: {e}")))?;
-                if n == 0 {
-                    return Err(McpError::OutcomeUnknown(
-                        "stdio MCP server closed stdout unexpectedly".to_owned(),
-                    ));
-                }
-                let trimmed = buf.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
-                    // Ignore stray non-JSON stdout noise emitted by buggy MCP servers.
-                    continue;
-                };
+        let silent = || {
+            McpError::OutcomeUnknown(format!(
+                "stdio MCP call '{method}' went silent for {}s",
+                silence.as_secs()
+            ))
+        };
+        let mut heard = tokio::time::Instant::now();
+        let mut buf = String::new();
+        loop {
+            buf.clear();
+            let limit = super::MAX_UPSTREAM_MESSAGE as u64 + 1;
+            let mut limited = (&mut self.stdout).take(limit);
+            let read = limited.read_line(&mut buf);
+            let n = tokio::time::timeout_at(heard + silence, read)
+                .await
+                .map_err(|_| silent())?
+                .map_err(|e| McpError::OutcomeUnknown(format!("stdout read failed: {e}")))?;
+            if n == 0 {
+                return Err(McpError::OutcomeUnknown(
+                    "stdio MCP server closed stdout unexpectedly".to_owned(),
+                ));
+            }
+            if n > super::MAX_UPSTREAM_MESSAGE {
+                return Err(McpError::OutcomeUnknown(
+                    "stdio MCP server wrote a line too long to read".to_owned(),
+                ));
+            }
+            let trimmed = buf.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                // Ignore stray non-JSON stdout noise emitted by buggy MCP servers.
+                continue;
+            };
+            if super::reports_progress(&msg, id) {
+                heard = tokio::time::Instant::now();
+                continue;
+            }
 
-                // Fail-closed on upstream server-initiated requests (`sampling/createMessage`, `roots/list`).
-                if let (Some(srv_id), Some(srv_method)) =
-                    (msg.get("id"), msg.get("method").and_then(Value::as_str))
-                    && msg.get("result").is_none()
-                    && msg.get("error").is_none()
-                {
-                    let deny = fail_closed_server_request_reply(srv_id, srv_method);
-                    if let Ok(mut deny_line) = serde_json::to_string(&deny) {
-                        deny_line.push('\n');
+            // Fail-closed on upstream server-initiated requests (`sampling/createMessage`, `roots/list`).
+            if let (Some(srv_id), Some(srv_method)) =
+                (msg.get("id"), msg.get("method").and_then(Value::as_str))
+                && msg.get("result").is_none()
+                && msg.get("error").is_none()
+            {
+                let deny = fail_closed_server_request_reply(srv_id, srv_method);
+                if let Ok(mut deny_line) = serde_json::to_string(&deny) {
+                    deny_line.push('\n');
+                    // A child that stops reading cannot hold the call past its silence window.
+                    let write = async {
                         let _ = self.stdin.write_all(deny_line.as_bytes()).await;
                         let _ = self.stdin.flush().await;
-                    }
-                    continue;
-                }
-
-                if msg.get("id").and_then(Value::as_u64) == Some(id) {
-                    return match super::reply_error(&msg) {
-                        super::ReplyError::Error(emsg) => Err(McpError::Upstream(emsg.to_owned())),
-                        // An error that is no JSON-RPC error answers nothing; the call may have run.
-                        super::ReplyError::Malformed => Err(McpError::OutcomeUnknown(
-                            "the reply carried a malformed error".to_owned(),
-                        )),
-                        super::ReplyError::None => {
-                            Ok(msg.get("result").cloned().unwrap_or(Value::Null))
-                        }
                     };
+                    tokio::time::timeout_at(heard + silence, write)
+                        .await
+                        .map_err(|_| silent())?;
                 }
+                continue;
             }
-        };
 
-        read_fut.await
+            if msg.get("id").and_then(Value::as_u64) == Some(id) {
+                return match super::reply_error(&msg) {
+                    super::ReplyError::Error(emsg) => Err(McpError::Upstream(emsg.to_owned())),
+                    // An error that is no JSON-RPC error answers nothing; the call may have run.
+                    super::ReplyError::Malformed => Err(McpError::OutcomeUnknown(
+                        "the reply carried a malformed error".to_owned(),
+                    )),
+                    super::ReplyError::None => {
+                        Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+                    }
+                };
+            }
+        }
     }
 }
 
@@ -243,6 +261,7 @@ impl Slot {
             && self.config.cwd == cfg.cwd
             && self.config.args == cfg.args
             && self.config.lifecycle == cfg.lifecycle
+            && self.config.silence_secs == cfg.silence_secs
     }
 }
 
