@@ -1,5 +1,6 @@
 //! Canonical HTTP path parsing and `<route>__<tool>` normalization.
 
+use std::borrow::Cow;
 use std::fmt;
 use thiserror::Error;
 
@@ -181,18 +182,40 @@ impl CanonicalPath {
     /// Segment-boundary prefix match.
     ///
     /// `/v1/users` matches `/v1/users` and `/v1/users/42`, never `/v1/users_admin`.
+    /// Escapes compare as what they stand for, as an upstream reads them, so
+    /// `/v1/%75sers` matches too. `parse` refuses an escaped `/`, `.` or `%`, so
+    /// decoding never moves a segment boundary.
     #[must_use]
     pub fn matches_prefix(&self, prefix: &Self) -> bool {
         if prefix.0 == "/" {
             return true;
         }
-        if self.0 == prefix.0 {
-            return true;
-        }
-        self.0
-            .strip_prefix(&prefix.0)
-            .is_some_and(|rest| rest.starts_with('/'))
+        let (path, prefix) = (decode(&self.0), decode(&prefix.0));
+        path.strip_prefix(&*prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     }
+}
+
+/// `path` with its escapes decoded. [`CanonicalPath::parse`] left only
+/// well-formed ones, each for a printable ASCII character.
+fn decode(path: &str) -> Cow<'_, str> {
+    if !path.contains('%') {
+        return Cow::Borrowed(path);
+    }
+    let mut out = String::with_capacity(path.len());
+    let mut chars = path.bytes();
+    while let Some(b) = chars.next() {
+        let decoded = if b == b'%' {
+            match (chars.next(), chars.next()) {
+                (Some(hi), Some(lo)) => decode_hex_pair(hi, lo).unwrap_or(b),
+                _ => b,
+            }
+        } else {
+            b
+        };
+        out.push(char::from(decoded));
+    }
+    Cow::Owned(out)
 }
 
 impl fmt::Display for CanonicalPath {
