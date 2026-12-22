@@ -143,7 +143,7 @@ async function act(button, work) {
 }
 
 function permission(item, now) {
-  const card = node('article', { className: 'item waiting', id: `item-${item.id}` })
+  const card = node('article', { className: item.destructive ? 'item waiting destructive' : 'item waiting', id: `item-${item.id}` })
   card.append(node('h3', { textContent: item.headline }))
   for (const [label, value] of item.fields || []) card.append(node('div', { className: 'meta', textContent: `${label.padEnd(9)} ${value}` }))
   card.append(node('div', { className: 'meta', textContent: `Expires in ${minutes(item.expires_at_ms - now)} min` }))

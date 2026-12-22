@@ -233,6 +233,8 @@ Each request names its action, target and caller; **Details** shows the raw requ
 
 Every inbox request is signed by the device key over the Hub's origin and the exact body, with a time within two minutes and a fresh nonce. Opening the page approves nothing. Unpair a lost device from any other paired device, or with `latch hub inbox unpair <kid>` (`latch hub inbox devices` lists them).
 
+[Inbox on a phone](approvals/inbox-mobile.png) and [pairing](approvals/inbox-pair.png)
+
 ### What the check protects
 
 The signed challenge includes the gate ID, lease ID, request digest and expiry. The Hub adds a fresh nonce and issuance time. Latch checks the proof before recording approval and again inside the transaction that consumes it. A change to the approval status in SQLite alone cannot authorize a request.
