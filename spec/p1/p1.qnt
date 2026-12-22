@@ -38,9 +38,9 @@
  * At the revoke latch also closes each open stream's connection
  * (`closed`), so the client is not left waiting on a stream the upstream
  * never ends; the driver requires that within its wait of the revoke.
- * Latch does not do this yet for a client that never reads (HTTP/1.1) or
- * grants no window (HTTP/2): its connection stays open until it reads,
- * though no byte is written (#104).
+ * A client that never reads (HTTP/1.1) or grants no window (HTTP/2) does
+ * not stop this: latch drops that response a second after the revoke (#104).
+ * The driver's client always reads, so end-to-end tests cover it.
  *
  * The driver cannot schedule two races here, because it waits for each
  * chunk to reach the client before the next step (spec/p1/README.md): a

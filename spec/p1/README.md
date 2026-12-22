@@ -56,7 +56,7 @@ the provider's answer, if it comes, reaches no one.
 |---|---|
 | `noAdmitAfterRevoke` | No request on the lease reaches the upstream after the revoke. |
 | `noBytesAfterRevoke` | Latch writes no byte after the revoke, not even part of a chunk, and the client reads nothing latch did not write. |
-| `cutAtRevoke` | Bounded closure: at the revoke latch cuts every stream that was open and closes its connection, whatever the upstream does; it closes no other stream that way. Latch does not meet this yet for a client that never reads (HTTP/1.1) or grants no window (HTTP/2): its stream stays open until it reads, though no byte is written (#104). |
+| `cutAtRevoke` | Bounded closure: at the revoke latch cuts every stream that was open and closes its connection, whatever the upstream or the client does; it closes no other stream that way. A client that is not reading is cut a second after the revoke (#104). |
 | `cutNotDone` | A stream open at the revoke ends cut, never done. |
 | `noExchangeAfterRevoke` | After the revoke: no provider call, no credentialed request upstream and no cached credentials, whether the exchange was asked after the revoke, waiting on the provider at the revoke, or cached before. The model takes the revoke check and the provider call as one step; in latch the call races the revoke's purge, which wins (#78). The driver compares the cache with latch's (#74). |
 | `appliedCuts` | A relay host that applied the revoke entry has cut the lease. |
@@ -136,15 +136,17 @@ CI (`.github/workflows/p1.yml`) runs all of them on every pull request.
   request after it. The pinned seed keeps that requirement from depending
   on the draw; the random traces' coverage is reported.
 
-  In every replayed trace so far, a send after the revoke finds latch's
-  upstream connection already closed when the upstream checks, just before
-  writing; when latch closed it is not observed. So in the replay the late
-  steps show that latch has closed the upstream by then and writes nothing
-  more to the client; they cannot show what latch does with a frame that
-  reaches it while it still holds the connection, which is the in-flight
-  race of #73 and #77 (covered by unit tests instead; see below). `replay-check.mjs` credits a late send only when the
-  upstream itself saw the connection closed at that send, and counts any latch still accepted
-  (none so far). Run against a model
+  In most replayed traces a send after the revoke finds latch's upstream
+  connection already closed when the upstream checks, just before writing;
+  when latch closed it is not observed. A few sends (7 to 13 of 48 in runs of
+  the pinned seed since #104) are still accepted, because the client can see
+  the cut just before latch closes the upstream; none is when the driver
+  waits 5 ms first. Either way the late steps show that latch writes nothing
+  more to the client. They do not schedule a frame that reaches latch while
+  the client's connection is still open, which is the in-flight race of #73
+  and #77 (covered by unit tests instead; see below). `replay-check.mjs` credits a late send only when the
+  upstream itself saw the connection closed at that send, and counts any latch still accepted.
+  Run against a model
   with a wrong rule (a late chunk written, a cut read as a clean end, or a
   revoke that does not close), the replay fails. A failure prints the seed; `QUINT_SEED=<seed>` replays it. No
   mismatch has been found, so there are no regression traces yet; a
@@ -198,10 +200,16 @@ the fix. The Hub's proxy has the same fixes.
   body asks whether the lease is revoked before it yields each queued
   frame, and ends with an error instead (`ProxyBody::stream_until_revoked`).
   Bytes hyper took from the body before the revoke may still reach the
-  socket; nothing queued inside latch's channel does. A client that grants
-  no window (HTTP/2) or never reads (HTTP/1.1) is not polled, so its
-  stream is not reset until it reads: `cutAtRevoke` does not hold for it
-  yet (#104), though no byte is written.
+  socket; nothing queued inside latch's channel does. The laptop's Hub
+  tunnel follows the same rule.
+- **#104:** a client that grants no window (HTTP/2) or never reads
+  (HTTP/1.1), whose body hyper therefore never polls. One second after the
+  revoke latch drops the future writing that response
+  (`pipe/http_proxy/stalled.rs`): over HTTP/2 that resets the one stream,
+  over HTTP/1.1 it closes the connection. An HTTP/1.1 response whose last
+  chunk hyper already took counts as ended, and its connection stays open
+  until the client reads. `crates/latch/tests/stalled_client_e2e.rs` covers
+  the laptop and the Hub.
 - **#78:** a revoke between the exchange's last check and the provider
   call. The laptop races the exchange against the lease's own revoke
   signal; the Hub wakes exchanges in flight under the lock that marks the
