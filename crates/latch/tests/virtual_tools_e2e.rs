@@ -159,7 +159,7 @@ fn cve_patching(daemon: bool) {
     let log = String::from_utf8(log.stdout).unwrap();
     for status in ["200", "403"] {
         let line = |l: &&str| l.contains(&format!("status={status}")) && l.contains("open_pr");
-        let line = log.lines().find(line).unwrap_or_else(|| panic!("{log}"));
+        let line = log.lines().find(line).unwrap_or(&log);
         assert!(
             line.ends_with("\ttool=create_pull_request\tlisted_as=open_pr"),
             "{line}"
