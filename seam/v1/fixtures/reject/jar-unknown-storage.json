@@ -18,7 +18,10 @@
           "domain": "app.example.com",
           "host_only": true,
           "name": "__Host-embed",
-          "partition_key": "https://example.com",
+          "partition_key": {
+            "has_cross_site_ancestor": false,
+            "top_level_site": "https://example.com"
+          },
           "path": "/"
         }
       ],
@@ -65,6 +68,6 @@
     "stage": "schema",
     "state": "message_refused"
   },
-  "input": "{\"cookies\":[{\"domain\":\"app.example.com\",\"host_only\":true,\"http_only\":true,\"name\":\"sid\",\"path\":\"/\",\"same_site\":\"lax\",\"secure\":true,\"value\":\"synthetic-session\"},{\"domain\":\"example.com\",\"expires_at_ms\":1800086400000,\"host_only\":false,\"http_only\":true,\"name\":\"__Secure-auth\",\"path\":\"/\",\"same_site\":\"strict\",\"secure\":true,\"value\":\"synthetic-auth\"},{\"domain\":\"app.example.com\",\"host_only\":true,\"http_only\":false,\"name\":\"__Host-embed\",\"partition_key\":\"https://example.com\",\"path\":\"/\",\"same_site\":\"none\",\"secure\":true,\"value\":\"synthetic-embed\"}],\"indexed_db\":[{\"database\":\"session\",\"key\":\"\\\"current\\\"\",\"origin\":\"https://app.example.com\",\"store\":\"keys\",\"value\":\"{\\\"kid\\\":\\\"synthetic\\\"}\"}],\"local_storage\":[{\"key\":\"auth.token\",\"origin\":\"https://app.example.com\",\"value\":\"synthetic-token\"}],\"opfs\":[{\"content\":\"c3ludGhldGlj\",\"origin\":\"https://app.example.com\",\"path\":\"/auth/state.bin\"}],\"recipe_version\":2,\"session_storage\":[],\"site\":\"example.com\",\"type\":\"jar_contents\"}",
+  "input": "{\"cookies\":[{\"domain\":\"app.example.com\",\"host_only\":true,\"http_only\":true,\"name\":\"sid\",\"path\":\"/\",\"same_site\":\"lax\",\"secure\":true,\"value\":\"synthetic-session\"},{\"domain\":\"example.com\",\"expires_at_ms\":1800086400000,\"host_only\":false,\"http_only\":true,\"name\":\"__Secure-auth\",\"path\":\"/\",\"same_site\":\"strict\",\"secure\":true,\"value\":\"synthetic-auth\"},{\"domain\":\"app.example.com\",\"host_only\":true,\"http_only\":false,\"name\":\"__Host-embed\",\"partition_key\":{\"has_cross_site_ancestor\":false,\"top_level_site\":\"https://example.com\"},\"path\":\"/\",\"same_site\":\"none\",\"secure\":true,\"value\":\"synthetic-embed\"}],\"indexed_db\":[{\"database\":\"session\",\"key\":\"\\\"current\\\"\",\"origin\":\"https://app.example.com\",\"store\":\"keys\",\"value\":\"{\\\"kid\\\":\\\"synthetic\\\"}\"}],\"local_storage\":[{\"key\":\"auth.token\",\"origin\":\"https://app.example.com\",\"value\":\"synthetic-token\"}],\"opfs\":[{\"content\":\"c3ludGhldGlj\",\"origin\":\"https://app.example.com\",\"path\":\"/auth/state.bin\"}],\"recipe_version\":2,\"session_storage\":[],\"site\":\"example.com\",\"type\":\"jar_contents\"}",
   "message": "JarContents"
 }

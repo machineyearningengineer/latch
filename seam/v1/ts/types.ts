@@ -1029,6 +1029,13 @@ export type CookieDomain = string;
  */
 export type CookiePath = string;
 /**
+ * A schemeful site: https and a registrable domain, no port. In a site recipe it is always the recipe's own site.
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "SchemefulSite".
+ */
+export type SchemefulSite = string;
+/**
  * A storage key, without control characters.
  *
  * This interface was referenced by `Seam`'s JSON-Schema
@@ -1061,7 +1068,7 @@ export type StorageName = string;
  */
 export type IndexedDbKeys = IndexedDbKey[];
 /**
- * A file's path in the origin private file system: one to 16 names, each after a /.
+ * A file's path in the origin private file system: one to 16 names, each after a /. A name is never . or .., and holds no \ or control character.
  *
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "OpfsPath".
@@ -1094,6 +1101,13 @@ export type HttpStatuses = [HttpStatus, ...HttpStatus[]];
  */
 export type HttpStatus = number;
 /**
+ * A URL path as the WHATWG URL standard serializes it: starts with /, no query, fragment or . or .. segment.
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "UrlPath".
+ */
+export type UrlPath = string;
+/**
  * A cookie value: RFC 6265 cookie-octets.
  *
  * This interface was referenced by `Seam`'s JSON-Schema
@@ -1101,12 +1115,12 @@ export type HttpStatus = number;
  */
 export type CookieValue = string;
 /**
- * A cookie's SameSite attribute.
+ * A cookie's SameSite attribute; unspecified when the cookie was set without one (Chrome's unspecified, which it treats as lax).
  *
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "SameSite".
  */
-export type SameSite = "strict" | "lax" | "none";
+export type SameSite = "strict" | "lax" | "none" | "unspecified";
 /**
  * At most 64 cookies.
  *
@@ -1395,7 +1409,7 @@ export interface Member {
   granted_at_ms: Uint53;
 }
 /**
- * A checked-in site recipe (SEAM C2): what holds the site's login, and how to tell logged in from logged out. Only a site with a recipe syncs. Storage the recipe does not name never leaves the browser, and a jar holding any is refused (meaning.not_in_recipe). Every origin and partition key is https and canonical, every storage item is at one of origins, and every cookie domain is the host of one of origins or a parent domain of one (meaning.not_in_recipe).
+ * A checked-in site recipe (SEAM C2): what holds the site's login, and how to tell logged in from logged out. Only a site with a recipe syncs. Storage the recipe does not name never leaves the browser, and a jar holding any is refused (meaning.not_in_recipe); a kind of storage the schema does not know is schema.invalid. site is the registrable domain (eTLD+1), checked in review. Every origin is https at or below site; every storage item is at one of origins; every cookie domain is the host of one of origins or a parent domain of one, at or below site and not an IP address for a domain cookie; a partitioned cookie's top-level site is site (meaning.not_in_recipe). localStorage, IndexedDB and OPFS items are the origin's first-party storage in a top-level context; partitioned (third-party) storage is never exported or imported. Each item appears once (schema.invalid).
  *
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "SiteRecipe".
@@ -1412,7 +1426,7 @@ export interface SiteRecipe {
   logged_in: LoginCheck;
 }
 /**
- * A cookie by name, domain, path and partition key. host_only is true for a cookie set without a Domain attribute, which only domain itself receives. partition_key, present only for a partitioned (CHIPS) cookie, is the top-level site it is partitioned under.
+ * A cookie by name, domain, host-only flag, path and partition. host_only is true for a cookie set without a Domain attribute, which only domain itself receives. partition_key is present only for a partitioned (CHIPS) cookie. A __Host- cookie (prefix in any case) is host-only at path /. A recipe names each cookie once.
  *
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "CookieSpec".
@@ -1422,7 +1436,17 @@ export interface CookieSpec {
   domain: CookieDomain;
   host_only: Flag;
   path: CookiePath;
-  partition_key?: Origin;
+  partition_key?: CookiePartition;
+}
+/**
+ * A partitioned (CHIPS) cookie's partition, as Chrome's CookiePartitionKey gives it: the top-level site and whether the frame that set it had a cross-site ancestor. Two cookies that differ in either are different cookies.
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "CookiePartition".
+ */
+export interface CookiePartition {
+  top_level_site: SchemefulSite;
+  has_cross_site_ancestor: Flag;
 }
 /**
  * One localStorage key at an origin.
@@ -1435,7 +1459,7 @@ export interface LocalStorageKey {
   key: StorageKey;
 }
 /**
- * One IndexedDB record at an origin, by database, object store and key (the key as the extension writes it in JSON).
+ * One IndexedDB record at an origin, by database, object store and key. key is the record's key as canonical JSON: a string, an integer or an array of those, with no whitespace and no escape it does not need (dates and binary keys are not supported). For a store with an inline key path, the importer refuses a record whose value holds another key at that path.
  *
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "IndexedDbKey".
@@ -1457,7 +1481,7 @@ export interface OpfsFile {
   path: OpfsPath;
 }
 /**
- * How the relay host tells logged in from logged out after an import: it fetches url (at one of the recipe's origins) with the imported session; logged in means a status in status, without a redirect to signed_out_path when one is given.
+ * How the relay host tells logged in from logged out after an import: it fetches url (at one of the recipe's origins) with the imported session; logged in means a status in status and, when signed_out_path is given, a final URL (after redirects) whose path is not exactly signed_out_path.
  *
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "LoginCheck".
@@ -1466,10 +1490,10 @@ export interface LoginCheck {
   type: "fetch";
   url: Url;
   status: HttpStatuses;
-  signed_out_path?: CookiePath;
+  signed_out_path?: UrlPath;
 }
 /**
- * The plaintext a sealed jar carries (SealedJar): the site's login as its recipe names it, never more. The relay host checks every item against the recipe it holds for that site and version before it imports (meaning.not_in_recipe). Values are secret: they never appear in a message the agent reads, in logs, argv or audit events.
+ * The plaintext a sealed jar carries (SealedJar), at most 524272 bytes (the 512 KiB ciphertext limit less the 16-byte tag; parse.too_large): the site's login as its recipe names it, never more. It holds at least one item, each once (schema.invalid); signing out is a logout frame, never an empty jar. The relay host checks every item against the recipe it holds for that site and version before it imports (meaning.not_in_recipe). Values are secret: they never appear in a message the agent reads, in logs, argv or audit events.
  *
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "JarContents".
@@ -1484,7 +1508,7 @@ export interface JarContents {
   opfs: JarOpfs;
 }
 /**
- * A cookie the recipe names, with its value and attributes. expires_at_ms is absent for a session cookie.
+ * A cookie the recipe names, with its value and attributes. expires_at_ms is absent for a session cookie. A partitioned cookie, a SameSite=None cookie and a __Secure- or __Host- cookie are secure; name and value together are at most 4096 bytes.
  *
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "JarCookie".
@@ -1494,7 +1518,7 @@ export interface JarCookie {
   domain: CookieDomain;
   host_only: Flag;
   path: CookiePath;
-  partition_key?: Origin;
+  partition_key?: CookiePartition;
   value: CookieValue;
   expires_at_ms?: Uint53;
   secure: Flag;
@@ -1513,7 +1537,7 @@ export interface JarLocalStorageItem {
   value: StorageValue;
 }
 /**
- * An IndexedDB record the recipe names, with its value as JSON text.
+ * An IndexedDB record the recipe names, with its value as JSON text under the parse stage's rules (no fraction, exponent or lone surrogate). Values that are not JSON are not supported.
  *
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "JarIndexedDbItem".

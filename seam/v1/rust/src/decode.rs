@@ -52,10 +52,16 @@ impl Stage {
 /// Runs the parse and schema stages and returns the checked JSON value.
 /// The schema stage is the validator, then the rules a JSON Schema cannot
 /// state: every origin is canonical (in a descriptor, a decision, an
-/// approval, a site recipe and a jar), a descriptor's `url` is at its
+/// approval, a site recipe and a jar), a recipe or jar is well formed
+/// ([`crate::recipe`]; a jar's plaintext is at most
+/// [`JAR_PLAINTEXT_LIMIT`](crate::recipe::JAR_PLAINTEXT_LIMIT) bytes), a
+/// descriptor's `url` is at its
 /// `origin`, including a descriptor a provider-channel `describe` carries,
 /// and a sync reply's state is one a host can hold.
 pub fn decode_value(target: Target, bytes: &[u8]) -> Result<Value, ErrorTag> {
+    if matches!(target, Target::JarContents) && bytes.len() > crate::recipe::JAR_PLAINTEXT_LIMIT {
+        return Err(ErrorTag::ParseTooLarge);
+    }
     let value = crate::json::parse(bytes)?;
     if !target.is_valid(&value) {
         return Err(ErrorTag::SchemaInvalid);
@@ -78,7 +84,7 @@ pub fn decode_value(target: Target, bytes: &[u8]) -> Result<Value, ErrorTag> {
         return Err(ErrorTag::SchemaInvalid);
     }
     if matches!(target, Target::SiteRecipe | Target::JarContents)
-        && !recipe_origins_canonical(&value)
+        && !(recipe_origins_canonical(&value) && crate::recipe::well_formed(target, &value))
     {
         return Err(ErrorTag::SchemaInvalid);
     }

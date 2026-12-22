@@ -101,13 +101,17 @@ than the last it applied (`meaning.stale_sequence`). On the provider
 channel, a `member` grant must name a key the host asked about
 (`meaning.unknown_operation`). Rejects on both refuse the message alone.
 
-A `SiteRecipe` is a checked-in file, not a message, but it decodes through
-the same stages: its origins (and every `origin` and `partition_key`) must
-be canonical at the schema stage, and `check_recipe` applies the rules a
-schema cannot state (`meaning.not_in_recipe`). The relay host checks an
-opened `JarContents` against the recipe for its site with
-`check_jar_contents`: anything the recipe does not name is
-`meaning.not_in_recipe`.
+A `SiteRecipe` is a checked-in file, not a message, but it decodes
+through the same stages. At the schema stage its origins must be
+canonical, and the rules in `rust/src/recipe.rs` apply: each item once,
+canonical IndexedDB keys, no dot segments, and the cookie prefix rules.
+Unknown storage is `schema.invalid`. `check_recipe` then applies the
+rules that need the whole recipe, such as origins and cookie domains at
+or below the site (`meaning.not_in_recipe`). A `JarContents` gets the same
+schema-stage rules, plus browser cookie rules and a 524272-byte limit
+(`parse.too_large`). The relay host then checks an opened jar against the
+recipe for its site with `check_jar_contents`: an item the recipe does not
+name is `meaning.not_in_recipe`.
 
 ## Signatures
 

@@ -18,7 +18,10 @@
           "domain": "app.example.com",
           "host_only": true,
           "name": "__Host-embed",
-          "partition_key": "https://example.com",
+          "partition_key": {
+            "has_cross_site_ancestor": false,
+            "top_level_site": "https://example.com"
+          },
           "path": "/"
         }
       ],

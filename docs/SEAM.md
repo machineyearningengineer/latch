@@ -217,26 +217,55 @@ transcript.
   a site without a recipe never syncs; it uses live sign-in. Unknown storage
   is rejected. Recipes are versioned; a jar records the recipe version it
   was exported under, and the host refuses a version it does not have.
-- **Recipe schema.** A recipe is a `SiteRecipe` (`seam/v1`): the site, its
-  version, its https origins (at most 8), the cookies by name, domain,
-  host-only flag, path and partition key (a CHIPS cookie's top-level site),
-  localStorage keys, IndexedDB records (database, store, key) and OPFS
-  files by origin, and a logged-in check: fetch a URL at one of the
-  origins, logged in on a listed status and no redirect to the signed-out
-  path. The schema refuses any other kind of storage. `check_recipe` /
-  `checkRecipe` then refuses an http origin, a partition key that is not
-  one of the origins, storage at another origin, a host-only cookie whose
-  domain is not an origin's host or another cookie whose domain is neither
-  that host nor a parent domain of it, and a check URL elsewhere
-  (`meaning.not_in_recipe`). A recipe names no DBSC cookie, passkey or
-  rotating OAuth refresh token; review of each checked-in recipe keeps it
-  so, since the schema cannot tell those apart.
+- **Recipe schema.** A recipe is a `SiteRecipe` (`seam/v1`). It holds:
+  - its site, which is the registrable domain (eTLD+1; review checks it,
+    since the public suffix list is not part of the contract);
+  - its version;
+  - its https origins (at most 8);
+  - the cookies by name, domain, host-only flag, path and partition (a
+    CHIPS cookie's top-level site and cross-site ancestry, as Chrome's
+    `CookiePartitionKey` gives them);
+  - localStorage keys, IndexedDB records (database, store, canonical JSON
+    key) and OPFS files, by origin;
+  - a logged-in check: fetch a URL at one of the origins; logged in means
+    a listed status and a final path that is not the signed-out path.
+
+  localStorage, IndexedDB and OPFS items are the origin's first-party
+  storage in a top-level context. Partitioned (third-party) storage is
+  never exported or imported.
+
+  The schema stage (`schema.invalid`) refuses:
+  - any other kind of storage;
+  - an item named twice;
+  - a non-canonical IndexedDB key;
+  - a `.` or `..` path segment;
+  - a `__Host-` cookie that is not host-only at `/`.
+
+  `check_recipe` / `checkRecipe` then refuses (`meaning.not_in_recipe`):
+  - an origin that is not https at or below the site;
+  - a cookie partitioned under anything but the site;
+  - storage at an origin the recipe does not list;
+  - a host-only cookie whose domain is not an origin's host;
+  - another cookie whose domain is not that host or a parent domain of it
+    at or below the site, or that is an IP address;
+  - a check URL at another origin.
+
+  A recipe names no DBSC cookie, passkey or rotating OAuth refresh token.
+  Review of each checked-in recipe keeps it so, since the schema cannot
+  tell those apart.
 - **Jar contents.** A sealed jar's plaintext is a `JarContents`: the site,
-  the recipe version and the values of the items the recipe names, with
-  each cookie's attributes. The host opens it, then refuses it whole unless
-  its site and version are the recipe's and every item matches one the
-  recipe names (`check_jar_contents` / `checkJarContents`,
-  `meaning.not_in_recipe`). A jar may hold fewer items than its recipe.
+  the recipe version, and the values of the items the recipe names, with
+  each cookie's attributes. It is at most 524272 bytes, the 512 KiB
+  ciphertext limit less the tag (`parse.too_large`); the extension checks
+  this before it seals. It holds at least one item, each once. Its
+  cookies obey the browser's rules: a partitioned, `SameSite=None`,
+  `__Secure-` or `__Host-` cookie is secure, and name and value together
+  are at most 4096 bytes. An IndexedDB value is JSON (`schema.invalid`).
+  The host opens it, then refuses it whole unless its site and version are
+  the recipe's and every item matches one the recipe names
+  (`check_jar_contents` / `checkJarContents`, `meaning.not_in_recipe`). A
+  jar may hold fewer items than its recipe. For a store with an inline key
+  path, the importer also refuses a record whose value holds another key.
 - `fixtures/{accept,reject}/{recipe,jar}-*` pin good and bad recipes and
   jars, with synthetic values.
 - Import accepts a jar only for its recipe's origins. Latch decides who may
