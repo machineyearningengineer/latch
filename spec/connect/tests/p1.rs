@@ -5,7 +5,11 @@
 //! one chunk at a time, and `s3`, an OIDC route whose token provider (a mock
 //! STS) answers only when the trace says so, in front of a mock S3. Each model
 //! action is one call below; after each, the fields of `s.latch` are compared
-//! with what the client, the upstream and the mocks observed.
+//! with what the client, the upstream, the mocks and latch's own state show.
+//!
+//! The stream client speaks HTTP/1.1 over a raw socket, so the driver sees
+//! what latch has written to the connection (`fwd`) apart from what the
+//! client has read of it (`got`).
 //!
 //! The relay host's half of the model (C5) has no implementation in latch
 //! yet (lane D1); its actions are accepted and change nothing here.
@@ -22,8 +26,9 @@ mod mock_s3;
 #[path = "../../../crates/latch/src/oidc/mock_sts.rs"]
 mod mock_sts;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -38,7 +43,7 @@ use latch_kernel::{RouteKey, brand};
 use quint_connect::{Driver, Result, State, Step, quint_run, switch};
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use zeroize::Zeroizing;
 
@@ -47,12 +52,17 @@ use zeroize::Zeroizing;
 /// trace instead of passing it.
 const WAIT: Duration = Duration::from_secs(10);
 
+/// How long the driver watches for a write latch must not make after the
+/// revoke.
+const GRACE: Duration = Duration::from_millis(300);
+
 /// `s.latch` in the model.
 #[derive(Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Latch {
     revoked: bool,
     stream: BTreeMap<i64, String>,
+    fwd: BTreeMap<i64, i64>,
     got: BTreeMap<i64, i64>,
     stream_hits: i64,
     exchange: String,
@@ -66,11 +76,84 @@ enum Feed {
     End,
 }
 
-/// One response stream as the client sees it.
+/// What latch wrote on a stream's connection, in order.
+#[derive(Debug, PartialEq, Eq)]
+enum Frame {
+    Data,
+    End,
+}
+
+/// One response stream over a raw socket. Bytes read from the socket are
+/// what latch wrote; frames are taken off `arrived` only when the trace
+/// reads them.
 struct ClientStream {
     status: String,
+    fwd: i64,
     got: i64,
-    body: Option<reqwest::Response>,
+    sock: Option<TcpStream>,
+    buf: Vec<u8>,
+    arrived: VecDeque<Frame>,
+    eof: bool,
+}
+
+impl ClientStream {
+    fn idle() -> Self {
+        Self {
+            status: "idle".to_owned(),
+            fwd: 0,
+            got: 0,
+            sock: None,
+            buf: Vec::new(),
+            arrived: VecDeque::new(),
+            eof: false,
+        }
+    }
+
+    /// Reads from the socket until `done` holds or `wait` passes.
+    async fn pump(&mut self, wait: Duration, done: impl Fn(&Self) -> bool) {
+        let deadline = tokio::time::Instant::now() + wait;
+        while !done(self) && !self.eof {
+            let Some(sock) = self.sock.as_mut() else {
+                return;
+            };
+            let mut chunk = [0u8; 4096];
+            match tokio::time::timeout_at(deadline, sock.read(&mut chunk)).await {
+                Err(_) => return,
+                Ok(Ok(0) | Err(_)) => self.eof = true,
+                Ok(Ok(n)) => {
+                    self.buf.extend_from_slice(&chunk[..n]);
+                    self.parse();
+                }
+            }
+        }
+    }
+
+    /// Moves every complete chunked-encoding frame from `buf` to `arrived`.
+    fn parse(&mut self) {
+        loop {
+            let Some(line) = self.buf.windows(2).position(|w| w == b"\r\n") else {
+                return;
+            };
+            let size = std::str::from_utf8(&self.buf[..line])
+                .ok()
+                .and_then(|h| usize::from_str_radix(h.trim(), 16).ok())
+                .expect("a chunk size line");
+            if size == 0 {
+                if self.buf.len() < line + 4 {
+                    return;
+                }
+                self.buf.drain(..line + 4);
+                self.arrived.push_back(Frame::End);
+            } else {
+                if self.buf.len() < line + 2 + size + 2 {
+                    return;
+                }
+                self.buf.drain(..line + 2 + size + 2);
+                self.arrived.push_back(Frame::Data);
+                self.fwd += 1;
+            }
+        }
+    }
 }
 
 /// One trace's latch, mocks and observations.
@@ -88,8 +171,8 @@ struct World {
     s3: mock_s3::MockS3,
     streams: BTreeMap<i64, ClientStream>,
     exchange: String,
-    pending: Option<tokio::task::JoinHandle<u16>>,
-    revoked: bool,
+    pending: Option<tokio::task::JoinHandle<(u16, String)>>,
+    hits: Arc<AtomicUsize>,
 }
 
 struct P1Driver {
@@ -115,14 +198,15 @@ impl State<P1Driver> for Latch {
     fn from_driver(driver: &P1Driver) -> Result<Self> {
         let w = driver.world.as_ref().expect("init ran");
         Ok(Self {
-            revoked: w.revoked,
+            revoked: w.revoked(),
             stream: w
                 .streams
                 .iter()
                 .map(|(r, s)| (*r, s.status.clone()))
                 .collect(),
+            fwd: w.streams.iter().map(|(r, s)| (*r, s.fwd)).collect(),
             got: w.streams.iter().map(|(r, s)| (*r, s.got)).collect(),
-            stream_hits: i64::try_from(w.feeds.lock().unwrap().len()).unwrap(),
+            stream_hits: i64::try_from(w.hits.load(Ordering::SeqCst)).unwrap(),
             exchange: w.exchange.clone(),
             sts_calls: i64::try_from(w.sts.calls()).unwrap(),
             cloud_hits: i64::try_from(w.s3.seen().len()).unwrap(),
@@ -146,20 +230,22 @@ impl Driver for P1Driver {
             open(r) => self.open(r),
             chunk(r) => self.feed(r, Feed::Chunk("data")),
             finish(r) => self.feed(r, Feed::End),
-            lateChunk(r) => self.feed(r, Feed::Chunk("late")),
+            lateChunk(r) => self.late(r, Feed::Chunk("late")),
+            lateFinish(r) => self.late(r, Feed::End),
+            read(r) => self.read(r),
             ask => self.ask(),
             answer => self.answer(),
             revoke => self.revoke(),
             // C5, model only (see the file comment).
-            heartbeat => (),
-            relayHeartbeat => (),
-            relayRevoke => (),
-            relaySync => (),
-            relayAdmit => (),
-            tick => (),
-            dropRevoke => (),
-            disconnect => (),
-            connect => (),
+            heartbeat => {},
+            relayHeartbeat => {},
+            relayRevoke => {},
+            relaySync => {},
+            relayAdmit => {},
+            tick => {},
+            dropRevoke => {},
+            disconnect => {},
+            connect => {},
         })
     }
 }
@@ -177,65 +263,101 @@ impl P1Driver {
         self.world = Some(world);
     }
 
-    /// A request on stream `r`: open if the upstream answered, refused if
-    /// latch turned it away.
+    /// A request on stream `r`: open once the response head arrives,
+    /// refused if latch turns it away as revoked.
     fn open(&mut self, r: i64) {
         let rt = self.rt.handle().clone();
         let w = self.world();
-        let url = format!("http://{}/l/{}/up/local/stream/s{r}", w.proxy, w.token);
-        let resp = rt.block_on(async {
-            tokio::time::timeout(WAIT, reqwest::Client::new().get(url).send())
-                .await
-                .expect("the proxy answers")
-                .expect("the request completes")
+        let request = format!(
+            "GET /l/{}/up/local/stream/s{r} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            w.token
+        );
+        let proxy = w.proxy;
+        let (status, body, sock, rest) = rt.block_on(async {
+            let mut sock = TcpStream::connect(proxy).await.unwrap();
+            sock.write_all(request.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            let head_end = loop {
+                if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break i + 4;
+                }
+                let mut chunk = [0u8; 4096];
+                let n = tokio::time::timeout(WAIT, sock.read(&mut chunk))
+                    .await
+                    .expect("the proxy answers")
+                    .unwrap();
+                assert!(n > 0, "the proxy closed before a response head");
+                buf.extend_from_slice(&chunk[..n]);
+            };
+            let head = String::from_utf8_lossy(&buf[..head_end]).to_ascii_lowercase();
+            let status: u16 = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+            assert!(
+                status != 200 || head.contains("transfer-encoding: chunked"),
+                "latch streams the response chunked"
+            );
+            let mut rest = buf.split_off(head_end);
+            if status != 200 {
+                let _ = tokio::time::timeout(WAIT, sock.read_to_end(&mut rest)).await;
+            }
+            (
+                status,
+                String::from_utf8_lossy(&rest).into_owned(),
+                sock,
+                rest,
+            )
         });
-        let stream = if resp.status().is_success() {
-            ClientStream {
-                status: "open".to_owned(),
-                got: 0,
-                body: Some(resp),
-            }
+        let stream = w.streams.get_mut(&r).unwrap();
+        if status == 200 {
+            stream.status = "open".to_owned();
+            stream.sock = Some(sock);
+            stream.buf = rest;
+            stream.parse();
         } else {
-            ClientStream {
-                status: "refused".to_owned(),
-                got: 0,
-                body: None,
-            }
-        };
-        w.streams.insert(r, stream);
+            stream.status = outcome(status, &body);
+        }
     }
 
-    /// The upstream sends `feed` on stream `r`; the client reads what
-    /// arrives: a chunk, the clean end, or an error (the cut).
+    /// The upstream sends `feed` on stream `r`, before the revoke. The driver
+    /// waits until latch has written it to the client's connection.
     fn feed(&mut self, r: i64, feed: Feed) {
         let rt = self.rt.handle().clone();
         let w = self.world();
-        let sender = w
-            .feeds
-            .lock()
-            .unwrap()
-            .get(&r)
-            .cloned()
-            .expect("stream reached upstream");
-        // The upstream may already be gone after a cut; the client decides.
-        let _ = sender.send(feed);
+        let end = matches!(feed, Feed::End);
+        w.send(r, feed);
         let stream = w.streams.get_mut(&r).expect("stream opened");
-        let body = stream.body.as_mut().expect("stream open");
-        let next = rt.block_on(async {
-            tokio::time::timeout(WAIT, body.chunk())
-                .await
-                .expect("the client sees a chunk, the end or the cut")
-        });
-        match next {
-            Ok(Some(_)) => stream.got += 1,
-            Ok(None) => {
-                stream.status = "done".to_owned();
-                stream.body = None;
+        let fwd = stream.fwd;
+        rt.block_on(stream.pump(WAIT, |c| {
+            if end {
+                c.arrived.back() == Some(&Frame::End)
+            } else {
+                c.fwd > fwd
             }
-            Err(_) => {
-                stream.status = "cut".to_owned();
-                stream.body = None;
-            }
+        }));
+    }
+
+    /// The upstream sends `feed` after the revoke. Latch must write nothing:
+    /// the driver collects whatever arrives within `GRACE`.
+    fn late(&mut self, r: i64, feed: Feed) {
+        let rt = self.rt.handle().clone();
+        let w = self.world();
+        w.send(r, feed);
+        let stream = w.streams.get_mut(&r).expect("stream opened");
+        rt.block_on(stream.pump(GRACE, |_| false));
+    }
+
+    /// The client reads the next frame: a chunk, the clean end, or the cut
+    /// (the connection closed without the end). Waiting longer than `WAIT`
+    /// leaves the stream open, which the model never expects of a read.
+    fn read(&mut self, r: i64) {
+        let rt = self.rt.handle().clone();
+        let w = self.world();
+        let stream = w.streams.get_mut(&r).expect("stream opened");
+        rt.block_on(stream.pump(WAIT, |c| !c.arrived.is_empty()));
+        match stream.arrived.pop_front() {
+            Some(Frame::Data) => stream.got += 1,
+            Some(Frame::End) => stream.status = "done".to_owned(),
+            None if stream.eof => stream.status = "cut".to_owned(),
+            None => {}
         }
     }
 
@@ -250,12 +372,13 @@ impl P1Driver {
             w.proxy, w.token
         );
         let task = rt.spawn(async move {
-            reqwest::Client::new()
-                .get(url)
-                .send()
-                .await
-                .map(|r| r.status().as_u16())
-                .unwrap_or(0)
+            match reqwest::Client::new().get(url).send().await {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    (status, resp.text().await.unwrap_or_default())
+                }
+                Err(e) => (0, e.to_string()),
+            }
         });
         let deadline = Instant::now() + WAIT;
         loop {
@@ -265,8 +388,8 @@ impl P1Driver {
                 return;
             }
             if task.is_finished() {
-                let status = rt.block_on(task).unwrap();
-                w.exchange = outcome(status);
+                let (status, body) = rt.block_on(task).unwrap();
+                w.exchange = outcome(status, &body);
                 return;
             }
             assert!(
@@ -283,24 +406,62 @@ impl P1Driver {
         let w = self.world();
         w.sts_gate.send(()).unwrap();
         let task = w.pending.take().expect("an exchange is waiting");
-        let status = rt.block_on(async {
+        let (status, body) = rt.block_on(async {
             tokio::time::timeout(WAIT, task)
                 .await
                 .expect("the request ends after the answer")
                 .unwrap()
         });
-        w.exchange = outcome(status);
+        w.exchange = outcome(status, &body);
     }
 
     fn revoke(&mut self) {
         let w = self.world();
-        assert!(w.state.revoke_lease(w.lease_id), "the lease was live");
-        w.revoked = true;
+        w.state.revoke_lease(w.lease_id);
     }
 }
 
-fn outcome(status: u16) -> String {
-    if status == 200 { "ok" } else { "refused" }.to_owned()
+/// `ok`, `refused` for latch's refusal of a revoked lease, or the status and
+/// body of anything else, which the model never expects. Latch refuses with
+/// 401 for a token it has dropped, 403 for a lease it finds revoked, and 502
+/// when an exchange in flight finds the lease revoked.
+fn outcome(status: u16, body: &str) -> String {
+    match status {
+        200 => "ok".to_owned(),
+        401 | 403 | 502 if body.contains("revoked") => "refused".to_owned(),
+        _ => format!("unexpected {status}: {body}"),
+    }
+}
+
+impl World {
+    /// Hands `feed` to the upstream's side of stream `r`, which may be gone
+    /// after a cut.
+    fn send(&self, r: i64, feed: Feed) {
+        let sender = self
+            .feeds
+            .lock()
+            .unwrap()
+            .get(&r)
+            .cloned()
+            .expect("stream reached upstream");
+        let _ = sender.send(feed);
+    }
+
+    /// Whether the lease is gone from the proxy and revoked in the store.
+    fn revoked(&self) -> bool {
+        let id = uuid::Uuid::from_bytes(self.lease_id).to_string();
+        let live = self
+            .state
+            .active_lease_summaries()
+            .iter()
+            .any(|l| l.id == id);
+        let stored = latch::store::Store::open(&self.state.paths.db_file)
+            .unwrap()
+            .get_lease(self.lease_id)
+            .unwrap()
+            .is_some_and(|l| l.revoked_at_ms.is_some());
+        !live && stored
+    }
 }
 
 impl World {
@@ -324,7 +485,7 @@ impl World {
         .await;
         let objects = [("/bucket/reports/q1.csv".to_owned(), b"q1,42\n".to_vec())].into();
         let s3 = mock_s3::MockS3::start("eu-west-2", objects, Arc::new(mock_sts::aws_keys)).await;
-        let (upstream, feeds) = upstream().await;
+        let (upstream, feeds, hits) = upstream().await;
 
         // The laptop's own issuer, as `latch oidc init` and the live JWKS
         // would leave it.
@@ -407,20 +568,11 @@ impl World {
             s3,
             streams: [1, 2]
                 .into_iter()
-                .map(|r| {
-                    (
-                        r,
-                        ClientStream {
-                            status: "idle".to_owned(),
-                            got: 0,
-                            body: None,
-                        },
-                    )
-                })
+                .map(|r| (r, ClientStream::idle()))
                 .collect(),
             exchange: "idle".to_owned(),
             pending: None,
-            revoked: false,
+            hits,
         }
     }
 }
@@ -428,15 +580,19 @@ impl World {
 type Feeds = Arc<Mutex<HashMap<i64, mpsc::UnboundedSender<Feed>>>>;
 
 /// An upstream that answers `GET /s<r>` with a chunked response and then
-/// sends what the driver feeds it for stream `r`.
-async fn upstream() -> (SocketAddr, Feeds) {
+/// sends what the driver feeds it for stream `r`. It counts every request
+/// that reaches it.
+async fn upstream() -> (SocketAddr, Feeds, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let feeds: Feeds = Arc::default();
+    let hits = Arc::new(AtomicUsize::new(0));
     let registry = Arc::clone(&feeds);
+    let counter = Arc::clone(&hits);
     tokio::spawn(async move {
         while let Ok((mut sock, _)) = listener.accept().await {
             let registry = Arc::clone(&registry);
+            let counter = Arc::clone(&counter);
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 8192];
                 let mut n = 0;
@@ -454,13 +610,16 @@ async fn upstream() -> (SocketAddr, Feeds) {
                 let Some(r) = path.strip_prefix("/s").and_then(|r| r.parse::<i64>().ok()) else {
                     return;
                 };
+                counter.fetch_add(1, Ordering::SeqCst);
+                // Registered before the head goes out, so the driver can feed
+                // the stream as soon as the client has the head.
                 let (tx, mut rx) = mpsc::unbounded_channel();
+                registry.lock().unwrap().insert(r, tx);
                 let header = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
                 if sock.write_all(header.as_bytes()).await.is_err() {
                     return;
                 }
                 let _ = sock.flush().await;
-                registry.lock().unwrap().insert(r, tx);
                 while let Some(feed) = rx.recv().await {
                     let frame = match feed {
                         Feed::Chunk(data) => format!("{:x}\r\n{data}\r\n", data.len()),
@@ -474,7 +633,7 @@ async fn upstream() -> (SocketAddr, Feeds) {
             });
         }
     });
-    (addr, feeds)
+    (addr, feeds, hits)
 }
 
 #[quint_run(spec = "../p1/p1.qnt", max_samples = 100, max_steps = 30)]

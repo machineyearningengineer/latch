@@ -21,15 +21,24 @@
  *           compose the same cut with the action lifecycle.
  *
  * When a revoke takes effect (the linearization point): the moment latch
- * marks the lease revoked. In latch's proxy that is `revoke_lease` signalling
- * the lease and dropping its token, before it purges cached credentials and
- * writes the store; every check after that point refuses. A revoke is one
- * atomic step here because the driver calls `revoke_lease` between steps.
+ * marks the lease revoked. In latch's proxy that is `revoke_lease`
+ * signalling the lease and dropping its token, before it purges cached
+ * credentials and writes the store; every check after that point refuses.
+ * A revoke is one atomic step here because the driver calls `revoke_lease`
+ * between steps.
  *
- * Bytes already sent cannot be recalled. A chunk the client received before
- * the revoke stays received (`got` never falls). What the revoke stops is
- * every byte after it: a chunk the upstream sends after the revoke never
- * reaches the client, which gets the cut instead.
+ * Bytes already sent cannot be recalled. The boundary is latch writing a
+ * chunk to the client's connection (`fwd`): a chunk written before the
+ * revoke is sent, and the client may read it (`got`) after the revoke. What
+ * the revoke stops is every write after it: latch cuts each open stream at
+ * once, without waiting for the upstream, and a chunk or end the upstream
+ * sends afterwards is never written. The client reads what was written,
+ * then the cut.
+ *
+ * Latch's stream loop waits on the upstream and the revoke signal with an
+ * unbiased `select!`, so a chunk already waiting at the proxy when the
+ * revoke lands may still be written (issue #73; spec/p1/README.md). The
+ * model states the intended rule; the driver cannot schedule that race.
  *
  * The time bound (C5). Latch cuts its own streams at once. A relay host cuts
  * when it applies the revoke entry, which needs the provider channel. While
@@ -52,8 +61,11 @@
  *   - Time is one counter that `tick` advances; TIMEOUT stands for C5's 15
  *     seconds of silence. Heartbeats carry their issue time and may arrive
  *     late, in any order, or never (a disconnect drops what is in flight).
- *   - Ghost fields (never compared with the implementation) live outside
- *     `s.latch`: `cached`, the time of the revoke and what was counted then.
+ *   - Fields outside `s.latch` are never compared with the implementation:
+ *     latch's side of each stream (`phase`), `cached`, the relay host, and
+ *     ghosts such as the time of the revoke and what was counted then.
+ *     Whether credentials are purged is checked here only: latch exposes
+ *     its credential cache to no public API (spec/p1/README.md).
  *
  * Checks (spec/p1/README.md): `quint test` runs the scenarios below, `quint
  * run --invariant SAFETY` checks random traces, each observation must be
@@ -74,17 +86,21 @@ module p1 {
 
   // What the driver observes of latch, field for field.
   type Latch = {
-    // The lease is revoked.
+    // The lease is revoked, both in the proxy and in the store.
     revoked: bool,
-    // Each stream: idle, open (response flowing), done, refused (never
-    // reached the upstream) or cut (ended by the revoke).
+    // Each stream as the client sees it: idle, open (headers received),
+    // refused (turned away before the upstream), done (clean end read) or
+    // cut (the connection ended without the end).
     stream: int -> str,
-    // Chunks the client received on each stream.
+    // Chunks latch has written to the client's connection on each stream:
+    // sent, and not recallable, whether or not the client has read them.
+    fwd: int -> int,
+    // Chunks the client has read on each stream.
     got: int -> int,
     // Stream requests that reached the upstream.
     streamHits: int,
     // The latest exchange request: idle, waiting (the provider has it),
-    // ok (credentials used upstream) or refused.
+    // ok (credentials used upstream) or refused (latch's revoke refusal).
     exchange: str,
     // Calls the token provider received.
     stsCalls: int,
@@ -106,7 +122,9 @@ module p1 {
 
   type State = {
     latch: Latch,
-    // Model only.
+    // Model only: latch's side of each stream (idle, open, ended once the
+    // end is written, cut, refused), and whether credentials are cached.
+    phase: int -> str,
     cached: bool,
     relay: Relay,
     // Heartbeats in flight, by issue time, with the log position they name.
@@ -117,41 +135,49 @@ module p1 {
     rev: int,
     now: int,
     faults: int,
-    // Ghosts: when latch revoked, what had been counted by then, and the
-    // relay host's latest admission at or after it.
+    // Ghosts: when latch revoked, what had been counted by then, what the
+    // upstream sent afterwards, and the relay host's latest admission at or
+    // after the revoke.
     revokedAt: int,
-    gotAtRevoke: int -> int,
+    fwdAtRevoke: int -> int,
     openAtRevoke: Set[int],
     hitsAtRevoke: int,
     callsAtRevoke: int,
     cloudAtRevoke: int,
+    late: int -> bool,
     lateAdmit: int,
     raced: bool,
   }
+
+  // A heartbeat issued this long ago is stale from the start, as in P6.
+  pure val LONG_AGO = -TIMEOUT - 1
 
   pure val INIT: State = {
     latch: {
       revoked: false,
       stream: STREAMS.mapBy(_ => "idle"),
+      fwd: STREAMS.mapBy(_ => 0),
       got: STREAMS.mapBy(_ => 0),
       streamHits: 0,
       exchange: "idle",
       stsCalls: 0,
       cloudHits: 0,
     },
+    phase: STREAMS.mapBy(_ => "idle"),
     cached: false,
-    relay: { up: true, known: 0, head: 0, lastHb: 0, cut: false },
+    relay: { up: true, known: 0, head: 0, lastHb: LONG_AGO, cut: false },
     heartbeats: Set(),
     revokeMsg: false,
     rev: 0,
     now: 0,
     faults: 0,
     revokedAt: NONE,
-    gotAtRevoke: STREAMS.mapBy(_ => 0),
+    fwdAtRevoke: STREAMS.mapBy(_ => 0),
     openAtRevoke: Set(),
     hitsAtRevoke: 0,
     callsAtRevoke: 0,
     cloudAtRevoke: 0,
+    late: STREAMS.mapBy(_ => false),
     lateAdmit: NONE,
     raced: false,
   }
@@ -177,43 +203,63 @@ module p1 {
     val l = s.latch
     all {
       l.stream.get(r) == "idle",
-      s' = withLatch(s,
-        if (revoked) { ...l, stream: l.stream.set(r, "refused") }
-        else { ...l, stream: l.stream.set(r, "open"), streamHits: l.streamHits + 1 }),
+      if (revoked)
+        s' = { ...withLatch(s, { ...l, stream: l.stream.set(r, "refused") }), phase: s.phase.set(r, "refused") }
+      else
+        s' = { ...withLatch(s, { ...l, stream: l.stream.set(r, "open"), streamHits: l.streamHits + 1 }),
+               phase: s.phase.set(r, "open") },
     }
   action open = { nondet r = STREAMS.oneOf() openR(r) }
 
-  // The upstream sends a chunk and the client receives it.
+  // The upstream sends a chunk and latch writes it to the client's
+  // connection. The client has not read it yet.
   action chunkR(r: int): bool =
     val l = s.latch
     all {
       not(revoked),
-      l.stream.get(r) == "open",
-      l.got.get(r) < CHUNKS,
-      s' = withLatch(s, { ...l, got: l.got.set(r, l.got.get(r) + 1) }),
+      s.phase.get(r) == "open",
+      l.fwd.get(r) < CHUNKS,
+      s' = withLatch(s, { ...l, fwd: l.fwd.set(r, l.fwd.get(r) + 1) }),
     }
   action chunk = { nondet r = STREAMS.oneOf() chunkR(r) }
 
-  // The upstream ends the response and the client sees the end.
-  action finishR(r: int): bool =
-    val l = s.latch
-    all {
-      not(revoked),
-      l.stream.get(r) == "open",
-      s' = withLatch(s, { ...l, stream: l.stream.set(r, "done") }),
-    }
+  // The upstream ends the response and latch writes the end.
+  action finishR(r: int): bool = all {
+    not(revoked),
+    s.phase.get(r) == "open",
+    s' = { ...s, phase: s.phase.set(r, "ended") },
+  }
   action finish = { nondet r = STREAMS.oneOf() finishR(r) }
 
-  // After the revoke the upstream sends another chunk: the client gets the
-  // cut, never the chunk.
-  action lateChunkR(r: int): bool =
+  // After the revoke the upstream sends a chunk, or its end, on a stream
+  // latch cut: latch writes neither.
+  action lateChunkR(r: int): bool = all {
+    s.phase.get(r) == "cut",
+    not(s.late.get(r)),
+    s' = { ...s, late: s.late.set(r, true) },
+  }
+  action lateChunk = { nondet r = STREAMS.oneOf() lateChunkR(r) }
+  action lateFinishR(r: int): bool = lateChunkR(r)
+  action lateFinish = { nondet r = STREAMS.oneOf() lateFinishR(r) }
+
+  // The client reads the next thing on its connection: a chunk latch wrote,
+  // then the end or the cut. Chunks written before the revoke are still read
+  // after it. With nothing written yet the read would wait, so it is not
+  // taken.
+  action readR(r: int): bool =
     val l = s.latch
     all {
-      revoked,
       l.stream.get(r) == "open",
-      s' = withLatch(s, { ...l, stream: l.stream.set(r, "cut") }),
+      if (l.got.get(r) < l.fwd.get(r))
+        s' = withLatch(s, { ...l, got: l.got.set(r, l.got.get(r) + 1) })
+      else if (s.phase.get(r) == "ended")
+        s' = withLatch(s, { ...l, stream: l.stream.set(r, "done") })
+      else all {
+        s.phase.get(r) == "cut",
+        s' = withLatch(s, { ...l, stream: l.stream.set(r, "cut") }),
+      },
     }
-  action lateChunk = { nondet r = STREAMS.oneOf() lateChunkR(r) }
+  action read = { nondet r = STREAMS.oneOf() readR(r) }
 
   // Latch: the OIDC exchange.
 
@@ -240,19 +286,21 @@ module p1 {
     }
   }
 
-  // Latch revokes the lease: the linearization point. It purges cached
-  // credentials, appends to its revocation log and sends the live revoke if
-  // the provider channel is up.
+  // Latch revokes the lease: the linearization point. It cuts every open
+  // stream at once, whether or not the upstream sends anything more, purges
+  // cached credentials, appends to its revocation log and sends the live
+  // revoke if the provider channel is up.
   action revoke = all {
     not(revoked),
     s' = { ...s,
       latch: { ...s.latch, revoked: true },
+      phase: STREAMS.mapBy(r => if (s.phase.get(r) == "open") "cut" else s.phase.get(r)),
       cached: false,
       rev: 1,
       revokeMsg: s.relay.up,
       revokedAt: s.now,
-      gotAtRevoke: s.latch.got,
-      openAtRevoke: STREAMS.filter(r => s.latch.stream.get(r) == "open"),
+      fwdAtRevoke: s.latch.fwd,
+      openAtRevoke: STREAMS.filter(r => s.phase.get(r) == "open"),
       hitsAtRevoke: s.latch.streamHits,
       callsAtRevoke: s.latch.stsCalls,
       cloudAtRevoke: s.latch.cloudHits },
@@ -265,8 +313,10 @@ module p1 {
     s' = { ...s, heartbeats: s.heartbeats.union(Set({ t: s.now, n: s.rev })) },
   }
 
-  // A heartbeat naming an entry the relay host has not applied puts it
-  // behind; otherwise it refreshes the silence window from its issue time.
+  // As in P6: a heartbeat naming an older position than the newest named is
+  // stale and ignored; one naming an entry the relay host has not applied
+  // puts it behind; otherwise it refreshes the silence window from its
+  // issue time.
   action relayHeartbeatAt(t: int, n: int): bool =
     val hb = { t: t, n: n }
     val r = s.relay
@@ -274,7 +324,8 @@ module p1 {
       s.heartbeats.contains(hb),
       s' = { ...s,
         heartbeats: s.heartbeats.exclude(Set(hb)),
-        relay: if (hb.n > r.known) { ...r, head: max(r.head, hb.n) }
+        relay: if (hb.n < r.head) r
+               else if (hb.n > r.known) { ...r, head: hb.n }
                else { ...r, lastHb: max(r.lastHb, hb.t) } },
     }
   action relayHeartbeat = {
@@ -328,7 +379,7 @@ module p1 {
   }
 
   action step = any {
-    open, chunk, finish, lateChunk, ask, answer, revoke,
+    open, chunk, finish, lateChunk, lateFinish, read, ask, answer, revoke,
     heartbeat, relayHeartbeat, relayRevoke, relaySync, relayAdmit, tick, dropRevoke, disconnect, connect,
   }
 
@@ -337,9 +388,17 @@ module p1 {
   // Nothing is admitted after the revoke.
   val noAdmitAfterRevoke = revoked implies s.latch.streamHits == s.hitsAtRevoke
 
-  // No chunk reaches the client after the revoke, and none received is lost.
-  val noBytesAfterRevoke = STREAMS.forall(r =>
-    revoked implies s.latch.got.get(r) == s.gotAtRevoke.get(r))
+  // Latch writes no chunk after the revoke. What it wrote before is sent
+  // and may still be read; the client reads nothing latch did not write.
+  val noBytesAfterRevoke = STREAMS.forall(r => and {
+    revoked implies s.latch.fwd.get(r) == s.fwdAtRevoke.get(r),
+    s.latch.got.get(r) <= s.latch.fwd.get(r),
+  })
+
+  // Bounded closure: latch has cut every stream once the revoke takes
+  // effect, without waiting for the upstream; the client sees the cut once
+  // it has read what was written before.
+  val cutAtRevoke = revoked implies STREAMS.forall(r => s.phase.get(r) != "open")
 
   // A stream open at the revoke ends cut, never done: the client never sees
   // a clean end it could take for a complete response.
@@ -357,15 +416,22 @@ module p1 {
   // later than TIMEOUT after the revoke, however the channel behaves.
   val appliedCuts = s.relay.known >= 1 implies s.relay.cut
   val cutBound = s.lateAdmit != NONE implies s.lateAdmit - s.revokedAt <= TIMEOUT
+  // Relay closure: once TIMEOUT has passed since the revoke, the relay host
+  // can admit nothing.
+  val closedAfterTimeout = revoked and s.now - s.revokedAt > TIMEOUT implies not(canAdmit)
 
   val SAFETY = and {
-    noAdmitAfterRevoke, noBytesAfterRevoke, cutNotDone, noExchangeAfterRevoke,
-    appliedCuts, cutBound,
+    noAdmitAfterRevoke, noBytesAfterRevoke, cutAtRevoke, cutNotDone, noExchangeAfterRevoke,
+    appliedCuts, cutBound, closedAfterTimeout,
   }
 
   // Observations: states SAFETY constrains, each of which CI requires some
   // trace to reach.
   val streamCut = STREAMS.exists(r => s.latch.stream.get(r) == "cut" and s.latch.got.get(r) > 0)
+  // A chunk written before the revoke and read after it.
+  val readAfterRevoke = STREAMS.exists(r => revoked and s.latch.got.get(r) > 0
+    and s.fwdAtRevoke.get(r) > 0 and s.latch.stream.get(r) == "cut")
+  val lateEndCut = STREAMS.exists(r => s.late.get(r) and s.latch.stream.get(r) == "cut")
   val refusedOpen = STREAMS.exists(r => s.latch.stream.get(r) == "refused")
   val racedExchange = s.raced
   val refusedFromCache = revoked and s.latch.exchange == "refused" and s.cloudAtRevoke > 0
@@ -374,15 +440,40 @@ module p1 {
 
   // Scenarios.
 
-  // A stream mid-response when the revoke lands keeps what it received and
-  // gets the cut for the next chunk; a request after the revoke is refused.
+  // A chunk written before the revoke is read after it, then the cut; a
+  // later chunk from the upstream is never written; a request after the
+  // revoke is refused.
   run streamCutTest =
     init
       .then(openR(1)).then(chunkR(1))
+      .expect(s.latch.fwd.get(1) == 1 and s.latch.got.get(1) == 0)
       .then(revoke)
-      .then(lateChunkR(1)).expect(all { s.latch.stream.get(1) == "cut", s.latch.got.get(1) == 1, streamCut })
+      .then(lateChunkR(1)).expect(s.latch.fwd.get(1) == 1)
+      .then(readR(1)).expect(s.latch.got.get(1) == 1 and s.latch.stream.get(1) == "open")
+      .then(readR(1)).expect(all { s.latch.stream.get(1) == "cut", streamCut, readAfterRevoke })
       .then(openR(2)).expect(all { s.latch.stream.get(2) == "refused", s.latch.streamHits == 1, SAFETY })
       .then(chunkR(1).fail())
+
+  // A silent upstream: the revoke alone cuts the stream.
+  run silentCutTest =
+    init
+      .then(openR(1)).then(revoke)
+      .then(readR(1)).expect(s.latch.stream.get(1) == "cut" and SAFETY)
+
+  // The upstream ends after the revoke: the client still sees the cut.
+  run lateEndTest =
+    init
+      .then(openR(1)).then(chunkR(1)).then(readR(1))
+      .then(revoke).then(lateFinishR(1))
+      .then(readR(1)).expect(all { s.latch.stream.get(1) == "cut", lateEndCut, SAFETY })
+      .then(finishR(1).fail())
+
+  // An end written before the revoke is read after it as a clean end.
+  run endBeforeRevokeTest =
+    init
+      .then(openR(1)).then(chunkR(1)).then(finishR(1))
+      .then(revoke)
+      .then(readR(1)).then(readR(1)).expect(all { s.latch.stream.get(1) == "done", SAFETY })
 
   // Exchange answered after the revoke: refused, nothing cached, no upstream.
   run racedExchangeTest =
@@ -406,7 +497,7 @@ module p1 {
   // which cuts.
   run partitionTest =
     init
-      .then(heartbeat).then(relayHeartbeatAt(0, 0))
+      .then(heartbeat).then(relayHeartbeatAt(0, 0)).expect(canAdmit)
       .then(revoke).expect(s.revokeMsg)
       .then(disconnect).expect(not(s.revokeMsg) and not(canAdmit))
       .then(connect).expect(s.relay.head == 1 and not(canAdmit))
@@ -424,8 +515,19 @@ module p1 {
       .then(tick).then(tick)
       .then(relayHeartbeatAt(0, 0)).expect(s.relay.lastHb == 0)
       .then(relayAdmit).expect(all { s.lateAdmit == 2, lateRelayAdmit, SAFETY })
-      .then(tick).expect(not(canAdmit))
+      .then(tick).expect(not(canAdmit) and closedAfterTimeout)
       .then(heartbeat).then(relayHeartbeatAt(3, 1)).expect(s.relay.head == 1)
       .then(relaySync).expect(relayCut and SAFETY)
       .then(relayAdmit.fail())
+
+  // A heartbeat older than the newest position named is ignored, as in P6,
+  // and the relay host starts with no fresh heartbeat.
+  run staleHeartbeatTest =
+    init
+      .expect(not(canAdmit))
+      .then(tick).then(heartbeat)
+      .then(revoke).then(dropRevoke)
+      .then(heartbeat)
+      .then(relayHeartbeatAt(1, 1)).expect(s.relay.head == 1)
+      .then(relayHeartbeatAt(1, 0)).expect(s.relay.lastHb == LONG_AGO and not(canAdmit) and SAFETY)
 }

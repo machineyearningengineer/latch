@@ -21,14 +21,20 @@ const model = readFileSync(join(here, 'p1.qnt'), 'utf8')
 // bounded check alone must catch it too]
 const MUTANTS = [
   ['open-after-revoke', 'admission skips the revoke check',
-    'if (revoked) { ...l, stream: l.stream.set(r, "refused") }',
-    'if (false) { ...l, stream: l.stream.set(r, "refused") }', 'init'],
-  ['chunk-after-revoke', 'the proxy forwards a chunk the upstream sent after the revoke',
-    '      not(revoked),\n      l.stream.get(r) == "open",\n      l.got.get(r) < CHUNKS,',
-    '      l.stream.get(r) == "open",\n      l.got.get(r) < CHUNKS,', 'init'],
-  ['finish-after-revoke', 'a stream open at the revoke ends cleanly',
-    '      not(revoked),\n      l.stream.get(r) == "open",\n      s\' = withLatch(s, { ...l, stream: l.stream.set(r, "done") }),',
-    '      l.stream.get(r) == "open",\n      s\' = withLatch(s, { ...l, stream: l.stream.set(r, "done") }),', 'init'],
+    '      if (revoked)\n        s\' = { ...withLatch(s, { ...l, stream: l.stream.set(r, "refused") })',
+    '      if (false)\n        s\' = { ...withLatch(s, { ...l, stream: l.stream.set(r, "refused") })', 'init'],
+  ['revoke-keeps-streams', 'the revoke leaves open streams open until the upstream sends',
+    'phase: STREAMS.mapBy(r => if (s.phase.get(r) == "open") "cut" else s.phase.get(r)),',
+    'phase: s.phase,', 'init'],
+  ['late-chunk-written', 'the proxy writes a chunk the upstream sent after the revoke',
+    '    s\' = { ...s, late: s.late.set(r, true) },',
+    '    s\' = { ...s, late: s.late.set(r, true), latch: { ...s.latch, fwd: s.latch.fwd.set(r, s.latch.fwd.get(r) + 1) } },', 'init'],
+  ['cut-read-as-done', 'a stream cut by the revoke ends cleanly',
+    '        s\' = withLatch(s, { ...l, stream: l.stream.set(r, "cut") }),',
+    '        s\' = withLatch(s, { ...l, stream: l.stream.set(r, "done") }),', 'init'],
+  ['read-unwritten', 'the client reads a chunk latch never wrote',
+    '      if (l.got.get(r) < l.fwd.get(r))',
+    '      if (l.got.get(r) <= l.fwd.get(r))', 'init'],
   ['ask-after-revoke', 'the exchange skips its first revoke check',
     'if (revoked) s\' = withLatch(s, { ...l, exchange: "refused" })\n      else if (s.cached)',
     'if (false) s\' = withLatch(s, { ...l, exchange: "refused" })\n      else if (s.cached)', 'init'],
@@ -48,8 +54,14 @@ const MUTANTS = [
     'else { ...r, lastHb: max(r.lastHb, hb.t) }',
     'else { ...r, lastHb: s.now }', 'init'],
   ['heartbeat-position', 'a heartbeat naming an unapplied entry refreshes the window instead',
-    'relay: if (hb.n > r.known) { ...r, head: max(r.head, hb.n) }',
-    'relay: if (false) { ...r, head: max(r.head, hb.n) }', 'init'],
+    'else if (hb.n > r.known) { ...r, head: hb.n }',
+    'else if (false) { ...r, head: hb.n }', 'init'],
+  ['stale-heartbeat', 'a heartbeat older than the newest position named still refreshes the window',
+    'relay: if (hb.n < r.head) r',
+    'relay: if (false) r'],
+  ['warm-start', 'the relay host starts with a fresh heartbeat',
+    'relay: { up: true, known: 0, head: 0, lastHb: LONG_AGO, cut: false },',
+    'relay: { up: true, known: 0, head: 0, lastHb: 0, cut: false },'],
   ['welcome-position', 'the welcome on reconnecting does not name latch\'s log position',
     'relay: { ...s.relay, up: true, head: max(s.relay.head, s.rev) }',
     'relay: { ...s.relay, up: true }'],
@@ -64,6 +76,11 @@ const WINDOW_STEPS = '12'
 const ASSERTIONS = new Set(['QNT508', 'QNT511', 'QNT513'])
 
 const only = new Set(process.argv.slice(2))
+const unknown = [...only].filter((name) => !MUTANTS.some(([n]) => n === name))
+if (unknown.length) {
+  console.error(`::error::unknown P1 mutants: ${unknown.join(', ')}`)
+  process.exit(1)
+}
 const dir = mkdtempSync(join(tmpdir(), 'p1-mutants-'))
 const survived = []
 try {

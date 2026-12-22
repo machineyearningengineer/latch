@@ -32,7 +32,7 @@ jobs:
         # is unknown, so none of those counts as coverage.
         run: |
           eval "$(sh scripts/formal-tools.sh env)"
-          for o in streamCut refusedOpen racedExchange refusedFromCache lateRelayAdmit relayCut; do
+          for o in streamCut readAfterRevoke lateEndCut refusedOpen racedExchange refusedFromCache lateRelayAdmit relayCut; do
             if ! quint run spec/p1/p1.qnt --invariant SAFETY --observation "$o" --max-steps 30 --max-samples 100000 --n-threads 4 > /dev/null; then
               echo "::error::P1 observation $o was not reached under SAFETY"
               exit 1
@@ -42,7 +42,8 @@ jobs:
   # Every trace of up to 12 steps from init, with Apalache.
   bounded:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # About 35 minutes on a laptop.
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -67,7 +68,7 @@ jobs:
   # Each mutant drops one guard from p1.qnt; the checks above must catch all.
   mutants:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -101,4 +102,6 @@ jobs:
       - name: Replay 100 traces
         run: |
           eval "$(sh scripts/formal-tools.sh env)"
-          cargo test -p latch-connect --test p1 -- --ignored
+          set -o pipefail
+          QUINT_VERBOSE=1 cargo test -p latch-connect --test p1 -- --ignored --exact p1_random_traces --nocapture 2>&1 | tee "$RUNNER_TEMP/replay.log" | grep -E "Generating|Reproduce|test result|panicked" || true
+          node spec/p1/replay-check.mjs "$RUNNER_TEMP/replay.log" 100
