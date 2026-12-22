@@ -179,7 +179,9 @@ fn guards(level: Level, class: Class, facts: &Facts) -> [Option<BrowserVerdict>;
     let caps_apply = !(level == Level::Trusted && facts.caps_lifted);
     let money = class.moves_money() && facts.adapter && caps_apply;
     [
-        (class == Class::Input && facts.password_field && !facts.type_switch)
+        // Whatever the class: a fill classified as a login still types the
+        // password.
+        (facts.password_field && !facts.type_switch)
             .then_some(BrowserVerdict::Deny(DenyReason::Policy)),
         (money && facts.over_cap).then_some(BrowserVerdict::Deny(DenyReason::CapExceeded)),
         // v1 caps only in the cap's own currency.
@@ -355,16 +357,65 @@ mod tests {
 
     #[test]
     fn a_password_field_without_the_switch_is_denied_at_every_level() {
-        for (level, _, facts) in every_case().filter(|(_, c, _)| *c == Class::Input) {
+        for (level, class, facts) in every_case() {
             let facts = Facts {
                 password_field: true,
                 type_switch: false,
                 ..facts
             };
             assert_eq!(
-                decide(level, Class::Input, &facts).verdict,
-                BrowserVerdict::Deny(DenyReason::Policy)
+                decide(level, class, &facts).verdict,
+                BrowserVerdict::Deny(DenyReason::Policy),
+                "{level:?} {class:?} {facts:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_class_grant_never_changes_a_strict_answer() {
+        for (_, class, facts) in every_case().filter(|(l, _, _)| *l == Level::Strict) {
+            assert_eq!(
+                decide(
+                    Level::Strict,
+                    class,
+                    &Facts {
+                        standing_grant: true,
+                        ..facts
+                    }
+                ),
+                decide(
+                    Level::Strict,
+                    class,
+                    &Facts {
+                        standing_grant: false,
+                        ..facts
+                    }
+                ),
+                "{class:?} {facts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn spend_caps_hold_for_every_money_class_unless_a_relaxation_lifts_them() {
+        let money = [Class::Pay, Class::Send, Class::Delete];
+        for (level, class, facts) in every_case().filter(|(_, c, f)| {
+            money.contains(c) && f.adapter && !(f.password_field && !f.type_switch)
+        }) {
+            let lifted = effective_level(level, &facts) == Level::Trusted && facts.caps_lifted;
+            let verdict = decide(level, class, &facts).verdict;
+            let expected = if lifted {
+                None
+            } else if facts.over_cap {
+                Some(BrowserVerdict::Deny(DenyReason::CapExceeded))
+            } else if facts.cap_currency_differs {
+                Some(BrowserVerdict::Gate(GateKind::HumanStep))
+            } else {
+                None
+            };
+            if let Some(expected) = expected {
+                assert_eq!(verdict, expected, "{level:?} {class:?} {facts:?}");
+            }
         }
     }
 

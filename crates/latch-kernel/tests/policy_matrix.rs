@@ -124,18 +124,33 @@ fn precedence_matches_the_published_order() {
         .as_array()
         .expect("precedence_cases")
     {
-        let combined = case["rules"]
+        let rules: Vec<BrowserVerdict> = case["rules"]
             .as_array()
             .expect("rules")
             .iter()
             .map(|r| rule(r.as_str().expect("rule")))
-            .reduce(BrowserVerdict::stricter)
-            .expect("one rule");
-        assert_eq!(
-            combined,
-            rule(case["expect"].as_str().expect("expect")),
-            "{case}"
-        );
+            .collect();
+        let expect = rule(case["expect"].as_str().expect("expect"));
+        // In both orders, so "the last rule wins" cannot pass.
+        for combined in [
+            rules.iter().copied().reduce(BrowserVerdict::stricter),
+            rules.iter().rev().copied().reduce(BrowserVerdict::stricter),
+        ] {
+            assert_eq!(combined, Some(expect), "{case}");
+        }
+    }
+    // Every ordered pair follows the published order.
+    let order: Vec<BrowserVerdict> = matrix["precedence"]
+        .as_array()
+        .expect("precedence")
+        .iter()
+        .map(|r| rule(r.as_str().expect("rule")))
+        .collect();
+    for (i, a) in order.iter().enumerate() {
+        for (j, b) in order.iter().enumerate() {
+            let stronger = if i <= j { *a } else { *b };
+            assert_eq!(a.stricter(*b), stronger, "{a:?} vs {b:?}");
+        }
     }
     let never: Vec<Class> = matrix["never_standing"]
         .as_array()
