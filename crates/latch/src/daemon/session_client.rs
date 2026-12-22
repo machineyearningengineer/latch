@@ -25,9 +25,10 @@ use super::ipc::{
     send_data,
 };
 use super::session::{
-    HEARTBEAT, SessionCancel, SessionProgress, SessionProof, SessionReply, SessionReturning,
-    Working,
+    HEARTBEAT, SessionCancel, SessionEvent, SessionProgress, SessionProof, SessionReply,
+    SessionReturning, Working,
 };
+use crate::pipe::mcp::events::{EventNote, Refused};
 use crate::pipe::mcp::progress::{self, Reporter};
 use crate::pipe::mcp::session::{SessionKey, encode_presenter};
 use crate::pipe::mcp::stdio::io::{Unsent, start_write};
@@ -42,6 +43,7 @@ const SILENCE: std::time::Duration = HEARTBEAT.saturating_mul(6);
 enum Incoming {
     Reply(SessionReply),
     Progress(SessionProgress),
+    Event(SessionEvent),
     Working(#[allow(dead_code)] Working),
 }
 
@@ -55,6 +57,8 @@ type Pending = Arc<Mutex<Option<HashMap<u64, Waiter>>>>;
 struct Waiter {
     reply: oneshot::Sender<DataResponse>,
     progress: Option<Arc<Reporter>>,
+    /// Where a stream's events go.
+    events: Option<mpsc::Sender<EventNote>>,
 }
 
 /// A line for the connection's writer, and who waits to learn it was written.
@@ -74,6 +78,8 @@ struct Conn {
     progress: bool,
     /// The daemon keeps what the session uses upstream while it reconnects.
     returns: bool,
+    /// The daemon answers `*_events` requests.
+    events: bool,
 }
 
 /// Tells the daemon to stop a request this session no longer waits for, unless its reply came.
@@ -244,6 +250,34 @@ impl DaemonSession {
 
     /// Sends `req` on the session and waits for its reply.
     pub async fn request(&self, req: DataRequest) -> Result<DataResponse, IpcError> {
+        self.exchange(req, None).await
+    }
+
+    /// Opens an event stream (`StreamEvents`) and waits for the reply that ends it; its events
+    /// go to `events` meanwhile. One whose events are not taken in time is ended as lost.
+    pub async fn stream(
+        &self,
+        req: DataRequest,
+        events: mpsc::Sender<EventNote>,
+    ) -> Result<DataResponse, IpcError> {
+        self.exchange(req, Some(events)).await
+    }
+
+    async fn exchange(
+        &self,
+        req: DataRequest,
+        events: Option<mpsc::Sender<EventNote>>,
+    ) -> Result<DataResponse, IpcError> {
+        let about_events = matches!(
+            req,
+            DataRequest::ListEvents { .. }
+                | DataRequest::PollEvents { .. }
+                | DataRequest::StreamEvents { .. }
+        );
+        // An older daemon would close the session on a request it does not know.
+        let too_old = || DataResponse::EventsRefused {
+            error: Refused::no_events(),
+        };
         let mut returning = Returning::new();
         // A connection found ended before the request was written is replaced once.
         let mut replaced = 0;
@@ -262,6 +296,9 @@ impl DaemonSession {
                 }
                 Err(e) => return Err(e),
             };
+            if about_events && !live.as_ref().is_some_and(|conn| conn.events) {
+                return Ok(too_old());
+            }
             let Some(conn) = live else {
                 return send_data(&self.sock, &req).await;
             };
@@ -273,6 +310,7 @@ impl DaemonSession {
             let waiter = Waiter {
                 reply: tx,
                 progress,
+                events: events.clone(),
             };
             match lock(&conn.pending).as_mut() {
                 Some(map) => map.insert(id, waiter),
@@ -331,7 +369,8 @@ impl DaemonSession {
                     Err(_) => {}
                 }
             };
-            cancel.armed = false;
+            // A stream dropped here for falling behind still runs in the daemon.
+            cancel.armed = events.is_some() && answered.is_err();
             // The daemon did not run it, so the next one can.
             if answered.as_ref().is_ok_and(is_restarting) {
                 self.leave(&conn).await;
@@ -421,6 +460,7 @@ impl DaemonSession {
             cancels: true,
             progress: true,
             returns: true,
+            events: true,
         };
         write_line(&mut write, &open).await?;
         let nonce = match read_reply(&mut read).await? {
@@ -442,29 +482,32 @@ impl DaemonSession {
         };
         let signature = self.key.prove(&nonce, token.as_deref());
         write_line(&mut write, &SessionProof { signature }).await?;
-        let (lease, heartbeats, cancels, progress, returns) = match read_reply(&mut read).await? {
-            DataResponse::SessionOpened {
-                lease,
-                lease_id,
-                expires_at_ms,
-                heartbeats,
-                cancels,
-                progress,
-                returns,
-            } => (
-                HeldLease {
-                    token: lease,
+        let (lease, heartbeats, cancels, progress, returns, events) =
+            match read_reply(&mut read).await? {
+                DataResponse::SessionOpened {
+                    lease,
                     lease_id,
                     expires_at_ms,
-                },
-                heartbeats,
-                cancels,
-                progress,
-                returns,
-            ),
-            DataResponse::Error { message, .. } => return Err(refused(&message)),
-            _ => return Err(refused("unexpected daemon response")),
-        };
+                    heartbeats,
+                    cancels,
+                    progress,
+                    returns,
+                    events,
+                } => (
+                    HeldLease {
+                        token: lease,
+                        lease_id,
+                        expires_at_ms,
+                    },
+                    heartbeats,
+                    cancels,
+                    progress,
+                    returns,
+                    events,
+                ),
+                DataResponse::Error { message, .. } => return Err(refused(&message)),
+                _ => return Err(refused("unexpected daemon response")),
+            };
         *self
             .lease
             .lock()
@@ -482,6 +525,7 @@ impl DaemonSession {
             cancels,
             progress,
             returns,
+            events,
         }))
     }
 }
@@ -510,6 +554,18 @@ async fn read_replies(
                     .and_then(|w| w.progress.clone());
                 if let Some(to) = to {
                     to.relay(&report.params);
+                }
+                continue;
+            }
+            Ok(Incoming::Event(SessionEvent { event, note })) => {
+                *lock(&heard) = std::time::Instant::now();
+                let mut pending = lock(&pending);
+                if let Some(map) = pending.as_mut()
+                    && let Some(to) = map.get(&event).and_then(|w| w.events.as_ref())
+                    && to.try_send(note).is_err()
+                {
+                    // Behind: this connection carries calls too, so it never waits.
+                    map.remove(&event);
                 }
                 continue;
             }
@@ -718,6 +774,7 @@ mod tests {
             cancels: true,
             progress: false,
             returns: false,
+            events: false,
         };
         write_line(&mut write, &opened).await.unwrap();
         let request = lines.next_line().await.unwrap().unwrap();

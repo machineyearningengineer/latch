@@ -54,7 +54,7 @@ impl HubState {
         method: HttpMethod,
         raw_path: &str,
         raw_query: Option<&str>,
-        caller: &http::HeaderMap,
+        caller: &latch_kernel::AllowedHeaders,
         body: &[u8],
     ) -> Result<Option<SignedRequest>, (StatusCode, String)> {
         let Some(cfg) = route.oidc_exchange.as_ref() else {
@@ -66,10 +66,18 @@ impl HubState {
         let Some(unsigned) = oidc.prepare_aws(&base, method, raw_path, raw_query, caller)? else {
             return Ok(None);
         };
+        // Refused because the lease was revoked meanwhile: answered as every
+        // other revoked request is, not as an upstream failure (#74).
         let credentials = self
             .oidc_credentials(oidc, account, lease)
             .await
-            .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+            .map_err(|e| {
+                if self.oidc_lease_revoked(lease) {
+                    (StatusCode::FORBIDDEN, "lease revoked".to_owned())
+                } else {
+                    (StatusCode::BAD_GATEWAY, e)
+                }
+            })?;
         sign_aws(unsigned, &credentials, body).map(Some)
     }
 
@@ -92,15 +100,18 @@ impl HubState {
                 oidc.key
             ));
         }
-        let revoked = || {
-            lease
-                .lineage
-                .iter()
-                .chain([&lease.lease_id])
-                .any(|id| self.is_lease_revoked(lease.root_id, *id))
-        };
+        let revoked = || self.oidc_lease_revoked(lease);
         oidc.credentials(&self.oidc, &self.master_key, lease, &revoked)
             .await
+    }
+
+    /// Whether `lease` or any lease above it is revoked.
+    fn oidc_lease_revoked(&self, lease: &LeaseContext) -> bool {
+        lease
+            .lineage
+            .iter()
+            .chain([&lease.lease_id])
+            .any(|id| self.is_lease_revoked(lease.root_id, *id))
     }
 }
 

@@ -31,6 +31,7 @@ curve25519-dalek.workspace = true
 ed25519-dalek.workspace = true
 futures-util = "0.3"
 getrandom.workspace = true
+hkdf = "0.12"
 hmac.workspace = true
 http.workspace = true
 http-body-util.workspace = true
@@ -39,12 +40,14 @@ hyper-util.workspace = true
 latch-disclaim = { version = "0.2.1", path = "../latch-disclaim" }
 latch-kernel = { version = "0.2.1", path = "../latch-kernel" }
 mlua.workspace = true
+p256 = { version = "0.14", default-features = false, features = ["arithmetic"] }
 passkey-auth = "0.3.2"
 rcgen.workspace = true
 reqwest.workspace = true
 rlimit.workspace = true
 rustix.workspace = true
 rusqlite.workspace = true
+scrypt = { version = "0.11", default-features = false }
 rustls.workspace = true
 serde.workspace = true
 # Progress steps to the next representable number: it must survive the daemon's JSON.

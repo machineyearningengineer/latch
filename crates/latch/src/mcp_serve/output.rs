@@ -4,7 +4,7 @@ use super::*;
 /// What writes to the client: the queues for replies and progress, their writer, and the search
 /// for routes still starting.
 pub(super) struct Output {
-    pub(super) replies: mpsc::Sender<(Value, Option<Ticket>)>,
+    pub(super) replies: mpsc::Sender<Out>,
     pub(super) notes: mpsc::Sender<admission::Note>,
     pub(super) writer: tokio::task::JoinHandle<()>,
     late: tokio::task::JoinHandle<()>,

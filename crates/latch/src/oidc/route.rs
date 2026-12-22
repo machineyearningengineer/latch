@@ -138,7 +138,7 @@ impl OidcRoute<'_> {
         method: HttpMethod,
         raw_path: &str,
         raw_query: Option<&str>,
-        caller: &http::HeaderMap,
+        caller: &latch_kernel::AllowedHeaders,
     ) -> Result<Option<UnsignedRequest<'s>>, (StatusCode, String)> {
         if !self.is_aws() {
             return Ok(None);
@@ -154,7 +154,7 @@ impl OidcRoute<'_> {
             method,
             raw_path,
             raw_query,
-            caller.iter().map(|(k, v)| (k.as_str(), v.as_bytes())),
+            caller.iter(),
         )
         .map(Some)
         .map_err(|e| (StatusCode::FORBIDDEN, e))

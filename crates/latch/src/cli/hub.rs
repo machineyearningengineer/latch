@@ -57,6 +57,7 @@ pub async fn cmd_hub(args: &[String]) -> ExitCode {
         "stop" => cmd_hub_ctl_simple(rest, HubCtlRequest::Shutdown).await,
         "revoke" => cmd_hub_revoke(rest).await,
         "gate" => cmd_hub_gate(rest).await,
+        "inbox" => super::hub_ops::cmd_hub_inbox(rest).await,
         "backup" => cmd_hub_backup(rest),
         "restore" => cmd_hub_restore(rest),
         "-h" | "--help" | "help" => {
