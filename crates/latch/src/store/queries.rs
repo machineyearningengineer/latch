@@ -143,27 +143,45 @@ pub const DECIDE_GATE: &str = "UPDATE gates SET status = ?2, decided_by = ?3, de
 pub const CONSUME_APPROVED_GATE: &str = "UPDATE gates SET status = 3, consumed_at_ms = ?3 \
      WHERE lease_id = ?1 AND request_digest = ?2 AND status = 1 AND expires_at_ms > ?3";
 
-/// Gates of one MCP lease that an operator can still approve or that await consumption.
-pub const COUNT_LIVE_LEASE_GATES: &str =
-    "SELECT COUNT(*) FROM gates WHERE lease_id = ?1 AND status IN (0, 1) AND expires_at_ms > ?2";
+/// Gates of a lease still waiting for the operator.
+pub const COUNT_PENDING_LEASE_GATES: &str =
+    "SELECT COUNT(*) FROM gates WHERE lease_id = ?1 AND status = 0 AND expires_at_ms > ?2";
 
 pub const EXPIRE_LEASE_GATES: &str =
     "UPDATE gates SET expires_at_ms = ?2 WHERE lease_id = ?1 AND status = 0 AND expires_at_ms > ?2";
 
 // --- Durable MCP Tasks (`mcp_tasks`, see `schema::TASKS_DDL`) ---
-pub const INSERT_TASK: &str = "INSERT INTO mcp_tasks (id, route, tool, arguments, acp_session, lease_expires_at_ms, status, outcome, created_at_ms, updated_at_ms, agent_pid) \
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'working', ?9, ?7, ?7, ?8)";
+// A task this daemon creates is stored as `open` and reported as `working`. A daemon that does
+// not claim before it dispatches stores and matches only `working`, so it never sees an `open`
+// task, and a `working` row here is one such a daemon may have run.
+pub const INSERT_TASK: &str = "INSERT INTO mcp_tasks (id, route, tool, arguments, acp_session, lease_expires_at_ms, status, outcome, created_at_ms, updated_at_ms, agent_pid, selection) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', NULL, ?7, ?7, ?8, ?9)";
 
-pub const SELECT_TASK: &str = "SELECT id, route, tool, arguments, acp_session, lease_expires_at_ms, status, outcome, created_at_ms, updated_at_ms, agent_pid \
+pub const SELECT_TASK: &str = "SELECT id, route, tool, arguments, acp_session, lease_expires_at_ms, status, outcome, created_at_ms, updated_at_ms, agent_pid, selection \
      FROM mcp_tasks WHERE id = ?1";
 
-pub const LIST_WORKING_TASKS: &str = "SELECT id, route, tool, arguments, acp_session, lease_expires_at_ms, status, outcome, created_at_ms, updated_at_ms, agent_pid \
-     FROM mcp_tasks WHERE status = 'working'";
+pub const LIST_WORKING_TASKS: &str = "SELECT id, route, tool, arguments, acp_session, lease_expires_at_ms, status, outcome, created_at_ms, updated_at_ms, agent_pid, selection \
+     FROM mcp_tasks WHERE status IN ('open', 'working')";
 
 /// Settles a working task once; a cancelled or settled task keeps its outcome.
-pub const FINISH_TASK: &str = "UPDATE mcp_tasks SET status = ?2, outcome = ?3, updated_at_ms = ?4 WHERE id = ?1 AND status = 'working'";
+pub const FINISH_TASK: &str = "UPDATE mcp_tasks SET status = ?2, outcome = ?3, updated_at_ms = ?4 WHERE id = ?1 AND status IN ('open', 'working')";
 
-pub const DELETE_TASKS_BEFORE: &str = "DELETE FROM mcp_tasks WHERE created_at_ms < ?1";
+/// Retention: settled tasks only. An unsettled one may still owe its unknown outcome's audit.
+pub const DELETE_TASKS_BEFORE: &str =
+    "DELETE FROM mcp_tasks WHERE created_at_ms < ?1 AND status NOT IN ('open', 'working')";
+
+/// Claims a working task for its one dispatch. The stored outcome is what the task reports if the
+/// daemon stops before the reply; a claimed task never dispatches again.
+pub const CLAIM_TASK: &str =
+    "UPDATE mcp_tasks SET outcome = ?2 WHERE id = ?1 AND status = 'open' AND outcome IS NULL";
+
+/// Whether a call under this lease has an audit event with this decision: a recovered task's
+/// dispatch was audited before the daemon stopped.
+pub const HAS_LEASE_EVENT: &str =
+    "SELECT 1 FROM events WHERE lease_id = ?1 AND decision = ?2 LIMIT 1";
+
+/// Cancels a working task that has not been dispatched.
+pub const CANCEL_TASK: &str = "UPDATE mcp_tasks SET status = 'cancelled', updated_at_ms = ?2 WHERE id = ?1 AND status = 'open' AND outcome IS NULL";
 
 // --- Repo Trust, Sessions, Hubs & Pending OAuth ---
 pub const SELECT_REPO_TRUST: &str =
@@ -582,11 +600,6 @@ pub const REGISTERED_QUERIES: &[RegisteredQuery] = &[
         explainable: false,
     },
     RegisteredQuery {
-        name: "COUNT_LIVE_LEASE_GATES",
-        sql: COUNT_LIVE_LEASE_GATES,
-        explainable: true,
-    },
-    RegisteredQuery {
         name: "EXPIRE_LEASE_GATES",
         sql: EXPIRE_LEASE_GATES,
         explainable: true,
@@ -614,6 +627,26 @@ pub const REGISTERED_QUERIES: &[RegisteredQuery] = &[
     RegisteredQuery {
         name: "DELETE_TASKS_BEFORE",
         sql: DELETE_TASKS_BEFORE,
+        explainable: true,
+    },
+    RegisteredQuery {
+        name: "CLAIM_TASK",
+        sql: CLAIM_TASK,
+        explainable: true,
+    },
+    RegisteredQuery {
+        name: "COUNT_PENDING_LEASE_GATES",
+        sql: COUNT_PENDING_LEASE_GATES,
+        explainable: true,
+    },
+    RegisteredQuery {
+        name: "HAS_LEASE_EVENT",
+        sql: HAS_LEASE_EVENT,
+        explainable: true,
+    },
+    RegisteredQuery {
+        name: "CANCEL_TASK",
+        sql: CANCEL_TASK,
         explainable: true,
     },
 ];

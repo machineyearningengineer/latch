@@ -69,6 +69,9 @@ pub enum McpError {
     Protocol(String),
     #[error("upstream error: {0}")]
     Upstream(String),
+    /// A `tools/call` reached the upstream and its reply was lost. It is never sent again.
+    #[error("outcome unknown: {0}")]
+    OutcomeUnknown(String),
 }
 
 /// Summary row for a configured route (`latch mcp list` / `latch top`).
@@ -111,6 +114,45 @@ pub struct McpRouter {
     gates: GateBroker,
     catalog: tokio::sync::Mutex<HashMap<String, CatalogSlot>>,
     ungated_calls: ungated::UngatedCalls,
+}
+
+/// The `error` of a JSON-RPC response.
+pub(crate) enum ReplyError<'a> {
+    /// No error, or `"error": null`: the reply stands on its result.
+    None,
+    /// A JSON-RPC error: an integer `code` and a string `message`.
+    Error(&'a str),
+    /// Something else, which answers nothing.
+    Malformed,
+}
+
+pub(crate) fn reply_error(msg: &Value) -> ReplyError<'_> {
+    match msg.get("error") {
+        None | Some(Value::Null) => ReplyError::None,
+        Some(err) => match (
+            err.get("code").and_then(Value::as_i64),
+            err.get("message").and_then(Value::as_str),
+        ) {
+            (Some(_), Some(message)) => ReplyError::Error(message),
+            _ => ReplyError::Malformed,
+        },
+    }
+}
+
+/// Marks a `tools/call` as leaving for its upstream: a transport calls it after any wait for its
+/// connection, process or session, right before the request is written. From here a script
+/// withdrawing the call must assume it ran. A script that has stopped, whose batch failed or
+/// whose earlier call has an unknown outcome sends nothing more.
+pub(crate) fn mark_dispatch() -> Result<(), McpError> {
+    eval::note_dispatch().map_err(|reason| McpError::Upstream(format!("not sent: {reason}")))?;
+    let _ = SENT.try_with(|sent| sent.store(true, std::sync::atomic::Ordering::SeqCst));
+    Ok(())
+}
+
+tokio::task_local! {
+    /// Set once the call the router is running has been written to its upstream, so a call
+    /// dropped before its reply is audited as an unknown outcome.
+    static SENT: std::sync::Arc<std::sync::atomic::AtomicBool>;
 }
 
 impl McpRouter {
@@ -394,7 +436,8 @@ impl McpRouter {
         let RequestTarget::McpTool { route, tool, .. } = &hop.frame().target else {
             return Err(McpError::Protocol("expected MCP tool target".to_owned()));
         };
-
+        // Each transport marks the call dispatched right before writing it, after any wait for
+        // its process or session (`mark_dispatch`).
         match route_cfg.kind.as_str() {
             "stdio" => {
                 self.stdio_pool
@@ -497,25 +540,39 @@ impl McpRouter {
         status: i64,
         start: Instant,
     ) {
-        let latency_us = i64::try_from(start.elapsed().as_micros()).unwrap_or(i64::MAX);
         if let Ok(store) = Store::open(&self.paths.db_file) {
-            let _ = store.record_event(&NewEvent {
-                lease_id,
-                principal_id: self.owner_id,
-                on_behalf_of_id: None,
-                route,
-                model: None,
-                decision,
-                status,
-                latency_us,
-                input_tokens: 0,
-                output_tokens: 0,
-                cache_read_tokens: 0,
-                cache_write_tokens: 0,
-                cost_micros: 0,
-                pricing_ver: None,
-            });
+            let _ = self.audit_event(&store, lease_id, route, decision, status, start);
         }
+    }
+
+    /// Records one audit event; an error says it was not recorded.
+    fn audit_event(
+        &self,
+        store: &Store,
+        lease_id: [u8; 16],
+        route: &str,
+        decision: i64,
+        status: i64,
+        start: Instant,
+    ) -> Result<(), crate::store::StoreError> {
+        let latency_us = i64::try_from(start.elapsed().as_micros()).unwrap_or(i64::MAX);
+        store.record_event(&NewEvent {
+            lease_id,
+            principal_id: self.owner_id,
+            on_behalf_of_id: None,
+            route,
+            model: None,
+            decision,
+            status,
+            latency_us,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cost_micros: 0,
+            pricing_ver: None,
+        })?;
+        Ok(())
     }
 }
 

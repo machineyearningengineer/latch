@@ -1,0 +1,157 @@
+//! A daemon that loses a call after reading it: serve, compact eval and the CLI report `unknown`
+//! and never send it again.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use serde_json::{Value, json};
+
+/// A daemon that answers `ping`, then reads each other request and closes without a reply.
+mod lost_daemon {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::path::PathBuf;
+    use std::process::{Command, Output, Stdio};
+    use std::sync::{Arc, Mutex};
+
+    use latch_kernel::brand;
+    use serde_json::{Value, json};
+
+    pub struct Daemon {
+        pub dir: PathBuf,
+        state: PathBuf,
+        /// The `op` of each request that was not a ping.
+        pub ops: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Daemon {
+        pub fn start() -> Self {
+            // Unix socket paths are short on macOS, so this lives under /tmp.
+            let short = &uuid::Uuid::now_v7().simple().to_string()[20..];
+            let dir = PathBuf::from(format!("/tmp/lr-{short}"));
+            let state = dir.join("s");
+            std::fs::create_dir_all(&state).unwrap();
+            let listener = UnixListener::bind(state.join(brand::DATA_SOCKET)).unwrap();
+            let ops = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::clone(&ops);
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { return };
+                    let mut line = String::new();
+                    if BufReader::new(&stream).read_line(&mut line).is_err() {
+                        continue;
+                    }
+                    let req: Value = serde_json::from_str(&line).unwrap_or_default();
+                    let op = req["op"].as_str().unwrap_or_default().to_owned();
+                    if op == "ping" {
+                        let pong = json!({"status": "pong", "pid": 1}).to_string() + "\n";
+                        let _ = stream.write_all(pong.as_bytes());
+                    } else if op == "search_tools" {
+                        // Discovery answers, so serve lists the tool it then calls.
+                        let tools = json!({"status": "tools", "tools": [{
+                            "route": "demo", "tool": "send", "wire_name": "demo__send",
+                            "description": null, "input_schema": {"type": "object"}
+                        }]});
+                        let _ = stream.write_all((tools.to_string() + "\n").as_bytes());
+                    } else {
+                        seen.lock().unwrap().push(op);
+                    }
+                }
+            });
+            Self { dir, state, ops }
+        }
+
+        pub fn cmd(&self) -> Command {
+            let upper = brand::APP_NAME.to_ascii_uppercase();
+            let mut c = Command::new(env!("CARGO_BIN_EXE_latch"));
+            c.env(format!("{upper}_HOME"), &self.state)
+                .env(format!("{upper}_MASTER_KEY_FILE"), self.dir.join("k"))
+                .env_remove(brand::LEASE_ENV)
+                .env_remove("ACP_SESSION_TAG")
+                .current_dir(&self.dir);
+            c
+        }
+
+        /// Runs `mcp serve`, sends `initialize` and one `tools/call`, and returns the call's reply.
+        pub fn serve(&self, extra: &[&str], call: Value) -> Value {
+            let mut child = self
+                .cmd()
+                .args(["mcp", "serve"])
+                .args(extra)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2025-06-18", "capabilities": {},
+                "clientInfo": {"name": "t", "version": "1"}
+            }});
+            let call = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": call});
+            writeln!(stdin, "{init}\n{call}").unwrap();
+            drop(stdin);
+            let out = child.wait_with_output().unwrap();
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .find(|m| m["id"] == 2)
+                .expect("a reply to the call")
+        }
+
+        pub fn run(&self, args: &[&str]) -> Output {
+            self.cmd().args(args).output().unwrap()
+        }
+
+        pub fn ops(&self) -> Vec<String> {
+            self.ops.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+fn assert_unknown_reply(reply: &Value) {
+    let result = &reply["result"];
+    assert_eq!(result["isError"], true, "{reply}");
+    assert_eq!(result["structuredContent"]["outcome"], "unknown", "{reply}");
+}
+
+#[test]
+fn serve_reports_unknown_when_the_daemon_loses_a_call() {
+    let daemon = lost_daemon::Daemon::start();
+    let reply = daemon.serve(&[], json!({"name": "demo__send", "arguments": {}}));
+    assert_unknown_reply(&reply);
+    assert_eq!(daemon.ops(), ["call_tool"], "sent once, never resent");
+}
+
+#[test]
+fn compact_eval_reports_unknown_when_the_daemon_loses_it() {
+    let daemon = lost_daemon::Daemon::start();
+    let script = "return latch.call('demo__send', {})";
+    let reply = daemon.serve(
+        &["--compact"],
+        json!({"name": "eval", "arguments": {"script": script}}),
+    );
+    assert_unknown_reply(&reply);
+    assert_eq!(daemon.ops(), ["eval_luau"], "sent once, never resent");
+}
+
+#[test]
+fn cli_call_reports_unknown_when_the_daemon_loses_it() {
+    let daemon = lost_daemon::Daemon::start();
+    let out = daemon.run(&["mcp", "call", "demo.send", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "an unknown outcome is an error result"
+    );
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        result["structuredContent"]["outcome"], "unknown",
+        "{result}"
+    );
+    assert_eq!(daemon.ops(), ["call_tool"], "sent once, never resent");
+}

@@ -34,6 +34,17 @@ pub enum IpcError {
     Json(#[from] serde_json::Error),
     #[error("IPC request timed out")]
     Timeout,
+    /// The request was written and the daemon gave no reply: it may have acted on it.
+    #[error("daemon reply lost: {0}")]
+    ReplyLost(String),
+}
+
+impl IpcError {
+    /// Whether the daemon received the request and may have acted on it.
+    #[must_use]
+    pub fn after_send(&self) -> bool {
+        matches!(self, Self::Timeout | Self::ReplyLost(_))
+    }
 }
 
 /// Control-plane requests accepted exclusively on `~/.latch/ctl.sock`.
@@ -105,6 +116,7 @@ pub(super) fn map_mcp_err(err: McpError) -> DataResponse {
         McpError::UnknownRoute(_) => "unknown_route",
         McpError::UnknownTask(_) => "unknown_task",
         McpError::Authorize(_) => "denied",
+        McpError::OutcomeUnknown(_) => OUTCOME_UNKNOWN_CODE,
         _ => "error",
     };
     DataResponse::Error {
@@ -256,6 +268,9 @@ pub enum DataResponse {
     },
 }
 
+/// `DataResponse::Error` code for a call that may have run with its reply lost.
+pub const OUTCOME_UNKNOWN_CODE: &str = "outcome_unknown";
+
 /// Sends a control-plane request to `ctl_sock`, hard-refusing if `LATCH_LEASE` is set.
 pub async fn send_ctl(ctl_sock: &Path, req: &CtlRequest) -> Result<CtlResponse, IpcError> {
     ensure_not_inside_lease().map_err(|e| IpcError::LeaseRefused(e.to_string()))?;
@@ -264,7 +279,14 @@ pub async fn send_ctl(ctl_sock: &Path, req: &CtlRequest) -> Result<CtlResponse, 
 
 /// Sends a data-plane request to `data_sock`.
 pub async fn send_data(data_sock: &Path, req: &DataRequest) -> Result<DataResponse, IpcError> {
-    send_json_line(data_sock, req).await
+    match send_json_line(data_sock, req).await? {
+        // An older daemon passed any upstream result through: one with no list of content
+        // blocks says nothing about the call, which may still have run.
+        DataResponse::CallResult { result } if !McpCallResult::is_content(&result.content) => Err(
+            IpcError::ReplyLost("the daemon relayed an unusable call result".to_owned()),
+        ),
+        reply => Ok(reply),
+    }
 }
 
 /// Returns `(pid, version, ipc_protocol)` if a live daemon responds on `data_sock`.
@@ -301,9 +323,107 @@ async fn send_json_line<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
     let mut resp_line = String::new();
     let n = tokio::time::timeout(IPC_TIMEOUT, reader.read_line(&mut resp_line))
         .await
-        .map_err(|_| IpcError::Timeout)??;
+        .map_err(|_| IpcError::Timeout)?
+        .map_err(|e| IpcError::ReplyLost(e.to_string()))?;
     if n == 0 {
-        return Err(IpcError::DaemonUnavailable);
+        return Err(IpcError::ReplyLost(
+            "daemon closed the connection".to_owned(),
+        ));
     }
-    Ok(serde_json::from_str(resp_line.trim())?)
+    // A cut-short or unreadable reply came after the request was sent.
+    serde_json::from_str(resp_line.trim())
+        .map_err(|e| IpcError::ReplyLost(format!("unreadable daemon reply: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use tokio::net::UnixListener;
+
+    /// A daemon that reads the call and closes without a reply leaves its outcome unknown.
+    #[tokio::test]
+    async fn reply_lost_after_send_is_distinct_from_no_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("data.sock");
+        assert!(matches!(
+            send_data(&sock, &DataRequest::Ping).await,
+            Err(IpcError::DaemonUnavailable)
+        ));
+
+        let listener = UnixListener::bind(&sock).unwrap();
+        let daemon = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(stream).read_line(&mut line).await.unwrap();
+            line
+        });
+        let err = send_data(&sock, &DataRequest::Ping).await.unwrap_err();
+        assert!(matches!(err, IpcError::ReplyLost(_)), "{err}");
+        assert!(err.after_send());
+        assert!(daemon.await.unwrap().contains("\"ping\""));
+        assert!(!IpcError::DaemonUnavailable.after_send());
+    }
+
+    /// A reply cut off mid-line is lost too, not a plain decode error.
+    #[tokio::test]
+    async fn truncated_reply_is_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("data.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            reader
+                .get_mut()
+                .write_all(br#"{"status":"call_result","result":{"con"#)
+                .await
+                .unwrap();
+        });
+        let call = DataRequest::CallTool {
+            route: "demo".into(),
+            tool: "write".into(),
+            arguments: serde_json::json!({}),
+            acp_session: None,
+            selection: None,
+        };
+        let err = send_data(&sock, &call).await.unwrap_err();
+        assert!(matches!(err, IpcError::ReplyLost(_)), "{err}");
+        assert!(err.after_send());
+    }
+
+    /// An older daemon's result with no `content` list is no answer, whatever its `isError`.
+    #[tokio::test]
+    async fn an_unusable_relayed_result_is_lost() {
+        for result in [
+            r#"{}"#,
+            r#"{"content":null}"#,
+            r#"{"content":{},"isError":false}"#,
+            r#"{"content":[null]}"#,
+            r#"{"content":[{"text":"no type"}]}"#,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("data.sock");
+            let listener = UnixListener::bind(&sock).unwrap();
+            let reply = format!("{{\"status\":\"call_result\",\"result\":{result}}}\n");
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                reader.get_mut().write_all(reply.as_bytes()).await.unwrap();
+            });
+            let call = DataRequest::CallTool {
+                route: "demo".into(),
+                tool: "write".into(),
+                arguments: serde_json::json!({}),
+                acp_session: None,
+                selection: None,
+            };
+            let err = send_data(&sock, &call).await.unwrap_err();
+            assert!(matches!(err, IpcError::ReplyLost(_)), "{result}: {err}");
+        }
+    }
 }

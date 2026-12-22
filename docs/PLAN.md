@@ -50,11 +50,12 @@ browser, which reaches the many sites that have no API.
   both for cloud providers.
 - `latch mcp serve` filters and gates MCP servers at tool-name granularity.
   **It is not yet safe in front of Browser Relay**: the default stdio mode
-  starts a process per call, which loses Relay's session; keep-alive mode
-  shares one process per route and retries once after any process error,
-  including the 60-second timeout (`pipe/mcp/stdio.rs:338-392`). Relay allows
-  120-second handoffs, so a retried `run_workflow` (then `browser_run`) could repeat a purchase. L3
-  fixes this.
+  starts a process per call, which loses Relay's session, and keep-alive mode
+  shares one process per route. A `tools/call` is no longer resent once
+  written: a lost reply, including the 60-second timeout, returns an
+  `unknown` result (`pipe/mcp/stdio.rs`, `pipe/mcp/http.rs`). Relay allows
+  120-second handoffs, so that timeout still cuts long ones short. L3 fixes
+  the rest.
 - It forwards only tool name and arguments, so callers' correlation metadata
   (Job Harness ACP tags) is dropped.
 - It has no stable agent identity: each ordinary call mints a fresh one-route
@@ -64,8 +65,8 @@ browser, which reaches the many sites that have no API.
 - The README comparison with Cloudflare `federated_credentials` is in #36.
 - Daemon IPC opens one connection per request with a fixed total deadline
   (`daemon/ipc.rs:16-18, 263-283`); the HTTP MCP pipe keeps sessions under a
-  default client key and has retry paths (`pipe/mcp/http.rs:149-251`). L3
-  covers both.
+  default client key. Its remaining retries (a 401 refresh, an expired
+  session) happen before the upstream acts. L3 covers both.
 
 ## Workstreams
 
