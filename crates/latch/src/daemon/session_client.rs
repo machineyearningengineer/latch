@@ -35,7 +35,7 @@ use crate::pipe::mcp::stdio::io::{Unsent, start_write};
 
 /// How long a request waits hearing nothing from the daemon, not even that it is still
 /// working, before its reply counts as lost.
-const SILENCE: std::time::Duration = HEARTBEAT.saturating_mul(6);
+pub(super) const SILENCE: std::time::Duration = HEARTBEAT.saturating_mul(6);
 
 /// A line the daemon writes on a session.
 #[derive(serde::Deserialize)]

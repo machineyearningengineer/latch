@@ -98,6 +98,30 @@ pub struct Working {
     pub working: usize,
 }
 
+/// Answers a request on a connection of its own with `work`, telling its client every
+/// [`HEARTBEAT`] that the daemon is still working on it. Returns the connection for the reply,
+/// after the last whole beat.
+pub(super) async fn beating<T>(
+    mut stream: UnixStream,
+    work: impl Future<Output = T>,
+) -> (T, Option<UnixStream>) {
+    let (working, mut done) = tokio::sync::oneshot::channel::<()>();
+    let beats = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut done => return stream,
+                () = tokio::time::sleep(HEARTBEAT) => {}
+            }
+            // The client may be gone: what it asked for still runs to its end.
+            let _ = write_line(&mut stream, &Working { working: 1 }).await;
+        }
+    });
+    let answer = work.await;
+    drop(working);
+    (answer, beats.await.ok())
+}
+
 /// A line the daemon writes on a session.
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
@@ -187,7 +211,7 @@ fn refused(message: &str) -> DataResponse {
 }
 
 async fn write_line<T: Serialize>(
-    w: &mut tokio::net::unix::OwnedWriteHalf,
+    w: &mut (impl AsyncWriteExt + Unpin),
     msg: &T,
 ) -> std::io::Result<()> {
     let mut out = serde_json::to_string(msg).map_err(std::io::Error::other)?;
