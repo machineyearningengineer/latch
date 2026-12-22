@@ -122,7 +122,7 @@ CI (`.github/workflows/p1.yml`) runs all of them on every pull request.
   steps with `quint run --mbt` and replays each against a fresh laptop
   proxy, comparing `s.latch` after every step: 100 from a pinned seed and
   100 random ones. `replay-check.mjs` fails CI unless each replay test ran
-  and passed and replayed exactly 100 traces, and, for the pinned seed,
+  and passed and replayed exactly 100 traces, each starting at `init`, and, for the pinned seed,
   some trace reached each race, on the stream it names: an exchange
   answered after the revoke; a chunk sent after it; an end sent after it
   and then the cut read; a chunk written before it and read after it, then
@@ -153,7 +153,7 @@ API-key route to an upstream the driver feeds one chunk at a time, and
 `s3`, an OIDC route whose STS answers only when the trace says so, in front
 of a mock S3. The stream client speaks HTTP/1.1 over a raw socket, so the
 driver sees what latch wrote to the connection apart from what the client
-has read of it. After every step, and when a trace is torn down, the driver
+has read of it. After every step, and when a trace is torn down (before anything is shut down), the driver
 checks without waiting that nothing happened that no step asked for: no
 byte or partial frame on a live connection, no close before the end except
 by the revoke, and no held exchange that ended.
@@ -161,7 +161,7 @@ by the revoke, and no held exchange that ended.
 | Action | Driver call |
 |---|---|
 | `open(r)` | `GET /l/<token>/up/local/stream/s<r>` through the proxy, until the response head |
-| `chunk(r)`, `finish(r)` | the driver first takes in anything latch has already written, which must be nothing; then the upstream writes a `data` chunk or its end to latch, and latch must write exactly that frame (same payload, well framed, nothing after an end) to the client's connection within 10 s, and after an end close the connection within the same 10 s, or the trace fails. A panic or an unexpected stop on the upstream's side fails the trace too. |
+| `chunk(r)`, `finish(r)` | the driver first takes in anything latch has already written, which must be nothing; then the upstream writes a chunk, whose payload names its stream and its place (`r1c2`), or its end to latch, and latch must write exactly that frame (that payload, well framed, nothing after an end) to the client's connection within 10 s, and after an end close the connection within the same 10 s, or the trace fails. A panic or an unexpected stop on the upstream's side fails the trace too. |
 | `lateChunk(r)`, `lateFinish(r)` | the upstream tries to write a chunk or its end after the revoke. Just before writing it checks whether latch has closed the connection; the outcome (`written`, `failed`, `closed`, or `gone` after an earlier failure) is logged with the stream as `p1-late:`. If the client's connection is still open, the driver watches it for 300 ms. |
 | `revoke` | the driver takes in what latch has already written (a connection must not have closed before its end), then calls `HttpProxyState::revoke_lease`; every client connection, ended streams' included, must be seen closed within 10 s of the call, or the trace fails. The driver reads each to its end, so any byte after the revoke counts. |
 | `read(r)` | the client takes the next frame: a chunk, the end, or the connection closing without it (the cut) |

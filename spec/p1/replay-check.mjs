@@ -29,6 +29,13 @@ const fail = (msg) => {
 if (!/test result: ok\. 1 passed; 0 failed/.test(text)) fail('the replay test did not run and pass')
 const traces = text.split(/\[Trace \d+\]/).slice(1)
 if (traces.length !== Number(want)) fail(`replayed ${traces.length} traces, expected ${want}`)
+// Each trace starts at init and replays at least one step after it.
+for (const [i, trace] of traces.entries()) {
+  const actions = [...trace.matchAll(/\[Step (\d+)\]\s*Action taken: (\w+)/g)]
+  if (actions.length < 2 || actions[0][1] !== '0' || actions[0][2] !== 'init') {
+    fail(`trace ${i + 1} does not start at init and replay a step after it`)
+  }
+}
 
 // One step: the action, its nondet picks, and the state after it.
 function steps(trace) {

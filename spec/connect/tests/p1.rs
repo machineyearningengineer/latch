@@ -49,7 +49,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{oneshot, watch};
 use zeroize::Zeroizing;
 
-use wire::{ClientStream, Feed, Feeds, Frame, Sent, upstream};
+use wire::{ClientStream, Feed, Feeds, Frame, Sent, chunk_payload, upstream};
 
 /// How long the driver waits for an effect it expects (a chunk, a provider
 /// call, a response). Never reached when latch behaves; a hang fails the
@@ -100,22 +100,23 @@ struct World {
     sts_answers: Arc<AtomicUsize>,
 }
 
-impl Drop for World {
-    /// The last step's check again, so whatever arrived after it, until the
-    /// trace is torn down, is caught too.
-    fn drop(&mut self) {
-        if !std::thread::panicking() {
-            self.quiet();
-        }
-    }
-}
-
 /// Each trace gets its own runtime, so the mocks and the proxy of one trace
 /// stop with it.
 #[derive(Default)]
 struct P1Driver {
     rt: Option<tokio::runtime::Runtime>,
     world: Option<World>,
+}
+
+impl Drop for P1Driver {
+    /// The last trace's teardown check, before its runtime and world drop.
+    fn drop(&mut self) {
+        if !std::thread::panicking()
+            && let Some(w) = self.world.as_mut()
+        {
+            w.quiet();
+        }
+    }
 }
 
 impl State<P1Driver> for Latch {
@@ -174,9 +175,9 @@ impl P1Driver {
         switch!(step {
             init => self.init(),
             open(r) => self.open(r),
-            chunk(r) => self.feed(r, Feed::Chunk("data")),
+            chunk(r) => self.chunk(r),
             finish(r) => self.feed(r, Feed::End),
-            lateChunk(r) => self.late(r, Feed::Chunk("late")),
+            lateChunk(r) => self.late(r, Feed::Chunk("late".to_owned())),
             lateFinish(r) => self.late(r, Feed::End),
             read(r) => self.read(r),
             ask => self.ask(),
@@ -206,7 +207,10 @@ impl P1Driver {
     }
 
     fn init(&mut self) {
-        if let Some(old) = self.world.take() {
+        if let Some(mut old) = self.world.take() {
+            // The last step's check again, before anything is shut down, so
+            // whatever arrived after that step is caught too.
+            old.quiet();
             let _ = old.shutdown.send(true);
         }
         if let Some(old) = self.rt.take() {
@@ -280,6 +284,12 @@ impl P1Driver {
         } else {
             stream.status = outcome(status, &body);
         }
+    }
+
+    /// The upstream sends stream `r`'s next chunk, before the revoke.
+    fn chunk(&mut self, r: i64) {
+        let n = self.world().streams[&r].fwd + 1;
+        self.feed(r, Feed::Chunk(chunk_payload(r, n)));
     }
 
     /// The upstream sends `feed` on stream `r`, before the revoke. Latch must
@@ -679,7 +689,7 @@ impl World {
             s3,
             streams: [1, 2]
                 .into_iter()
-                .map(|r| (r, ClientStream::idle()))
+                .map(|r| (r, ClientStream::idle(r)))
                 .collect(),
             exchange: "idle".to_owned(),
             pending: None,

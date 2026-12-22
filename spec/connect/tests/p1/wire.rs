@@ -35,7 +35,7 @@ pub(crate) enum Sent {
 
 /// What the upstream does next on one stream.
 pub(crate) enum Feed {
-    Chunk(&'static str),
+    Chunk(String),
     End,
 }
 
@@ -46,12 +46,19 @@ pub(crate) enum Frame {
     End,
 }
 
+/// The payload of stream `r`'s `n`th chunk before the revoke.
+pub(crate) fn chunk_payload(r: i64, n: i64) -> String {
+    format!("r{r}c{n}")
+}
+
 /// One response stream over a raw socket. Bytes read from the socket are
 /// what latch wrote; frames are taken off `arrived` only when the trace
 /// reads them. Before each step that makes something happen, the driver
 /// takes in whatever has already arrived (`drain`), so a frame or a close
 /// is never credited to a later step.
 pub(crate) struct ClientStream {
+    /// The stream's number in the model.
+    pub(crate) id: i64,
     pub(crate) status: String,
     pub(crate) fwd: i64,
     pub(crate) got: i64,
@@ -71,8 +78,9 @@ pub(crate) struct ClientStream {
 }
 
 impl ClientStream {
-    pub(crate) fn idle() -> Self {
+    pub(crate) fn idle(id: i64) -> Self {
         Self {
+            id,
             status: "idle".to_owned(),
             fwd: 0,
             got: 0,
@@ -188,9 +196,14 @@ impl ClientStream {
                 self.arrived.push_back(Frame::End);
                 self.ended = true;
             } else {
+                // Each chunk the upstream sends before the revoke names its
+                // stream and its place, so a duplicate, a reorder or a chunk
+                // from another stream fails here.
                 assert_eq!(
-                    payload, b"data",
-                    "latch wrote the upstream's chunk unchanged"
+                    payload,
+                    chunk_payload(self.id, self.fwd + 1).as_bytes(),
+                    "latch wrote stream {}'s next chunk unchanged",
+                    self.id
                 );
                 self.arrived.push_back(Frame::Data);
                 self.fwd += 1;
