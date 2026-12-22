@@ -685,7 +685,8 @@ impl HttpMcpClient {
         }
 
         let streamed = content_type.contains("text/event-stream");
-        let body = body::read_body(&mut resp, streamed, id, silence)
+        let forward = acts.then(|| Secrets::of(url, auth_header));
+        let body = body::read_body(&mut resp, streamed, id, silence, forward.as_ref())
             .await
             .map_err(|e| match e {
                 body::BodyError::Silent => silent(),

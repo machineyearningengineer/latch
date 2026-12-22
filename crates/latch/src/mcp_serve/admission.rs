@@ -169,14 +169,40 @@ fn request_key(id: &Value) -> String {
     id.to_string()
 }
 
-/// Writes replies as they come. The ticket a reply carries is dropped only once the reply is
-/// written, so a repeat under its id never runs while the reply is unwritten, and a cancel
-/// finds it until then. While it is written, a repeat waits ([`Refusal::Writing`]). Ends when
-/// stdout fails.
-pub(super) fn spawn_writer(mut out_rx: mpsc::Receiver<(Value, Option<Ticket>)>) -> JoinHandle<()> {
+/// A progress report, written only while what it reports on is still under way.
+pub(super) type Note = (Value, crate::pipe::mcp::progress::Alive);
+
+/// Writes replies as they come, ahead of any progress waiting, and progress while it is still
+/// alive. The ticket a reply carries is dropped only once the reply is written, so a repeat
+/// under its id never runs while the reply is unwritten, and a cancel finds it until then.
+/// While it is written, a repeat waits ([`Refusal::Writing`]). Ends when stdout fails.
+pub(super) fn spawn_writer(
+    out_rx: mpsc::Receiver<(Value, Option<Ticket>)>,
+    notes_rx: mpsc::Receiver<Note>,
+) -> JoinHandle<()> {
+    spawn_writer_to(tokio::io::stdout(), out_rx, notes_rx)
+}
+
+fn spawn_writer_to<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
+    mut stdout: W,
+    mut out_rx: mpsc::Receiver<(Value, Option<Ticket>)>,
+    mut notes_rx: mpsc::Receiver<Note>,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut stdout = tokio::io::stdout();
-        while let Some((reply, mut ticket)) = out_rx.recv().await {
+        loop {
+            let (reply, mut ticket) = tokio::select! {
+                biased;
+                out = out_rx.recv() => match out {
+                    Some(out) => out,
+                    None => return,
+                },
+                Some((note, alive)) = notes_rx.recv() => {
+                    if !alive.holds() {
+                        continue;
+                    }
+                    (note, None)
+                }
+            };
             let written = match ticket.as_mut().map(Ticket::start_writing) {
                 Some(None) => continue,
                 Some(written) => written,
@@ -281,5 +307,42 @@ mod tests {
         .join();
         assert!(joined.is_err());
         assert!(admission.admit(&json!(3)).is_ok());
+    }
+
+    /// A note still queued once its request ended, or once the gate wait it reports on ended,
+    /// is never written; a live note queued after them, and replies, are.
+    #[tokio::test]
+    async fn a_note_whose_request_or_wait_ended_is_never_written() {
+        use crate::pipe::mcp::progress::{Reporter, Topic, scope};
+        use tokio::io::AsyncBufReadExt as _;
+        let queued = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reporter = || {
+            let into = Arc::clone(&queued);
+            Reporter::new(move |report, alive| into.lock().unwrap().push((report, alive)))
+        };
+        let (ended, live) = (reporter(), reporter());
+        let ending = ended.ending();
+        ended.relay(&json!({"progress": 1, "message": "request ended"}));
+        drop(ending);
+        let gate = Topic::new();
+        scope(Some(Arc::clone(&live)), async { gate.status("wait ended") }).await;
+        drop(gate);
+        live.relay(&json!({"progress": 9, "message": "live"}));
+        let (out_tx, out_rx) = mpsc::channel(4);
+        let (notes_tx, notes_rx) = mpsc::channel(4);
+        let notes = std::mem::take(&mut *queued.lock().unwrap());
+        for note in notes {
+            notes_tx.send(note).await.unwrap();
+        }
+        let (pipe, far) = tokio::io::duplex(4096);
+        let writer = spawn_writer_to(pipe, out_rx, notes_rx);
+        let mut lines = tokio::io::BufReader::new(far).lines();
+        let first = lines.next_line().await.unwrap().unwrap();
+        assert!(first.contains("\"live\""), "{first}");
+        out_tx.send((json!({"reply": 1}), None)).await.unwrap();
+        drop((out_tx, notes_tx));
+        writer.await.unwrap();
+        assert_eq!(lines.next_line().await.unwrap().unwrap(), "{\"reply\":1}");
+        assert!(lines.next_line().await.unwrap().is_none());
     }
 }

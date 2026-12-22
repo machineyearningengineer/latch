@@ -9,6 +9,7 @@ pub mod eval;
 mod eval_host;
 pub mod extensions;
 pub mod http;
+pub mod progress;
 pub mod protocol;
 pub mod session;
 pub mod stdio;
