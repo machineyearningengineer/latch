@@ -76,6 +76,8 @@ quint run spec/p1/p1.qnt --invariant SAFETY --max-steps 30 --max-samples 100000
 quint run spec/p1/p1.qnt --invariant SAFETY --observation streamCut --max-steps 30 --max-samples 100000
 quint verify spec/p1/p1.qnt --invariant SAFETY --max-steps 12
 node spec/p1/mutants.mjs
+QUINT_VERBOSE=1 cargo test -p latch-connect --test p1 -- --ignored --exact p1_pinned_traces --nocapture > pinned.log 2>&1
+node spec/p1/replay-check.mjs pinned.log 100 --cover
 QUINT_VERBOSE=1 cargo test -p latch-connect --test p1 -- --ignored --exact p1_random_traces --nocapture > replay.log 2>&1
 node spec/p1/replay-check.mjs replay.log 100
 ```
@@ -116,15 +118,25 @@ CI (`.github/workflows/p1.yml`) runs all of them on every pull request.
   the bounded check is not run on them; the scenarios pin each rule. (Run
   by hand, Apalache finds no `SAFETY` violation in `unsynced-admit` within
   8 steps.)
-- **Replay (Quint Connect).** The driver generates 100 random traces of up
-  to 30 steps with `quint run --mbt` and replays each against a fresh
-  laptop proxy, comparing `s.latch` after every step. `replay-check.mjs`
-  fails CI unless the replay test ran and passed, replayed exactly 100
-  traces, and some trace reached each race, on the stream it names: an
-  exchange answered after the revoke; a chunk sent after it; an end sent
-  after it and then the cut read on that stream; a chunk written before it
-  and read after it, then the cut read, on the same stream; a stream open at the
-  revoke and closed by it; and a request after it. Run against a model
+- **Replay (Quint Connect).** The driver generates traces of up to 30
+  steps with `quint run --mbt` and replays each against a fresh laptop
+  proxy, comparing `s.latch` after every step: 100 from a pinned seed and
+  100 random ones. `replay-check.mjs` fails CI unless each replay test ran
+  and passed and replayed exactly 100 traces, and, for the pinned seed,
+  some trace reached each race, on the stream it names: an exchange
+  answered after the revoke; a chunk sent after it; an end sent after it
+  and then the cut read; a chunk written before it and read after it, then
+  the cut read; a stream open at the revoke and closed by it; and a
+  request after it. The pinned seed keeps that requirement from depending
+  on the draw; the random traces' coverage is reported.
+
+  A send after the revoke always finds latch's upstream connection already
+  closed: latch has dropped it by the time the revoke step ends. So in the
+  replay the late steps show that latch closes the upstream at the revoke
+  and writes nothing more to the client; they cannot show what latch does
+  with a frame that reaches it while it still holds the connection, which
+  is the in-flight race of #73 and #77. `replay-check.mjs` counts any late
+  send latch still accepted (none so far). Run against a model
   with a wrong rule (a late chunk written, a cut read as a clean end, or a
   revoke that does not close), the replay fails. A failure prints the seed; `QUINT_SEED=<seed>` replays it. No
   mismatch has been found, so there are no regression traces yet; a
@@ -144,9 +156,9 @@ has read of it.
 | Action | Driver call |
 |---|---|
 | `open(r)` | `GET /l/<token>/up/local/stream/s<r>` through the proxy, until the response head |
-| `chunk(r)`, `finish(r)` | the upstream writes a chunk or its end to latch; latch must write it to the client's connection within 10 s, or the trace fails |
-| `lateChunk(r)`, `lateFinish(r)` | the upstream tries to write a chunk or its end after the revoke, and the driver waits for the attempt to end: written, failed, or the upstream's connection already gone because latch closed it (the log counts each, as `p1-late:`). If the client's connection is still open, the driver watches it for 300 ms. Latch has normally closed it at the revoke, so this step shows that nothing the upstream does after the revoke reopens or writes to a closed stream. |
-| `revoke` | `HttpProxyState::revoke_lease`, then the driver reads every connection latch has not closed, ended streams' included, until it closes, all within one 10 s deadline from the revoke |
+| `chunk(r)`, `finish(r)` | the upstream writes a chunk or its end to latch; latch must write exactly that frame to the client's connection within 10 s, and no end before the upstream's, or the trace fails |
+| `lateChunk(r)`, `lateFinish(r)` | the upstream tries to write a chunk or its end after the revoke. Just before writing it checks whether latch has closed the connection; the outcome (`written`, `failed`, `closed`, or `gone` after an earlier failure) is logged with the stream as `p1-late:`. If the client's connection is still open, the driver watches it for 300 ms. |
+| `revoke` | `HttpProxyState::revoke_lease`; every client connection, ended streams' included, must then close within 10 s of the call, or the trace fails. The driver reads each to its end, so any byte after the revoke counts. |
 | `read(r)` | the client takes the next frame: a chunk, the end, or the connection closing without it (the cut) |
 | `ask` | a request on `s3`; waiting while the STS call is held, else its outcome |
 | `answer` | the STS answers; the request's outcome |

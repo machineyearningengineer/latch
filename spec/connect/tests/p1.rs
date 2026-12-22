@@ -72,9 +72,25 @@ struct Latch {
     cloud_hits: i64,
 }
 
-/// What the upstream does next on one stream. The upstream answers each with
-/// whether its write to latch succeeded.
-type Order = (Feed, oneshot::Sender<bool>);
+/// What the upstream does next on one stream, and where it answers with
+/// what became of the write.
+type Order = (Feed, oneshot::Sender<Sent>);
+
+/// What became of one of the upstream's writes to latch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sent {
+    /// Latch had not closed the connection, as far as the upstream could
+    /// see just before writing, and the socket accepted the frame: the bytes
+    /// were on their way to latch. It does not show that latch read them.
+    Written,
+    /// The socket refused the write.
+    Failed,
+    /// Latch had already closed the connection: the upstream read its end.
+    Closed,
+    /// The upstream's side of the stream had already stopped, after an
+    /// earlier write failed.
+    Gone,
+}
 
 /// What the upstream does next on one stream.
 enum Feed {
@@ -354,6 +370,10 @@ impl P1Driver {
             stream.wire = rest.len();
             stream.buf = rest;
             stream.parse();
+            assert!(
+                !stream.ended && stream.fwd == 0,
+                "latch wrote no frame on stream {r} before the upstream sent one"
+            );
         } else {
             stream.status = outcome(status, &body);
         }
@@ -365,37 +385,39 @@ impl P1Driver {
         let rt = self.rt().handle().clone();
         let w = self.world();
         let end = matches!(feed, Feed::End);
-        let wrote = rt.block_on(w.send(r, feed));
+        let sent = rt.block_on(w.send(r, feed));
         assert_eq!(
-            wrote,
-            Some(true),
+            sent,
+            Sent::Written,
             "the upstream wrote to latch on stream {r}"
         );
         let stream = w.streams.get_mut(&r).expect("stream opened");
+        assert!(
+            !stream.ended,
+            "latch ended stream {r} before the upstream did"
+        );
         let fwd = stream.fwd;
         let arrived = rt.block_on(stream.pump(WAIT, |c| if end { c.ended } else { c.fwd > fwd }));
         assert!(arrived, "latch wrote the upstream's frame on stream {r}");
+        // Exactly that frame: one more chunk and no end, or the end alone.
+        let want = if end { fwd } else { fwd + 1 };
+        assert!(
+            stream.fwd == want && stream.ended == end,
+            "latch wrote exactly the upstream's frame on stream {r}"
+        );
     }
 
     /// The upstream tries to send `feed` after the revoke, and the driver
-    /// waits for the attempt to end: the upstream's write to latch succeeds
-    /// or fails, or its connection is already gone because latch closed it.
-    /// Latch must write nothing more to the client; if the client's
-    /// connection is still open, the driver watches it for `GRACE`. The
-    /// revoke has already waited for latch to close it (see `revoke`), so a
-    /// byte latch writes late is caught there or here.
+    /// waits for the attempt to end (see `Sent`) and logs it, with the
+    /// stream, for `replay-check.mjs`. Latch must write nothing more to the
+    /// client; if the client's connection is still open, the driver watches
+    /// it for `GRACE`. The revoke has already required latch to close it
+    /// (see `revoke`), so a byte latch writes late is caught there or here.
     fn late(&mut self, r: i64, feed: Feed) {
         let rt = self.rt().handle().clone();
         let w = self.world();
-        let attempt = rt.block_on(w.send(r, feed));
-        eprintln!(
-            "p1-late: {}",
-            match attempt {
-                Some(true) => "written to latch",
-                Some(false) => "write to latch failed",
-                None => "upstream connection gone",
-            }
-        );
+        let sent = rt.block_on(w.send(r, feed));
+        eprintln!("p1-late: r={r} {}", format!("{sent:?}").to_lowercase());
         let stream = w.streams.get_mut(&r).expect("stream opened");
         rt.block_on(stream.pump(GRACE, |_| false));
     }
@@ -470,11 +492,11 @@ impl P1Driver {
         w.exchange = outcome(status, &body);
     }
 
-    /// Revokes the lease, then reads every connection latch has not closed
-    /// until it closes, all within `WAIT` of the revoke. Any byte that
-    /// arrives after the revoke, even part of a frame and even on a stream
-    /// whose end latch had written, counts as written after it. A stream
-    /// still open at the deadline shows as not closed.
+    /// Revokes the lease, then reads every connection until latch closes
+    /// it. Every connection, ended streams' included, must close within
+    /// `WAIT` of the call to `revoke_lease`, or the trace fails. Any byte
+    /// that arrives after the revoke, even part of a frame, counts as
+    /// written after it.
     fn revoke(&mut self) {
         let rt = self.rt().handle().clone();
         let w = self.world();
@@ -483,10 +505,16 @@ impl P1Driver {
                 stream.wire_at_revoke = Some(stream.wire);
             }
         }
-        w.state.revoke_lease(w.lease_id);
         let deadline = tokio::time::Instant::now() + WAIT;
-        for stream in w.streams.values_mut() {
-            rt.block_on(stream.pump_until(deadline, |_| false));
+        w.state.revoke_lease(w.lease_id);
+        for (r, stream) in &mut w.streams {
+            if stream.sock.is_some() {
+                rt.block_on(stream.pump_until(deadline, |_| false));
+                assert!(
+                    stream.eof,
+                    "latch closed stream {r}'s connection within WAIT of the revoke"
+                );
+            }
         }
     }
 }
@@ -504,10 +532,9 @@ fn outcome(status: u16, body: &str) -> String {
 }
 
 impl World {
-    /// Hands `feed` to the upstream's side of stream `r` and returns whether
-    /// its write to latch succeeded, or `None` if that side is gone: its
-    /// connection to latch closed.
-    async fn send(&self, r: i64, feed: Feed) -> Option<bool> {
+    /// Hands `feed` to the upstream's side of stream `r` and returns what
+    /// became of its write to latch.
+    async fn send(&self, r: i64, feed: Feed) -> Sent {
         let sender = self
             .feeds
             .lock()
@@ -515,12 +542,14 @@ impl World {
             .get(&r)
             .cloned()
             .expect("stream reached upstream");
-        let (ack, wrote) = oneshot::channel();
-        sender.send((feed, ack)).ok()?;
-        tokio::time::timeout(WAIT, wrote)
+        let (ack, sent) = oneshot::channel();
+        if sender.send((feed, ack)).is_err() {
+            return Sent::Gone;
+        }
+        tokio::time::timeout(WAIT, sent)
             .await
             .expect("the upstream answers within WAIT")
-            .ok()
+            .unwrap_or(Sent::Gone)
     }
 
     /// Whether the lease is gone from the proxy and revoked in the store.
@@ -704,10 +733,25 @@ async fn upstream() -> (SocketAddr, Feeds, Arc<AtomicUsize>) {
                         Feed::Chunk(data) => format!("{:x}\r\n{data}\r\n", data.len()),
                         Feed::End => "0\r\n\r\n".to_owned(),
                     };
-                    let wrote = sock.write_all(frame.as_bytes()).await.is_ok()
-                        && sock.flush().await.is_ok();
-                    let _ = ack.send(wrote);
-                    if !wrote {
+                    // Whether latch has closed its side: the request is all
+                    // latch sends, so anything readable now is its end.
+                    let mut probe = [0u8; 1];
+                    let sent = match sock.try_read(&mut probe) {
+                        Ok(0) => Sent::Closed,
+                        Ok(_) => panic!("latch sent bytes after the request"),
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            if sock.write_all(frame.as_bytes()).await.is_ok()
+                                && sock.flush().await.is_ok()
+                            {
+                                Sent::Written
+                            } else {
+                                Sent::Failed
+                            }
+                        }
+                        Err(_) => Sent::Closed,
+                    };
+                    let _ = ack.send(sent);
+                    if sent != Sent::Written {
                         return;
                     }
                 }
@@ -720,5 +764,13 @@ async fn upstream() -> (SocketAddr, Feeds, Arc<AtomicUsize>) {
 #[quint_run(spec = "../p1/p1.qnt", max_samples = 100, max_steps = 30)]
 #[ignore = "needs quint on PATH; run by .github/workflows/p1.yml"]
 fn p1_random_traces() -> impl Driver {
+    P1Driver::default()
+}
+
+/// The same, from a seed whose traces reach every race `replay-check.mjs
+/// --cover` asks for, so CI's coverage does not depend on the draw.
+#[quint_run(spec = "../p1/p1.qnt", max_samples = 100, max_steps = 30, seed = "0x6")]
+#[ignore = "needs quint on PATH; run by .github/workflows/p1.yml"]
+fn p1_pinned_traces() -> impl Driver {
     P1Driver::default()
 }

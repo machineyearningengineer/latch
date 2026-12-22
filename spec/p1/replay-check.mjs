@@ -5,16 +5,19 @@
 // replay with QUINT_VERBOSE=1 and --nocapture and this script requires:
 //   - the replay test itself passed;
 //   - exactly the expected number of traces;
-//   - some trace reached each race the replay is for.
+//   - with --cover, some trace reached each race the replay is for.
+// CI requires coverage of the pinned-seed replay, so it cannot depend on
+// the draw, and reports it for the random one.
 //
-// Usage: node spec/p1/replay-check.mjs <log> <traces>
+// Usage: node spec/p1/replay-check.mjs <log> <traces> [--cover]
 import { readFileSync } from 'node:fs'
 
-const [log, want] = process.argv.slice(2)
-if (!log || !want) {
-  console.error('usage: node spec/p1/replay-check.mjs <log> <traces>')
+const [log, want, flag] = process.argv.slice(2)
+if (!log || !want || (flag && flag !== '--cover')) {
+  console.error('usage: node spec/p1/replay-check.mjs <log> <traces> [--cover]')
   process.exit(2)
 }
+const cover = flag === '--cover'
 const text = readFileSync(log, 'utf8')
 const fail = (msg) => {
   console.error(`::error::P1 replay: ${msg}`)
@@ -22,6 +25,7 @@ const fail = (msg) => {
 }
 
 // CI runs `--exact p1_random_traces`, so the one test that passed is the replay.
+// CI runs one test by --exact, so the one test that passed is that replay.
 if (!/test result: ok\. 1 passed; 0 failed/.test(text)) fail('the replay test did not run and pass')
 const traces = text.split(/\[Trace \d+\]/).slice(1)
 if (traces.length !== Number(want)) fail(`replayed ${traces.length} traces, expected ${want}`)
@@ -35,20 +39,27 @@ function steps(trace) {
     const map = (name) => Object.fromEntries(
       [...(stateText.match(new RegExp(`\\+ ${name}: Map\\(([^)]*)\\)`))?.[1] ?? '').matchAll(/(\d+) -> "?(\w+)"?/g)]
         .map((m) => [m[1], m[2]]))
-    return { action, picks, stream: map('stream'), got: map('got'), closed: map('closed') }
+    // The driver logs what became of a late send after Quint Connect logs
+    // the step, so it ends this step's text.
+    const late = chunk.match(/p1-late: r=(\d+) (\w+)/)
+    return {
+      action, picks, stream: map('stream'), got: map('got'), closed: map('closed'),
+      late: late && { r: late[1], sent: late[2] },
+    }
   })
 }
 
 // Each race, on one stream where it names one, within one trace.
 const races = [
   'an exchange answered after the revoke',
-  'a chunk sent after the revoke',
-  'an end sent after the revoke, then the cut read',
+  'a chunk sent after the revoke, latch\'s upstream connection already closed',
+  'an end sent after the revoke, latch\'s upstream connection already closed, then the cut read',
   'a chunk written before the revoke, read after it, then the cut',
   'a stream open at the revoke, closed by it',
   'a request after the revoke',
 ]
 const reached = Object.fromEntries(races.map((r) => [r, 0]))
+let lateWritten = 0
 for (const trace of traces) {
   const hit = new Set()
   let revoked = false
@@ -72,14 +83,24 @@ for (const trace of traces) {
     } else if (s.action === 'answer') {
       if (revoked && asked > answered) hit.add('an exchange answered after the revoke')
       answered += 1
-    } else if (revoked && s.action === 'lateChunk') {
-      hit.add('a chunk sent after the revoke')
-    } else if (revoked && s.action === 'lateFinish') {
-      lateEnd.add(r)
+    } else if (revoked && (s.action === 'lateChunk' || s.action === 'lateFinish')) {
+      if (!s.late || s.late.r !== r) fail(`${s.action}(${r}) has no p1-late line for its stream`)
+      // In the replay latch has closed its upstream connection by the time
+      // the revoke step ends, so a late send finds it closed (or, after an
+      // earlier late send did, gone). A frame in flight at the revoke is
+      // #73 and #77, which this driver cannot schedule. A late send latch
+      // still accepted would race; it is counted below, not required.
+      if (s.late.sent === 'written') {
+        lateWritten += 1
+      } else if (s.action === 'lateChunk') {
+        hit.add('a chunk sent after the revoke, latch\'s upstream connection already closed')
+      } else {
+        lateEnd.add(r)
+      }
     } else if (revoked && s.action === 'read') {
       if (Number(s.got[r]) > Number(gotAtRevoke[r])) readLate.add(r)
       if (lateEnd.has(r) && s.stream[r] === 'cut' && prev?.stream[r] === 'open') {
-        hit.add('an end sent after the revoke, then the cut read')
+        hit.add('an end sent after the revoke, latch\'s upstream connection already closed, then the cut read')
       }
     } else if (revoked && s.action === 'open') {
       hit.add('a request after the revoke')
@@ -92,11 +113,12 @@ for (const trace of traces) {
   for (const race of hit) reached[race] += 1
 }
 for (const [race, n] of Object.entries(reached)) {
-  if (n === 0) fail(`no trace reached ${race}`)
+  if (n === 0 && cover) fail(`no trace reached ${race}`)
   console.log(`${n} traces: ${race}`)
 }
+console.log(`${lateWritten} late sends latch's upstream connection still accepted`)
 // What became of the upstream's sends after the revoke (see the driver's `late`).
 const late = {}
-for (const m of text.matchAll(/p1-late: (.+)/g)) late[m[1]] = (late[m[1]] ?? 0) + 1
+for (const m of text.matchAll(/p1-late: r=\d+ (\w+)/g)) late[m[1]] = (late[m[1]] ?? 0) + 1
 for (const [what, n] of Object.entries(late)) console.log(`${n} late sends: ${what}`)
 console.log(`${traces.length} traces replayed`)
