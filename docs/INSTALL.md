@@ -12,8 +12,17 @@ waits for active leases, pending approvals and parked evaluations to finish,
 then for IPC requests and HTTP streams. If those leave no quiet moment, it holds
 new requests back for up to five seconds so the running ones can finish, and
 tries again later if one runs longer. A request that arrives during the switch
-is sent to the new daemon. Idle HTTP connections can reconnect to it. Set `LATCH_AUTO_RESTART=0` in the daemon's environment to opt out.
-The daemon itself never downloads releases.
+is sent to the new daemon. Idle HTTP connections can reconnect to it.
+
+A running `latch mcp serve` follows its own executable the same way and switches
+between requests. The agent stays connected, and its session and lease go on. It
+keeps the routes and blocked tools it started with. Without a daemon it keeps its
+build, because the MCP servers it started would stop. So does a session shown more
+than 64 KiB of tool names and checksums, about 600 tools. One started by a release
+that cannot switch needs a last reconnect.
+
+Set `LATCH_AUTO_RESTART=0` in the environment of either process to opt out.
+Neither downloads releases.
 
 On the first upgrade from a legacy daemon, check `latch top` for active work,
 then run `latch up --restart` when idle. A manual restart can interrupt clients.

@@ -148,6 +148,9 @@ pub enum DataRequest {
         /// The session reads `{"progress": id, "params": ...}` for requests that ask for it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         progress: bool,
+        /// The session may say that it is about to reconnect.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        returns: bool,
         /// The session reads `{"event": id, ...}` for streams it opens, and sends the
         /// `*_events` requests only to a daemon that says it answers them.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -337,6 +340,9 @@ pub enum DataResponse {
         /// The daemon sends progress, as the session asked.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         progress: bool,
+        /// The daemon reads that the session is about to reconnect.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        returns: bool,
         /// The daemon answers `*_events` requests and sends events, as the session asked.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         events: bool,

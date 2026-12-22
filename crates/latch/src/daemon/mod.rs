@@ -622,6 +622,7 @@ async fn handle_data_conn(
         heartbeats,
         cancels,
         progress,
+        returns,
         events,
     }) = request
     {
@@ -632,6 +633,7 @@ async fn handle_data_conn(
             heartbeats,
             cancels,
             progress,
+            returns,
             events,
         };
         let router = Arc::clone(&ctx.router);

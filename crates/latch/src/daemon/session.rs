@@ -123,6 +123,7 @@ pub(super) struct Opening {
     pub heartbeats: bool,
     pub cancels: bool,
     pub progress: bool,
+    pub returns: bool,
     pub events: bool,
 }
 
@@ -133,12 +134,23 @@ pub struct SessionCancel {
     pub cancel: u64,
 }
 
+/// The session is about to reconnect, as when its process switches to a new build: what it uses
+/// upstream is kept for [`RETURN_WAIT`].
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SessionReturning {
+    pub returning: bool,
+}
+
+/// How long a session that said it is coming back has to do so.
+const RETURN_WAIT: Duration = Duration::from_secs(15);
+
 /// A line a session writes once open.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Incoming {
     Call(SessionCall),
     Cancel(SessionCancel),
+    Returning(SessionReturning),
 }
 
 /// The requests running on a connection, by id, so a cancel can stop one.
@@ -268,6 +280,8 @@ pub(super) async fn serve<F, Fut>(
     let stream_slots = Arc::new(Semaphore::new(MAX_STREAMS));
     // Stopped, and so cancelled upstream, once the session hangs up.
     let mut streams = tokio::task::JoinSet::new();
+    // Holds the session for one that said it is coming back.
+    let mut keeping: Option<tokio::task::AbortHandle> = None;
     let mut line = String::new();
     loop {
         line.clear();
@@ -289,6 +303,21 @@ pub(super) async fn serve<F, Fut>(
             Ok(Incoming::Cancel(SessionCancel { cancel })) => {
                 if let Some(work) = lock_work(&work).remove(&cancel) {
                     work.abort();
+                }
+                continue;
+            }
+            Ok(Incoming::Returning(SessionReturning { returning })) => {
+                // The last line counts, so a connection never has more than one of these.
+                if let Some(earlier) = keeping.take() {
+                    earlier.abort();
+                }
+                if returning {
+                    let kept = Arc::clone(&attached);
+                    let wait = tokio::spawn(async move {
+                        tokio::time::sleep(RETURN_WAIT).await;
+                        drop(kept);
+                    });
+                    keeping = Some(wait.abort_handle());
                 }
                 continue;
             }
@@ -535,6 +564,7 @@ async fn open(
         expires_at_ms: grant.expires_at_ms(),
         heartbeats: opening.heartbeats,
         cancels: opening.cancels,
+        returns: opening.returns,
         progress: opening.progress,
         events: opening.events,
     };

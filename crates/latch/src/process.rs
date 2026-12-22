@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
@@ -195,6 +195,19 @@ where
     }
 
     Ok(cmd)
+}
+
+/// Runs this program's next build in this process, with the same arguments. Returns only if it
+/// could not. Never for a child: the environment stays whole, `env` added. The next build is to
+/// see what this one saw, such as the lease it runs inside, and nothing else comes to see it.
+pub(crate) fn exec_next_build(build: &Path, env: (&str, &str)) -> std::io::Error {
+    use std::os::unix::process::CommandExt;
+    let err = Command::new(build)
+        .args(std::env::args_os().skip(1))
+        .env(env.0, env.1)
+        .exec();
+    latch_disclaim::ignore_sigpipe();
+    err
 }
 
 /// Builds a scrubbed [`Command`] for a long-running third-party child (`stdio` MCP servers).

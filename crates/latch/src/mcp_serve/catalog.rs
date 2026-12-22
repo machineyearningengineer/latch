@@ -239,6 +239,22 @@ pub struct Catalog {
     generation: u64,
     pub compact: bool,
 }
+/// How a catalog lists its tools.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    /// Directly while they are few and small, compact past that.
+    Fit,
+    Compact,
+    /// Directly however many there are, for a client that already has them listed so.
+    Direct,
+}
+
+impl From<bool> for Layout {
+    fn from(compact: bool) -> Self {
+        if compact { Self::Compact } else { Self::Fit }
+    }
+}
+
 impl Catalog {
     #[cfg(test)]
     pub fn new(tools: Vec<NamespacedTool>, compact: bool, read_only: bool) -> Self {
@@ -250,7 +266,7 @@ impl Catalog {
         old: Option<&Self>,
         mut tools: Vec<NamespacedTool>,
         unavailable: Vec<String>,
-        compact: bool,
+        layout: impl Into<Layout>,
         read_only: bool,
     ) -> Self {
         if let Some(old) = old {
@@ -262,7 +278,7 @@ impl Catalog {
             );
         }
         let source = tools.clone();
-        let mut fresh = Self::build(tools, unavailable, compact, read_only);
+        let mut fresh = Self::build(tools, unavailable, layout.into(), read_only);
         fresh.source = source;
         if let Some(old) = old {
             let same = old.tools.len() == fresh.tools.len()
@@ -287,7 +303,7 @@ impl Catalog {
     fn build(
         mut tools: Vec<NamespacedTool>,
         unavailable: Vec<String>,
-        compact: bool,
+        layout: Layout,
         read_only: bool,
     ) -> Self {
         let mut seen = BTreeSet::new();
@@ -311,7 +327,8 @@ impl Catalog {
 
         // With nothing to list yet, search is how a model finds a route that is still starting.
         let waiting = tools.is_empty() && !unavailable.is_empty();
-        if !compact && !waiting && tools.len() < 25 {
+        let as_shown = layout == Layout::Direct;
+        if as_shown || (layout == Layout::Fit && !waiting && tools.len() < 25) {
             let listed: Vec<Value> = tools
                 .iter()
                 .map(|e| {
@@ -323,7 +340,7 @@ impl Catalog {
             let names: BTreeSet<_> = tools.iter().map(|e| alias(&e.tool)).collect();
             if names.len() == tools.len()
                 && names.iter().all(|n| n.len() <= 64 && !n.contains("__"))
-                && json!(listed).to_string().len() < 5500
+                && (as_shown || json!(listed).to_string().len() < 5500)
             {
                 return Self {
                     tools,

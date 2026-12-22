@@ -56,6 +56,7 @@ async fn an_open_stream_never_keeps_the_daemon_from_being_replaced() {
             heartbeats: true,
             cancels: true,
             progress: true,
+            returns: false,
             events,
         };
         let (_running, stop) = tokio::sync::watch::channel(false);
