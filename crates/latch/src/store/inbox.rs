@@ -1,4 +1,4 @@
-//! Paired inbox devices, and paging through what the inbox lists.
+//! Paired inbox devices, their push subscriptions, and paging through what the inbox lists.
 
 use rusqlite::{OptionalExtension, params};
 
@@ -55,6 +55,20 @@ pub struct InboxDevice {
     pub revoked_at_ms: Option<i64>,
 }
 
+/// A device's Web Push subscription (RFC 8030, keys per RFC 8291).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushSubscription {
+    pub kid: String,
+    pub endpoint: String,
+    /// The browser's P-256 key, uncompressed (65 bytes).
+    pub p256dh: Vec<u8>,
+    /// The 16-byte authentication secret.
+    pub auth: Vec<u8>,
+}
+
+/// How long the Hub remembers that it already notified an item.
+pub const NOTIFIED_KEEP_MS: i64 = 24 * 60 * 60 * 1_000;
+
 impl Store {
     pub(crate) fn ensure_inbox_tables(&self) -> Result<(), StoreError> {
         self.conn.execute_batch(q::INBOX_DDL)?;
@@ -103,12 +117,14 @@ impl Store {
     }
 
     /// Unpairs a device for good. Returns whether a paired device was revoked.
+    /// Its push subscription goes with it, in the same transaction.
     pub fn revoke_inbox_device(&self, kid: &str, now_ms: i64) -> Result<bool, StoreError> {
         self.ensure_inbox_tables()?;
-        Ok(self
-            .conn
-            .execute(q::REVOKE_INBOX_DEVICE, params![kid, now_ms])?
-            == 1)
+        let tx = self.conn.unchecked_transaction()?;
+        let revoked = tx.execute(q::REVOKE_INBOX_DEVICE, params![kid, now_ms])? == 1;
+        tx.execute(q::DELETE_INBOX_PUSH, params![kid])?;
+        tx.commit()?;
+        Ok(revoked)
     }
 
     /// Runs `f` only if the gate still waits, holding the database's writer lock from the
@@ -129,6 +145,75 @@ impl Store {
         let out = waiting.then(f);
         tx.commit()?;
         Ok(out)
+    }
+
+    /// Stores or replaces a paired device's push subscription. Returns `false`, storing
+    /// nothing, if the device is not (or no longer) paired.
+    pub fn put_push_subscription(
+        &self,
+        sub: &PushSubscription,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        self.ensure_inbox_tables()?;
+        Ok(self.conn.execute(
+            q::UPSERT_INBOX_PUSH,
+            params![sub.kid, sub.endpoint, sub.p256dh, sub.auth, now_ms],
+        )? == 1)
+    }
+
+    /// Every stored subscription, a page at a time.
+    pub fn list_push_subscriptions(&self) -> Result<Vec<PushSubscription>, StoreError> {
+        self.ensure_inbox_tables()?;
+        let mut stmt = self.conn.prepare(q::LIST_INBOX_PUSH)?;
+        let mut out: Vec<PushSubscription> = Vec::new();
+        loop {
+            let after = out.last().map_or_else(String::new, |s| s.kid.clone());
+            let page: Vec<PushSubscription> = stmt
+                .query_map(params![after, 100i64], map_push)?
+                .collect::<Result<_, _>>()?;
+            let done = page.len() < 100;
+            out.extend(page);
+            if done {
+                return Ok(out);
+            }
+        }
+    }
+
+    /// This device's subscription, if it has one.
+    pub fn get_push_subscription(&self, kid: &str) -> Result<Option<PushSubscription>, StoreError> {
+        self.ensure_inbox_tables()?;
+        Ok(self
+            .conn
+            .query_row(q::SELECT_INBOX_PUSH, params![kid], map_push)
+            .optional()?)
+    }
+
+    /// Drops a device's subscription; with `endpoint`, only if it is still that one.
+    pub fn delete_push_subscription(
+        &self,
+        kid: &str,
+        endpoint: Option<&str>,
+    ) -> Result<(), StoreError> {
+        self.ensure_inbox_tables()?;
+        match endpoint {
+            Some(e) => self
+                .conn
+                .execute(q::DELETE_INBOX_PUSH_ENDPOINT, params![kid, e])?,
+            None => self.conn.execute(q::DELETE_INBOX_PUSH, params![kid])?,
+        };
+        Ok(())
+    }
+
+    /// Records that `item` was notified. Returns `true` only the first time, so a restart or
+    /// a second Hub loop never notifies the same item twice.
+    pub fn mark_inbox_notified(&self, item: &str, now_ms: i64) -> Result<bool, StoreError> {
+        self.ensure_inbox_tables()?;
+        self.conn
+            .execute(q::PRUNE_INBOX_NOTIFIED, params![now_ms - NOTIFIED_KEEP_MS])?;
+        Ok(self
+            .conn
+            .execute(q::INSERT_INBOX_NOTIFIED, params![item, now_ms])?
+            == 1)
     }
 
     /// Up to `limit` waiting gates, soonest expiry first, after `after`.
@@ -164,6 +249,15 @@ fn map_device(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<InboxDevice, S
         paired_at_ms: row.get(3)?,
         revoked_at_ms: row.get(4)?,
     }))
+}
+
+fn map_push(row: &rusqlite::Row<'_>) -> rusqlite::Result<PushSubscription> {
+    Ok(PushSubscription {
+        kid: row.get(0)?,
+        endpoint: row.get(1)?,
+        p256dh: row.get(2)?,
+        auth: row.get(3)?,
+    })
 }
 
 #[cfg(test)]

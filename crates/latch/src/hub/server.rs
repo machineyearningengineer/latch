@@ -102,6 +102,9 @@ pub async fn start_hub_server(
     let mut ctl_shutdown = state.shutdown_tx.subscribe();
     let mut reload_shutdown = state.shutdown_tx.subscribe();
 
+    // Announces new inbox items to subscribed devices.
+    super::inbox::spawn(Arc::clone(&state));
+
     // 1. Background GitOps `hub.toml` hot-reload loop.
     let state_reload = Arc::clone(&state);
     let reload_ms = cfg.hub.hot_reload_ms.max(100);

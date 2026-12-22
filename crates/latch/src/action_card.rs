@@ -625,7 +625,7 @@ fn default_mcp_affects(route: &str, destructive: bool) -> String {
 }
 
 /// Escapes C0/C1 control characters and bidi overrides as `\u{..}` / `\n` text.
-fn escape_controls(s: &str) -> String {
+pub(crate) fn escape_controls(s: &str) -> String {
     s.chars()
         .map(|c| {
             if c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {

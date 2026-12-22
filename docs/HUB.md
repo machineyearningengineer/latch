@@ -228,12 +228,21 @@ The inbox is one page on the Hub, `https://<hub>/v1/inbox/`, where a paired phon
 2. On an iPhone, open the address in Safari, add it to the Home Screen (Share, then Add to Home Screen), and open it from there; the Home Screen app keeps its own storage, so pair it there. Elsewhere, open the address in the browser.
 3. Enter the code. The device and the Hub run SEAM's SPAKE2+ pairing ([seam/README.md](../seam/README.md#pairing)); a wrong code, or any other failure, uses it up. The device keeps a non-extractable Ed25519 key and the Hub pins it.
 4. If the Hub has no passkey yet, tap **Create passkey** on the paired device. Otherwise approvals use the one already enrolled, so choose a synced passkey that reaches the phone.
+5. Tap **Turn on notifications** and allow them. On an iPhone this works only from the Home Screen app (iOS 16.4 or later).
 
-Each request names its action, target and caller; **Details** shows the raw request and its digest. **Allow with passkey** runs one passkey ceremony whose challenge binds that gate, its request digest and expiry, the same proof as `latch hub gate --passkey`; the approval is used once. **Deny** needs no passkey. Standing grants and browser requests join the inbox once lane E2's browser records land.
+Each request names its action, target and caller; **Details** shows the raw request and its digest. **Allow with passkey** runs one passkey ceremony whose challenge binds that gate, its request digest and expiry, the same proof as `latch hub gate --passkey`; the approval is used once. **Deny** needs no passkey.
+
+Browser requests from Browser Relay wait in the same list. Each names the agent, Identity, site and action, and a payment's amount and payee. The passkey challenge binds the whole recorded request. When a request can leave a standing grant, **Allow this agent to do this here for 30 days** is ticked; untick it to allow the action once. **Standing grants** lists every live grant, and **Revoke** makes the agent ask again.
+
+A step only you can do, such as signing in at the strict level or paying on a site without an adapter, shows no approve button. Set `hub.browser_viewer_url` to the relay viewer's `https` address and it gets an **Open the browser** link; **Dismiss** clears it. Repeated requests for the same agent, Identity, site and action send one notification while the first still waits.
 
 Every inbox request is signed by the device key over the Hub's origin and the exact body, with a time within two minutes and a fresh nonce. Opening the page approves nothing. Unpair a lost device from any other paired device, or with `latch hub inbox unpair <kid>` (`latch hub inbox devices` lists them). An unpaired device's page says so and offers to pair again.
 
-[Inbox on a phone](approvals/inbox-mobile.png) and [pairing](approvals/inbox-pair.png)
+A new waiting request sends one Web Push to each subscribed device. The push is encrypted to the device (`aes128gcm`, RFC 8291) and carries only the request's ID; the notification always reads "Something is waiting for you." Tapping it opens the inbox at that request, which approves nothing by itself. A push that is lost, late or repeated changes nothing: the inbox is the source of truth, each request is announced once, and a push service that fails is not retried. The Hub signs pushes with its own VAPID key, kept `0600` in `inbox-vapid.p8` in the state directory, and accepts subscriptions only on the browsers' push services (Apple, Google, Mozilla, Microsoft). A push service that reports a subscription gone deletes it; unpairing a device deletes its subscription.
+
+To check a real phone end to end, run [scripts/live/inbox-phone.sh](../scripts/live/inbox-phone.sh); it runs its own Hub apart from your everyday one and lists what to check.
+
+[Inbox on a phone](approvals/inbox-mobile.png), [browser requests and standing grants](approvals/inbox-browser.png) and [pairing](approvals/inbox-pair.png)
 
 ### What the check protects
 

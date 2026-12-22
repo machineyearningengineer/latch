@@ -12,6 +12,8 @@ const CONTEXT = enc.encode('latch-inbox/v1/request\0')
 let device = null
 let busy = false
 let loaded = false
+let lastVapid = null
+let viewer = null
 
 function status(text, error = false) {
   el('status').textContent = text
@@ -152,6 +154,8 @@ const minutes = (ms) => Math.max(0, Math.round(ms / 60000))
 
 // Details the person opened, kept open across refreshes.
 const opened = new Set()
+// Requests whose "remember" the person unticked, kept across refreshes.
+const once = new Set()
 let scrolled = false
 
 async function act(button, work) {
@@ -169,28 +173,70 @@ async function act(button, work) {
   }
 }
 
-function permission(item, now) {
+// An amount in the currency's minor units, as SEAM's adapters report it.
+function money({ minor, currency }) {
+  const places = new Intl.NumberFormat('en', { style: 'currency', currency }).resolvedOptions().maximumFractionDigits
+  const digits = minor.padStart(places + 1, '0')
+  return `${digits.slice(0, digits.length - places)}${places ? `.${digits.slice(-places)}` : ''} ${currency}`
+}
+
+function waiting(item, now) {
   const card = node('article', { className: item.destructive ? 'item waiting destructive' : 'item waiting', id: `item-${item.id}` })
   card.append(node('h3', { textContent: item.headline }))
-  for (const [label, value] of item.fields || []) card.append(node('div', { className: 'meta', textContent: `${label.padEnd(9)} ${value}` }))
+  const fields = [...(item.fields || []), ...(item.amount ? [['Amount', money(item.amount)]] : [])]
+  for (const [label, value] of fields) card.append(node('div', { className: 'meta', textContent: `${label.padEnd(9)} ${value}` }))
   card.append(node('div', { className: 'meta', textContent: `Expires in ${minutes(item.expires_at_ms - now)} min` }))
   const details = node('details', { open: opened.has(item.id) }, node('summary', { textContent: 'Details' }), node('pre', { textContent: item.details }))
   details.ontoggle = () => { if (details.open) opened.add(item.id); else opened.delete(item.id) }
   card.append(details)
+  const browser = item.kind === 'browser'
+  if (item.kind === 'human_step') {
+    const dismiss = node('button', { className: 'deny', textContent: 'Dismiss' })
+    dismiss.onclick = () => act(dismiss, async () => {
+      await api({ type: 'browser_deny', request: item.id })
+      status('Dismissed.')
+    })
+    const open = viewer
+      ? node('a', { className: 'button primary', href: viewer, target: '_blank', rel: 'noopener noreferrer', textContent: 'Open the browser' })
+      : null
+    if (!open) card.append(node('div', { className: 'meta', textContent: 'Do this step in the relay viewer.' }))
+    card.append(node('div', { className: 'row' }, open, dismiss))
+    return card
+  }
+  let remember = null
+  if (item.remember) {
+    remember = node('input', { type: 'checkbox', checked: !once.has(item.id) })
+    remember.onchange = () => { if (remember.checked) once.delete(item.id); else once.add(item.id) }
+    card.append(node('label', { className: 'remember' }, remember, 'Allow this agent to do this here for 30 days'))
+  }
   const approve = node('button', { className: 'primary', textContent: `${item.verb || 'Allow'} with passkey` })
   const deny = node('button', { className: 'deny', textContent: 'Deny' })
   approve.onclick = () => act(approve, async () => {
-    const start = await api({ type: 'approve_start', gate: item.id })
+    const kept = Boolean(remember && remember.checked)
+    const start = await api(browser
+      ? { type: 'browser_approve_start', request: item.id, remember: kept }
+      : { type: 'approve_start', gate: item.id })
     const credential = await navigator.credentials.get({ publicKey: publicKeyOptions(start.get) })
     await api({ type: 'approve_finish', ticket: start.ticket, response: credentialJson(credential) })
-    status('Approved. It can be used once.')
+    status(kept ? 'Approved, and allowed for 30 days.' : 'Approved. It can be used once.')
   })
   deny.onclick = () => act(deny, async () => {
-    await api({ type: 'deny', gate: item.id })
+    await api(browser ? { type: 'browser_deny', request: item.id } : { type: 'deny', gate: item.id })
     status('Denied.')
   })
   card.append(node('div', { className: 'row' }, approve, deny))
   return card
+}
+
+function standingGrant(g) {
+  const revoke = node('button', { className: 'deny', textContent: 'Revoke' })
+  revoke.onclick = () => act(revoke, async () => {
+    await api({ type: 'revoke_grant', grant: g.id })
+    status('Revoked. The agent has to ask again.')
+  })
+  return node('div', { className: 'item' }, node('h3', { textContent: `${g.agent} may ${g.class} on ${g.origin}` }),
+    node('div', { className: 'meta', textContent: `Identity  ${g.identity}\nUntil     ${new Date(g.expires_at_ms).toLocaleDateString()}` }),
+    node('div', { className: 'row' }, revoke))
 }
 
 function pairedDevice(d) {
@@ -289,18 +335,82 @@ async function refreshOnce() {
   el('pairing').hidden = true
   el('inbox').hidden = false
   el('enroll').hidden = data.passkey
+  lastVapid = data.vapid
+  syncPush(data)
   if (!loaded) {
     loaded = true
     status('')
   }
   const now = data.now_ms
-  list('items', data.items.map((i) => permission(i, now)), 'Nothing is waiting.')
+  viewer = data.viewer
+  const items = [...data.items, ...data.browser].sort((a, b) => a.expires_at_ms - b.expires_at_ms)
+  list('items', items.map((i) => waiting(i, now)), 'Nothing is waiting.')
+  list('grants', data.grants.map(standingGrant), 'No standing grants.')
   list('devices', data.devices.map(pairedDevice), 'No paired devices.')
   const wanted = !scrolled && location.hash.startsWith('#item=') && el(`item-${location.hash.slice(6)}`)
   if (wanted) {
     scrolled = true
     wanted.scrollIntoView()
   }
+}
+
+// Web Push needs a service worker and, on iPhone, a Home Screen install.
+const pushable = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window
+
+async function subscription(vapid, create) {
+  const reg = await navigator.serviceWorker.register('sw.js', { scope: './' })
+  await navigator.serviceWorker.ready
+  let sub = await reg.pushManager.getSubscription()
+  // A subscription made for another Hub key can never deliver; drop it.
+  const key = sub && sub.options && sub.options.applicationServerKey
+  if (key && b64url(new Uint8Array(key)) !== vapid) {
+    await sub.unsubscribe()
+    sub = null
+  }
+  if (!sub && create) {
+    sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: unb64url(vapid) })
+  }
+  return sub
+}
+
+async function sendSubscription(sub) {
+  const json = sub.toJSON()
+  await api({ type: 'subscribe', endpoint: json.endpoint, p256dh: json.keys.p256dh, auth: json.keys.auth })
+}
+
+// Whether this browser holds a live subscription for the key last checked.
+let pushChecked = null
+let pushLocal = false
+async function syncPush(data) {
+  const can = Boolean(data.vapid) && pushable()
+  const granted = can && Notification.permission === 'granted'
+  // Once per page load and key: browsers rotate subscriptions, and the Hub
+  // may have forgotten this one, so check it locally and send it again.
+  if (granted && pushChecked !== data.vapid) {
+    pushChecked = data.vapid
+    try {
+      const sub = await subscription(data.vapid, false)
+      pushLocal = Boolean(sub)
+      if (sub) await sendSubscription(sub)
+    } catch {
+      pushLocal = false
+    }
+  }
+  // The button stays until both the Hub and this browser have a subscription.
+  el('notify').hidden = !can || (granted && data.push && pushLocal)
+}
+
+async function turnOnNotifications() {
+  if (!pushable()) throw new Error('This browser cannot show notifications. On an iPhone, open the inbox from the Home Screen.')
+  const vapid = lastVapid
+  if (await Notification.requestPermission() !== 'granted') {
+    throw new Error('Notifications are blocked. Allow them in the browser settings, then try again.')
+  }
+  await sendSubscription(await subscription(vapid, true))
+  pushChecked = vapid
+  pushLocal = true
+  el('notify').hidden = true
+  status('Notifications are on.')
 }
 
 function showPairing() {
@@ -332,6 +442,7 @@ el('enroll-button').onclick = () => act(el('enroll-button'), async () => {
   await api({ type: 'enroll_finish', ticket: start.ticket, response: credentialJson(credential) })
   status('Passkey created.')
 })
+el('notify-button').onclick = () => act(el('notify-button'), turnOnNotifications)
 document.addEventListener('visibilitychange', () => { if (!document.hidden && !busy) refresh() })
 setInterval(() => { if (!document.hidden && !busy) refresh() }, 15000)
 

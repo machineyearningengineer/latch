@@ -65,6 +65,14 @@ url = "2.5"
 uuid = { version = "1.16", features = ["v7"] }
 zeroize = { version = "1.8", features = ["derive"] }
 
+# Pairing's scrypt is slow by design. Optimize its arithmetic in debug builds
+# too, or each test pairing takes many seconds.
+[profile.dev.package]
+scrypt.opt-level = 3
+salsa20.opt-level = 3
+pbkdf2.opt-level = 3
+sha2.opt-level = 3
+
 [profile.release]
 lto = true
 codegen-units = 1

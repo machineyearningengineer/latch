@@ -186,8 +186,8 @@ async fn paired_device_lists_and_approves_with_one_passkey_ceremony() {
 
     // Two permission requests wait in one list.
     let store = Store::open(&home.join("state.db")).unwrap();
-    let order = pending(&store, 1, 60_000);
-    let other = pending(&store, 2, 60_000);
+    let order = pending(&store, 1, 600_000);
+    let other = pending(&store, 2, 600_000);
     let (_, list) = api(&mut hub, &device, list_op.clone()).await;
     let items = list["items"].as_array().unwrap();
     assert_eq!(items.len(), 2);
@@ -242,7 +242,7 @@ async fn paired_device_lists_and_approves_with_one_passkey_ceremony() {
 
     // Every waiting request is listed, a page at a time.
     for n in 100..160u8 {
-        pending_on(&store, n, &format!("route{}", n % 2), 60_000);
+        pending_on(&store, n, &format!("route{}", n % 2), 600_000);
     }
     let (_, list) = api(&mut hub, &device, list_op.clone()).await;
     let mut items = list["items"].as_array().unwrap().clone();

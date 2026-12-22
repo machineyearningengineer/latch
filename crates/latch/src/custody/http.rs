@@ -1,6 +1,6 @@
 //! Hardened outbound HTTP client helpers (no redirects, bogon SSRF guard, sensitive headers).
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use http::HeaderValue;
@@ -44,6 +44,15 @@ pub fn build_safe_client_without_deadline() -> Result<reqwest::Client, CustodyEr
 /// Set `allow_loopback = true` only for explicitly configured local desktop routes
 /// (e.g., `kino` on `http://127.0.0.1:45680/mcp`) or local test fixtures.
 pub async fn validate_outbound_url(url: &Url, allow_loopback: bool) -> Result<(), CustodyError> {
+    resolve_outbound_url(url, allow_loopback).await.map(|_| ())
+}
+
+/// Like [`validate_outbound_url`], returning the addresses it checked, for
+/// [`build_pinned_client`].
+pub async fn resolve_outbound_url(
+    url: &Url,
+    allow_loopback: bool,
+) -> Result<Vec<SocketAddr>, CustodyError> {
     let scheme = url.scheme();
     if scheme != "https" && !(allow_loopback && scheme == "http") {
         return Err(CustodyError::SsrfBlocked(format!(
@@ -61,22 +70,44 @@ pub async fn validate_outbound_url(url: &Url, allow_loopback: bool) -> Result<()
         .await
         .map_err(|e| CustodyError::Http(format!("dns lookup failed for {host}: {e}")))?;
 
-    let mut saw_any = false;
+    let mut checked = Vec::new();
     for sock_addr in addrs {
-        saw_any = true;
         if is_bogon_ip(sock_addr.ip(), allow_loopback) {
             return Err(CustodyError::SsrfBlocked(format!(
                 "blocked private/bogon IP {} for host {host}",
                 sock_addr.ip()
             )));
         }
+        checked.push(sock_addr);
     }
-    if !saw_any {
+    if checked.is_empty() {
         return Err(CustodyError::SsrfBlocked(format!(
             "no DNS records for {host}"
         )));
     }
-    Ok(())
+    Ok(checked)
+}
+
+/// Like [`build_safe_client`], but `host` connects only to `addrs`, the addresses
+/// [`resolve_outbound_url`] checked, so a DNS answer that changes after the check is never
+/// used.
+pub fn build_pinned_client(
+    timeout: Duration,
+    host: &str,
+    addrs: &[SocketAddr],
+) -> Result<reqwest::Client, CustodyError> {
+    reqwest::Client::builder()
+        .redirect(Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(timeout)
+        .resolve_to_addrs(host, addrs)
+        .user_agent(format!(
+            "{}/{}",
+            latch_kernel::brand::APP_NAME,
+            env!("CARGO_PKG_VERSION")
+        ))
+        .build()
+        .map_err(|e| CustodyError::Http(e.to_string()))
 }
 
 /// Constructs an HTTP `Authorization: Bearer ...` header marked `sensitive(true)`
