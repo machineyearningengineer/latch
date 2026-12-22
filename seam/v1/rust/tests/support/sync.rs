@@ -18,32 +18,31 @@ use latch_seam::validate::Target::{
 use serde_json::{Value, json};
 
 use super::build::signed;
-use super::reject::flip_first;
 use super::{Case, Input, MESSAGE_REFUSED, NOW_MS, bytes32, from, key};
 
-const SITE: &str = "example.com";
+pub(super) const SITE: &str = "example.com";
 
-fn kid(label: &str) -> String {
+pub(super) fn kid(label: &str) -> String {
     key_id(&key(label).verifying_key())
 }
 
-fn x25519(label: &str) -> String {
+pub(super) fn x25519(label: &str) -> String {
     b64url_encode(&bytes32(label))
 }
 
 /// The host's current sealing key: synthetic bytes, not a real X25519 key.
-fn sealing_key() -> String {
+pub(super) fn sealing_key() -> String {
     x25519("host sealing key")
 }
 
-fn with(mut v: Value, f: impl FnOnce(&mut Value)) -> Value {
+pub(super) fn with(mut v: Value, f: impl FnOnce(&mut Value)) -> Value {
     f(&mut v);
     v
 }
 
 /// A jar for the site, sealed to the current key under the current epoch
 /// and recipe, exported a minute ago: the host imports it.
-fn jar() -> Value {
+pub(super) fn jar() -> Value {
     let mut ct = bytes32("sealed jar").to_vec();
     ct.extend_from_slice(&bytes32("sealed jar tag")[..16]);
     json!({
@@ -60,7 +59,7 @@ fn jar() -> Value {
     })
 }
 
-fn frame(kind: &str) -> Value {
+pub(super) fn frame(kind: &str) -> Value {
     let mut v = json!({ "type": kind, "seq": 5, "logouts": 1, "site": SITE });
     if kind != "logout" {
         v["epoch"] = json!(3);
@@ -71,7 +70,7 @@ fn frame(kind: &str) -> Value {
 /// What the host knows: the key is a member it last heard seq 4 from; sync
 /// is on and the host current; recipe versions 1 and 2; the site at epoch
 /// 3, selected, with no valid session in the host's browser.
-fn host() -> Value {
+pub(super) fn host() -> Value {
     json!({
         "member": true,
         "last_seq": 4,
@@ -87,17 +86,17 @@ fn host() -> Value {
     })
 }
 
-fn to_host(signer: &str, payload_type: PayloadType, payload: &Value) -> Value {
+pub(super) fn to_host(signer: &str, payload_type: PayloadType, payload: &Value) -> Value {
     json!({ "type": "frame", "frame": signed(signer, payload_type, payload) })
 }
 
-fn frame_context(host: Value, outcome: Option<&str>) -> Value {
+pub(super) fn frame_context(host: Value, outcome: Option<&str>) -> Value {
     json!({ "keys": ["device"], "sync_host": host, "outcome": outcome })
 }
 
 /// A frame from the device key the host decides, and the outcome it must
 /// reach.
-fn decided(
+pub(super) fn decided(
     name: &'static str,
     description: &'static str,
     payload: Value,
@@ -114,7 +113,12 @@ fn decided(
     }
 }
 
-fn plain(name: &'static str, message: Target, description: &'static str, v: Value) -> Case {
+pub(super) fn plain(
+    name: &'static str,
+    message: Target,
+    description: &'static str,
+    v: Value,
+) -> Case {
     Case {
         name,
         message,
@@ -125,7 +129,7 @@ fn plain(name: &'static str, message: Target, description: &'static str, v: Valu
     }
 }
 
-fn no(
+pub(super) fn no(
     name: &'static str,
     message: Target,
     tag: E,
@@ -144,7 +148,7 @@ fn no(
 }
 
 /// The host's state as the device key reads it.
-fn state(state_seq: u64) -> Value {
+pub(super) fn state(state_seq: u64) -> Value {
     json!({
         "state_seq": state_seq,
         "sync": "on",
@@ -157,21 +161,21 @@ fn state(state_seq: u64) -> Value {
     })
 }
 
-fn outcome_reply() -> Value {
+pub(super) fn outcome_reply() -> Value {
     json!({ "type": "outcome", "key_id": kid("device"), "seq": 5, "outcome": "import", "state": state(7) })
 }
 
-fn state_reply() -> Value {
+pub(super) fn state_reply() -> Value {
     json!({ "type": "state", "key_id": kid("device"), "nonce": b64url_encode(&bytes32("state read")), "state": state(7) })
 }
 
-fn to_extension(signer: &str, payload: &Value) -> Value {
+pub(super) fn to_extension(signer: &str, payload: &Value) -> Value {
     json!({ "type": "reply", "reply": signed(signer, PayloadType::SyncReply, payload) })
 }
 
 /// The extension has frame 5 and one state read open, and last applied
 /// state 6.
-fn open_context() -> Value {
+pub(super) fn open_context() -> Value {
     json!({
         "keys": ["host"],
         "open": {
@@ -183,11 +187,11 @@ fn open_context() -> Value {
     })
 }
 
-fn member() -> Value {
+pub(super) fn member() -> Value {
     json!({ "type": "member", "key_id": kid("device"), "granted_at_ms": NOW_MS - 1_000 })
 }
 
-fn member_context() -> Value {
+pub(super) fn member_context() -> Value {
     json!({ "keys": ["provider"], "requested": [kid("device")] })
 }
 
@@ -554,208 +558,6 @@ pub fn accept_cases() -> Vec<Case> {
                 "key": b64url_encode(key("device").verifying_key().as_bytes()),
                 "label": "Work laptop",
             }),
-        ),
-    ]
-}
-
-pub fn reject_cases() -> Vec<Case> {
-    let ctx = || Some(frame_context(host(), Some("import")));
-    let mut flipped = signed("device", PayloadType::Sync, &jar());
-    flipped["sig"] = json!(flip_first(flipped["sig"].as_str().unwrap_or_default()));
-    let frame_of = |payload: Value| to_host("device", PayloadType::Sync, &payload);
-    let reply_of = |payload: Value| to_extension("host", &payload);
-    vec![
-        no(
-            "sync-frame-unknown-key",
-            SyncToHost,
-            E::AuthUnknownKey,
-            "A frame signed by a device key not paired with this host.",
-            to_host("other-device", PayloadType::Sync, &jar()),
-            ctx(),
-        ),
-        no(
-            "sync-frame-bad-signature",
-            SyncToHost,
-            E::AuthBadSignature,
-            "One bit of the frame's signature flipped.",
-            json!({ "type": "frame", "frame": flipped }),
-            ctx(),
-        ),
-        no(
-            "sync-frame-wrong-payload-type",
-            SyncToHost,
-            E::AuthWrongPayloadType,
-            "A frame signed as a sync reply.",
-            to_host("device", PayloadType::SyncReply, &jar()),
-            ctx(),
-        ),
-        no(
-            "sync-frame-seq-zero",
-            SyncToHost,
-            E::SchemaInvalid,
-            "Sequence numbers start at 1.",
-            frame_of(with(jar(), |v| v["seq"] = json!(0))),
-            ctx(),
-        ),
-        no(
-            "sync-jar-unsealed",
-            SyncToHost,
-            E::SchemaInvalid,
-            "A jar must be sealed.",
-            frame_of(with(jar(), |v| {
-                v.as_object_mut().map(|o| o.remove("sealed"));
-            })),
-            ctx(),
-        ),
-        no(
-            "sync-jar-values-in-clear",
-            SyncToHost,
-            E::SchemaInvalid,
-            "A jar carries its values only sealed; any other field is refused.",
-            frame_of(with(jar(), |v| {
-                v["cookies"] = json!([{ "name": "sid", "value": "synthetic" }])
-            })),
-            ctx(),
-        ),
-        no(
-            "sync-jar-short-ciphertext",
-            SyncToHost,
-            E::SchemaInvalid,
-            "A ciphertext shorter than its 16-byte tag.",
-            frame_of(with(jar(), |v| {
-                v["sealed"]["ct"] = json!(b64url_encode(&[7u8; 8]))
-            })),
-            ctx(),
-        ),
-        no(
-            "sync-frame-unknown-type",
-            SyncToHost,
-            E::SchemaInvalid,
-            "No frame type exports a jar out of the host.",
-            frame_of(with(frame("select"), |v| v["type"] = json!("export"))),
-            ctx(),
-        ),
-        no(
-            "sync-frame-bad-site",
-            SyncToHost,
-            E::SchemaInvalid,
-            "Site IDs are lower case, as the recipe names them.",
-            frame_of(with(frame("select"), |v| v["site"] = json!("Example.com"))),
-            ctx(),
-        ),
-        no(
-            "sync-frame-missing",
-            SyncToHost,
-            E::SchemaInvalid,
-            "A frame message without its envelope.",
-            json!({ "type": "frame" }),
-            None,
-        ),
-        no(
-            "sync-reply-locked-on",
-            SyncToExtension,
-            E::SchemaInvalid,
-            "A state with the switch locked but sync on, which no host holds.",
-            reply_of(with(outcome_reply(), |v| {
-                v["state"]["locked"] = json!(true)
-            })),
-            Some(open_context()),
-        ),
-        no(
-            "sync-reply-duplicate-site",
-            SyncToExtension,
-            E::SchemaInvalid,
-            "A state listing one site twice, under two epochs.",
-            reply_of(with(outcome_reply(), |v| {
-                v["state"]["sites"] = json!([
-                    { "site": SITE, "epoch": 3, "selected": true, "recipe_version": 2 },
-                    { "site": SITE, "epoch": 4, "selected": false, "recipe_version": 2 },
-                ])
-            })),
-            Some(open_context()),
-        ),
-        no(
-            "sync-reply-unknown-seq",
-            SyncToExtension,
-            E::MeaningUnknownOperation,
-            "A decision on frame 6, which the extension never sent.",
-            reply_of(with(outcome_reply(), |v| v["seq"] = json!(6))),
-            Some(open_context()),
-        ),
-        no(
-            "sync-reply-other-key",
-            SyncToExtension,
-            E::MeaningUnknownOperation,
-            "A decision meant for another device key.",
-            reply_of(with(outcome_reply(), |v| {
-                v["key_id"] = json!(kid("other-device"))
-            })),
-            Some(open_context()),
-        ),
-        no(
-            "sync-reply-unknown-nonce",
-            SyncToExtension,
-            E::MeaningUnknownOperation,
-            "A state answer to a read the extension did not make.",
-            reply_of(with(state_reply(), |v| {
-                v["nonce"] = json!(b64url_encode(&bytes32("other read")))
-            })),
-            Some(open_context()),
-        ),
-        no(
-            "sync-reply-stale-state",
-            SyncToExtension,
-            E::MeaningStaleSequence,
-            "A state older than the one the extension last applied.",
-            reply_of(with(outcome_reply(), |v| {
-                v["state"]["state_seq"] = json!(5)
-            })),
-            Some(open_context()),
-        ),
-        no(
-            "sync-reply-not-host",
-            SyncToExtension,
-            E::AuthUnknownKey,
-            "A reply signed by a device key, not the host's.",
-            to_extension("device", &outcome_reply()),
-            Some(open_context()),
-        ),
-        no(
-            "sync-reply-wrong-payload-type",
-            SyncToExtension,
-            E::AuthWrongPayloadType,
-            "A host reply signed as a sync frame.",
-            json!({ "type": "reply", "reply": signed("host", PayloadType::Sync, &outcome_reply()) }),
-            Some(open_context()),
-        ),
-        no(
-            "sync-member-not-requested",
-            ProviderToHost,
-            E::MeaningUnknownOperation,
-            "A grant for a key the host never asked about.",
-            json!({ "type": "member", "member": signed("provider", PayloadType::Member, &with(member(), |v| v["key_id"] = json!(kid("other-device")))) }),
-            Some(member_context()),
-        ),
-        no(
-            "sync-member-unknown-key",
-            ProviderToHost,
-            E::AuthUnknownKey,
-            "A grant signed by a key that is not the provider's.",
-            json!({ "type": "member", "member": signed("other-provider", PayloadType::Member, &member()) }),
-            Some(member_context()),
-        ),
-        no(
-            "sync-member-request-no-label",
-            HostToProvider,
-            E::SchemaInvalid,
-            "A member request must say what the person called the device.",
-            json!({
-                "type": "member_request",
-                "request_id": "mr-1",
-                "key": b64url_encode(key("device").verifying_key().as_bytes()),
-                "label": "",
-            }),
-            None,
         ),
     ]
 }

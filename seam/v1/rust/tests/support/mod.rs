@@ -26,6 +26,7 @@ pub mod reject;
 pub mod reject_more;
 pub mod suite;
 pub mod sync;
+pub mod sync_reject;
 
 use std::collections::BTreeMap;
 
