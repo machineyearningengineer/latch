@@ -14,6 +14,8 @@ use crate::sym::ascii;
 fn rejected(attack: &str) {
     let prefix = ascii::<3>(1);
     kani::assume(CanonicalPath::parse(&prefix).is_ok());
+    kani::cover!(prefix == "/", "the attack alone");
+    kani::cover!(prefix != "/", "the attack after a non-root prefix");
     let combined = if prefix == "/" {
         attack.to_owned()
     } else {

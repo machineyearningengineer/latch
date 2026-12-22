@@ -56,6 +56,8 @@ ideal_crypto! {
             allow_unpriced: true,
         });
         let target = target();
+        kani::cover!(!ctx.satisfied_needs.is_empty(), "another need is satisfied");
+        kani::cover!(ctx.satisfied_needs.is_empty(), "no need is satisfied");
 
         let eval = policy.evaluate(&target, &ctx);
         assert_eq!(eval.verdict, Verdict::Deny);

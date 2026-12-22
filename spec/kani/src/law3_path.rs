@@ -20,12 +20,14 @@ fn law3_canonical_path_idempotent_and_safe() {
     // Every path the proptest generates (`/`, or `/` and segments of
     // `[A-Za-z0-9_-]` joined by `/`) is accepted unchanged.
     if in_valid_grammar(&raw) {
+        kani::cover!(raw != "/", "a valid path other than `/`");
         assert_eq!(result.as_ref().map(CanonicalPath::as_str), Ok(raw.as_str()));
     }
     let Ok(parsed) = result else {
         return;
     };
     let text = parsed.as_str();
+    kani::cover!(text != raw, "a path accepted in another form");
     assert_eq!(CanonicalPath::parse(text).as_ref(), Ok(&parsed));
 
     assert!(text.starts_with('/'));
@@ -46,6 +48,7 @@ fn law3_canonical_path_idempotent_and_safe() {
         child.push_str("/c");
         let child = CanonicalPath::parse(&child).unwrap();
         assert!(child.matches_prefix(&parsed));
+        kani::cover!(true, "a non-root path is checked");
     }
 }
 

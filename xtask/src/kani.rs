@@ -261,7 +261,7 @@ fn prove_group(root: &Path, harnesses: &[&str], memcmp_bound: u32) -> Result<(),
     }
     // Kani requires `--cbmc-args` to come last.
     args.extend(["--cbmc-args", "--unwindset", &unwindset]);
-    run_kani(root, &args, harnesses.len())
+    run_kani(root, &args, harnesses.len(), Covers::Required)
 }
 
 /// latch-kernel's own harnesses, each named, so an empty list fails instead
@@ -275,14 +275,14 @@ fn prove_kernel(root: &Path) -> Result<(), String> {
     for harness in &harnesses {
         args.extend(["--harness", harness.as_str()]);
     }
-    run_kani(root, &args, harnesses.len())
+    run_kani(root, &args, harnesses.len(), Covers::Optional)
 }
 
 /// Runs `cargo` with `args`, echoing its output, and fails unless it exits 0,
 /// Kani checked exactly `expected` harnesses and every `kani::cover!` was
 /// satisfied: Kani 0.68 exits 0 with an unsatisfied cover, which would let a
 /// harness whose interesting case became unreachable pass.
-fn run_kani(root: &Path, args: &[&str], expected: usize) -> Result<(), String> {
+fn run_kani(root: &Path, args: &[&str], expected: usize, covers: Covers) -> Result<(), String> {
     let mut child = Command::new("cargo")
         .current_dir(root)
         .args(args)
@@ -303,40 +303,100 @@ fn run_kani(root: &Path, args: &[&str], expected: usize) -> Result<(), String> {
     if !status.success() {
         return Err(format!("`cargo {}` exited with {status}", args.join(" ")));
     }
-    check_output(&output, expected)
+    check_output(&output, expected, covers)
 }
 
-/// Checks Kani's output: `expected` harnesses checked, each successful, and
-/// every cover property satisfied.
-fn check_output(output: &str, expected: usize) -> Result<(), String> {
-    let checked = output
-        .lines()
-        .filter(|l| l.starts_with("Checking harness "))
-        .count();
-    let passed = output
-        .lines()
-        .filter(|l| l.trim() == "VERIFICATION:- SUCCESSFUL")
-        .count();
-    if checked != expected || passed != expected {
-        return Err(format!(
-            "kani: expected {expected} harnesses checked and verified, saw {checked} checked and {passed} verified"
-        ));
-    }
+/// Whether each harness must report a satisfied `kani::cover!`. The law
+/// harnesses each carry at least one, which shows their assumptions leave
+/// some input; latch-kernel's own harnesses carry none.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Covers {
+    Required,
+    Optional,
+}
+
+/// Checks Kani's output: `expected` harnesses checked, and in each harness's
+/// block one `VERIFICATION:- SUCCESSFUL`, a `** 0 of N failed` summary with
+/// N > 0 (a harness whose body never runs checks nothing and still passes),
+/// and every cover property satisfied, with at least one when `covers` is
+/// `Required`.
+fn check_output(output: &str, expected: usize, covers: Covers) -> Result<(), String> {
+    let mut blocks: Vec<(&str, Vec<&str>)> = Vec::new();
     for line in output.lines() {
-        let Some(rest) = line.trim().strip_prefix("** ") else {
-            continue;
-        };
-        // `** N of M cover properties satisfied`, which may end with a note
-        // such as ` (2 unreachable)`.
-        let Some((counts, _)) = rest.split_once(" cover properties satisfied") else {
-            continue;
-        };
-        let mut parts = counts.split(" of ");
-        if parts.next() != parts.next() {
-            return Err(format!("kani: an unsatisfied cover: `{}`", line.trim()));
+        if let Some(name) = line.strip_prefix("Checking harness ") {
+            blocks.push((name.trim_end_matches("..."), Vec::new()));
+        } else if let Some((_, lines)) = blocks.last_mut() {
+            lines.push(line.trim());
         }
     }
+    if blocks.len() != expected {
+        return Err(format!(
+            "kani: expected {expected} harnesses checked, saw {}",
+            blocks.len()
+        ));
+    }
+    for (name, lines) in &blocks {
+        check_harness(lines, covers).map_err(|e| format!("kani: harness {name}: {e}"))?;
+    }
     Ok(())
+}
+
+fn check_harness(lines: &[&str], covers: Covers) -> Result<(), String> {
+    let verified = lines
+        .iter()
+        .filter(|l| **l == "VERIFICATION:- SUCCESSFUL")
+        .count();
+    if verified != 1 {
+        return Err("not verified".to_owned());
+    }
+    let mut checks = 0;
+    let mut cover_lines = 0;
+    for line in lines {
+        let Some(rest) = line.strip_prefix("** ") else {
+            continue;
+        };
+        // `** N of M failed` or `** N of M cover properties satisfied`, either
+        // of which may end with a note such as ` (2 unreachable)`.
+        if let Some((counts, _)) = rest.split_once(" cover properties satisfied") {
+            let (n, m) = counts_of(counts, line)?;
+            if n != m {
+                return Err(format!("an unsatisfied cover: `{line}`"));
+            }
+            if m == 0 {
+                return Err(format!("no cover properties: `{line}`"));
+            }
+            cover_lines += 1;
+        } else if let Some((counts, _)) = rest.split_once(" failed") {
+            let (n, m) = counts_of(counts, line)?;
+            if n != 0 {
+                return Err(format!("a failed check: `{line}`"));
+            }
+            if m == 0 {
+                return Err(format!("no properties checked: `{line}`"));
+            }
+            checks += 1;
+        }
+    }
+    if checks != 1 {
+        return Err(format!(
+            "expected one `** 0 of N failed` summary, saw {checks}"
+        ));
+    }
+    if covers == Covers::Required && cover_lines != 1 {
+        return Err(
+            "no cover summary: each law harness needs a satisfied `kani::cover!`".to_owned(),
+        );
+    }
+    Ok(())
+}
+
+fn counts_of(counts: &str, line: &str) -> Result<(u64, u64), String> {
+    let parse = |s: Option<&str>| s.and_then(|s| s.trim().parse::<u64>().ok());
+    let mut parts = counts.split(" of ");
+    match (parse(parts.next()), parse(parts.next()), parts.next()) {
+        (Some(n), Some(m), None) => Ok((n, m)),
+        _ => Err(format!("unreadable summary: `{line}`")),
+    }
 }
 
 /// Every harness in `spec/kani`, checked to belong to a law with a `memcmp`
@@ -534,22 +594,40 @@ mod tests {
         }
     }
 
-    const RUN: &str = "Checking harness a...\n\nVERIFICATION RESULT:\n ** 0 of 3 failed\n\n ** 2 of 2 cover properties satisfied\n\n\nVERIFICATION:- SUCCESSFUL\nChecking harness b...\n\nVERIFICATION RESULT:\n ** 0 of 1 failed\n\nVERIFICATION:- SUCCESSFUL\n";
+    const RUN: &str = "Checking harness a...\n\nVERIFICATION RESULT:\n ** 0 of 3 failed (1 unreachable)\n\n ** 2 of 2 cover properties satisfied\n\n\nVERIFICATION:- SUCCESSFUL\nChecking harness b...\n\nVERIFICATION RESULT:\n ** 0 of 1 failed\n\n ** 1 of 1 cover properties satisfied\n\nVERIFICATION:- SUCCESSFUL\n";
 
     #[test]
     fn output_needs_every_harness_verified_and_every_cover_satisfied() {
-        assert!(check_output(RUN, 2).is_ok());
-        assert!(check_output(RUN, 3).is_err());
+        assert!(check_output(RUN, 2, Covers::Required).is_ok());
+        assert!(check_output(RUN, 3, Covers::Required).is_err());
         let unsatisfied = RUN.replace("2 of 2 cover", "1 of 2 cover");
-        assert!(check_output(&unsatisfied, 2).is_err());
+        assert!(check_output(&unsatisfied, 2, Covers::Required).is_err());
         // Kani 0.68's line when assumptions make covers unreachable.
         let unreachable = RUN.replace(
             "2 of 2 cover properties satisfied",
             "0 of 2 cover properties satisfied (2 unreachable)",
         );
-        assert!(check_output(&unreachable, 2).is_err());
+        assert!(check_output(&unreachable, 2, Covers::Required).is_err());
         let failed = RUN.replacen("VERIFICATION:- SUCCESSFUL", "VERIFICATION:- FAILED", 1);
-        assert!(check_output(&failed, 2).is_err());
+        assert!(check_output(&failed, 2, Covers::Required).is_err());
+        // Both successes in one block do not make up for the other.
+        let moved = RUN.replacen("\nVERIFICATION:- SUCCESSFUL\nChecking", "\nChecking", 1)
+            + "VERIFICATION:- SUCCESSFUL\n";
+        assert!(check_output(&moved, 2, Covers::Required).is_err());
+    }
+
+    #[test]
+    fn output_refuses_a_harness_that_checks_nothing() {
+        // A body that never runs: Kani 0.68 reports success with no checks.
+        let empty = RUN.replace(" ** 0 of 1 failed", " ** 0 of 0 failed");
+        assert!(check_output(&empty, 2, Covers::Optional).is_err());
+        let missing = RUN.replace(" ** 0 of 1 failed\n", "");
+        assert!(check_output(&missing, 2, Covers::Optional).is_err());
+        let no_covers = RUN.replace(" ** 1 of 1 cover properties satisfied\n", "");
+        assert!(check_output(&no_covers, 2, Covers::Required).is_err());
+        assert!(check_output(&no_covers, 2, Covers::Optional).is_ok());
+        let zero_covers = RUN.replace("1 of 1 cover", "0 of 0 cover");
+        assert!(check_output(&zero_covers, 2, Covers::Optional).is_err());
     }
 
     #[test]

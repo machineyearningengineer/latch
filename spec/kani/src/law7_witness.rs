@@ -53,6 +53,8 @@ fn witness_soundness(obo: Option<Policy>) {
     let empty = ctx.satisfied_needs.is_empty();
     kani::cover!(empty && verdict == Verdict::Allow, "Allow, empty context");
     kani::cover!(empty && verdict == Verdict::Gate, "Gate, empty context");
+    kani::cover!(verdict == Verdict::Deny, "Deny");
+    kani::cover!(verdict == Verdict::Hide, "Hide");
     let digest = frame.canonical_digest();
     let unapproved = authorize_hop(&lease, &policy, obo.as_ref(), &frame, &ctx, None);
 
@@ -73,6 +75,10 @@ fn witness_soundness(obo: Option<Policy>) {
                 request_digest: kani::any(),
             };
             kani::assume(wrong.lease_id != lease.jti() || wrong.request_digest != digest);
+            kani::cover!(
+                wrong.lease_id == lease.jti(),
+                "a wrong digest for this lease"
+            );
             assert_eq!(
                 authorize_hop(&lease, &policy, obo.as_ref(), &frame, &ctx, Some(&wrong))
                     .unwrap_err(),

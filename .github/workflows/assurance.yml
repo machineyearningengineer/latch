@@ -174,3 +174,24 @@ jobs:
           test "${{ needs.harnesses.result }}" = success
           test "${{ needs.kani.result }}" = success
           test "${{ needs.kernel.result }}" = success
+
+  report:
+    needs: [harnesses, kani, kernel]
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the scheduled assurance failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Scheduled assurance failed"
+          n=$(gh issue list --label nightly --state open --search "\"$title\" in:title" --json number -q '.[0].number')
+          if [ -n "$n" ]; then
+            gh issue comment "$n" --body "Failed again: $RUN_URL"
+          else
+            gh issue create --label nightly --title "$title" --body "$RUN_URL"
+          fi

@@ -22,6 +22,7 @@ fn law1_commutative_and_idempotent() {
     let b = policy::<2>();
     assert_eq!(a.intersect(&b), b.intersect(&a));
     assert_eq!(a.intersect(&a), a);
+    kani::cover!(true, "the assertions are reached");
 }
 
 #[kani::proof]
@@ -31,6 +32,7 @@ fn law1_associative() {
     let b = policy::<1>();
     let c = policy::<1>();
     assert_eq!(a.intersect(&b).intersect(&c), a.intersect(&b.intersect(&c)));
+    kani::cover!(true, "the assertion is reached");
 }
 
 #[kani::proof]
@@ -43,8 +45,13 @@ fn law1_narrowing() {
     let ab = a.intersect(&b);
 
     let verdict = ab.evaluate(&target, &ctx).verdict;
-    assert!(verdict >= a.evaluate(&target, &ctx).verdict);
-    assert!(verdict >= b.evaluate(&target, &ctx).verdict);
+    let (va, vb) = (
+        a.evaluate(&target, &ctx).verdict,
+        b.evaluate(&target, &ctx).verdict,
+    );
+    assert!(verdict >= va);
+    assert!(verdict >= vb);
+    kani::cover!(verdict > va, "stricter than a");
     for cap in [a.max_budget_micros(), b.max_budget_micros()]
         .into_iter()
         .flatten()
@@ -52,4 +59,8 @@ fn law1_narrowing() {
         assert!(ab.max_budget_micros().is_some_and(|c| c <= cap));
     }
     assert!(!ab.allow_unpriced() || (a.allow_unpriced() && b.allow_unpriced()));
+    kani::cover!(
+        a.max_budget_micros().is_some() && b.max_budget_micros().is_some(),
+        "both sides capped"
+    );
 }

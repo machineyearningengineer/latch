@@ -39,6 +39,11 @@ fn law5_tool_id_wire_bijective() {
     let id = ToolId::new(route, tool);
     let wire = id.wire_name();
     assert!(!wire.contains('.'));
+    kani::cover!(
+        raw_route.ends_with('_'),
+        "a route key ending in `_` (issue #52)"
+    );
+    kani::cover!(raw_tool.contains("__"), "a tool name holding `__`");
     assert_eq!(ToolId::parse_wire(&wire), Ok(id));
 }
 
@@ -47,6 +52,7 @@ fn law5_tool_id_wire_bijective() {
 fn law5_tool_id_wire_parse_inverse() {
     let wire = ascii::<8>(1);
     if let Ok(id) = ToolId::parse_wire(&wire) {
+        kani::cover!(true, "a wire name parses");
         assert_eq!(id.wire_name(), wire);
     }
 }

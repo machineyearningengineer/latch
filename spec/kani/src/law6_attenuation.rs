@@ -99,6 +99,7 @@ fn delegate(root_routes: RouteScope, child_routes: RouteScope, narrows: bool) ->
 fn narrowed() -> LeaseChain {
     let delegation = delegate(only(&["a", "b"]), only(&["a"]), true);
     kani::assume(!delegation.widening);
+    kani::cover!(true, "a narrowing delegation");
     delegation.attenuated.unwrap()
 }
 
@@ -114,6 +115,9 @@ fn widening_refused_and_authority_bounded(
     narrows: bool,
 ) {
     let d = delegate(root_routes, child_routes, narrows);
+    kani::cover!(d.widening, "a widening caveat");
+    // Where the routes allow a narrowing, one is reached.
+    kani::cover!(!d.widening || !narrows, "a narrowing caveat");
     if d.widening {
         assert_eq!(d.attenuated.unwrap_err(), LeaseError::WideningAttempt);
         return;
@@ -201,6 +205,7 @@ ideal_crypto! {
         let byte: usize = kani::any();
         let mask: u8 = kani::any();
         kani::assume(byte < 64 && mask != 0);
+        kani::cover!(true, "a tampered signature");
         chain.caveats[0].signature.0[byte] ^= mask;
         assert_eq!(verify(&chain, pk(CHILD)), Err(LeaseError::InvalidSignature));
     }

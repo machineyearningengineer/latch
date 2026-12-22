@@ -47,5 +47,7 @@ fn law8_money_decimal_parse_format_exact() {
     assert!(ensure_currency_matches(parsed.currency.as_ref(), &expected).is_ok());
     let other = CurrencyCode::parse(&currency()).unwrap();
     kani::assume(other != expected);
+    kani::cover!(micros % 1_000_000 != 0, "a fractional amount");
+    kani::cover!(micros >= 100_000_000, "three whole digits");
     assert!(ensure_currency_matches(parsed.currency.as_ref(), &other).is_err());
 }

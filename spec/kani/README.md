@@ -14,16 +14,25 @@ cargo xtask kani --harness law3_path::law3_canonical_path_idempotent_and_safe
 cargo xtask kani --kernel              # latch-kernel's own harnesses (policy.rs)
 ```
 
-`cargo xtask kani` fails unless Kani checked and verified every harness it
-asked for and satisfied every `kani::cover!`, since Kani 0.68 exits 0 with an
-unsatisfied cover. Every harness in `REQUIRED` (`xtask/src/kani.rs`) must
-exist, so deleting or renaming one fails too.
+`cargo xtask kani` reads Kani's output harness by harness, because Kani 0.68
+exits 0 in cases that prove nothing. It fails unless each harness it asked
+for is verified, checked at least one property (a body that never runs
+checks none and still passes), and satisfied every `kani::cover!`, with at
+least one. Each law harness has a cover after its assumptions, so
+assumptions that rule out every input fail the proof instead of passing it
+vacuously, and covers for the cases worth reaching: a valid path other than
+`/` (law 3), an attack after a non-root prefix (law 4), a route key ending
+in `_` (law 5), both a widening and a narrowing caveat where the routes allow
+one (law 6), every verdict (law 7), a fractional amount (law 8). Every
+harness in `REQUIRED` (`xtask/src/kani.rs`) must exist, so deleting or
+renaming one fails too.
 
 CI runs `--kernel` and every harness in `.github/workflows/assurance.yml`,
 one job per harness with a whole runner and up to 5.5 hours each, at most 6
 at once. It runs when `crates/latch-kernel`, `spec/kani`,
 `xtask/src/kani.rs` or the workflow change, and every night, which catches
-a dependency change in the lockfile. `nightly.yml` no longer runs Kani.
+a dependency change in the lockfile; a failed nightly run opens or comments
+on the `Scheduled assurance failed` issue. `nightly.yml` no longer runs Kani.
 
 ## What the proofs assume
 
@@ -58,7 +67,7 @@ function, or a chain of real signatures; the proptests and the
 | 4 Traversal | `law4_dotdot` … `law4_space`, one per attack | any valid 1–3 byte prefix with each of the 16 attack strings | none |
 | 5 Tool ID wire | `law5_tool_id_wire_bijective`, `law5_tool_id_wire_parse_inverse` | route key and tool name: any 1–3 byte ASCII string; parsing must agree with the grammar written in the harness, so every valid key, including one that ends in `_` (issue #52), takes part; the converse: any 1–8 byte ASCII wire name that parses | none |
 | 6 Attenuation | `law6_widening_*` (9 scope pairs), `law6_codec_round_trip`, `law6_stripped_caveat_refused`, `law6_tampered_signature_refused`, `law6_revoked_root_refused` | any `u64` expiries after the check time, any `Option<u64>` budgets, either read-only flag; widening over 9 root/caveat scope pairs (`All`, subsets of `{a, b}`, disjoint, to empty), the rest over `{a, b}` to `{a}`, which `law6_widening_ab_to_a` proves verifies untouched; fixed distinct keys; any non-zero change to any one signature byte. Whether each scope pair narrows is written by hand, not computed by the kernel | both |
-| 7 Hop witness | `law7_witness_soundness_without_obo`, `law7_witness_soundness_with_obo` | policy and OBO policy of one layer and one rule over the alphabets of law 1; any HTTP or MCP target over them; the context is empty, or need `z` with any subset of `{x, y}`, and covers require `Allow` and `Gate` under the empty context; any 2-byte payload; any wrong proof | both |
+| 7 Hop witness | `law7_witness_soundness_without_obo`, `law7_witness_soundness_with_obo` | policy and OBO policy of one layer and one rule over the alphabets of law 1; any HTTP or MCP target over them; the context is empty, or need `z` with any subset of `{x, y}`, and covers require `Allow` and `Gate` under the empty context and every verdict; any 2-byte payload; any wrong proof | both |
 | 8 Money | `law8_money_decimal_parse_format_exact` | amounts below 1,000 units (`10^9` micros); currencies of 3–4 uppercase letters | none |
 
 ## Known failing
