@@ -110,8 +110,8 @@ const TREE_LOOPS: &[&str] = &[
     "7next_kv",
 ];
 
-/// `BTreeMap::clone`'s recursive step. Its loop 1 is over a node's children;
-/// loop 0 is over the members of a leaf and keeps the harness's bound.
+/// `BTreeMap::clone`'s recursive step. Its loop 0 is over a node's children;
+/// loop 1 is over the members of a leaf and keeps the harness's bound.
 const TREE_CLONE: &str = "13clone_subtree";
 
 /// The `--unwindset` value for `harness`, or `None` if it needs no bounds of
@@ -172,7 +172,7 @@ fn tree_bounds(listing: &str) -> String {
             continue;
         }
         if id.contains(TREE_CLONE) {
-            if let Some(function) = id.strip_suffix(".1") {
+            if let Some(function) = id.strip_suffix(".0") {
                 out.push_str(&format!(",{id}:1,{function}:1"));
             }
         } else if TREE_LOOPS.iter().any(|name| id.contains(name)) {
@@ -347,7 +347,7 @@ Loop _R5other7next_kv.0:
 ";
         assert_eq!(
             tree_bounds(listing),
-            ",_R5btree4node16insert_recursing.0:1,_R5btree3map5clone13clone_subtree.1:1,\
+            ",_R5btree4node16insert_recursing.0:1,_R5btree3map5clone13clone_subtree.0:1,\
              _R5btree3map5clone13clone_subtree:1"
         );
     }
