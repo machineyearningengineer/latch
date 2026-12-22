@@ -9,7 +9,7 @@
 //! Bounds: the policy, and the OBO policy when there is one, are each one
 //! layer of one rule over the alphabets in `sym.rs`; the target is any HTTP
 //! or MCP request over those alphabets; the context is any subset of needs
-//! `{x, y}`; the payload is any 2 bytes; the wrong proof is any gate ID,
+//! `{x, y}`, or empty; each layer has no need or one; the payload is any 2 bytes; the wrong proof is any gate ID,
 //! lease ID and digest except the matching pair. The lease is the fixed root
 //! grant in `grant.rs`. Hashing is the ideal oracle and signatures are ideal.
 
@@ -48,6 +48,11 @@ fn witness_soundness(obo: Option<Policy>) {
         None => policy.clone(),
     };
     let verdict = effective.evaluate(&target, &ctx).verdict;
+    // The empty context still reaches every verdict that needs no need; xtask
+    // fails the proof if a cover is unsatisfied.
+    let empty = ctx.satisfied_needs.is_empty();
+    kani::cover!(empty && verdict == Verdict::Allow, "Allow, empty context");
+    kani::cover!(empty && verdict == Verdict::Gate, "Gate, empty context");
     let digest = frame.canonical_digest();
     let unapproved = authorize_hop(&lease, &policy, obo.as_ref(), &frame, &ctx, None);
 

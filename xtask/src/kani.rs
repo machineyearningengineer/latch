@@ -18,8 +18,9 @@
 //! different Kani fails the task; it never skips.
 
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::run_cmd;
 
@@ -31,6 +32,51 @@ const KERNEL_CRATE: &str = "crates/latch-kernel";
 /// that tracks the fix. They are skipped here so a fix cannot break `main`;
 /// the lane that fixes the law deletes its entry in the same PR.
 const KNOWN_FAILING: &[(&str, &str)] = &[];
+
+/// Every harness the laws need, by name. `cargo kani list` must find each,
+/// so deleting or renaming one fails the task instead of shrinking the
+/// proof; a harness found beyond these is proved too.
+const REQUIRED: &[&str] = &[
+    "law1_intersection::law1_associative",
+    "law1_intersection::law1_commutative_and_idempotent",
+    "law1_intersection::law1_narrowing",
+    "law2_fail_closed::law2_fail_closed_need",
+    "law3_path::law3_canonical_path_idempotent_and_safe",
+    "law4_traversal::law4_backslash",
+    "law4_traversal::law4_dot",
+    "law4_traversal::law4_dotdot",
+    "law4_traversal::law4_dotdot_etc",
+    "law4_traversal::law4_double_encoded_dot",
+    "law4_traversal::law4_empty_segment",
+    "law4_traversal::law4_encoded_backslash",
+    "law4_traversal::law4_encoded_dot",
+    "law4_traversal::law4_encoded_dotdot",
+    "law4_traversal::law4_encoded_nul",
+    "law4_traversal::law4_encoded_slash",
+    "law4_traversal::law4_fragment",
+    "law4_traversal::law4_inner_dot",
+    "law4_traversal::law4_inner_dotdot",
+    "law4_traversal::law4_query",
+    "law4_traversal::law4_space",
+    "law5_tool_wire::law5_tool_id_wire_bijective",
+    "law5_tool_wire::law5_tool_id_wire_parse_inverse",
+    "law6_attenuation::law6_codec_round_trip",
+    "law6_attenuation::law6_revoked_root_refused",
+    "law6_attenuation::law6_stripped_caveat_refused",
+    "law6_attenuation::law6_tampered_signature_refused",
+    "law6_attenuation::law6_widening_a_to_a",
+    "law6_attenuation::law6_widening_a_to_ab",
+    "law6_attenuation::law6_widening_a_to_all",
+    "law6_attenuation::law6_widening_a_to_b",
+    "law6_attenuation::law6_widening_a_to_none",
+    "law6_attenuation::law6_widening_ab_to_a",
+    "law6_attenuation::law6_widening_ab_to_b",
+    "law6_attenuation::law6_widening_all_to_a",
+    "law6_attenuation::law6_widening_all_to_all",
+    "law7_witness::law7_witness_soundness_with_obo",
+    "law7_witness::law7_witness_soundness_without_obo",
+    "law8_money::law8_money_decimal_parse_format_exact",
+];
 
 /// The `memcmp` unwind bound for each law's harnesses, by module prefix.
 /// Every other loop is bounded by the harness's `#[kani::unwind]`; `memcmp`
@@ -210,7 +256,7 @@ fn prove_group(root: &Path, harnesses: &[&str], memcmp_bound: u32) -> Result<(),
     }
     // Kani requires `--cbmc-args` to come last.
     args.extend(["--cbmc-args", "--unwindset", &unwindset]);
-    run_cmd(root, "cargo", &args)
+    run_kani(root, &args, harnesses.len())
 }
 
 /// latch-kernel's own harnesses, each named, so an empty list fails instead
@@ -224,7 +270,66 @@ fn prove_kernel(root: &Path) -> Result<(), String> {
     for harness in &harnesses {
         args.extend(["--harness", harness.as_str()]);
     }
-    run_cmd(root, "cargo", &args)
+    run_kani(root, &args, harnesses.len())
+}
+
+/// Runs `cargo` with `args`, echoing its output, and fails unless it exits 0,
+/// Kani checked exactly `expected` harnesses and every `kani::cover!` was
+/// satisfied: Kani 0.68 exits 0 with an unsatisfied cover, which would let a
+/// harness whose interesting case became unreachable pass.
+fn run_kani(root: &Path, args: &[&str], expected: usize) -> Result<(), String> {
+    let mut child = Command::new("cargo")
+        .current_dir(root)
+        .args(args)
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed executing `cargo {}`: {e}", args.join(" ")))?;
+    let stdout = child.stdout.take().ok_or("no stdout from cargo kani")?;
+    let mut output = String::new();
+    for line in BufReader::new(stdout).lines() {
+        let line = line.map_err(|e| format!("read cargo kani output: {e}"))?;
+        println!("{line}");
+        output.push_str(&line);
+        output.push('\n');
+    }
+    let status = child
+        .wait()
+        .map_err(|e| format!("wait for cargo kani: {e}"))?;
+    if !status.success() {
+        return Err(format!("`cargo {}` exited with {status}", args.join(" ")));
+    }
+    check_output(&output, expected)
+}
+
+/// Checks Kani's output: `expected` harnesses checked, each successful, and
+/// every cover property satisfied.
+fn check_output(output: &str, expected: usize) -> Result<(), String> {
+    let checked = output
+        .lines()
+        .filter(|l| l.starts_with("Checking harness "))
+        .count();
+    let passed = output
+        .lines()
+        .filter(|l| l.trim() == "VERIFICATION:- SUCCESSFUL")
+        .count();
+    if checked != expected || passed != expected {
+        return Err(format!(
+            "kani: expected {expected} harnesses checked and verified, saw {checked} checked and {passed} verified"
+        ));
+    }
+    for line in output.lines() {
+        let Some(rest) = line.trim().strip_prefix("** ") else {
+            continue;
+        };
+        let Some(counts) = rest.strip_suffix(" cover properties satisfied") else {
+            continue;
+        };
+        let mut parts = counts.split(" of ");
+        if parts.next() != parts.next() {
+            return Err(format!("kani: an unsatisfied cover: `{}`", line.trim()));
+        }
+    }
+    Ok(())
 }
 
 /// Every harness in `spec/kani`, checked to belong to a law with a `memcmp`
@@ -236,6 +341,9 @@ fn law_harnesses(root: &Path) -> Result<Vec<String>, String> {
 }
 
 fn check_inventory(found: &[String]) -> Result<(), String> {
+    if let Some(missing) = REQUIRED.iter().find(|r| !found.iter().any(|h| h == *r)) {
+        return Err(format!("required harness `{missing}` is missing"));
+    }
     if let Some(stray) = found
         .iter()
         .find(|h| !MEMCMP_BOUNDS.iter().any(|(law, _)| h.starts_with(law)))
@@ -270,29 +378,46 @@ fn list(root: &Path, crate_dir: &str) -> Result<Vec<String>, String> {
     parse_list(&text)
 }
 
-/// The harness names in a `kani-list.json`: every string in its
-/// `standard-harnesses` object that is a path (`module::name`). A contract
-/// harness is refused, since nothing here runs one.
+/// The harness names in a `kani-list.json`: every name in its
+/// `standard-harnesses`, which must number what its `totals` says. A
+/// contract harness is refused, since nothing here runs one.
 fn parse_list(text: &str) -> Result<Vec<String>, String> {
-    let section = |key: &str| -> Result<&str, String> {
-        let start = text
-            .find(&format!("\"{key}\""))
-            .ok_or_else(|| format!("kani-list.json has no `{key}`"))?;
-        let body = &text[start..];
-        let open = body.find('{').ok_or("kani-list.json is malformed")?;
-        let close = body.find('}').ok_or("kani-list.json is malformed")?;
-        Ok(&body[open + 1..close])
+    let json: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("kani-list.json: {e}"))?;
+    let names = |key: &str| -> Result<Vec<String>, String> {
+        let files = json
+            .get(key)
+            .and_then(serde_json::Value::as_object)
+            .ok_or_else(|| format!("kani-list.json has no `{key}` object"))?;
+        let mut names = Vec::new();
+        for (file, list) in files {
+            let list = list
+                .as_array()
+                .ok_or_else(|| format!("kani-list.json: `{key}.{file}` is not a list"))?;
+            for name in list {
+                let name = name
+                    .as_str()
+                    .ok_or_else(|| format!("kani-list.json: a name in `{key}.{file}`"))?;
+                names.push(name.to_owned());
+            }
+        }
+        let total = json
+            .get("totals")
+            .and_then(|t| t.get(key))
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| format!("kani-list.json has no `totals.{key}`"))?;
+        if u64::try_from(names.len()).ok() != Some(total) {
+            return Err(format!(
+                "kani-list.json lists {} `{key}` but totals say {total}",
+                names.len()
+            ));
+        }
+        Ok(names)
     };
-    if section("contract-harnesses")?.contains("::") {
+    if !names("contract-harnesses")?.is_empty() {
         return Err("contract harnesses are not run by cargo xtask kani".to_owned());
     }
-    let mut found: Vec<String> = section("standard-harnesses")?
-        .split('"')
-        .skip(1)
-        .step_by(2)
-        .filter(|s| s.contains("::"))
-        .map(str::to_owned)
-        .collect();
+    let mut found = names("standard-harnesses")?;
     found.sort();
     found.dedup();
     Ok(found)
@@ -316,7 +441,7 @@ mod tests {
   },
   "contract-harnesses": {},
   "contracts": [],
-  "totals": { "standard-harnesses": 3 }
+  "totals": { "standard-harnesses": 3, "contract-harnesses": 0, "functions-under-contract": 0 }
 }"#;
 
     #[test]
@@ -332,23 +457,82 @@ mod tests {
     }
 
     #[test]
-    fn list_refuses_contract_harnesses() {
-        let with_contract = LIST.replace(
-            r#""contract-harnesses": {}"#,
-            r#""contract-harnesses": { "a.rs": ["law1_x::law1_y"] }"#,
+    fn list_keeps_a_harness_at_the_crate_root() {
+        let rooted = LIST
+            .replace(
+                r#""law4_traversal::law4_dotdot""#,
+                r#""law4_traversal::law4_dotdot", "root_proof""#,
+            )
+            .replace(r#""standard-harnesses": 3"#, r#""standard-harnesses": 4"#);
+        assert!(
+            parse_list(&rooted)
+                .unwrap()
+                .contains(&"root_proof".to_owned())
         );
-        assert!(parse_list(&with_contract).is_err());
+        // And the inventory refuses it, since it belongs to no law.
+        let mut found: Vec<String> = REQUIRED.iter().map(|s| (*s).to_owned()).collect();
+        found.push("root_proof".to_owned());
+        assert!(check_inventory(&found).is_err());
     }
 
     #[test]
-    fn inventory_needs_every_law_and_a_bound() {
-        let mut all: Vec<String> = (1..=8).map(|n| format!("law{n}_m::law{n}_h")).collect();
+    fn list_must_match_its_totals() {
+        let short = LIST.replace(r#""standard-harnesses": 3"#, r#""standard-harnesses": 4"#);
+        assert!(parse_list(&short).is_err());
+    }
+
+    #[test]
+    fn list_refuses_contract_harnesses() {
+        let with_contract = LIST
+            .replace(
+                r#""contract-harnesses": {}"#,
+                r#""contract-harnesses": { "a.rs": ["law1_x::law1_y"] }"#,
+            )
+            .replace(r#""contract-harnesses": 0"#, r#""contract-harnesses": 1"#);
+        assert_eq!(
+            parse_list(&with_contract).unwrap_err(),
+            "contract harnesses are not run by cargo xtask kani"
+        );
+    }
+
+    #[test]
+    fn inventory_needs_every_required_harness_and_a_bound() {
+        let mut all: Vec<String> = REQUIRED.iter().map(|s| (*s).to_owned()).collect();
+        assert!(check_inventory(&all).is_ok());
+        all.push("law3_path::law3_extra".to_owned());
         assert!(check_inventory(&all).is_ok());
         all.push("other::harness".to_owned());
         assert!(check_inventory(&all).is_err());
         all.pop();
-        all.remove(3);
+        let forward = all
+            .iter()
+            .position(|h| h == "law5_tool_wire::law5_tool_id_wire_bijective")
+            .unwrap();
+        all.remove(forward);
         assert!(check_inventory(&all).is_err());
+    }
+
+    #[test]
+    fn required_harnesses_cover_every_law() {
+        for law in 1..=8 {
+            assert!(
+                REQUIRED
+                    .iter()
+                    .any(|h| h.starts_with(&format!("law{law}_")))
+            );
+        }
+    }
+
+    const RUN: &str = "Checking harness a...\n\nVERIFICATION RESULT:\n ** 0 of 3 failed\n\n ** 2 of 2 cover properties satisfied\n\n\nVERIFICATION:- SUCCESSFUL\nChecking harness b...\n\nVERIFICATION RESULT:\n ** 0 of 1 failed\n\nVERIFICATION:- SUCCESSFUL\n";
+
+    #[test]
+    fn output_needs_every_harness_verified_and_every_cover_satisfied() {
+        assert!(check_output(RUN, 2).is_ok());
+        assert!(check_output(RUN, 3).is_err());
+        let unsatisfied = RUN.replace("2 of 2 cover", "1 of 2 cover");
+        assert!(check_output(&unsatisfied, 2).is_err());
+        let failed = RUN.replacen("VERIFICATION:- SUCCESSFUL", "VERIFICATION:- FAILED", 1);
+        assert!(check_output(&failed, 2).is_err());
     }
 
     #[test]

@@ -165,6 +165,9 @@ widening!(law6_widening_all_to_a, RouteScope::All, only(&["a"]), true);
 widening!(law6_widening_a_to_all, only(&["a"]), RouteScope::All, false);
 widening!(law6_widening_a_to_a, only(&["a"]), only(&["a"]), true);
 widening!(law6_widening_ab_to_b, only(&["a", "b"]), only(&["b"]), true);
+// The scope pair of `narrowed()`, so the chains the refusal proofs below
+// tamper with are proven to verify untouched.
+widening!(law6_widening_ab_to_a, only(&["a", "b"]), only(&["a"]), true);
 widening!(
     law6_widening_a_to_ab,
     only(&["a"]),

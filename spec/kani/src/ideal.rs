@@ -5,21 +5,22 @@
 //! reaches them replaces exactly these entry points with stubs:
 //!
 //! - **Signatures** are an exact ideal (unforgeable) signature scheme: a
-//!   public key is the 32 bytes the key was built from; `sign` returns 64
-//!   arbitrary bytes except byte 32, which is the signature's index in a log,
-//!   and appends `(public key, message, signature)` to that log;
-//!   `verify_strict` accepts only a signature equal in all 64 bytes to the
-//!   logged one it names, logged for the same key and message. Only
-//!   signatures that were produced verify, so any law proven here assumes
-//!   Ed25519 is unforgeable, nothing more.
+//!   public key is the 32 bytes the key was built from. `sign` is
+//!   deterministic like Ed25519: signing a key and message signed before
+//!   returns the same signature; otherwise it returns 64 arbitrary bytes,
+//!   distinct from every signature logged so far, and logs
+//!   `(public key, message, signature)`. `verify_strict` accepts a signature
+//!   only if it equals, in all 64 bytes, one logged for the same key and
+//!   message. Only signatures that were produced verify, so any law proven
+//!   here assumes Ed25519 is unforgeable, nothing more.
 //! - **Hashing** is an exact random oracle: the stub records every distinct
-//!   byte stream fed to BLAKE3 with a digest of 32 arbitrary bytes except
-//!   byte 0, which is the stream's index in that record. Equal streams give
-//!   equal digests and distinct streams give distinct digests, so it assumes
-//!   BLAKE3 is collision-free, nothing more.
+//!   byte stream fed to BLAKE3 with a digest of 32 arbitrary bytes, distinct
+//!   from every digest recorded so far. Equal streams give equal digests and
+//!   distinct streams give distinct digests, so it assumes BLAKE3 is
+//!   collision-free, nothing more.
 //!
-//! Only one byte of each output is fixed, so a codec or witness that drops
-//! or rewrites any other signature or digest byte fails the proofs.
+//! No output byte is fixed, so a codec or witness that drops or rewrites any
+//! signature or digest byte fails the proofs.
 //!
 //! The stubs compare bytes only with slice equality (CBMC's `memcmp`), so a
 //! harness bounds `memcmp.0` separately from its other loops.
@@ -73,10 +74,16 @@ pub fn stub_try_sign(key: &SigningKey, message: &[u8]) -> Result<Signature, Sign
     #[allow(static_mut_refs)]
     // SAFETY: Kani harnesses are single-threaded.
     let log = unsafe { &mut SIGNED };
-    let index = log.len();
-    assert!(index < 256);
-    let mut sig: [u8; 64] = kani::any();
-    sig[32] = index as u8;
+    if let Some((_, _, sig)) = log
+        .iter()
+        .find(|(signer, signed, _)| *signer == pk && signed.as_slice() == message)
+    {
+        return Ok(Signature::from_bytes(sig));
+    }
+    let sig: [u8; 64] = kani::any();
+    for (_, _, logged) in log.iter() {
+        kani::assume(*logged != sig);
+    }
     log.push((pk, message.to_vec(), sig));
     Ok(Signature::from_bytes(&sig))
 }
@@ -91,11 +98,9 @@ pub fn stub_verify_strict(
     #[allow(static_mut_refs)]
     // SAFETY: Kani harnesses are single-threaded.
     let log = unsafe { &SIGNED };
-    let valid = log
-        .get(usize::from(sig[32]))
-        .is_some_and(|(signer, signed, logged)| {
-            *logged == sig && *signer == pk && signed.as_slice() == message
-        });
+    let valid = log.iter().any(|(signer, signed, logged)| {
+        *logged == sig && *signer == pk && signed.as_slice() == message
+    });
     if valid {
         Ok(())
     } else {
@@ -134,10 +139,10 @@ fn record(stream: Vec<u8>) -> Hash {
     if let Some((_, digest)) = log.iter().find(|(seen, _)| *seen == stream) {
         return Hash::from_bytes(*digest);
     }
-    let index = log.len();
-    assert!(index < 256);
-    let mut digest: [u8; 32] = kani::any();
-    digest[0] = index as u8;
+    let digest: [u8; 32] = kani::any();
+    for (_, recorded) in log.iter() {
+        kani::assume(*recorded != digest);
+    }
     log.push((stream, digest));
     Hash::from_bytes(digest)
 }

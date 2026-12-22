@@ -1,27 +1,26 @@
 name: Assurance
 
 # Kani proofs of the kernel laws (spec/kani) and of latch-kernel's own
-# harnesses; this replaces the unpinned Kani job that nightly.yml ran. Runs when the kernel, the
-# harnesses or the tooling that runs them change.
+# harnesses; this replaces the unpinned Kani job that nightly.yml ran. Runs
+# when the kernel, the harnesses or the task that runs them change, and
+# nightly, which catches a dependency change in the lockfile.
 on:
   push:
     branches: [main]
     paths:
       - crates/latch-kernel/**
-      - spec/**
-      - xtask/**
-      - Cargo.toml
-      - Cargo.lock
+      - spec/kani/**
+      - xtask/src/kani.rs
       - .github/workflows/assurance.yml
-  workflow_dispatch:
   pull_request:
     paths:
       - crates/latch-kernel/**
-      - spec/**
-      - xtask/**
-      - Cargo.toml
-      - Cargo.lock
+      - spec/kani/**
+      - xtask/src/kani.rs
       - .github/workflows/assurance.yml
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
 
 concurrency:
   group: assurance-${{ github.ref }}
@@ -53,15 +52,22 @@ jobs:
         id: kani-cache
         uses: actions/cache@v4
         with:
+          # Kani runs on the nightly it installs under rustup, so the cache
+          # holds that toolchain too; without it `cargo kani --version` still
+          # works but every proof fails to start.
           path: |
             ~/.kani
             ~/.cargo/bin/kani
             ~/.cargo/bin/cargo-kani
-          key: kani-${{ runner.os }}-${{ steps.kani-version.outputs.version }}
+            ~/.rustup/toolchains/nightly-*
+          key: kani-v2-${{ runner.os }}-${{ steps.kani-version.outputs.version }}
 
       - name: Install Kani
         if: steps.kani-cache.outputs.cache-hit != 'true'
         run: cargo xtask kani setup
+
+      - name: Check Kani's toolchain is installed
+        run: rustup run "$(cat ~/.kani/kani-*/rust-toolchain-version)" rustc --version
 
       - name: List the harnesses
         id: list
@@ -79,6 +85,8 @@ jobs:
     timeout-minutes: 330
     strategy:
       fail-fast: false
+      # Leave most of the account's 20 hosted runners to other workflows.
+      max-parallel: 6
       matrix:
         harness: ${{ fromJSON(needs.harnesses.outputs.list) }}
     steps:
@@ -96,15 +104,22 @@ jobs:
         id: kani-cache
         uses: actions/cache@v4
         with:
+          # Kani runs on the nightly it installs under rustup, so the cache
+          # holds that toolchain too; without it `cargo kani --version` still
+          # works but every proof fails to start.
           path: |
             ~/.kani
             ~/.cargo/bin/kani
             ~/.cargo/bin/cargo-kani
-          key: kani-${{ runner.os }}-${{ steps.kani-version.outputs.version }}
+            ~/.rustup/toolchains/nightly-*
+          key: kani-v2-${{ runner.os }}-${{ steps.kani-version.outputs.version }}
 
       - name: Install Kani
         if: steps.kani-cache.outputs.cache-hit != 'true'
         run: cargo xtask kani setup
+
+      - name: Check Kani's toolchain is installed
+        run: rustup run "$(cat ~/.kani/kani-*/rust-toolchain-version)" rustc --version
 
       - name: Prove ${{ matrix.harness }}
         run: cargo xtask kani --harness "${{ matrix.harness }}"
@@ -128,15 +143,22 @@ jobs:
         id: kani-cache
         uses: actions/cache@v4
         with:
+          # Kani runs on the nightly it installs under rustup, so the cache
+          # holds that toolchain too; without it `cargo kani --version` still
+          # works but every proof fails to start.
           path: |
             ~/.kani
             ~/.cargo/bin/kani
             ~/.cargo/bin/cargo-kani
-          key: kani-${{ runner.os }}-${{ steps.kani-version.outputs.version }}
+            ~/.rustup/toolchains/nightly-*
+          key: kani-v2-${{ runner.os }}-${{ steps.kani-version.outputs.version }}
 
       - name: Install Kani
         if: steps.kani-cache.outputs.cache-hit != 'true'
         run: cargo xtask kani setup
+
+      - name: Check Kani's toolchain is installed
+        run: rustup run "$(cat ~/.kani/kani-*/rust-toolchain-version)" rustc --version
 
       - name: Prove latch-kernel's own harnesses
         run: cargo xtask kani --kernel

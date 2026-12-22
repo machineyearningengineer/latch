@@ -166,18 +166,22 @@ pub fn rule() -> PolicyRule {
     }
 }
 
-/// A layer of exactly `RULES` rules, one blocked tool, one need, any budget
-/// cap and either `allow_unpriced`. Shapes are fixed and only contents vary,
-/// which keeps the proofs small; absence is a value that never applies:
-/// a rule or blocked tool on route `z`, which no request names, and need
-/// `z`, which every context satisfies.
+/// A layer of exactly `RULES` rules, one blocked tool, no need or one, any
+/// budget cap and either `allow_unpriced`. Shapes are fixed and only contents
+/// vary, which keeps the proofs small; absence is a value that never
+/// applies: a rule or blocked tool on route `z`, which no request names.
+/// Need `z` is satisfied by every context except the empty one.
 pub fn layer<const RULES: usize>() -> PolicyLayer {
     let rules = (0..RULES).map(|_| rule()).collect();
     let blocked = ToolId::new(parsed!(RouteKey::parse; "a", "b", "z"), tool());
     PolicyLayer {
         rules,
         blocked_tools: set([blocked]),
-        needs: set([pick(&["x", "y", "z"]).to_owned()]),
+        needs: if kani::any() {
+            BTreeSet::new()
+        } else {
+            set([pick(&["x", "y", "z"]).to_owned()])
+        },
         max_budget_micros: kani::any(),
         allow_unpriced: kani::any(),
     }
