@@ -721,6 +721,8 @@ pub async fn handle_hub_upstream_proxy(
             )
             .await;
         }
+        // The audit only: usage and settlement keep what the worker saw.
+        let cut = revoke::audit_as_revoked(&state_bg, root_id, &lineage, aborted);
         record_hub_event(
             &state_bg,
             lease_jti,
@@ -728,12 +730,8 @@ pub async fn handle_hub_upstream_proxy(
             obo_id,
             &route_bg,
             model_name.as_deref(),
-            if aborted {
-                Verdict::Deny
-            } else {
-                Verdict::Allow
-            },
-            if aborted { 499 } else { status_i64 },
+            if cut { Verdict::Deny } else { Verdict::Allow },
+            if cut { 499 } else { status_i64 },
             start,
             usage,
             actual_cost,

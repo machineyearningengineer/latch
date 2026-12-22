@@ -42,14 +42,7 @@ pub(super) fn hub_revoke_check(
         if revoked == Some(true) {
             return true;
         }
-        let marked = {
-            let set = state
-                .revoked_roots
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            set.contains(&root_id) || lineage.iter().any(|id| set.contains(id))
-        };
-        if marked {
+        if marked(&state, root_id, &lineage) {
             revoked = Some(true);
         } else if revoked.is_none() || epoch.has_changed().unwrap_or(false) {
             epoch.borrow_and_update();
@@ -61,6 +54,32 @@ pub(super) fn hub_revoke_check(
         }
         revoked == Some(true)
     })
+}
+
+/// Whether `broadcast_revocations` has marked the root or any lease in the
+/// lineage. It marks before purging or moving the epoch.
+fn marked(state: &HubState, root_id: [u8; 16], lineage: &[[u8; 16]]) -> bool {
+    let set = state
+        .revoked_roots
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    set.contains(&root_id) || lineage.iter().any(|id| set.contains(id))
+}
+
+/// Whether the audit records a Hub stream as cut by a revoke: the worker
+/// saw the revoke (`aborted`), or the lease is marked when the stream ends.
+/// The body cuts on the mark before the epoch moves, so the worker can miss a
+/// revoke that already stopped the stream (#111); a revoke racing the end of
+/// a stream is therefore recorded as the revoke. Only the audit reads this:
+/// usage and settlement keep what the worker saw, so a mark landing after a
+/// completed stream never erases its charge.
+pub(super) fn audit_as_revoked(
+    state: &HubState,
+    root_id: [u8; 16],
+    lineage: &[[u8; 16]],
+    aborted: bool,
+) -> bool {
+    aborted || marked(state, root_id, lineage)
 }
 
 #[cfg(test)]
@@ -96,5 +115,27 @@ mod tests {
         assert!(revoked());
         assert!(revoked());
         assert!(!other());
+    }
+
+    #[test]
+    fn a_stream_the_body_cut_on_the_mark_is_audited_as_revoked() {
+        let dir = tempfile::tempdir().unwrap();
+        let master = MasterKey::generate().unwrap();
+        let key_file = dir.path().join("master.key");
+        std::fs::write(&key_file, master.encode_hex().as_bytes()).unwrap();
+        let config = dir.path().join("hub.toml");
+        std::fs::write(&config, "[hub]\nbind = \"127.0.0.1:0\"\n").unwrap();
+        let state = HubState::init(dir.path().join("state"), config, Some(&key_file)).unwrap();
+        let (root, child) = ([0xAA; 16], [0xBB; 16]);
+        let lineage = [root, child];
+        // Nothing marked: a stream that ended, or a client that left.
+        assert!(!audit_as_revoked(&state, root, &lineage, false));
+        // The worker saw the revoke itself.
+        assert!(audit_as_revoked(&state, root, &lineage, true));
+        // Marked, the epoch not yet moved: the body may already have cut it.
+        state.revoked_roots.write().unwrap().insert(child);
+        assert!(audit_as_revoked(&state, root, &lineage, false));
+        // Another lease's mark changes nothing.
+        assert!(!audit_as_revoked(&state, [0xCC; 16], &[[0xCC; 16]], false));
     }
 }
