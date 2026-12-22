@@ -684,8 +684,7 @@ pub async fn handle_hub_upstream_proxy(
         }
 
         let sent = crate::pipe::http_proxy::helpers::send_last(&mut revoked, &tx, last).await;
-        let ended = (aborted, sent, tx.is_closed());
-        if revoke::ended_by_revoke(&state_bg, root_id, &lineage, ended) {
+        if !sent || aborted {
             aborted = true;
             // The body ends with the cut by itself (#77); this wakes it.
             drop(tx);
@@ -712,6 +711,8 @@ pub async fn handle_hub_upstream_proxy(
             )
             .await;
         }
+        // The audit only: usage and settlement keep what the worker saw.
+        let cut = revoke::audit_as_revoked(&state_bg, root_id, &lineage, aborted);
         record_hub_event(
             &state_bg,
             lease_jti,
@@ -719,12 +720,8 @@ pub async fn handle_hub_upstream_proxy(
             obo_id,
             &route_bg,
             model_name.as_deref(),
-            if aborted {
-                Verdict::Deny
-            } else {
-                Verdict::Allow
-            },
-            if aborted { 499 } else { status_i64 },
+            if cut { Verdict::Deny } else { Verdict::Allow },
+            if cut { 499 } else { status_i64 },
             start,
             usage,
             actual_cost,

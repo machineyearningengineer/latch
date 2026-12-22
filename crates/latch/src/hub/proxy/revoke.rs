@@ -66,18 +66,20 @@ fn marked(state: &HubState, root_id: [u8; 16], lineage: &[[u8; 16]]) -> bool {
     set.contains(&root_id) || lineage.iter().any(|id| set.contains(id))
 }
 
-/// Whether a Hub stream ended because of a revoke: the worker saw it
-/// (`aborted`), its last frame gave way to it (`!sent`), or the body cut the
-/// stream on the revoke mark before the epoch moved, closing `body_closed`
-/// while the worker still waited (#111). A client that simply went away
-/// closes the body too, but leaves nothing marked.
-pub(super) fn ended_by_revoke(
+/// Whether the audit records a Hub stream as cut by a revoke: the worker
+/// saw the revoke (`aborted`), or the lease is marked when the stream ends.
+/// The body cuts on the mark before the epoch moves, so the worker can miss a
+/// revoke that already stopped the stream (#111); a revoke racing the end of
+/// a stream is therefore recorded as the revoke. Only the audit reads this:
+/// usage and settlement keep what the worker saw, so a mark landing after a
+/// completed stream never erases its charge.
+pub(super) fn audit_as_revoked(
     state: &HubState,
     root_id: [u8; 16],
     lineage: &[[u8; 16]],
-    (aborted, sent, body_closed): (bool, bool, bool),
+    aborted: bool,
 ) -> bool {
-    aborted || !sent || (body_closed && marked(state, root_id, lineage))
+    aborted || marked(state, root_id, lineage)
 }
 
 #[cfg(test)]
@@ -126,29 +128,14 @@ mod tests {
         let state = HubState::init(dir.path().join("state"), config, Some(&key_file)).unwrap();
         let (root, child) = ([0xAA; 16], [0xBB; 16]);
         let lineage = [root, child];
-        // A client that went away: the body is closed, nothing is marked.
-        assert!(!ended_by_revoke(
-            &state,
-            root,
-            &lineage,
-            (false, true, true)
-        ));
-        assert!(!ended_by_revoke(
-            &state,
-            root,
-            &lineage,
-            (false, true, false)
-        ));
-        // Marked, the epoch not yet moved: the body cut the stream first.
+        // Nothing marked: a stream that ended, or a client that left.
+        assert!(!audit_as_revoked(&state, root, &lineage, false));
+        // The worker saw the revoke itself.
+        assert!(audit_as_revoked(&state, root, &lineage, true));
+        // Marked, the epoch not yet moved: the body may already have cut it.
         state.revoked_roots.write().unwrap().insert(child);
-        assert!(ended_by_revoke(&state, root, &lineage, (false, true, true)));
-        // The worker or its last frame saw the revoke itself.
-        assert!(ended_by_revoke(&state, root, &lineage, (true, true, false)));
-        assert!(ended_by_revoke(
-            &state,
-            root,
-            &lineage,
-            (false, false, false)
-        ));
+        assert!(audit_as_revoked(&state, root, &lineage, false));
+        // Another lease's mark changes nothing.
+        assert!(!audit_as_revoked(&state, [0xCC; 16], &[[0xCC; 16]], false));
     }
 }
