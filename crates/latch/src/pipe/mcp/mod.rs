@@ -7,8 +7,10 @@ mod catalog_tests;
 mod discovery;
 pub mod eval;
 mod eval_host;
+pub mod events;
 pub mod extensions;
 pub mod http;
+pub mod progress;
 pub mod protocol;
 pub mod session;
 pub mod stdio;
@@ -158,6 +160,31 @@ pub(crate) fn mark_dispatch() -> Result<(), McpError> {
     eval::note_dispatch().map_err(|reason| McpError::Upstream(format!("not sent: {reason}")))?;
     let _ = SENT.try_with(|sent| sent.store(true, std::sync::atomic::Ordering::SeqCst));
     Ok(())
+}
+
+/// What checks the running call's agent session again, if it has one, as [`mark_dispatch`]
+/// does: for anything sent upstream on the call's behalf after it left.
+pub(crate) fn dispatch_check() -> Option<session::SessionCheck> {
+    SESSION.try_with(Clone::clone).ok().flatten()
+}
+
+/// What checks again, just before a call's line starts out, both its agent session and whether
+/// its script may still send it: a call marked and then queued behind another's write.
+pub(crate) fn dispatch_recheck() -> Option<Box<dyn Fn() -> Result<(), McpError> + Send + Sync>> {
+    let session = dispatch_check();
+    let script = eval::dispatch_recheck();
+    if session.is_none() && script.is_none() {
+        return None;
+    }
+    Some(Box::new(move || {
+        if let Some(check) = &session {
+            check.verify()?;
+        }
+        if let Some(script) = &script {
+            script().map_err(|reason| McpError::Upstream(format!("not sent: {reason}")))?;
+        }
+        Ok(())
+    }))
 }
 
 /// Asks the upstream to report progress on a `tools/call`, so a long call that keeps reporting
@@ -502,6 +529,7 @@ impl McpRouter {
     /// Revokes a route immediately: kills pooled stdio child, clears pinned session, and clears
     /// cached OAuth session tokens while preserving operator-sealed `api-key` secrets.
     pub async fn revoke_route(&self, route: &str) -> Result<bool, McpError> {
+        http::note_route_revoked(route);
         self.catalog.lock().await.remove(route);
         let killed = self.stdio_pool.kill_route(route).await;
         let store = Store::open(&self.paths.db_file)?;
@@ -514,8 +542,13 @@ impl McpRouter {
         Ok(killed || cleared_session || cleared_secret)
     }
 
-    /// Reaps all pooled child processes cleanly.
+    /// Reaps all pooled child processes cleanly, once every credential refresh running in this
+    /// process has stored its result.
     pub async fn shutdown(&self) {
+        http::drain_cancels(http::CANCEL_WAIT).await;
+        if !crate::custody::refresh::drain_refreshes(crate::custody::refresh::REFRESH_DRAIN).await {
+            eprintln!("warning: a token refresh was still running when latch stopped");
+        }
         self.stdio_pool.shutdown_all().await;
     }
 

@@ -255,6 +255,13 @@ impl HttpProxyState {
         out
     }
 
+    /// How many OIDC credentials are cached, across every lease. Read-only;
+    /// the P1 replay compares it with the model after each step (#74).
+    #[must_use]
+    pub fn oidc_cached(&self) -> usize {
+        self.oidc.cached()
+    }
+
     /// Revokes a lease immediately, firing its `tokio::sync::watch` abort channel (<100ms).
     pub fn revoke_lease(&self, lease_id: [u8; 16]) -> bool {
         let token = self

@@ -350,3 +350,104 @@ fn delegated_needs_require_every_claim() {
     ctx.satisfied_needs.insert("read".into());
     assert!(authorize_hop(&lease, &policy, None, &frame, &ctx, None).is_ok());
 }
+
+/// #62: an HTTP approval binds the query and the forwarded headers, so it
+/// never covers a request that differs only in those.
+#[test]
+fn http_digest_binds_query_and_forwarded_headers() {
+    let target = http("s3", HttpMethod::Get, "/reports/q1.csv");
+    let none = latch_kernel::AllowedHeaders::empty();
+    let range = latch_kernel::AllowedHeaders::from_caller([("Range", &b"bytes=0-9"[..])]).unwrap();
+    let other = latch_kernel::AllowedHeaders::from_caller([("range", &b"bytes=0-99"[..])]).unwrap();
+    let digest = |q: Option<&str>, h: &latch_kernel::AllowedHeaders| {
+        RequestFrame::http(target.clone(), q, h, b"").canonical_digest()
+    };
+    let all = [
+        digest(None, &none),
+        digest(Some(""), &none),
+        digest(Some("versionId=1"), &none),
+        digest(Some("versionId=2"), &none),
+        digest(Some("versionId=1"), &range),
+        digest(Some("versionId=1"), &other),
+    ];
+    assert_eq!(std::collections::BTreeSet::from(all).len(), all.len());
+    // `new` is the same request with no query and no forwarded header.
+    assert_eq!(
+        RequestFrame::new(target.clone(), b"").canonical_digest(),
+        all[0]
+    );
+    // A stripped header (a credential) is never forwarded, so never bound.
+    let cred = latch_kernel::AllowedHeaders::from_caller([("authorization", &b"x"[..])]).unwrap();
+    assert_eq!(digest(None, &cred), all[0]);
+}
+
+/// Gate digests are stored. Pin them: HTTP moved to `v2` for #62 (a `v1`
+/// approval never matches after an upgrade, so it fails closed); MCP stays
+/// `v1`, so MCP approvals pending across the upgrade still match.
+#[test]
+fn request_digests_are_frozen() {
+    let hex = |d: [u8; 32]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let headers =
+        latch_kernel::AllowedHeaders::from_caller([("accept", &b"text/csv"[..])]).unwrap();
+    let http_frame = RequestFrame::http(
+        http("s3", HttpMethod::Get, "/reports/q1.csv"),
+        Some("versionId=1"),
+        &headers,
+        b"{}",
+    );
+    let mcp_frame = RequestFrame::new(tool("api", "get", Some(true), None), b"{}");
+    assert_eq!(
+        hex(http_frame.canonical_digest()),
+        "200c024117cedd9f1665d23647d7d3ab6240c0acb8b8789db3566252ff2124bb"
+    );
+    assert_eq!(
+        hex(mcp_frame.canonical_digest()),
+        "6149d25752cd75dcc7a8d8c4482eb8eca295633284e04193cf05f4c364fdec21"
+    );
+}
+
+/// An upstream reads `/b/%61dmin` as `/b/admin`, so a gate on one must cover
+/// the other.
+#[test]
+fn a_gate_covers_every_spelling_of_its_path() {
+    let policy = Policy::from_layer(PolicyLayer {
+        rules: [("/", Verdict::Allow), ("/b/admin", Verdict::Gate)]
+            .map(|(prefix, verdict)| PolicyRule {
+                matcher: RuleMatcher::Http {
+                    route: RouteMatcher::Any,
+                    methods: MethodMatcher::Any,
+                    path_prefix: CanonicalPath::parse(prefix).unwrap(),
+                },
+                verdict,
+            })
+            .to_vec(),
+        ..Default::default()
+    });
+    let verdict = |path| {
+        policy
+            .evaluate(
+                &http("api", HttpMethod::Delete, path),
+                &EvalContext::default(),
+            )
+            .verdict
+    };
+    for gated in [
+        "/b/admin",
+        "/b/%61dmin",
+        "/%62/admin/x",
+        "/b/admi%6E/x",
+        "/b/admi%6e",
+    ] {
+        assert_eq!(verdict(gated), Verdict::Gate, "{gated}");
+    }
+    for other in ["/b", "/b/admins", "/b/%61dmins"] {
+        assert_eq!(verdict(other), Verdict::Allow, "{other}");
+    }
+    // The rule may be the escaped side.
+    let path = |raw| CanonicalPath::parse(raw).unwrap();
+    for (prefix, matches) in [("/b/%61dmin", true), ("/b/%61dm", false)] {
+        assert_eq!(path("/b/admin").matches_prefix(&path(prefix)), matches);
+        assert_eq!(path("/b/admin/x").matches_prefix(&path(prefix)), matches);
+        assert_eq!(path("/b/%61dmin").matches_prefix(&path(prefix)), matches);
+    }
+}

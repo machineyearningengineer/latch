@@ -88,6 +88,10 @@ function run(f) {
     const frame = seam.openAs(value.frame, trusted, 'sync', 'SyncFrame')
     const outcome = seam.decideSync(frame, { ...ctx.sync_host, now_ms: nowMs })
     if (outcome !== ctx.outcome) throw new Error(`sync outcome: got ${outcome}, expected ${ctx.outcome}`)
+  } else if (f.message === 'SiteRecipe') {
+    seam.checkRecipe(value)
+  } else if (f.message === 'JarContents') {
+    seam.checkJarContents(value, ctx.recipe)
   } else if (f.message === 'SyncToExtension' && value.type === 'reply') {
     seam.checkSyncReply(seam.openAs(value.reply, trusted, 'sync_reply', 'SyncReply'), ctx.open)
   }

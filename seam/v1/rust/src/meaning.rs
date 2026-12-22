@@ -664,3 +664,5 @@ pub fn check_member(member: &Member, requested: &[&str]) -> Result<(), ErrorTag>
         Err(ErrorTag::MeaningUnknownOperation)
     }
 }
+
+pub use crate::recipe::{check_jar_contents, check_recipe};

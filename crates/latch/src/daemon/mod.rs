@@ -33,7 +33,7 @@ use crate::store::Store;
 /// Runs the local daemon until shutdown is requested via `ctl.sock` or `SIGINT`/`SIGTERM`.
 pub async fn run_daemon(paths: StatePaths) -> Result<(), String> {
     paths.ensure_dirs().map_err(|e| e.to_string())?;
-    let _lock = acquire_daemon_lock(&paths.root)?;
+    hold_daemon_lock(&paths.root)?;
     // Keep ownership even if a replacement disappears after draining. Reopen
     // the listeners with the loaded image, without trusting a different file.
     while let Some(next) = serve(&paths).await? {
@@ -45,6 +45,8 @@ pub async fn run_daemon(paths: StatePaths) -> Result<(), String> {
 }
 
 async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String> {
+    // A handover that failed left refreshes closed; this serving opens them again.
+    crate::custody::refresh::reopen_refreshes();
     let master_key = load_or_create_master_key(&paths.root, paths.master_key_override.as_deref())
         .map_err(|e| e.to_string())?;
     {
@@ -174,6 +176,11 @@ async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String
     if let Some(ht) = http_task {
         let _ = ht.await;
     }
+    // The daemon is exiting: it sends no further token refresh and stores every one it sent.
+    use crate::custody::refresh::{REFRESH_DRAIN, close_refreshes};
+    if !close_refreshes(REFRESH_DRAIN).await {
+        eprintln!("warning: a token refresh was still running when the daemon stopped");
+    }
     router.shutdown().await;
     for (path, ours) in owned_sockets {
         remove_owned_socket(path, ours);
@@ -202,6 +209,15 @@ pub(crate) fn acquire_daemon_lock(root: &Path) -> Result<DaemonLock, String> {
         .and_then(|()| write!(lock.0, "{}", std::process::id()))
         .map_err(|e| e.to_string())?;
     Ok(lock)
+}
+
+/// Takes `daemon.lock` until the process exits. `run_daemon` returns while its runtime still
+/// runs the tasks it spawned, and one of them may yet write to the state directory: a stop, or
+/// a new daemon, waits until none can.
+fn hold_daemon_lock(root: &Path) -> Result<(), String> {
+    // Leaked: dropping it would release it.
+    Box::leak(Box::new(acquire_daemon_lock(root)?));
+    Ok(())
 }
 
 /// Standalone upgrades use the same lock without stamping a daemon PID.
@@ -575,6 +591,9 @@ async fn handle_data_conn(
         lease,
         routes,
         heartbeats,
+        cancels,
+        progress,
+        events,
     }) = request
     {
         let opening = session::Opening {
@@ -582,6 +601,9 @@ async fn handle_data_conn(
             lease,
             routes,
             heartbeats,
+            cancels,
+            progress,
+            events,
         };
         let router = Arc::clone(&ctx.router);
         let activity = session::Activity {
@@ -660,6 +682,16 @@ mod tests {
         drop(first);
         assert!(running_daemon_pid(&root).is_none());
         acquire_daemon_lock(&root).expect("lock is free after the first daemon exits");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `run_daemon` returns before the tasks it spawned are gone, so its lock outlives the call.
+    #[test]
+    fn a_daemons_lock_is_held_until_its_process_exits() {
+        let root = temp_dir("held-lock");
+        hold_daemon_lock(&root).expect("the daemon takes the lock");
+        assert!(running_daemon_pid(&root).is_some());
+        acquire_daemon_lock(&root).expect_err("the process still runs");
         let _ = std::fs::remove_dir_all(&root);
     }
 

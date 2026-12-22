@@ -51,10 +51,17 @@ impl Stage {
 
 /// Runs the parse and schema stages and returns the checked JSON value.
 /// The schema stage is the validator, then the rules a JSON Schema cannot
-/// state: every origin is canonical, a descriptor's `url` is at its
+/// state: every origin is canonical (in a descriptor, a decision, an
+/// approval, a site recipe and a jar), a recipe or jar is well formed
+/// ([`crate::recipe`]; a jar's plaintext is at most
+/// [`JAR_PLAINTEXT_LIMIT`](crate::recipe::JAR_PLAINTEXT_LIMIT) bytes), a
+/// descriptor's `url` is at its
 /// `origin`, including a descriptor a provider-channel `describe` carries,
 /// and a sync reply's state is one a host can hold.
 pub fn decode_value(target: Target, bytes: &[u8]) -> Result<Value, ErrorTag> {
+    if matches!(target, Target::JarContents) && bytes.len() > crate::recipe::JAR_PLAINTEXT_LIMIT {
+        return Err(ErrorTag::ParseTooLarge);
+    }
     let value = crate::json::parse(bytes)?;
     if !target.is_valid(&value) {
         return Err(ErrorTag::SchemaInvalid);
@@ -76,6 +83,11 @@ pub fn decode_value(target: Target, bytes: &[u8]) -> Result<Value, ErrorTag> {
     if matches!(target, Target::SyncReply) && !sync_state_consistent(&value["state"]) {
         return Err(ErrorTag::SchemaInvalid);
     }
+    if matches!(target, Target::SiteRecipe | Target::JarContents)
+        && !(recipe_origins_canonical(&value) && crate::recipe::well_formed(target, &value))
+    {
+        return Err(ErrorTag::SchemaInvalid);
+    }
     Ok(value)
 }
 
@@ -89,6 +101,22 @@ fn sync_state_consistent(state: &Value) -> bool {
     state["sites"]
         .as_array()
         .is_none_or(|sites| sites.iter().all(|s| seen.insert(s["site"].as_str())))
+}
+
+/// Every origin in a site recipe or jar (`origins`, and each `origin` and
+/// partition `top_level_site` at any depth) is canonical.
+fn recipe_origins_canonical(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map.iter().all(|(key, v)| match (key.as_str(), v) {
+            ("origin" | "top_level_site", Value::String(s)) => canonical_origin(s),
+            ("origins", Value::Array(items)) => items
+                .iter()
+                .all(|o| o.as_str().is_some_and(canonical_origin)),
+            _ => recipe_origins_canonical(v),
+        }),
+        Value::Array(items) => items.iter().all(recipe_origins_canonical),
+        _ => true,
+    }
 }
 
 /// Whether a schema-valid origin is exactly how the WHATWG URL standard

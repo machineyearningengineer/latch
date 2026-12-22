@@ -56,6 +56,13 @@ impl SessionLink {
         }
     }
 
+    /// Lets the daemon read the cancels of requests just dropped before this process exits.
+    pub(super) async fn flush(&self) {
+        if let Self::Daemon(session) = self {
+            session.flush(std::time::Duration::from_secs(2)).await;
+        }
+    }
+
     /// The session's lease, when this process holds it.
     pub(super) fn grant(&self) -> Option<&SessionGrant> {
         match self {

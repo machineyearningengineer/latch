@@ -84,6 +84,8 @@ for line in sys.stdin:
     msg = json.loads(line)
     mid, method = msg.get("id"), msg.get("method")
     if mid is None:
+        if method == "notifications/cancelled":
+            open(sys.argv[1] + ".cancelled", "a").write("%s\n" % msg["params"].get("requestId"))
         continue
     if method == "initialize":
         res = {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}, "serverInfo": {"name": "m", "version": "1"}}
@@ -91,7 +93,7 @@ for line in sys.stdin:
         res = {"tools": [{"name": "write_thing", "inputSchema": {"type": "object", "properties":{"x":{"type":"integer"},"operation":{"type":"string"},"input":{"type":"object"}}}}]}
     elif method == "tools/call":
         given = (msg["params"].get("arguments") or {}).get("input", {})
-        open(sys.argv[1] + ".received", "a").write("received\n")
+        open(sys.argv[1] + ".received", "a").write("%s\n" % mid)
         for _ in range(int(given.get("noise", 0) * 2)):
             sys.stdout.write("noise\n\n" + json.dumps({"jsonrpc": "2.0", "method": "notifications/message",
                 "params": {"level": "info", "data": "busy"}}) + "\n")
@@ -99,10 +101,12 @@ for line in sys.stdin:
             time.sleep(0.5)
         time.sleep(given.get("sleep", 0))
         token = (msg["params"].get("_meta") or {}).get("progressToken")
-        for step in range(int(given.get("progress", 0) * 2)):
+        steps = int(given.get("progress", 0) * 2)
+        for step in range(steps):
             if token is not None:
                 sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/progress",
-                    "params": {"progressToken": token, "progress": step}}) + "\n")
+                    "params": {"progressToken": token, "progress": step, "total": steps,
+                        "message": "step %d" % step}}) + "\n")
                 sys.stdout.flush()
             time.sleep(0.5)
         open(sys.argv[1], "a").write("called " + json.dumps(msg["params"].get("_meta")) + "\n")
@@ -118,10 +122,16 @@ for line in sys.stdin:
         )
         .unwrap();
         std::fs::create_dir_all(&self.state).unwrap();
+        // `extra` may set its own lifecycle.
+        let lifecycle = if extra.contains("lifecycle =") {
+            ""
+        } else {
+            "lifecycle = \"keep-alive\"\n"
+        };
         std::fs::write(
             self.state.join(brand::CONFIG_FILE),
             format!(
-                "[routes.mock]\nkind = \"stdio\"\ncommand = \"/usr/bin/python3\"\nargs = [\"{}\", \"{}\"]\nlifecycle = \"keep-alive\"\ngate_tools = [\"write_thing\"]\n{extra}",
+                "[routes.mock]\nkind = \"stdio\"\ncommand = \"/usr/bin/python3\"\nargs = [\"{}\", \"{}\"]\n{lifecycle}gate_tools = [\"write_thing\"]\n{extra}",
                 server.display(),
                 self.upstream_calls().display()
             ),

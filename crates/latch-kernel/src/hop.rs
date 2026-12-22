@@ -7,45 +7,96 @@ use thiserror::Error;
 
 use crate::lease::{LeaseId, VerifiedLease};
 use crate::policy::{DecisionReason, EvalContext, Policy, RequestTarget, Verdict, min_budget_opt};
+use crate::request::AllowedHeaders;
+
+/// No headers: what [`RequestFrame::new`] binds for an HTTP target.
+static NO_HEADERS: AllowedHeaders = AllowedHeaders::empty();
 
 /// Canonical request frame bound to an [`AuthorizedHop`] for its lifetime.
+///
+/// For an HTTP target the frame also carries the exact query and the caller
+/// headers that will be forwarded, and the digest binds both: an approval of
+/// `GET /a?v=1` is not an approval of `GET /a?v=2`. Dispatch reads them back
+/// from the hop ([`AuthorizedHop::frame`]), so what is approved is what is
+/// sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestFrame<'a> {
     pub target: RequestTarget,
     pub canonical_payload: &'a [u8],
+    /// HTTP only: the query exactly as forwarded, without the `?`. `None`
+    /// sends no `?`; `Some("")` sends a bare `?`.
+    pub query: Option<&'a str>,
+    /// HTTP only: the caller headers forwarded upstream.
+    pub headers: &'a AllowedHeaders,
 }
 
 impl<'a> RequestFrame<'a> {
-    /// Constructs a canonical request frame.
+    /// Constructs a canonical request frame. An HTTP target sent this way has
+    /// no query and forwards no caller header.
     #[must_use]
     pub const fn new(target: RequestTarget, canonical_payload: &'a [u8]) -> Self {
         Self {
             target,
             canonical_payload,
+            query: None,
+            headers: &NO_HEADERS,
+        }
+    }
+
+    /// An HTTP frame that forwards `query` and `headers` exactly.
+    #[must_use]
+    pub const fn http(
+        target: RequestTarget,
+        query: Option<&'a str>,
+        headers: &'a AllowedHeaders,
+        canonical_payload: &'a [u8],
+    ) -> Self {
+        Self {
+            target,
+            canonical_payload,
+            query,
+            headers,
         }
     }
 
     /// Computes the deterministic 32-byte BLAKE3 digest bound to `gates.request_digest`.
+    ///
+    /// HTTP frames use `latch-request-frame-v2`, which adds the query and the
+    /// forwarded headers; MCP frames keep `v1`. A gate opened under `v1` for
+    /// an HTTP request therefore never matches a request after an upgrade:
+    /// it fails closed and a new gate is opened.
     #[must_use]
     pub fn canonical_digest(&self) -> [u8; 32] {
         let mut h = blake3::Hasher::new();
-        h.update(b"latch-request-frame-v1\0");
         match &self.target {
             RequestTarget::Http {
                 route,
                 method,
                 path,
             } => {
+                h.update(b"latch-request-frame-v2\0");
                 h.update(&[1u8]);
                 write_len_bytes(&mut h, route.as_str().as_bytes());
                 write_len_bytes(&mut h, method.as_str().as_bytes());
                 write_len_bytes(&mut h, path.as_str().as_bytes());
+                if let Some(q) = self.query {
+                    h.update(&[1u8]);
+                    write_len_bytes(&mut h, q.as_bytes());
+                } else {
+                    h.update(&[0u8]);
+                }
+                h.update(&(self.headers.len() as u64).to_le_bytes());
+                for (name, value) in self.headers.iter() {
+                    write_len_bytes(&mut h, name.as_bytes());
+                    write_len_bytes(&mut h, value);
+                }
             }
             RequestTarget::McpTool {
                 route,
                 tool,
                 annotations,
             } => {
+                h.update(b"latch-request-frame-v1\0");
                 h.update(&[2u8]);
                 write_len_bytes(&mut h, route.as_str().as_bytes());
                 write_len_bytes(&mut h, tool.as_str().as_bytes());

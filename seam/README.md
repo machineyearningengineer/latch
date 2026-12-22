@@ -101,6 +101,18 @@ than the last it applied (`meaning.stale_sequence`). On the provider
 channel, a `member` grant must name a key the host asked about
 (`meaning.unknown_operation`). Rejects on both refuse the message alone.
 
+A `SiteRecipe` is a checked-in file, not a message, but it decodes
+through the same stages. At the schema stage its origins must be
+canonical, and the rules in `rust/src/recipe.rs` apply: each item once,
+canonical IndexedDB keys, no dot segments, and the cookie prefix rules.
+Unknown storage is `schema.invalid`. `check_recipe` then applies the
+rules that need the whole recipe, such as origins and cookie domains at
+or below the site (`meaning.not_in_recipe`). A `JarContents` gets the same
+schema-stage rules, plus browser cookie rules and a 524272-byte limit
+(`parse.too_large`). The relay host then checks an opened jar against the
+recipe for its site with `check_jar_contents`: an item the recipe does not
+name is `meaning.not_in_recipe`.
+
 ## Signatures
 
 Ed25519. A key ID is the unpadded base64url of SHA-256 over the 32-byte
@@ -185,7 +197,9 @@ query (`query`) and the provider's approvals. A sync frame fixture's context
 holds the relay host's state (`sync_host`) and the `outcome` both runners
 must decide (`null` for a state read); a sync reply fixture's holds what
 the extension has open (`open`); a `member` fixture's holds the keys the
-host asked about (`requested`).
+host asked about (`requested`). A `SiteRecipe` fixture's context asks for the
+recipe's own check (`recipe_check`); a `JarContents` fixture's holds the
+recipe it is checked against (`recipe`).
 
 Each builder states the state it expects; each runner works it out from
 the fixture (the message, the error, and whether `context` holds an

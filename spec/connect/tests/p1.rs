@@ -76,6 +76,15 @@ struct Latch {
     cloud_hits: i64,
 }
 
+/// What the driver compares after each step: `s.latch`, and whether latch
+/// holds cached credentials (`s.cached`), read through
+/// `HttpProxyState::oidc_cached`. The rest of `s` is the relay half's.
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+struct Observed {
+    latch: Latch,
+    cached: bool,
+}
+
 /// One trace's latch, mocks and observations.
 struct World {
     _dir: tempfile::TempDir,
@@ -119,10 +128,19 @@ impl Drop for P1Driver {
     }
 }
 
-impl State<P1Driver> for Latch {
+impl State<P1Driver> for Observed {
     fn from_driver(driver: &P1Driver) -> Result<Self> {
         let w = driver.world.as_ref().expect("init ran");
         Ok(Self {
+            latch: Latch::observe(w),
+            cached: w.state.oidc_cached() > 0,
+        })
+    }
+}
+
+impl Latch {
+    fn observe(w: &World) -> Self {
+        Self {
             revoked: w.revoked(),
             stream: w
                 .streams
@@ -145,16 +163,16 @@ impl State<P1Driver> for Latch {
             exchange: w.exchange.clone(),
             sts_calls: i64::try_from(w.sts.calls()).unwrap(),
             cloud_hits: i64::try_from(w.s3.seen().len()).unwrap(),
-        })
+        }
     }
 }
 
 impl Driver for P1Driver {
-    type State = Latch;
+    type State = Observed;
 
     fn config() -> quint_connect::Config {
         quint_connect::Config {
-            state: &["s", "latch"],
+            state: &["s"],
             ..Default::default()
         }
     }
@@ -475,6 +493,7 @@ impl P1Driver {
                 stream.wire_at_revoke = Some(stream.wire);
             }
         }
+        let answers = w.sts_answers.load(Ordering::SeqCst);
         let start = tokio::time::Instant::now();
         w.state.revoke_lease(w.lease_id);
         for (r, stream) in &mut w.streams {
@@ -488,17 +507,40 @@ impl P1Driver {
                 );
             }
         }
+        // An exchange waiting on the provider is abandoned at the revoke,
+        // and its request answered at once, while the provider still holds
+        // its answer (#78).
+        if let Some(task) = w.pending.take() {
+            let (status, body) = rt.block_on(async {
+                tokio::time::timeout_at(start + WAIT, task)
+                    .await
+                    .expect("latch answered the waiting exchange within WAIT of the revoke")
+                    .unwrap()
+            });
+            assert_eq!(
+                w.sts_answers.load(Ordering::SeqCst),
+                answers,
+                "the provider still holds its answer"
+            );
+            // Latch found the lease revoked mid-exchange: 403, never 401.
+            assert_eq!(
+                (status, body.contains("lease revoked")),
+                (403, true),
+                "the waiting exchange is refused as a revoked lease: {body}"
+            );
+            w.exchange = outcome(status, &body);
+        }
     }
 }
 
 /// `ok`, `refused` for latch's refusal of a revoked lease, or the status and
 /// body of anything else, which the model never expects. Latch refuses with
-/// 401 for a token it has dropped, 403 for a lease it finds revoked, and 502
-/// when an exchange in flight finds the lease revoked.
+/// 401 for a token it has dropped and 403 for a lease it finds revoked,
+/// an exchange in flight included (#74).
 fn outcome(status: u16, body: &str) -> String {
     match status {
         200 => "ok".to_owned(),
-        401 | 403 | 502 if body.contains("revoked") => "refused".to_owned(),
+        401 | 403 if body.contains("revoked") => "refused".to_owned(),
         _ => format!("unexpected {status}: {body}"),
     }
 }
