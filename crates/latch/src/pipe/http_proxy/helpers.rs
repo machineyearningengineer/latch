@@ -256,6 +256,22 @@ pub(super) async fn unless_revoked<F: std::future::Future>(
     }
 }
 
+/// Sends a stream's last frame unless `revoked` finishes first, so a client
+/// that stopped reading never holds the worker after a revoke. False when
+/// the revoke won.
+pub(crate) async fn send_last<R: std::future::Future>(
+    revoked: R,
+    tx: &tokio::sync::mpsc::Sender<Result<Frame<Bytes>, std::io::Error>>,
+    frame: Option<Result<Frame<Bytes>, std::io::Error>>,
+) -> bool {
+    let Some(frame) = frame else { return true };
+    tokio::select! {
+        biased;
+        _ = revoked => false,
+        _ = tx.send(frame) => true,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn record_http_audit(
     state: &HttpProxyState,
@@ -363,5 +379,41 @@ mod tests {
             "c0"
         );
         assert!(next(&mut body).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_revoke_frees_a_worker_whose_last_frame_has_no_room() {
+        // The client stopped reading with the queue full; then the upstream
+        // read fails and the lease is revoked.
+        let (frames, _queue) = mpsc::channel(1);
+        frames
+            .send(Ok(Frame::data(Bytes::from("c0"))))
+            .await
+            .unwrap();
+        let (revoke, mut seen) = watch::channel(false);
+        let error = Some(Err(std::io::Error::other("upstream read failed")));
+        let send = send_last(wait_revoked(&mut seen), &frames, error);
+        let cut = async {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            revoke.send(true).unwrap();
+        };
+        let (sent, ()) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(send, cut)
+        })
+        .await
+        .expect("the worker must not wait on a client that stopped reading");
+        assert!(!sent);
+    }
+
+    #[tokio::test]
+    async fn the_last_frame_goes_out_while_unrevoked() {
+        let (frames, mut queue) = mpsc::channel(1);
+        let (_revoke, mut seen) = watch::channel(false);
+        let last = Some(Ok(Frame::data(Bytes::from("tail"))));
+        assert!(send_last(wait_revoked(&mut seen), &frames, last).await);
+        let tail = queue.recv().await.unwrap().unwrap();
+        assert_eq!(tail.into_data().unwrap(), "tail");
+        // Nothing to send never waits on the revoke.
+        assert!(send_last(std::future::pending::<()>(), &frames, None).await);
     }
 }

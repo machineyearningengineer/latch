@@ -38,7 +38,7 @@ use crate::custody::http::validate_outbound_url;
 use crate::custody::oauth::now_unix_ms;
 use crate::pipe::http_proxy::helpers::{
     error_response, extract_sse_usage_incremental, header_pairs, is_allowed_loopback_host,
-    load_route_auth_header, parse_capability_route, record_http_audit, unless_revoked,
+    load_route_auth_header, parse_capability_route, record_http_audit, send_last, unless_revoked,
     wait_revoked,
 };
 use crate::pipe::http_proxy::leases::ActiveLease;
@@ -614,8 +614,7 @@ async fn dispatch_authorized_http<'frame>(
         let mut usage = TokenUsage::default();
         let mut sse_buf = String::new();
         let mut json_buf = Vec::new();
-        let mut aborted = false;
-        let mut complete = false;
+        let (mut aborted, mut complete, mut last) = (false, false, None);
 
         loop {
             let Some(next_chunk) = unless_revoked(&mut revoke_rx, upstream_resp.chunk()).await
@@ -651,20 +650,18 @@ async fn dispatch_authorized_http<'frame>(
                     }
                 }
                 Ok(None) => {
-                    if let Some(h) = held.take() {
-                        let _ = tx.send(Ok(Frame::data(h.finish()))).await;
-                    }
-                    complete = true;
+                    (last, complete) = (held.take().map(|h| Ok(Frame::data(h.finish()))), true);
                     break;
                 }
                 Err(e) => {
-                    let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
+                    last = Some(Err(std::io::Error::other(e.to_string())));
                     break;
                 }
             }
         }
 
-        if aborted {
+        if !send_last(wait_revoked(&mut revoke_rx), &tx, last).await || aborted {
+            aborted = true;
             // The body ends with the cut by itself (#77); this wakes it.
             drop(tx);
         } else if !is_sse

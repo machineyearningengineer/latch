@@ -44,7 +44,8 @@ function steps(trace) {
     const action = chunk.match(/Action taken: (\w+)/)?.[1]
     const [picksText = '', stateText = ''] = chunk.split('Next state:')
     const picks = Object.fromEntries([...picksText.matchAll(/\+ (\w+): (\w+)\n/g)].map((m) => [m[1], m[2]]))
-    // The driver compares all of `s`, so `latch`'s fields print inside its record.
+    // The driver's state path is `s` (it compares `s.latch` and `s.cached`), so
+    // `latch`'s fields print inside its record.
     const map = (name) => Object.fromEntries(
       [...(stateText.match(new RegExp(`[\\s{,]${name}: Map\\(([^)]*)\\)`))?.[1] ?? '').matchAll(/(\d+) -> "?(\w+)"?/g)]
         .map((m) => [m[1], m[2]]))

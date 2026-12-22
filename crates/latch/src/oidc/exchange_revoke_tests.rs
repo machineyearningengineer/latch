@@ -58,9 +58,12 @@ async fn a_purge_waiting_on_the_cache_lock_still_stops_the_call() {
     let flag = Arc::new(AtomicBool::new(false));
     let calls = std::sync::atomic::AtomicUsize::new(0);
     let threads = Mutex::new(Vec::new());
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = Mutex::new(Some(released));
     // After the third check passes, another thread holds the cache lock
     // while the revoke marks the lease and purges: the purge waits on that
-    // lock, but its wake-up must not.
+    // lock, but its wake-up must not. The holder keeps the lock until the
+    // call has returned.
     let revoked = || {
         if flag.load(Ordering::SeqCst) {
             return true;
@@ -68,17 +71,24 @@ async fn a_purge_waiting_on_the_cache_lock_still_stops_the_call() {
         if calls.fetch_add(1, Ordering::SeqCst) == 2 {
             let (held, ready) = std::sync::mpsc::channel();
             let holder = Arc::clone(&ex);
+            let released = released.lock().unwrap().take().unwrap();
             let mut t = threads.lock().unwrap();
             t.push(std::thread::spawn(move || {
                 let _cache = holder.cache.lock().unwrap();
                 held.send(()).unwrap();
-                std::thread::sleep(std::time::Duration::from_millis(500));
+                let _ = released.recv_timeout(std::time::Duration::from_secs(10));
             }));
             ready.recv().unwrap();
             flag.store(true, Ordering::SeqCst);
+            let woken = ex.purged.subscribe();
             let purger = Arc::clone(&ex);
             t.push(std::thread::spawn(move || purger.purge(&[[0xAA; 16]])));
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            // Return only once the purge has sent its wake-up.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !woken.has_changed().unwrap() {
+                assert!(std::time::Instant::now() < deadline, "the purge never woke");
+                std::thread::yield_now();
+            }
         }
         false
     };
@@ -93,6 +103,7 @@ async fn a_purge_waiting_on_the_cache_lock_still_stops_the_call() {
         )
         .await
         .unwrap_err();
+    release.send(()).unwrap();
     for t in threads.lock().unwrap().drain(..) {
         t.join().unwrap();
     }

@@ -640,8 +640,7 @@ pub async fn handle_hub_upstream_proxy(
         let mut usage = TokenUsage::default();
         let mut sse_buf = String::new();
         let mut json_buf = Vec::new();
-        let mut aborted = false;
-        let mut complete = false;
+        let (mut aborted, mut complete, mut last) = (false, false, None);
 
         let revoked = wait_hub_revoked(&state_bg, &mut revoke_rx, root_id, &lineage);
         tokio::pin!(revoked);
@@ -684,20 +683,19 @@ pub async fn handle_hub_upstream_proxy(
                     }
                 }
                 Ok(None) => {
-                    if let Some(h) = held.take() {
-                        let _ = tx.send(Ok(Frame::data(h.finish()))).await;
-                    }
-                    complete = true;
+                    (last, complete) = (held.take().map(|h| Ok(Frame::data(h.finish()))), true);
                     break;
                 }
                 Err(e) => {
-                    let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
+                    last = Some(Err(std::io::Error::other(e.to_string())));
                     break;
                 }
             }
         }
 
-        if aborted {
+        let sent = crate::pipe::http_proxy::helpers::send_last(&mut revoked, &tx, last).await;
+        if !sent || aborted {
+            aborted = true;
             // The body ends with the cut by itself (#77); this wakes it.
             drop(tx);
         }

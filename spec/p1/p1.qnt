@@ -74,11 +74,11 @@
  *   - Time is one counter that `tick` advances; TIMEOUT stands for C5's 15
  *     seconds of silence. Heartbeats carry their issue time and may arrive
  *     late, in any order, or never (a disconnect drops what is in flight).
- *   - Fields outside `s.latch` are never compared with the implementation:
- *     latch's side of each stream (`phase`), `cached`, the relay host, and
- *     ghosts such as the time of the revoke and what was counted then.
- *     The driver also compares `cached` with latch's credential cache,
- *     through `HttpProxyState::oidc_cached` (#74).
+ *   - The driver compares `s.latch` and `s.cached` (the latter with latch's
+ *     credential cache, through `HttpProxyState::oidc_cached`, #74). Every
+ *     other field is never compared with the implementation: latch's side
+ *     of each stream (`phase`), the relay host, and ghosts such as the time
+ *     of the revoke and what was counted then.
  *
  * Checks (spec/p1/README.md): `quint test` runs the scenarios below, `quint
  * run --invariant SAFETY` checks random traces, each observation must be
