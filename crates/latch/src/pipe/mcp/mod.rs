@@ -1,8 +1,10 @@
 //! Unified multi-version MCP router enforcing `AuthorizedHop`, `hide` filtering, and compact mode.
 
 mod call;
+pub(crate) mod caller_meta;
 #[cfg(test)]
 mod catalog_tests;
+mod discovery;
 pub mod eval;
 mod eval_host;
 pub mod extensions;
@@ -113,6 +115,7 @@ pub struct McpRouter {
     eval_pool: EvalPool,
     gates: GateBroker,
     catalog: tokio::sync::Mutex<HashMap<String, CatalogSlot>>,
+    slow_routes: discovery::SlowRoutes,
     ungated_calls: ungated::UngatedCalls,
 }
 
@@ -198,6 +201,7 @@ impl McpRouter {
             eval_pool: EvalPool::new(),
             gates,
             catalog: Default::default(),
+            slow_routes: Default::default(),
             ungated_calls: ungated::UngatedCalls::default(),
         });
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -245,6 +249,7 @@ impl McpRouter {
         sync_accounts(&store, self.owner_id, &cfg)?;
         let mut current = self.config.write().await;
         self.catalog.lock().await.clear();
+        self.slow_routes.clear();
         self.stdio_pool.retain_unchanged(&cfg).await;
         *current = cfg;
         Ok(())
@@ -373,49 +378,6 @@ impl McpRouter {
         Ok(visible)
     }
 
-    /// Searches visible tools across one or all routes for `--compact` discovery (`search`).
-    pub async fn search_tools(
-        &self,
-        query: &str,
-        route_filter: Option<&str>,
-    ) -> Result<Vec<NamespacedTool>, McpError> {
-        self.search_scoped(query, route_filter, None).await
-    }
-
-    async fn search_scoped(
-        &self,
-        query: &str,
-        route_filter: Option<&str>,
-        allowed: Option<&BTreeSet<String>>,
-    ) -> Result<Vec<NamespacedTool>, McpError> {
-        let routes: Vec<String> = match route_filter {
-            Some(r) => vec![r.to_owned()],
-            None => self.config.read().await.routes.keys().cloned().collect(),
-        };
-        let needle = query.to_ascii_lowercase();
-        let mut matches = Vec::new();
-        for r in routes {
-            if allowed.is_some_and(|a| !a.contains(&r)) {
-                continue;
-            }
-            let Ok(tools) = self.list_tools(&r).await else {
-                continue;
-            };
-            for tool in tools {
-                let hay_name = tool.wire_name.to_ascii_lowercase();
-                let hay_desc = tool
-                    .description
-                    .as_deref()
-                    .unwrap_or_default()
-                    .to_ascii_lowercase();
-                if needle.is_empty() || hay_name.contains(&needle) || hay_desc.contains(&needle) {
-                    matches.push(tool);
-                }
-            }
-        }
-        Ok(matches)
-    }
-
     /// Authorizes via `latch_kernel::authorize_hop` and executes a tool call, recording an audit event.
     pub async fn call_tool(
         &self,
@@ -432,6 +394,7 @@ impl McpRouter {
         hop: AuthorizedHop<'frame>,
         route_cfg: &RouteConfig,
         arguments: Value,
+        meta: Option<&caller_meta::UpstreamMeta>,
     ) -> Result<McpCallResult, McpError> {
         let RequestTarget::McpTool { route, tool, .. } = &hop.frame().target else {
             return Err(McpError::Protocol("expected MCP tool target".to_owned()));
@@ -441,13 +404,13 @@ impl McpRouter {
         match route_cfg.kind.as_str() {
             "stdio" => {
                 self.stdio_pool
-                    .call_tool(route.as_str(), route_cfg, tool.as_str(), arguments)
+                    .call_tool_with_meta(route.as_str(), route_cfg, tool.as_str(), arguments, meta)
                     .await
             }
             "http" | "oauth2" => {
                 match self
                     .http_client
-                    .call_tool(
+                    .call_tool_with_meta(
                         &self.paths.db_file,
                         &self.master_key,
                         self.owner_id,
@@ -455,6 +418,7 @@ impl McpRouter {
                         route_cfg,
                         tool.as_str(),
                         arguments,
+                        meta,
                     )
                     .await
                 {

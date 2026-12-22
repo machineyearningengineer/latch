@@ -1,6 +1,7 @@
 //! Scoped bridge from compact scripts to normal MCP calls.
 use super::eval::{DEFAULT_WALL_CLOCK_TIMEOUT, EvalError, EvalHost};
 use super::*;
+use crate::mcp_serve::catalog::Seen;
 use std::future::Future;
 use std::pin::Pin;
 impl McpRouter {
@@ -15,10 +16,30 @@ impl McpRouter {
         allowed_routes: Option<Vec<String>>,
         blocked_tools: Vec<String>,
     ) -> Result<Value, McpError> {
+        self.eval_luau_as(script, allowed_routes, blocked_tools, None, Seen::new())
+            .await
+            .map(|(value, _)| value)
+    }
+
+    /// [`Self::eval_luau`] for a caller with an ACP session tag, which each `latch.call` carries
+    /// (validated in `call_gated`), and that received the tool definitions in `seen`. A
+    /// `latch.call` to a tool that changed since is refused. Also returns the definitions that
+    /// the script's value shows, if it passes on rows from `latch.search`.
+    pub async fn eval_luau_as(
+        self: &Arc<Self>,
+        script: &str,
+        allowed_routes: Option<Vec<String>>,
+        blocked_tools: Vec<String>,
+        acp_session: Option<String>,
+        seen: Seen,
+    ) -> Result<(Value, Seen), McpError> {
         struct RouterEvalHost {
             router: Arc<McpRouter>,
+            acp_session: Option<String>,
             allowed_routes: Option<BTreeSet<String>>,
             blocked_tools: BTreeSet<String>,
+            seen: Seen,
+            found: std::sync::Mutex<Seen>,
         }
 
         impl RouterEvalHost {
@@ -57,22 +78,23 @@ impl McpRouter {
                         .into_iter()
                         .find(|t| t.wire_name == wire_tool)
                         .ok_or("tool not enabled")?;
-                    if !crate::mcp_serve::catalog::normalize(&mut entry)
-                        || !crate::mcp_serve::catalog::valid(&entry.input_schema, &arguments)
-                    {
-                        return Err("invalid tool arguments".into());
-                    }
                     let selection = crate::mcp_serve::catalog::fingerprint(
                         &entry.input_schema,
                         &entry.annotations,
                     );
+                    if self.seen.get(&wire_tool).is_some_and(|s| *s != selection) {
+                        return Err(crate::mcp_serve::catalog::CHANGED.into());
+                    }
+                    crate::mcp_serve::catalog::normalize(&mut entry)
+                        .map_err(|why| format!("tool '{wire_tool}' is hidden: {why}"))?;
+                    crate::mcp_serve::schema::check(&entry.input_schema, &arguments)?;
                     let res = self
                         .router
                         .call_with_context(
                             tool_id.route().as_str(),
                             tool_id.tool().as_str(),
                             arguments,
-                            None,
+                            self.acp_session.as_deref(),
                             Some(&selection),
                         )
                         .await
@@ -92,18 +114,30 @@ impl McpRouter {
                 route: Option<String>,
             ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
                 Box::pin(async move {
-                    let mut tools = self
+                    let (mut tools, _) = self
                         .router
-                        .search_scoped(&query, route.as_deref(), self.allowed_routes.as_ref())
-                        .await
-                        .map_err(|e| e.to_string())?;
+                        .discover(&query, route.as_deref(), self.allowed_routes.as_ref())
+                        .await;
                     if let Some(allow) = &self.allowed_routes {
                         tools.retain(|t| allow.contains(&t.route));
                     }
                     if !self.blocked_tools.is_empty() {
                         tools.retain(|t| !self.is_blocked(&t.wire_name, &t.tool));
                     }
-                    tools.retain_mut(crate::mcp_serve::catalog::normalize);
+                    let mut found = Seen::new();
+                    tools.retain_mut(|t| {
+                        let selection =
+                            crate::mcp_serve::catalog::fingerprint(&t.input_schema, &t.annotations);
+                        let usable = crate::mcp_serve::catalog::normalize(t).is_ok();
+                        if usable {
+                            found.insert(t.wire_name.clone(), selection);
+                        }
+                        usable
+                    });
+                    self.found
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend(found);
                     serde_json::to_value(tools).map_err(|e| e.to_string())
                 })
             }
@@ -111,17 +145,57 @@ impl McpRouter {
 
         let allowed_set = allowed_routes.map(|v| v.into_iter().collect());
         let blocked_set = blocked_tools.into_iter().collect();
-        let host: Arc<dyn EvalHost> = Arc::new(RouterEvalHost {
+        let host = Arc::new(RouterEvalHost {
             router: Arc::clone(self),
+            acp_session,
             allowed_routes: allowed_set,
             blocked_tools: blocked_set,
+            seen,
+            found: std::sync::Mutex::default(),
         });
-        self.eval_pool
-            .run_script(script, host, DEFAULT_WALL_CLOCK_TIMEOUT)
+        let value = self
+            .eval_pool
+            .run_script(
+                script,
+                Arc::clone(&host) as Arc<dyn EvalHost>,
+                DEFAULT_WALL_CLOCK_TIMEOUT,
+            )
             .await
             .map_err(|e| match e {
                 EvalError::OutcomeUnknown(reason) => McpError::OutcomeUnknown(reason),
                 other => McpError::Upstream(other.to_string()),
-            })
+            })?;
+        let mut shown = Seen::new();
+        let found = host.found.lock().unwrap_or_else(|e| e.into_inner());
+        definitions_in(&value, &found, &mut shown);
+        drop(found);
+        Ok((value, shown))
+    }
+}
+
+/// Collects the searched tools whose row, input schema included, is somewhere in `value`.
+fn definitions_in(value: &Value, found: &Seen, shown: &mut Seen) {
+    if found.is_empty() {
+        return;
+    }
+    if let Some((name, selection)) = value["wire_name"]
+        .as_str()
+        .filter(|_| value["input_schema"].is_object())
+        .and_then(|name| found.get_key_value(name))
+    {
+        shown.insert(name.clone(), selection.clone());
+    }
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                definitions_in(item, found, shown);
+            }
+        }
+        Value::Object(fields) => {
+            for field in fields.values() {
+                definitions_in(field, found, shown);
+            }
+        }
+        _ => {}
     }
 }

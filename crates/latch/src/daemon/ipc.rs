@@ -172,6 +172,13 @@ pub enum DataRequest {
         allowed_routes: Option<Vec<String>>,
         #[serde(default)]
         blocked_tools: Vec<String>,
+        /// The definition of each tool the caller last received, as a fingerprint by tool ID. A
+        /// script's call to one that has changed is refused.
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        seen: std::collections::BTreeMap<String, String>,
+        /// The caller's ACP session tag, carried by each `latch.call` in the script.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        acp_session: Option<String>,
     },
     Logs {
         route: String,
@@ -245,6 +252,10 @@ pub enum DataResponse {
     },
     Tools {
         tools: Vec<NamespacedTool>,
+        /// Searched routes that could not list their tools. A daemon older than this field
+        /// leaves it out, and also leaves out tool annotations.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unavailable: Option<Vec<String>>,
     },
     CallResult {
         result: McpCallResult,
@@ -255,6 +266,9 @@ pub enum DataResponse {
     },
     EvalResult {
         value: Value,
+        /// The definition of each tool the value shows, as a fingerprint by tool ID.
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        shown: std::collections::BTreeMap<String, String>,
     },
     Logs {
         lines: Vec<String>,

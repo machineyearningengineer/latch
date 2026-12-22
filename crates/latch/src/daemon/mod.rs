@@ -583,14 +583,18 @@ async fn handle_data_conn(
                 router.refresh_catalog(&route).await;
             }
             match router.list_tools(&route).await {
-                Ok(tools) => DataResponse::Tools { tools },
+                Ok(tools) => DataResponse::Tools {
+                    tools,
+                    unavailable: None,
+                },
                 Err(e) => map_mcp_err(e),
             }
         }
         Ok(DataRequest::SearchTools { query, route }) => {
-            match router.search_tools(&query, route.as_deref()).await {
-                Ok(tools) => DataResponse::Tools { tools },
-                Err(e) => map_mcp_err(e),
+            let (tools, unavailable) = router.discover(&query, route.as_deref(), None).await;
+            DataResponse::Tools {
+                tools,
+                unavailable: Some(unavailable),
             }
         }
         Ok(DataRequest::CallTool {
@@ -632,11 +636,13 @@ async fn handle_data_conn(
             script,
             allowed_routes,
             blocked_tools,
+            seen,
+            acp_session,
         }) => match router
-            .eval_luau(&script, allowed_routes, blocked_tools)
+            .eval_luau_as(&script, allowed_routes, blocked_tools, acp_session, seen)
             .await
         {
-            Ok(value) => DataResponse::EvalResult { value },
+            Ok((value, shown)) => DataResponse::EvalResult { value, shown },
             Err(e) => map_mcp_err(e),
         },
         Ok(DataRequest::Logs { route, limit }) => DataResponse::Logs {

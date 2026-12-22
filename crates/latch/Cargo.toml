@@ -60,6 +60,8 @@ uuid.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+# Path only, so packaging drops it: latch-seam is not published.
+latch-seam = { path = "../../seam/v1/rust" }
 tempfile = "3"
 
 [package.metadata.binstall]

@@ -330,7 +330,7 @@ pub(crate) async fn fetch_tools_via_daemon_or_local(
         .await
         .map_err(|e| (1u8, e.to_string()))?
         {
-            DataResponse::Tools { tools } => Ok(tools),
+            DataResponse::Tools { tools, .. } => Ok(tools),
             DataResponse::Error { code, message } => {
                 let exit = if code == "auth_required" {
                     AUTH_REQUIRED_EXIT_CODE
