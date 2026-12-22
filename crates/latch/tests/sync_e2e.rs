@@ -101,6 +101,7 @@ fn seed_local_oauth_route(
         actions: BTreeMap::new(),
         silence_secs: None,
         lease_channel: false,
+        argument_rules: Vec::new(),
     };
     cfg.routes.insert(route_key.to_owned(), rc.clone());
     cfg.save(&paths.config_file).unwrap();

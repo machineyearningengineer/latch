@@ -330,6 +330,7 @@ pub async fn handle_custody_push(
             allow_loopback: spec.allow_loopback,
             github_app: None,
             oidc_exchange: None,
+            argument_rules: Vec::new(),
         };
 
         let existing_idx = cfg.routes.iter().position(|r| r.key == spec.key);
@@ -527,6 +528,7 @@ fn merge_hub_route_cfg(prev: &HubRouteConfig, incoming: &HubRouteConfig) -> HubR
         allow_loopback: incoming.allow_loopback || prev.allow_loopback,
         github_app: prev.github_app.clone(),
         oidc_exchange: prev.oidc_exchange.clone(),
+        argument_rules: prev.argument_rules.clone(),
     }
 }
 
@@ -611,4 +613,23 @@ fn json_ok<T: Serialize>(val: &T) -> Response<ProxyBody> {
         .header("content-type", "application/json")
         .body(ProxyBody::full(Bytes::from(bytes)))
         .unwrap_or_else(|_| Response::new(ProxyBody::full(Bytes::from_static(b"{}"))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A laptop pushes no argument rules, so the Hub's own must survive a push.
+    #[test]
+    fn a_push_keeps_the_hubs_argument_rules() {
+        let route = |toml: &str| toml::from_str::<HubRouteConfig>(toml).expect("route");
+        let on_hub = route(
+            "key='ci'\nurl='https://old.example'\n[[argument_rules]]\nname='env'\nargument='env'\nallow=['test']",
+        );
+        let pushed = route("key='ci'\nurl='https://new.example'");
+        let merged = merge_hub_route_cfg(&on_hub, &pushed);
+        assert_eq!(merged.url, "https://new.example");
+        assert_eq!(merged.argument_rules.len(), 1);
+        assert_eq!(merged.argument_rules, on_hub.argument_rules);
+    }
 }

@@ -396,6 +396,7 @@ instructions = "Should be filtered out when lease excludes porkbun."
                 actions: std::collections::BTreeMap::new(),
                 silence_secs: None,
                 lease_channel: false,
+                argument_rules: Vec::new(),
             },
         );
         cfg.routes.insert(
@@ -419,6 +420,7 @@ instructions = "Should be filtered out when lease excludes porkbun."
                 actions: std::collections::BTreeMap::new(),
                 silence_secs: None,
                 lease_channel: false,
+                argument_rules: Vec::new(),
             },
         );
 

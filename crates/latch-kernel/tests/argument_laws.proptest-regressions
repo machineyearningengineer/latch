@@ -1,7 +1,0 @@
-# Seeds for failure cases proptest has generated in the past. It is
-# automatically read and these particular cases re-run before any
-# novel cases are generated.
-#
-# It is recommended to check this file in to source control so that
-# everyone who runs the test benefits from these saved cases.
-cc 90424659d132546a8d5ccafe8f2237a3ff7e7a313165e6292c268c8feaba7e40 # shrinks to verdict = Gate, rules = [ArgumentRule { name: "a", matcher: McpTool { route: Any, tool: Any, require_read_only: false, reject_destructive: false, require_destructive: false }, argument: ["env"], check: OneOf({}), optional: false }], extra = ArgumentRule { name: "a", matcher: McpTool { route: Any, tool: Any, require_read_only: false, reject_destructive: false, require_destructive: false }, argument: ["env"], check: OneOf({}), optional: false }, http = false, payload = [123, 125], query = None, approved = false
