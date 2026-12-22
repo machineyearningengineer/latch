@@ -575,7 +575,7 @@ pub async fn forward_via_paired_hub(
     raw_query: Option<&str>,
     method_str: &str,
     headers: &latch_kernel::AllowedHeaders,
-    obo_user: Option<&http::HeaderValue>,
+    acting_for: Option<&str>,
     body_bytes: Bytes,
     narrow_routes: &latch_kernel::RouteScope,
     narrow_budget_micros: Option<u64>,
@@ -594,7 +594,7 @@ pub async fn forward_via_paired_hub(
         raw_query,
         method_str,
         headers,
-        obo_user,
+        acting_for,
         body_bytes,
         narrow_routes,
         narrow_budget_micros,
@@ -613,7 +613,7 @@ pub async fn forward_via_hub_session(
     raw_query: Option<&str>,
     method_str: &str,
     headers: &latch_kernel::AllowedHeaders,
-    obo_user: Option<&http::HeaderValue>,
+    acting_for: Option<&str>,
     body_bytes: Bytes,
     narrow_routes: &latch_kernel::RouteScope,
     narrow_budget_micros: Option<u64>,
@@ -700,7 +700,8 @@ pub async fn forward_via_hub_session(
         path_and_query.push_str(q);
     }
 
-    let Some(fwd_headers) = crate::pipe::http_proxy::helpers::hub_headers(headers, obo_user) else {
+    let Some(fwd_headers) = crate::pipe::http_proxy::helpers::hub_headers(headers, acting_for)
+    else {
         return err_resp(StatusCode::BAD_REQUEST, "invalid request header");
     };
 

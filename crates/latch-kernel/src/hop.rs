@@ -28,6 +28,9 @@ pub struct RequestFrame<'a> {
     pub query: Option<&'a str>,
     /// HTTP only: the caller headers forwarded upstream.
     pub headers: &'a AllowedHeaders,
+    /// The user a Hub request acts for, whose account it uses. Bound for
+    /// every target when set.
+    pub acting_for: Option<&'a str>,
 }
 
 impl<'a> RequestFrame<'a> {
@@ -40,6 +43,7 @@ impl<'a> RequestFrame<'a> {
             canonical_payload,
             query: None,
             headers: &NO_HEADERS,
+            acting_for: None,
         }
     }
 
@@ -56,15 +60,25 @@ impl<'a> RequestFrame<'a> {
             canonical_payload,
             query,
             headers,
+            acting_for: None,
         }
+    }
+
+    /// The same frame, sent on behalf of `user`: an approval of a
+    /// request for one user is not an approval of it for another.
+    #[must_use]
+    pub const fn acting_for(mut self, user: Option<&'a str>) -> Self {
+        self.acting_for = user;
+        self
     }
 
     /// Computes the deterministic 32-byte BLAKE3 digest bound to `gates.request_digest`.
     ///
     /// HTTP frames use `latch-request-frame-v2`, which adds the query and the
-    /// forwarded headers; MCP frames keep `v1`. A gate opened under `v1` for
-    /// an HTTP request therefore never matches a request after an upgrade:
-    /// it fails closed and a new gate is opened.
+    /// forwarded headers; MCP frames keep `v1`. Either ends with `acting_for`
+    /// when it is set, and is unchanged when it is not. A gate opened under
+    /// `v1` for an HTTP request therefore never matches a request after an
+    /// upgrade: it fails closed and a new gate is opened.
     #[must_use]
     pub fn canonical_digest(&self) -> [u8; 32] {
         let mut h = blake3::Hasher::new();
@@ -107,6 +121,9 @@ impl<'a> RequestFrame<'a> {
             }
         }
         write_len_bytes(&mut h, self.canonical_payload);
+        if let Some(user) = self.acting_for {
+            write_len_bytes(&mut h, user.as_bytes());
+        }
         *h.finalize().as_bytes()
     }
 }

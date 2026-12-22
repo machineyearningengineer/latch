@@ -244,7 +244,8 @@ pub async fn handle_hub_upstream_proxy(
         raw_query.as_deref(),
         &forwarded,
         &body_bytes,
-    );
+    )
+    .acting_for(resolved.obo_user.as_ref().map(|u| u.subject.as_str()));
     let ctx = EvalContext::default();
     let hop = match authorize_hop(
         &caller.lease,
@@ -271,6 +272,7 @@ pub async fn handle_hub_upstream_proxy(
                     method: method.as_str(),
                     path: canonical_path.as_str(),
                     query: frame.query,
+                    acting_for: frame.acting_for,
                     body: &body_bytes,
                     actor: &resolved.principal.subject,
                     route_actions: None,

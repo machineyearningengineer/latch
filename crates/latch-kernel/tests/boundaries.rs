@@ -385,6 +385,23 @@ fn http_digest_binds_query_and_forwarded_headers() {
 /// approval never matches after an upgrade, so it fails closed); MCP stays
 /// `v1`, so MCP approvals pending across the upgrade still match.
 #[test]
+fn every_digest_binds_the_user_acted_for() {
+    for target in [
+        http("s3", HttpMethod::Get, "/a"),
+        tool("api", "get", None, None),
+    ] {
+        let digest = |user| {
+            RequestFrame::new(target.clone(), b"alice")
+                .acting_for(user)
+                .canonical_digest()
+        };
+        assert_ne!(digest(None), digest(Some("alice")));
+        assert_ne!(digest(None), digest(Some("")));
+        assert_ne!(digest(Some("alice")), digest(Some("bob")));
+    }
+}
+
+#[test]
 fn request_digests_are_frozen() {
     let hex = |d: [u8; 32]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
     let headers =
@@ -399,6 +416,11 @@ fn request_digests_are_frozen() {
     assert_eq!(
         hex(http_frame.canonical_digest()),
         "200c024117cedd9f1665d23647d7d3ab6240c0acb8b8789db3566252ff2124bb"
+    );
+    let for_alice = http_frame.clone().acting_for(Some("alice"));
+    assert_eq!(
+        hex(for_alice.canonical_digest()),
+        "247d1c32309ff6e152c2f91fbac68490c6d6afc98384cea7e7d779b00ed7a567"
     );
     assert_eq!(
         hex(mcp_frame.canonical_digest()),

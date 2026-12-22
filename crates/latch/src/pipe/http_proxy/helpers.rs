@@ -239,20 +239,27 @@ pub(crate) fn header_pairs(map: &http::HeaderMap) -> impl Iterator<Item = (&str,
 /// never forwards it upstream.
 pub(crate) const OBO_USER_HEADER: &str = "x-latch-obo-user";
 
+/// The user a request asks its Hub to act for, read as the Hub reads it. A
+/// request that stays on this laptop acts for no one else.
+pub(super) fn acting_for(caller: &http::HeaderMap, to_hub: bool) -> Option<&str> {
+    let user = caller.get(OBO_USER_HEADER).filter(|_| to_hub)?;
+    user.to_str().ok().map(str::trim).filter(|u| !u.is_empty())
+}
+
 /// The headers a laptop sends its Hub: those authorization bound, repeats
-/// kept, and the user the request acts for. `None` if one is not a valid
+/// kept, and the user it bound the request to act for. `None` if one is not a valid
 /// HTTP header.
 pub(crate) fn hub_headers(
     bound: &latch_kernel::AllowedHeaders,
-    obo_user: Option<&http::HeaderValue>,
+    acting_for: Option<&str>,
 ) -> Option<http::HeaderMap> {
     let mut out = http::HeaderMap::new();
     for (name, value) in bound.iter() {
         let name = http::HeaderName::from_bytes(name.as_bytes()).ok()?;
         out.append(name, http::HeaderValue::from_bytes(value).ok()?);
     }
-    if let Some(user) = obo_user {
-        out.insert(OBO_USER_HEADER, user.clone());
+    if let Some(user) = acting_for {
+        out.insert(OBO_USER_HEADER, http::HeaderValue::from_str(user).ok()?);
     }
     Some(out)
 }
@@ -453,7 +460,7 @@ mod tests {
             caller.append(name, value.parse().unwrap());
         }
         let bound = latch_kernel::AllowedHeaders::from_caller(header_pairs(&caller)).unwrap();
-        let sent = hub_headers(&bound, caller.get(OBO_USER_HEADER)).unwrap();
+        let sent = hub_headers(&bound, acting_for(&caller, true)).unwrap();
         let sent: Vec<_> = header_pairs(&sent).collect();
         assert_eq!(
             sent,
@@ -463,5 +470,6 @@ mod tests {
                 (OBO_USER_HEADER, b"alice"),
             ]
         );
+        assert_eq!(acting_for(&caller, false), None);
     }
 }

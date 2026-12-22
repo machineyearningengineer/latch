@@ -37,7 +37,7 @@ use crate::config::UserConfig;
 use crate::custody::http::validate_outbound_url;
 use crate::custody::oauth::now_unix_ms;
 use crate::pipe::http_proxy::helpers::{
-    OBO_USER_HEADER, error_response, extract_sse_usage_incremental, header_pairs,
+    acting_for, error_response, extract_sse_usage_incremental, header_pairs,
     is_allowed_loopback_host, load_route_auth_header, parse_capability_route, record_http_audit,
     send_last, unless_revoked, wait_revoked,
 };
@@ -181,6 +181,7 @@ async fn handle_request(req: Request<Incoming>, state: Arc<HttpProxyState>) -> R
             "invalid or too many request headers",
         );
     };
+    let to_hub = active_lease.ephemeral_hub_session.is_some() || hub_alias != "local";
     let frame = RequestFrame::http(
         RequestTarget::Http {
             route: route_key.clone(),
@@ -190,7 +191,8 @@ async fn handle_request(req: Request<Incoming>, state: Arc<HttpProxyState>) -> R
         raw_query.as_deref(),
         &forwarded,
         &body_bytes,
-    );
+    )
+    .acting_for(acting_for(&caller_headers, to_hub));
     let ctx = current_eval_context(&active_lease.verified);
 
     let hop = match authorize_hop(
@@ -215,6 +217,7 @@ async fn handle_request(req: Request<Incoming>, state: Arc<HttpProxyState>) -> R
                 method: method.as_str(),
                 path: canonical_path.as_str(),
                 query: frame.query,
+                acting_for: frame.acting_for,
                 body: &body_bytes,
                 actor: "agent",
                 route_actions: route_actions.as_ref(),
@@ -314,7 +317,7 @@ async fn handle_request(req: Request<Incoming>, state: Arc<HttpProxyState>) -> R
             hop.frame().query,
             method.as_str(),
             hop.frame().headers,
-            caller_headers.get(OBO_USER_HEADER),
+            hop.frame().acting_for,
             body_bytes.clone(),
             active_lease.verified.routes(),
             eff_budget,
@@ -338,7 +341,7 @@ async fn handle_request(req: Request<Incoming>, state: Arc<HttpProxyState>) -> R
             hop.frame().query,
             method.as_str(),
             hop.frame().headers,
-            caller_headers.get(OBO_USER_HEADER),
+            hop.frame().acting_for,
             body_bytes.clone(),
             active_lease.verified.routes(),
             eff_budget,
