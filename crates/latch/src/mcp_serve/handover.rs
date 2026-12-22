@@ -6,7 +6,6 @@
 
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::process::CommandExt;
 use std::time::{Duration, Instant};
 
 use latch_kernel::brand;
@@ -85,11 +84,8 @@ impl State {
             .map_err(|e| format!("the session's state does not fit: {e}"))?;
         drop(into);
         fcntl_setfd(&state, FdFlags::empty()).map_err(|e| failed(e.into()))?;
-        let err = std::process::Command::new(&build.path)
-            .args(std::env::args_os().skip(1))
-            .env(state_env(), state.as_raw_fd().to_string())
-            .exec();
-        latch_disclaim::ignore_sigpipe();
+        let fd = state.as_raw_fd().to_string();
+        let err = crate::process::exec_next_build(&build.path, (&state_env(), &fd));
         // `state` closes here, and its descriptor with it.
         Err(failed(err))
     }
