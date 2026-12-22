@@ -132,11 +132,12 @@ impl Admission {
         }
     }
 
-    /// Waits until no request but event streams is in flight and every reply is written.
-    pub(super) async fn quiet(&self) {
+    /// Waits until no request is in flight, but for event streams if `streams`, and every reply
+    /// is written.
+    pub(super) async fn quiet(&self, streams: bool) {
         loop {
             let freed = self.freed.notified();
-            if lock(&self.ids).values().all(|entry| entry.stream) {
+            if lock(&self.ids).values().all(|e| streams && e.stream) {
                 return;
             }
             freed.await;

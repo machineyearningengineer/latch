@@ -147,8 +147,6 @@ pub(crate) async fn serve(
     // Set while this process switches builds, to end the open streams.
     let end_streams = tokio::sync::watch::Sender::new(false);
     let mut stdin = Input::start().map_err(|e| e.to_string())?;
-    let mut told = false;
-    let mut retry_in = Duration::from_secs(60);
     let mut handover = Handover::watch(serve.local_router.is_none() && stdin.pausable());
 
     loop {
@@ -159,6 +157,10 @@ pub(crate) async fn serve(
             _ = &mut output.writer => break,
             build = handover.ready(&admission) => {
                 handover.postpone(Duration::from_secs(1));
+                if let Err(why) = serve.link.may_hand_over().await {
+                    handover.failed(&why);
+                    continue;
+                }
                 // Anything the client has just sent is handled first.
                 if !stdin.pause().await.map_err(|e| e.to_string())? {
                     continue;
@@ -167,18 +169,20 @@ pub(crate) async fn serve(
                 // Each ends as if its server had closed it. The client opens it again, on the
                 // new build, from its last cursor.
                 end_streams.send_replace(true);
-                while streams.join_next().await.is_some() {}
+                let written = tokio::time::timeout(STREAMS_END, admission.quiet(false)).await;
                 end_streams.send_replace(false);
+                // A client that has stopped reading may be waiting to be read itself.
+                if written.is_err() {
+                    handover.failed("the client is not reading its messages");
+                    stdin.resume().map_err(|e| e.to_string())?;
+                    continue;
+                }
+                while streams.join_next().await.is_some() {}
                 if !output.finish().await {
                     return Ok(());
                 }
                 let Err(why) = serve.switch(&build, legacy_session).await;
-                if !std::mem::replace(&mut told, true) {
-                    eprintln!("latch: still on the build it started with: {why}");
-                }
-                // A switch that keeps failing must not keep ending the client's streams.
-                handover.postpone(retry_in);
-                retry_in = (retry_in * 2).min(Duration::from_secs(15 * 60));
+                handover.failed(&why);
                 output = Output::start(&serve);
                 stdin.resume().map_err(|e| e.to_string())?;
                 continue;
@@ -338,6 +342,9 @@ fn compose_scope(
 /// Most requests one client may have in flight; past it, a request is refused at once so the
 /// loop keeps reading cancellations.
 const MAX_IN_FLIGHT: usize = 64;
+
+/// How long the client has to take what its event streams still send before a switch.
+const STREAMS_END: Duration = Duration::from_secs(5);
 
 /// One client's view: its routes, its blocked tools, and where calls run.
 struct Serve {

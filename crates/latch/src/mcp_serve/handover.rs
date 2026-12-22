@@ -95,7 +95,12 @@ impl State {
 pub(super) struct Handover {
     build: watch::Receiver<Option<Approved>>,
     not_before: Instant,
+    /// Zero until a switch has failed.
+    retry_in: Duration,
 }
+
+const RETRY: Duration = Duration::from_secs(60);
+const RETRY_MOST: Duration = Duration::from_secs(15 * 60);
 
 impl Handover {
     /// Watches for a new build. One is never offered where `possible` is false.
@@ -118,6 +123,7 @@ impl Handover {
         Self {
             build,
             not_before: Instant::now(),
+            retry_in: Duration::ZERO,
         }
     }
 
@@ -131,12 +137,23 @@ impl Handover {
         let Some(build) = build else {
             return std::future::pending().await;
         };
-        admission.quiet().await;
+        admission.quiet(true).await;
         build
     }
 
     /// Not again for `wait`.
     pub(super) fn postpone(&mut self, wait: Duration) {
         self.not_before = Instant::now() + wait;
+    }
+
+    /// Not again for a while, longer each time: every try ends the client's event streams. Says
+    /// why once.
+    pub(super) fn failed(&mut self, why: &str) {
+        if self.retry_in.is_zero() {
+            eprintln!("latch: still on the build it started with: {why}");
+            self.retry_in = RETRY;
+        }
+        self.postpone(self.retry_in);
+        self.retry_in = (self.retry_in * 2).min(RETRY_MOST);
     }
 }

@@ -311,6 +311,70 @@ fn serve_switches_builds_under_an_open_stream() {
     serve.close();
 }
 
+/// An agent that stops reading while its stream sends more than the pipe holds never hangs
+/// `mcp serve` on a switch: it is heard again, and answered once it reads.
+#[test]
+fn serve_outlasts_an_agent_that_stops_reading() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let env = setup_in(on_its_own_binary(), false);
+    let mut up = env.cmd();
+    up.args(["up"]).env("LATCH_AUTO_RESTART", "0");
+    assert!(up.status().unwrap().success());
+    let said = env.tmp.join("said");
+    let mut child = env
+        .sh(&format!("exec \"$BIN\" mcp serve 2>\"{}\"", said.display()))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut read = move || -> Value {
+        let line = lines.next().unwrap().unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    let ask = |id: u64, method: &str, params: Value| json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+    let hello = json!({"protocolVersion": "2025-11-25", "capabilities": {},
+        "clientInfo": {"name": "a", "version": "1"}});
+    writeln!(stdin, "{}", ask(0, "initialize", hello)).unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        ask(1, "events/stream", json!({"name": NAME, "cursor": null}))
+    )
+    .unwrap();
+    while read()["method"] != "notifications/events/active" {}
+
+    let word = "x".repeat(8 << 10);
+    for _ in 0..64 {
+        happens(&env, &word);
+    }
+    install(&env);
+    let start = Instant::now();
+    while !std::fs::read_to_string(&said)
+        .unwrap()
+        .contains("the client is not reading its messages")
+    {
+        assert!(start.elapsed() < Duration::from_secs(60), "never gave up");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    writeln!(stdin, "{}", ask(2, "ping", json!({}))).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut answered = std::collections::BTreeSet::new();
+        while answered.len() < 2 {
+            answered.extend(read()["id"].as_u64());
+        }
+        tx.send(answered).unwrap();
+    });
+    let answered = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(answered.into_iter().collect::<Vec<_>>(), [1, 2]);
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
 /// Open streams never keep the daemon from switching to a new build. One opened while the updater
 /// holds requests back waits its turn, and the session's calls all get their answers.
 #[test]

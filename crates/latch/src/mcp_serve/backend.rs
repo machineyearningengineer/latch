@@ -67,6 +67,14 @@ impl SessionLink {
             .map(Self::Daemon)
     }
 
+    /// Whether the session could be handed over now.
+    pub(super) async fn may_hand_over(&self) -> Result<(), String> {
+        match self {
+            Self::Daemon(session) => session.may_hand_over().await,
+            Self::Local { .. } => Err("no daemon".to_owned()),
+        }
+    }
+
     /// The session for the next build. This process owns its upstream servers when there is no
     /// daemon, so it does not switch.
     pub(super) async fn hand_over(&self) -> Result<Option<HeldSession>, String> {
