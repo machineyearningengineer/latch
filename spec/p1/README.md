@@ -56,7 +56,7 @@ the provider's answer, if it comes, reaches no one.
 |---|---|
 | `noAdmitAfterRevoke` | No request on the lease reaches the upstream after the revoke. |
 | `noBytesAfterRevoke` | Latch writes no byte after the revoke, not even part of a chunk, and the client reads nothing latch did not write. |
-| `cutAtRevoke` | Bounded closure: at the revoke latch cuts every stream that was open and closes its connection, whatever the upstream or the client does; it closes no other stream that way. |
+| `cutAtRevoke` | Bounded closure: at the revoke latch cuts every stream that was open and closes its connection, whatever the upstream does; it closes no other stream that way. Latch does not meet this yet for a client that never reads (HTTP/1.1) or grants no window (HTTP/2): its stream stays open until it reads, though no byte is written (#104). |
 | `cutNotDone` | A stream open at the revoke ends cut, never done. |
 | `noExchangeAfterRevoke` | After the revoke: no provider call, no credentialed request upstream and no cached credentials, whether the exchange was asked after the revoke, waiting on the provider at the revoke, or cached before. The model takes the revoke check and the provider call as one step; in latch the call races the revoke's purge, which wins (#78). The driver compares the cache with latch's (#74). |
 | `appliedCuts` | A relay host that applied the revoke entry has cut the lease. |
@@ -115,8 +115,7 @@ CI (`.github/workflows/p1.yml`) runs all of them on every pull request.
   `scripts/formal-tools.sh`) checks `SAFETY` over every trace of up to 12
   steps from `init`. Each race the scenarios script fits in 12 steps. Past
   12 steps, coverage is the random traces only.
-- **Mutants.** `mutants.mjs` breaks one rule at a time (`answer-after-revoke`
-  now leaves a waiting exchange waiting at the revoke). All 19 mutants are
+- **Mutants.** `mutants.mjs` breaks one rule at a time. All 19 mutants are
   caught: 17 by a scenario, and `revoke-no-cut` and `cut-admits` by the
   random `SAFETY` run. The 12-step bounded check from `init` alone also
   catches 15 of them. The
@@ -211,7 +210,8 @@ the fix. The Hub's proxy has the same fixes.
   handed to the HTTP connection cannot be recalled; latch drops the call
   and never uses its answer. A lease revoked through the store alone, by
   another process, is not purged here, so its exchange is refused by the
-  check after the answer instead.
+  check after the answer instead (`a_revoke_during_the_exchange_wins`,
+  `oidc/exchange_tests.rs`).
 - **#74:** fixed: the driver reads the credential cache through
   `HttpProxyState::oidc_cached`, and a refused exchange answers 403.
 

@@ -38,6 +38,9 @@
  * At the revoke latch also closes each open stream's connection
  * (`closed`), so the client is not left waiting on a stream the upstream
  * never ends; the driver requires that within its wait of the revoke.
+ * Latch does not do this yet for a client that never reads (HTTP/1.1) or
+ * grants no window (HTTP/2): its connection stays open until it reads,
+ * though no byte is written (#104).
  *
  * The driver cannot schedule two races here, because it waits for each
  * chunk to reach the client before the next step (spec/p1/README.md): a
@@ -74,6 +77,11 @@
  *   - Time is one counter that `tick` advances; TIMEOUT stands for C5's 15
  *     seconds of silence. Heartbeats carry their issue time and may arrive
  *     late, in any order, or never (a disconnect drops what is in flight).
+ *   - Every revoke goes through latch's own proxy, which wakes a waiting
+ *     exchange. A revoke recorded in the store alone, by another process,
+ *     does not wake it: latch sees that one only after the provider answers,
+ *     then refuses the request and caches nothing. No trace covers it;
+ *     `a_revoke_during_the_exchange_wins` in `oidc/exchange_tests.rs` does.
  *   - The driver compares `s.latch` and `s.cached` (the latter with latch's
  *     credential cache, through `HttpProxyState::oidc_cached`, #74). Every
  *     other field is never compared with the implementation: latch's side
