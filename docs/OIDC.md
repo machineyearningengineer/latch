@@ -23,8 +23,10 @@ every `latch oidc` command and put the route in `hub.toml`.
 4. latch exchanges the token at the provider's STS. The result is cached
    for that lease alone and never outlives it.
 5. AWS: latch signs the request with SigV4. Google Cloud: latch adds an
-   `Authorization: Bearer` header. Any credentials the caller sent are
-   dropped first.
+   `Authorization: Bearer` header. The caller's `Authorization` header and
+   the credential headers latch knows (`x-amz-*` on AWS, API-key and
+   proxy-authorization headers) are dropped first. On Google routes the
+   query string is sent as written, so keep credentials out of it.
 
 `latch revoke` stops forwarding at once and refuses new exchanges.
 latch never prints or exports a token: no command or endpoint returns one.
@@ -77,10 +79,22 @@ The policy pins `iss`, `aud` (`sts.amazonaws.com`) and `sub`. Then, once,
 with your own AWS credentials:
 
 ```sh
+cat > read.json <<'JSON'
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": "s3:GetObject",
+    "Resource": "arn:aws:s3:::my-bucket/*"
+  }]
+}
+JSON
 aws iam create-open-id-connect-provider --url https://example.github.io/latch-issuer --client-id-list sts.amazonaws.com
 aws iam create-role --role-name reports-reader --assume-role-policy-document file://trust.json
 aws iam put-role-policy --role-name reports-reader --policy-name read --policy-document file://read.json
 ```
+
+`read.json` is what the role may do; keep it to what the agent needs.
 
 Add the route. On a laptop, in `config.toml`:
 
@@ -112,8 +126,10 @@ role_arn = "arn:aws:iam::123456789012:role/reports-reader"
 region = "eu-west-2"
 ```
 
-Then `latch run --route s3 -- <agent>`; the agent calls `$S3_BASE_URL/<key>`
-with no AWS credentials of its own.
+Then `latch run --route s3 -- <agent>` on the laptop, or
+`latch run --hub <alias> --route s3 -- <agent>` from a machine paired with
+the Hub; the agent calls `$S3_BASE_URL/<key>` with no AWS credentials of
+its own.
 
 Limits on AWS routes:
 
@@ -123,10 +139,11 @@ Limits on AWS routes:
   `us-gov-*` region, an `aws` role with any other. China regions
   (`aws-cn`) are not supported. latch checks the role ARN against IAM's
   own rules before it signs anything or reserves the grant name.
-- The path is signed exactly as sent. Paths with percent-escapes, `//` or a
-  trailing slash are refused rather than rewritten, because rewriting can
-  change which object a path names. A `+` in the query is refused; send
-  `%20` or `%2B`.
+- The path is signed exactly as sent. Paths with percent-escapes, `//`, a
+  `+` or a trailing slash are refused rather than rewritten, because
+  rewriting can change which object a path names. A `+` in the query is
+  refused; send `%20` or `%2B`. Presigned-URL parameters (`X-Amz-*`) in
+  the query are refused.
 - Copy sources, SSE-C keys, MFA headers and `?delete` are refused, because
   they name objects or secrets outside the path.
 - An S3 error reaches the agent as its error code only; latch drops the
@@ -154,7 +171,11 @@ gcloud storage buckets add-iam-policy-binding gs://my-bucket --role roles/storag
   --member principal://iam.googleapis.com/projects/<project-number>/locations/global/workloadIdentityPools/latch/subject/latch:<id>:grant:gcs-reports
 ```
 
-Add the route:
+Google limits the mapped subject to 127 bytes. `sub` is
+`latch:<id>:grant:<grant>`, so the issuer ID and grant name together must
+be at most 114 characters.
+
+Add the route. On a laptop, in `config.toml`:
 
 ```toml
 [routes.gcs]
@@ -162,6 +183,19 @@ kind = "http"
 url = "https://storage.googleapis.com"
 
 [oidc_exchange.gcs]
+provider = "gcp"
+audience = "//iam.googleapis.com/projects/<project-number>/locations/global/workloadIdentityPools/latch/providers/latch-issuer"
+grant = "gcs-reports"
+```
+
+On a Hub, in `hub.toml`:
+
+```toml
+[[routes]]
+key = "gcs"
+url = "https://storage.googleapis.com"
+
+[routes.oidc_exchange]
 provider = "gcp"
 audience = "//iam.googleapis.com/projects/<project-number>/locations/global/workloadIdentityPools/latch/providers/latch-issuer"
 grant = "gcs-reports"
@@ -198,8 +232,13 @@ see [Backups](#backups).
 
 ## Revoking
 
-`latch revoke` (or `latch hub revoke`) stops a lease's requests at once and
-drops its cached credentials. AWS has its own emergency stop, which ends
+`latch revoke <route>` stops the local leases that reach the route at once,
+and the daemon drops the credentials it cached for them. With no daemon
+running, it stops every local lease. On a Hub, `latch hub revoke <member>`
+does the same for that member's leases and the Hub's cache. Revoking on a
+laptop a run that goes through a Hub stops its requests at the laptop; the
+Hub drops what it cached for the lease when the lease ends or when you
+revoke the member on the Hub. AWS has its own emergency stop, which ends
 **every** older session of a role, latch's or not:
 
 ```sh
@@ -219,8 +258,9 @@ that it prints comes from the backup, so it cannot name them: retire again
 every grant you retired since, before the Hub serves.
 
 Restore refuses a state directory that already holds an issuer, unless it
-is the same one with the same keys, and a refused restore leaves the Hub's
-state as it was. `hub backup` warns about an issuer key its master key
+is the same one with the same keys, key states and grant history (a grant
+retired there since the backup is enough to refuse), and a refused restore
+leaves the Hub's state as it was. `hub backup` warns about an issuer key its master key
 cannot open.
 An archive with an issuer is refused by binaries older than this release
 rather than restored without it; `hub restore` says when an archive has no
@@ -231,8 +271,10 @@ On a Mac, latch uses the Keychain's master key unless told otherwise. Pass
 commands below so they use the restored one.
 
 A Secure Enclave key cannot leave the Mac that created it. A restore on
-that Mac keeps signing. On any other machine the key refuses to sign, every
-exchange fails, and `latch hub restore` prints the steps. If a software key
+that Mac keeps signing. On any other machine it refuses to sign: if it is
+the active key, every exchange fails; if it is only the pending key, the
+active key keeps signing and only rotation is blocked. `latch hub restore`
+prints the steps. If a software key
 is already pending, publish it and run `rotate --activate`. Otherwise
 replace the key there; add `--replace-next` to `rotate --prepare` when the
 pending key is the Enclave's:

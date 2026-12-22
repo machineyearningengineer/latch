@@ -91,18 +91,18 @@ machine.
    publish them as static files to a public host (for example GitHub Pages
    or an R2 bucket); the Hub's private endpoint (self-signed, port 8443)
    does not meet AWS's issuer requirements, so discovery is never served
-   from it. The signing key stays in the Keychain or Hub. It is a new ES256 (P-256) key,
+   from it. The signing key stays on the machine that signs. It is a new ES256 (P-256) key,
    separate from the Hub's Ed25519 keys: AWS accepts RS256-512 and ES256-512
    OIDC signatures, not EdDSA. Where it lives: the Secure Enclave on a Mac
    that has one (P-256 is the only curve it supports, and the key can never
-   be extracted), the Keychain otherwise, and a software key on a Linux
-   Hub. Lane A proved an ad-hoc-signed latch creates and uses an Enclave
+   be extracted), otherwise a software key sealed under latch's master key,
+   as on a Linux Hub. Lane A proved an ad-hoc-signed latch creates and uses an Enclave
    key without an Apple Developer account (D3) and signs unattended, with
    no Touch ID prompt, so the Enclave is the Mac default (result in
    [OIDC.md](OIDC.md#secure-enclave-result)). It is a separate key from
    the approval key in `presence/enclave.swift`, which requires user
-   presence. The JWKS can also publish an RS256 key if a future provider
-   needs one.
+   presence. The JWKS publishes ES256 keys only; an RS256 key would be
+   added if a future provider needs one.
 3. Key rotation: publish the next key before using it, keep the old key
    until every token it signed has expired, and test a rotation with a mock
    provider.
@@ -126,10 +126,13 @@ machine.
    path segments without collapsing them, and a path the kernel cannot
    represent unchanged is denied, never rewritten. SigV4 signs the final
    request through a hook in `hub/proxy.rs` after the request is built
-   (today Hub custody resolves to one header first, 480-529).
+   (today Hub custody resolves to one header first, 480-529). As built,
+   authorization reads the kernel's `RequestFrame` and SigV4 builds its
+   own `UpstreamRequest` from the same raw path and query; a request either
+   would change is refused.
 8. Where routes live: OIDC routes work on a laptop-only latch as well as on
-   a Hub. Existing GCP OIDC configuration migrates to the new form with a
-   test. A route with OIDC never also uses a stored secret: if both are
+   a Hub. Existing GCP OIDC configuration (`subject_token_env`) keeps
+   working as is; there is no automatic migration. A route with OIDC never also uses a stored secret: if both are
    configured, its requests are refused until one is removed, so a
    migration cannot leave a long-lived key in use. A grant name used in `sub` is never reused
    after deletion; a tombstone keeps it reserved.
