@@ -330,8 +330,8 @@ pub fn build_http_policy(
             .split_once(' ')
             .ok_or_else(|| format!("gate spec must be '<METHOD> <path>', got '{spec}'"))?;
         let method = HttpMethod::parse(m_raw).map_err(|e| e.to_string())?;
-        // Policy compares escapes as written, so a gate on `/b/%61dmin` would
-        // not gate `/b/admin`. Gates name paths in plain characters.
+        // Policy reads `/b/%61dmin` as `/b/admin`. Gates name paths in plain
+        // characters, so what is gated is what is written.
         if p_raw.contains('%') {
             return Err(format!("gate path must not contain '%', got '{spec}'"));
         }
