@@ -395,6 +395,7 @@ instructions = "Should be filtered out when lease excludes porkbun."
                 oauth: None,
                 actions: std::collections::BTreeMap::new(),
                 silence_secs: None,
+                lease_channel: false,
             },
         );
         cfg.routes.insert(
@@ -417,6 +418,7 @@ instructions = "Should be filtered out when lease excludes porkbun."
                 oauth: None,
                 actions: std::collections::BTreeMap::new(),
                 silence_secs: None,
+                lease_channel: false,
             },
         );
 

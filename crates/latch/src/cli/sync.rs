@@ -302,6 +302,7 @@ pub async fn cmd_login_to_hub(
             oauth: None,
             actions: std::collections::BTreeMap::new(),
             silence_secs: None,
+            lease_channel: false,
         });
         let config_json = serde_json::to_string(&tmp_route).unwrap_or_else(|_| "{}".to_owned());
         let acct = store

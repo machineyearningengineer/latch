@@ -73,6 +73,7 @@ for raw in sys.stdin:
                 oauth: None,
                 actions: BTreeMap::new(),
                 silence_secs: None,
+                lease_channel: false,
             },
         );
         cfg.save(&paths.config_file).unwrap();

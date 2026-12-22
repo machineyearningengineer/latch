@@ -208,6 +208,10 @@ pub struct RouteConfig {
     /// than one 120-second Relay handoff.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub silence_secs: Option<u64>,
+    /// The command is Browser Relay's adapter, run behind latch: it is started with
+    /// `--lease-fd 3` and asks latch for its browser leases on that descriptor.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lease_channel: bool,
 }
 
 /// Most ungated calls one tool may make in a rolling minute and day.
