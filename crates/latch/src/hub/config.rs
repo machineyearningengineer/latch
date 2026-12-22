@@ -58,6 +58,13 @@ pub struct HubSettings {
     pub hot_reload_ms: u64,
     #[serde(default)]
     pub global_budget_micros: Option<u64>,
+    /// The relay viewer's `https` address, which the inbox opens for steps only a person can
+    /// do, such as signing in.
+    #[serde(default)]
+    pub browser_viewer_url: Option<String>,
+    /// Lets inbox push subscriptions name a loopback `http` endpoint. Tests only.
+    #[serde(default)]
+    pub inbox_push_allow_loopback: bool,
 }
 
 impl Default for HubSettings {
@@ -69,6 +76,8 @@ impl Default for HubSettings {
             tls_key: None,
             hot_reload_ms: default_reload_interval_ms(),
             global_budget_micros: None,
+            browser_viewer_url: None,
+            inbox_push_allow_loopback: false,
         }
     }
 }

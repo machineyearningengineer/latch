@@ -70,6 +70,11 @@ pub(super) struct ActiveLease {
 /// How often a proxy with no daemon checks the store for revoked leases.
 const STORE_REVOKE_TICK: Duration = Duration::from_millis(100);
 
+/// Keeps the daemon from being replaced while any clone lives. Work a request starts takes a
+/// clone of the request's share: asking the lock again would wait behind an updater that is
+/// itself waiting for the request.
+pub(crate) type Share = Arc<tokio::sync::OwnedRwLockReadGuard<()>>;
+
 /// Shared state for the authenticated loopback HTTP/2 reverse proxy.
 pub struct HttpProxyState {
     pub(crate) activity: Arc<tokio::sync::RwLock<()>>,
@@ -90,13 +95,10 @@ pub struct HttpProxyState {
 
 impl HttpProxyState {
     /// Wait out a failed idle check, but never wait on a completed handover.
-    pub(crate) async fn admit(
-        &self,
-        stop: &mut watch::Receiver<bool>,
-    ) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
+    pub(crate) async fn admit(&self, stop: &mut watch::Receiver<bool>) -> Option<Share> {
         tokio::select! {
             _ = stop.changed() => None,
-            active = self.activity.clone().read_owned() => Some(active),
+            active = self.activity.clone().read_owned() => Some(Arc::new(active)),
         }
     }
 

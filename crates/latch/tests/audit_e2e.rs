@@ -795,5 +795,6 @@ fn route(
         oauth: None,
         actions: BTreeMap::new(),
         silence_secs: None,
+        lease_channel: false,
     }
 }

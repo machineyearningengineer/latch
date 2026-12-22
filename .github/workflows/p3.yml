@@ -1,0 +1,123 @@
+name: P3
+on: [pull_request, workflow_dispatch]
+permissions:
+  contents: read
+concurrency:
+  group: p3-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  # The P3 model of budget (spec/p3/README.md).
+  model:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/cache@v4
+        with:
+          path: target/formal
+          key: formal-${{ runner.os }}-${{ hashFiles('scripts/formal-tools.sh', 'spec/tools/package-lock.json') }}
+      - run: sh scripts/formal-tools.sh quint
+      - name: Model checks
+        run: |
+          eval "$(sh scripts/formal-tools.sh env)"
+          quint typecheck spec/p3/p3.qnt
+          quint test spec/p3/p3.qnt
+          quint run spec/p3/p3.qnt --invariant SAFETY --max-steps 30 --max-samples 100000 --n-threads 4
+      - name: Observations are reached under SAFETY
+        # --observation exits 0 at the first trace that reaches the state; it
+        # exits non-zero if none does, if SAFETY fails first, or if the name
+        # is unknown, so none of those counts as coverage.
+        run: |
+          eval "$(sh scripts/formal-tools.sh env)"
+          for o in overspent siblingRefused rolledOver unresolvedAcrossRollover reconciled crashedHold; do
+            if ! quint run spec/p3/p3.qnt --invariant SAFETY --observation "$o" --max-steps 30 --max-samples 100000 --n-threads 4 > /dev/null; then
+              echo "::error::P3 observation $o was not reached under SAFETY"
+              exit 1
+            fi
+            echo "$o reached"
+          done
+  # Every trace of up to 5 steps from init, with Apalache.
+  bounded:
+    runs-on: ubuntu-24.04
+    # About 10 minutes on a laptop; each further step costs about six times more.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/cache@v4
+        with:
+          path: target/formal
+          key: formal-${{ runner.os }}-${{ hashFiles('scripts/formal-tools.sh', 'spec/tools/package-lock.json') }}
+      - run: sh scripts/formal-tools.sh quint
+      - name: SAFETY holds for 5 steps
+        run: |
+          eval "$(sh scripts/formal-tools.sh env)"
+          status=0
+          quint verify spec/p3/p3.qnt --invariant SAFETY --max-steps 5 --out "$RUNNER_TEMP/verify.json" || status=$?
+          # Only Quint's own "ok" with no errors passes.
+          node -e '
+            const r = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"))
+            console.log(r.stage, r.status, r.message ?? "")
+            if (r.stage !== "verifying" || r.status !== "ok" || r.errors.length || process.argv[2] !== "0") process.exit(1)
+          ' "$RUNNER_TEMP/verify.json" "$status"
+  # Each mutant drops one guard from p3.qnt; the checks above must catch all.
+  mutants:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/cache@v4
+        with:
+          path: target/formal
+          key: formal-${{ runner.os }}-${{ hashFiles('scripts/formal-tools.sh', 'spec/tools/package-lock.json') }}
+      - run: sh scripts/formal-tools.sh quint
+      - name: Every mutant is caught
+        run: |
+          eval "$(sh scripts/formal-tools.sh env)"
+          node spec/p3/mutants.mjs
+  # Quint Connect: random P3 traces replayed against latch's spend ledger.
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/cache@v4
+        with:
+          path: target/formal
+          key: formal-${{ runner.os }}-${{ hashFiles('scripts/formal-tools.sh', 'spec/tools/package-lock.json') }}
+      - run: sh scripts/formal-tools.sh quint
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # The pinned seed's traces reach every path, so coverage is required of
+      # them; the random traces explore and their coverage is reported.
+      - name: Replay 100 traces from the pinned seed, then 100 random ones
+        run: |
+          eval "$(sh scripts/formal-tools.sh env)"
+          for test in p3_pinned_traces p3_random_traces; do
+            log="$RUNNER_TEMP/$test.log"
+            rc=0
+            QUINT_VERBOSE=1 cargo test -p latch-connect --test p3 -- --ignored --exact "$test" --nocapture > "$log" 2>&1 || rc=$?
+            # A summary for the job log; the full log is checked below.
+            grep -E "Generating|Reproduce|test result|panicked" "$log" || true
+            if [ "$rc" != 0 ]; then
+              tail -200 "$log"
+              echo "::error::the P3 replay $test exited with $rc"
+              exit 1
+            fi
+            if [ "$test" = p3_pinned_traces ]; then
+              node spec/p3/replay-check.mjs "$log" 100 --cover
+            else
+              node spec/p3/replay-check.mjs "$log" 100
+            fi
+          done

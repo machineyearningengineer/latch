@@ -1,0 +1,10 @@
+{
+  "name": "Latch",
+  "short_name": "Latch",
+  "start_url": "/v1/inbox/",
+  "scope": "/v1/inbox/",
+  "display": "standalone",
+  "background_color": "#131317",
+  "theme_color": "#131317",
+  "icons": [{ "src": "icon.svg", "sizes": "any", "type": "image/svg+xml" }]
+}

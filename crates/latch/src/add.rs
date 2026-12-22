@@ -158,6 +158,7 @@ pub fn add_api_key_route(
         oauth: None,
         actions: std::collections::BTreeMap::new(),
         silence_secs: None,
+        lease_channel: false,
     };
 
     let mut store = Store::open(&paths.db_file)?;

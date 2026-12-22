@@ -58,9 +58,12 @@ async fn an_open_stream_never_keeps_the_daemon_from_being_replaced() {
             progress: true,
             events,
         };
+        let (_running, stop) = tokio::sync::watch::channel(false);
         let activity = Activity {
-            opening: Arc::clone(&activity).try_read_owned().unwrap(),
+            opening: Arc::new(Arc::clone(&activity).try_read_owned().unwrap()),
             lock: activity,
+            replies: Arc::default(),
+            stop,
         };
         serve(reader, opening, router, activity, move |_, _| {
             let held = Arc::clone(&held);
