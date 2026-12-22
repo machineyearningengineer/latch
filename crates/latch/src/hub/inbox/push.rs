@@ -252,7 +252,7 @@ pub(super) async fn announce_new(state: &std::sync::Arc<crate::hub::state::HubSt
     use crate::custody::oauth::now_unix_ms;
     use crate::store::inbox::Cursor;
     use futures_util::StreamExt as _;
-    let Ok(store) = crate::store::Store::open(&state.db_path) else {
+    let Ok(store) = super::browser::open(state) else {
         return;
     };
     let now = now_unix_ms();
@@ -272,6 +272,14 @@ pub(super) async fn announce_new(state: &std::sync::Arc<crate::hub::state::HubSt
             if store.mark_inbox_notified(&id, now).unwrap_or(false) {
                 fresh.push(id);
             }
+        }
+    }
+    let Ok(browser) = store.list_pending_browser_gates(now) else {
+        return;
+    };
+    for id in super::browser::to_announce(browser) {
+        if store.mark_inbox_notified(&id, now).unwrap_or(false) {
+            fresh.push(id);
         }
     }
     if fresh.is_empty() {

@@ -114,6 +114,29 @@ async fn next_push(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Pushed>) -> Pus
         .unwrap()
 }
 
+fn browser_gate(n: &str) -> latch::store::BrowserGate {
+    let now = now_unix_ms();
+    latch::store::BrowserGate {
+        request_id: n.repeat(32),
+        decision_id: format!("d{n}"),
+        operation_id: format!("op{n}"),
+        lease_id: "lease".into(),
+        agent: "agent-a".into(),
+        identity: "mac-chrome".into(),
+        origin: "https://shop.example".into(),
+        class: "login".into(),
+        epoch: 1,
+        ticket: format!("t{n}"),
+        evidence: None,
+        kind: "human_step".into(),
+        grants_standing: false,
+        created_at_ms: now,
+        expires_at_ms: now + 600_000 + n.parse::<i64>().unwrap(),
+        outcome: None,
+        approval_id: None,
+    }
+}
+
 #[tokio::test]
 async fn push_wakes_a_device_with_only_the_item_id_and_approves_nothing() {
     use aws_lc_rs::{agreement, signature};
@@ -145,7 +168,7 @@ async fn push_wakes_a_device_with_only_the_item_id_and_approves_nothing() {
 
     // A new waiting item sends one push: the item ID, encrypted to the device, nothing else.
     let store = Store::open(&home.join("state.db")).unwrap();
-    let gate = pending(&store, 31, 60_000);
+    let gate = pending(&store, 31, 600_000);
     let pushed = next_push(&mut pushes).await;
     assert!(pushed.head.starts_with("post /sub/1 "), "{}", pushed.head);
     assert_eq!(header(&pushed, "content-encoding"), "aes128gcm");
@@ -195,9 +218,25 @@ async fn push_wakes_a_device_with_only_the_item_id_and_approves_nothing() {
     tokio::time::sleep(Duration::from_millis(2500)).await;
     assert!(pushes.try_recv().is_err(), "no repeat push");
 
+    // A browser request is announced the same way; the agent repeating it is not.
+    store.ensure_browser_tables().unwrap();
+    let first = browser_gate("1");
+    store.insert_browser_gate(&first).unwrap();
+    store.insert_browser_gate(&browser_gate("2")).unwrap();
+    let pushed = next_push(&mut pushes).await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&open_push(&ua, &auth, &pushed.body)).unwrap(),
+        json!({"item": first.request_id})
+    );
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(
+        pushes.try_recv().is_err(),
+        "one push for a repeated request"
+    );
+
     // A failing push service blocks nothing: the item is listed and can be decided.
     statuses.lock().unwrap().push(500);
-    let failed = pending(&store, 32, 60_000);
+    let failed = pending(&store, 32, 600_000);
     next_push(&mut pushes).await;
     let (_, listed) = api(&mut hub, &device, json!({"type": "list"})).await;
     assert!(
@@ -217,7 +256,7 @@ async fn push_wakes_a_device_with_only_the_item_id_and_approves_nothing() {
 
     // A subscription the push service calls gone is forgotten.
     statuses.lock().unwrap().push(410);
-    pending(&store, 33, 60_000);
+    pending(&store, 33, 600_000);
     next_push(&mut pushes).await;
     let mut gone = false;
     for _ in 0..50 {
@@ -235,7 +274,7 @@ async fn push_wakes_a_device_with_only_the_item_id_and_approves_nothing() {
     assert_eq!(status, StatusCode::OK);
     let (ok, text) = cli(&home, &["unpair", &device.kid]);
     assert!(ok, "{text}");
-    pending(&store, 34, 60_000);
+    pending(&store, 34, 600_000);
     tokio::time::sleep(Duration::from_millis(2500)).await;
     assert!(pushes.try_recv().is_err(), "no push after unpair");
     let stored = store.get_push_subscription(&device.kid).unwrap();

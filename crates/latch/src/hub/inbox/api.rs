@@ -1,24 +1,26 @@
-//! What a paired device may ask. Reading, denying and unpairing are safe directions and need only the device's signature. Approving and enrolling the first
-//! passkey need a WebAuthn ceremony the Hub started for that device.
+//! What a paired device may ask. Reading, denying, revoking and unpairing are safe directions
+//! and need only the device's signature. Approving and enrolling the first passkey need a
+//! WebAuthn ceremony the Hub started for that device.
 
 use std::time::Instant;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use http::StatusCode;
-use passkey_auth::{Challenge, RegistrationState};
+use passkey_auth::{Challenge, PasskeyCredential, RegistrationState};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::browser;
 use super::device::Call;
 use crate::custody::oauth::now_unix_ms;
 use crate::gate::{format_gate_id, parse_gate_id};
 use crate::hub::passkey::{configured_origin, relying_party};
 use crate::hub::state::HubState;
 use crate::presence::{self, Enrollment, Proof};
-use crate::store::Store;
 use crate::store::inbox::PushSubscription;
 use crate::store::m2::{GateRow, GateStatus};
+use crate::store::{BrowserGate, Store};
 
 /// How long a started ceremony may take.
 const CEREMONY_SECS: u64 = 180;
@@ -41,6 +43,18 @@ pub(super) enum Op {
     },
     Deny {
         gate: String,
+    },
+    /// Starts the passkey ceremony for a browser request; `remember` also leaves its grant.
+    BrowserApproveStart {
+        request: String,
+        remember: bool,
+    },
+    /// Denies a browser request or dismisses a human step.
+    BrowserDeny {
+        request: String,
+    },
+    RevokeGrant {
+        grant: String,
     },
     EnrollStart,
     EnrollFinish {
@@ -71,16 +85,23 @@ enum Pending {
         nonce: Vec<u8>,
         issued: u64,
     },
+    Browser {
+        gate: Box<BrowserGate>,
+        remember: bool,
+        credential: Box<PasskeyCredential>,
+        nonce: Vec<u8>,
+        issued: u64,
+    },
     Enroll(RegistrationState),
 }
 
-type Reply = Result<Value, (StatusCode, Value)>;
+pub(super) type Reply = Result<Value, (StatusCode, Value)>;
 
-fn fail(status: StatusCode, message: &str) -> (StatusCode, Value) {
+pub(super) fn fail(status: StatusCode, message: &str) -> (StatusCode, Value) {
     (status, json!({ "error": message }))
 }
 
-fn unavailable<E>(_: E) -> (StatusCode, Value) {
+pub(super) fn unavailable<E>(_: E) -> (StatusCode, Value) {
     fail(
         StatusCode::SERVICE_UNAVAILABLE,
         "the Hub could not answer; try again",
@@ -103,6 +124,11 @@ pub(super) async fn handle(state: &HubState, call: Call) -> Reply {
                 Err(e) => Err(unavailable(e)),
             }
         }
+        Op::BrowserApproveStart { request, remember } => {
+            browser_approve_start(state, &call.kid, &request, remember)
+        }
+        Op::BrowserDeny { request } => browser::answer(state, &request, false, false),
+        Op::RevokeGrant { grant } => browser::revoke(state, &grant),
         Op::EnrollStart => enroll_start(state, &call.kid),
         Op::EnrollFinish { ticket, response } => enroll_finish(state, &call.kid, &ticket, response),
         Op::Subscribe {
@@ -157,7 +183,8 @@ fn take_ceremony(
     Ok(ceremony)
 }
 
-fn approve_start(state: &HubState, kid: &str, gate: &str) -> Reply {
+/// The Hub's address and the operator's passkey for it.
+fn operator_passkey(state: &HubState) -> Result<(String, PasskeyCredential), (StatusCode, Value)> {
     let origin =
         configured_origin(state).map_err(|_| fail(StatusCode::CONFLICT, "set hub.public_url"))?;
     let Some(Enrollment::Hub {
@@ -173,6 +200,37 @@ fn approve_start(state: &HubState, kid: &str, gate: &str) -> Reply {
             "the passkey belongs to another Hub address",
         ));
     }
+    Ok((origin, credential))
+}
+
+fn browser_approve_start(state: &HubState, kid: &str, request: &str, remember: bool) -> Reply {
+    let (origin, credential) = operator_passkey(state)?;
+    let gate = browser::approvable(state, request, remember)?;
+    let rp = relying_party(&origin).map_err(unavailable)?;
+    let (mut options, session) = rp.start_authentication(std::slice::from_ref(&credential.id));
+    let nonce = session.challenge.0;
+    let issued = session.created_at;
+    options.challenge = URL_SAFE_NO_PAD.encode(browser::challenge(&gate, remember, &nonce, issued));
+    let ticket = store_ceremony(
+        state,
+        Ceremony {
+            kid: kid.to_owned(),
+            started: Instant::now(),
+            origin,
+            pending: Pending::Browser {
+                gate: Box::new(gate),
+                remember,
+                credential: Box::new(credential),
+                nonce,
+                issued,
+            },
+        },
+    )?;
+    Ok(json!({ "ticket": ticket, "get": options }))
+}
+
+fn approve_start(state: &HubState, kid: &str, gate: &str) -> Reply {
+    let (origin, credential) = operator_passkey(state)?;
     let id = parse_gate_id(gate).map_err(|_| fail(StatusCode::BAD_REQUEST, "bad id"))?;
     let store = Store::open(&state.db_path).map_err(unavailable)?;
     let gate = store
@@ -204,34 +262,50 @@ fn approve_start(state: &HubState, kid: &str, gate: &str) -> Reply {
 
 fn approve_finish(state: &HubState, kid: &str, ticket: &str, response: Value) -> Reply {
     let ceremony = take_ceremony(state, kid, ticket)?;
-    let Pending::Approve {
-        gate,
-        nonce,
-        issued,
-    } = ceremony.pending
-    else {
-        return Err(fail(
-            StatusCode::GONE,
-            "this approval has ended; start again",
-        ));
-    };
     if configured_origin(state).ok().as_deref() != Some(ceremony.origin.as_str()) {
         return Err(fail(
             StatusCode::CONFLICT,
             "the Hub address changed; start again",
         ));
     }
+    let refused = || {
+        fail(
+            StatusCode::FORBIDDEN,
+            "the passkey did not confirm this request",
+        )
+    };
+    let (gate, nonce, issued) = match ceremony.pending {
+        Pending::Approve {
+            gate,
+            nonce,
+            issued,
+        } => (gate, nonce, issued),
+        Pending::Browser {
+            gate,
+            remember,
+            credential,
+            nonce,
+            issued,
+        } => {
+            let digest = browser::challenge(&gate, remember, &nonce, issued);
+            crate::hub::passkey::verify(&ceremony.origin, &credential, digest, issued, &response)
+                .map_err(|_| refused())?;
+            // A gate row never changes except to settle it, so this answers what was signed.
+            return browser::answer(state, &gate.request_id, true, remember);
+        }
+        Pending::Enroll(_) => {
+            return Err(fail(
+                StatusCode::GONE,
+                "this approval has ended; start again",
+            ));
+        }
+    };
     let proof = Proof::Hub {
         nonce,
         issued,
         response,
     };
-    presence::save(&state.db_path, &gate, &proof).map_err(|_| {
-        fail(
-            StatusCode::FORBIDDEN,
-            "the passkey did not confirm this request",
-        )
-    })?;
+    presence::save(&state.db_path, &gate, &proof).map_err(|_| refused())?;
     match state.gates.decide(gate.id, true, state.hub_owner_id) {
         Ok(true) => Ok(json!({ "approved": format_gate_id(gate.id) })),
         Ok(false) => Err(fail(StatusCode::CONFLICT, "already decided or expired")),

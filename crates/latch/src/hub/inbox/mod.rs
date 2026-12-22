@@ -1,6 +1,6 @@
 //! The approval inbox (latch PLAN L5, SEAM C4): one list on a paired phone or laptop of the
 //! permission requests waiting on the operator, approved with the operator's passkey.
-//! Standing grants join the list once lane E2's browser records land; E2 owns them.
+//! Browser requests, human steps and standing grants are lane E2's records ([`browser`]).
 //!
 //! - A device pairs with SEAM's SPAKE2+ pairing ([`pairing`]); the Hub pins its Ed25519 key.
 //! - Every inbox request is signed by that key ([`device`]). Reading, denying and
@@ -10,6 +10,7 @@
 //!   approves nothing.
 
 mod api;
+mod browser;
 mod device;
 mod listing;
 mod pairing;

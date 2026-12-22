@@ -297,7 +297,7 @@ pub(crate) fn pending_on(store: &Store, id: u8, route: &str, ttl_ms: i64) -> Gat
             principal_id: store.ensure_local_owner(now).unwrap(),
             policy_hash: hash,
             budget_micros: None,
-            expires_at_ms: now + 60_000,
+            expires_at_ms: now + 600_000,
         })
         .unwrap();
     store
