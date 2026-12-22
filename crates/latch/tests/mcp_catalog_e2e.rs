@@ -430,8 +430,14 @@ fn a_slow_server_is_announced_once_it_starts() {
             .map(|t| t["name"].as_str().unwrap().to_owned())
             .collect()
     };
+    // Other requests are answered while discovery waits.
+    let stdin = serve.child.stdin.as_mut().unwrap();
     let version = json!({"protocolVersion":"2025-11-25"});
-    let started = serve.request("initialize", version);
+    let first = json!({"jsonrpc":"2.0","id":"first","method":"initialize","params":version});
+    writeln!(stdin, "{first}").unwrap();
+    assert_eq!(serve.request("ping", json!({}))["id"], 1);
+    let started: Value = serde_json::from_str(&serve.out.next().unwrap().unwrap()).unwrap();
+    assert_eq!(started["id"], "first");
     assert!(
         started["result"]["instructions"]
             .as_str()

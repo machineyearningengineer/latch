@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use latch_kernel::{RouteKey, RouteScope, ToolId, brand};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{Notify, mpsc};
+use tokio::task::JoinSet;
 
 use crate::config::{StatePaths, UserConfig};
 use crate::custody::crypto::load_or_create_master_key;
@@ -21,12 +22,15 @@ use crate::pipe::mcp::{McpError, McpRouter};
 use crate::store::Store;
 use crate::trust::{RepoManifest, compose_narrowing_scopes, verify_repo_if_present};
 
+mod admission;
 pub(crate) mod catalog;
 mod limit;
 mod modern;
 pub(crate) mod schema;
 mod skills;
 use catalog::{Catalog, Dispatch};
+
+use admission::{Admission, Refusal, Ticket};
 
 /// Serves an aggregated MCP JSON-RPC 2.0 server over stdio.
 ///
@@ -99,36 +103,49 @@ pub(crate) async fn serve(
         None => RouteScope::All,
     };
 
-    let mut stdin = BufReader::new(tokio::io::stdin()).lines();
-    let mut stdout = tokio::io::stdout();
-    let task_sock = local_router.is_none().then_some(paths.data_sock.as_path());
-    let mut legacy_session = false;
+    let serve = Arc::new(Serve {
+        paths,
+        read_only,
+        published: std::sync::Mutex::default(),
+        refresh: tokio::sync::Mutex::default(),
+        waiting: Notify::default(),
+        local_router,
+        local_ext,
+        compact,
+        allowed_set,
+        effective_servers,
+        repo_blocked,
+        repo_blocked_vec,
+        lease_scope,
+    });
+    // Replies leave in the order they finish. Each carries its ticket, so its id stays taken
+    // until the reply is written: a repeated request under it is refused, and a cancel still
+    // finds it. A reply whose request was cancelled while it waited is dropped.
+    let (out_tx, out_rx) = mpsc::channel::<(Value, Option<Ticket>)>(MAX_IN_FLIGHT);
+    let mut writer = admission::spawn_writer(out_rx);
 
-    let empty = Catalog::default();
-    let mut catalog: Option<Catalog> = None;
-    // `None` once a call shows the view is out of date, or while a route is missing from it.
-    let mut loaded_at: Option<Instant> = None;
-    let mut warned_old_daemon = false;
-    let mut late_checks = 0;
+    let late = tokio::spawn(Arc::clone(&serve).announce_late_routes(out_tx.clone()));
+
+    let admission = Admission::new(MAX_IN_FLIGHT);
+    let mut handlers = JoinSet::new();
+    let mut stdin = admission::stdin_lines();
+    let mut legacy_session = false;
+    let mut writer_done = false;
+
     loop {
+        // Nobody can read a reply once stdout fails: take on no more work. Checked first, so a
+        // line already waiting never wins over a failed writer.
         let line = tokio::select! {
-            line = stdin.next_line() => line,
-            () = tokio::time::sleep(LATE_CHECK_EVERY), if late_checks > 0 && legacy_session => {
-                late_checks -= 1;
-                let found = fetch_all_visible_tools(&paths, local_router.as_ref(), allowed_set.as_ref(), &repo_blocked).await;
-                if let (Some(old), Ok((tools, Some(missing)))) = (&catalog, found)
-                    && Catalog::renew(Some(old), tools, missing, old.compact, read_only).listed != old.listed
-                {
-                    late_checks = 0;
-                    if stdout.write_all(LIST_CHANGED.as_bytes()).await.is_err() {
-                        break;
-                    }
-                    let _ = stdout.flush().await;
-                }
-                continue;
+            biased;
+            _ = &mut writer => {
+                writer_done = true;
+                break;
             }
+            line = stdin.recv() => line,
         };
-        let Ok(Some(line)) = line else { break };
+        let Some(line) = line else {
+            break;
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -136,31 +153,234 @@ pub(crate) async fn serve(
         let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
-
-        let Some(id) = msg.get("id").cloned() else {
-            continue;
-        };
         let method = msg
             .get("method")
             .and_then(Value::as_str)
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .to_owned();
         let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
 
-        let ext_ref = local_router.as_ref().map_or(&local_ext, |r| r.extensions());
-
+        // A notification gets no reply. Only `notifications/cancelled` changes anything.
+        let Some(id) = msg.get("id").cloned() else {
+            if method == "notifications/cancelled" {
+                admission.cancel(&params["requestId"]);
+            }
+            continue;
+        };
         // Every reply echoes the id. A long one could push a call's reply, an unknown outcome
-        // included, past the reply bound, so nothing runs under it, not even a task cancel.
+        // included, past the reply bound, so nothing runs under it.
         if serde_json::to_string(&id).map_or(true, |text| text.len() > MAX_ID_BYTES) {
-            let mut refusal = rpc_error(&Value::Null, -32600, "Request id too long.").to_string();
-            refusal.push('\n');
-            if stdout.write_all(refusal.as_bytes()).await.is_err() {
+            let refusal = rpc_error(&Value::Null, -32600, "Request id too long.");
+            if out_tx.send((refusal, None)).await.is_err() {
                 break;
             }
-            let _ = stdout.flush().await;
             continue;
         }
+        let ticket = match admission.admit_after_write(&id).await {
+            Ok(ticket) => ticket,
+            Err(refusal) => {
+                let (code, message) = match refusal {
+                    Refusal::Full => (-32000, "too many requests in flight; retry later"),
+                    _ => (-32600, "request id already in flight"),
+                };
+                if out_tx
+                    .send((rpc_error(&id, code, message), None))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
+            }
+        };
+        // Negotiation depends on the order of admitted messages, so it stays in this loop.
+        // The writer may have failed while this line was read.
+        if writer.is_finished() {
+            writer_done = true;
+            break;
+        }
+        let negotiated = modern::negotiate(&id, &method, &params, legacy_session);
+        legacy_session |= method == "initialize";
+        let shown = serve.published();
 
-        let (era, mut early) = match modern::negotiate(&id, method, &params, legacy_session) {
+        let serve = Arc::clone(&serve);
+        let out = out_tx.clone();
+        handlers.spawn(async move {
+            let (reply, announce) = serve
+                .answer(&id, &method, &params, negotiated, shown, legacy_session)
+                .await;
+            if !ticket.cancelled() {
+                let _ = out.send((reply, Some(ticket))).await;
+            }
+            if announce && legacy_session {
+                let _ = out.send((list_changed(), None)).await;
+            }
+        });
+        while handlers.try_join_next().is_some() {}
+    }
+
+    // The client closed stdin, or stdout failed. Finish what was already asked, then stop.
+    while handlers.join_next().await.is_some() {}
+    // It holds a sender, and the writer ends once every sender is gone.
+    late.abort();
+    let _ = late.await;
+    drop(out_tx);
+    if !writer_done {
+        let _ = writer.await;
+    }
+    if let Some(router) = &serve.local_router {
+        // A hung server must not keep the session alive after its client has gone.
+        let _ = tokio::time::timeout(Duration::from_secs(5), router.shutdown()).await;
+    }
+    Ok(())
+}
+
+/// Most requests one client may have in flight; past it, a request is refused at once so the
+/// loop keeps reading cancellations.
+const MAX_IN_FLIGHT: usize = 64;
+
+/// One client's view: its routes, its blocked tools, and where calls run.
+struct Serve {
+    paths: StatePaths,
+    read_only: bool,
+    /// The tools this client was last shown. A request takes it when admitted, so a call is
+    /// checked against the catalog as it stood when the call arrived.
+    published: std::sync::Mutex<Published>,
+    /// Serializes fetching the catalog; reading `published` never waits on it. Holds whether
+    /// the operator was told that the daemon is older than this client.
+    refresh: tokio::sync::Mutex<bool>,
+    /// Woken when a catalog is published with a route missing.
+    waiting: Notify,
+    local_router: Option<Arc<McpRouter>>,
+    local_ext: McpExtensions,
+    compact: bool,
+    allowed_set: Option<BTreeSet<String>>,
+    effective_servers: Option<Vec<String>>,
+    repo_blocked: BTreeSet<String>,
+    repo_blocked_vec: Vec<String>,
+    lease_scope: RouteScope,
+}
+
+#[derive(Default)]
+struct Published {
+    catalog: Option<Arc<Catalog>>,
+    /// `None` once a call shows the catalog is out of date, or while a route is missing from it.
+    loaded_at: Option<Instant>,
+}
+
+/// A catalog, and the tools in it that the client has not seen since they changed. Taken
+/// together, so a search still running never clears a tool for a call admitted before it.
+#[derive(Clone)]
+struct Shown {
+    catalog: Arc<Catalog>,
+    changed: Arc<BTreeSet<String>>,
+}
+
+impl Serve {
+    fn state(&self) -> std::sync::MutexGuard<'_, Published> {
+        self.published
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn published(&self) -> Option<Shown> {
+        let catalog = self.state().catalog.clone()?;
+        let changed = catalog.changed();
+        Some(Shown { catalog, changed })
+    }
+
+    async fn fetch(&self) -> Result<Found, String> {
+        fetch_all_visible_tools(
+            &self.paths,
+            self.local_router.as_ref(),
+            self.allowed_set.as_ref(),
+            &self.repo_blocked,
+        )
+        .await
+    }
+
+    /// Fetches and publishes the catalog. Returns whether what it lists changed. On failure the
+    /// last one stays: a call checked against it is checked again where it runs.
+    async fn renew(&self, compact: bool, warned_old_daemon: &mut bool) -> Result<bool, String> {
+        let (tools, unavailable) = self.fetch().await.inspect_err(|_| {
+            self.state().loaded_at = None;
+        })?;
+        let unavailable = unavailable.unwrap_or_else(|| {
+            if !std::mem::replace(warned_old_daemon, true) {
+                eprintln!(
+                    "latch: the running daemon is older than this client and does not pass on read-only or destructive hints. Run latch up --restart when idle."
+                );
+            }
+            Vec::new()
+        });
+        let old = self.published().map(|shown| shown.catalog);
+        let fresh = Catalog::renew(old.as_deref(), tools, unavailable, compact, self.read_only);
+        report(old.as_deref(), &fresh);
+        let relisted = old.is_some_and(|old| old.listed != fresh.listed);
+        let mut state = self.state();
+        state.loaded_at = fresh.unavailable.is_empty().then(Instant::now);
+        state.catalog = Some(Arc::new(fresh));
+        Ok(relisted)
+    }
+
+    /// Looks for routes that were still starting, and tells the client when one changes what
+    /// is listed. It only looks: the client's next `tools/list` or search renews the catalog.
+    async fn announce_late_routes(self: Arc<Self>, out: mpsc::Sender<(Value, Option<Ticket>)>) {
+        loop {
+            self.waiting.notified().await;
+            for _ in 0..LATE_CHECKS {
+                tokio::time::sleep(LATE_CHECK_EVERY).await;
+                if self
+                    .published()
+                    .is_none_or(|s| s.catalog.unavailable.is_empty())
+                {
+                    break;
+                }
+                let Ok((tools, Some(missing))) = self.fetch().await else {
+                    continue;
+                };
+                let Some(Shown { catalog: old, .. }) = self.published() else {
+                    break;
+                };
+                let now = Catalog::renew(Some(&old), tools, missing, old.compact, self.read_only);
+                if now.listed != old.listed {
+                    if out.send((list_changed(), None)).await.is_err() {
+                        return;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    /// The reply, and whether the client should be told that the tool list changed.
+    /// `admitted` is the catalog published when the request was admitted.
+    async fn answer(
+        &self,
+        id: &Value,
+        method: &str,
+        params: &Value,
+        negotiated: Result<Option<modern::Modern>, Value>,
+        admitted: Option<Shown>,
+        legacy_session: bool,
+    ) -> (Value, bool) {
+        let paths = &self.paths;
+        let local_router = &self.local_router;
+        let compact = self.compact;
+        let read_only = self.read_only;
+        let allowed_set = &self.allowed_set;
+        let effective_servers = &self.effective_servers;
+        let repo_blocked = &self.repo_blocked;
+        let repo_blocked_vec = &self.repo_blocked_vec;
+        let lease_scope = &self.lease_scope;
+        let task_sock = local_router.is_none().then_some(paths.data_sock.as_path());
+        let ext_ref = local_router
+            .as_ref()
+            .map_or(&self.local_ext, |r| r.extensions());
+        let id = id.clone();
+        let params = params.clone();
+
+        let (era, mut early) = match negotiated {
             Ok(Some(era)) => {
                 let early = modern::handle(&id, method, &params, task_sock).await;
                 (Some(era), early)
@@ -168,12 +388,14 @@ pub(crate) async fn serve(
             Ok(None) => (None, None),
             Err(reply) => (None, Some(reply)),
         };
-        legacy_session |= method == "initialize";
         let tasks = era.as_ref().is_some_and(|era| era.tasks);
 
+        // One catalog per connection: fetched once, renewed by `tools/list`. A call uses the
+        // catalog as it stood when the call was admitted, whatever a later `tools/list` renews.
+        let mut view = admitted;
         if compact
             && method == "tools/call"
-            && catalog.is_none()
+            && view.is_none()
             && early.is_none()
             && let Err(why) = catalog::check_wrapper(&params, read_only)
         {
@@ -181,61 +403,42 @@ pub(crate) async fn serve(
         }
         // A model can search but cannot ask for `tools/list`, so searching renews an old view.
         let searching = method == "tools/call"
-            && catalog.as_ref().is_some_and(|c| c.compact)
+            && view.as_ref().is_some_and(|shown| shown.catalog.compact)
             && catalog::starts_search(&params);
+        let outdated = || searching && stale(self.state().loaded_at);
         let mut announce = false;
         if early.as_ref().is_none_or(|r| r.get("error").is_none())
             && matches!(
                 method,
                 "initialize" | "server/discover" | "tools/list" | "tools/call"
             )
-            && (catalog.is_none() || method == "tools/list" || (searching && stale(loaded_at)))
+            && (view.is_none() || method == "tools/list" || outdated())
         {
-            match fetch_all_visible_tools(
-                &paths,
-                local_router.as_ref(),
-                allowed_set.as_ref(),
-                &repo_blocked,
-            )
-            .await
-            {
-                Ok((tools, unavailable)) => {
-                    let unavailable = unavailable.unwrap_or_else(|| {
-                        if !std::mem::replace(&mut warned_old_daemon, true) {
-                            eprintln!(
-                                "latch: the running daemon is older than this client and does not pass on read-only or destructive hints. Run latch up --restart when idle."
-                            );
-                        }
-                        Vec::new()
-                    });
-                    let fresh = Catalog::renew(
-                        catalog.as_ref(),
-                        tools,
-                        unavailable,
-                        compact || searching,
-                        read_only,
-                    );
-                    report(catalog.as_ref(), &fresh);
-                    announce = searching
-                        && catalog
-                            .as_ref()
-                            .is_some_and(|old| old.listed != fresh.listed);
-                    loaded_at = fresh.unavailable.is_empty().then(Instant::now);
-                    late_checks = if fresh.unavailable.is_empty() {
-                        0
-                    } else {
-                        LATE_CHECKS
-                    };
-                    catalog = Some(fresh);
-                }
-                Err(e) => {
-                    catalog = None;
-                    early = Some(rpc_error(&id, -32000, &e));
+            let mut warned_old_daemon = self.refresh.lock().await;
+            // Another request may have fetched it while this one waited.
+            if self.published().is_none() || method == "tools/list" || outdated() {
+                match self
+                    .renew(compact || searching, &mut warned_old_daemon)
+                    .await
+                {
+                    Ok(relisted) => announce = searching && relisted,
+                    Err(e) => early = Some(rpc_error(&id, -32000, &e)),
                 }
             }
+            view = self.published();
+            if legacy_session
+                && let Some(shown) = &view
+                && !shown.catalog.unavailable.is_empty()
+            {
+                self.waiting.notify_one();
+            }
         }
-
-        let view = catalog.as_ref().unwrap_or(&empty);
+        let view = view.unwrap_or_else(|| Shown {
+            catalog: Arc::default(),
+            changed: Arc::default(),
+        });
+        let changed = &view.changed;
+        let view = view.catalog.as_ref();
         let reply = if let Some(reply) = early {
             reply
         } else {
@@ -263,15 +466,16 @@ pub(crate) async fn serve(
                 "tools/list" => json!({"jsonrpc":"2.0","id":id,"result":{"tools":view.listed}}),
                 "tools/call" => {
                     handle_tools_call(
-                        &paths,
+                        paths,
                         local_router.as_ref(),
                         compact,
                         read_only,
                         view,
+                        changed,
                         allowed_set.as_ref(),
                         effective_servers.as_deref(),
-                        &repo_blocked,
-                        &repo_blocked_vec,
+                        repo_blocked,
+                        repo_blocked_vec,
                         &id,
                         &params,
                         tasks,
@@ -314,13 +518,13 @@ pub(crate) async fn serve(
                 }
                 "skills/list" | "skills/get" | "resources/list" | "resources/read" => {
                     let mut skills = match &local_router {
-                        Some(r) => r.list_skills(&lease_scope).await,
+                        Some(r) => r.list_skills(lease_scope).await,
                         None => {
                             let cfg = UserConfig::load(&paths.config_file).unwrap_or_default();
                             load_lease_filtered_skills(
                                 &paths.root.join("skills"),
                                 &cfg,
-                                &lease_scope,
+                                lease_scope,
                             )
                         }
                     };
@@ -328,7 +532,7 @@ pub(crate) async fn serve(
                         skills.retain(|sk| {
                             !sk.required_tools
                                 .iter()
-                                .any(|t| is_repo_blocked_tool(&repo_blocked, t, t))
+                                .any(|t| is_repo_blocked_tool(repo_blocked, t, t))
                         });
                     }
                     if method == "skills/list" && era.is_none() {
@@ -351,7 +555,7 @@ pub(crate) async fn serve(
             .as_str()
             .is_some_and(|why| why.contains("Tool definition changed"))
         {
-            loaded_at = None;
+            self.state().loaded_at = None;
             announce |= !view.compact;
         }
         if matches!(method, "tools/call" | "tasks/get") {
@@ -362,26 +566,8 @@ pub(crate) async fn serve(
         } else {
             reply
         };
-
-        if let Ok(mut encoded) = serde_json::to_string(&reply) {
-            if announce && legacy_session {
-                encoded.push('\n');
-                encoded.push_str(LIST_CHANGED);
-            } else {
-                encoded.push('\n');
-            }
-            if stdout.write_all(encoded.as_bytes()).await.is_err() {
-                break;
-            }
-            let _ = stdout.flush().await;
-        }
+        (reply, announce)
     }
-
-    if let Some(router) = local_router {
-        // A hung server must not keep the session alive after its client has gone.
-        let _ = tokio::time::timeout(Duration::from_secs(5), router.shutdown()).await;
-    }
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -391,6 +577,7 @@ async fn handle_tools_call(
     compact: bool,
     read_only: bool,
     catalog: &Catalog,
+    changed: &BTreeSet<String>,
     allowed_set: Option<&BTreeSet<String>>,
     allowed_slice: Option<&[String]>,
     repo_blocked: &BTreeSet<String>,
@@ -440,11 +627,12 @@ async fn handle_tools_call(
         };
     }
 
-    let (wire_target, call_args, selection) = match catalog.resolve(tool_name, args, compact) {
-        Ok(Dispatch::Call(target, args, selection)) => (target, args, selection),
-        Err(why) => return rpc_error(id, -32602, &why),
-        Ok(Dispatch::Search(result)) => return json!({"jsonrpc":"2.0","id":id,"result":result}),
-    };
+    let (wire_target, call_args, selection) =
+        match catalog.resolve(tool_name, args, compact, changed) {
+            Ok(Dispatch::Call(target, args, selection)) => (target, args, selection),
+            Err(why) => return rpc_error(id, -32602, &why),
+            Ok(Dispatch::Search(result)) => return json!({"jsonrpc":"2.0","id":id,"result":result}),
+        };
     let Ok(tool_id) = ToolId::parse_wire(&wire_target) else {
         return rpc_error(
             id,
@@ -503,8 +691,10 @@ fn is_repo_blocked_tool(blocked: &BTreeSet<String>, wire_name: &str, bare_tool: 
         || ToolId::parse_wire(wire_name).is_ok_and(|id| blocked.contains(id.tool().as_str()))
 }
 
-const LIST_CHANGED: &str =
-    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n";
+fn list_changed() -> Value {
+    json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"})
+}
+
 /// A route that was still starting is looked for this often, for a minute, so the client
 /// hears when it arrives.
 const LATE_CHECK_EVERY: Duration = Duration::from_secs(5);

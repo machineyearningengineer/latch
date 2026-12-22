@@ -302,6 +302,17 @@ mod tests {
         assert!(r.to_string().len() <= MAX_BYTES);
     }
 
+    /// The one answer that tells a caller not to retry.
+    #[test]
+    fn an_unknown_outcome_passes_unchanged() {
+        use crate::pipe::mcp::protocol::McpCallResult;
+        let lost = json!(McpCallResult::outcome_unknown("connection reset"));
+        let direct = bounded(lost.clone());
+        assert!(McpCallResult::is_outcome_unknown(&direct["result"]));
+        let task = bounded(json!({"taskId":"t","status":"completed","result":lost}));
+        assert!(McpCallResult::is_outcome_unknown(&task["result"]["result"]));
+    }
+
     #[test]
     fn long_errors_are_cut_and_unknown_shapes_are_reported() {
         let mut reply = json!({"id":1,"error":{"code":-32000,"message":"é".repeat(300_000)}});

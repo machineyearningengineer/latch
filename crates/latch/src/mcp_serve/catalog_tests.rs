@@ -17,7 +17,8 @@ fn compact(tools: Vec<NamespacedTool>) -> Catalog {
 }
 
 fn rows(catalog: &Catalog, args: Value) -> Vec<Value> {
-    let Ok(Dispatch::Search(found)) = catalog.resolve(SEARCH, args, false) else {
+    let Ok(Dispatch::Search(found)) = catalog.resolve(SEARCH, args, false, &catalog.changed())
+    else {
         panic!("not a search")
     };
     serde_json::from_str(found["content"][0]["text"].as_str().unwrap()).unwrap()
@@ -164,7 +165,7 @@ fn search_is_offered_while_every_route_is_starting() {
 #[test]
 fn a_changed_tool_is_refused_until_a_search_shows_its_schema() {
     let call = json!({"tool":"real__get_page","arguments":{}});
-    let refused = |catalog: &Catalog| matches!(catalog.resolve(WRITE, call.clone(), false), Err(why) if why == CHANGED);
+    let refused = |catalog: &Catalog| matches!(catalog.resolve(WRITE, call.clone(), false, &catalog.changed()), Err(why) if why == CHANGED);
     let others = || (0..6).map(|i| tool("real", &format!("other_{i}"), "Other"));
     let old = compact(others().chain([tool("real", "get_page", "")]).collect());
     let mut page = tool("real", "get_page", "");
@@ -178,6 +179,9 @@ fn a_changed_tool_is_refused_until_a_search_shows_its_schema() {
     // The refusal outlives another refresh.
     let fresh = Catalog::renew(Some(&fresh), tools, vec![], true, false);
     assert!(refused(&fresh));
+    // A call that arrived before the search answered is still refused.
+    let earlier = fresh.changed();
     names(&fresh, "page");
     assert!(!refused(&fresh));
+    assert!(fresh.resolve(WRITE, call.clone(), false, &earlier).is_err());
 }

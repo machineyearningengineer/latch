@@ -2,6 +2,8 @@
 use super::schema;
 use crate::pipe::mcp::NamespacedTool;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
 const SEARCH: &str = "search_tools";
 const READ: &str = "read_tool";
@@ -226,7 +228,7 @@ pub struct Catalog {
     /// What the upstreams sent, to carry a route over while it is unavailable.
     source: Vec<NamespacedTool>,
     /// Tools that changed since the model last saw them. A search that shows one clears it.
-    changed: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    changed: std::sync::Mutex<Arc<BTreeSet<String>>>,
     pub compact: bool,
 }
 impl Catalog {
@@ -255,7 +257,7 @@ impl Catalog {
         let mut fresh = Self::build(tools, unavailable, compact, read_only);
         fresh.source = source;
         if let Some(old) = old {
-            let mut changed = old.changed();
+            let mut changed = BTreeSet::clone(&old.changed());
             changed.extend(fresh.tools.iter().filter_map(|e| {
                 let before = old
                     .tools
@@ -263,12 +265,13 @@ impl Catalog {
                     .find(|o| o.tool.wire_name == e.tool.wire_name)?;
                 (before.selection != e.selection).then(|| e.tool.wire_name.clone())
             }));
-            fresh.changed = changed.into();
+            fresh.changed = Arc::new(changed).into();
         }
         fresh
     }
 
-    fn changed(&self) -> std::collections::BTreeSet<String> {
+    /// Tools to refuse until a search shows them again.
+    pub fn changed(&self) -> Arc<BTreeSet<String>> {
         self.changed
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -281,8 +284,8 @@ impl Catalog {
         compact: bool,
         read_only: bool,
     ) -> Self {
-        let mut seen = std::collections::BTreeSet::new();
-        let duplicates: std::collections::BTreeSet<_> = tools
+        let mut seen = BTreeSet::new();
+        let duplicates: BTreeSet<_> = tools
             .iter()
             .filter_map(|t| (!seen.insert(&t.wire_name)).then_some(t.wire_name.clone()))
             .collect();
@@ -311,8 +314,7 @@ impl Catalog {
                     d
                 })
                 .collect();
-            let names: std::collections::BTreeSet<_> =
-                tools.iter().map(|e| alias(&e.tool)).collect();
+            let names: BTreeSet<_> = tools.iter().map(|e| alias(&e.tool)).collect();
             if names.len() == tools.len()
                 && names.iter().all(|n| n.len() <= 64 && !n.contains("__"))
                 && json!(listed).to_string().len() < 5500
@@ -383,7 +385,14 @@ impl Catalog {
 
     /// Turns a client's call into a search result or one upstream call. The error tells the
     /// caller what to fix; nothing has reached an upstream yet.
-    pub fn resolve(&self, name: &str, args: Value, legacy: bool) -> Result<Dispatch, String> {
+    /// `changed` is what [`Self::changed`] held when the call arrived.
+    pub fn resolve(
+        &self,
+        name: &str,
+        args: Value,
+        legacy: bool,
+        changed: &BTreeSet<String>,
+    ) -> Result<Dispatch, String> {
         const UNKNOWN: &str = "Unknown tool. Check the listed name and caller.";
         let (id, inner) = if self.compact {
             let alias = legacy && name == "call";
@@ -427,7 +436,7 @@ impl Catalog {
         if self.compact && name != caller && !(legacy && name == "call") {
             return Err(format!("Call this tool with {caller}."));
         }
-        if self.compact && self.changed().contains(&id) {
+        if self.compact && changed.contains(&id) {
             return Err(CHANGED.into());
         }
         schema::check(&entry.tool.input_schema, &inner)?;
@@ -509,9 +518,7 @@ impl Catalog {
             }
             results.push(row);
         }
-        self.changed
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        Arc::make_mut(&mut self.changed.lock().unwrap_or_else(|e| e.into_inner()))
             .retain(|name| !shown.contains(&name));
         let mut response = json!({"content":[{"type":"text","text":json!(results).to_string()}]});
         if let Some(offset) = next {
