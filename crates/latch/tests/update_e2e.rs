@@ -10,6 +10,8 @@ use std::os::unix::{
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
+#[path = "support/copy.rs"]
+mod copy;
 #[path = "support/serve_env.rs"]
 mod serve_env;
 
@@ -26,7 +28,7 @@ fn replacement_waits_for_connection_and_execs_in_place() {
     let root = std::path::Path::new("/tmp").join(format!("la-{}", uuid::Uuid::now_v7()));
     fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
     let bin = root.join("latch");
-    fs::copy(env!("CARGO_BIN_EXE_latch"), &bin).unwrap();
+    copy::binary(env!("CARGO_BIN_EXE_latch"), &bin);
     let socket = root.join("data.sock");
     let mut daemon = Daemon(
         Command::new(&bin)
@@ -70,7 +72,7 @@ fn replacement_waits_for_connection_and_execs_in_place() {
         .unwrap();
     let identity = |m: fs::Metadata| (m.ino(), m.ctime(), m.ctime_nsec());
     let old = identity(socket.metadata().unwrap());
-    fs::copy(&bin, root.join("new")).unwrap();
+    copy::binary(&bin, root.join("new"));
     fs::rename(root.join("new"), &bin).unwrap();
     std::thread::sleep(Duration::from_secs(12));
     assert_eq!(identity(socket.metadata().unwrap()), old);
@@ -124,7 +126,7 @@ fn daemon_with_slow_tool() -> (std::path::PathBuf, Daemon) {
         root.join("calls"),
         root.join("server.py"),
     );
-    fs::copy(env!("CARGO_BIN_EXE_latch"), &bin).unwrap();
+    copy::binary(env!("CARGO_BIN_EXE_latch"), &bin);
     fs::write(&server, SLOW_TOOL).unwrap();
     fs::write(
         root.join("config.toml"),
@@ -220,7 +222,7 @@ async fn a_busy_daemon_is_replaced_without_losing_a_call() {
             })
         })
         .collect::<Vec<_>>();
-    fs::copy(&bin, root.join("new")).unwrap();
+    copy::binary(&bin, root.join("new"));
     fs::rename(root.join("new"), &bin).unwrap();
     bound(old).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -259,7 +261,7 @@ async fn a_revoke_does_not_wait_for_an_update() {
         assert!(start.elapsed() < Duration::from_secs(40));
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    fs::copy(root.join("latch"), root.join("new")).unwrap();
+    copy::binary(root.join("latch"), root.join("new"));
     fs::rename(root.join("new"), root.join("latch")).unwrap();
     let long = tokio::spawn({
         let socket = socket.clone();
@@ -298,7 +300,7 @@ async fn a_revoke_does_not_wait_for_an_update() {
 fn an_approved_task_finishes_before_the_daemon_is_replaced() {
     let mut env = serve_env::Env::new();
     let bin = env.tmp.join("latch");
-    fs::copy(env.bin, &bin).unwrap();
+    copy::binary(env.bin, &bin);
     env.bin = Box::leak(bin.display().to_string().into_boxed_str());
     env.up_with_gated_tool();
     let socket = env.state.join("data.sock");
@@ -314,7 +316,7 @@ fn an_approved_task_finishes_before_the_daemon_is_replaced() {
     let gate = uuid::Uuid::from_bytes(env.wait_pending(1).remove(0).id).to_string();
     let approve = env.run(&["approve", &gate, "--yes"]);
     assert!(approve.status.success(), "{approve:?}");
-    fs::copy(&bin, env.tmp.join("new")).unwrap();
+    copy::binary(&bin, env.tmp.join("new"));
     fs::rename(env.tmp.join("new"), &bin).unwrap();
     let start = Instant::now();
     let done = loop {

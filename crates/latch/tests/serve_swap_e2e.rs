@@ -13,6 +13,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+#[path = "support/copy.rs"]
+mod copy;
+
 struct Proc(Child);
 impl Drop for Proc {
     fn drop(&mut self) {
@@ -41,20 +44,13 @@ for line in sys.stdin:
     print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": res}), flush=True)
 "#;
 
-/// Copies in a process of its own. Were this one to write the file, a process that another test
-/// starts meanwhile could hold it open for writing, and Linux would refuse to run it.
-fn copy_binary(from: &Path, to: &Path) {
-    let copied = Command::new("cp").arg(from).arg(to).status().unwrap();
-    assert!(copied.success());
-}
-
 struct Home(PathBuf);
 
 impl Home {
     fn new() -> Self {
         let root = Path::new("/tmp").join(format!("ls-{}", uuid::Uuid::now_v7()));
         fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
-        copy_binary(Path::new(env!("CARGO_BIN_EXE_latch")), &root.join("latch"));
+        copy::binary(env!("CARGO_BIN_EXE_latch"), root.join("latch"));
         fs::write(root.join("counter.py"), COUNTER).unwrap();
         fs::write(root.join("about"), "sleep").unwrap();
         fs::write(
@@ -95,7 +91,7 @@ impl Home {
     }
 
     fn install(&self) {
-        copy_binary(&self.0.join("latch"), &self.0.join("new"));
+        copy::binary(self.0.join("latch"), self.0.join("new"));
         fs::rename(self.0.join("new"), self.0.join("latch")).unwrap();
     }
 
