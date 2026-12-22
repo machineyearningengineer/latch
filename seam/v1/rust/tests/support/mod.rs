@@ -22,6 +22,8 @@ pub mod lease;
 pub mod pairing;
 pub mod provider;
 pub mod provider_reject;
+pub mod recipe;
+pub mod recipe_reject;
 pub mod reject;
 pub mod reject_more;
 pub mod suite;
@@ -291,6 +293,10 @@ pub fn run(fixture: &Value, keys: &BTreeMap<String, VerifyingKey>) -> Result<(),
             if let SyncToHost::Frame { frame } = from(&value) {
                 sync::run_frame(&frame, ctx, &trusted, now_ms)?;
             }
+        }
+        Target::SiteRecipe => latch_seam::meaning::check_recipe(&from(&value))?,
+        Target::JarContents => {
+            latch_seam::meaning::check_jar_contents(&from(&value), &from(&ctx["recipe"]))?
         }
         Target::SyncToExtension => {
             if let SyncToExtension::Reply { reply } = from(&value) {
@@ -733,5 +739,7 @@ fn round_trip(target: Target, value: &Value) {
         Target::SyncFrame => check::<SyncFrame>(value),
         Target::SyncReply => check::<SyncReply>(value),
         Target::Member => check::<latch_seam::types::Member>(value),
+        Target::SiteRecipe => check::<latch_seam::types::SiteRecipe>(value),
+        Target::JarContents => check::<latch_seam::types::JarContents>(value),
     }
 }

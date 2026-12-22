@@ -217,6 +217,62 @@ transcript.
   a site without a recipe never syncs; it uses live sign-in. Unknown storage
   is rejected. Recipes are versioned; a jar records the recipe version it
   was exported under, and the host refuses a version it does not have.
+- **Recipe schema.** A recipe is a `SiteRecipe` (`seam/v1`). It holds:
+  - its site, which is the registrable domain (eTLD+1; review checks it,
+    since the public suffix list is not part of the contract);
+  - its version;
+  - its https origins (at most 8);
+  - the cookies by name, domain, host-only flag, path and partition (a
+    CHIPS cookie's top-level site and cross-site ancestry, as Chrome's
+    `CookiePartitionKey` gives them);
+  - localStorage keys, IndexedDB records (database, store, canonical JSON
+    key) and OPFS files, by origin;
+  - a logged-in check: fetch a URL at one of the origins; logged in means
+    a listed status and, when the recipe gives a signed-out path, a final
+    path that is not it.
+
+  localStorage, IndexedDB and OPFS items are the origin's first-party
+  storage in a top-level context. Partitioned (third-party) storage is
+  never exported or imported.
+
+  The schema stage (`schema.invalid`) refuses:
+  - any other kind of storage;
+  - an item named twice;
+  - a non-canonical IndexedDB key;
+  - a cookie path or signed-out path the browser would rewrite (`%`,
+    `\`, or a `.` or `..` segment), and a `.` or `..` OPFS name;
+  - a `__Host-` or `__Host-Http-` cookie that is not host-only at `/`.
+
+  `check_recipe` / `checkRecipe` then refuses (`meaning.not_in_recipe`):
+  - an origin that is not https at or below the site;
+  - a cookie partitioned under anything but the site;
+  - storage at an origin the recipe does not list;
+  - a host-only cookie whose domain is not an origin's host;
+  - another cookie whose domain is not that host or a parent domain of it
+    at or below the site, or that is an IP address;
+  - a check URL at another origin.
+
+  A recipe names no DBSC cookie, passkey or rotating OAuth refresh token.
+  Review of each checked-in recipe keeps it so, since the schema cannot
+  tell those apart.
+- **Jar contents.** A sealed jar's plaintext is a `JarContents`: the site,
+  the recipe version, and the values of the items the recipe names, with
+  each cookie's attributes. It is at most 524272 bytes, the 512 KiB
+  ciphertext limit less the tag (`parse.too_large`); the extension checks
+  this before it seals. It holds at least one item, each once. Its
+  cookies obey the browser's rules: a partitioned, `SameSite=None`,
+  `__Secure-`, `__Host-`, `__Http-` or `__Host-Http-` cookie is secure, an
+  `__Http-` or `__Host-Http-` cookie is HttpOnly, and name and value
+  together are at most 4096 bytes. An IndexedDB value is JSON (`schema.invalid`).
+  The host opens it, then refuses it whole unless its site and version are
+  the recipe's and every item matches one the recipe names
+  (`check_jar_contents` / `checkJarContents`, `meaning.not_in_recipe`). A
+  jar may hold fewer items than its recipe. For a store with an inline key
+  path, the importer extracts the key from the value before it writes and
+  refuses the record unless a key is there and equals the declared one; it
+  never lets the store generate a key.
+- `fixtures/{accept,reject}/{recipe,jar}-*` pin good and bad recipes and
+  jars, with synthetic values.
 - Import accepts a jar only for its recipe's origins. Latch decides who may
   use jars and can revoke; it never receives the values.
 - If the host's browser already has a valid session for the site, an
@@ -277,8 +333,8 @@ what they mean (Formal models).
   device that sealed it; `seq` and `replace` are bound by the frame's
   signature, not the seal. The host opens it only when it decides
   `import`; if it does not open, the host replies `error` with
-  `auth.bad_signature` and imports nothing. The plaintext's shape comes
-  with the site recipe schema.
+  `auth.bad_signature` and imports nothing. The plaintext is a
+  `JarContents`, checked against the recipe (above) before import.
 - Membership: after a device key pairs, the host sends the provider
   `member_request` (`HostToProvider`) with the key and the device's label,
   again after every `welcome` until the provider grants or revokes it. The
