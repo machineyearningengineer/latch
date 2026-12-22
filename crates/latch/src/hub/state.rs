@@ -374,6 +374,7 @@ impl HubState {
     }
 
     /// Checks whether `root_lease_id` or `jti` is revoked (fast in-memory set + SQLite fallback).
+    /// A store that cannot be opened or read counts as revoked, as on a laptop.
     #[must_use]
     pub fn is_lease_revoked(&self, root_lease_id: [u8; 16], jti: [u8; 16]) -> bool {
         {
@@ -385,25 +386,20 @@ impl HubState {
                 return true;
             }
         }
-        if let Ok(store) = Store::open(&self.db_path) {
-            if let Ok(Some(row)) = store.get_lease(root_lease_id)
-                && row.revoked_at_ms.is_some()
-            {
-                return true;
-            }
-            if jti != root_lease_id
-                && let Ok(Some(row)) = store.get_lease(jti)
-                && row.revoked_at_ms.is_some()
-            {
-                return true;
-            }
-            if store.is_jti_revoked(root_lease_id).unwrap_or(false)
-                || (jti != root_lease_id && store.is_jti_revoked(jti).unwrap_or(false))
-            {
-                return true;
-            }
+        let Ok(store) = Store::open(&self.db_path) else {
+            return true;
+        };
+        let mut ids = vec![root_lease_id];
+        if jti != root_lease_id {
+            ids.push(jti);
         }
-        false
+        ids.into_iter().any(|id| {
+            let row_revoked = match store.get_lease(id) {
+                Ok(row) => row.is_some_and(|r| r.revoked_at_ms.is_some()),
+                Err(_) => true,
+            };
+            row_revoked || store.is_jti_revoked(id).unwrap_or(true)
+        })
     }
 
     /// Revokes either a UUID lease ID or a principal subject (with cascade) and pushes remote kill.

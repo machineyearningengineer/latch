@@ -40,7 +40,7 @@ pub(super) async fn cmd_oidc(args: &[String]) -> ExitCode {
             eprintln!(
                 "usage: {app} oidc init --issuer <https-url> [--id <name>] [--key auto|enclave|software]\n       \
                  {app} oidc publish --out <dir>\n       \
-                 {app} oidc rotate --prepare [--key auto|enclave|software] | --activate\n       \
+                 {app} oidc rotate --prepare [--key auto|enclave|software] [--replace-next] | --activate\n       \
                  {app} oidc status\n       \
                  {app} oidc trust aws --role <arn> --grant <name> [--audience <aud>]\n       \
                  {app} oidc retire-grant --grant <name>\n       \
@@ -146,9 +146,13 @@ async fn rotate(args: &[String]) -> CliResult {
     if prepare {
         let lock = Issuer::lock(&target.state_dir)?;
         let mut issuer = loaded(lock.load()?)?;
-        let key = new_key(args, &target.master()?)?;
+        let master = target.master()?;
+        let key = new_key(args, &master)?;
         let kid = key.kid().to_owned();
-        issuer.prepare(key, now())?;
+        let replace = args.iter().any(|a| a == "--replace-next");
+        if let Some(old) = issuer.prepare(&master, key, now(), replace)? {
+            println!("replaced next key {old}, which cannot sign on this machine");
+        }
         lock.save(&issuer)?;
         println!("prepared {kid}");
         println!(
@@ -232,7 +236,8 @@ fn trust(args: &[String]) -> CliResult {
     );
     eprintln!(
         "then: aws iam create-role --role-name {} --path {} --assume-role-policy-document file://trust.json",
-        role.name, role.path
+        sh_quote(&role.name),
+        sh_quote(&role.path)
     );
     Ok(())
 }
@@ -247,6 +252,9 @@ fn retire_grant(args: &[String]) -> CliResult {
     issuer.retire_grant(&grant, now())?;
     lock.save(&issuer)?;
     println!("retired grant {grant}; the name stays reserved");
+    println!(
+        "credentials latch already holds for it stop at their next use; the cloud session itself ends on its own (15 minutes on AWS, up to an hour on Google Cloud), and only latch held it"
+    );
     Ok(())
 }
 
