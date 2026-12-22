@@ -67,6 +67,8 @@ for (const trace of traces) {
   let answered = 0
   let gotAtRevoke = {}
   const lateEnd = new Set()
+  // Streams whose upstream saw latch's connection closed at a late send.
+  const upstreamClosed = new Set()
   // Streams that read a chunk after the revoke, credited once they read the cut.
   const readLate = new Set()
   let prev = null
@@ -85,17 +87,17 @@ for (const trace of traces) {
       answered += 1
     } else if (revoked && (s.action === 'lateChunk' || s.action === 'lateFinish')) {
       if (!s.late || s.late.r !== r) fail(`${s.action}(${r}) has no p1-late line for its stream`)
-      // In the replay latch has closed its upstream connection by the time
-      // the revoke step ends, so a late send finds it closed (or, after an
-      // earlier late send did, gone). A frame in flight at the revoke is
-      // #73 and #77, which this driver cannot schedule. A late send latch
-      // still accepted would race; it is counted below, not required.
-      if (s.late.sent === 'written') {
-        lateWritten += 1
-      } else if (s.action === 'lateChunk') {
-        hit.add('a chunk sent after the revoke, latch\'s upstream connection already closed')
-      } else {
-        lateEnd.add(r)
+      if (!['written', 'failed', 'closed', 'gone'].includes(s.late.sent)) fail(`unknown late outcome ${s.late.sent}`)
+      // Credited only when the upstream saw latch's connection closed at
+      // the send, or gone after it had seen that on this stream. A failed
+      // write shows nothing about latch. A frame in flight at the revoke is
+      // #73 and #77, which this driver cannot schedule; a late send latch
+      // still accepted is counted below, not required.
+      if (s.late.sent === 'closed') upstreamClosed.add(r)
+      if (s.late.sent === 'written') lateWritten += 1
+      if (s.late.sent === 'closed' || (s.late.sent === 'gone' && upstreamClosed.has(r))) {
+        if (s.action === 'lateChunk') hit.add('a chunk sent after the revoke, latch\'s upstream connection already closed')
+        else lateEnd.add(r)
       }
     } else if (revoked && s.action === 'read') {
       if (Number(s.got[r]) > Number(gotAtRevoke[r])) readLate.add(r)

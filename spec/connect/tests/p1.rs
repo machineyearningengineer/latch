@@ -85,7 +85,9 @@ enum Sent {
     Written,
     /// The socket refused the write.
     Failed,
-    /// Latch had already closed the connection: the upstream read its end.
+    /// Latch had closed the connection by the time the upstream checked,
+    /// just before writing: the upstream read its end, or a reset. When
+    /// latch closed it is not observed.
     Closed,
     /// The upstream's side of the stream had already stopped, after an
     /// earlier write failed.
@@ -107,7 +109,9 @@ enum Frame {
 
 /// One response stream over a raw socket. Bytes read from the socket are
 /// what latch wrote; frames are taken off `arrived` only when the trace
-/// reads them.
+/// reads them. Before each step that makes something happen, the driver
+/// takes in whatever has already arrived (`drain`), so a frame or a close
+/// is never credited to a later step.
 struct ClientStream {
     status: String,
     fwd: i64,
@@ -115,6 +119,8 @@ struct ClientStream {
     sock: Option<TcpStream>,
     buf: Vec<u8>,
     arrived: VecDeque<Frame>,
+    /// When the driver saw the connection end: EOF, or a reset.
+    eof_at: Option<tokio::time::Instant>,
     eof: bool,
     /// Every byte latch has written after the response head, complete
     /// frames or not.
@@ -134,6 +140,7 @@ impl ClientStream {
             sock: None,
             buf: Vec::new(),
             arrived: VecDeque::new(),
+            eof_at: None,
             eof: false,
             wire: 0,
             wire_at_revoke: None,
@@ -161,42 +168,90 @@ impl ClientStream {
             let mut chunk = [0u8; 4096];
             match tokio::time::timeout_at(deadline, sock.read(&mut chunk)).await {
                 Err(_) => return false,
-                Ok(Ok(0) | Err(_)) => self.eof = true,
-                Ok(Ok(n)) => {
-                    self.wire += n;
-                    self.buf.extend_from_slice(&chunk[..n]);
-                    self.parse();
-                }
+                Ok(read) => self.take(read.map(|n| chunk[..n].to_vec())),
             }
         }
         done(self)
     }
 
+    /// Takes in, without waiting, whatever latch has already written. It
+    /// asks the socket itself, not tokio's record of its readiness, which
+    /// can lag.
+    fn drain(&mut self) {
+        use std::io::Read;
+        while !self.eof {
+            let Some(sock) = self.sock.as_ref() else {
+                return;
+            };
+            let mut chunk = [0u8; 4096];
+            let raw = socket2::SockRef::from(sock);
+            match (&*raw).read(&mut chunk) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return,
+                read => self.take(read.map(|n| chunk[..n].to_vec())),
+            }
+        }
+    }
+
+    /// One read's result: bytes, the end of the connection, or an error that
+    /// ends it. Any other error fails the trace.
+    fn take(&mut self, read: std::io::Result<Vec<u8>>) {
+        use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
+        match read {
+            Ok(bytes) if bytes.is_empty() => self.close(),
+            Ok(bytes) => {
+                self.wire += bytes.len();
+                self.buf.extend_from_slice(&bytes);
+                self.parse();
+            }
+            Err(e) if matches!(e.kind(), ConnectionReset | ConnectionAborted | BrokenPipe) => {
+                self.close();
+            }
+            Err(e) => panic!("reading latch's response: {e}"),
+        }
+    }
+
+    fn close(&mut self) {
+        self.eof = true;
+        self.eof_at = Some(tokio::time::Instant::now());
+    }
+
     /// Moves every complete chunked-encoding frame from `buf` to `arrived`.
+    /// The upstream sends only `data` chunks before the revoke, so any other
+    /// payload, a second end, or a byte after the end fails the trace.
     fn parse(&mut self) {
         loop {
+            if self.buf.is_empty() {
+                return;
+            }
+            assert!(!self.ended, "latch wrote nothing after the response's end");
             let Some(line) = self.buf.windows(2).position(|w| w == b"\r\n") else {
                 return;
             };
             let size = std::str::from_utf8(&self.buf[..line])
                 .ok()
-                .and_then(|h| usize::from_str_radix(h.trim(), 16).ok())
+                .and_then(|h| usize::from_str_radix(h, 16).ok())
                 .expect("a chunk size line");
+            if self.buf.len() < line + 2 + size + 2 {
+                return;
+            }
+            let payload = &self.buf[line + 2..line + 2 + size];
+            assert_eq!(
+                &self.buf[line + 2 + size..line + 4 + size],
+                b"\r\n",
+                "a chunk ends with CRLF"
+            );
             if size == 0 {
-                if self.buf.len() < line + 4 {
-                    return;
-                }
-                self.buf.drain(..line + 4);
                 self.arrived.push_back(Frame::End);
                 self.ended = true;
             } else {
-                if self.buf.len() < line + 2 + size + 2 {
-                    return;
-                }
-                self.buf.drain(..line + 2 + size + 2);
+                assert_eq!(
+                    payload, b"data",
+                    "latch wrote the upstream's chunk unchanged"
+                );
                 self.arrived.push_back(Frame::Data);
                 self.fwd += 1;
             }
+            self.buf.drain(..line + 4 + size);
         }
     }
 }
@@ -370,9 +425,10 @@ impl P1Driver {
             stream.wire = rest.len();
             stream.buf = rest;
             stream.parse();
+            stream.drain();
             assert!(
-                !stream.ended && stream.fwd == 0,
-                "latch wrote no frame on stream {r} before the upstream sent one"
+                !stream.ended && stream.fwd == 0 && !stream.eof,
+                "latch wrote no frame on stream {r}, and kept it open, before the upstream sent anything"
             );
         } else {
             stream.status = outcome(status, &body);
@@ -385,6 +441,13 @@ impl P1Driver {
         let rt = self.rt().handle().clone();
         let w = self.world();
         let end = matches!(feed, Feed::End);
+        let stream = w.streams.get_mut(&r).expect("stream opened");
+        stream.drain();
+        let (fwd, wire) = (stream.fwd, stream.wire);
+        assert!(
+            !stream.ended && !stream.eof,
+            "latch had neither ended nor closed stream {r} before the upstream's frame"
+        );
         let sent = rt.block_on(w.send(r, feed));
         assert_eq!(
             sent,
@@ -392,17 +455,18 @@ impl P1Driver {
             "the upstream wrote to latch on stream {r}"
         );
         let stream = w.streams.get_mut(&r).expect("stream opened");
-        assert!(
-            !stream.ended,
-            "latch ended stream {r} before the upstream did"
+        assert_eq!(
+            stream.wire, wire,
+            "latch wrote nothing on stream {r} before the upstream's frame"
         );
-        let fwd = stream.fwd;
         let arrived = rt.block_on(stream.pump(WAIT, |c| if end { c.ended } else { c.fwd > fwd }));
         assert!(arrived, "latch wrote the upstream's frame on stream {r}");
-        // Exactly that frame: one more chunk and no end, or the end alone.
+        // That frame alone: one more `data` chunk and no end, or the end
+        // and no chunk (`parse` checks payloads and that nothing follows an
+        // end).
         let want = if end { fwd } else { fwd + 1 };
         assert!(
-            stream.fwd == want && stream.ended == end,
+            stream.fwd == want && stream.ended == end && stream.buf.is_empty(),
             "latch wrote exactly the upstream's frame on stream {r}"
         );
     }
@@ -416,10 +480,17 @@ impl P1Driver {
     fn late(&mut self, r: i64, feed: Feed) {
         let rt = self.rt().handle().clone();
         let w = self.world();
+        let stream = w.streams.get_mut(&r).expect("stream opened");
+        stream.drain();
+        let wire = stream.wire;
         let sent = rt.block_on(w.send(r, feed));
         eprintln!("p1-late: r={r} {}", format!("{sent:?}").to_lowercase());
         let stream = w.streams.get_mut(&r).expect("stream opened");
         rt.block_on(stream.pump(GRACE, |_| false));
+        assert_eq!(
+            stream.wire, wire,
+            "latch wrote nothing on stream {r} after the upstream's late send"
+        );
     }
 
     /// The client reads the next frame: a chunk, the clean end, or the cut
@@ -500,18 +571,27 @@ impl P1Driver {
     fn revoke(&mut self) {
         let rt = self.rt().handle().clone();
         let w = self.world();
-        for stream in w.streams.values_mut() {
+        for (r, stream) in &mut w.streams {
             if stream.sock.is_some() {
+                stream.drain();
+                // Before the revoke latch closes a connection only after
+                // the response's end (the client asked for `close`).
+                assert!(
+                    !stream.eof || stream.ended,
+                    "latch kept stream {r} open until its end before the revoke"
+                );
                 stream.wire_at_revoke = Some(stream.wire);
             }
         }
-        let deadline = tokio::time::Instant::now() + WAIT;
+        let start = tokio::time::Instant::now();
         w.state.revoke_lease(w.lease_id);
         for (r, stream) in &mut w.streams {
             if stream.sock.is_some() {
-                rt.block_on(stream.pump_until(deadline, |_| false));
+                rt.block_on(stream.pump_until(start + WAIT, |_| false));
+                // Judged by when the driver saw the close, which is no
+                // earlier than when it happened.
                 assert!(
-                    stream.eof,
+                    stream.eof_at.is_some_and(|at| at <= start + WAIT),
                     "latch closed stream {r}'s connection within WAIT of the revoke"
                 );
             }
@@ -736,7 +816,12 @@ async fn upstream() -> (SocketAddr, Feeds, Arc<AtomicUsize>) {
                     // Whether latch has closed its side: the request is all
                     // latch sends, so anything readable now is its end.
                     let mut probe = [0u8; 1];
-                    let sent = match sock.try_read(&mut probe) {
+                    // Asked of the socket itself: tokio's readiness can lag.
+                    let probed = {
+                        use std::io::Read;
+                        (&*socket2::SockRef::from(&sock)).read(&mut probe)
+                    };
+                    let sent = match probed {
                         Ok(0) => Sent::Closed,
                         Ok(_) => panic!("latch sent bytes after the request"),
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -748,7 +833,17 @@ async fn upstream() -> (SocketAddr, Feeds, Arc<AtomicUsize>) {
                                 Sent::Failed
                             }
                         }
-                        Err(_) => Sent::Closed,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::ConnectionReset
+                                    | std::io::ErrorKind::ConnectionAborted
+                                    | std::io::ErrorKind::BrokenPipe
+                            ) =>
+                        {
+                            Sent::Closed
+                        }
+                        Err(e) => panic!("the upstream's probe of latch's connection: {e}"),
                     };
                     let _ = ack.send(sent);
                     if sent != Sent::Written {

@@ -48,8 +48,10 @@
  *
  * The time bound (C5). Latch cuts its own streams at once. A relay host cuts
  * when it applies the revoke entry, which needs the provider channel. While
- * the channel is down the relay host keeps admitting only while its newest
- * heartbeat is fresh: issued no more than TIMEOUT before now. So after a
+ * the channel is up but silent (messages lost) the relay host keeps
+ * admitting only while its newest heartbeat is fresh: issued no more than
+ * TIMEOUT before now. While it is disconnected the relay host admits
+ * nothing, as in P6 (`canAdmit` needs `up`). So after a
  * revoke at time T the relay host admits nothing later than T + TIMEOUT,
  * whatever the channel does (`cutBound`). One clock stands for both sides;
  * across machines the bound grows by how far latch's clock runs ahead of the
