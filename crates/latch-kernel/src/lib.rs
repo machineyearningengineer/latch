@@ -6,6 +6,7 @@
 #![deny(clippy::indexing_slicing)]
 
 pub mod brand;
+pub mod browser;
 pub mod canonical;
 pub mod hop;
 pub mod lease;

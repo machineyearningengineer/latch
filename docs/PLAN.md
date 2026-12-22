@@ -251,6 +251,12 @@ Implements SEAM.md C3.
   intersection in `hop.rs`) or the safety rules in SEAM C3. Raising a level
   needs a person's approval, never an agent's request.
 
+  As built, the decision itself: `latch_kernel::browser::decide` (pure,
+  no I/O) passes all of S2's `policy-matrix.json` vectors. A class grant
+  counts only at `default`; at `strict` only a granted site opens anything.
+  Grants, relaxations and signed approvals are latch's, and D1 wires them
+  to the provider channel.
+
 ### L5. One approval inbox (lane N)
 
 Implements SEAM.md C4. Today a Hub passkey approval needs a fresh private link
