@@ -282,15 +282,37 @@ impl Exchanger {
             endpoint: target.endpoint.to_string(),
             scope: lease.scope.clone(),
         };
-        {
+        let hit = {
             let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
             let now = now();
             cache.retain(|_, c| c.expires_at_ms > now);
             if expired() {
                 return Err(OidcError::Exchange("the lease has expired".to_owned()));
             }
-            if let Some(hit) = cache.get(&key) {
-                return Ok(Arc::clone(&hit.credentials));
+            cache.get(&key).map(|hit| Arc::clone(&hit.credentials))
+        };
+        if let Some(hit) = hit {
+            match target.subject {
+                Subject::Env(_) => return Ok(hit),
+                Subject::Grant(grant) => {
+                    // `oidc retire-grant` runs in another process: a grant
+                    // retired (or rebound) since the exchange drops what
+                    // was cached for it, here at its next use.
+                    match self.grant_in_use(grant, &grant_binding(target)) {
+                        // The read can be slow: a revoke or expiry that
+                        // landed meanwhile still wins.
+                        Ok(true) if revoked() => return Err(OidcError::Revoked),
+                        Ok(true) if expired() => {
+                            return Err(OidcError::Exchange("the lease has expired".to_owned()));
+                        }
+                        Ok(true) => return Ok(hit),
+                        Ok(false) => self.forget_grant(grant),
+                        Err(e) => {
+                            self.forget_grant(grant);
+                            return Err(e);
+                        }
+                    }
+                }
             }
         }
         // A role STS would refuse must not reserve a grant name.
@@ -344,6 +366,21 @@ impl Exchanger {
             Provider::Aws => aws_exchange(client, lease, target, &token).await?,
             Provider::Gcp => gcp_exchange(client, target, &token).await?,
         };
+        // A grant retired while the provider answered gets nothing, and
+        // nothing is cached for it.
+        if let Subject::Grant(grant) = target.subject {
+            match self.grant_in_use(grant, &grant_binding(target)) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.forget_grant(grant);
+                    return Err(OidcError::Invalid(format!("grant '{grant}' is not bound")));
+                }
+                Err(e) => {
+                    self.forget_grant(grant);
+                    return Err(e);
+                }
+            }
+        }
         let credentials = Arc::new(credentials);
         // The cache lifetime counts from the start, so it ends sooner.
         let expires_at_ms = (now_ms + lifetime_ms)
@@ -380,6 +417,23 @@ impl Exchanger {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|_, c| !c.lineage.iter().any(|id| revoked.contains(id)));
+    }
+
+    /// Whether the issuer still holds `grant` for `binding`: `Err` once it
+    /// is retired or bound elsewhere, `Ok(false)` if the issuer has no
+    /// record of it (replaced since), so it is exchanged afresh.
+    fn grant_in_use(&self, grant: &str, binding: &str) -> Result<bool, OidcError> {
+        let issuer = Issuer::load(&self.state_dir)?.ok_or(OidcError::NotInitialized)?;
+        Ok(!issuer.check_grant(grant, binding)?)
+    }
+
+    /// Drops every cached credential exchanged for `grant`.
+    fn forget_grant(&self, grant: &str) {
+        let subject = format!("grant:{grant}");
+        self.cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|k, _| k.subject != subject);
     }
 
     /// Number of cached credentials (for tests and status).
