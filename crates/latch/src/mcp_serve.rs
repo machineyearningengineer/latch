@@ -236,6 +236,7 @@ pub(crate) async fn serve(
 
     // The client closed stdin, or stdout failed. Finish what was already asked, then stop.
     while handlers.join_next().await.is_some() {}
+    serve.link.flush().await;
     // It holds a sender, and the writer ends once every sender is gone.
     late.abort();
     let _ = late.await;

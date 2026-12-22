@@ -223,6 +223,18 @@ impl DaemonSession {
         Err(IpcError::DaemonUnavailable)
     }
 
+    /// Waits, up to `wait`, for every line already queued on the connection to be written, as
+    /// the cancels of requests just dropped are before the process exits.
+    pub async fn flush(&self, wait: std::time::Duration) {
+        let Some(conn) = self.conn.lock().await.clone() else {
+            return;
+        };
+        let (written, done) = oneshot::channel();
+        if conn.writer.send((Vec::new(), Some(written))).is_ok() {
+            let _ = tokio::time::timeout(wait, done).await;
+        }
+    }
+
     /// The open connection, reconnecting if the last one dropped. `None` for an old daemon.
     async fn live(&self) -> Result<Option<Arc<Conn>>, IpcError> {
         if self.legacy.load(Ordering::Acquire) {

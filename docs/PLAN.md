@@ -59,8 +59,8 @@ browser, which reaches the many sites that have no API.
   `unknown` result (`pipe/mcp/stdio.rs`, `pipe/mcp/http.rs`). Relay allows
   120-second handoffs, so that timeout still cuts long ones short. Serve
   answers requests concurrently: a call that is waiting never holds up the
-  next request, and `notifications/cancelled` drops that request's reply
-  (the work itself runs on until L3 adds a real abort). L3 fixes the rest.
+  next request, and `notifications/cancelled` stops that request (see the
+  cancellation entry below). L3 fixes the rest.
 - With a `tools/call` it forwards the tool name, the arguments and the one
   `CallerMeta` key, `org.job-harness/acp-session`, when it is a valid
   `CallerTag`; every other `_meta` key is dropped.

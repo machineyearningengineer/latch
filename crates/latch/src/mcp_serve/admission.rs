@@ -89,10 +89,10 @@ impl Admission {
         })
     }
 
-    /// The client gave up on a request: it gets no reply. The work itself runs on, because a call
-    /// may already have reached the upstream and dropping it halfway could leave a stdio server
-    /// reading a torn request. Its id stays taken until it finishes, so a reused id never gets the
-    /// old answer.
+    /// The client gave up on a request: it gets no reply, and its work stops. The pipes stay
+    /// whole when work stops at any point (a stdio line is written whole, a half-read reply is
+    /// kept for the next reader), and a call already sent is cancelled upstream. Its id stays
+    /// taken until the work has stopped, so a reused id never gets the old answer.
     pub(super) fn cancel(&self, request_id: &Value) {
         if request_id.is_null() {
             return;

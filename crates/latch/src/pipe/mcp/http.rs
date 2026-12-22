@@ -71,7 +71,7 @@ impl HttpMcpClient {
         Ok(Self {
             client,
             refresh,
-            next_id: AtomicU64::new(1),
+            next_id: AtomicU64::new(first_request_id()),
             opening: std::sync::Mutex::default(),
         })
     }
@@ -685,6 +685,15 @@ impl HttpMcpClient {
 
         Ok((msg.get("result").cloned().unwrap_or(Value::Null), resp_sid))
     }
+}
+
+/// Where this process's request ids start: at random, below 2^40 so any JSON reader keeps them
+/// exact. Two processes calling one server without a session of their own never cancel each
+/// other's calls by a shared id.
+fn first_request_id() -> u64 {
+    let mut seed = [0u8; 8];
+    let _ = getrandom::fill(&mut seed);
+    (u64::from_le_bytes(seed) >> 24).max(1)
 }
 
 #[cfg(test)]
