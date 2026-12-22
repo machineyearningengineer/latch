@@ -522,6 +522,12 @@ impl P1Driver {
                 answers,
                 "the provider still holds its answer"
             );
+            // Latch found the lease revoked mid-exchange: 403, never 401.
+            assert_eq!(
+                (status, body.contains("lease revoked")),
+                (403, true),
+                "the waiting exchange is refused as a revoked lease: {body}"
+            );
             w.exchange = outcome(status, &body);
         }
     }
