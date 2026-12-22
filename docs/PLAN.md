@@ -67,9 +67,13 @@ browser, which reaches the many sites that have no API.
 - Each `latch mcp serve` session has its own key and a lease delegated to it
   (`pipe/mcp/session.rs`), held over one proven daemon connection
   (`daemon/session.rs`); its direct calls and `eval` run under that lease.
-  Durable tasks and `latch mcp call` still mint a lease per call. Its events
-  are `events/list` and `events/poll`; Job Harness needs a live event stream,
-  which L3 still has to add.
+  Durable tasks and `latch mcp call` still mint a lease per call. The
+  events of a kept-alive stdio server (SEP-3415) reach the agent as
+  `<route>__<event>` through `events/list`, `events/poll` and
+  `events/stream`, beside running calls. latch keeps no cursor: a stream that
+  ends is opened again from the agent's last one. To policy an event is a
+  read-only tool, so `blocked_tools = ["browser_control"]` hides
+  `browser.control`. Events of HTTP servers are not forwarded yet.
 - The README comparison with Cloudflare `federated_credentials` is in #36.
 - Each agent session has its own upstream connections: a keep-alive stdio
   process of its own, and an HTTP `Mcp-Session-Id` pinned under its lease,
@@ -263,8 +267,21 @@ Implements SEAM.md C3.
   As built, the decision itself: `latch_kernel::browser::decide` (pure,
   no I/O) passes all of S2's `policy-matrix.json` vectors. A class grant
   counts only at `default`; at `strict` only a granted site opens anything.
-  Grants, relaxations and signed approvals are latch's, and D1 wires them
-  to the provider channel.
+  Latch's side is `browser_policy.rs` over `store/browser.rs`: standing
+  grants (30 days, per agent, Identity, origin and class), a person's
+  expiring relaxations by Identity or route, each Identity's base level,
+  and gates. `decide` returns the signed seam `decision` and records any
+  gate first; `answer` signs a single-use `approval` (binding epoch,
+  ticket, expiry and adapter evidence) at most once per gate, never for a
+  human step, and records the grant in the same transaction when the
+  person keeps "remember", deriving it from the approved gate row. Gates
+  record their session lease, and revoking a lease closes its gates.
+  `latch-seam` stays a test-only dependency, so every decision and
+  approval the tests produce is opened and checked with it. D1 carries the
+  messages and closes a revoked lease's gates; N lists and revokes grants.
+  D1 must hold one lock across the lease check and `decide`, and across the
+  revoke and `close_browser_gates_for_lease`; otherwise a gate recorded just
+  after the revoke stays answerable until it expires.
 
 ### L5. One approval inbox (lane N)
 

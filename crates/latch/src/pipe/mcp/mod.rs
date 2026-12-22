@@ -7,6 +7,7 @@ mod catalog_tests;
 mod discovery;
 pub mod eval;
 mod eval_host;
+pub mod events;
 pub mod extensions;
 pub mod http;
 pub mod progress;
