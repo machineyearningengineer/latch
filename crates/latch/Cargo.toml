@@ -45,6 +45,7 @@ passkey-auth = "0.3.2"
 rcgen.workspace = true
 reqwest.workspace = true
 rlimit.workspace = true
+rustix.workspace = true
 rusqlite.workspace = true
 scrypt = { version = "0.11", default-features = false }
 rustls.workspace = true

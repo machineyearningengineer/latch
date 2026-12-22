@@ -191,7 +191,10 @@ impl McpRouter {
     /// upstream connections open while it waits.
     fn spawn_task(self: &Arc<Self>, task: TaskRow, session: Option<super::session::SessionGrant>) {
         let router = Arc::clone(self);
+        // Once approved it holds no gate and no request: this alone shows that it runs.
+        let running = Arc::clone(&self.tasks);
         tokio::spawn(async move {
+            let _running = running;
             let _attached = match &session {
                 Some(grant) => Some(router.attach_session(grant.lease_id()).await),
                 None => None,

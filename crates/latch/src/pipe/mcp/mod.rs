@@ -122,6 +122,8 @@ pub struct McpRouter {
     ungated_calls: ungated::UngatedCalls,
     /// Open daemon connections per agent session: its upstream connections go once none is.
     attached: session::Attached,
+    /// Each unsettled MCP task holds a clone.
+    tasks: Arc<()>,
 }
 
 /// The `error` of a JSON-RPC response.
@@ -272,6 +274,7 @@ impl McpRouter {
             slow_routes: Default::default(),
             ungated_calls: ungated::UngatedCalls::default(),
             attached: Default::default(),
+            tasks: Arc::default(),
         });
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let weak = Arc::downgrade(&router);
@@ -302,6 +305,11 @@ impl McpRouter {
     #[must_use]
     pub fn parked_eval_vms(&self) -> usize {
         self.eval_pool.active_vms()
+    }
+
+    /// MCP tasks not yet settled, whether they wait for a decision or run.
+    pub(crate) fn running_tasks(&self) -> usize {
+        Arc::strong_count(&self.tasks) - 1
     }
 
     /// Lists lease-filtered Skills from `~/.latch/skills/`.

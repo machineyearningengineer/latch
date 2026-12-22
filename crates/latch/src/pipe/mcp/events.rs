@@ -204,7 +204,8 @@ impl McpRouter {
 
     /// Answers `events/stream` for `event` on the session's own process, sending each
     /// notification to `notes` until the stream ends. `Err` if it never opened. The caller
-    /// closes it by dropping this, which cancels it upstream.
+    /// closes it by dropping this, which cancels it upstream. `opening` is dropped once the
+    /// server has been asked.
     pub(crate) async fn stream_events(
         &self,
         route: &str,
@@ -212,6 +213,7 @@ impl McpRouter {
         params: &Value,
         session: &SessionGrant,
         notes: mpsc::Sender<EventNote>,
+        opening: impl Send,
     ) -> Result<(), Refused> {
         let start = Instant::now();
         let keys = ["arguments", "cursor", "maxAgeMs", "heartbeatMs"];
@@ -219,6 +221,7 @@ impl McpRouter {
         let opened = self
             .ask_event(route, event, "events/stream", params, session)
             .await;
+        drop(opening);
         let (verdict, status) = match &opened {
             Ok(_) => (Verdict::Allow, 200),
             Err(e) if e.code == FORBIDDEN => (Verdict::Deny, 403),
