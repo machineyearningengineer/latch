@@ -10,13 +10,19 @@
 //! the names are read from the compiled harness (`goto-instrument
 //! --show-loops`) by function name and loop number. A loop that is not found
 //! is an error.
+//!
+//! The kernel keeps its sets in `BTreeSet`s, and no harness puts more than
+//! three members in one, so each tree is a single node of up to eleven. CBMC
+//! does not see that, and explores levels that do not exist. [`TREE_LOOPS`]
+//! holds every loop and recursion over a tree's levels to one. A tree with a
+//! second level fails the proof with an unwinding assertion.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
 
-use super::KANI_VERSION;
+use super::{KANI_VERSION, Law};
 use crate::run_cmd;
 
 /// One loop of a function, by number, and its bound.
@@ -82,12 +88,32 @@ const LOOP_BOUNDS: &[Entry] = &[
     entry!("law4_traversal::", 3, path_loops!(1, 1)),
 ];
 
-/// The memcmp bound and the `--unwindset` value for `harness`, or `None` if
-/// it needs no bounds of its own. Compiles the harness crate to find them.
-pub fn unwindset(root: &Path, harness: &str) -> Result<Option<String>, String> {
-    let Some(entry) = LOOP_BOUNDS.iter().find(|e| harness.starts_with(e.harness)) else {
+/// The functions of `alloc::collections::btree` that loop over the levels of
+/// a tree, as they appear in a mangled name.
+const TREE_LOOPS: &[&str] = &[
+    "11search_tree",
+    "12next_back_kv",
+    "14last_leaf_edge",
+    "15first_leaf_edge",
+    "16deallocating_end",
+    "16insert_recursing",
+    "17deallocating_next",
+    "30correct_childrens_parent_links",
+    "31find_leaf_edges_spanning_range",
+    "7next_kv",
+];
+
+/// `BTreeMap::clone`'s recursive step. Its loop 1 is over a node's children;
+/// loop 0 is over the members of a leaf and keeps the harness's bound.
+const TREE_CLONE: &str = "13clone_subtree";
+
+/// The `--unwindset` value for `harness`, or `None` if it needs no bounds of
+/// its own besides `memcmp`'s. Compiles the harness to find them.
+pub fn unwindset(root: &Path, harness: &str, law: &Law) -> Result<Option<String>, String> {
+    let entry = LOOP_BOUNDS.iter().find(|e| harness.starts_with(e.harness));
+    if entry.is_none() && !law.trees {
         return Ok(None);
-    };
+    }
     run_cmd(
         root,
         "cargo",
@@ -98,6 +124,9 @@ pub fn unwindset(root: &Path, harness: &str) -> Result<Option<String>, String> {
             "-Z",
             "stubbing",
             "--only-codegen",
+            "--exact",
+            "--harness",
+            harness,
         ],
     )?;
     let goto = linked_goto(root, harness)?;
@@ -115,7 +144,35 @@ pub fn unwindset(root: &Path, harness: &str) -> Result<Option<String>, String> {
             output.status
         ));
     }
-    unwindset_for(entry, &String::from_utf8_lossy(&output.stdout)).map(Some)
+    let listing = String::from_utf8_lossy(&output.stdout);
+    let mut out = match entry {
+        Some(entry) => unwindset_for(entry, &listing)?,
+        None => format!("memcmp.0:{}", law.memcmp),
+    };
+    if law.trees {
+        out.push_str(&tree_bounds(&listing));
+    }
+    Ok(Some(out))
+}
+
+/// `,ID:1` for each loop over a tree's levels, and for the recursion of
+/// [`TREE_CLONE`], which CBMC names by the function alone. A harness that
+/// builds no tree has none.
+fn tree_bounds(listing: &str) -> String {
+    let mut out = String::new();
+    for (id, _) in parse_loops(listing) {
+        if !id.contains("5btree") {
+            continue;
+        }
+        if id.contains(TREE_CLONE) {
+            if let Some(function) = id.strip_suffix(".1") {
+                out.push_str(&format!(",{id}:1,{function}:1"));
+            }
+        } else if TREE_LOOPS.iter().any(|name| id.contains(name)) {
+            out.push_str(&format!(",{id}:1"));
+        }
+    }
+    out
 }
 
 fn unwindset_for(entry: &Entry, listing: &str) -> Result<String, String> {
@@ -260,6 +317,31 @@ Loop _RNv6memchr.0:
         assert_eq!(
             unwindset_for(entry("law4_traversal::law4_dotdot"), LISTING).unwrap(),
             "memcmp.0:3,_RNv6memchr.0:5,_RNvXs_12CharSearcher10next_match.0:2,_RNvMs_5parse.0:3"
+        );
+    }
+
+    #[test]
+    fn trees_are_held_to_one_level() {
+        let listing = "\
+Loop _R5btree4node16insert_recursing.0:
+  file /x/node.rs line 1 column 9 function insert_recursing
+
+Loop _R5btree3map5clone13clone_subtree.0:
+  file /x/map.rs line 1 column 9 function clone_subtree
+
+Loop _R5btree3map5clone13clone_subtree.1:
+  file /x/map.rs line 1 column 9 function clone_subtree
+
+Loop _R5btree6search14find_key_index.0:
+  file /x/search.rs line 1 column 9 function find_key_index
+
+Loop _R5other7next_kv.0:
+  file /x/other.rs line 1 column 9 function next_kv
+";
+        assert_eq!(
+            tree_bounds(listing),
+            ",_R5btree4node16insert_recursing.0:1,_R5btree3map5clone13clone_subtree.1:1,\
+             _R5btree3map5clone13clone_subtree:1"
         );
     }
 

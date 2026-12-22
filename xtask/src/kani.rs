@@ -190,25 +190,28 @@ struct Law {
     /// sees the constants a heap object holds. It changes only how long a
     /// proof takes, never what it proves.
     arrays: Option<u32>,
+    /// Whether to hold every `BTreeSet` to one node ([`loops`]).
+    trees: bool,
 }
 
-const fn law(prefix: &'static str, memcmp: u32, arrays: Option<u32>) -> Law {
+const fn law(prefix: &'static str, memcmp: u32, arrays: Option<u32>, trees: bool) -> Law {
     Law {
         prefix,
         memcmp,
         arrays,
+        trees,
     }
 }
 
 const LAWS: &[Law] = &[
-    law("law1_", 8, Some(2048)),
-    law("law2_", 146, Some(2048)),
-    law("law3_", 8, None),
-    law("law4_", 20, None),
-    law("law5_", 12, None),
-    law("law6_", 172, Some(1024)),
-    law("law7_", 146, Some(2048)),
-    law("law8_", 24, Some(1024)),
+    law("law1_", 8, Some(2048), true),
+    law("law2_", 146, Some(2048), true),
+    law("law3_", 8, None, false),
+    law("law4_", 20, None, false),
+    law("law5_", 12, None, false),
+    law("law6_", 172, Some(1024), true),
+    law("law7_", 146, Some(2048), true),
+    law("law8_", 24, Some(1024), false),
 ];
 
 pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
@@ -366,7 +369,7 @@ fn prove_law(root: &Path, harnesses: &[&str], law: &Law) -> Result<(), String> {
     let mut rest = Vec::new();
     let mut failed = Vec::new();
     for harness in harnesses {
-        match loops::unwindset(root, harness)? {
+        match loops::unwindset(root, harness, law)? {
             Some(unwindset) => {
                 if let Err(e) = prove_group(root, &[harness], &unwindset, law.arrays) {
                     failed.push(format!("{harness}: {e}"));
