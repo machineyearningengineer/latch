@@ -63,6 +63,19 @@ fn replies(serve: &Serve, wait: Duration) -> Vec<Value> {
     got
 }
 
+/// The replies up to `count`, however slow the machine: it gives up only once none has arrived
+/// for ten seconds, as when one is lost.
+fn replies_until(serve: &Serve, count: usize) -> Vec<Value> {
+    let mut got = Vec::new();
+    while got.len() < count {
+        match serve.rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(reply) => got.push(reply),
+            Err(_) => break,
+        }
+    }
+    got
+}
+
 fn lines(path: &std::path::Path) -> Vec<String> {
     std::fs::read_to_string(path)
         .unwrap_or_default()
@@ -239,9 +252,12 @@ fn a_full_session_still_reads_a_cancel() {
         wait_for(|| lines(&cancelled).len() == 1),
         "the cancel waited for room"
     );
-    let got = replies(&one.0, Duration::from_secs(10));
-    assert!(got.iter().all(|r| r["id"] != 1), "{got:?}");
-    assert_eq!(got.len(), 63, "{got:?}");
+    let mut got = replies_until(&one.0, 63);
+    // Any reply past those is one too many.
+    got.extend(replies(&one.0, Duration::from_secs(1)));
+    let mut ids: Vec<_> = got.iter().filter_map(|r| r["id"].as_u64()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, (2..=64).collect::<Vec<_>>());
     stop(one);
 }
 

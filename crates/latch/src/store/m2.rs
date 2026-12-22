@@ -137,6 +137,21 @@ impl Store {
             .transpose()
     }
 
+    /// Extends an agent session's lease, its `root` and the `link` under it, to `expires_at_ms`.
+    /// False if either is revoked.
+    pub fn renew_session_lease(
+        &self,
+        root: [u8; 16],
+        link: [u8; 16],
+        expires_at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let count = self.conn.execute(
+            queries::RENEW_SESSION_LEASE,
+            params![expires_at_ms, root.as_slice(), link.as_slice()],
+        )?;
+        Ok(count == 2)
+    }
+
     /// Revokes a lease tree by `root_lease_id`, returning the number of revoked rows.
     pub fn revoke_lease_by_root(
         &self,

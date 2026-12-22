@@ -234,7 +234,7 @@ impl DaemonSession {
     }
 
     /// Goes on with the session the last build handed over. Its lease is kept whatever happens:
-    /// one that was revoked or has expired is refused, never replaced.
+    /// the daemon renews one that lapsed, and refuses one that was revoked, never replacing it.
     pub(crate) async fn resume(
         sock: PathBuf,
         routes: Option<Vec<String>>,
