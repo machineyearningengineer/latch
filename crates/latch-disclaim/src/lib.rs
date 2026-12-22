@@ -1,4 +1,5 @@
-//! Minimal, audited macOS TCC responsibility-disclaiming `exec` trampoline for `latch`.
+//! Minimal, audited macOS TCC responsibility-disclaiming `exec` trampoline for `latch`, and what
+//! it needs around an `exec` of itself ([`inherited_fd`], [`ignore_sigpipe`]).
 //!
 //! Why this exists as a separate micro-crate:
 //! - Both `crates/latch-kernel` and `crates/latch` enforce `unsafe_code = "forbid"`.
@@ -35,6 +36,63 @@ pub fn exec_disclaimed(program: &OsStr, args: &[OsString]) -> io::Error {
             Ok(status) => std::process::exit(status.code().unwrap_or(1)),
             Err(err) => err,
         }
+    }
+}
+
+/// Takes a descriptor that the image this process ran before left open for it.
+///
+/// Errs for one that is closed, or that closes on exec: Rust opens every descriptor so, and no
+/// other owner in this process can lose one here. The descriptor taken closes on exec too, so a
+/// second call errs.
+#[cfg(unix)]
+pub fn inherited_fd(fd: i32) -> io::Result<std::os::fd::OwnedFd> {
+    use std::ffi::c_int;
+    use std::os::fd::{FromRawFd, OwnedFd};
+
+    // The same on Linux and macOS.
+    const F_GETFD: c_int = 1;
+    const F_SETFD: c_int = 2;
+    const FD_CLOEXEC: c_int = 1;
+    unsafe extern "C" {
+        fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+    }
+
+    let not_inherited = || io::Error::new(io::ErrorKind::InvalidInput, "not inherited");
+    if fd <= 2 {
+        return Err(not_inherited());
+    }
+    // SAFETY: `fcntl` with these commands reads and sets flags, and fails on a closed descriptor.
+    // An open one without close-on-exec came through `exec`, so nothing here owns it yet.
+    unsafe {
+        let flags = fcntl(fd, F_GETFD);
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if flags & FD_CLOEXEC != 0 {
+            return Err(not_inherited());
+        }
+        if fcntl(fd, F_SETFD, flags | FD_CLOEXEC) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(OwnedFd::from_raw_fd(fd))
+    }
+}
+
+/// Ignores `SIGPIPE` again, as Rust does at start. `CommandExt::exec` restores its default before
+/// it runs, so a process whose `exec` failed would die at its next write to a closed pipe.
+#[cfg(unix)]
+pub fn ignore_sigpipe() {
+    use std::ffi::c_int;
+
+    // The same on Linux and macOS.
+    const SIGPIPE: c_int = 13;
+    const SIG_IGN: usize = 1;
+    unsafe extern "C" {
+        fn signal(signum: c_int, handler: usize) -> usize;
+    }
+    // SAFETY: `SIG_IGN` installs no handler.
+    unsafe {
+        signal(SIGPIPE, SIG_IGN);
     }
 }
 
@@ -143,5 +201,57 @@ mod macos {
             let _ = posix_spawnattr_destroy(&mut attr);
             io::Error::from_raw_os_error(rc)
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+
+    /// Without `ignore_sigpipe` the write would end this process.
+    #[test]
+    fn a_failed_exec_leaves_writes_to_a_closed_pipe_an_error() {
+        let _ = Command::new("/nonexistent/latch").exec();
+        super::ignore_sigpipe();
+        let (read, mut write) = std::io::pipe().unwrap_or_else(|_| unreachable!());
+        drop(read);
+        let broken = write.write_all(b"x").map_err(|e| e.kind());
+        assert_eq!(broken, Err(std::io::ErrorKind::BrokenPipe));
+    }
+
+    /// Runs itself as the child that takes the descriptor.
+    #[test]
+    fn only_an_inherited_descriptor_is_taken() -> std::io::Result<()> {
+        const FD: &str = "LATCH_TEST_INHERITED_FD";
+        if let Ok(fd) = std::env::var(FD) {
+            let fd = fd.parse().unwrap_or(-1);
+            let mut text = String::new();
+            let taken = super::inherited_fd(fd)?;
+            assert!(super::inherited_fd(fd).is_err(), "taken twice");
+            std::fs::File::from(taken).read_to_string(&mut text)?;
+            assert_eq!(text, "state");
+            return Ok(());
+        }
+        let (read, mut write) = std::io::pipe()?;
+        write.write_all(b"state")?;
+        drop(write);
+        // Owned here, and closed on exec.
+        assert!(super::inherited_fd(read.as_raw_fd()).is_err());
+        assert!(super::inherited_fd(-1).is_err());
+        assert!(super::inherited_fd(0).is_err());
+        // The shell duplicates its stdin, so the descriptor crosses its exec of the child.
+        let child = Command::new("/bin/sh")
+            .args(["-c", "exec \"$0\" --exact \"$1\" 9<&0"])
+            .arg(std::env::current_exe()?)
+            .arg("tests::only_an_inherited_descriptor_is_taken")
+            .env(FD, "9")
+            .stdin(read)
+            .output()?;
+        assert!(child.status.success(), "{child:?}");
+        assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+        Ok(())
     }
 }

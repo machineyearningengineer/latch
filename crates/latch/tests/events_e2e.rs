@@ -31,7 +31,8 @@ fn setup_in(env: Env, daemon: bool) -> Env {
         env.tmp.display()
     );
     std::fs::write(env.state.join(brand::CONFIG_FILE), config).unwrap();
-    assert!(env.run(&["up"]).status.success());
+    let up = env.run(&["up"]);
+    assert!(up.status.success(), "{up:?}");
     if !daemon {
         assert!(env.run(&["up", "--stop"]).status.success());
     }
@@ -264,6 +265,123 @@ fn streams_have_a_limit_of_their_own() {
     serve.close();
 }
 
+/// An environment whose binary can be replaced.
+fn on_its_own_binary() -> Env {
+    let mut env = Env::new();
+    let bin = env.tmp.join("latch");
+    std::fs::copy(env.bin, &bin).unwrap();
+    env.bin = Box::leak(bin.display().to_string().into_boxed_str());
+    env
+}
+
+fn install(env: &Env) {
+    std::fs::copy(env.bin, env.tmp.join("new")).unwrap();
+    std::fs::rename(env.tmp.join("new"), env.bin).unwrap();
+}
+
+/// An open stream never keeps `mcp serve` from switching to a new build. It ends, and the agent,
+/// opening it again from its last cursor, hears what it missed from the same upstream process.
+#[test]
+fn serve_switches_builds_under_an_open_stream() {
+    let env = setup_in(on_its_own_binary(), false);
+    let mut up = env.cmd();
+    up.args(["up"]).env("LATCH_AUTO_RESTART", "0");
+    assert!(up.status().unwrap().success());
+    let mut serve = Serve::spawn(&env, "");
+    initialize(&mut serve);
+    stream(&mut serve, json!(1), Value::Null);
+    note(&serve, &json!(1), "active");
+    happens(&env, "seen");
+    let seen = note(&serve, &json!(1), "event");
+    install(&env);
+    let ended = next(&serve);
+    assert_eq!(ended["id"], 1, "{ended}");
+    assert_eq!(ended["result"]["_meta"][ID], 1, "{ended}");
+    happens(&env, "missed");
+    stream(&mut serve, json!(1), seen["cursor"].clone());
+    // The new build says that its tools may have changed.
+    let relisted = next(&serve);
+    assert_eq!(
+        relisted["method"], "notifications/tools/list_changed",
+        "{relisted}"
+    );
+    note(&serve, &json!(1), "active");
+    let missed = note(&serve, &json!(1), "event");
+    assert_eq!(missed["data"]["word"], "missed");
+    assert_eq!(missed["data"]["pid"], seen["data"]["pid"]);
+    serve.close();
+}
+
+/// An agent that stops reading while its stream sends more than the pipe holds never hangs
+/// `mcp serve` on a switch: it is heard again, and answered once it reads.
+#[test]
+fn serve_outlasts_an_agent_that_stops_reading() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let env = setup_in(on_its_own_binary(), false);
+    let mut up = env.cmd();
+    up.args(["up"]).env("LATCH_AUTO_RESTART", "0");
+    assert!(up.status().unwrap().success());
+    let said = env.tmp.join("said");
+    let mut child = env
+        .sh(&format!("exec \"$BIN\" mcp serve 2>\"{}\"", said.display()))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut read = move || -> Value {
+        let line = lines.next().unwrap().unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    let ask = |id: u64, method: &str, params: Value| json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+    let hello = json!({"protocolVersion": "2025-11-25", "capabilities": {},
+        "clientInfo": {"name": "a", "version": "1"}});
+    writeln!(stdin, "{}", ask(0, "initialize", hello)).unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        ask(1, "events/stream", json!({"name": NAME, "cursor": null}))
+    )
+    .unwrap();
+    // The two come in either order.
+    let (mut ready, mut active) = (false, false);
+    while !(ready && active) {
+        let msg = read();
+        ready |= msg["id"] == 0;
+        active |= msg["method"] == "notifications/events/active";
+    }
+
+    let word = "x".repeat(8 << 10);
+    for _ in 0..64 {
+        happens(&env, &word);
+    }
+    install(&env);
+    let start = Instant::now();
+    while !std::fs::read_to_string(&said)
+        .unwrap()
+        .contains("the client is not reading its messages")
+    {
+        assert!(start.elapsed() < Duration::from_secs(60), "never gave up");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    writeln!(stdin, "{}", ask(2, "ping", json!({}))).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut answered = std::collections::BTreeSet::new();
+        while answered.len() < 2 {
+            answered.extend(read()["id"].as_u64());
+        }
+        tx.send(answered).unwrap();
+    });
+    let answered = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(answered.into_iter().collect::<Vec<_>>(), [1, 2]);
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
 /// Open streams never keep the daemon from switching to a new build. One opened while the updater
 /// holds requests back waits its turn, and the session's calls all get their answers.
 #[test]
@@ -271,11 +389,7 @@ fn the_daemon_switches_builds_under_open_streams() {
     use std::io::{BufRead, BufReader};
     use std::os::unix::{fs::MetadataExt, net::UnixStream};
 
-    let mut env = Env::new();
-    let bin = env.tmp.join("latch");
-    std::fs::copy(env.bin, &bin).unwrap();
-    env.bin = Box::leak(bin.display().to_string().into_boxed_str());
-    let env = setup_in(env, true);
+    let env = setup_in(on_its_own_binary(), true);
     let socket = env.state.join("data.sock");
     let bound = || socket.metadata().ok().map(|m| (m.ino(), m.ctime_nsec()));
     let old = bound();
@@ -285,8 +399,7 @@ fn the_daemon_switches_builds_under_open_streams() {
     note(&serve, &json!(1), "active");
     // Longer than the updater takes to look for a new build and hold requests back once.
     act(&mut serve, json!(2), json!({"sleep": 18}));
-    std::fs::copy(&bin, env.tmp.join("new")).unwrap();
-    std::fs::rename(env.tmp.join("new"), &bin).unwrap();
+    install(&env);
     let start = Instant::now();
     loop {
         assert!(start.elapsed() < Duration::from_secs(17), "never held back");

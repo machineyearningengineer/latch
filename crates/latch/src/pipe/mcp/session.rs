@@ -29,7 +29,7 @@ const ISSUER_CONTEXT: &str = "latch mcp session issuer v1";
 /// What a session signs to prove it holds its key on a connection.
 const PROOF_CONTEXT: &[u8] = b"latch-mcp-session-v1\0";
 
-/// A session's key. Generated in the process that serves the agent; never sent anywhere.
+/// A session's key. Generated in the process that serves the agent; never sent to another.
 pub struct SessionKey(SigningKey);
 
 impl SessionKey {
@@ -38,6 +38,18 @@ impl SessionKey {
         let mut seed = [0u8; 32];
         getrandom::fill(&mut seed).map_err(|e| McpError::Config(format!("session key: {e}")))?;
         Ok(Self(SigningKey::from_bytes(&seed)))
+    }
+
+    /// The key for the next build that this process runs, never for another process.
+    pub(crate) fn to_base64(&self) -> zeroize::Zeroizing<String> {
+        zeroize::Zeroizing::new(URL_SAFE_NO_PAD.encode(self.0.as_bytes()))
+    }
+
+    pub(crate) fn from_base64(raw: &str) -> Option<Self> {
+        let seed = zeroize::Zeroizing::new(URL_SAFE_NO_PAD.decode(raw).ok()?);
+        Some(Self(SigningKey::from_bytes(
+            seed.as_slice().try_into().ok()?,
+        )))
     }
 
     /// The public half, which the session's lease is delegated to.
