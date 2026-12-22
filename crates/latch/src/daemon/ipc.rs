@@ -423,7 +423,7 @@ fn daemon_process_lives(sock: &Path) -> bool {
 pub(super) struct Returning {
     since: Instant,
     told: bool,
-    /// When its socket was first found removed.
+    /// When its socket or its process was first found gone.
     gone: Option<Instant>,
 }
 
@@ -443,13 +443,13 @@ impl Returning {
 
     /// Whether a daemon that did not answer is there, between two builds. A crashed one leaves
     /// its socket too, but its process is gone.
-    fn may_be_back(&self, sock: &Path) -> bool {
+    pub(super) fn may_be_back(&self, sock: &Path) -> bool {
         self.told || self.gone.is_some() || (sock.exists() && daemon_process_lives(sock))
     }
 
     /// Pauses before another try. False once the daemon should have been back.
     pub(super) async fn wait(&mut self, sock: &Path) -> bool {
-        if sock.exists() {
+        if sock.exists() && daemon_process_lives(sock) {
             self.gone = None;
         } else {
             self.gone.get_or_insert_with(Instant::now);
@@ -632,5 +632,15 @@ mod tests {
         });
         let reply = send_data(&sock, &DataRequest::Ping).await.unwrap();
         assert!(matches!(reply, DataResponse::Routes { .. }), "{reply:?}");
+
+        // Told that it restarts, clients wait long, but not for one that died on the way.
+        let mut returning = Returning::new();
+        returning.told();
+        returning.since -= RESTART_GAP * 2;
+        assert!(returning.wait(&sock).await);
+        std::fs::write(dir.path().join(super::super::DAEMON_LOCK), "").unwrap();
+        let start = Instant::now();
+        while returning.wait(&sock).await {}
+        assert!(start.elapsed() < RESTART_GAP * 2);
     }
 }

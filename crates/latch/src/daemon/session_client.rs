@@ -150,8 +150,15 @@ impl DaemonSession {
             restarting: Mutex::default(),
             next_id: AtomicU64::new(1),
         };
-        session.live().await?;
-        Ok(session)
+        let mut returning = Returning::new();
+        loop {
+            match session.live().await {
+                Err(IpcError::DaemonUnavailable | IpcError::Io(_))
+                    if (session.was_told() || returning.may_be_back(&session.sock))
+                        && session.away(&mut returning).await => {}
+                opened => return opened.map(|_| session),
+            }
+        }
     }
 
     /// The lease this session holds, unless the daemon predates sessions.
@@ -243,6 +250,7 @@ impl DaemonSession {
             // The daemon did not run it, so the next one can.
             if answered.as_ref().is_ok_and(is_restarting) {
                 self.leave(&conn).await;
+                returning.told();
                 if self.away(&mut returning).await {
                     continue;
                 }
@@ -267,16 +275,22 @@ impl DaemonSession {
     /// Makes the next request reconnect. Requests still waiting on `conn` keep it.
     async fn leave(&self, conn: &Arc<Conn>) {
         let mut slot = self.conn.lock().await;
-        if slot.as_ref().is_some_and(|open| Arc::ptr_eq(open, conn)) {
+        // Another request may have reconnected already.
+        if slot.as_ref().is_none_or(|open| Arc::ptr_eq(open, conn)) {
             *slot = None;
+            *lock(&self.restarting) = Some(std::time::Instant::now());
         }
-        *lock(&self.restarting) = Some(std::time::Instant::now());
+    }
+
+    /// Whether the daemon said, lately, that it is restarting.
+    fn was_told(&self) -> bool {
+        lock(&self.restarting).is_some_and(|told| told.elapsed() < RESTART_WAIT)
     }
 
     /// Pauses before looking for the daemon again. One that told any of the session's requests
     /// that it is restarting is given longer. False once it should have been back.
     async fn away(&self, returning: &mut Returning) -> bool {
-        if lock(&self.restarting).is_some_and(|told| told.elapsed() < RESTART_WAIT) {
+        if self.was_told() {
             returning.told();
         }
         returning.wait(&self.sock).await
@@ -332,7 +346,10 @@ impl DaemonSession {
             DataResponse::Error { code, .. } if code == "bad_request" && held.is_none() => {
                 return Ok(None);
             }
-            reply if is_restarting(&reply) => return Err(IpcError::DaemonUnavailable),
+            reply if is_restarting(&reply) => {
+                *lock(&self.restarting) = Some(std::time::Instant::now());
+                return Err(IpcError::DaemonUnavailable);
+            }
             DataResponse::Error { message, .. } => return Err(refused(&message)),
             _ => return Err(refused("unexpected daemon response")),
         };
@@ -633,5 +650,33 @@ mod tests {
         assert!(matches!(reply, DataResponse::Error { code, .. } if code == "ran"));
         let (first, second) = daemon.await.unwrap();
         assert!(first.contains("ping") && second.contains("ping"));
+    }
+
+    /// A new session refused by a restarting daemon opens on the next one, however long the
+    /// first takes to stop.
+    #[tokio::test]
+    async fn a_session_opens_on_the_daemon_that_comes_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("data.sock");
+        let pid = std::process::id().to_string();
+        std::fs::write(dir.path().join(crate::daemon::DAEMON_LOCK), pid).unwrap();
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let at = sock.clone();
+        let daemon = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            drop(listener);
+            let mut stream = BufReader::new(stream);
+            stream.read_line(&mut String::new()).await.unwrap();
+            let refusal = super::super::ipc::restarting();
+            write_line(&mut stream.into_inner().into_split().1, &refusal)
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+            std::fs::remove_file(&at).unwrap();
+            answer_one(&at, super::super::ipc::restarting()).await
+        });
+        let session = DaemonSession::open(sock, None).await.unwrap();
+        assert!(!session.was_told());
+        daemon.abort();
     }
 }
