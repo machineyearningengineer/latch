@@ -1,3 +1,4 @@
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::SigningKey;
 use latch_kernel::browser::{BrowserVerdict, Class, DenyReason, GateKind, LoginKind};
 use latch_seam::meaning::{Clock, Held, check_approval, check_decision};
@@ -52,12 +53,40 @@ fn seam_class(class: Class) -> ConsequenceClass {
     serde_json::from_value(Value::from(class_name(class))).unwrap()
 }
 
+/// The signed payload, decoded. Read it only after `latch-seam` opened the
+/// envelope.
+fn payload(env: &Value) -> Value {
+    let bytes = URL_SAFE_NO_PAD.decode(env["payload"].as_str().unwrap());
+    serde_json::from_slice(&bytes.unwrap()).unwrap()
+}
+
+/// The seam/v1 spelling of what `decide` returned.
+fn verdict_json(decided: &Decided) -> Value {
+    let gate = |kind: &str| {
+        let gate = decided.gate.as_ref().unwrap();
+        assert_eq!(gate.kind, kind);
+        serde_json::json!({"type": "gate", "request_id": gate.request_id, "kind": kind})
+    };
+    match decided.verdict {
+        BrowserVerdict::Allow => serde_json::json!({"type": "allow"}),
+        BrowserVerdict::Deny(DenyReason::Policy) => {
+            serde_json::json!({"type": "deny", "reason": "policy"})
+        }
+        BrowserVerdict::Deny(DenyReason::CapExceeded) => {
+            serde_json::json!({"type": "deny", "reason": "cap_exceeded"})
+        }
+        BrowserVerdict::Gate(GateKind::Ask) => gate("ask"),
+        BrowserVerdict::Gate(GateKind::HumanStep) => gate("human_step"),
+    }
+}
+
 fn envelope(value: &Value) -> Envelope {
     serde_json::from_value(value.clone()).unwrap()
 }
 
 /// `browser_policy::decide`, with every signed decision opened by
-/// `latch-seam` (signature, schema) and checked against the operation.
+/// `latch-seam` (signature, schema) and checked against the operation, and
+/// its signed verdict compared with the one returned.
 fn decide(
     store: &Store,
     key: &SigningKey,
@@ -80,11 +109,23 @@ fn decide(
         consumed: &[],
     };
     check_decision(&decision, &held(op, None, None), &clock).unwrap();
+    let signed = payload(&decided.envelope);
+    assert_eq!(signed["verdict"], verdict_json(&decided));
+    assert_eq!(signed["issued_at_ms"], now);
+    assert_eq!(signed["expires_at_ms"], now + DECISION_TTL_MS);
+    if let Some(gate) = &decided.gate {
+        assert_eq!(signed["decision_id"], gate.decision_id);
+        assert_eq!(
+            store.browser_gate(&gate.request_id).unwrap().as_ref(),
+            Some(gate)
+        );
+    }
     Ok(decided)
 }
 
 /// `browser_policy::answer`, with every signed approval opened by
-/// `latch-seam` (signature, schema).
+/// `latch-seam` (signature, schema) and compared, field for field, with the
+/// gate as stored.
 fn answer(
     store: &Store,
     key: &SigningKey,
@@ -94,8 +135,27 @@ fn answer(
     now: i64,
 ) -> Result<Value, BrowserPolicyError> {
     let env = super::answer(store, key, request_id, approved, remember, now)?;
-    let approval = open_approval(key, &env);
-    assert_eq!(approval.request_id.as_str(), request_id);
+    open_approval(key, &env);
+    let gate = store.browser_gate(request_id).unwrap().unwrap();
+    let outcome = if approved { "approved" } else { "denied" };
+    assert_eq!(gate.outcome.as_deref(), Some(outcome));
+    let mut expected = serde_json::json!({
+        "type": "approval",
+        "approval_id": gate.approval_id,
+        "request_id": gate.request_id,
+        "decision_id": gate.decision_id,
+        "operation_id": gate.operation_id,
+        "origin": gate.origin,
+        "epoch": gate.epoch,
+        "ticket": gate.ticket,
+        "outcome": outcome,
+        "issued_at_ms": now,
+        "expires_at_ms": (now + APPROVAL_TTL_MS).min(gate.expires_at_ms),
+    });
+    if let Some(evidence) = &gate.evidence {
+        expected["evidence"] = serde_json::from_str(evidence).unwrap();
+    }
+    assert_eq!(payload(&env), expected);
     Ok(env)
 }
 
@@ -528,6 +588,21 @@ fn revoking_a_lease_closes_only_its_gates() {
     assert!(store.list_browser_grants(NOW + 2).unwrap().is_empty());
     answer(&store, &key, &other.request_id, true, true, NOW + 2).unwrap();
     assert_eq!(store.list_browser_grants(NOW + 2).unwrap().len(), 1);
+}
+
+#[test]
+fn revoking_a_lease_leaves_an_expired_gate_alone() {
+    let (store, key) = setup();
+    let gate = decide_now(&store, &key, &op(Class::Navigate), NOW)
+        .gate
+        .unwrap();
+    // It expires at exactly the moment of the revoke.
+    let closed = store.close_browser_gates_for_lease("lease-1", gate.expires_at_ms);
+    assert_eq!(closed.unwrap(), 0);
+    let after = store.browser_gate(&gate.request_id).unwrap().unwrap();
+    assert_eq!(after.outcome, None);
+    let closed = store.close_browser_gates_for_lease("lease-1", gate.expires_at_ms - 1);
+    assert_eq!(closed.unwrap(), 1);
 }
 
 #[test]

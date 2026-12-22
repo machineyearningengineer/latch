@@ -473,7 +473,12 @@ impl Store {
     }
 
     /// Ends every pending gate of a revoked session lease. A later answer to
-    /// any of them signs nothing and leaves no grant.
+    /// any of them signs nothing and leaves no grant. A gate already expired
+    /// by then is left as it is.
+    ///
+    /// It closes only the gates recorded so far. A decision that checked the
+    /// lease before the revoke can still record one after this runs, so the
+    /// caller must serialize the two: see `browser_policy::decide`.
     pub fn close_browser_gates_for_lease(
         &self,
         lease_id: &str,

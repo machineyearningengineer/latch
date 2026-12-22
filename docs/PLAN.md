@@ -279,6 +279,9 @@ Implements SEAM.md C3.
   `latch-seam` stays a test-only dependency, so every decision and
   approval the tests produce is opened and checked with it. D1 carries the
   messages and closes a revoked lease's gates; N lists and revokes grants.
+  D1 must hold one lock across the lease check and `decide`, and across the
+  revoke and `close_browser_gates_for_lease`; otherwise a gate recorded just
+  after the revoke stays answerable until it expires.
 
 ### L5. One approval inbox (lane N)
 
