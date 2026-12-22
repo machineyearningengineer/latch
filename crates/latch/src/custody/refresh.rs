@@ -77,6 +77,23 @@ impl RefreshCoordinator {
         allow_loopback: bool,
         force: bool,
     ) -> Result<SecretBytes, CustodyError> {
+        let (token, _) = self
+            .bearer_and_source(db_path, master_key, account_id, route_key, allow_loopback, force)
+            .await?;
+        Ok(token)
+    }
+
+    /// As [`Self::get_or_refresh_bearer`], with the stored secret, sealed, the token came from:
+    /// what tells this credential from one stored after it.
+    pub async fn bearer_and_source(
+        &self,
+        db_path: &Path,
+        master_key: &MasterKey,
+        account_id: [u8; 16],
+        route_key: &str,
+        allow_loopback: bool,
+        force: bool,
+    ) -> Result<(SecretBytes, Vec<u8>), CustodyError> {
         // Fast path without taking refresh lock if token is still fresh and not forced.
         let observed_gen = {
             let store = Store::open(db_path)?;
@@ -87,7 +104,8 @@ impl RefreshCoordinator {
             };
             let tokens = decode_tokens(master_key, account_id, &row.ciphertext)?;
             if !force && !is_expiring(&tokens, now_unix_ms()) {
-                return Ok(SecretBytes::from_vec(tokens.access_token.into_bytes()));
+                let token = SecretBytes::from_vec(tokens.access_token.into_bytes());
+                return Ok((token, row.ciphertext));
             }
             row.generation
         };
@@ -116,7 +134,7 @@ impl RefreshCoordinator {
         account_id: [u8; 16],
         route_key: String,
         (allow_loopback, force, observed_gen): (bool, bool, i64),
-    ) -> Result<SecretBytes, CustodyError> {
+    ) -> Result<(SecretBytes, Vec<u8>), CustodyError> {
         let (db_path, master_key, route_key) = (db_path.as_path(), &master_key, route_key.as_str());
         // 1. In-process single-flight mutex per account_id.
         let mutex = self.account_mutex(account_id);
@@ -135,13 +153,10 @@ impl RefreshCoordinator {
                 });
             };
             let tokens = decode_tokens(master_key, account_id, &row.ciphertext)?;
-            if row.generation > observed_gen && !is_expiring(&tokens, now_unix_ms()) {
+            if (row.generation > observed_gen || !force) && !is_expiring(&tokens, now_unix_ms()) {
                 drop(lock_file);
-                return Ok(SecretBytes::from_vec(tokens.access_token.into_bytes()));
-            }
-            if !force && !is_expiring(&tokens, now_unix_ms()) {
-                drop(lock_file);
-                return Ok(SecretBytes::from_vec(tokens.access_token.into_bytes()));
+                let token = SecretBytes::from_vec(tokens.access_token.into_bytes());
+                return Ok((token, row.ciphertext));
             }
             (row.generation, tokens)
         };
@@ -153,18 +168,11 @@ impl RefreshCoordinator {
             });
         };
 
-        // Once sent, the provider may rotate the refresh token, so a process stopping from here
-        // on waits for the new one to be stored. A process already stopping sends none.
-        let Some(_sent) = ADMISSION.admit() else {
-            drop(lock_file);
-            return Err(CustodyError::OAuth(
-                "latch is stopping; the token was not refreshed".to_owned(),
-            ));
-        };
         // Execute single upstream refresh request.
         // If refresh token itself is rejected (400/401 invalid_grant), surface AuthRequired cleanly.
-        let refreshed = match execute_refresh(&current_tokens, refresh_token, allow_loopback).await
-        {
+        // `_sent` holds a stopping process until the new token is stored.
+        let (refreshed, _sent) =
+            match execute_refresh(&current_tokens, refresh_token, allow_loopback).await {
             Ok(t) => t,
             Err(CustodyError::OAuth(msg))
                 if msg.contains("HTTP 400") || msg.contains("HTTP 401") =>
@@ -192,7 +200,7 @@ impl RefreshCoordinator {
         drop(lock_file);
 
         match cas {
-            CasOutcome::Updated { .. } => Ok(SecretBytes::from_vec(access_bytes)),
+            CasOutcome::Updated { .. } => Ok((SecretBytes::from_vec(access_bytes), sealed)),
             CasOutcome::Conflict => {
                 // Another writer somehow beat CAS; re-read winning generation.
                 let latest =
@@ -202,7 +210,8 @@ impl RefreshCoordinator {
                             route_key: route_key.to_owned(),
                         })?;
                 let winning = decode_tokens(master_key, account_id, &latest.ciphertext)?;
-                Ok(SecretBytes::from_vec(winning.access_token.into_bytes()))
+                let token = SecretBytes::from_vec(winning.access_token.into_bytes());
+                Ok((token, latest.ciphertext))
             }
         }
     }
@@ -286,6 +295,12 @@ pub async fn drain_refreshes(wait: Duration) -> bool {
     ADMISSION.drain(false, wait).await
 }
 
+/// Lets refreshes be sent again, as when a daemon that meant to hand over to a new build keeps
+/// serving instead.
+pub fn reopen_refreshes() {
+    ADMISSION.lock().0 = false;
+}
+
 /// For a process that is exiting: sends no further refresh, then waits, up to `wait`, for
 /// every one already sent, so none is dropped after the provider rotated the refresh token and
 /// before latch stored the new one. True if none is left.
@@ -314,10 +329,16 @@ async fn execute_refresh(
     current: &OAuthTokenSet,
     refresh_token: &str,
     allow_loopback: bool,
-) -> Result<OAuthTokenSet, CustodyError> {
+) -> Result<(OAuthTokenSet, Sent), CustodyError> {
     let url = Url::parse(&current.token_endpoint)
         .map_err(|e| CustodyError::OAuth(format!("invalid token_endpoint: {e}")))?;
     validate_outbound_url(&url, allow_loopback).await?;
+    // Admitted only now, the address checked, just before the request goes: from here the
+    // provider may rotate the refresh token, so a stopping process waits for this one, which
+    // its timeout bounds, until the new token is stored. A process already stopping sends none.
+    let sent = ADMISSION.admit().ok_or_else(|| {
+        CustodyError::OAuth("latch is stopping; the token was not refreshed".to_owned())
+    })?;
 
     let client = build_safe_client(REFRESH_TIMEOUT)?;
     let mut form = vec![
@@ -358,7 +379,7 @@ async fn execute_refresh(
         .expires_in
         .map(|secs| now_ms.saturating_add(i64::try_from(secs).unwrap_or(3600) * 1000));
 
-    Ok(OAuthTokenSet {
+    let tokens = OAuthTokenSet {
         access_token: parsed.access_token,
         refresh_token: parsed
             .refresh_token
@@ -373,7 +394,8 @@ async fn execute_refresh(
         token_endpoint: current.token_endpoint.clone(),
         token_endpoint_auth_method: current.token_endpoint_auth_method.clone(),
         issuer: current.issuer.clone(),
-    })
+    };
+    Ok((tokens, sent))
 }
 
 #[cfg(test)]

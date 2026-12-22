@@ -45,6 +45,8 @@ pub async fn run_daemon(paths: StatePaths) -> Result<(), String> {
 }
 
 async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String> {
+    // A handover that failed left refreshes closed; this serving opens them again.
+    crate::custody::refresh::reopen_refreshes();
     let master_key = load_or_create_master_key(&paths.root, paths.master_key_override.as_deref())
         .map_err(|e| e.to_string())?;
     {
