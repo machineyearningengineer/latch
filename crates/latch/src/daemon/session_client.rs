@@ -28,11 +28,12 @@ use super::session::{
     HEARTBEAT, SessionCancel, SessionEvent, SessionProgress, SessionProof, SessionReply,
     SessionReturning, Working,
 };
+use super::session_writer::Writer;
 use crate::config::StatePaths;
 use crate::pipe::mcp::events::{EventNote, Refused};
 use crate::pipe::mcp::progress::{self, Reporter, WaitingGate};
 use crate::pipe::mcp::session::{SessionKey, encode_presenter};
-use crate::pipe::mcp::stdio::io::{Unsent, start_write};
+use crate::pipe::mcp::stdio::io::Started;
 
 /// How long a request waits hearing nothing from the daemon, not even that it is still
 /// working, before its reply counts as lost.
@@ -52,23 +53,18 @@ enum Incoming {
 type Heard = Arc<Mutex<std::time::Instant>>;
 
 /// Requests waiting for their reply; `None` once the connection has ended.
-type Pending = Arc<Mutex<Option<HashMap<u64, Waiter>>>>;
+pub(super) type Pending = Arc<Mutex<Option<HashMap<u64, Waiter>>>>;
 
 /// A request waiting for its reply, and where its progress goes if its agent asked for it.
-struct Waiter {
+pub(super) struct Waiter {
     reply: oneshot::Sender<DataResponse>,
     progress: Option<Arc<Reporter>>,
     /// Where a stream's events go.
     events: Option<mpsc::Sender<EventNote>>,
 }
 
-/// A line for the connection's writer, and who waits to learn it was written.
-type Frame = (Vec<u8>, Option<oneshot::Sender<std::io::Result<()>>>);
-
 struct Conn {
-    /// Lines go out whole, in the order queued, from a task that owns the socket: a request
-    /// dropped while its line is written never leaves half a line for the next.
-    writer: mpsc::UnboundedSender<Frame>,
+    writer: Writer,
     pending: Pending,
     heard: Heard,
     /// The daemon sends heartbeats; one that does not gets the fixed `IPC_TIMEOUT` per request.
@@ -87,6 +83,8 @@ struct Conn {
 struct CancelOnDrop {
     conn: Arc<Conn>,
     id: u64,
+    /// Whether the daemon got any of the request.
+    started: Started,
     armed: bool,
 }
 
@@ -97,7 +95,8 @@ impl Drop for CancelOnDrop {
         }
         // Queued behind the request itself, so the daemon never reads a cancel first.
         if let Ok(line) = frame(&SessionCancel { cancel: self.id }) {
-            let _ = self.conn.writer.send((line, None));
+            let request = self.started.clone();
+            self.conn.writer.control(line, Some(request));
         }
     }
 }
@@ -227,7 +226,7 @@ impl DaemonSession {
         let conn = self.conn.lock().await.clone();
         if let Some(conn) = conn.filter(|conn| !conn.closed()) {
             let line = frame(&SessionReturning { returning: true }).map_err(|e| e.to_string())?;
-            let _ = conn.writer.send((line, None));
+            conn.writer.control(line, None);
             self.flush(wait).await;
         }
         let key = self.key.to_base64();
@@ -335,20 +334,19 @@ impl DaemonSession {
                 progress: asks,
             };
             let line = frame(&call).map_err(IpcError::Io)?;
+            let Ok(room) = conn.writer.room(line.len()).await else {
+                replaced += 1;
+                continue;
+            };
             // Dropped before its reply, as when the agent cancels the call, the request is
             // stopped in the daemon too, even if it is dropped while its line is written.
             let mut cancel = CancelOnDrop {
                 conn: Arc::clone(&conn),
                 id,
+                started: Started::default(),
                 armed: true,
             };
-            let (written, done) = oneshot::channel();
-            if conn.writer.send((line, Some(written))).is_err() {
-                cancel.armed = false;
-                replaced += 1;
-                continue;
-            }
-            match done.await {
+            match conn.writer.send(line, room, cancel.started.clone()).await {
                 Ok(Ok(())) => {}
                 // Some of the request may have reached the daemon.
                 Ok(Err(e)) => {
@@ -399,10 +397,7 @@ impl DaemonSession {
         let Some(conn) = self.conn.lock().await.clone() else {
             return;
         };
-        let (written, done) = oneshot::channel();
-        if conn.writer.send((Vec::new(), Some(written))).is_ok() {
-            let _ = tokio::time::timeout(wait, done).await;
-        }
+        let _ = tokio::time::timeout(wait, conn.writer.flush()).await;
     }
 
     /// Makes the next request reconnect. Requests still waiting on `conn` keep it.
@@ -532,7 +527,7 @@ impl DaemonSession {
             Arc::clone(&heard),
             db,
         ));
-        let writer = spawn_writer(write, Arc::clone(&pending));
+        let writer = Writer::spawn(write, Arc::clone(&pending));
         Ok(Some(Conn {
             writer,
             pending,
@@ -604,72 +599,13 @@ async fn read_replies(
     lock(&pending).take();
 }
 
-/// Writes the connection's lines in order. Once one fails, the connection is over: every
-/// request still waiting learns its reply is lost, and no later line is written.
-fn spawn_writer(mut write: OwnedWriteHalf, pending: Pending) -> mpsc::UnboundedSender<Frame> {
-    let (writer, mut frames) = mpsc::unbounded_channel::<Frame>();
-    tokio::spawn(async move {
-        while let Some((line, mut written)) = frames.recv().await {
-            // The connection has ended: this line and every later one are never written.
-            if lock(&pending).is_none() {
-                break;
-            }
-            // An empty frame is a flush: every line before it is out.
-            if line.is_empty() {
-                if let Some(written) = written {
-                    let _ = written.send(Ok(()));
-                }
-                continue;
-            }
-            let always = || Ok::<(), std::convert::Infallible>(());
-            let first = match written.as_mut() {
-                // Its request was dropped before a byte of it went out: it is never sent.
-                Some(caller) => {
-                    match start_write(&mut write, &line, caller.closed(), always, None).await {
-                        Ok(first) => first,
-                        Err(Unsent::Left) => continue,
-                        Err(Unsent::Refused(never)) => match never {},
-                    }
-                }
-                None => {
-                    match start_write(&mut write, &line, std::future::pending(), always, None).await
-                    {
-                        Ok(first) => first,
-                        Err(Unsent::Left) => continue,
-                        Err(Unsent::Refused(never)) => match never {},
-                    }
-                }
-            };
-            // A byte is in: the rest of the line follows, whoever still waits for it.
-            let res = async {
-                let n = first?;
-                if n == 0 {
-                    return Err(std::io::ErrorKind::WriteZero.into());
-                }
-                write.write_all(&line[n..]).await?;
-                write.flush().await
-            }
-            .await;
-            let failed = res.is_err();
-            if let Some(written) = written {
-                let _ = written.send(res);
-            }
-            if failed {
-                lock(&pending).take();
-                break;
-            }
-        }
-    });
-    writer
-}
-
 fn frame<T: Serialize>(msg: &T) -> std::io::Result<Vec<u8>> {
     let mut line = serde_json::to_vec(msg).map_err(std::io::Error::other)?;
     line.push(b'\n');
     Ok(line)
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(super) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
