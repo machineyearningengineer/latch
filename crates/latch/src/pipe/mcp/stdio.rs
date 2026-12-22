@@ -20,10 +20,14 @@ use crate::pipe::mcp::protocol::{
 };
 use crate::process::disclaimed_command;
 
+mod aside;
 mod cache;
+mod events;
 pub(crate) mod io;
 #[cfg(test)]
 mod tests;
+use aside::{Aside, Owned, Proc};
+pub(crate) use aside::{Asked, Heard, SUBSCRIPTION_KEY};
 use cache::{launch_fingerprint, read_tool_cache, write_tool_cache};
 
 const STDERR_RING_CAPACITY: usize = 200;
@@ -35,7 +39,9 @@ struct StdioProcess {
     stdout: BufReader<ChildStdout>,
     /// What was read of a line whose reader was dropped before its newline.
     partial: Vec<u8>,
-    next_id: AtomicU64,
+    next_id: Arc<AtomicU64>,
+    /// Requests answered beside its calls, all ended once the process is let go.
+    aside: Owned,
     protocol_version: String,
     /// Set once it has been sent a `tools/call`; until then it holds no caller's state.
     called: bool,
@@ -92,13 +98,16 @@ impl StdioProcess {
             });
         }
 
+        let stdin = io::Stdin::spawn(stdin);
+        let next_id = Arc::new(AtomicU64::new(1));
         let mut proc = Self {
             last_used: std::time::Instant::now(),
             child,
-            stdin: io::Stdin::spawn(stdin),
+            aside: Owned(Aside::new(stdin.clone(), Arc::clone(&next_id))),
+            stdin,
             stdout: BufReader::new(stdout),
             partial: Vec::new(),
-            next_id: AtomicU64::new(1),
+            next_id,
             called: false,
             silence: cfg.silence(),
             protocol_version: DEFAULT_INIT_PROTOCOL_VERSION.to_owned(),
@@ -293,18 +302,7 @@ impl StdioProcess {
                 continue;
             }
 
-            // Fail-closed on upstream server-initiated requests (`sampling/createMessage`, `roots/list`).
-            if let (Some(srv_id), Some(srv_method)) =
-                (msg.get("id"), msg.get("method").and_then(Value::as_str))
-                && msg.get("result").is_none()
-                && msg.get("error").is_none()
-            {
-                let deny = fail_closed_server_request_reply(srv_id, srv_method);
-                if let Ok(mut deny_line) = serde_json::to_vec(&deny) {
-                    deny_line.push(b'\n');
-                    // Queued, not awaited: stdout is read on while it waits behind the request.
-                    self.stdin.queue(deny_line);
-                }
+            if self.not_for_calls(&msg) {
                 continue;
             }
 
@@ -319,6 +317,47 @@ impl StdioProcess {
                         Ok(msg.get("result").cloned().unwrap_or(Value::Null))
                     }
                 };
+            }
+        }
+    }
+}
+
+impl StdioProcess {
+    /// Deals with a message no call waits for: one for a request beside the calls, or one the
+    /// server asks of latch, which is refused.
+    fn not_for_calls(&self, msg: &Value) -> bool {
+        if self.aside.0.take(msg) {
+            return true;
+        }
+        // Fail-closed on upstream server-initiated requests (`sampling/createMessage`, `roots/list`).
+        if let (Some(srv_id), Some(srv_method)) =
+            (msg.get("id"), msg.get("method").and_then(Value::as_str))
+            && msg.get("result").is_none()
+            && msg.get("error").is_none()
+        {
+            let deny = fail_closed_server_request_reply(srv_id, srv_method);
+            if let Ok(mut deny_line) = serde_json::to_vec(&deny) {
+                deny_line.push(b'\n');
+                // Queued, not awaited: stdout is read on while it waits behind the request.
+                self.stdin.queue(deny_line);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Reads while no call runs, until the server closes stdout or can no longer be read.
+    async fn listen(&mut self) {
+        while let Ok(io::Line::Whole(line)) = io::read_line(
+            &mut self.stdout,
+            &mut self.partial,
+            super::MAX_UPSTREAM_MESSAGE,
+        )
+        .await
+        {
+            // The rest is noise, or answers a call that was cancelled.
+            if let Ok(msg) = serde_json::from_slice::<Value>(&line) {
+                self.not_for_calls(&msg);
             }
         }
     }
@@ -354,18 +393,23 @@ impl Drop for Abandoned {
 
 struct Slot {
     config: RouteConfig,
-    process: Arc<Mutex<Option<StdioProcess>>>,
+    process: Arc<Proc>,
 }
 
 impl Slot {
     fn matches(&self, cfg: &RouteConfig) -> bool {
-        self.config.kind == cfg.kind
-            && self.config.command == cfg.command
-            && self.config.cwd == cfg.cwd
-            && self.config.args == cfg.args
-            && self.config.lifecycle == cfg.lifecycle
-            && self.config.silence_secs == cfg.silence_secs
+        same_launch(&self.config, cfg)
     }
+}
+
+/// Whether two settings of a route run the same server the same way.
+pub(super) fn same_launch(a: &RouteConfig, b: &RouteConfig) -> bool {
+    a.kind == b.kind
+        && a.command == b.command
+        && a.cwd == b.cwd
+        && a.args == b.args
+        && a.lifecycle == b.lifecycle
+        && a.silence_secs == b.silence_secs
 }
 
 /// A pooled process: its route, and the agent session it serves (`None`: shared by callers
@@ -403,7 +447,7 @@ impl StdioMcpPool {
         route_key: &str,
         session: Option<[u8; 16]>,
         cfg: &RouteConfig,
-    ) -> Arc<Mutex<Option<StdioProcess>>> {
+    ) -> Arc<Proc> {
         let key = (route_key.to_owned(), session);
         let mut map = self.processes.lock().await;
         if let Some(slot) = map.get(&key)
@@ -411,7 +455,7 @@ impl StdioMcpPool {
         {
             return slot.process.clone();
         }
-        let process = Arc::new(Mutex::new(None));
+        let process = Arc::new(Proc::default());
         map.insert(
             key,
             Slot {
@@ -442,9 +486,12 @@ impl StdioMcpPool {
             }
             slot.process.clone()
         };
-        let mut guard = shared.try_lock().ok()?;
-        if guard.as_mut().is_some_and(|p| !p.called && p.is_alive()) {
-            guard.take()
+        let mut guard = shared.try_lock()?;
+        if guard
+            .as_mut()
+            .is_some_and(|p| !p.called && p.aside.0.idle() && p.is_alive())
+        {
+            shared.take_away(&mut guard)
         } else {
             None
         }
@@ -475,9 +522,9 @@ impl StdioMcpPool {
                     None => true,
                 };
                 if need_spawn {
-                    *guard = Some(
-                        StdioProcess::spawn_and_init(route_key, cfg, Arc::clone(&ring)).await?,
-                    );
+                    let fresh =
+                        StdioProcess::spawn_and_init(route_key, cfg, Arc::clone(&ring)).await?;
+                    slot.put(&mut guard, fresh);
                 }
                 let Some(proc) = guard.as_mut() else {
                     return Err(McpError::Process("stdio process slot empty".to_owned()));
@@ -558,12 +605,13 @@ impl StdioMcpPool {
                         Some(_) if !respawned => self.take_unused(route_key, cfg).await,
                         _ => None,
                     };
-                    *guard = Some(match unused {
+                    let process = match unused {
                         Some(process) => process,
                         None => {
                             StdioProcess::spawn_and_init(route_key, cfg, Arc::clone(&ring)).await?
                         }
-                    });
+                    };
+                    slot.put(&mut guard, process);
                 }
                 let Some(proc) = guard.as_mut() else {
                     return Err(McpError::Process("stdio process slot empty".to_owned()));
@@ -632,7 +680,7 @@ impl StdioMcpPool {
 
     /// Returns the number of currently alive `keep-alive` stdio child processes.
     pub async fn active_keepalive_count(&self) -> usize {
-        let slots: Vec<Arc<Mutex<Option<StdioProcess>>>> = {
+        let slots: Vec<Arc<Proc>> = {
             let map = self.processes.lock().await;
             map.values().map(|slot| slot.process.clone()).collect()
         };
@@ -659,7 +707,7 @@ impl StdioMcpPool {
             .map(|slot| slot.process.clone())
             .collect();
         for slot in slots {
-            if let Ok(mut guard) = slot.try_lock()
+            if let Some(mut guard) = slot.try_lock()
                 && guard
                     .as_ref()
                     .is_some_and(|p| p.last_used.elapsed() >= idle)
@@ -692,7 +740,7 @@ impl StdioMcpPool {
 
     /// Reaps all pooled child processes cleanly on daemon shutdown.
     pub async fn shutdown_all(&self) {
-        let slots: Vec<Arc<Mutex<Option<StdioProcess>>>> = {
+        let slots: Vec<Arc<Proc>> = {
             let mut map = self.processes.lock().await;
             map.drain().map(|(_, v)| v.process).collect()
         };

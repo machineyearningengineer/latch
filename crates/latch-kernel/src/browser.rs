@@ -6,8 +6,9 @@
 //! decision. Grants, approvals and their storage live in `latch`.
 //!
 //! The rules are written as a set of findings combined by precedence (deny,
-//! then human step, then ask, then allow), so adding a rule can only make an
-//! answer stricter, never looser.
+//! then human step, then ask, then allow), so adding a rule to `guards` can
+//! only make an answer stricter, never looser. An arm of
+//! `consequence_default` can do either.
 
 /// A policy level, with the same names and meaning in latch and Relay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -36,8 +37,9 @@ pub enum Class {
 }
 
 impl Class {
-    /// Classes a standing grant never covers: every operation of these asks
-    /// a person or is a human step.
+    /// Classes a standing grant never covers: below an effective level of
+    /// `Trusted`, every operation of these asks a person, is a human step or
+    /// is denied.
     #[must_use]
     pub const fn never_standing(self) -> bool {
         matches!(self, Self::Pay | Self::Send | Self::Delete | Self::Unknown)
@@ -252,6 +254,26 @@ mod tests {
         Class::Unknown,
     ];
 
+    /// Fails to compile when a level or class is added, so that it is added
+    /// to the arrays above too and the laws below stay exhaustive.
+    const fn listed(level: Level, class: Class) {
+        match level {
+            Level::Strict | Level::Default | Level::Trusted => {}
+        }
+        match class {
+            Class::Read
+            | Class::Navigate
+            | Class::Input
+            | Class::Submit
+            | Class::Login
+            | Class::Pay
+            | Class::Send
+            | Class::Delete
+            | Class::Unknown => {}
+        }
+    }
+    const _: () = listed(LEVELS[0], CLASSES[0]);
+
     fn every_facts() -> impl Iterator<Item = Facts> {
         (0u16..1 << 10).map(|bits| {
             let bit = |n: u16| bits & (1 << n) != 0;
@@ -404,6 +426,19 @@ mod tests {
         }) {
             let lifted = effective_level(level, &facts) == Level::Trusted && facts.caps_lifted;
             let verdict = decide(level, class, &facts).verdict;
+            if lifted {
+                // Lifted caps: the amount and its currency change nothing.
+                let free = Facts {
+                    over_cap: false,
+                    cap_currency_differs: false,
+                    ..facts
+                };
+                assert_eq!(
+                    verdict,
+                    decide(level, class, &free).verdict,
+                    "{level:?} {class:?} {facts:?}"
+                );
+            }
             let expected = if lifted {
                 None
             } else if facts.over_cap {

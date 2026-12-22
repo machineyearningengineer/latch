@@ -1,12 +1,15 @@
 //! Which client requests `serve` takes on, by JSON-RPC id.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinHandle;
+
+use crate::pipe::mcp::events::MAX_STREAMS;
 
 /// In-flight requests by JSON id.
 type Ids = Arc<Mutex<HashMap<String, Entry>>>;
@@ -25,6 +28,8 @@ struct Entry {
 pub(super) struct Admission {
     ids: Ids,
     slots: Arc<Semaphore>,
+    /// Event streams, open until their client closes them, have slots of their own.
+    streams: Arc<Semaphore>,
     /// Woken whenever a ticket drops.
     freed: Arc<Notify>,
 }
@@ -46,27 +51,38 @@ impl Admission {
         Self {
             ids: Arc::default(),
             slots: Arc::new(Semaphore::new(max_in_flight)),
+            streams: Arc::new(Semaphore::new(MAX_STREAMS)),
             freed: Arc::default(),
         }
     }
 
     /// As [`Admission::admit`], but a repeat of an id whose reply is being written waits for
     /// that write to finish: the client may reuse an id as soon as it reads the reply.
-    pub(super) async fn admit_after_write(&self, id: &Value) -> Result<Ticket, Refusal> {
+    pub(super) async fn admit_after_write(
+        &self,
+        id: &Value,
+        stream: bool,
+    ) -> Result<Ticket, Refusal> {
         loop {
             let freed = Arc::clone(&self.freed);
             // Taken before asking, so a ticket dropped in between still wakes it.
             let woken = freed.notified();
-            match self.admit(id) {
+            let slots = if stream { &self.streams } else { &self.slots };
+            match self.admit_to(id, slots) {
                 Err(Refusal::Writing) => woken.await,
                 other => return other,
             }
         }
     }
 
+    #[cfg(test)]
+    fn admit(&self, id: &Value) -> Result<Ticket, Refusal> {
+        self.admit_to(id, &self.slots)
+    }
+
     /// Takes `id` and a slot at once, or refuses without waiting. The id is checked first, so a
     /// duplicate never runs, full or not.
-    pub(super) fn admit(&self, id: &Value) -> Result<Ticket, Refusal> {
+    fn admit_to(&self, id: &Value, slots: &Arc<Semaphore>) -> Result<Ticket, Refusal> {
         let key = request_key(id);
         let mut ids = lock(&self.ids);
         if let Some(entry) = ids.get(&key) {
@@ -76,7 +92,7 @@ impl Admission {
                 Refusal::Duplicate
             });
         }
-        let slot = Arc::clone(&self.slots)
+        let slot = Arc::clone(slots)
             .try_acquire_owned()
             .map_err(|_| Refusal::Full)?;
         ids.insert(key.clone(), Entry::default());
@@ -117,6 +133,17 @@ impl Admission {
         }
     }
 }
+
+/// What a message to the client carries until it is written.
+pub(super) enum Carried {
+    /// A reply's own ticket.
+    Reply(Ticket),
+    /// An open stream's event, written only while this is set.
+    Event(Arc<AtomicBool>),
+}
+
+/// A message to the client, in the order it is written.
+pub(super) type Out = (Value, Option<Carried>);
 
 /// Runs as a reply starts to be written. What it returns runs once the whole reply is out.
 pub(super) type Delivery = Box<dyn FnOnce() -> Box<dyn FnOnce() + Send> + Send>;
@@ -177,7 +204,7 @@ pub(super) type Note = (Value, crate::pipe::mcp::progress::Alive);
 /// under its id never runs while the reply is unwritten, and a cancel finds it until then.
 /// While it is written, a repeat waits ([`Refusal::Writing`]). Ends when stdout fails.
 pub(super) fn spawn_writer(
-    out_rx: mpsc::Receiver<(Value, Option<Ticket>)>,
+    out_rx: mpsc::Receiver<Out>,
     notes_rx: mpsc::Receiver<Note>,
 ) -> JoinHandle<()> {
     spawn_writer_to(tokio::io::stdout(), out_rx, notes_rx)
@@ -185,12 +212,12 @@ pub(super) fn spawn_writer(
 
 fn spawn_writer_to<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
     mut stdout: W,
-    mut out_rx: mpsc::Receiver<(Value, Option<Ticket>)>,
+    mut out_rx: mpsc::Receiver<Out>,
     mut notes_rx: mpsc::Receiver<Note>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         loop {
-            let (reply, mut ticket) = tokio::select! {
+            let (reply, carried) = tokio::select! {
                 biased;
                 out = out_rx.recv() => match out {
                     Some(out) => out,
@@ -202,6 +229,11 @@ fn spawn_writer_to<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
                     }
                     (note, None)
                 }
+            };
+            let mut ticket = match carried {
+                Some(Carried::Event(live)) if !live.load(Ordering::SeqCst) => continue,
+                Some(Carried::Reply(ticket)) => Some(ticket),
+                Some(Carried::Event(_)) | None => None,
             };
             let written = match ticket.as_mut().map(Ticket::start_writing) {
                 Some(None) => continue,
@@ -279,7 +311,7 @@ mod tests {
         assert!(ticket.start_writing().is_some());
         assert_eq!(admission.admit(&json!(5)).err(), Some(Refusal::Writing));
         let five = json!(5);
-        let repeat = admission.admit_after_write(&five);
+        let repeat = admission.admit_after_write(&five, false);
         let writer = async move {
             tokio::task::yield_now().await;
             drop(ticket);

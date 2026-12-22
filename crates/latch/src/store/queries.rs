@@ -278,6 +278,28 @@ pub const LIST_HOLDS: &str =
 pub const LIST_SPEND: &str = "SELECT scope_id FROM budget_counters WHERE scope_kind=?1 AND bucket_hour_ms>=?2 AND bucket_hour_ms<=?3";
 pub const TOTAL_HELD: &str = "SELECT COALESCE(SUM(amount),0) FROM budget_holds WHERE scope_kind=?1";
 pub const TOTAL_SPENT: &str = "SELECT COALESCE(SUM(cost_micros),0) FROM budget_counters WHERE scope_kind=?1 AND bucket_hour_ms>=?2 AND bucket_hour_ms<=?3";
+// Browser policy records (`store/browser.rs`, which lists them for `gate-sql`).
+/// Only from a gate a person approved, that offered a standing grant.
+pub const BROWSER_GRANT_FROM_GATE: &str = "INSERT INTO browser_grants (id, agent, identity, origin, class, created_at_ms, expires_at_ms, source_request_id) SELECT ?2, agent, identity, origin, class, ?3, ?4, request_id FROM browser_gates WHERE request_id = ?1 AND outcome = 'approved' AND grants_standing = 1";
+pub const BROWSER_SITE_GRANT_CLASSES: &str = "SELECT class FROM browser_grants WHERE agent = ?1 AND identity = ?2 AND origin = ?3 AND revoked_at_ms IS NULL AND expires_at_ms > ?4";
+pub const BROWSER_LIST_GRANTS: &str = "SELECT id, agent, identity, origin, class, created_at_ms, expires_at_ms, source_request_id FROM browser_grants WHERE expires_at_ms > ?1 AND revoked_at_ms IS NULL ORDER BY expires_at_ms";
+pub const BROWSER_REVOKE_GRANT: &str = "UPDATE browser_grants SET revoked_at_ms = ?2 WHERE id = ?1 AND revoked_at_ms IS NULL AND expires_at_ms > ?2";
+pub const BROWSER_INSERT_RELAXATION: &str = "INSERT INTO browser_relaxations (id, scope_kind, scope, caps_lifted, created_at_ms, expires_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+pub const BROWSER_LIVE_RELAXATION: &str = "SELECT MAX(caps_lifted) FROM browser_relaxations WHERE scope_kind = ?1 AND scope = ?2 AND revoked_at_ms IS NULL AND expires_at_ms > ?3";
+pub const BROWSER_LIST_RELAXATIONS: &str = "SELECT id, scope_kind, scope, caps_lifted, created_at_ms, expires_at_ms FROM browser_relaxations WHERE expires_at_ms > ?1 AND revoked_at_ms IS NULL ORDER BY expires_at_ms";
+pub const BROWSER_REVOKE_RELAXATION: &str = "UPDATE browser_relaxations SET revoked_at_ms = ?2 WHERE id = ?1 AND revoked_at_ms IS NULL AND expires_at_ms > ?2";
+pub const BROWSER_SELECT_LEVEL: &str = "SELECT level FROM browser_levels WHERE identity = ?1";
+pub const BROWSER_UPSERT_LEVEL: &str = "INSERT INTO browser_levels (identity, level, updated_at_ms) VALUES (?1, ?2, ?3) ON CONFLICT(identity) DO UPDATE SET level = excluded.level, updated_at_ms = excluded.updated_at_ms";
+pub const BROWSER_INSERT_GATE: &str = "INSERT INTO browser_gates (request_id, decision_id, operation_id, lease_id, agent, identity, origin, class, epoch, ticket, evidence, kind, grants_standing, created_at_ms, expires_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)";
+pub const BROWSER_SELECT_GATE: &str = "SELECT request_id, decision_id, operation_id, lease_id, agent, identity, origin, class, epoch, ticket, evidence, kind, grants_standing, created_at_ms, expires_at_ms, outcome, approval_id FROM browser_gates WHERE request_id = ?1";
+pub const BROWSER_SELECT_PENDING_GATE: &str = "SELECT request_id, decision_id, operation_id, lease_id, agent, identity, origin, class, epoch, ticket, evidence, kind, grants_standing, created_at_ms, expires_at_ms, outcome, approval_id FROM browser_gates WHERE request_id = ?1 AND outcome IS NULL AND expires_at_ms > ?2";
+pub const BROWSER_LIST_PENDING_GATES: &str = "SELECT request_id, decision_id, operation_id, lease_id, agent, identity, origin, class, epoch, ticket, evidence, kind, grants_standing, created_at_ms, expires_at_ms, outcome, approval_id FROM browser_gates WHERE expires_at_ms > ?1 AND outcome IS NULL ORDER BY expires_at_ms";
+/// Settles a gate once: only a pending, unexpired gate changes, so a second
+/// answer, or one after expiry, touches nothing.
+/// Ends every pending gate of a revoked lease, so a later answer signs nothing.
+pub const BROWSER_CLOSE_LEASE_GATES: &str = "UPDATE browser_gates SET outcome = 'revoked', decided_at_ms = ?2 WHERE lease_id = ?1 AND outcome IS NULL AND expires_at_ms > ?2";
+pub const BROWSER_SETTLE_GATE: &str = "UPDATE browser_gates SET outcome = ?2, approval_id = ?3, decided_at_ms = ?4 WHERE request_id = ?1 AND outcome IS NULL AND expires_at_ms > ?4";
+
 /// Complete list of queries audited by `gate-sql`.
 pub const REGISTERED_QUERIES: &[RegisteredQuery] = &[
     RegisteredQuery {
@@ -675,6 +697,7 @@ pub fn audit_query_plans(conn: &Connection) -> Result<Vec<(String, Vec<String>)>
     for entry in REGISTERED_QUERIES
         .iter()
         .chain(super::queries_inbox::INBOX_QUERIES)
+        .chain(super::browser::BROWSER_QUERIES)
     {
         let upper = entry.sql.to_ascii_uppercase();
         if upper.contains(" OFFSET ") {

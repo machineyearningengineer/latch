@@ -13,6 +13,7 @@ use crate::config::{StatePaths, UserConfig};
 use crate::custody::crypto::load_or_create_master_key;
 use crate::daemon::ipc::{DataRequest, DataResponse, is_daemon_alive, send_data};
 use crate::pipe::mcp::McpRouter;
+use crate::pipe::mcp::events::Refused;
 use crate::pipe::mcp::extensions::{McpExtensions, load_lease_filtered_skills};
 use crate::pipe::mcp::progress;
 use crate::pipe::mcp::protocol::{
@@ -26,13 +27,14 @@ mod backend;
 use backend::{EvalFailed, SessionLink};
 pub(crate) mod catalog;
 mod discovery;
+mod events;
 mod limit;
 mod modern;
 pub(crate) mod schema;
 mod skills;
 use catalog::{Catalog, Dispatch, Seen};
 
-use admission::{Admission, Refusal, Ticket};
+use admission::{Admission, Carried, Out, Refusal};
 use discovery::{Published, Shown, list_changed, stale};
 
 /// Serves an aggregated MCP JSON-RPC 2.0 server over stdio.
@@ -132,7 +134,7 @@ pub(crate) async fn serve(
     // Replies leave in the order they finish. Each carries its ticket, so its id stays taken
     // until the reply is written: a repeated request under it is refused, and a cancel still
     // finds it. A reply whose request was cancelled while it waited is dropped.
-    let (out_tx, out_rx) = mpsc::channel::<(Value, Option<Ticket>)>(MAX_IN_FLIGHT);
+    let (out_tx, out_rx) = mpsc::channel::<Out>(MAX_IN_FLIGHT);
     // Progress waits in a queue of its own, so it never holds up a reply.
     let (notes_tx, notes_rx) = mpsc::channel::<admission::Note>(MAX_IN_FLIGHT);
     let mut writer = admission::spawn_writer(out_rx, notes_rx);
@@ -141,6 +143,7 @@ pub(crate) async fn serve(
 
     let admission = Admission::new(MAX_IN_FLIGHT);
     let mut handlers = JoinSet::new();
+    let mut streams = JoinSet::new();
     let mut stdin = admission::stdin_lines();
     let mut legacy_session = false;
     let mut writer_done = false;
@@ -189,18 +192,18 @@ pub(crate) async fn serve(
             }
             continue;
         }
-        let mut ticket = match admission.admit_after_write(&id).await {
+        let stream = events::is_stream(&method);
+        let mut ticket = match admission.admit_after_write(&id, stream).await {
             Ok(ticket) => ticket,
             Err(refusal) => {
-                let (code, message) = match refusal {
-                    Refusal::Full => (-32000, "too many requests in flight; retry later"),
-                    _ => (-32600, "request id already in flight"),
+                let refused = match refusal {
+                    Refusal::Full if stream => events::refused(&id, Refused::too_many_streams()),
+                    Refusal::Full => {
+                        rpc_error(&id, -32000, "too many requests in flight; retry later")
+                    }
+                    _ => rpc_error(&id, -32600, "request id already in flight"),
                 };
-                if out_tx
-                    .send((rpc_error(&id, code, message), None))
-                    .await
-                    .is_err()
-                {
+                if out_tx.send((refused, None)).await.is_err() {
                     break;
                 }
                 continue;
@@ -219,6 +222,14 @@ pub(crate) async fn serve(
         let serve = Arc::clone(&serve);
         let out = out_tx.clone();
         let tracked = id.clone();
+        if stream {
+            let work = streams.spawn(events::answer_stream(
+                serve, id, params, negotiated, out, ticket,
+            ));
+            admission.track(&tracked, work);
+            while streams.try_join_next().is_some() {}
+            continue;
+        }
         let reporter = progress_to(&params, &notes_tx);
         let work = handlers.spawn(async move {
             // Answered or cancelled, the request reports nothing more, queued reports included.
@@ -230,7 +241,7 @@ pub(crate) async fn serve(
                 ticket.on_delivery(serve.deliver(received));
             }
             if !ticket.cancelled() {
-                let _ = out.send((reply, Some(ticket))).await;
+                let _ = out.send((reply, Some(Carried::Reply(ticket)))).await;
             }
             if announce && legacy_session {
                 let _ = out.send((list_changed(), None)).await;
@@ -241,6 +252,8 @@ pub(crate) async fn serve(
     }
 
     // The client closed stdin, or stdout failed. Finish what was already asked, then stop.
+    // A stream ends only when its client closes it, so its client leaving does.
+    streams.shutdown().await;
     while handlers.join_next().await.is_some() {}
     serve.link.flush().await;
     // It holds a sender, and the writer ends once every sender is gone.
@@ -452,6 +465,8 @@ impl Serve {
                     )
                     .await
                 }
+                "events/list" if era.is_some() => self.list_events(&id).await,
+                "events/poll" if params["name"].is_string() => self.poll_events(&id, &params).await,
                 "io.modelcontextprotocol/events/list" | "events/list" => {
                     let route = params.get("route").and_then(Value::as_str);
                     let topic = params.get("topic").and_then(Value::as_str);

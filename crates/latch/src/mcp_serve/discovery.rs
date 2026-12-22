@@ -115,10 +115,7 @@ impl Serve {
 
     /// Looks for routes that were still starting, and tells the client when one changes what
     /// is listed. It only looks: the client's next `tools/list` or search renews the catalog.
-    pub(super) async fn announce_late_routes(
-        self: Arc<Self>,
-        out: mpsc::Sender<(Value, Option<Ticket>)>,
-    ) {
+    pub(super) async fn announce_late_routes(self: Arc<Self>, out: mpsc::Sender<Out>) {
         loop {
             self.waiting.notified().await;
             for _ in 0..LATE_CHECKS {
