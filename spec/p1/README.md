@@ -110,9 +110,10 @@ CI (`.github/workflows/p1.yml`) runs all of them on every pull request.
   caught: 17 by a scenario and `revoke-no-cut` by the random `SAFETY` run.
   The 12-step bounded check from `init` alone also catches 14 of them. The
   other four (`unsynced-admit`, `stale-heartbeat`, `warm-start`,
-  `welcome-position`) change relay rules that `SAFETY` does not state: the
-  C5 bound still holds without them in this model. The scenarios pin those
-  rules.
+  `welcome-position`) change relay rules that `SAFETY` does not state, so
+  the bounded check is not run on them; the scenarios pin each rule. (Run
+  by hand, Apalache finds no `SAFETY` violation in `unsynced-admit` within
+  8 steps.)
 - **Replay (Quint Connect).** The driver generates 100 random traces of up
   to 30 steps with `quint run --mbt` and replays each against a fresh
   laptop proxy, comparing `s.latch` after every step. `replay-check.mjs`
