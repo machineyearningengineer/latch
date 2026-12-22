@@ -172,6 +172,9 @@ pub enum DataRequest {
         allowed_routes: Option<Vec<String>>,
         #[serde(default)]
         blocked_tools: Vec<String>,
+        /// The caller's ACP session tag, carried by each `latch.call` in the script.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        acp_session: Option<String>,
     },
     Logs {
         route: String,
