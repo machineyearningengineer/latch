@@ -14,7 +14,9 @@ use url::Url;
 use crate::config::RouteConfig;
 use crate::custody::CustodyError;
 use crate::custody::crypto::MasterKey;
-use crate::custody::http::{build_safe_client, sensitive_bearer_header, validate_outbound_url};
+use crate::custody::http::{
+    build_safe_client_without_deadline, sensitive_bearer_header, validate_outbound_url,
+};
 use crate::custody::oauth::now_unix_ms;
 use crate::custody::refresh::RefreshCoordinator;
 use crate::pipe::mcp::McpError;
@@ -27,7 +29,11 @@ use crate::store::Store;
 mod secrets;
 use secrets::Secrets;
 
-const HTTP_RPC_TIMEOUT: Duration = Duration::from_secs(60);
+/// Where a request goes, and how long it may hear nothing back.
+struct Target {
+    url: Url,
+    silence: Duration,
+}
 /// The upstream session shared by callers outside an agent session, and by listing.
 const DEFAULT_CLIENT_KEY: &str = "default";
 
@@ -56,7 +62,8 @@ pub struct HttpMcpClient {
 
 impl HttpMcpClient {
     pub fn new(refresh: RefreshCoordinator) -> Result<Self, McpError> {
-        let client = build_safe_client(HTTP_RPC_TIMEOUT)?;
+        // No deadline on a whole call: each request times out on silence instead.
+        let client = build_safe_client_without_deadline()?;
         Ok(Self {
             client,
             refresh,
@@ -195,6 +202,10 @@ impl HttpMcpClient {
             .await?;
         validate_outbound_url(&url, allow_loopback).await?;
         let acts = method == "tools/call";
+        let to = Target {
+            url: url.clone(),
+            silence: cfg.silence(),
+        };
 
         // Attempt once, retrying with forced single-flight OAuth refresh if server returns HTTP 401
         // on an early-revoked/rotated access token. A `tools/call` is never resent: the refresh
@@ -205,7 +216,7 @@ impl HttpMcpClient {
                     db_path,
                     route_key,
                     client,
-                    &url,
+                    &to,
                     auth_header.as_ref(),
                     method,
                     params.clone(),
@@ -271,19 +282,19 @@ impl HttpMcpClient {
         db_path: &Path,
         route_key: &str,
         client: &str,
-        url: &Url,
+        to: &Target,
         auth_header: Option<&HeaderValue>,
         method: &str,
         params: Option<Value>,
     ) -> Result<Value, McpError> {
         // The client's pinned upstream session (e.g., executor-google sticky approval session).
         let (session_id, protocol_ver) = self
-            .session_for(db_path, route_key, client, url, auth_header)
+            .session_for(db_path, route_key, client, to, auth_header)
             .await?;
 
         match self
             .post_jsonrpc(
-                url,
+                to,
                 auth_header,
                 session_id.as_deref(),
                 &protocol_ver,
@@ -331,11 +342,11 @@ impl HttpMcpClient {
                 }
 
                 let (fresh_sid, fresh_ver) = self
-                    .session_for(db_path, route_key, client, url, auth_header)
+                    .session_for(db_path, route_key, client, to, auth_header)
                     .await?;
                 let (result, _) = self
                     .post_jsonrpc(
-                        url,
+                        to,
                         auth_header,
                         fresh_sid.as_deref(),
                         &fresh_ver,
@@ -394,7 +405,7 @@ impl HttpMcpClient {
         db_path: &Path,
         route_key: &str,
         client: &str,
-        url: &Url,
+        to: &Target,
         auth_header: Option<&HeaderValue>,
     ) -> Result<(Option<String>, String), McpError> {
         let pinned = || -> Result<_, McpError> {
@@ -422,11 +433,11 @@ impl HttpMcpClient {
         if *opening {
             drop(opening);
             return self
-                .initialize_session(db_path, route_key, client, url, auth_header)
+                .initialize_session(db_path, route_key, client, to, auth_header)
                 .await;
         }
         let opened = self
-            .initialize_session(db_path, route_key, client, url, auth_header)
+            .initialize_session(db_path, route_key, client, to, auth_header)
             .await?;
         *opening = opened.0.is_none();
         Ok(opened)
@@ -451,12 +462,12 @@ impl HttpMcpClient {
         db_path: &Path,
         route_key: &str,
         client: &str,
-        url: &Url,
+        to: &Target,
         auth_header: Option<&HeaderValue>,
     ) -> Result<(Option<String>, String), McpError> {
         let (init_result, session_id) = self
             .post_jsonrpc(
-                url,
+                to,
                 auth_header,
                 None,
                 DEFAULT_INIT_PROTOCOL_VERSION,
@@ -474,7 +485,7 @@ impl HttpMcpClient {
         // Send notifications/initialized (ignore 202/204/405).
         let _ = self
             .post_notification(
-                url,
+                to,
                 auth_header,
                 session_id.as_deref(),
                 &protocol_ver,
@@ -493,36 +504,38 @@ impl HttpMcpClient {
 
     async fn post_notification(
         &self,
-        url: &Url,
+        to: &Target,
         auth_header: Option<&HeaderValue>,
         session_id: Option<&str>,
         protocol_ver: &str,
         method: &str,
         params: Option<Value>,
     ) -> Result<(), McpError> {
+        let (url, silence) = (&to.url, to.silence);
         let headers = build_mcp_headers(auth_header, session_id, protocol_ver)?;
         let notif = JsonRpcNotification::new(method, params);
-        let _ = self
+        let sent = self
             .client
             .post(url.clone())
             .headers(headers)
             .json(&notif)
-            .send()
-            .await;
+            .send();
+        let _ = tokio::time::timeout(silence, sent).await;
         Ok(())
     }
 
     async fn post_jsonrpc(
         &self,
-        url: &Url,
+        to: &Target,
         auth_header: Option<&HeaderValue>,
         session_id: Option<&str>,
         protocol_ver: &str,
         method: &str,
         params: Option<Value>,
     ) -> Result<(Value, Option<String>), McpError> {
+        let (url, silence) = (&to.url, to.silence);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let req = JsonRpcRequest::new(id, method, params);
+        let req = JsonRpcRequest::new(id, method, super::ask_progress(method, params, id));
         let headers = build_mcp_headers(auth_header, session_id, protocol_ver)?;
         // A `tools/call` may act before its reply is lost. Past the connect, report that as
         // `OutcomeUnknown` so nothing sends it again. Errors never name the URL: it may hold
@@ -539,13 +552,21 @@ impl HttpMcpClient {
         if acts {
             super::mark_dispatch()?;
         }
-        let resp = self
+        let silent = || {
+            lost(format!(
+                "the upstream went silent for {}s",
+                silence.as_secs()
+            ))
+        };
+        let sent = self
             .client
             .post(url.clone())
             .headers(headers)
             .json(&req)
-            .send()
+            .send();
+        let mut resp = tokio::time::timeout(silence, sent)
             .await
+            .map_err(|_| silent())?
             .map_err(|e| {
                 let connect = e.is_connect();
                 let what = format!("HTTP POST failed: {}", e.without_url());
@@ -578,10 +599,16 @@ impl HttpMcpClient {
             }
         }
 
-        let body = resp
-            .text()
+        // A streamed answer may take long; each piece of it resets the silence.
+        let mut bytes = Vec::new();
+        while let Some(chunk) = tokio::time::timeout(silence, resp.chunk())
             .await
-            .map_err(|e| lost(format!("response read failed: {}", e.without_url())))?;
+            .map_err(|_| silent())?
+            .map_err(|e| lost(format!("response read failed: {}", e.without_url())))?
+        {
+            bytes.extend_from_slice(&chunk);
+        }
+        let body = String::from_utf8_lossy(&bytes).into_owned();
 
         if acts {
             let result = answer_to_call(status, session_id.is_some(), &content_type, &body, id)?;

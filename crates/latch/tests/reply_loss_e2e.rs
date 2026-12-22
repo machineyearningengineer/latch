@@ -90,6 +90,7 @@ fn route(kind: &str, lifecycle: &str) -> RouteConfig {
         require_env: Vec::new(),
         oauth: None,
         actions: std::collections::BTreeMap::new(),
+        silence_secs: None,
     }
 }
 

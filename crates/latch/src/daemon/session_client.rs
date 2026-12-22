@@ -19,8 +19,23 @@ use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::oneshot;
 
 use super::ipc::{DataRequest, DataResponse, IPC_TIMEOUT, IpcError, send_data};
-use super::session::{SessionProof, SessionReply};
+use super::session::{HEARTBEAT, SessionProof, SessionReply, Working};
 use crate::pipe::mcp::session::{SessionKey, encode_presenter};
+
+/// How long a request waits hearing nothing from the daemon, not even that it is still
+/// working, before its reply counts as lost.
+const SILENCE: std::time::Duration = HEARTBEAT.saturating_mul(6);
+
+/// A line the daemon writes on a session.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum Incoming {
+    Reply(SessionReply),
+    Working(#[allow(dead_code)] Working),
+}
+
+/// When the daemon was last heard from on a connection.
+type Heard = Arc<Mutex<std::time::Instant>>;
 
 /// Requests waiting for their reply; `None` once the connection has ended.
 type Pending = Arc<Mutex<Option<HashMap<u64, oneshot::Sender<DataResponse>>>>>;
@@ -28,9 +43,16 @@ type Pending = Arc<Mutex<Option<HashMap<u64, oneshot::Sender<DataResponse>>>>>;
 struct Conn {
     write: tokio::sync::Mutex<OwnedWriteHalf>,
     pending: Pending,
+    heard: Heard,
 }
 
 impl Conn {
+    /// How much longer a request sent at `sent` may wait without hearing from the daemon.
+    fn patience(&self, sent: std::time::Instant) -> std::time::Duration {
+        let quiet = lock(&self.heard).elapsed().min(sent.elapsed());
+        SILENCE.saturating_sub(quiet)
+    }
+
     fn closed(&self) -> bool {
         lock(&self.pending).is_none()
     }
@@ -146,11 +168,22 @@ impl DaemonSession {
                     return Err(IpcError::ReplyLost(e.to_string()));
                 }
             }
-            return match tokio::time::timeout(IPC_TIMEOUT, rx).await {
-                Ok(Ok(reply)) => Ok(reply),
-                Ok(Err(_)) => Err(IpcError::ReplyLost("daemon closed the session".to_owned())),
-                Err(_) => Err(IpcError::Timeout),
-            };
+            // No deadline on the request itself: it waits as long as the daemon says it is
+            // still working, as a call waiting for a person or a long upstream does.
+            let (mut rx, sent) = (rx, std::time::Instant::now());
+            loop {
+                let patience = conn.patience(sent);
+                if patience.is_zero() {
+                    return Err(IpcError::Timeout);
+                }
+                match tokio::time::timeout(patience, &mut rx).await {
+                    Ok(Ok(reply)) => return Ok(reply),
+                    Ok(Err(_)) => {
+                        return Err(IpcError::ReplyLost("daemon closed the session".to_owned()));
+                    }
+                    Err(_) => {}
+                }
+            }
         }
         Err(IpcError::DaemonUnavailable)
     }
@@ -226,17 +259,23 @@ impl DaemonSession {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(lease);
 
         let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
-        tokio::spawn(read_replies(read, Arc::clone(&pending)));
+        let heard: Heard = Arc::new(Mutex::new(std::time::Instant::now()));
+        tokio::spawn(read_replies(read, Arc::clone(&pending), Arc::clone(&heard)));
         Ok(Some(Conn {
             write: tokio::sync::Mutex::new(write),
             pending,
+            heard,
         }))
     }
 }
 
 /// Routes each reply to its request. When the connection ends, every request still waiting
 /// learns its reply is lost.
-async fn read_replies(mut read: BufReader<tokio::net::unix::OwnedReadHalf>, pending: Pending) {
+async fn read_replies(
+    mut read: BufReader<tokio::net::unix::OwnedReadHalf>,
+    pending: Pending,
+    heard: Heard,
+) {
     let mut line = String::new();
     loop {
         line.clear();
@@ -244,9 +283,15 @@ async fn read_replies(mut read: BufReader<tokio::net::unix::OwnedReadHalf>, pend
             Ok(n) if n > 0 => {}
             _ => break,
         }
-        let Ok(reply) = serde_json::from_str::<SessionReply>(line.trim()) else {
-            break;
+        let reply = match serde_json::from_str::<Incoming>(line.trim()) {
+            Ok(Incoming::Reply(reply)) => reply,
+            Ok(Incoming::Working(_)) => {
+                *lock(&heard) = std::time::Instant::now();
+                continue;
+            }
+            Err(_) => break,
         };
+        *lock(&heard) = std::time::Instant::now();
         let waiter = lock(&pending)
             .as_mut()
             .and_then(|map| map.remove(&reply.id));

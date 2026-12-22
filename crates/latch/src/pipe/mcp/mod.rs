@@ -160,6 +160,23 @@ pub(crate) fn mark_dispatch() -> Result<(), McpError> {
     Ok(())
 }
 
+/// Asks the upstream to report progress on a `tools/call`, so a long call that keeps reporting
+/// never goes silent. The token is the request's own id, unique on its connection.
+pub(crate) fn ask_progress(method: &str, params: Option<Value>, id: u64) -> Option<Value> {
+    let mut params = params?;
+    if method == "tools/call"
+        && let Some(object) = params.as_object_mut()
+    {
+        let meta = object
+            .entry("_meta")
+            .or_insert_with(|| Value::Object(Default::default()));
+        if let Some(meta) = meta.as_object_mut() {
+            meta.insert("progressToken".to_owned(), Value::from(id));
+        }
+    }
+    Some(params)
+}
+
 tokio::task_local! {
     /// Set once the call the router is running has been written to its upstream, so a call
     /// dropped before its reply is audited as an unknown outcome.

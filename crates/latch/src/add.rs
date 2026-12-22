@@ -157,6 +157,7 @@ pub fn add_api_key_route(
         require_env: Vec::new(),
         oauth: None,
         actions: std::collections::BTreeMap::new(),
+        silence_secs: None,
     };
 
     let mut store = Store::open(&paths.db_file)?;

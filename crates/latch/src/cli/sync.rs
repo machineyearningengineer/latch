@@ -301,6 +301,7 @@ pub async fn cmd_login_to_hub(
             require_env: Vec::new(),
             oauth: None,
             actions: std::collections::BTreeMap::new(),
+            silence_secs: None,
         });
         let config_json = serde_json::to_string(&tmp_route).unwrap_or_else(|_| "{}".to_owned());
         let acct = store

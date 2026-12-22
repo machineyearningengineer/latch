@@ -203,6 +203,11 @@ pub struct RouteConfig {
     pub oauth: Option<OAuthStaticConfig>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub actions: BTreeMap<String, ActionTemplate>,
+    /// How long a call may hear nothing from the upstream before its outcome is unknown.
+    /// Any message resets it, a progress notification included. Default: 130 seconds, longer
+    /// than one 120-second Relay handoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silence_secs: Option<u64>,
 }
 
 /// Most ungated calls one tool may make in a rolling minute and day.
@@ -234,6 +239,12 @@ impl RouteConfig {
     #[must_use]
     pub fn is_keep_alive(&self) -> bool {
         matches!(self.lifecycle.as_str(), "keep-alive" | "idle")
+    }
+
+    /// How long a call may hear nothing from the upstream: [`Self::silence_secs`], or 130 s.
+    #[must_use]
+    pub fn silence(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.silence_secs.unwrap_or(130).max(1))
     }
 
     /// Returns `true` if the configured URL explicitly targets local loopback (`127.0.0.1` / `localhost`).

@@ -22,7 +22,6 @@ use crate::pipe::mcp::protocol::{
 use crate::process::disclaimed_command;
 
 const STDERR_RING_CAPACITY: usize = 200;
-const STDIO_RPC_TIMEOUT: Duration = Duration::from_secs(60);
 
 struct StdioProcess {
     last_used: std::time::Instant,
@@ -33,6 +32,8 @@ struct StdioProcess {
     protocol_version: String,
     /// Set once it has been sent a `tools/call`; until then it holds no caller's state.
     called: bool,
+    /// How long a request may hear nothing from it.
+    silence: Duration,
 }
 
 impl StdioProcess {
@@ -91,6 +92,7 @@ impl StdioProcess {
             stdout: BufReader::new(stdout),
             next_id: AtomicU64::new(1),
             called: false,
+            silence: cfg.silence(),
             protocol_version: DEFAULT_INIT_PROTOCOL_VERSION.to_owned(),
         };
 
@@ -155,7 +157,7 @@ impl StdioProcess {
         params: Option<Value>,
     ) -> Result<u64, McpError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let req = JsonRpcRequest::new(id, method, params);
+        let req = JsonRpcRequest::new(id, method, super::ask_progress(method, params, id));
         let mut line =
             serde_json::to_string(&req).map_err(|e| McpError::Protocol(e.to_string()))?;
         line.push('\n');
@@ -164,16 +166,23 @@ impl StdioProcess {
         Ok(id)
     }
 
-    /// Reads until the reply to `id`. A lost reply is `OutcomeUnknown`.
+    /// Reads until the reply to `id`. A lost reply is `OutcomeUnknown`, and so is silence: no
+    /// line at all, progress or otherwise, for the route's silence window.
     async fn read_response(&mut self, id: u64, method: &str) -> Result<Value, McpError> {
+        let silence = self.silence;
         let read_fut = async {
             let mut buf = String::new();
             loop {
                 buf.clear();
-                let n =
-                    self.stdout.read_line(&mut buf).await.map_err(|e| {
-                        McpError::OutcomeUnknown(format!("stdout read failed: {e}"))
-                    })?;
+                let n = tokio::time::timeout(silence, self.stdout.read_line(&mut buf))
+                    .await
+                    .map_err(|_| {
+                        McpError::OutcomeUnknown(format!(
+                            "stdio MCP call '{method}' went silent for {}s",
+                            silence.as_secs()
+                        ))
+                    })?
+                    .map_err(|e| McpError::OutcomeUnknown(format!("stdout read failed: {e}")))?;
                 if n == 0 {
                     return Err(McpError::OutcomeUnknown(
                         "stdio MCP server closed stdout unexpectedly".to_owned(),
@@ -218,9 +227,7 @@ impl StdioProcess {
             }
         };
 
-        tokio::time::timeout(STDIO_RPC_TIMEOUT, read_fut)
-            .await
-            .map_err(|_| McpError::OutcomeUnknown(format!("stdio MCP call '{method}' timed out")))?
+        read_fut.await
     }
 }
 
