@@ -83,8 +83,12 @@ browser, which reaches the many sites that have no API.
   (`_meta.progressToken`); only progress the upstream reports for that call
   resets the route's `silence_secs` (default 130 s). On a session connection the daemon
   sends a heartbeat every 2 s while requests run, and the session gives up
-  after 12 s without one. Progress is not yet forwarded to the agent, and
-  cancellation is still to come.
+  after 12 s without one. Progress is not yet forwarded to the agent.
+- An agent's `notifications/cancelled` stops the call it names, with or
+  without the daemon: a call waiting at its gate withdraws the gate and never
+  runs; one already sent is cancelled upstream (`notifications/cancelled` by
+  the id the upstream got, on stdio and HTTP), its outcome audited as
+  unknown, and its session goes on.
 
 ## Workstreams
 

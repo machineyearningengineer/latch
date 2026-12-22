@@ -11,12 +11,14 @@ use tokio::task::JoinHandle;
 /// In-flight requests by JSON id.
 type Ids = Arc<Mutex<HashMap<String, Entry>>>;
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default)]
 struct Entry {
     /// The client gave up on it: its reply is dropped.
     cancelled: bool,
     /// Its reply is being written: the client may reuse the id as soon as it reads it.
     writing: bool,
+    /// The work answering it, stopped if the client cancels first.
+    work: Option<tokio::task::AbortHandle>,
 }
 
 /// The requests one client has in flight, up to a fixed number.
@@ -97,6 +99,21 @@ impl Admission {
         }
         if let Some(entry) = lock(&self.ids).get_mut(&request_key(request_id)) {
             entry.cancelled = true;
+            // Stopping it drops whatever it waits on: a gate is withdrawn, a call not yet sent
+            // is never sent, and one already sent is cancelled upstream too.
+            if let Some(work) = entry.work.take() {
+                work.abort();
+            }
+        }
+    }
+
+    /// Records the work answering `id`, so a cancel can stop it. Work for a request already
+    /// cancelled stops at once.
+    pub(super) fn track(&self, id: &Value, work: tokio::task::AbortHandle) {
+        match lock(&self.ids).get_mut(&request_key(id)) {
+            Some(entry) if entry.cancelled => work.abort(),
+            Some(entry) => entry.work = Some(work),
+            None => {}
         }
     }
 }

@@ -141,6 +141,9 @@ pub enum DataRequest {
         /// The session reads `{"working": n}` heartbeats while its requests run.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         heartbeats: bool,
+        /// The session may send `{"cancel": id}` to stop a request it gave up on.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cancels: bool,
     },
     ListRoutes,
     ListTools {
@@ -304,6 +307,9 @@ pub enum DataResponse {
         /// The daemon will send heartbeats, as the session asked.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         heartbeats: bool,
+        /// The daemon reads cancels, as the session asked.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cancels: bool,
     },
 }
 

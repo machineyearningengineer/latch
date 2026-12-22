@@ -1,13 +1,12 @@
 //! Local `stdio` MCP child pool with scrubbed env, stderr ring buffer, and keep-alive management.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
@@ -20,6 +19,9 @@ use crate::pipe::mcp::protocol::{
     fail_closed_server_request_reply, initialize_params,
 };
 use crate::process::disclaimed_command;
+
+mod cache;
+use cache::{launch_fingerprint, read_tool_cache, write_tool_cache};
 
 const STDERR_RING_CAPACITY: usize = 200;
 
@@ -249,6 +251,45 @@ impl StdioProcess {
     }
 }
 
+/// Armed while a written `tools/call` waits for its answer on a pooled process. Dropped armed,
+/// as when the agent cancels the call, it sends that process `notifications/cancelled` for the
+/// request, unless the process was replaced meanwhile. The call may still have run.
+struct Abandoned {
+    slot: Arc<Mutex<Option<StdioProcess>>>,
+    pid: Option<u32>,
+    id: u64,
+    armed: bool,
+}
+
+impl Drop for Abandoned {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (slot, pid) = (Arc::clone(&self.slot), self.pid);
+        let note = JsonRpcNotification::new(
+            "notifications/cancelled",
+            Some(json!({"requestId": self.id, "reason": "cancelled by the client"})),
+        );
+        runtime.spawn(async move {
+            let mut guard = slot.lock().await;
+            let Some(process) = guard.as_mut().filter(|p| p.child.id() == pid) else {
+                return;
+            };
+            if let Ok(mut line) = serde_json::to_string(&note) {
+                line.push('\n');
+                let silence = process.silence;
+                let _ =
+                    tokio::time::timeout(silence, write_line(&mut process.stdin, line.as_bytes()))
+                        .await;
+            }
+        });
+    }
+}
+
 struct Slot {
     config: RouteConfig,
     process: Arc<Mutex<Option<StdioProcess>>>,
@@ -468,7 +509,20 @@ impl StdioMcpPool {
                 // Marked under the process lock: a call queued behind a sibling's write checks
                 // again here whether its script may still send it.
                 super::mark_dispatch()?;
-                let result = proc.call_once("tools/call", Some(params.clone())).await;
+                let result = match proc.write_request("tools/call", Some(params.clone())).await {
+                    Ok(id) => {
+                        let mut abandoned = Abandoned {
+                            slot: Arc::clone(&slot),
+                            pid: proc.child.id(),
+                            id,
+                            armed: true,
+                        };
+                        let read = proc.read_response(id, "tools/call").await;
+                        abandoned.armed = false;
+                        read
+                    }
+                    Err(e) => Err(e),
+                };
                 proc.last_used = std::time::Instant::now();
                 match result {
                     Ok(v) => break v,
@@ -587,16 +641,6 @@ impl StdioMcpPool {
     }
 }
 
-const TOOL_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
-
-#[derive(Serialize, Deserialize)]
-struct ToolCache {
-    fingerprint: String,
-    tools: Vec<McpToolDef>,
-}
-
-/// Identifies what an `on-demand` server would launch: version, command, args, cwd, and the
-/// resolved program's size + mtime (so upgrading the server binary invalidates the cache).
 /// Writes a request line. Only a write that took no byte is `Process`: the server saw nothing.
 /// Once any byte is in, a server decoding as it reads may have the whole request before the
 /// newline, act on it and close stdin, so a later failure is `OutcomeUnknown`.
@@ -623,58 +667,6 @@ async fn write_line<W: tokio::io::AsyncWrite + Unpin>(
     w.flush()
         .await
         .map_err(|e| McpError::OutcomeUnknown(format!("stdin flush failed: {e}")))
-}
-
-fn launch_fingerprint(cfg: &RouteConfig) -> String {
-    let program = cfg.command.as_deref().unwrap_or_default();
-    let resolved = if program.contains('/') {
-        Some(PathBuf::from(program))
-    } else {
-        std::env::var_os("PATH").and_then(|paths| {
-            std::env::split_paths(&paths)
-                .map(|dir| dir.join(program))
-                .find(|p| p.is_file())
-        })
-    };
-    let binary = resolved
-        .and_then(|p| std::fs::metadata(p).ok())
-        .map(|m| (m.len(), m.modified().ok()));
-    let spec = format!(
-        "{}\0{program}\0{:?}\0{:?}\0{binary:?}",
-        env!("CARGO_PKG_VERSION"),
-        cfg.args,
-        cfg.cwd
-    );
-    blake3::hash(spec.as_bytes()).to_hex().to_string()
-}
-
-fn read_tool_cache(path: &Path, fingerprint: &str) -> Option<Vec<McpToolDef>> {
-    let age = std::fs::metadata(path)
-        .ok()?
-        .modified()
-        .ok()?
-        .elapsed()
-        .ok()?;
-    if age > TOOL_CACHE_TTL {
-        return None;
-    }
-    let cache: ToolCache = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-    (cache.fingerprint == fingerprint).then_some(cache.tools)
-}
-
-/// Best-effort atomic write; a failed write only means the next list launches the server again.
-fn write_tool_cache(path: &Path, fingerprint: &str, tools: &[McpToolDef]) {
-    let Some(dir) = path.parent() else { return };
-    let Ok(bytes) = serde_json::to_vec(&ToolCache {
-        fingerprint: fingerprint.to_owned(),
-        tools: tools.to_vec(),
-    }) else {
-        return;
-    };
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    if std::fs::create_dir_all(dir).is_ok() && std::fs::write(&tmp, bytes).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
-    }
 }
 
 async fn fetch_all_tools(proc: &mut StdioProcess) -> Result<Vec<McpToolDef>, McpError> {

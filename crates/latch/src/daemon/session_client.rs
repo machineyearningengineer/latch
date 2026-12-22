@@ -19,7 +19,7 @@ use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::oneshot;
 
 use super::ipc::{DataRequest, DataResponse, IPC_TIMEOUT, IpcError, send_data};
-use super::session::{HEARTBEAT, SessionProof, SessionReply, Working};
+use super::session::{HEARTBEAT, SessionCancel, SessionProof, SessionReply, Working};
 use crate::pipe::mcp::session::{SessionKey, encode_presenter};
 
 /// How long a request waits hearing nothing from the daemon, not even that it is still
@@ -46,6 +46,32 @@ struct Conn {
     heard: Heard,
     /// The daemon sends heartbeats; one that does not gets the fixed `IPC_TIMEOUT` per request.
     heartbeats: bool,
+    /// The daemon reads cancels.
+    cancels: bool,
+}
+
+/// Tells the daemon to stop a request this session no longer waits for, unless its reply came.
+struct CancelOnDrop {
+    conn: Arc<Conn>,
+    id: u64,
+    armed: bool,
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if !self.armed || !self.conn.cancels || self.conn.closed() {
+            return;
+        }
+        let (conn, cancel) = (Arc::clone(&self.conn), SessionCancel { cancel: self.id });
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let mut write = conn.write.lock().await;
+                if write_line(&mut write, &cancel).await.is_err() {
+                    conn.close();
+                }
+            });
+        }
+    }
 }
 
 impl Conn {
@@ -176,19 +202,28 @@ impl DaemonSession {
             // No deadline on the request itself: it waits as long as the daemon says it is
             // still working, as a call waiting for a person or a long upstream does.
             let (mut rx, sent) = (rx, std::time::Instant::now());
-            loop {
+            // Dropped before its reply, as when the agent cancels the call, the request is
+            // stopped in the daemon too.
+            let mut cancel = CancelOnDrop {
+                conn: Arc::clone(&conn),
+                id,
+                armed: true,
+            };
+            let answered = loop {
                 let patience = conn.patience(sent);
                 if patience.is_zero() {
-                    return Err(IpcError::Timeout);
+                    break Err(IpcError::Timeout);
                 }
                 match tokio::time::timeout(patience, &mut rx).await {
-                    Ok(Ok(reply)) => return Ok(reply),
+                    Ok(Ok(reply)) => break Ok(reply),
                     Ok(Err(_)) => {
-                        return Err(IpcError::ReplyLost("daemon closed the session".to_owned()));
+                        break Err(IpcError::ReplyLost("daemon closed the session".to_owned()));
                     }
                     Err(_) => {}
                 }
-            }
+            };
+            cancel.armed = false;
+            return answered;
         }
         Err(IpcError::DaemonUnavailable)
     }
@@ -229,6 +264,7 @@ impl DaemonSession {
             lease: token.clone(),
             routes: self.routes.clone(),
             heartbeats: true,
+            cancels: true,
         };
         write_line(&mut write, &open).await?;
         let nonce = match read_reply(&mut read).await? {
@@ -246,12 +282,13 @@ impl DaemonSession {
         };
         let signature = self.key.prove(&nonce, token.as_deref());
         write_line(&mut write, &SessionProof { signature }).await?;
-        let (lease, heartbeats) = match read_reply(&mut read).await? {
+        let (lease, heartbeats, cancels) = match read_reply(&mut read).await? {
             DataResponse::SessionOpened {
                 lease,
                 lease_id,
                 expires_at_ms,
                 heartbeats,
+                cancels,
             } => (
                 HeldLease {
                     token: lease,
@@ -259,6 +296,7 @@ impl DaemonSession {
                     expires_at_ms,
                 },
                 heartbeats,
+                cancels,
             ),
             DataResponse::Error { message, .. } => return Err(refused(&message)),
             _ => return Err(refused("unexpected daemon response")),
@@ -276,6 +314,7 @@ impl DaemonSession {
             pending,
             heard,
             heartbeats,
+            cancels,
         }))
     }
 }

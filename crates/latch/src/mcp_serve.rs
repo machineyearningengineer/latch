@@ -215,7 +215,8 @@ pub(crate) async fn serve(
 
         let serve = Arc::clone(&serve);
         let out = out_tx.clone();
-        handlers.spawn(async move {
+        let tracked = id.clone();
+        let work = handlers.spawn(async move {
             let (reply, announce, received) = serve
                 .answer(&id, &method, &params, negotiated, shown, legacy_session)
                 .await;
@@ -229,6 +230,7 @@ pub(crate) async fn serve(
                 let _ = out.send((list_changed(), None)).await;
             }
         });
+        admission.track(&tracked, work);
         while handlers.try_join_next().is_some() {}
     }
 
