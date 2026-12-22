@@ -235,6 +235,7 @@ pub(super) fn initialize_file(
     if daemon_start {
         conn.execute_batch(TASKS_DDL)?;
         add_task_selection(conn)?;
+        conn.execute_batch(super::browser::BROWSER_DDL)?;
     }
     Ok(())
 }
