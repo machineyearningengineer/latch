@@ -228,7 +228,8 @@ transcript.
   - localStorage keys, IndexedDB records (database, store, canonical JSON
     key) and OPFS files, by origin;
   - a logged-in check: fetch a URL at one of the origins; logged in means
-    a listed status and a final path that is not the signed-out path.
+    a listed status and, when the recipe gives a signed-out path, a final
+    path that is not it.
 
   localStorage, IndexedDB and OPFS items are the origin's first-party
   storage in a top-level context. Partitioned (third-party) storage is

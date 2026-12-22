@@ -25,11 +25,12 @@ pub const COOKIE_SIZE_LIMIT: usize = 4096;
 /// host-only flag, path and partition; the rest by origin and name); an
 /// IndexedDB key that is canonical JSON of a string, integer or array of
 /// those; an IndexedDB value that is JSON under the parse stage's rules; no
-/// `.` or `..` in an OPFS path, a cookie path or the signed-out path (none
-/// of them may hold `%` or `\`, so these are the only spellings); a
-/// cookie prefix's rules (`__Secure-` is secure; `__Host-` is secure,
-/// host-only and at
-/// `/`; `__Http-` and `__Host-Http-` are also HttpOnly); no dot segment in
+/// `.` or `..` in an OPFS path, a cookie path or the signed-out path (an
+/// OPFS name is literal and holds no `\`; a cookie or signed-out path holds
+/// neither `%` nor `\`, so these are the only spellings of a dot segment);
+/// a cookie prefix's rules (`__Secure-` is secure; `__Host-` is secure,
+/// host-only and at `/`; `__Http-` and `__Host-Http-` are also HttpOnly);
+/// no dot segment in
 /// a cookie path; and in a jar, at least one item, a partitioned or
 /// `SameSite=None` cookie is secure and a cookie's name and value fit in
 /// 4096 bytes.
