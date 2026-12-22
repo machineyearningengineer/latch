@@ -272,3 +272,11 @@ impl P3Driver {
 fn p3_random_traces() -> impl Driver {
     P3Driver::default()
 }
+
+/// The same, from a seed whose traces reach every path `replay-check.mjs
+/// --cover` requires.
+#[quint_run(spec = "../p3/p3.qnt", max_samples = 100, max_steps = 30, seed = "0x1")]
+#[ignore = "needs quint on PATH; run by .github/workflows/p3.yml"]
+fn p3_pinned_traces() -> impl Driver {
+    P3Driver::default()
+}

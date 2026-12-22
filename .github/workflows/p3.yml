@@ -99,16 +99,25 @@ jobs:
       - run: sh scripts/formal-tools.sh quint
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Replay 100 traces
+      # The pinned seed's traces reach every path, so coverage is required of
+      # them; the random traces explore and their coverage is reported.
+      - name: Replay 100 traces from the pinned seed, then 100 random ones
         run: |
           eval "$(sh scripts/formal-tools.sh env)"
-          status=0
-          QUINT_VERBOSE=1 cargo test -p latch-connect --test p3 -- --ignored --exact p3_random_traces --nocapture > "$RUNNER_TEMP/replay.log" 2>&1 || status=$?
-          # A summary for the job log; the full log is checked below.
-          grep -E "Generating|Reproduce|test result|panicked" "$RUNNER_TEMP/replay.log" || true
-          if [ "$status" != 0 ]; then
-            tail -200 "$RUNNER_TEMP/replay.log"
-            echo "::error::the P3 replay exited with $status"
-            exit 1
-          fi
-          node spec/p3/replay-check.mjs "$RUNNER_TEMP/replay.log" 100
+          for test in p3_pinned_traces p3_random_traces; do
+            log="$RUNNER_TEMP/$test.log"
+            rc=0
+            QUINT_VERBOSE=1 cargo test -p latch-connect --test p3 -- --ignored --exact "$test" --nocapture > "$log" 2>&1 || rc=$?
+            # A summary for the job log; the full log is checked below.
+            grep -E "Generating|Reproduce|test result|panicked" "$log" || true
+            if [ "$rc" != 0 ]; then
+              tail -200 "$log"
+              echo "::error::the P3 replay $test exited with $rc"
+              exit 1
+            fi
+            if [ "$test" = p3_pinned_traces ]; then
+              node spec/p3/replay-check.mjs "$log" 100 --cover
+            else
+              node spec/p3/replay-check.mjs "$log" 100
+            fi
+          done

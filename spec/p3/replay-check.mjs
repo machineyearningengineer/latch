@@ -4,26 +4,37 @@
 // with QUINT_VERBOSE=1 and --nocapture, and this script requires:
 //   - the replay test itself passed;
 //   - exactly the expected number of traces;
-//   - some trace reached each path the replay is for.
+//   - with --cover, some trace reached each path the replay is for.
+// CI requires coverage of the pinned-seed replay, so it cannot depend on
+// the draw, and reports it for the random one.
 //
-// Usage: node spec/p3/replay-check.mjs <log> <traces>
+// Usage: node spec/p3/replay-check.mjs <log> <traces> [--cover]
 import { readFileSync } from 'node:fs'
 
-const [log, want] = process.argv.slice(2)
-if (!log || !want) {
-  console.error('usage: node spec/p3/replay-check.mjs <log> <traces>')
+const [log, want, flag] = process.argv.slice(2)
+if (!log || !want || (flag && flag !== '--cover')) {
+  console.error('usage: node spec/p3/replay-check.mjs <log> <traces> [--cover]')
   process.exit(2)
 }
+const cover = flag === '--cover'
 const text = readFileSync(log, 'utf8')
 const fail = (msg) => {
   console.error(`::error::P3 replay: ${msg}`)
   process.exit(1)
 }
 
-// CI runs `--exact p3_random_traces`, so the one test that passed is the replay.
+// CI runs one test by --exact, so the one test that passed is that replay.
 if (!/test result: ok\. 1 passed; 0 failed/.test(text)) fail('the replay test did not run and pass')
 const traces = text.split(/\[Trace \d+\]/).slice(1)
 if (traces.length !== Number(want)) fail(`replayed ${traces.length} traces, expected ${want}`)
+// Each trace starts at init and replays at least one step after it.
+for (const [i, trace] of traces.entries()) {
+  const actions = [...trace.matchAll(/\[Step (\d+)\]\s*Action taken: (\w+)/g)]
+  if (actions.length < 2 || actions[0][1] !== '0' || actions[0][2] !== 'init') {
+    fail(`trace ${i + 1} does not start at init and replay a step after it`)
+  }
+  if (actions.slice(1).some((a) => a[2] === 'init')) fail(`trace ${i + 1} runs init again`)
+}
 
 // One step: the action, its nondet picks, and the state after it.
 function steps(trace) {
@@ -76,7 +87,7 @@ for (const trace of traces) {
   for (const p of hit) paths[p] += 1
 }
 for (const [path, n] of Object.entries(paths)) {
-  if (n === 0) fail(`no trace reached ${path}`)
+  if (n === 0 && cover) fail(`no trace reached ${path}`)
   console.log(`${n} traces: ${path}`)
 }
 console.log(`${traces.length} traces replayed`)

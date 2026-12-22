@@ -65,8 +65,10 @@ quint run spec/p3/p3.qnt --invariant SAFETY --max-steps 30 --max-samples 100000
 quint run spec/p3/p3.qnt --invariant SAFETY --observation overspent --max-steps 30 --max-samples 100000
 quint verify spec/p3/p3.qnt --invariant SAFETY --max-steps 5
 node spec/p3/mutants.mjs
-QUINT_VERBOSE=1 cargo test -p latch-connect --test p3 -- --ignored --exact p3_random_traces --nocapture > replay.log 2>&1
-node spec/p3/replay-check.mjs replay.log 100
+QUINT_VERBOSE=1 cargo test -p latch-connect --test p3 -- --ignored --exact p3_pinned_traces --nocapture > pinned.log 2>&1
+node spec/p3/replay-check.mjs pinned.log 100 --cover
+QUINT_VERBOSE=1 cargo test -p latch-connect --test p3 -- --ignored --exact p3_random_traces --nocapture > random.log 2>&1
+node spec/p3/replay-check.mjs random.log 100
 ```
 
 CI (`.github/workflows/p3.yml`) runs all of them on every pull request.
@@ -89,7 +91,8 @@ CI (`.github/workflows/p3.yml`) runs all of them on every pull request.
   more (3 steps: 22 s, 4: 93 s, 5: 9 min on a laptop; 6 did not finish in
   2 hours), so past 5 steps coverage is the scenarios and random traces
   only.
-- **Mutants.** `mutants.mjs` breaks one rule at a time. All 13 mutants are
+- **Mutants.** `mutants.mjs`, on the runner in `spec/tools/mutants.mjs`,
+  breaks one rule at a time. All 13 mutants are
   caught: 10 by a scenario and 3 (`one-scope`, `release-dispatched`,
   `reconcile-twice`) by the random `SAFETY` run. The 5-step bounded check
   from `init` alone also catches 8 of them. The other five (`strict-cap`,
@@ -97,9 +100,15 @@ CI (`.github/workflows/p3.yml`) runs all of them on every pull request.
   `SAFETY` does not state (where the cap's boundary sits, how a finish is
   classified, how long the window is), so the bounded check is not run on
   them; the scenarios pin each rule.
-- **Replay (Quint Connect).** The driver generates 100 random traces of up
-  to 30 steps with `quint run --mbt` and replays each against a fresh
-  ledger, comparing `s.latch` after every step.
+- **Replay (Quint Connect).** The driver generates traces of up to 30 steps
+  with `quint run --mbt` and replays each against a fresh ledger, comparing
+  `s.latch` after every step: 100 from a pinned seed, then 100 random ones.
+  The pinned traces must reach every path the replay is for (a refusal, a
+  charge over its estimate, a hold kept for a person, a rollover, a release,
+  a reconciliation after a crash), so that requirement does not depend on
+  the draw; the random traces' coverage is reported. A failure prints the
+  seed; `QUINT_SEED=<seed>` replays it. No mismatch has been found, so there
+  are no regression traces.
 
 ### The driver
 
