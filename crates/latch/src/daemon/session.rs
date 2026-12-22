@@ -337,17 +337,17 @@ pub(super) async fn serve<F, Fut>(
             let task = streams.spawn({
                 let work = Arc::clone(&work);
                 async move {
-                    // It starts as any request does, held back by an updater. Open, it holds no
+                    // It opens as any request runs, held back by an updater. Open, it holds no
                     // share of the lock, so it never keeps the daemon from being replaced.
-                    let starts = tokio::select! {
+                    let opening = tokio::select! {
                         biased;
-                        _ = stop.wait_for(|stop| *stop) => false,
-                        _ = lock.read() => true,
+                        _ = stop.wait_for(|stop| *stop) => None,
+                        active = lock.read_owned() => Some(active),
                     };
-                    if starts {
+                    if let Some(opening) = opening {
                         drop(replying);
                         stream
-                            .answer(&router, &grant, &route, &event, &params)
+                            .answer(&router, &grant, &route, &event, &params, opening)
                             .await;
                     } else {
                         stream.reply(restarting(), (None, replying)).await;
@@ -452,6 +452,7 @@ struct Stream {
 impl Stream {
     /// Sends the stream's events and then the reply that ends it. A session that reads slowly
     /// slows this down, until the upstream's side has too many waiting and ends the stream.
+    /// `opening` is held until the upstream has been asked.
     async fn answer(
         &self,
         router: &McpRouter,
@@ -459,6 +460,7 @@ impl Stream {
         route: &str,
         event: &str,
         params: &serde_json::Value,
+        opening: tokio::sync::OwnedRwLockReadGuard<()>,
     ) {
         let ended = if self.slot.is_none() {
             Err(Refused::too_many_streams())
@@ -475,7 +477,7 @@ impl Stream {
                     }
                 }
             };
-            let streaming = router.stream_events(route, event, params, grant, notes);
+            let streaming = router.stream_events(route, event, params, grant, notes, opening);
             tokio::join!(streaming, passing).0
         };
         let response = match ended {

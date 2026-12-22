@@ -206,7 +206,7 @@ impl Serve {
         let streaming = async {
             match (&self.link, &self.local_router) {
                 (SessionLink::Local { grant, .. }, Some(router)) => {
-                    let streaming = router.stream_events(&route, &event, params, grant, notes);
+                    let streaming = router.stream_events(&route, &event, params, grant, notes, ());
                     streaming.await
                 }
                 (SessionLink::Daemon(session), _) => {

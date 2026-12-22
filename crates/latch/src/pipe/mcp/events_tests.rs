@@ -60,7 +60,7 @@ impl Fixture {
         let task = tokio::spawn(async move {
             let params = json!({"cursor": cursor, "_meta": {"secret": 1}});
             router
-                .stream_events("browser", "browser.control", &params, &session, tx)
+                .stream_events("browser", "browser.control", &params, &session, tx, ())
                 .await
         });
         Stream { notes, task }
@@ -281,7 +281,7 @@ async fn policy_decides_which_events_are_heard() {
     ] {
         let (tx, _rx) = mpsc::channel(8);
         let params = json!({});
-        let refused = (fix.router).stream_events("browser", event, &params, &session, tx);
+        let refused = (fix.router).stream_events("browser", event, &params, &session, tx, ());
         assert_eq!(refused.await.unwrap_err().code, code, "{event}");
     }
     let params = json!({});
