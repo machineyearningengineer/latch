@@ -13,7 +13,7 @@ use http::{Method, Request, Response, StatusCode};
 use http_body_util::BodyExt;
 use hyper::body::{Frame, Incoming};
 use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::TokioIo;
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
 use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -33,6 +33,7 @@ use crate::hub::state::{HubCtlRequest, HubCtlResponse, HubState};
 use crate::hub::tls::{build_hub_server_config, load_or_generate_hub_cert};
 use crate::hub::webhooks::verify_webhook_signature;
 use crate::pipe::http_proxy::ProxyBody;
+use crate::pipe::http_proxy::stalled::{StreamExecutor, until_stalled};
 use crate::store::Store;
 use crate::store::m4::{NewPrincipal, PrincipalKind, PrincipalRole};
 
@@ -183,9 +184,8 @@ pub async fn start_hub_server(
                                 )
                             }
                         });
-                        let _ = AutoServerBuilder::new(TokioExecutor::new())
-                            .serve_connection(io, svc)
-                            .await;
+                        let server = AutoServerBuilder::new(StreamExecutor);
+                        let _ = until_stalled(server.serve_connection(io, svc)).await;
                     });
                 }
             }

@@ -67,6 +67,8 @@ pub struct HttpActionInput<'a> {
     pub path: &'a str,
     /// The query exactly as forwarded, which the approval binds (#62).
     pub query: Option<&'a str>,
+    /// The user a Hub request acts for, which the approval binds (#119).
+    pub acting_for: Option<&'a str>,
     pub body: &'a [u8],
     pub actor: &'a str,
     pub route_actions: Option<&'a BTreeMap<String, ActionTemplate>>,
@@ -158,6 +160,9 @@ impl ActionCard {
         }
         fields.push(("Affects".to_owned(), affects));
         fields.push(("By".to_owned(), by_val));
+        if let Some(user) = input.acting_for {
+            fields.push(("For".to_owned(), truncate_str(user, 256)));
+        }
 
         Self {
             headline,
@@ -671,6 +676,7 @@ mod tests {
             method: "DELETE",
             path: "/v1/%64ns/rec-42",
             query: None,
+            acting_for: None,
             body: br#"{"domain":"example.com"}"#,
             actor: "codex",
             route_actions: None,
