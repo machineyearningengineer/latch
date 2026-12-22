@@ -365,13 +365,13 @@ or `unknown`.
 Spend caps and OAuth exist only with latch. The shared acceptance suite
 asserts every row above for both providers from
 `seam/v1/suite/policy-matrix.json`; latch-only assertions are declared by
-capability (Wire). Where the table is silent, the suite assumes, pending
-Owen's confirmation: on a site without a grant, `read` at `strict` and
-`input` at `strict` and `default` ask as `navigate` does at that level
-(every time at `strict`; once, then a standing grant, at `default`); input
-to a password field with the type switch off is denied (`policy`) at every
-level; at `trusted`, an operation the person's relaxation does not name is
-decided as at `default`.
+capability (Wire). Where the table is silent, Owen decided (2026-12-22):
+on a site without a grant, `read` at `strict` and `input` at `strict` and
+`default` ask as `navigate` does at that level (every time at `strict`;
+once, then a standing grant, at `default`); input to a password field with
+the type switch off is denied (`policy`) at every level; at `trusted`, an
+operation the person's relaxation does not name is decided as at
+`default`.
 
 ### C4. One approval inbox
 
