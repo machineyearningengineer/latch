@@ -67,9 +67,13 @@ browser, which reaches the many sites that have no API.
 - Each `latch mcp serve` session has its own key and a lease delegated to it
   (`pipe/mcp/session.rs`), held over one proven daemon connection
   (`daemon/session.rs`); its direct calls and `eval` run under that lease.
-  Durable tasks and `latch mcp call` still mint a lease per call. Its events
-  are `events/list` and `events/poll`; Job Harness needs a live event stream,
-  which L3 still has to add.
+  Durable tasks and `latch mcp call` still mint a lease per call. The
+  events of a kept-alive stdio server (SEP-3415) reach the agent as
+  `<route>__<event>` through `events/list`, `events/poll` and
+  `events/stream`, beside running calls. latch keeps no cursor: a stream that
+  ends is opened again from the agent's last one. To policy an event is a
+  read-only tool, so `blocked_tools = ["browser_control"]` hides
+  `browser.control`. Events of HTTP servers are not forwarded yet.
 - The README comparison with Cloudflare `federated_credentials` is in #36.
 - Each agent session has its own upstream connections: a keep-alive stdio
   process of its own, and an HTTP `Mcp-Session-Id` pinned under its lease,

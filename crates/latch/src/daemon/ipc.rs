@@ -10,6 +10,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 use crate::custody::CustodyError;
+use crate::pipe::mcp::events::Refused;
 use crate::pipe::mcp::protocol::McpCallResult;
 use crate::pipe::mcp::{McpError, NamespacedTool, RouteSummary};
 use crate::process::ensure_not_inside_lease;
@@ -147,6 +148,26 @@ pub enum DataRequest {
         /// The session reads `{"progress": id, "params": ...}` for requests that ask for it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         progress: bool,
+        /// The session reads `{"event": id, ...}` for streams it opens, and sends the
+        /// `*_events` requests only to a daemon that says it answers them.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        events: bool,
+    },
+    /// The events `route`'s server offers (`events/list`), under their own names.
+    ListEvents {
+        route: String,
+    },
+    /// `events/poll` for one event of a route, on an agent session.
+    PollEvents {
+        route: String,
+        event: String,
+        params: Value,
+    },
+    /// `events/stream` for one event of a route, on an agent session. Its reply ends it.
+    StreamEvents {
+        route: String,
+        event: String,
+        params: Value,
     },
     ListRoutes,
     ListTools {
@@ -316,6 +337,17 @@ pub enum DataResponse {
         /// The daemon sends progress, as the session asked.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         progress: bool,
+        /// The daemon answers `*_events` requests and sends events, as the session asked.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        events: bool,
+    },
+    /// The result of an `events/*` request; a stream's says only that it is over.
+    Events {
+        result: Value,
+    },
+    /// The JSON-RPC error of an `events/*` request.
+    EventsRefused {
+        error: Refused,
     },
 }
 
