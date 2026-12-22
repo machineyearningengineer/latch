@@ -44,7 +44,7 @@ const races = [
   'an exchange answered after the revoke',
   'a chunk sent after the revoke',
   'an end sent after the revoke, then the cut read',
-  'a chunk written before the revoke, read after it',
+  'a chunk written before the revoke, read after it, then the cut',
   'a stream open at the revoke, closed by it',
   'a request after the revoke',
 ]
@@ -56,6 +56,8 @@ for (const trace of traces) {
   let answered = 0
   let gotAtRevoke = {}
   const lateEnd = new Set()
+  // Streams that read a chunk after the revoke, credited once they read the cut.
+  const readLate = new Set()
   let prev = null
   for (const s of steps(trace)) {
     const r = s.picks.r
@@ -75,12 +77,15 @@ for (const trace of traces) {
     } else if (revoked && s.action === 'lateFinish') {
       lateEnd.add(r)
     } else if (revoked && s.action === 'read') {
-      if (Number(s.got[r]) > Number(gotAtRevoke[r])) hit.add('a chunk written before the revoke, read after it')
+      if (Number(s.got[r]) > Number(gotAtRevoke[r])) readLate.add(r)
       if (lateEnd.has(r) && s.stream[r] === 'cut' && prev?.stream[r] === 'open') {
         hit.add('an end sent after the revoke, then the cut read')
       }
     } else if (revoked && s.action === 'open') {
       hit.add('a request after the revoke')
+    }
+    for (const k of readLate) {
+      if (s.stream[k] === 'cut') hit.add('a chunk written before the revoke, read after it, then the cut')
     }
     prev = s
   }
@@ -90,4 +95,8 @@ for (const [race, n] of Object.entries(reached)) {
   if (n === 0) fail(`no trace reached ${race}`)
   console.log(`${n} traces: ${race}`)
 }
+// What became of the upstream's sends after the revoke (see the driver's `late`).
+const late = {}
+for (const m of text.matchAll(/p1-late: (.+)/g)) late[m[1]] = (late[m[1]] ?? 0) + 1
+for (const [what, n] of Object.entries(late)) console.log(`${n} late sends: ${what}`)
 console.log(`${traces.length} traces replayed`)

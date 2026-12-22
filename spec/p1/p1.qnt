@@ -165,6 +165,8 @@ module p1 {
     // The client read the cut after the upstream's late end.
     endThenCut: int -> bool,
     lateAdmit: int,
+    // The relay host admitted after it had cut the lease.
+    admittedCut: bool,
     raced: bool,
   }
 
@@ -203,6 +205,7 @@ module p1 {
     lateEnd: STREAMS.mapBy(_ => false),
     endThenCut: STREAMS.mapBy(_ => false),
     lateAdmit: NONE,
+    admittedCut: false,
     raced: false,
   }
 
@@ -382,7 +385,7 @@ module p1 {
   // The relay host admits something that needs a provider decision.
   action relayAdmit = all {
     canAdmit,
-    s' = { ...s, lateAdmit: if (revoked) s.now else s.lateAdmit },
+    s' = { ...s, lateAdmit: if (revoked) s.now else s.lateAdmit, admittedCut: s.admittedCut or s.relay.cut },
   }
 
   action tick = all {
@@ -452,6 +455,8 @@ module p1 {
   // C5: a relay host that applied the entry has cut, and nothing is admitted
   // later than TIMEOUT after the revoke, however the channel behaves.
   val appliedCuts = s.relay.known >= 1 implies s.relay.cut
+  // A relay host that has cut the lease admits nothing more on it.
+  val cutRefuses = not(s.admittedCut)
   val cutBound = s.lateAdmit != NONE implies s.lateAdmit - s.revokedAt <= TIMEOUT
   // Relay closure: once TIMEOUT has passed since the revoke, the relay host
   // can admit nothing.
@@ -459,7 +464,7 @@ module p1 {
 
   val SAFETY = and {
     noAdmitAfterRevoke, noBytesAfterRevoke, cutAtRevoke, cutNotDone, noExchangeAfterRevoke,
-    appliedCuts, cutBound, closedAfterTimeout,
+    appliedCuts, cutRefuses, cutBound, closedAfterTimeout,
   }
 
   // Observations: states SAFETY constrains, each of which CI requires some

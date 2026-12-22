@@ -53,6 +53,9 @@ const MUTANTS = [
   ['stale-admit', 'the relay host admits with a stale heartbeat',
     'val canAdmit = s.relay.up and synced and fresh and not(s.relay.cut)',
     'val canAdmit = s.relay.up and synced and not(s.relay.cut)', 'init'],
+  ['cut-admits', 'the relay host admits after it has cut the lease',
+    'val canAdmit = s.relay.up and synced and fresh and not(s.relay.cut)',
+    'val canAdmit = s.relay.up and synced and fresh', 'init'],
   ['unsynced-admit', 'the relay host admits with its revocation log behind',
     'val canAdmit = s.relay.up and synced and fresh and not(s.relay.cut)',
     'val canAdmit = s.relay.up and fresh and not(s.relay.cut)'],
@@ -160,7 +163,12 @@ function verify(file, init) {
   // default port, another checkout's included.
   const server = process.env.QUINT_SERVER ? ['--server-endpoint', process.env.QUINT_SERVER] : []
   const r = quint(['verify', file, '--init', init, '--invariant', 'SAFETY', '--max-steps', WINDOW_STEPS, ...server], 'verifying')
-  if (r.status === 'violation') return true
+  // Apalache reports a deadlock (no enabled step) as a violation too; only a
+  // counterexample to SAFETY is a catch, as in spec/p6/mutants.mjs.
+  if (r.status === 'violation') {
+    if (r.message === 'found a counterexample') return true
+    throw new Error(`quint verify: violation that is not a SAFETY counterexample: ${JSON.stringify(r.message)}`)
+  }
   if (r.status !== 'ok') throw new Error(`quint verify: unexpected status ${JSON.stringify(r.status)}`)
   return false
 }

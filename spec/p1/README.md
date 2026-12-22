@@ -55,6 +55,7 @@ either (see Known bugs): a chunk ready at the same moment as the revoke
 | `cutNotDone` | A stream open at the revoke ends cut, never done. |
 | `noExchangeAfterRevoke` | After the revoke: no provider call, no credentialed request upstream and no cached credentials, whether the exchange was asked after the revoke, asked before and answered after, or cached before. The model takes the revoke check and the provider call as one step; in latch a check that passed just before the revoke can still call the provider (#78), whose answer is then refused. The cache part is checked in the model only (#74). |
 | `appliedCuts` | A relay host that applied the revoke entry has cut the lease. |
+| `cutRefuses` | A relay host that has cut the lease admits nothing more on it. |
 | `cutBound` | The relay host admits nothing later than `TIMEOUT` after the revoke, however the channel behaves (SEAM C5). |
 | `closedAfterTimeout` | Once `TIMEOUT` has passed since the revoke, the relay host cannot admit. |
 
@@ -106,9 +107,10 @@ CI (`.github/workflows/p1.yml`) runs all of them on every pull request.
   `scripts/formal-tools.sh`) checks `SAFETY` over every trace of up to 12
   steps from `init`. Each race the scenarios script fits in 12 steps. Past
   12 steps, coverage is the random traces only.
-- **Mutants.** `mutants.mjs` breaks one rule at a time. All 18 mutants are
-  caught: 17 by a scenario and `revoke-no-cut` by the random `SAFETY` run.
-  The 12-step bounded check from `init` alone also catches 14 of them. The
+- **Mutants.** `mutants.mjs` breaks one rule at a time. All 19 mutants are
+  caught: 17 by a scenario, and `revoke-no-cut` and `cut-admits` by the
+  random `SAFETY` run. The 12-step bounded check from `init` alone also
+  catches 15 of them. The
   other four (`unsynced-admit`, `stale-heartbeat`, `warm-start`,
   `welcome-position`) change relay rules that `SAFETY` does not state, so
   the bounded check is not run on them; the scenarios pin each rule. (Run
@@ -120,8 +122,8 @@ CI (`.github/workflows/p1.yml`) runs all of them on every pull request.
   fails CI unless the replay test ran and passed, replayed exactly 100
   traces, and some trace reached each race, on the stream it names: an
   exchange answered after the revoke; a chunk sent after it; an end sent
-  after it and then the cut read on that stream; a read after it that the
-  stream's reads at the revoke do not account for; a stream open at the
+  after it and then the cut read on that stream; a chunk written before it
+  and read after it, then the cut read, on the same stream; a stream open at the
   revoke and closed by it; and a request after it. Run against a model
   with a wrong rule (a late chunk written, a cut read as a clean end, or a
   revoke that does not close), the replay fails. A failure prints the seed; `QUINT_SEED=<seed>` replays it. No
@@ -142,9 +144,9 @@ has read of it.
 | Action | Driver call |
 |---|---|
 | `open(r)` | `GET /l/<token>/up/local/stream/s<r>` through the proxy, until the response head |
-| `chunk(r)`, `finish(r)` | the upstream sends a chunk or its end; the driver waits until latch has written it to the client's connection |
-| `lateChunk(r)`, `lateFinish(r)` | the upstream sends a chunk or its end after the revoke; the driver collects anything latch writes within 300 ms |
-| `revoke` | `HttpProxyState::revoke_lease`, then up to 10 s for latch to close every stream whose end it had not written |
+| `chunk(r)`, `finish(r)` | the upstream writes a chunk or its end to latch; latch must write it to the client's connection within 10 s, or the trace fails |
+| `lateChunk(r)`, `lateFinish(r)` | the upstream tries to write a chunk or its end after the revoke, and the driver waits for the attempt to end: written, failed, or the upstream's connection already gone because latch closed it (the log counts each, as `p1-late:`). If the client's connection is still open, the driver watches it for 300 ms. Latch has normally closed it at the revoke, so this step shows that nothing the upstream does after the revoke reopens or writes to a closed stream. |
+| `revoke` | `HttpProxyState::revoke_lease`, then the driver reads every connection latch has not closed, ended streams' included, until it closes, all within one 10 s deadline from the revoke |
 | `read(r)` | the client takes the next frame: a chunk, the end, or the connection closing without it (the cut) |
 | `ask` | a request on `s3`; waiting while the STS call is held, else its outcome |
 | `answer` | the STS answers; the request's outcome |
