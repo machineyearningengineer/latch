@@ -28,7 +28,7 @@ fn memchr_matches_core() {
     // Three letters up to 12 bytes, and two up to 17, past the two words
     // where core's word-at-a-time loop starts.
     for text in every(b"/a.", 12).into_iter().chain(every(b"/a", 17)) {
-        for x in [b'/', b'a', b'.', b'%'] {
+        for x in *b"/a.%" {
             assert_eq!(stubs::memchr(x, &text), text.iter().position(|&b| b == x));
             let text = std::str::from_utf8(&text).unwrap();
             assert_eq!(stubs::memchr(x, text.as_bytes()), text.find(char::from(x)));
