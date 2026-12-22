@@ -1,5 +1,6 @@
 // Runs inbox.js against a stand-in page, browser and Hub, with a clock the test moves:
-// node inbox_test.mjs. Browser push calls that never settle must not hold up the inbox.
+// node inbox_test.mjs. Browser push calls that never settle must not hold up the inbox, and
+// a refresh must not undo the first of the two taps that unpair a device.
 import { readFileSync } from 'node:fs'
 import assert from 'node:assert/strict'
 
@@ -28,6 +29,7 @@ function tick(ms) {
   }
 }
 set('setTimeout', (run, ms) => { const t = { run, at: clock + ms }; timers.push(t); return t })
+Date.now = () => clock
 set('clearTimeout', (t) => { timers = timers.filter((x) => x !== t) })
 set('setInterval', (run, ms) => { const t = { run, at: clock + ms, every: ms }; timers.push(t); return t })
 
@@ -53,7 +55,7 @@ async function open({ permission, push, ready = Promise.resolve() }) {
   timers = []
   const ids = {}
   for (const [tag, id] of html.matchAll(/<[^>]* id="([^"]+)"[^>]*>/g)) ids[id] = Object.assign(element(), { hidden: / hidden/.test(tag) })
-  const hub = { items: [], push: false, ops: [], vapid: 'AQID' }
+  const hub = { items: [], devices: [], push: false, ops: [], vapid: 'AQID' }
   set('window', globalThis)
   set('document', { getElementById: (id) => ids[id], createElement: element, addEventListener() {}, hidden: false })
   set('location', { origin: 'https://hub.test', host: 'hub.test', hash: '' })
@@ -79,7 +81,7 @@ async function open({ permission, push, ready = Promise.resolve() }) {
     hub.ops.push(op)
     let data = {}
     if (op.type === 'list') {
-      data = { items: hub.items, browser: [], grants: [], devices: [], next: {}, passkey: true, push: hub.push, vapid: hub.vapid, viewer: null, now_ms: 0 }
+      data = { items: hub.items, browser: [], grants: [], devices: hub.devices, next: {}, passkey: true, push: hub.push, vapid: hub.vapid, viewer: null, now_ms: 0 }
     }
     if (op.type === 'deny') hub.items = hub.items.filter((i) => i.id !== op.gate)
     if (op.type === 'subscribe') hub.push = true
@@ -154,4 +156,33 @@ for (const stuck of [
   assert.equal(page.ids['notify-button'].disabled, false)
 }
 
-console.log('a push service that never answers does not hold up the inbox')
+// Unpairing takes two taps within 20 s, however often the list is drawn again.
+{
+  const page = await open({ permission: 'default', push: {} })
+  const { hub, ids } = page
+  const poll = async () => {
+    const before = page.sent('list')
+    const drawn = ids.devices.children[0]
+    tick(15000)
+    await until('the list is drawn again', () => page.sent('list') > before && ids.devices.children[0] !== drawn)
+  }
+  const buttons = () => all(ids.devices).filter((n) => n.onclick)
+  hub.devices = [{ kid: 'a', label: 'Phone', paired_at_ms: 0 }, { kid: 'b', label: 'Laptop', paired_at_ms: 0 }]
+  await poll()
+
+  buttons()[0].onclick()
+  await poll()
+  assert.deepEqual(buttons().map((b) => b.textContent), ['Tap again to unpair', 'Unpair'])
+  await poll()
+  assert.deepEqual(buttons().map((b) => b.textContent), ['Unpair', 'Unpair'], 'the first tap expired')
+  buttons()[0].onclick()
+  await settle()
+  assert.equal(page.sent('unpair'), 0, 'a tap after the expiry only arms it again')
+
+  await poll()
+  buttons()[0].onclick()
+  await until('the device is unpaired', () => page.sent('unpair') === 1)
+  assert.equal(hub.ops.find((o) => o.type === 'unpair').kid, 'a')
+}
+
+console.log('the inbox page keeps working while a push service hangs, and unpairs on two taps')

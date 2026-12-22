@@ -249,15 +249,23 @@ function standingGrant(g) {
     node('div', { className: 'row' }, revoke))
 }
 
+// The device whose first unpair tap waits for the second, kept across refreshes for 20 s.
+let armed = { kid: null, until: 0 }
+const ARMED_FOR = 20000
+
 function pairedDevice(d) {
-  const unpair = node('button', { className: 'deny', textContent: d.this ? 'Unpair this device' : 'Unpair' })
-  let armed = false
+  const unpair = node('button', { className: 'deny' })
+  const isArmed = () => armed.kid === d.kid && Date.now() < armed.until
+  const label = () => { unpair.textContent = isArmed() ? 'Tap again to unpair' : d.this ? 'Unpair this device' : 'Unpair' }
+  label()
   unpair.onclick = () => {
-    if (!armed) {
-      armed = true
-      unpair.textContent = 'Tap again to unpair'
+    if (!isArmed()) {
+      armed = { kid: d.kid, until: Date.now() + ARMED_FOR }
+      label()
+      setTimeout(() => { if (!busy) refresh() }, ARMED_FOR)
       return
     }
+    armed = { kid: null, until: 0 }
     act(unpair, async () => {
       await api({ type: 'unpair', kid: d.kid })
       if (d.this) {

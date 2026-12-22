@@ -264,7 +264,7 @@ Every inbox request is signed by the device key over the Hub's origin and the ex
 
 A new waiting request sends one Web Push to each subscribed device. The push is encrypted to the device (`aes128gcm`, RFC 8291) and carries only the request's ID; the notification always reads "Something is waiting for you." Tapping it opens the inbox at that request, which approves nothing by itself. A push that is lost, late or repeated changes nothing: the inbox is the source of truth, each request is announced once, and a push service that fails is not retried. The Hub signs pushes with its own VAPID key, kept `0600` in `inbox-vapid.p8` in the state directory, and accepts subscriptions only on the browsers' push services (Apple, Google, Mozilla, Microsoft). A push service that reports a subscription gone deletes it; unpairing a device deletes its subscription.
 
-To check a real phone end to end, run [scripts/live/inbox-phone.sh](../scripts/live/inbox-phone.sh); it runs its own Hub apart from your everyday one and lists what to check.
+To check a real phone end to end, run [scripts/live/inbox-phone.sh](../scripts/live/inbox-phone.sh); it runs its own Hub apart from your everyday one and lists what to check. An iPhone simulator covers everything except push delivery, which needs a real phone.
 
 [Inbox on a phone](approvals/inbox-mobile.png), [browser requests and standing grants](approvals/inbox-browser.png) and [pairing](approvals/inbox-pair.png)
 
