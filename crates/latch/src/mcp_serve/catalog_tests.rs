@@ -197,12 +197,8 @@ fn a_tool_that_differs_from_what_the_client_received_is_refused() {
     assert!(!refused(&back, &shown));
 
     // Listed directly, `tools/list` is what delivers definitions.
-    assert_eq!(
-        Catalog::new(vec![tool("a", "b", "")], false, false)
-            .listing()
-            .len(),
-        1
-    );
+    let direct = Catalog::new(vec![tool("a", "b", "")], false, false);
+    assert!(direct.listing().contains_key("a__b"));
     assert!(back.listing().is_empty());
 }
 
@@ -226,6 +222,13 @@ fn a_page_never_continues_in_another_catalog() {
     assert!(page(&changed, &next).unwrap_err().contains("Search again"));
     let next = rows(&changed, json!({})).last().unwrap()["nextOffset"].clone();
     page(&changed, &next).unwrap();
+    // A whole number written as a float is the same place.
+    let float = json!(next.as_f64().unwrap());
+    page(&changed, &float).unwrap();
+    assert!(page(&first, &float).is_err());
+    assert!(!starts_search(
+        &json!({"name":SEARCH,"arguments":{"offset":45.0}})
+    ));
     assert!(page(&first, &next).is_err());
 }
 
@@ -236,8 +239,14 @@ fn one_tool_with_a_large_schema_and_description_arrives_whole() {
         .map(|i| (format!("field_{i}"), json!({"type":"string"})))
         .collect();
     large.input_schema = json!({"type":"object","properties":fields});
-    // `search` checks that the reply was not cut.
-    let (found, seen) = search(&compact(vec![large]), json!({"query":"real__large"}));
+    // `search` checks that the reply was not cut. Nor is it with many silent routes to name.
+    let silent = (0..200)
+        .map(|i| format!("{i:03}{}", "r".repeat(61)))
+        .collect();
+    let catalog = Catalog::renew(None, vec![large], silent, true, false);
+    let (mut found, seen) = search(&catalog, json!({"query":"real__large"}));
+    let note = found.remove(0);
+    assert_eq!(note["unavailable"][20], "and 180 more");
     assert_eq!(
         found[0]["inputSchema"]["properties"]
             .as_object()
@@ -260,4 +269,22 @@ fn an_exact_name_wins_over_the_same_name_in_another_case() {
     assert_eq!(names(&catalog, "real__getItem"), ["real__getItem"]);
     assert_eq!(names(&catalog, "REAL__GETITEM").len(), 2);
     assert_eq!(names(&catalog, "findPost")[0], "real__find_post");
+}
+
+#[test]
+fn a_short_name_that_comes_to_mean_another_tool_is_refused() {
+    let direct = |route: &str, name: &str| Catalog::new(vec![tool(route, name, "")], false, false);
+    let old = direct("foo_bar", "get");
+    let new = direct("bar", "get_foo");
+    assert_eq!(old.listed[0]["name"], new.listed[0]["name"]);
+    let call = |catalog: &Catalog, seen: &Seen| {
+        catalog
+            .resolve("get_foo_bar", json!({}), false, seen)
+            .map(|_| ())
+    };
+    call(&old, &old.listing()).unwrap();
+    assert_eq!(call(&new, &old.listing()).unwrap_err(), CHANGED);
+    let mut seen = old.listing();
+    seen.extend(new.listing());
+    call(&new, &seen).unwrap();
 }

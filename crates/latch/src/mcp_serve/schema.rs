@@ -182,18 +182,54 @@ pub(crate) fn strict(schema: &mut Value) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Some generators write the whole input as one reference beside its definitions.
+/// Some generators write the whole input as one reference beside its definitions. Puts the
+/// fields it leads to at the root, and drops each definition that nothing refers to any more.
 fn inline_root(schema: &mut Value) {
-    let found = schema.get("$ref").and_then(|r| target(schema, r)).cloned();
-    if let (Some(Value::Object(found)), Some(fields)) = (found, schema.as_object_mut())
+    let mut followed = Vec::new();
+    while followed.len() < MAX_DEPTH
         && !["properties", "required", "additionalProperties"]
             .iter()
-            .any(|k| fields.contains_key(*k))
+            .any(|k| schema.get(k).is_some())
+        && let Some(reference) = schema.get("$ref").cloned()
+        && let Some(Value::Object(found)) = target(schema, &reference).cloned()
+        && let Some(fields) = schema.as_object_mut()
+        && let Value::String(reference) = reference
     {
         fields.remove("$ref");
         for (keyword, value) in found {
             fields.entry(keyword).or_insert(value);
         }
+        followed.push(reference);
+    }
+    for reference in followed {
+        let Some((group, name)) = reference
+            .strip_prefix("#/")
+            .and_then(|path| path.split_once('/'))
+            .filter(|(group, name)| {
+                ["$defs", "definitions"].contains(group) && !name.contains(['/', '~', '%'])
+            })
+        else {
+            continue;
+        };
+        let Some(unused) = schema[group].as_object_mut().and_then(|d| d.remove(name)) else {
+            continue;
+        };
+        if refers(schema, &reference) {
+            schema[group][name] = unused;
+        }
+    }
+}
+
+/// Whether a reference anywhere in `schema` leads to `definition` or into it.
+fn refers(schema: &Value, definition: &str) -> bool {
+    match schema {
+        Value::Object(fields) => fields.iter().any(|(keyword, value)| {
+            let into = value.as_str().and_then(|r| r.strip_prefix(definition));
+            (keyword == "$ref" && into.is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
+                || refers(value, definition)
+        }),
+        Value::Array(items) => items.iter().any(|item| refers(item, definition)),
+        _ => false,
     }
 }
 

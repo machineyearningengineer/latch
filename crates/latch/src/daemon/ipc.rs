@@ -263,6 +263,9 @@ pub enum DataResponse {
     },
     EvalResult {
         value: Value,
+        /// The definition of each tool the value shows, as a fingerprint by tool ID.
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        shown: std::collections::BTreeMap<String, String>,
     },
     Logs {
         lines: Vec<String>,

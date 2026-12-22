@@ -18,22 +18,25 @@ impl McpRouter {
     ) -> Result<Value, McpError> {
         self.eval_luau_seen(script, allowed_routes, blocked_tools, Seen::new())
             .await
+            .map(|(value, _)| value)
     }
 
     /// [`Self::eval_luau`] for a caller that received the tool definitions in `seen`. A
-    /// `latch.call` to a tool that changed since is refused.
+    /// `latch.call` to a tool that changed since is refused. Also returns the definitions that
+    /// the script's value shows, if it passes on rows from `latch.search`.
     pub async fn eval_luau_seen(
         self: &Arc<Self>,
         script: &str,
         allowed_routes: Option<Vec<String>>,
         blocked_tools: Vec<String>,
         seen: Seen,
-    ) -> Result<Value, McpError> {
+    ) -> Result<(Value, Seen), McpError> {
         struct RouterEvalHost {
             router: Arc<McpRouter>,
             allowed_routes: Option<BTreeSet<String>>,
             blocked_tools: BTreeSet<String>,
             seen: Seen,
+            found: std::sync::Mutex<Seen>,
         }
 
         impl RouterEvalHost {
@@ -118,7 +121,20 @@ impl McpRouter {
                     if !self.blocked_tools.is_empty() {
                         tools.retain(|t| !self.is_blocked(&t.wire_name, &t.tool));
                     }
-                    tools.retain_mut(|t| crate::mcp_serve::catalog::normalize(t).is_ok());
+                    let mut found = Seen::new();
+                    tools.retain_mut(|t| {
+                        let selection =
+                            crate::mcp_serve::catalog::fingerprint(&t.input_schema, &t.annotations);
+                        let usable = crate::mcp_serve::catalog::normalize(t).is_ok();
+                        if usable {
+                            found.insert(t.wire_name.clone(), selection);
+                        }
+                        usable
+                    });
+                    self.found
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend(found);
                     serde_json::to_value(tools).map_err(|e| e.to_string())
                 })
             }
@@ -126,18 +142,56 @@ impl McpRouter {
 
         let allowed_set = allowed_routes.map(|v| v.into_iter().collect());
         let blocked_set = blocked_tools.into_iter().collect();
-        let host: Arc<dyn EvalHost> = Arc::new(RouterEvalHost {
+        let host = Arc::new(RouterEvalHost {
             router: Arc::clone(self),
             allowed_routes: allowed_set,
             blocked_tools: blocked_set,
             seen,
+            found: std::sync::Mutex::default(),
         });
-        self.eval_pool
-            .run_script(script, host, DEFAULT_WALL_CLOCK_TIMEOUT)
+        let value = self
+            .eval_pool
+            .run_script(
+                script,
+                Arc::clone(&host) as Arc<dyn EvalHost>,
+                DEFAULT_WALL_CLOCK_TIMEOUT,
+            )
             .await
             .map_err(|e| match e {
                 EvalError::OutcomeUnknown(reason) => McpError::OutcomeUnknown(reason),
                 other => McpError::Upstream(other.to_string()),
-            })
+            })?;
+        let mut shown = Seen::new();
+        let found = host.found.lock().unwrap_or_else(|e| e.into_inner());
+        definitions_in(&value, &found, &mut shown);
+        drop(found);
+        Ok((value, shown))
+    }
+}
+
+/// Collects the searched tools whose row, input schema included, is somewhere in `value`.
+fn definitions_in(value: &Value, found: &Seen, shown: &mut Seen) {
+    if found.is_empty() {
+        return;
+    }
+    if let Some((name, selection)) = value["wire_name"]
+        .as_str()
+        .filter(|_| value["input_schema"].is_object())
+        .and_then(|name| found.get_key_value(name))
+    {
+        shown.insert(name.clone(), selection.clone());
+    }
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                definitions_in(item, found, shown);
+            }
+        }
+        Value::Object(fields) => {
+            for field in fields.values() {
+                definitions_in(field, found, shown);
+            }
+        }
+        _ => {}
     }
 }

@@ -215,7 +215,8 @@ pub(crate) fn matches_selection(
     fingerprint(&def.input_schema, &def.annotations) == expected
 }
 
-/// The definition of each tool the client last received, as a fingerprint by tool ID.
+/// The definition of each tool the client last received, as a fingerprint by tool ID. For a
+/// tool listed directly it also holds the ID behind the listed name.
 pub type Seen = BTreeMap<String, String>;
 
 pub enum Dispatch {
@@ -278,7 +279,9 @@ impl Catalog {
     /// The definitions a client has after reading [`Self::listed`].
     pub fn listing(&self) -> Seen {
         let direct = self.tools.iter().filter(|_| !self.compact);
-        direct.map(Entry::seen).collect()
+        direct
+            .flat_map(|e| [e.seen(), (alias(&e.tool), e.tool.wire_name.clone())])
+            .collect()
     }
 
     fn build(
@@ -429,6 +432,14 @@ impl Catalog {
                 .iter()
                 .find(|e| e.tool.wire_name == name || alias(&e.tool) == name)
                 .ok_or(UNKNOWN)?;
+            // The same short name can come to mean another route's tool.
+            if name != found.tool.wire_name
+                && seen
+                    .get(name)
+                    .is_some_and(|known| *known != found.tool.wire_name)
+            {
+                return Err(CHANGED.into());
+            }
             (found.tool.wire_name.clone(), args)
         };
         let entry = self
@@ -449,7 +460,7 @@ impl Catalog {
 
     fn search(&self, args: &Value, legacy: bool) -> Result<(Value, Seen), String> {
         let query = args["query"].as_str().unwrap_or_default().trim();
-        let cursor = args["offset"].as_u64().unwrap_or(0);
+        let cursor = cursor(args);
         let offset = cursor % PAGES;
         if cursor > 0 && cursor / PAGES != self.generation {
             return Err("The tools changed since that page. Search again without offset.".into());
@@ -475,10 +486,10 @@ impl Catalog {
         let single = found.len() == 1;
         let mut results = Vec::new();
         if !legacy && found.is_empty() {
-            results.push(json!({"note":"No tool matched. Try another word, or browse one route.","routes":self.routes()}));
+            results.push(json!({"note":"No tool matched. Try another word, or browse one route.","routes":some(&self.routes())}));
         }
         if !legacy && offset == 0 && !self.unavailable.is_empty() {
-            results.push(json!({"note":"These routes did not answer, so tools may be missing. Search again later.","unavailable":self.unavailable}));
+            results.push(json!({"note":"These routes did not answer, so tools may be missing. Search again later.","unavailable":some(&self.unavailable)}));
         }
         let notes = results.len();
         let mut shown = Seen::new();
@@ -534,6 +545,19 @@ impl Catalog {
         }
         Ok((response, shown))
     }
+}
+
+/// The first names, and how many more there are, so a note stays small.
+fn some<T: AsRef<str>>(names: &[T]) -> Vec<String> {
+    let mut some: Vec<_> = names
+        .iter()
+        .take(20)
+        .map(|n| n.as_ref().to_owned())
+        .collect();
+    if names.len() > some.len() {
+        some.push(format!("and {} more", names.len() - some.len()));
+    }
+    some
 }
 
 /// Size inside a result, where JSON is text and so encoded twice.
@@ -653,8 +677,17 @@ pub fn check_wrapper(params: &Value, read_only: bool) -> Result<(), String> {
 /// Whether a call starts a search, so a stale catalog should be replaced first. Later pages
 /// keep the view their offset counts from.
 pub fn starts_search(params: &Value) -> bool {
-    matches!(params["name"].as_str(), Some(SEARCH | "search"))
-        && params["arguments"]["offset"].as_u64().unwrap_or(0) == 0
+    matches!(params["name"].as_str(), Some(SEARCH | "search")) && cursor(&params["arguments"]) == 0
+}
+
+/// Where a search continues. A whole number may arrive as `45.0`.
+fn cursor(args: &Value) -> u64 {
+    let offset = &args["offset"];
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    offset
+        .as_u64()
+        .or_else(|| offset.as_f64().map(|n| n as u64))
+        .unwrap_or(0)
 }
 
 #[cfg(test)]

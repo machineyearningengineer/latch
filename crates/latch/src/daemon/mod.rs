@@ -641,7 +641,7 @@ async fn handle_data_conn(
             .eval_luau_seen(&script, allowed_routes, blocked_tools, seen)
             .await
         {
-            Ok(value) => DataResponse::EvalResult { value },
+            Ok((value, shown)) => DataResponse::EvalResult { value, shown },
             Err(e) => map_mcp_err(e),
         },
         Ok(DataRequest::Logs { route, limit }) => DataResponse::Logs {

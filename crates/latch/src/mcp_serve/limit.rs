@@ -28,15 +28,23 @@ pub(crate) fn bound(reply: &mut Value) -> bool {
     } else {
         result
     };
-    let whole = size(target) <= MAX_BYTES - ENVELOPE_BYTES;
-    if !shrink(target, MAX_BYTES - ENVELOPE_BYTES) {
+    let fit = shrink(target, MAX_BYTES - ENVELOPE_BYTES);
+    if fit == Fit::Never {
         let id = reply["id"].clone();
         *reply = json!({"jsonrpc":"2.0","id":id,"error":{
             "code":-32000,
             "message":"Response exceeded 32 KiB. The call may have completed. Check before retrying."
         }});
     }
-    whole
+    fit == Fit::Whole
+}
+
+#[derive(PartialEq)]
+enum Fit {
+    /// Nothing is lost, though data repeated as text may be sent once.
+    Whole,
+    Cut,
+    Never,
 }
 
 /// Bytes of a result, without its media.
@@ -130,20 +138,20 @@ fn cut(text: &mut String, mut room: usize) {
     }
 }
 
-/// Shortens an oversized result in place, first blocks first. Returns whether it now fits.
-fn shrink(result: &mut Value, max: usize) -> bool {
+/// Shortens an oversized result in place, first blocks first.
+fn shrink(result: &mut Value, max: usize) -> Fit {
     let full = size(result);
     if full <= max {
-        return true;
+        return Fit::Whole;
     }
     let Some(fields) = result.as_object_mut() else {
-        return false;
+        return Fit::Never;
     };
     let mut content = match fields.remove("content") {
         Some(Value::Array(blocks)) => blocks,
         Some(other) => {
             fields.insert("content".into(), other);
-            return false;
+            return Fit::Never;
         }
         None => Vec::new(),
     };
@@ -164,7 +172,7 @@ fn shrink(result: &mut Value, max: usize) -> bool {
     let whole = rest + content.iter().map(cost).sum::<usize>();
     if whole <= max {
         result["content"] = json!(content);
-        return true;
+        return Fit::Whole;
     }
     let reserved: usize = content
         .iter()
@@ -172,7 +180,7 @@ fn shrink(result: &mut Value, max: usize) -> bool {
         .map(cost)
         .sum();
     let Some(mut room) = max.checked_sub(rest + NOTE_BYTES + reserved) else {
-        return false;
+        return Fit::Never;
     };
     let mut left_out = Vec::new();
     content.retain_mut(|block| {
@@ -212,7 +220,7 @@ fn shrink(result: &mut Value, max: usize) -> bool {
     note.push(']');
     content.push(json!({"type":"text","text":note}));
     result["content"] = json!(content);
-    true
+    Fit::Cut
 }
 
 #[cfg(test)]
@@ -331,6 +339,17 @@ mod tests {
             text("IMPORTANT")
         ]}));
         assert_eq!(r["result"]["content"][1]["text"], "IMPORTANT");
+    }
+
+    #[test]
+    fn a_result_is_complete_unless_data_is_lost() {
+        let complete = |size: usize| {
+            let data = json!({"a":"x".repeat(size)});
+            bound(&mut json!({"id":1,"result":{
+                "content":[{"type":"text","text":data.to_string()}],"structuredContent":data}}))
+        };
+        assert!(complete(20_000), "only the copy goes");
+        assert!(!complete(40_000));
     }
 
     #[test]

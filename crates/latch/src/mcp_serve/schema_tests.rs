@@ -235,6 +235,19 @@ fn a_root_reference_is_inlined_and_an_empty_root_stays_free() {
     for bad in [json!({}), json!({"n":"1"}), json!({"n":1,"m":1})] {
         assert!(check(&s, &bad).is_err());
     }
+    // A chain is followed, and what it leaves unused no longer counts towards the size.
+    let many: serde_json::Map<_, _> = (0..300)
+        .map(|i| (format!("field_{i}"), json!({"type":"string"})))
+        .collect();
+    let s = tightened(json!({"$ref":"#/$defs/A","$defs":{
+        "A":{"$ref":"#/$defs/B"},
+        "B":{"type":"object","properties":{"kid":{"$ref":"#/$defs/Kept"},"n":{"$ref":"#/$defs/Kept/properties/n"}}},
+        "Kept":{"type":"object","properties":{"n":{"type":"integer"}}}
+    }}));
+    assert_eq!(s["$defs"].as_object().unwrap().len(), 1);
+    check(&s, &json!({"kid":{"n":1},"n":2})).unwrap();
+    assert!(check(&s, &json!({"n":"2"})).is_err());
+    tightened(json!({"$ref":"#/$defs/Big","$defs":{"Big":{"type":"object","properties":many}}}));
     for looped in [
         json!({"$ref":"#"}),
         json!({"type":"object","$ref":"#/$defs/A","$defs":{"A":{"$ref":"#/$defs/A"}}}),

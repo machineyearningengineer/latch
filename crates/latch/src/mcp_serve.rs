@@ -212,8 +212,7 @@ pub(crate) async fn serve(
                 .answer(&id, &method, &params, negotiated, shown, legacy_session)
                 .await;
             if !received.is_empty() {
-                let serve = Arc::clone(&serve);
-                ticket.on_delivery(move || serve.received(received));
+                ticket.on_delivery(serve.deliver(received));
             }
             if !ticket.cancelled() {
                 let _ = out.send((reply, Some(ticket))).await;
@@ -349,10 +348,10 @@ impl Serve {
                 self.waiting.notify_one();
             }
         }
-        let view = view.unwrap_or_else(|| Shown {
-            catalog: Arc::default(),
-            seen: Arc::default(),
-        });
+        let mut view = view.unwrap_or_else(Shown::empty);
+        if method == "tools/call" {
+            view.arrived().await;
+        }
         let seen = &view.seen;
         let mut received = Seen::new();
         let view = view.catalog.as_ref();
@@ -528,7 +527,8 @@ async fn handle_tools_call(
         let blocked = repo_blocked_vec;
         return match run_eval_luau(paths, local_router, script, allowed_slice, blocked, seen).await
         {
-            Ok(val) => {
+            Ok((val, shown)) => {
+                *received = shown;
                 let text = serde_json::to_string(&val).unwrap_or_else(|_| "null".to_owned());
                 json!({
                     "jsonrpc": "2.0",
@@ -688,7 +688,7 @@ async fn run_eval_luau(
     allowed_slice: Option<&[String]>,
     blocked_tools: &[String],
     seen: &Seen,
-) -> Result<Value, EvalFailed> {
+) -> Result<(Value, Seen), EvalFailed> {
     let allowed_routes = allowed_slice.map(<[String]>::to_vec);
     let blocked_vec = blocked_tools.to_vec();
     if let Some(router) = local_router {
@@ -711,7 +711,7 @@ async fn run_eval_luau(
     )
     .await;
     match reply {
-        Ok(DataResponse::EvalResult { value }) => Ok(value),
+        Ok(DataResponse::EvalResult { value, shown }) => Ok((value, shown)),
         Ok(DataResponse::Error { code, message }) if code == OUTCOME_UNKNOWN_CODE => {
             Err(EvalFailed::Unknown(message))
         }

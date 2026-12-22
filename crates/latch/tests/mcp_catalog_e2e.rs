@@ -480,6 +480,26 @@ fn a_change_the_client_never_received_stops_calls_and_scripts() {
                     assert!(serve.call("eval", script)["result"].is_object());
                 }
                 assert_eq!(calls(), if compact { 3 } else { 2 });
+
+                // A definition that a script passes on counts too, though no search showed it.
+                if compact {
+                    let find = "return latch.map(latch.search('real__save'), function(t) return t.wire_name end)";
+                    let read = "return latch.search('real__save')";
+                    for (script, tracked) in [(find, false), (read, true)] {
+                        let save = |fields| json!([{"name":"save","inputSchema":{"type":"object","properties":fields}}]).to_string();
+                        fs::write(dir.join("tools.json"), save(json!({"id":text}))).unwrap();
+                        forget_listings(dir);
+                        serve.request("tools/list", json!({}));
+                        let found = serve.call("eval", json!({"script":script}));
+                        assert!(found.to_string().contains("real__save"), "{found}");
+                        fs::write(dir.join("tools.json"), save(json!({"id":text,"force":text}))).unwrap();
+                        forget_listings(dir);
+                        serve.request("tools/list", json!({}));
+                        let script = json!({"script":"return latch.call('real__save', {id='1'})"});
+                        let called = serve.call("eval", script);
+                        assert_eq!(called.to_string().contains("definition changed"), tracked, "{called}");
+                    }
+                }
                 serve.stop();
                 if daemon {
                     assert!(Serve::latch(dir, &["up", "--stop"]).output().unwrap().status.success());
@@ -487,6 +507,59 @@ fn a_change_the_client_never_received_stops_calls_and_scripts() {
             });
         }
     });
+}
+
+/// A client that has read part of a definition does not have it.
+#[test]
+fn a_call_waits_for_the_definition_still_being_written() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let fields = |last: &str| -> Value {
+        let names = (0..490)
+            .map(|i| format!("field_{i}"))
+            .chain([last.to_owned()]);
+        names
+            .map(|n| (n, json!({"type":"string"})))
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    };
+    let tools = |last: &str| {
+        let page = json!({"type":"object","properties":fields(last)});
+        json!([{"name":"get_page","inputSchema":page},
+            {"name":"other","inputSchema":{"type":"object","properties":fields("x")}}])
+    };
+    let mut serve = Serve::start(dir, &tools("old"), "on-demand");
+    serve.search("real__get_page");
+    fs::write(dir.join("tools.json"), tools("new").to_string()).unwrap();
+    forget_listings(dir);
+    serve.request("tools/list", json!({}));
+
+    // Nobody reads these, so the pipe fills up partway through the new definition.
+    let search = |tool: &str| json!({"name":"search_tools","arguments":{"query":tool}});
+    let call = json!({"name":"write_tool","arguments":{"tool":"real__get_page"}});
+    let mut unread = vec![search("real__other"); 3];
+    unread.extend([search("real__get_page"), call]);
+    // How much a pipe holds differs, so try each number of replies ahead of it.
+    for ahead in 0..=3 {
+        for (at, params) in unread[ahead..].iter().enumerate() {
+            let id = format!("{ahead}-{at}");
+            let request = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":params});
+            writeln!(serve.child.stdin.as_mut().unwrap(), "{request}").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        if ahead == 0 {
+            assert!(
+                !dir.join("calls").exists(),
+                "ran before the definition was out"
+            );
+        }
+        for _ in ahead..unread.len() {
+            serve.out.next().unwrap().unwrap();
+        }
+    }
+    // Once it was read, calls ran.
+    assert!(dir.join("calls").exists());
+    serve.stop();
 }
 
 /// Discovery stops waiting after ten seconds, so the session starts without the server's tools.

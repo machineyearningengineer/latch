@@ -82,7 +82,7 @@ impl Admission {
             ids: Arc::clone(&self.ids),
             freed: Arc::clone(&self.freed),
             key,
-            delivered: None,
+            delivery: None,
             _slot: slot,
         })
     }
@@ -101,14 +101,16 @@ impl Admission {
     }
 }
 
+/// Runs as a reply starts to be written. What it returns runs once the whole reply is out.
+pub(super) type Delivery = Box<dyn FnOnce() -> Box<dyn FnOnce() + Send> + Send>;
+
 /// One admitted request. It holds its id and slot until dropped: after its reply is written,
 /// when the reply is discarded, or if its handler panics.
 pub(super) struct Ticket {
     ids: Ids,
     freed: Arc<Notify>,
     key: String,
-    /// Runs once the reply is sure to be written.
-    delivered: Option<Box<dyn FnOnce() + Send>>,
+    delivery: Option<Delivery>,
     _slot: OwnedSemaphorePermit,
 }
 
@@ -117,22 +119,20 @@ impl Ticket {
         lock(&self.ids).get(&self.key).is_some_and(|e| e.cancelled)
     }
 
-    /// Runs `then` when this reply goes out, and never if the client cancels it first.
-    pub(super) fn on_delivery(&mut self, then: impl FnOnce() + Send + 'static) {
-        self.delivered = Some(Box::new(then));
+    /// Follows this reply out. A cancelled reply starts nothing, and a failed write ends nothing.
+    pub(super) fn on_delivery(&mut self, delivery: Delivery) {
+        self.delivery = Some(delivery);
     }
 
-    /// Marks the reply as being written, unless the client cancelled it first. What depends on
-    /// delivery runs before the write, so it holds by the time the client can act on the reply.
-    fn start_writing(&mut self) -> bool {
+    /// Marks the reply as being written, unless the client cancelled it first. Returns what to
+    /// run once it is.
+    fn start_writing(&mut self) -> Option<Box<dyn FnOnce() + Send>> {
         match lock(&self.ids).get_mut(&self.key) {
             Some(entry) if !entry.cancelled => entry.writing = true,
-            _ => return false,
+            _ => return None,
         }
-        if let Some(then) = self.delivered.take() {
-            then();
-        }
-        true
+        let started = self.delivery.take().map(|start| start());
+        Some(started.unwrap_or_else(|| Box::new(|| ())))
     }
 }
 
@@ -160,9 +160,11 @@ pub(super) fn spawn_writer(mut out_rx: mpsc::Receiver<(Value, Option<Ticket>)>) 
     tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
         while let Some((reply, mut ticket)) = out_rx.recv().await {
-            if ticket.as_mut().is_some_and(|t| !t.start_writing()) {
-                continue;
-            }
+            let written = match ticket.as_mut().map(Ticket::start_writing) {
+                Some(None) => continue,
+                Some(written) => written,
+                None => None,
+            };
             let Ok(mut encoded) = serde_json::to_string(&reply) else {
                 continue;
             };
@@ -170,6 +172,9 @@ pub(super) fn spawn_writer(mut out_rx: mpsc::Receiver<(Value, Option<Ticket>)>) 
             if stdout.write_all(encoded.as_bytes()).await.is_err() || stdout.flush().await.is_err()
             {
                 return;
+            }
+            if let Some(written) = written {
+                written();
             }
             drop(ticket);
         }
@@ -228,7 +233,7 @@ mod tests {
     async fn a_repeat_waits_while_its_reply_is_written() {
         let admission = Admission::new(2);
         let mut ticket = admission.admit(&json!(5)).unwrap();
-        assert!(ticket.start_writing());
+        assert!(ticket.start_writing().is_some());
         assert_eq!(admission.admit(&json!(5)).err(), Some(Refusal::Writing));
         let five = json!(5);
         let repeat = admission.admit_after_write(&five);
@@ -240,10 +245,10 @@ mod tests {
         assert!(repeat.is_ok());
 
         let mut cancelled = admission.admit(&json!(6)).unwrap();
-        cancelled.on_delivery(|| panic!("the client never got this reply"));
+        cancelled.on_delivery(Box::new(|| panic!("the client never got this reply")));
         admission.cancel(&json!(6));
         assert!(
-            !cancelled.start_writing(),
+            cancelled.start_writing().is_none(),
             "a cancelled reply is never written"
         );
     }

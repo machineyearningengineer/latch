@@ -8,7 +8,11 @@ pub(super) struct Published {
     pub(super) loaded_at: Option<Instant>,
     /// Kept for tools that go away, so one that returns changed is still noticed.
     seen: Arc<Seen>,
+    /// Set while a reply that shows definitions is being written. Gives `seen` once it is.
+    arriving: Option<Arriving>,
 }
+
+type Arriving = tokio::sync::watch::Receiver<Option<Arc<Seen>>>;
 
 /// The catalog, and the definitions the client had received, as a request arrives. A call is
 /// refused when the two differ, so it never runs against a definition the client has not read.
@@ -16,6 +20,28 @@ pub(super) struct Published {
 pub(super) struct Shown {
     pub(super) catalog: Arc<Catalog>,
     pub(super) seen: Arc<Seen>,
+    arriving: Option<Arriving>,
+}
+
+impl Shown {
+    pub(super) fn empty() -> Self {
+        Self {
+            catalog: Arc::default(),
+            seen: Arc::default(),
+            arriving: None,
+        }
+    }
+
+    /// Waits for definitions that were on their way as the request arrived. The client may have
+    /// read them already, or only a part.
+    pub(super) async fn arrived(&mut self) {
+        if let Some(mut arriving) = self.arriving.take()
+            && let Ok(seen) = arriving.wait_for(Option::is_some).await
+            && let Some(seen) = seen.as_ref()
+        {
+            self.seen = Arc::clone(seen);
+        }
+    }
 }
 
 impl Serve {
@@ -30,12 +56,23 @@ impl Serve {
         Some(Shown {
             catalog: state.catalog.clone()?,
             seen: Arc::clone(&state.seen),
+            arriving: state.arriving.clone(),
         })
     }
 
-    /// Records what a delivered reply showed.
-    pub(super) fn received(&self, shown: Seen) {
-        Arc::make_mut(&mut self.state().seen).extend(shown);
+    /// Records what a reply showed, once all of it is written.
+    pub(super) fn deliver(self: &Arc<Self>, shown: Seen) -> admission::Delivery {
+        let serve = Arc::clone(self);
+        Box::new(move || {
+            let (arrived, arriving) = tokio::sync::watch::channel(None);
+            serve.state().arriving = Some(arriving);
+            Box::new(move || {
+                let mut state = serve.state();
+                Arc::make_mut(&mut state.seen).extend(shown);
+                state.arriving = None;
+                let _ = arrived.send(Some(Arc::clone(&state.seen)));
+            })
+        })
     }
 
     async fn fetch(&self) -> Result<Found, String> {
