@@ -208,6 +208,12 @@ pub const UPSERT_UPSTREAM_SESSION: &str = "INSERT INTO upstream_sessions (route_
 pub const DELETE_UPSTREAM_SESSION: &str =
     "DELETE FROM upstream_sessions WHERE route_key = ?1 AND client_key = ?2";
 
+pub const DELETE_UPSTREAM_SESSION_IF: &str =
+    "DELETE FROM upstream_sessions WHERE route_key = ?1 AND client_key = ?2 AND session_id = ?3";
+
+pub const DELETE_CLIENT_UPSTREAM_SESSIONS: &str =
+    "DELETE FROM upstream_sessions WHERE client_key = ?1";
+
 pub const SELECT_PAIRED_HUB: &str =
     "SELECT endpoint, host_pk, created_at_ms FROM paired_hubs WHERE alias = ?1";
 

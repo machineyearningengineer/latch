@@ -31,6 +31,8 @@ struct StdioProcess {
     stdout: BufReader<ChildStdout>,
     next_id: AtomicU64,
     protocol_version: String,
+    /// Set once it has been sent a `tools/call`; until then it holds no caller's state.
+    called: bool,
 }
 
 impl StdioProcess {
@@ -88,6 +90,7 @@ impl StdioProcess {
             stdin,
             stdout: BufReader::new(stdout),
             next_id: AtomicU64::new(1),
+            called: false,
             protocol_version: DEFAULT_INIT_PROTOCOL_VERSION.to_owned(),
         };
 
@@ -236,9 +239,14 @@ impl Slot {
     }
 }
 
+/// A pooled process: its route, and the agent session it serves (`None`: shared by callers
+/// outside a session, and by listing).
+type SlotKey = (String, Option<[u8; 16]>);
+
 /// Manages local `stdio` MCP processes (`keep-alive` pooled vs `on-demand` ephemeral) and stderr logs.
+/// A session's calls go to a process of its own, never shared with another session.
 pub struct StdioMcpPool {
-    processes: Mutex<HashMap<String, Slot>>,
+    processes: Mutex<HashMap<SlotKey, Slot>>,
     stderr_logs: Mutex<HashMap<String, Arc<Mutex<VecDeque<String>>>>>,
     /// Where `on-demand` tool lists are cached so listing never launches the server.
     tool_cache_dir: PathBuf,
@@ -264,17 +272,19 @@ impl StdioMcpPool {
     async fn slot_for(
         &self,
         route_key: &str,
+        session: Option<[u8; 16]>,
         cfg: &RouteConfig,
     ) -> Arc<Mutex<Option<StdioProcess>>> {
+        let key = (route_key.to_owned(), session);
         let mut map = self.processes.lock().await;
-        if let Some(slot) = map.get(route_key)
+        if let Some(slot) = map.get(&key)
             && slot.matches(cfg)
         {
             return slot.process.clone();
         }
         let process = Arc::new(Mutex::new(None));
         map.insert(
-            route_key.to_owned(),
+            key,
             Slot {
                 config: cfg.clone(),
                 process: process.clone(),
@@ -289,7 +299,35 @@ impl StdioMcpPool {
         self.processes
             .lock()
             .await
-            .retain(|key, slot| cfg.routes.get(key).is_some_and(|route| slot.matches(route)));
+            .retain(|(key, _), slot| cfg.routes.get(key).is_some_and(|route| slot.matches(route)));
+    }
+
+    /// The shared process when it has only been listed, never called, so a session's first call
+    /// need not start another. A busy one is left alone.
+    async fn take_unused(&self, route_key: &str, cfg: &RouteConfig) -> Option<StdioProcess> {
+        let shared = {
+            let map = self.processes.lock().await;
+            let slot = map.get(&(route_key.to_owned(), None))?;
+            if !slot.matches(cfg) {
+                return None;
+            }
+            slot.process.clone()
+        };
+        let mut guard = shared.try_lock().ok()?;
+        if guard.as_mut().is_some_and(|p| !p.called && p.is_alive()) {
+            guard.take()
+        } else {
+            None
+        }
+    }
+
+    /// Lets go of a session's processes once it has ended. A call still running keeps its process
+    /// until it finishes; `kill_on_drop` then reaps it.
+    pub(super) async fn end_session(&self, session: [u8; 16]) {
+        self.processes
+            .lock()
+            .await
+            .retain(|(_, owner), _| *owner != Some(session));
     }
 
     /// Lists all tools exposed by a `stdio` MCP server (follows `nextCursor` pagination).
@@ -300,7 +338,7 @@ impl StdioMcpPool {
     ) -> Result<Vec<McpToolDef>, McpError> {
         let ring = self.ring_for(route_key).await;
         if cfg.is_keep_alive() {
-            let slot = self.slot_for(route_key, cfg).await;
+            let slot = self.slot_for(route_key, None, cfg).await;
             let mut guard = slot.lock().await;
             for attempt in 0..2 {
                 let need_spawn = match guard.as_mut() {
@@ -355,14 +393,15 @@ impl StdioMcpPool {
         tool_name: &str,
         arguments: Value,
     ) -> Result<McpCallResult, McpError> {
-        self.call_tool_with_meta(route_key, cfg, tool_name, arguments, None)
+        self.call_tool_with_meta(route_key, None, cfg, tool_name, arguments, None)
             .await
     }
 
-    /// [`Self::call_tool`] with the caller's allowlisted `_meta`.
+    /// [`Self::call_tool`] for an agent session, if any, with the caller's allowlisted `_meta`.
     pub(crate) async fn call_tool_with_meta(
         &self,
         route_key: &str,
+        session: Option<[u8; 16]>,
         cfg: &RouteConfig,
         tool_name: &str,
         arguments: Value,
@@ -376,7 +415,7 @@ impl StdioMcpPool {
         super::caller_meta::UpstreamMeta::attach(meta, &mut params);
 
         let raw = if cfg.is_keep_alive() {
-            let slot = self.slot_for(route_key, cfg).await;
+            let slot = self.slot_for(route_key, session, cfg).await;
             let mut guard = slot.lock().await;
             let mut respawned = false;
             loop {
@@ -385,13 +424,21 @@ impl StdioMcpPool {
                     None => true,
                 };
                 if need_spawn {
-                    *guard = Some(
-                        StdioProcess::spawn_and_init(route_key, cfg, Arc::clone(&ring)).await?,
-                    );
+                    let unused = match session {
+                        Some(_) if !respawned => self.take_unused(route_key, cfg).await,
+                        _ => None,
+                    };
+                    *guard = Some(match unused {
+                        Some(process) => process,
+                        None => {
+                            StdioProcess::spawn_and_init(route_key, cfg, Arc::clone(&ring)).await?
+                        }
+                    });
                 }
                 let Some(proc) = guard.as_mut() else {
                     return Err(McpError::Process("stdio process slot empty".to_owned()));
                 };
+                proc.called = true;
                 // Marked under the process lock: a call queued behind a sibling's write checks
                 // again here whether its script may still send it.
                 super::mark_dispatch()?;
@@ -479,20 +526,24 @@ impl StdioMcpPool {
         }
     }
 
-    /// Terminates a single pooled `stdio` process (used by `latch revoke`).
+    /// Terminates a route's pooled `stdio` processes, every session's (used by `latch revoke`).
     pub async fn kill_route(&self, route_key: &str) -> bool {
-        let slot = {
+        let slots: Vec<_> = {
             let map = self.processes.lock().await;
-            map.get(route_key).map(|slot| slot.process.clone())
+            map.iter()
+                .filter(|((route, _), _)| route == route_key)
+                .map(|(_, slot)| slot.process.clone())
+                .collect()
         };
-        if let Some(slot) = slot {
+        let mut killed = false;
+        for slot in slots {
             let mut guard = slot.lock().await;
             if let Some(mut proc) = guard.take() {
                 let _ = proc.child.kill().await;
-                return true;
+                killed = true;
             }
         }
-        false
+        killed
     }
 
     /// Reaps all pooled child processes cleanly on daemon shutdown.

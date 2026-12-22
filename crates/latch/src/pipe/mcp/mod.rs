@@ -118,6 +118,8 @@ pub struct McpRouter {
     catalog: tokio::sync::Mutex<HashMap<String, CatalogSlot>>,
     slow_routes: discovery::SlowRoutes,
     ungated_calls: ungated::UngatedCalls,
+    /// Open daemon connections per agent session: its upstream connections go once none is.
+    attached: session::Attached,
 }
 
 /// The `error` of a JSON-RPC response.
@@ -211,6 +213,7 @@ impl McpRouter {
             catalog: Default::default(),
             slow_routes: Default::default(),
             ungated_calls: ungated::UngatedCalls::default(),
+            attached: Default::default(),
         });
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let weak = Arc::downgrade(&router);
@@ -403,16 +406,25 @@ impl McpRouter {
         route_cfg: &RouteConfig,
         arguments: Value,
         meta: Option<&caller_meta::UpstreamMeta>,
+        session: Option<[u8; 16]>,
     ) -> Result<McpCallResult, McpError> {
         let RequestTarget::McpTool { route, tool, .. } = &hop.frame().target else {
             return Err(McpError::Protocol("expected MCP tool target".to_owned()));
         };
         // Each transport marks the call dispatched right before writing it, after any wait for
-        // its process or session (`mark_dispatch`).
+        // its process or session (`mark_dispatch`). An agent session's call uses its own upstream
+        // process or session.
         match route_cfg.kind.as_str() {
             "stdio" => {
                 self.stdio_pool
-                    .call_tool_with_meta(route.as_str(), route_cfg, tool.as_str(), arguments, meta)
+                    .call_tool_with_meta(
+                        route.as_str(),
+                        session,
+                        route_cfg,
+                        tool.as_str(),
+                        arguments,
+                        meta,
+                    )
                     .await
             }
             "http" | "oauth2" => {
@@ -423,6 +435,7 @@ impl McpRouter {
                         &self.master_key,
                         self.owner_id,
                         route.as_str(),
+                        session,
                         route_cfg,
                         tool.as_str(),
                         arguments,

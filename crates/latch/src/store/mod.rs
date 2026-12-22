@@ -481,6 +481,29 @@ impl Store {
         Ok(affected > 0)
     }
 
+    /// Clears a pinned upstream MCP session only while it is still `session_id`, so a session
+    /// another call has just pinned in its place stays.
+    pub fn delete_upstream_session_if(
+        &self,
+        route_key: &str,
+        client_key: &str,
+        session_id: &str,
+    ) -> Result<bool, StoreError> {
+        let affected = self.conn.execute(
+            queries::DELETE_UPSTREAM_SESSION_IF,
+            params![route_key, client_key, session_id],
+        )?;
+        Ok(affected > 0)
+    }
+
+    /// Clears every upstream MCP session pinned for `client_key`, on any route.
+    pub fn delete_client_upstream_sessions(&self, client_key: &str) -> Result<usize, StoreError> {
+        Ok(self.conn.execute(
+            queries::DELETE_CLIENT_UPSTREAM_SESSIONS,
+            params![client_key],
+        )?)
+    }
+
     /// Records a pending OAuth PKCE authorization state.
     pub fn put_oauth_pending(
         &self,

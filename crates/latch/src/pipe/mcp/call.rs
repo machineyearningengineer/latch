@@ -393,7 +393,8 @@ impl McpRouter {
             sent: std::sync::Arc::clone(&sent),
             settled: false,
         };
-        let dispatch = self.dispatch_authorized(hop, &route_cfg, arguments, meta.as_ref());
+        let owner = check.as_ref().map(super::session::SessionCheck::lease_id);
+        let dispatch = self.dispatch_authorized(hop, &route_cfg, arguments, meta.as_ref(), owner);
         let result = super::SENT
             .scope(sent, super::SESSION.scope(check.clone(), dispatch))
             .await;

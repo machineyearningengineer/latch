@@ -152,6 +152,11 @@ pub(crate) struct SessionCheck {
 }
 
 impl SessionCheck {
+    /// The session's lease, which names it.
+    pub(crate) fn lease_id(&self) -> [u8; 16] {
+        self.grant.lease_id()
+    }
+
     pub(crate) fn verify(&self) -> Result<VerifiedLease, McpError> {
         let checked = self.check();
         if checked.is_err() {
@@ -318,3 +323,53 @@ impl McpRouter {
 #[cfg(test)]
 #[path = "session_tests.rs"]
 mod tests;
+
+/// Open daemon connections per agent session.
+#[derive(Default)]
+pub(crate) struct Attached(tokio::sync::Mutex<std::collections::HashMap<[u8; 16], usize>>);
+
+/// A daemon connection holding its session's upstream connections open.
+pub(crate) struct Attachment {
+    router: std::sync::Arc<McpRouter>,
+    session: [u8; 16],
+}
+
+impl Drop for Attachment {
+    fn drop(&mut self) {
+        let router = std::sync::Arc::clone(&self.router);
+        let session = self.session;
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move { router.detach_session(session).await });
+        }
+    }
+}
+
+impl McpRouter {
+    /// Holds `session`'s upstream connections open while the returned guard lives.
+    pub(crate) async fn attach_session(
+        self: &std::sync::Arc<Self>,
+        session: [u8; 16],
+    ) -> Attachment {
+        *self.attached.0.lock().await.entry(session).or_default() += 1;
+        Attachment {
+            router: std::sync::Arc::clone(self),
+            session,
+        }
+    }
+
+    /// Once no connection holds `session`, lets go of its upstream processes and sessions. A
+    /// connection attaching meanwhile waits, so it never loses the ones it would use.
+    async fn detach_session(&self, session: [u8; 16]) {
+        let mut attached = self.attached.0.lock().await;
+        let Some(count) = attached.get_mut(&session) else {
+            return;
+        };
+        *count -= 1;
+        if *count > 0 {
+            return;
+        }
+        attached.remove(&session);
+        self.stdio_pool.end_session(session).await;
+        self.http_client.end_session(&self.paths.db_file, session);
+    }
+}

@@ -78,7 +78,8 @@ impl Env {
         let server = self.tmp.join("srv.py");
         std::fs::write(
             &server,
-            r#"import json, sys, time
+            r#"import json, os, sys, time
+calls = 0
 for line in sys.stdin:
     msg = json.loads(line)
     mid, method = msg.get("id"), msg.get("method")
@@ -91,7 +92,9 @@ for line in sys.stdin:
     elif method == "tools/call":
         time.sleep((msg["params"].get("arguments") or {}).get("input", {}).get("sleep", 0))
         open(sys.argv[1], "a").write("called " + json.dumps(msg["params"].get("_meta")) + "\n")
-        res = {"content": [{"type": "text", "text": "wrote:" + json.dumps(msg["params"].get("arguments"))}], "isError": False}
+        calls += 1
+        res = {"content": [{"type": "text", "text": "wrote:" + json.dumps(msg["params"].get("arguments"))},
+            {"type": "text", "text": "process %d call %d" % (os.getpid(), calls)}], "isError": False}
     else:
         continue
     sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": res}) + "\n")
