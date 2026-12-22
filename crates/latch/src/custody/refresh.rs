@@ -20,6 +20,13 @@ use crate::store::{CasOutcome, Store};
 /// Refresh window ahead of token expiry (60 seconds).
 const REFRESH_SKEW_MS: i64 = 60_000;
 
+/// The longest a refresh request to the provider may take.
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How long a stopping process waits for refreshes already sent: past the request's own
+/// timeout, with room for the address check before it and the store after it.
+pub const REFRESH_DRAIN: Duration = Duration::from_secs(45);
+
 #[derive(Debug, Deserialize)]
 struct RefreshResponse {
     access_token: String,
@@ -95,12 +102,8 @@ impl RefreshCoordinator {
             route_key.to_owned(),
             (allow_loopback, force, observed_gen),
         );
-        let running = Running::start();
-        tokio::spawn(async move {
-            let _running = running;
-            refresh.await
-        })
-        .await
+        tokio::spawn(refresh)
+            .await
         .map_err(|e| CustodyError::OAuth(format!("token refresh stopped: {e}")))?
     }
 
@@ -120,7 +123,7 @@ impl RefreshCoordinator {
         let _in_proc_guard = mutex.lock().await;
 
         // 2. Cross-process advisory flock on lock file (held across re-read + refresh + CAS).
-        let lock_file = self.acquire_flock(account_id)?;
+        let lock_file = self.acquire_flock(account_id).await?;
 
         // 3. Re-read under lock: if another task/process already refreshed, reuse immediately.
         let (current_gen, current_tokens) = {
@@ -150,6 +153,14 @@ impl RefreshCoordinator {
             });
         };
 
+        // Once sent, the provider may rotate the refresh token, so a process stopping from here
+        // on waits for the new one to be stored. A process already stopping sends none.
+        let Some(_sent) = ADMISSION.admit() else {
+            drop(lock_file);
+            return Err(CustodyError::OAuth(
+                "latch is stopping; the token was not refreshed".to_owned(),
+            ));
+        };
         // Execute single upstream refresh request.
         // If refresh token itself is rejected (400/401 invalid_grant), surface AuthRequired cleanly.
         let refreshed = match execute_refresh(&current_tokens, refresh_token, allow_loopback).await
@@ -196,7 +207,10 @@ impl RefreshCoordinator {
         }
     }
 
-    fn acquire_flock(&self, account_id: [u8; 16]) -> Result<std::fs::File, CustodyError> {
+    /// Waits for the lock on a blocking thread: another process, or another coordinator in
+    /// this one, may hold it across a request to the provider, which a runtime worker blocked
+    /// here could be the one to finish.
+    async fn acquire_flock(&self, account_id: [u8; 16]) -> Result<std::fs::File, CustodyError> {
         let mut hex = String::with_capacity(32);
         for b in account_id {
             hex.push_str(&format!("{b:02x}"));
@@ -208,42 +222,75 @@ impl RefreshCoordinator {
             .write(true)
             .truncate(false)
             .open(path)?;
-        file.lock()?;
-        Ok(file)
+        tokio::task::spawn_blocking(move || file.lock().map(|()| file))
+            .await
+            .map_err(|e| CustodyError::OAuth(format!("token refresh lock stopped: {e}")))?
+            .map_err(CustodyError::from)
     }
 }
 
-/// Refreshes running in this process, each in its own task.
-static RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// Counts a refresh as running until its task ends, however it ends.
-struct Running;
-
-impl Running {
-    fn start() -> Self {
-        RUNNING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Self
-    }
+/// Refreshes sent from this process and not yet stored, and whether it is stopping.
+#[derive(Default)]
+struct Admission {
+    state: Mutex<(bool, usize)>,
 }
 
-impl Drop for Running {
-    fn drop(&mut self) {
-        RUNNING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-    }
-}
+static ADMISSION: Admission = Admission {
+    state: Mutex::new((false, 0)),
+};
 
-/// Waits, up to `wait`, for every refresh running in this process to end, so a process that
-/// is exiting never drops one after the provider rotated the refresh token and before latch
-/// stored the new one. True if none is left.
-pub async fn drain_refreshes(wait: Duration) -> bool {
-    let end = tokio::time::Instant::now() + wait;
-    while RUNNING.load(std::sync::atomic::Ordering::SeqCst) > 0 {
-        if tokio::time::Instant::now() >= end {
-            return false;
+/// Counts a sent refresh until it is stored or fails, however its task ends.
+struct Sent(&'static Admission);
+
+impl Admission {
+    fn lock(&self) -> std::sync::MutexGuard<'_, (bool, usize)> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// None once the process is stopping.
+    fn admit(&'static self) -> Option<Sent> {
+        let mut state = self.lock();
+        if state.0 {
+            return None;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        state.1 += 1;
+        Some(Sent(self))
     }
-    true
+
+    async fn drain(&self, close: bool, wait: Duration) -> bool {
+        if close {
+            self.lock().0 = true;
+        }
+        let end = tokio::time::Instant::now() + wait;
+        while self.lock().1 > 0 {
+            if tokio::time::Instant::now() >= end {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        true
+    }
+}
+
+impl Drop for Sent {
+    fn drop(&mut self) {
+        let mut state = self.0.lock();
+        state.1 = state.1.saturating_sub(1);
+    }
+}
+
+/// Waits, up to `wait`, for every refresh this process sent to be stored. True if none is left.
+pub async fn drain_refreshes(wait: Duration) -> bool {
+    ADMISSION.drain(false, wait).await
+}
+
+/// For a process that is exiting: sends no further refresh, then waits, up to `wait`, for
+/// every one already sent, so none is dropped after the provider rotated the refresh token and
+/// before latch stored the new one. True if none is left.
+pub async fn close_refreshes(wait: Duration) -> bool {
+    ADMISSION.drain(true, wait).await
 }
 
 fn is_expiring(tokens: &OAuthTokenSet, now_ms: i64) -> bool {
@@ -272,7 +319,7 @@ async fn execute_refresh(
         .map_err(|e| CustodyError::OAuth(format!("invalid token_endpoint: {e}")))?;
     validate_outbound_url(&url, allow_loopback).await?;
 
-    let client = build_safe_client(Duration::from_secs(20))?;
+    let client = build_safe_client(REFRESH_TIMEOUT)?;
     let mut form = vec![
         ("grant_type", "refresh_token"),
         ("refresh_token", refresh_token),
@@ -489,5 +536,61 @@ mod tests {
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stopping process sends no new refresh and waits for each one already sent.
+    #[tokio::test]
+    async fn a_stopping_process_sends_no_refresh_and_waits_for_sent_ones() {
+        let admission: &'static Admission = Box::leak(Box::default());
+        let sent = admission.admit().unwrap();
+        let closing = tokio::spawn(admission.drain(true, Duration::from_secs(5)));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!closing.is_finished(), "it did not wait for the sent refresh");
+        assert!(admission.admit().is_none(), "a refresh was sent while stopping");
+        drop(sent);
+        assert!(closing.await.unwrap());
+        assert!(admission.drain(false, Duration::ZERO).await);
+    }
+
+    /// Two coordinators share the lock files, as the MCP router and the HTTP proxy do. One
+    /// waiting for the lock never stops the runtime the other needs to finish its refresh.
+    #[test]
+    fn a_refresh_waiting_for_the_lock_never_blocks_the_one_holding_it() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let (dir, lock_dir, key, account, hits, server) =
+                    expired_account(Duration::from_millis(300)).await;
+                let db_path = dir.join("state.db");
+                let first = RefreshCoordinator::new(lock_dir.clone()).unwrap();
+                let second = RefreshCoordinator::new(lock_dir).unwrap();
+                let (p, k) = (db_path.clone(), key.clone());
+                let holder = tokio::spawn(async move {
+                    first
+                        .get_or_refresh_bearer(&p, &k, account, "porkbun", true, false)
+                        .await
+                });
+                while hits.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let waiter = second
+                    .get_or_refresh_bearer(&db_path, &key, account, "porkbun", true, false)
+                    .await
+                    .unwrap();
+                assert_eq!(holder.await.unwrap().unwrap().as_slice(), b"fresh-token-1");
+                assert_eq!(waiter.as_slice(), b"fresh-token-1");
+                server.abort();
+                let _ = std::fs::remove_dir_all(&dir);
+            });
+            let _ = done_tx.send(());
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(15)).is_ok(),
+            "the refreshes deadlocked"
+        );
     }
 }

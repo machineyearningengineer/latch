@@ -174,6 +174,11 @@ async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String
     if let Some(ht) = http_task {
         let _ = ht.await;
     }
+    // The daemon is exiting: it sends no further token refresh and stores every one it sent.
+    use crate::custody::refresh::{REFRESH_DRAIN, close_refreshes};
+    if !close_refreshes(REFRESH_DRAIN).await {
+        eprintln!("warning: a token refresh was still running when the daemon stopped");
+    }
     router.shutdown().await;
     for (path, ours) in owned_sockets {
         remove_owned_socket(path, ours);
