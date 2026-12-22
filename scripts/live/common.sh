@@ -45,7 +45,7 @@ check_site() {
   done
   python3 - "$site" <<'PY' || exit 1
 import os, stat, sys
-root = sys.argv[1]
+root = sys.argv[1].rstrip("/") or "/"
 allowed = {
     ".nojekyll": "f",
     ".well-known": "d",
@@ -56,7 +56,9 @@ if not os.path.lexists(root):
     sys.exit(0)
 if not stat.S_ISDIR(os.lstat(root).st_mode):
     sys.exit(f"error: {root} is not a plain directory")
-for parent, dirs, files in os.walk(root):
+def fail(err):
+    sys.exit(f"error: cannot read {err.filename}: {err.strerror}")
+for parent, dirs, files in os.walk(root, onerror=fail):
     for name in dirs + files:
         path = os.path.join(parent, name)
         mode = os.lstat(path).st_mode

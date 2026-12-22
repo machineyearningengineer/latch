@@ -60,7 +60,7 @@ LOG="$LATCH_HOME/oidc-gcp-live.log"
 CREATED="$LATCH_HOME/gcp-created"
 LOCK="$LATCH_HOME/gcp.lock"
 ROLE="roles/storage.objectViewer"
-KEYS="setup issuer grant tag expiry complete"
+KEYS="setup issuer subject grant tag expiry complete"
 
 log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$LOG"; }
 usage() { awk 'NR > 1 && !/^#/ { exit } NR > 1 { sub(/^# ?/, ""); print }' "$0"; exit 2; }
@@ -122,8 +122,8 @@ for r in json.load(sys.stdin) or []:
         sys.exit(0)
 print("absent")' "${4:-$3}"
 }
-# `has` or `absent`: whether the bucket's policy holds `member` in a $ROLE
-# binding whose condition is titled `tag`. Fails if the policy cannot be read.
+# The $ROLE binding whose condition is titled `tag`: `absent`, `has` when
+# it holds `member`, or `other <members>`. Fails if the policy cannot be read.
 binding_state() {
   local out
   out="$(gcloud storage buckets get-iam-policy "gs://$1" --format=json)" || return 1
@@ -131,20 +131,22 @@ binding_state() {
 import json, sys
 role, member, tag = sys.argv[1:4]
 for b in json.load(sys.stdin).get("bindings", []):
-    if b.get("role") == role and (b.get("condition") or {}).get("title") == tag and member in b.get("members", []):
-        print("has")
+    if b.get("role") == role and (b.get("condition") or {}).get("title") == tag:
+        members = b.get("members", [])
+        print("has" if members == [member] else "other " + " ".join(members))
         sys.exit(0)
 print("absent")' "$ROLE" "$2" "$3"
 }
 
 # Reads the record for a setup and checks that it describes one: every
-# field present and well formed, the setup matching the arguments and the
-# issuer the current one. Sets the fields and the member they imply.
+# field present and well formed, the setup matching the arguments, and the
+# issuer and its subject the current ones (a new issuer at the same URL has
+# another ID). Sets the fields and the member they imply.
 load_record() {
   [ -e "$CREATED" ] || die "nothing recorded in $CREATED; run gcp first"
   check_record
   local k
-  for k in setup issuer grant tag expiry; do
+  for k in setup issuer subject grant tag expiry; do
     [ -n "$(recorded "$k")" ] || die "$CREATED lacks $k; check by hand what it lists"
   done
   setup="$(recorded setup)"
@@ -158,6 +160,7 @@ load_record() {
   url="$(field "$snap" issuer)"
   [ "$url" = "$r_issuer" ] || die "the issuer is $url now, not $r_issuer as recorded"
   sub="$(subject "$snap")"
+  [ "$sub" = "$(recorded subject)" ] || die "the issuer's subject is $sub now, not $(recorded subject) as recorded"
   number="$(project_number "$1")"
   member="$(principal "$number" "$2" "$sub$r_grant")"
 }
@@ -227,6 +230,7 @@ print("yes" if on is True else "no")')" || exit 1
     expiry="$(python3 -c 'import datetime as d; print((d.datetime.now(d.timezone.utc) + d.timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ"))')"
     rec setup "$project/$pool/$provider/$bucket"
     rec issuer "$url"
+    rec subject "$sub"
     rec grant "$GRANT"
     rec tag "$tag"
     rec expiry "$expiry"
@@ -330,6 +334,10 @@ get after'
     # Each part is removed only while it carries the tag; a part made by
     # anyone else is left. A failed lookup stops here and keeps the record.
     found="$(binding_state "$4" "$member" "$tag")" || die "could not read the policy of gs://$4; nothing more removed"
+    case "$found" in
+      has | absent) ;;
+      *) die "the binding tagged $tag on gs://$4 holds ${found#other }, not $member; check it by hand" ;;
+    esac
     if [ "$found" = has ]; then
       gcloud storage buckets remove-iam-policy-binding "gs://$4" --member "$member" \
         --role "$ROLE" --condition "$(condition "$tag" "$expiry")" >/dev/null
@@ -347,7 +355,7 @@ get after'
     else
       log "provider $3 was not made by this script ($found); left in place"
     fi
-    found="$(state pool "$1" "$2")" || found=unknown
+    found="$(state pool "$1" "$2")" || die "could not list pools in $1; record kept"
     if [ "$found" = "has $tag" ]; then
       log "pool $2 was created here; delete it with: gcloud iam workload-identity-pools delete $2 --project $1 --location global"
     else

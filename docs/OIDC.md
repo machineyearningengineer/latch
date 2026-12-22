@@ -25,18 +25,21 @@ every `latch oidc` command and put the route in `hub.toml`.
 5. AWS: latch signs the request with SigV4. Google Cloud: latch adds an
    `Authorization: Bearer` header. Before that, latch drops the caller's
    `Authorization`, `Proxy-Authorization`, `Cookie`, `x-api-key`,
-   `x-goog-api-key`, `Host`, `Content-Length`, `Connection` and
-   `Transfer-Encoding` headers; a Hub also drops `dpop`. On AWS the
-   kernel's header filter drops more: `dpop`, `x-latch-*`, every
-   hop-by-hop header and any header `Connection` names, the signing
-   headers latch sets itself (`x-amz-date`, `x-amz-content-sha256`,
-   `x-amz-security-token`), and `x-amz-s3session-token` and
-   `x-amz-region-set`. The signature covers the remaining `x-amz-*`
-   headers (such as `x-amz-meta-*`), `content-type`, `content-md5`,
-   `range` and the `if-*` conditions; other headers go unsigned. The
-   laptop proxy refuses a request that carries browser headers (`Origin`,
-   `Referer`, `Sec-Fetch-*`). On Google routes the query string is sent as
-   written, so keep credentials out of it.
+   `x-goog-api-key`, `Host`, `Origin`, `Referer`, `Content-Length`,
+   `Connection` and `Transfer-Encoding` headers; a Hub also drops `dpop`
+   and `x-latch-obo-user`. On AWS the kernel's header filter drops more:
+   `dpop`, `x-latch-*`, the hop-by-hop headers (`Keep-Alive`,
+   `Proxy-Connection`, `TE`, `Trailer`, `Upgrade`) and any header
+   `Connection` names, the signing headers latch sets itself
+   (`x-amz-date`, `x-amz-content-sha256`, `x-amz-security-token`), and
+   `x-amz-s3session-token` and `x-amz-region-set`. The signature covers
+   the remaining `x-amz-*` headers (such as `x-amz-meta-*`),
+   `content-type`, `content-md5`, `range` and the `if-*` conditions;
+   other headers go unsigned. The laptop proxy refuses a request that
+   carries `Origin`, `Referer`, `Sec-Fetch-Site`, `Sec-Fetch-Mode`,
+   `Sec-Fetch-Dest` or `Sec-Fetch-User`. On Google routes latch does not
+   filter the query string (it may re-encode characters such as `'`), so
+   keep credentials out of it.
 
 `latch revoke` stops forwarding at once and refuses new exchanges.
 latch never prints or exports a token: no command or endpoint returns one.
@@ -185,7 +188,7 @@ other buckets but it grants nothing.
 
 ```sh
 gcloud storage buckets add-iam-policy-binding gs://my-bucket --role roles/storage.objectViewer \
-  --member principal://iam.googleapis.com/projects/<project-number>/locations/global/workloadIdentityPools/latch/subject/latch:<id>:grant:gcs-reports
+  --condition None --member principal://iam.googleapis.com/projects/<project-number>/locations/global/workloadIdentityPools/latch/subject/latch:<id>:grant:gcs-reports
 ```
 
 Google limits the mapped subject to 127 bytes. `sub` is
