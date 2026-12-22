@@ -117,9 +117,7 @@ impl McpRouter {
                 .is_some_and(|def| crate::mcp_serve::catalog::matches_selection(def, expected))
                 || found.next().is_some()
             {
-                return Err(McpError::Config(
-                    "Tool definition changed. Refresh tools/list before retrying.".into(),
-                ));
+                return Err(McpError::Config(crate::mcp_serve::catalog::CHANGED.into()));
             }
         }
         // Approval reads the listed annotations. A tool the catalog lacks (never listed, or
