@@ -42,14 +42,7 @@ pub(super) fn hub_revoke_check(
         if revoked == Some(true) {
             return true;
         }
-        let marked = {
-            let set = state
-                .revoked_roots
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            set.contains(&root_id) || lineage.iter().any(|id| set.contains(id))
-        };
-        if marked {
+        if marked(&state, root_id, &lineage) {
             revoked = Some(true);
         } else if revoked.is_none() || epoch.has_changed().unwrap_or(false) {
             epoch.borrow_and_update();
@@ -61,6 +54,30 @@ pub(super) fn hub_revoke_check(
         }
         revoked == Some(true)
     })
+}
+
+/// Whether `broadcast_revocations` has marked the root or any lease in the
+/// lineage. It marks before purging or moving the epoch.
+fn marked(state: &HubState, root_id: [u8; 16], lineage: &[[u8; 16]]) -> bool {
+    let set = state
+        .revoked_roots
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    set.contains(&root_id) || lineage.iter().any(|id| set.contains(id))
+}
+
+/// Whether a Hub stream ended because of a revoke: the worker saw it
+/// (`aborted`), its last frame gave way to it (`!sent`), or the body cut the
+/// stream on the revoke mark before the epoch moved, closing `body_closed`
+/// while the worker still waited (#111). A client that simply went away
+/// closes the body too, but leaves nothing marked.
+pub(super) fn ended_by_revoke(
+    state: &HubState,
+    root_id: [u8; 16],
+    lineage: &[[u8; 16]],
+    (aborted, sent, body_closed): (bool, bool, bool),
+) -> bool {
+    aborted || !sent || (body_closed && marked(state, root_id, lineage))
 }
 
 #[cfg(test)]
@@ -96,5 +113,42 @@ mod tests {
         assert!(revoked());
         assert!(revoked());
         assert!(!other());
+    }
+
+    #[test]
+    fn a_stream_the_body_cut_on_the_mark_is_audited_as_revoked() {
+        let dir = tempfile::tempdir().unwrap();
+        let master = MasterKey::generate().unwrap();
+        let key_file = dir.path().join("master.key");
+        std::fs::write(&key_file, master.encode_hex().as_bytes()).unwrap();
+        let config = dir.path().join("hub.toml");
+        std::fs::write(&config, "[hub]\nbind = \"127.0.0.1:0\"\n").unwrap();
+        let state = HubState::init(dir.path().join("state"), config, Some(&key_file)).unwrap();
+        let (root, child) = ([0xAA; 16], [0xBB; 16]);
+        let lineage = [root, child];
+        // A client that went away: the body is closed, nothing is marked.
+        assert!(!ended_by_revoke(
+            &state,
+            root,
+            &lineage,
+            (false, true, true)
+        ));
+        assert!(!ended_by_revoke(
+            &state,
+            root,
+            &lineage,
+            (false, true, false)
+        ));
+        // Marked, the epoch not yet moved: the body cut the stream first.
+        state.revoked_roots.write().unwrap().insert(child);
+        assert!(ended_by_revoke(&state, root, &lineage, (false, true, true)));
+        // The worker or its last frame saw the revoke itself.
+        assert!(ended_by_revoke(&state, root, &lineage, (true, true, false)));
+        assert!(ended_by_revoke(
+            &state,
+            root,
+            &lineage,
+            (false, false, false)
+        ));
     }
 }

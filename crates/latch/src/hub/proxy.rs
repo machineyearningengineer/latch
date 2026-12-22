@@ -684,7 +684,8 @@ pub async fn handle_hub_upstream_proxy(
         }
 
         let sent = crate::pipe::http_proxy::helpers::send_last(&mut revoked, &tx, last).await;
-        if !sent || aborted {
+        let ended = (aborted, sent, tx.is_closed());
+        if revoke::ended_by_revoke(&state_bg, root_id, &lineage, ended) {
             aborted = true;
             // The body ends with the cut by itself (#77); this wakes it.
             drop(tx);
