@@ -147,21 +147,22 @@ fn record(stream: Vec<u8>) -> Hash {
     Hash::from_bytes(digest)
 }
 
-/// Wraps a harness with every stub above.
+/// Wraps a harness with every stub above and the allocation stubs.
 macro_rules! ideal_crypto {
     ($(#[$meta:meta])* fn $name:ident() $body:block) => {
-        #[kani::proof]
-        #[kani::stub(ed25519_dalek::SigningKey::verifying_key, crate::ideal::stub_signing_verifying_key)]
-        #[kani::stub(ed25519_dalek::VerifyingKey::to_bytes, crate::ideal::stub_verifying_to_bytes)]
-        #[kani::stub(ed25519_dalek::VerifyingKey::from_bytes, crate::ideal::stub_verifying_from_bytes)]
-        #[kani::stub(ed25519_dalek::VerifyingKey::verify_strict, crate::ideal::stub_verify_strict)]
-        #[kani::stub(<ed25519_dalek::SigningKey as ed25519_dalek::Signer<ed25519_dalek::Signature>>::try_sign, crate::ideal::stub_try_sign)]
-        #[kani::stub(blake3::platform::Platform::detect, crate::ideal::stub_platform_detect)]
-        #[kani::stub(blake3::Hasher::update, crate::ideal::stub_hasher_update)]
-        #[kani::stub(blake3::Hasher::finalize, crate::ideal::stub_hasher_finalize)]
-        #[kani::stub(blake3::hash, crate::ideal::stub_hash)]
-        $(#[$meta])*
-        fn $name() $body
+        crate::alloc::allocating! {
+            #[kani::stub(ed25519_dalek::SigningKey::verifying_key, crate::ideal::stub_signing_verifying_key)]
+            #[kani::stub(ed25519_dalek::VerifyingKey::to_bytes, crate::ideal::stub_verifying_to_bytes)]
+            #[kani::stub(ed25519_dalek::VerifyingKey::from_bytes, crate::ideal::stub_verifying_from_bytes)]
+            #[kani::stub(ed25519_dalek::VerifyingKey::verify_strict, crate::ideal::stub_verify_strict)]
+            #[kani::stub(<ed25519_dalek::SigningKey as ed25519_dalek::Signer<ed25519_dalek::Signature>>::try_sign, crate::ideal::stub_try_sign)]
+            #[kani::stub(blake3::platform::Platform::detect, crate::ideal::stub_platform_detect)]
+            #[kani::stub(blake3::Hasher::update, crate::ideal::stub_hasher_update)]
+            #[kani::stub(blake3::Hasher::finalize, crate::ideal::stub_hasher_finalize)]
+            #[kani::stub(blake3::hash, crate::ideal::stub_hash)]
+            $(#[$meta])*
+            fn $name() $body
+        }
     };
 }
 pub(crate) use ideal_crypto;

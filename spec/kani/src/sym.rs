@@ -256,3 +256,17 @@ macro_rules! path_proof {
     };
 }
 pub(crate) use path_proof;
+
+/// Wraps a harness that formats or parses text with the allocation stubs and
+/// `String` functions that grow to one constant size.
+macro_rules! money_proof {
+    ($unwind:literal, fn $name:ident() $body:block) => {
+        crate::alloc::allocating! {
+            #[kani::unwind($unwind)]
+            #[kani::stub(std::string::String::push, crate::stubs::push_growing)]
+            #[kani::stub(std::string::String::push_str, crate::stubs::push_str)]
+            fn $name() $body
+        }
+    };
+}
+pub(crate) use money_proof;

@@ -77,40 +77,85 @@ const REQUIRED: &[&str] = &[
     "law5_tool_wire::law5_parse_is_grammar",
     "law5_tool_wire::law5_parsed_is_joined",
     "law5_tool_wire::law5_wire_name_is_joined",
-    "law6_attenuation::law6_codec_round_trip",
-    "law6_attenuation::law6_revoked_root_refused",
-    "law6_attenuation::law6_stripped_caveat_refused",
-    "law6_attenuation::law6_tampered_signature_refused",
-    "law6_attenuation::law6_widening_a_to_a",
-    "law6_attenuation::law6_widening_a_to_ab",
-    "law6_attenuation::law6_widening_a_to_all",
-    "law6_attenuation::law6_widening_a_to_b",
-    "law6_attenuation::law6_widening_a_to_none",
-    "law6_attenuation::law6_widening_ab_to_a",
-    "law6_attenuation::law6_widening_ab_to_b",
-    "law6_attenuation::law6_widening_all_to_a",
-    "law6_attenuation::law6_widening_all_to_all",
+    "law6_attenuation::law6_attenuates_as_written_ab_a",
+    "law6_attenuation::law6_attenuates_as_written_all",
+    "law6_attenuation::law6_codec_round_trip_all",
+    "law6_attenuation::law6_revoked_all",
+    "law6_attenuation::law6_stripped_ab_a",
+    "law6_attenuation::law6_stripped_all",
+    "law6_attenuation::law6_tampered_all",
+    "law6_attenuation::law6_verifies_ab_a",
+    "law6_attenuation::law6_verifies_all",
+    "law6_attenuation::law6_widening_refused_ab_a",
+    "law6_attenuation::law6_widening_refused_all",
     "law7_witness::law7_witness_soundness_with_obo",
     "law7_witness::law7_witness_soundness_without_obo",
-    "law8_money::law8_money_decimal_parse_format_exact",
+    "law8_money::law8_currency_must_match",
+    "law8_money::law8_formats_as_written_1_2",
+    "law8_money::law8_formats_as_written_1_3",
+    "law8_money::law8_formats_as_written_1_4",
+    "law8_money::law8_formats_as_written_1_5",
+    "law8_money::law8_formats_as_written_1_6",
+    "law8_money::law8_formats_as_written_2_2",
+    "law8_money::law8_formats_as_written_2_3",
+    "law8_money::law8_formats_as_written_2_4",
+    "law8_money::law8_formats_as_written_2_5",
+    "law8_money::law8_formats_as_written_2_6",
+    "law8_money::law8_formats_as_written_3_2",
+    "law8_money::law8_formats_as_written_3_3",
+    "law8_money::law8_formats_as_written_3_4",
+    "law8_money::law8_formats_as_written_3_5",
+    "law8_money::law8_formats_as_written_3_6",
+    "law8_money::law8_written_parses_exactly_1_2",
+    "law8_money::law8_written_parses_exactly_1_3",
+    "law8_money::law8_written_parses_exactly_1_4",
+    "law8_money::law8_written_parses_exactly_1_5",
+    "law8_money::law8_written_parses_exactly_1_6",
+    "law8_money::law8_written_parses_exactly_2_2",
+    "law8_money::law8_written_parses_exactly_2_3",
+    "law8_money::law8_written_parses_exactly_2_4",
+    "law8_money::law8_written_parses_exactly_2_5",
+    "law8_money::law8_written_parses_exactly_2_6",
+    "law8_money::law8_written_parses_exactly_3_2",
+    "law8_money::law8_written_parses_exactly_3_3",
+    "law8_money::law8_written_parses_exactly_3_4",
+    "law8_money::law8_written_parses_exactly_3_5",
+    "law8_money::law8_written_parses_exactly_3_6",
 ];
 
-/// The `memcmp` unwind bound for each law's harnesses, by module prefix.
-/// Every other loop is bounded by the harness's `#[kani::unwind]`; `memcmp`
-/// gets its own bound because it compares whole strings and signed messages,
-/// which are far longer than any other loop runs. CBMC unrolls a comparison
-/// of symbolic length all the way to the bound, so each law gets the
-/// smallest bound that covers its longest comparison; a bound that is too
-/// small fails the proof with an unwinding assertion, never passes it.
-const MEMCMP_BOUNDS: &[(&str, u32)] = &[
-    ("law1_", 8),
-    ("law2_", 146),
-    ("law3_", 8),
-    ("law4_", 20),
-    ("law5_", 12),
-    ("law6_", 172),
-    ("law7_", 146),
-    ("law8_", 24),
+/// The CBMC settings for one law's harnesses, by module prefix.
+struct Law {
+    prefix: &'static str,
+    /// The `memcmp` unwind bound. Every other loop is bounded by the
+    /// harness's `#[kani::unwind]` or by [`loops`]; `memcmp` gets its own
+    /// bound because it compares whole strings and signed messages, which
+    /// are far longer than any other loop runs. A bound that is too small
+    /// fails the proof with an unwinding assertion, never passes it.
+    memcmp: u32,
+    /// The largest array CBMC tracks element by element, if not its default
+    /// of 64. The heap is made of byte arrays, so with a larger limit CBMC
+    /// sees the constants a heap object holds. It changes only how long a
+    /// proof takes, never what it proves.
+    arrays: Option<u32>,
+}
+
+const fn law(prefix: &'static str, memcmp: u32, arrays: Option<u32>) -> Law {
+    Law {
+        prefix,
+        memcmp,
+        arrays,
+    }
+}
+
+const LAWS: &[Law] = &[
+    law("law1_", 8, Some(1024)),
+    law("law2_", 146, Some(1024)),
+    law("law3_", 8, None),
+    law("law4_", 20, None),
+    law("law5_", 12, None),
+    law("law6_", 172, Some(1024)),
+    law("law7_", 146, Some(1024)),
+    law("law8_", 24, Some(1024)),
 ];
 
 pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
@@ -239,19 +284,19 @@ fn to_prove(root: &Path, module_prefix: &str) -> Result<Vec<String>, String> {
 fn prove(root: &Path, harnesses: &[&str]) -> Result<(), String> {
     if let Some(stray) = harnesses
         .iter()
-        .find(|h| !MEMCMP_BOUNDS.iter().any(|(law, _)| h.starts_with(law)))
+        .find(|h| !LAWS.iter().any(|law| h.starts_with(law.prefix)))
     {
-        return Err(format!("`{stray}` has no entry in MEMCMP_BOUNDS"));
+        return Err(format!("`{stray}` has no entry in LAWS"));
     }
     let mut failed = Vec::new();
-    for (law, bound) in MEMCMP_BOUNDS {
+    for law in LAWS {
         let group: Vec<&str> = harnesses
             .iter()
             .copied()
-            .filter(|h| h.starts_with(law))
+            .filter(|h| h.starts_with(law.prefix))
             .collect();
-        if let Err(e) = prove_law(root, &group, *bound) {
-            failed.push(format!("{} ({e})", law.trim_end_matches('_')));
+        if let Err(e) = prove_law(root, &group, law) {
+            failed.push(format!("{} ({e})", law.prefix.trim_end_matches('_')));
         }
     }
     if failed.is_empty() {
@@ -264,13 +309,13 @@ fn prove(root: &Path, harnesses: &[&str]) -> Result<(), String> {
 /// Proves one law's harnesses: each that has loop bounds of its own
 /// ([`loops`]) by itself, since CBMC refuses a bound for a loop the harness
 /// does not have, and the rest together. Tries them all before failing.
-fn prove_law(root: &Path, harnesses: &[&str], memcmp_bound: u32) -> Result<(), String> {
+fn prove_law(root: &Path, harnesses: &[&str], law: &Law) -> Result<(), String> {
     let mut rest = Vec::new();
     let mut failed = Vec::new();
     for harness in harnesses {
         match loops::unwindset(root, harness)? {
             Some(unwindset) => {
-                if let Err(e) = prove_group(root, &[harness], &unwindset) {
+                if let Err(e) = prove_group(root, &[harness], &unwindset, law.arrays) {
                     failed.push(format!("{harness}: {e}"));
                 }
             }
@@ -278,7 +323,7 @@ fn prove_law(root: &Path, harnesses: &[&str], memcmp_bound: u32) -> Result<(), S
         }
     }
     if !rest.is_empty()
-        && let Err(e) = prove_group(root, &rest, &format!("memcmp.0:{memcmp_bound}"))
+        && let Err(e) = prove_group(root, &rest, &format!("memcmp.0:{}", law.memcmp), law.arrays)
     {
         failed.push(e);
     }
@@ -289,7 +334,13 @@ fn prove_law(root: &Path, harnesses: &[&str], memcmp_bound: u32) -> Result<(), S
     }
 }
 
-fn prove_group(root: &Path, harnesses: &[&str], unwindset: &str) -> Result<(), String> {
+fn prove_group(
+    root: &Path,
+    harnesses: &[&str],
+    unwindset: &str,
+    arrays: Option<u32>,
+) -> Result<(), String> {
+    let arrays = arrays.map(|n| n.to_string());
     let mut args = vec![
         "kani",
         "-p",
@@ -313,6 +364,9 @@ fn prove_group(root: &Path, harnesses: &[&str], unwindset: &str) -> Result<(), S
     args.extend(["--export-json", &results]);
     // Kani requires `--cbmc-args` to come last.
     args.extend(["--cbmc-args", "--unwindset", unwindset]);
+    if let Some(arrays) = &arrays {
+        args.extend(["--max-field-sensitivity-array-size", arrays]);
+    }
     run_kani(root, &args, harnesses, Covers::Required)
 }
 
@@ -389,8 +443,7 @@ fn run_kani(root: &Path, args: &[&str], names: &[&str], covers: Covers) -> Resul
     check_results(&json, names, covers, owner)
 }
 
-/// Every harness in `spec/kani`, checked to belong to a law with a `memcmp`
-/// bound, with every law 1 to 8 present.
+/// Every harness in `spec/kani`, checked to belong to a law in [`LAWS`], with every law 1 to 8 present.
 fn law_harnesses(root: &Path) -> Result<Vec<String>, String> {
     let found = list(root, HARNESS_CRATE)?;
     check_inventory(&found)?;
@@ -403,10 +456,10 @@ fn check_inventory(found: &[String]) -> Result<(), String> {
     }
     if let Some(stray) = found.iter().find(|h| {
         !h.split_once("::")
-            .is_some_and(|(module, _)| MEMCMP_BOUNDS.iter().any(|(law, _)| module.starts_with(law)))
+            .is_some_and(|(module, _)| LAWS.iter().any(|law| module.starts_with(law.prefix)))
     }) {
         return Err(format!(
-            "`{stray}` is not in a `lawN_` module with a MEMCMP_BOUNDS entry"
+            "`{stray}` is not in a `lawN_` module with an entry in LAWS"
         ));
     }
     for law in 1..=8 {

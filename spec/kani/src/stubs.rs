@@ -59,24 +59,46 @@ pub fn push(s: &mut String, c: char) {
     }
 }
 
-/// `String::push_str`, copying in one step into a string grown by hand when
-/// it is full, so CBMC sees no allocation that could fail.
+/// The capacity `push_str` and `push_growing` grow a full string to. One
+/// constant, so CBMC knows the size of the memory whatever the length.
+pub const GROWN: usize = 64;
+
+/// `String::push_str`, copying byte by byte, into a string of `GROWN` bytes
+/// when the first is full. A result longer than that fails the proof.
 pub fn push_str(s: &mut String, t: &str) {
-    let (len, add) = (s.len(), t.len());
-    if s.capacity() - len < add {
-        let mut grown = String::with_capacity((s.capacity() * 2).max(len + add));
-        // SAFETY: `grown` has room for `len` bytes, copied from a string.
-        unsafe {
-            let v = grown.as_mut_vec();
-            std::ptr::copy_nonoverlapping(s.as_ptr(), v.as_mut_ptr(), len);
-            v.set_len(len);
-        }
+    if s.capacity() - s.len() < t.len() {
+        assert!(
+            s.len() + t.len() <= GROWN,
+            "stubbed push_str: longer than any harness needs"
+        );
+        let mut grown = String::with_capacity(GROWN);
+        append(&mut grown, s.as_bytes());
         *s = grown;
     }
-    // SAFETY: there is room for `add` more bytes, and both parts are UTF-8.
+    append(s, t.as_bytes());
+}
+
+/// `String::push`, for a string that may be full.
+pub fn push_growing(s: &mut String, c: char) {
+    assert!(c.is_ascii(), "stubbed push: not ASCII");
+    let byte = [c as u8];
+    // SAFETY: an ASCII byte is UTF-8.
+    push_str(s, unsafe { std::str::from_utf8_unchecked(&byte) });
+}
+
+/// Appends `bytes`, a whole string's, to `s`, which has room for them.
+fn append(s: &mut String, bytes: &[u8]) {
+    let len = s.len();
+    assert!(s.capacity() - len >= bytes.len());
+    // SAFETY: there is room for every byte, all are written before the
+    // length covers them, and both parts are UTF-8.
     unsafe {
         let v = s.as_mut_vec();
-        std::ptr::copy_nonoverlapping(t.as_ptr(), v.as_mut_ptr().add(len), add);
-        v.set_len(len + add);
+        let mut i = 0;
+        while i < bytes.len() {
+            v.as_mut_ptr().add(len + i).write(bytes[i]);
+            i += 1;
+        }
+        v.set_len(len + bytes.len());
     }
 }

@@ -73,6 +73,8 @@ fn push_and_push_str_match_string() {
             ours.push_str(start);
             stubs::push(&mut ours, c);
             assert_eq!(ours, format!("{start}{c}"));
+            stubs::push_growing(&mut ours, c);
+            assert_eq!(ours, format!("{start}{c}{c}"));
         }
     }
 }
