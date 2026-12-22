@@ -8,14 +8,16 @@ they prove the shipped code.
 ```sh
 cargo xtask kani setup                 # once: installs the pinned Kani
 cargo xtask kani                       # every harness except the known-failing ones
-cargo xtask kani --law 6               # one law's harnesses (CI runs one law per job)
+cargo xtask kani --law 6               # one law's harnesses
+cargo xtask kani harnesses             # the harnesses CI gives a job each, as JSON
 cargo xtask kani --harness law3_path::law3_canonical_path_idempotent_and_safe
 cargo xtask kani --kernel              # latch-kernel's own harnesses (policy.rs)
 ```
 
-CI runs every law and `--kernel` in `.github/workflows/assurance.yml`, one job
-each, when the kernel, `spec/`, `xtask/` or the lockfile change. Nightly no
-longer runs Kani.
+CI runs `--kernel` and every harness in `.github/workflows/assurance.yml`,
+one job per harness with a whole runner and up to 5.5 hours each, when the
+kernel, `spec/`, `xtask/` or the lockfile change. Nightly no longer runs
+Kani.
 
 ## What the proofs assume
 

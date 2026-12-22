@@ -7,6 +7,8 @@
 //! - `kani --law N`: the same, for law `N`'s harnesses only (CI runs one law
 //!   per job);
 //! - `kani --harness NAME`: prove one harness, known-failing or not;
+//! - `kani harnesses`: print, as the last line, a JSON array of the harnesses
+//!   `kani` would prove (CI runs one job per harness);
 //! - `kani --kernel`: prove the harnesses inside `latch-kernel` itself
 //!   (`policy.rs`, verdict combination).
 //!
@@ -69,6 +71,13 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
             check_version(root)?;
             prove_all(root, &format!("law{law}_"))
         }
+        ["harnesses"] => {
+            check_version(root)?;
+            let run = to_prove(root, "")?;
+            let quoted: Vec<String> = run.iter().map(|h| format!("\"{h}\"")).collect();
+            println!("[{}]", quoted.join(","));
+            Ok(())
+        }
         ["--harness", name] => {
             check_version(root)?;
             if !law_harnesses(root)?.iter().any(|h| h == name) {
@@ -81,7 +90,7 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
             prove_kernel(root)
         }
         _ => Err(
-            "expected: kani | kani setup | kani version | kani --law N | kani --harness NAME | kani --kernel"
+            "expected: kani | kani setup | kani version | kani harnesses | kani --law N | kani --harness NAME | kani --kernel"
                 .to_owned(),
         ),
     }
@@ -122,6 +131,14 @@ fn check_version(root: &Path) -> Result<(), String> {
 /// Proves every harness whose module starts with `module_prefix` (all of
 /// them for `""`), skipping [`KNOWN_FAILING`].
 fn prove_all(root: &Path, module_prefix: &str) -> Result<(), String> {
+    let run = to_prove(root, module_prefix)?;
+    let run: Vec<&str> = run.iter().map(String::as_str).collect();
+    prove(root, &run)
+}
+
+/// The harnesses whose module starts with `module_prefix`, less
+/// [`KNOWN_FAILING`]; an error if that leaves none.
+fn to_prove(root: &Path, module_prefix: &str) -> Result<Vec<String>, String> {
     let harnesses = law_harnesses(root)?;
     for (name, why) in KNOWN_FAILING {
         if !harnesses.iter().any(|h| h == name) {
@@ -130,19 +147,18 @@ fn prove_all(root: &Path, module_prefix: &str) -> Result<(), String> {
             ));
         }
         if name.starts_with(module_prefix) {
-            println!("kani: skipping {name}: {why}");
+            eprintln!("kani: skipping {name}: {why}");
         }
     }
-    let run: Vec<&str> = harnesses
-        .iter()
-        .map(String::as_str)
+    let run: Vec<String> = harnesses
+        .into_iter()
         .filter(|h| h.starts_with(module_prefix))
         .filter(|h| !KNOWN_FAILING.iter().any(|(name, _)| name == h))
         .collect();
     if run.is_empty() {
         return Err(format!("no harnesses in modules `{module_prefix}*`"));
     }
-    prove(root, &run)
+    Ok(run)
 }
 
 /// Proves `harnesses`, one law at a time so each gets its `memcmp` bound.
@@ -181,10 +197,10 @@ fn prove_group(root: &Path, harnesses: &[&str], memcmp_bound: u32) -> Result<(),
         "stubbing",
         "-Z",
         "unstable-options",
-        // Two CBMC processes at a time: the largest harnesses take several GB
-        // each, and a hosted runner has 16 GB.
+        // One CBMC process at a time: the largest harnesses take over 7 GB,
+        // and two of them overflow a 16 GB hosted runner.
         "-j",
-        "2",
+        "1",
         "--output-format",
         "terse",
         "--exact",
