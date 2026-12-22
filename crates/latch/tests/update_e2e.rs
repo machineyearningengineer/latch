@@ -305,9 +305,10 @@ fn an_approved_task_finishes_before_the_daemon_is_replaced() {
     let identity = || socket.metadata().ok().map(|m| (m.ino(), m.ctime_nsec()));
     let old = identity();
     let mut serve = serve_env::Serve::spawn(&env, "");
+    // Longer than the updater takes to look, and a stopping daemon to give up on its servers.
     let call = serve.modern(
         "tools/call",
-        serde_json::json!({"name": "mock__write_thing", "arguments": {"input": {"sleep": 14}}}),
+        serde_json::json!({"name": "mock__write_thing", "arguments": {"input": {"sleep": 28}}}),
     );
     let task = call["result"]["taskId"].as_str().unwrap().to_owned();
     let gate = uuid::Uuid::from_bytes(env.wait_pending(1).remove(0).id).to_string();
