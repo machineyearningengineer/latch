@@ -13,6 +13,7 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - An AWS `oidc_exchange` route needs a `grant` and a `role_arn`; `subject_token_env` is GCP only.
 - `latch oidc retire-grant` also stops credentials already exchanged for the grant.
 - A Hub no longer forwards a caller's `proxy-authorization`, `x-api-key` or `x-goog-api-key` headers, as the laptop proxy already did.
+- Once a lease is revoked, latch writes no more of a response, including chunks queued for a client that had stopped reading, and makes no further OIDC provider call: an exchange in flight is abandoned. A request refused that way answers 403 `lease revoked`, not 502.
 
 ## [0.2.1] - 2026-12-16
 

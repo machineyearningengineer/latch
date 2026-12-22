@@ -287,9 +287,10 @@ async fn an_aws_route_signs_with_per_lease_credentials_and_stops_on_revoke() {
     let (status, err) = sign(&state, &lease(1), "/reports/q1.csv", &caller)
         .await
         .unwrap_err();
+    // Answered as every revoked request is, not as an upstream failure (#74).
     assert_eq!(
         (status, err.as_str()),
-        (StatusCode::BAD_GATEWAY, "the lease was revoked")
+        (StatusCode::FORBIDDEN, "lease revoked")
     );
     assert_eq!(sts.calls(), 2);
 }
