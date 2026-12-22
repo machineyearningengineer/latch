@@ -67,10 +67,10 @@ fn marked(state: &HubState, root_id: [u8; 16], lineage: &[[u8; 16]]) -> bool {
 }
 
 /// Whether the audit records a Hub stream as cut by a revoke: the worker
-/// saw the revoke (`aborted`), or the lease is marked when the stream ends.
-/// The body cuts on the mark before the epoch moves, so the worker can miss a
-/// revoke that already stopped the stream (#111); a revoke racing the end of
-/// a stream is therefore recorded as the revoke. Only the audit reads this:
+/// saw the revoke (`aborted`), or the lease is revoked when the stream ends,
+/// by the in-memory mark or in the store. The body cuts on either before the
+/// worker need see it (#111, #116); a revoke racing the end of a stream is
+/// therefore recorded as the revoke. This reads SQLite, once per stream. Only the audit reads this:
 /// usage and settlement keep what the worker saw, so a mark landing after a
 /// completed stream never erases its charge.
 pub(super) fn audit_as_revoked(
@@ -79,7 +79,10 @@ pub(super) fn audit_as_revoked(
     lineage: &[[u8; 16]],
     aborted: bool,
 ) -> bool {
-    aborted || marked(state, root_id, lineage)
+    aborted
+        || lineage
+            .iter()
+            .any(|id| state.is_lease_revoked(root_id, *id))
 }
 
 #[cfg(test)]
@@ -118,7 +121,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stream_the_body_cut_on_the_mark_is_audited_as_revoked() {
+    fn a_stream_the_body_cut_is_audited_as_revoked() {
         let dir = tempfile::tempdir().unwrap();
         let master = MasterKey::generate().unwrap();
         let key_file = dir.path().join("master.key");
@@ -137,5 +140,13 @@ mod tests {
         assert!(audit_as_revoked(&state, root, &lineage, false));
         // Another lease's mark changes nothing.
         assert!(!audit_as_revoked(&state, [0xCC; 16], &[[0xCC; 16]], false));
+        // Revoked in the store only, as another process does: a new body
+        // stops on it, so the audit records it too (#116).
+        let (id, now) = ([0xCC; 16], now_unix_ms());
+        let store = crate::store::Store::open(&state.db_path).unwrap();
+        assert!(store.insert_revoked_jti(id, now).unwrap());
+        assert!(hub_revoke_check(&state, id, vec![id])());
+        assert!(!marked(&state, id, &[id]));
+        assert!(audit_as_revoked(&state, id, &[id], false));
     }
 }
