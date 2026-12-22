@@ -779,11 +779,17 @@ same workflow. It states what I1's mechanism must do, and decides:
   counter value repeat;
 - the authenticator's permit names the approved challenge (standing for
   everything the approval binds) and is consumed by the assertion itself,
-  not by Relay after it sees `credentialAsserted`; without either, a page
-  racing a second ceremony gets a second signature;
-- expiry, a cancelled ceremony, a revoke and a crash each unload the
+  not by Relay after it sees `credentialAsserted`; without the first, a
+  page's ceremony for another challenge gets the signature, and without
+  the second, a page racing a second ceremony gets a second signature;
+- an approval authorizes one signature over its challenge, whichever live
+  ceremony carries it;
+- an approval arms and signs strictly before its expiry, never at it;
+  expiry, a cancelled ceremony, a revoke and a crash each unload the
   credential at once; an approval armed and then lost to a crash or a
-  cancel is spent, and the person approves again.
+  cancel is spent, and the person approves again;
+- a late `credentialAsserted` for one approval does not unload the
+  credential armed for the next.
 
 Each model states its bounds. Bounded checks do
 not prove arbitrary sizes or that the code refines the spec; the plans say
@@ -834,7 +840,7 @@ cannot prove the property for every page; it checks the mechanism. If no
 mechanism works, the agent passkey stays off, and that is a valid finish.
 P5's [passkey model](../spec/p5/README.md#agent-passkey) states what the
 mechanism must achieve and shows, by its mutants, what fails without a
-challenge-bound permit that the assertion consumes.
+permit bound to the approved challenge and consumed by the assertion.
 We do not fork Chromium for WebAuthn, as Executor Browse does.
 
 ## Decisions (Owen, 2026-12-20)

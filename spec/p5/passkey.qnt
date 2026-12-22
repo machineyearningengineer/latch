@@ -31,14 +31,15 @@
  * Abstractions:
  *   - A challenge stands for everything the approval binds: challenge, RP
  *     ID, origin, account, agent and epoch.
- *   - Time is one counter. An approval expires TTL ticks after it is made;
- *     a tick disarms an expired approval in the same step.
+ *   - Time is one counter. An approval expires TTL ticks after it is made:
+ *     it can be armed and sign strictly before then, never at or after. The
+ *     tick that reaches the expiry disarms it in the same step.
  *   - A crash loses the authenticator (a virtual authenticator does not
  *     survive the browser), the live ceremonies and any assertion event not
  *     yet seen. Durable state survives: approvals and the stored counter.
  *
- * Ghost variables: `asserts` (every assertion made), `afterRevoke` and
- * `ctrReused`.
+ * Ghost variables: `asserts` (every assertion made, numbered by
+ * `nAsserts`), `lastCtr`, `ctrReused` and `afterRevoke`.
  *
  * Checks (spec/p5/README.md): `quint test` runs the scenarios below, `quint
  * run --invariant SAFETY` checks random traces, and `quint verify` checks
@@ -57,7 +58,9 @@ module passkey {
   // (expired, revoked or cancelled before an assertion).
   type Approval = { ch: int, exp: int, st: str }
   type Cer = { ch: int, live: bool }
-  type Assertion = { a: int, ch: int, ctr: int, at: int }
+  // n numbers assertions in order, so two identical signatures are two
+  // records.
+  type Assertion = { n: int, a: int, ch: int, ctr: int, at: int }
 
   type State = {
     ap: int -> Approval,
@@ -75,6 +78,7 @@ module passkey {
     now: int,
     // Ghosts.
     asserts: Set[Assertion],
+    nAsserts: int,
     lastCtr: int,
     ctrReused: bool,
     afterRevoke: bool,
@@ -94,6 +98,7 @@ module passkey {
     revoked: false,
     now: 0,
     asserts: Set(),
+    nAsserts: 0,
     lastCtr: 0,
     ctrReused: false,
     afterRevoke: false,
@@ -139,7 +144,7 @@ module passkey {
       not(s.revoked),
       s.armedAp == NONE,
       x.st == "open",
-      s.now <= x.exp,
+      s.now < x.exp,
       s.cer.get(i).live,
       s.cer.get(i).ch == x.ch,
       s' = { ...s,
@@ -162,7 +167,8 @@ module passkey {
       s' = { ...s,
         cer: s.cer.set(i, { ...c, live: false }),
         loaded: false,
-        asserts: s.asserts.union(Set({ a: s.armedAp, ch: c.ch, ctr: s.authCtr, at: s.now })),
+        asserts: s.asserts.union(Set({ n: s.nAsserts, a: s.armedAp, ch: c.ch, ctr: s.authCtr, at: s.now })),
+        nAsserts: s.nAsserts + 1,
         pending: if (s.armedAp == NONE) s.pending else s.pending.union(Set(s.armedAp)),
         ctrReused: s.ctrReused or s.authCtr <= s.lastCtr,
         lastCtr: if (s.authCtr > s.lastCtr) s.authCtr else s.lastCtr,
@@ -197,7 +203,7 @@ module passkey {
     val st = { ...s, now: s.now + 1 }
     all {
       s.now < MAX_TIME,
-      s' = if (s.armedAp != NONE and st.now > s.ap.get(s.armedAp).exp) disarm(st) else st,
+      s' = if (s.armedAp != NONE and st.now >= s.ap.get(s.armedAp).exp) disarm(st) else st,
       act' = mk("tick", 0, 0, 0),
     }
 
@@ -245,8 +251,8 @@ module passkey {
   // Every assertion belongs to an approval and signs the approved challenge.
   val approvedOnly = s.asserts.forall(x => x.a != NONE)
   val challengeBound = s.asserts.forall(x => x.a != NONE implies x.ch == s.ap.get(x.a).ch)
-  // Every assertion falls within its approval's window.
-  val withinWindow = s.asserts.forall(x => x.a != NONE implies x.at <= s.ap.get(x.a).exp)
+  // Every assertion falls strictly before its approval expires.
+  val withinWindow = s.asserts.forall(x => x.a != NONE implies x.at < s.ap.get(x.a).exp)
   // Nothing is signed after a revoke.
   val noAssertAfterRevoke = not(s.afterRevoke)
   // The signature counter strictly increases across crashes.
@@ -258,7 +264,8 @@ module passkey {
 
   // Observations.
   val twoAsserted = s.asserts.size() == 2
-  val crashedAfterAssert = s.asserts.exists(x => x.a != NONE and s.ap.get(x.a).st == "armed" and s.armedAp == NONE)
+  // A crash just now, with an assertion whose event Relay never saw.
+  val crashedAfterAssert = act.kind == "crash" and s.asserts.exists(x => x.a != NONE and s.ap.get(x.a).st == "armed")
 
   // Scenarios.
 
@@ -308,6 +315,40 @@ module passkey {
   run lateArmTest =
     init.then(approve(1, 1)).then(tick).then(tick).then(tick).then(startCeremony(1, 1))
       .then(arm(1, 1).fail())
+
+  // The expiry boundary: an approval made at 0 with TTL 2 arms and signs at
+  // time 1, but not at time 2.
+  run lastTickTest =
+    init.then(approve(1, 1)).then(tick).then(startCeremony(1, 1)).then(arm(1, 1)).then(assertion(1))
+      .expect(s.asserts.size() == 1 and SAFETY)
+
+  run expiryInstantTest =
+    init.then(approve(1, 1)).then(startCeremony(1, 1)).then(arm(1, 1)).then(tick).then(tick)
+      .expect(not(s.loaded) and s.ap.get(1).st == "closed")
+      .then(assertion(1).fail())
+
+  run armAtExpiryTest =
+    init.then(approve(1, 1)).then(tick).then(tick).then(startCeremony(1, 1))
+      .then(arm(1, 1).fail())
+
+  // Relay arms only for a live ceremony carrying the approved challenge.
+  run armNoCeremonyTest =
+    init.then(approve(1, 1)).then(startCeremony(1, 1)).then(cancel(1))
+      .then(arm(1, 1).fail())
+
+  run armOtherChallengeTest =
+    init.then(approve(1, 1)).then(startCeremony(1, 2))
+      .then(arm(1, 1).fail())
+
+  // A late event for an earlier approval does not unload a later one.
+  run lateEventTest =
+    init.then(approve(1, 1)).then(startCeremony(1, 1)).then(arm(1, 1)).then(assertion(1))
+      .then(tick).then(tick)
+      .expect(s.armedAp == NONE and s.pending.contains(1))
+      .then(approve(2, 1)).then(startCeremony(1, 1)).then(arm(2, 1)).then(observe(1))
+      .expect(s.loaded and s.armedAp == 2 and s.ap.get(1).st == "done")
+      .then(assertion(1))
+      .expect(s.asserts.size() == 2 and SAFETY)
 
   // A revoke unloads the credential and closes open approvals.
   run revokeTest =
