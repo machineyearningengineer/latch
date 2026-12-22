@@ -246,12 +246,12 @@ fn first_positional_arg(args: &[String]) -> Option<String> {
     None
 }
 
-/// Handles `latch hub inbox pair|devices|unpair|grants|revoke-grant`.
+/// Handles `latch hub inbox pair|devices|unpair`.
 pub async fn cmd_hub_inbox(args: &[String]) -> ExitCode {
     use crate::hub::inbox::InboxCtl;
     let usage = || {
         eprintln!(
-            "usage: {app} hub inbox pair [--label <name>] | devices | unpair <kid> | grants | revoke-grant <id>",
+            "usage: {app} hub inbox pair [--label <name>] | devices | unpair <kid>",
             app = brand::APP_NAME
         );
         ExitCode::from(2)
@@ -283,8 +283,6 @@ pub async fn cmd_hub_inbox(args: &[String]) -> ExitCode {
         },
         ("devices", None) => InboxCtl::Devices,
         ("unpair", Some(kid)) => InboxCtl::Unpair { kid },
-        ("grants", None) => InboxCtl::Grants,
-        ("revoke-grant", Some(id)) => InboxCtl::RevokeGrant { id },
         _ => return usage(),
     };
     let ctl_sock = resolve_hub_state_dir(rest).join("hub-ctl.sock");
@@ -419,7 +417,7 @@ pub fn print_hub_usage() {
          {app} hub push <alias> [routes...] [--dry-run|--diff] [--keep-oauth] [--json]\n  \
          {app} hub gate --enroll-passkey | <gate-id> --passkey\n  \
          {app} hub gate [gate-id] [--deny] [--yes] [-v] [--json] [--state-dir <dir>]\n  \
-         {app} hub inbox pair [--label <name>] | devices | unpair <kid> | grants | revoke-grant <id> [--state-dir <dir>]\n  \
+         {app} hub inbox pair [--label <name>] | devices | unpair <kid> [--state-dir <dir>]\n  \
          {app} hub spend [--by agent] [--tree | --pending | --settle <operation> <amount>] [--json] [--state-dir <dir>]\n  \
          {app} hub status [--state-dir <dir>]\n  \
          {app} hub reload [--state-dir <dir>]\n  \

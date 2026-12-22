@@ -11,7 +11,6 @@ pub(crate) use latch::{
     pipe::tunnel::HubH2Client,
     store::{
         Store,
-        grants::GrantScope,
         m2::{GateRow, NewLease},
     },
 };
@@ -282,6 +281,10 @@ pub(crate) fn authenticator(origin: &str, challenge: &Value, register: bool) -> 
 }
 
 pub(crate) fn pending(store: &Store, id: u8, ttl_ms: i64) -> GateRow {
+    pending_on(store, id, "shop", ttl_ms)
+}
+
+pub(crate) fn pending_on(store: &Store, id: u8, route: &str, ttl_ms: i64) -> GateRow {
     let now = now_unix_ms();
     let hash = [3; 32];
     store.put_policy(hash, &hash).unwrap();
@@ -298,15 +301,7 @@ pub(crate) fn pending(store: &Store, id: u8, ttl_ms: i64) -> GateRow {
         })
         .unwrap();
     store
-        .create_or_get_gate(
-            lease,
-            "shop",
-            [id; 32],
-            "Place order",
-            now + ttl_ms,
-            now,
-            50,
-        )
+        .create_or_get_gate(lease, route, [id; 32], "Place order", now + ttl_ms, now, 50)
         .unwrap()
         .unwrap()
 }
@@ -331,14 +326,13 @@ pub(crate) async fn enroll(hub: &mut Hub, device: &Device) {
     assert_eq!(api(hub, device, finish).await.0, StatusCode::OK);
 }
 
-/// Starts an approval ceremony for `gate`, remembering `remember` if given.
+/// Starts an approval ceremony for `gate`.
 pub(crate) async fn approve_start(
     hub: &mut Hub,
     device: &Device,
     gate: &GateRow,
-    remember: Option<&GrantScope>,
 ) -> (StatusCode, Value) {
-    let op = json!({"type": "approve_start", "gate": gate_id(gate), "remember": remember});
+    let op = json!({"type": "approve_start", "gate": gate_id(gate)});
     api(hub, device, op).await
 }
 
@@ -360,13 +354,4 @@ pub(crate) fn consume(store: &Store, gate: &GateRow) -> bool {
         .consume_approved_gate(gate.lease_id, gate.request_digest, now_unix_ms())
         .unwrap()
         .is_some()
-}
-
-pub(crate) fn shop_scope(origin: &str) -> GrantScope {
-    GrantScope {
-        agent: "jobs".into(),
-        identity: "mac-chrome".into(),
-        origin: origin.into(),
-        class: "submit".into(),
-    }
 }

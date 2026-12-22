@@ -1,9 +1,10 @@
-//! The approval inbox (latch PLAN L5, SEAM C4): one list on a paired phone or laptop for
-//! permission requests and standing grants, approved with the operator's passkey.
+//! The approval inbox (latch PLAN L5, SEAM C4): one list on a paired phone or laptop of the
+//! permission requests waiting on the operator, approved with the operator's passkey.
+//! Standing grants join the list once lane E2's browser records land; E2 owns them.
 //!
 //! - A device pairs with SEAM's SPAKE2+ pairing ([`pairing`]); the Hub pins its Ed25519 key.
-//! - Every inbox request is signed by that key ([`device`]). Reading, denying, unpairing and
-//!   revoking a standing grant need only the device key.
+//! - Every inbox request is signed by that key ([`device`]). Reading, denying and
+//!   unpairing need only the device key.
 //! - Approving needs the passkey ceremony ([`api`]), whose challenge binds the gate, its
 //!   request digest and expiry, exactly as `latch hub gate --passkey` does. Opening the page
 //!   approves nothing.
@@ -24,8 +25,6 @@ use serde::{Deserialize, Serialize};
 use super::state::{HubCtlResponse, HubState};
 use crate::custody::oauth::now_unix_ms;
 use crate::pipe::http_proxy::ProxyBody;
-use crate::store::Store;
-use crate::store::grants::GrantScope;
 
 /// Largest request body the inbox reads.
 const MAX_BODY: usize = 64 * 1024;
@@ -50,26 +49,6 @@ pub enum InboxCtl {
     Unpair {
         kid: String,
     },
-    Grants,
-    RevokeGrant {
-        id: String,
-    },
-}
-
-/// Offers a standing grant beside a pending gate: an approval with "remember" ticked creates
-/// exactly `scope`, for the default 30 days. Lane E2 calls this when it opens such a gate.
-/// An offer is fixed once made: returns `false`, changing nothing, if the gate already offers
-/// a different scope.
-///
-/// # Errors
-///
-/// Refuses a scope a standing grant may never hold, and store failures.
-pub fn offer_standing_grant(
-    store: &Store,
-    gate_id: [u8; 16],
-    scope: &GrantScope,
-) -> Result<bool, crate::store::StoreError> {
-    store.put_inbox_offer(gate_id, scope)
 }
 
 pub(super) fn ctl(state: &HubState, request: InboxCtl) -> HubCtlResponse {
@@ -77,10 +56,6 @@ pub(super) fn ctl(state: &HubState, request: InboxCtl) -> HubCtlResponse {
         InboxCtl::Pair { label } => pairing::open(state, &label),
         InboxCtl::Devices => listing::devices_text(state),
         InboxCtl::Unpair { kid } => api::unpair(state, &kid).map(|()| format!("unpaired {kid}")),
-        InboxCtl::Grants => listing::grants_text(state),
-        InboxCtl::RevokeGrant { id } => {
-            api::revoke_grant(state, &id).map(|()| format!("revoked {id}"))
-        }
     };
     match result {
         Ok(message) => HubCtlResponse::Ok { message },

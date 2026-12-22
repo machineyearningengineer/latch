@@ -1,11 +1,10 @@
-//! What the inbox lists: waiting requests, standing grants and paired devices, a page at a
+//! What the inbox lists: waiting requests and paired devices, a page at a
 //! time so none is ever cut off. `list` returns each first page and a cursor per list; `more`
 //! returns the next page of one list.
 
 use http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use uuid::Uuid;
 
 use crate::action_card::ActionCard;
 use crate::custody::oauth::now_unix_ms;
@@ -22,7 +21,6 @@ const PAGE: i64 = 50;
 #[serde(rename_all = "snake_case")]
 pub(super) enum Of {
     Items,
-    Grants,
     Devices,
 }
 
@@ -68,30 +66,8 @@ fn page(
                     "details": card.render_details(&gate.request_digest, false).trim(),
                     "digest": hex(&gate.request_digest),
                     "expires_at_ms": gate.expires_at_ms,
-                    "offer": store.get_inbox_offer(gate.id)?,
                 }));
             }
-            (out, last)
-        }
-        Of::Grants => {
-            let grants = store.list_standing_grants(now, after, PAGE)?;
-            let last = grants.last().map(|g| Cursor {
-                at_ms: g.expires_at_ms,
-                key: g.id.to_vec(),
-            });
-            let out = grants
-                .into_iter()
-                .map(|g| {
-                    json!({
-                        "id": Uuid::from_bytes(g.id).to_string(),
-                        "agent": g.scope.agent,
-                        "identity": g.scope.identity,
-                        "origin": g.scope.origin,
-                        "class": g.scope.class,
-                        "expires_at_ms": g.expires_at_ms,
-                    })
-                })
-                .collect();
             (out, last)
         }
         Of::Devices => {
@@ -117,8 +93,6 @@ pub(super) fn list(state: &HubState, kid: &str) -> Reply {
     let now = now_unix_ms();
     let (items, next_items) =
         page(&store, Of::Items, kid, now, &Cursor::START).map_err(unavailable)?;
-    let (grants, next_grants) =
-        page(&store, Of::Grants, kid, now, &Cursor::START).map_err(unavailable)?;
     let (devices, next_devices) =
         page(&store, Of::Devices, kid, now, &Cursor::START).map_err(unavailable)?;
     let passkey = presence::load(&state.db_path)
@@ -126,9 +100,8 @@ pub(super) fn list(state: &HubState, kid: &str) -> Reply {
         .is_some();
     Ok(json!({
         "items": items,
-        "grants": grants,
         "devices": devices,
-        "next": {"items": next_items, "grants": next_grants, "devices": next_devices},
+        "next": {"items": next_items, "devices": next_devices},
         "passkey": passkey,
         "now_ms": now,
     }))
@@ -171,30 +144,6 @@ pub(super) fn devices_text(state: &HubState) -> Result<String, String> {
                 "{}  {}",
                 d["kid"].as_str().unwrap_or_default(),
                 d["label"].as_str().unwrap_or_default()
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n"))
-}
-
-pub(super) fn grants_text(state: &HubState) -> Result<String, String> {
-    let grants = all(state, Of::Grants)?;
-    if grants.is_empty() {
-        return Ok("No standing grants".into());
-    }
-    let now = now_unix_ms();
-    let text = |g: &Value, k: &str| g[k].as_str().unwrap_or_default().to_owned();
-    Ok(grants
-        .iter()
-        .map(|g| {
-            let days = (g["expires_at_ms"].as_i64().unwrap_or(now) - now) / 86_400_000;
-            format!(
-                "{}  {} on {} at {}: {} ({days} days left)",
-                text(g, "id"),
-                text(g, "agent"),
-                text(g, "identity"),
-                text(g, "origin"),
-                text(g, "class"),
             )
         })
         .collect::<Vec<_>>()

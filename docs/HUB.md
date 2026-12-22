@@ -222,14 +222,14 @@ Links expire after three minutes or on Hub restart. A submitted assertion uses u
 
 ### Approval inbox
 
-The inbox is one page on the Hub, `https://<hub>/v1/inbox/`, where a paired phone or laptop sees every waiting request and the standing grants, and approves with the passkey in one tap. Nothing to install.
+The inbox is one page on the Hub, `https://<hub>/v1/inbox/`, where a paired phone or laptop sees every waiting request and approves with the passkey in one tap. Nothing to install.
 
 1. On the Hub host, run `latch hub inbox pair --label "Owen's iPhone"`. It prints the page address and a six-digit code, valid for ten minutes and one try. Running it again cancels the last code.
 2. On an iPhone, open the address in Safari, add it to the Home Screen (Share, then Add to Home Screen), and open it from there; the Home Screen app keeps its own storage, so pair it there. Elsewhere, open the address in the browser.
 3. Enter the code. The device and the Hub run SEAM's SPAKE2+ pairing ([seam/README.md](../seam/README.md#pairing)); a wrong code, or any other failure, uses it up. The device keeps a non-extractable Ed25519 key and the Hub pins it.
 4. If the Hub has no passkey yet, tap **Create passkey** on the paired device. Otherwise approvals use the one already enrolled, so choose a synced passkey that reaches the phone.
 
-Each request names its action, target and caller; **Details** shows the raw request and its digest. **Allow with passkey** runs one passkey ceremony whose challenge binds that gate, its request digest and expiry, the same proof as `latch hub gate --passkey`; the approval is used once. **Deny** needs no passkey. When a request offers a standing grant, the box under it remembers exactly that agent, Identity, origin and class for 30 days. The offer is fixed when the request is made, and the Hub refuses the approval if the ticked offer is not the one it holds. The grant and the approval land together or not at all; standing grants never cover `pay`, `send`, `delete` or `unknown`. Revoke a grant from the inbox or with `latch hub inbox revoke-grant <id>` (`latch hub inbox grants` lists them); it stops applying at once.
+Each request names its action, target and caller; **Details** shows the raw request and its digest. **Allow with passkey** runs one passkey ceremony whose challenge binds that gate, its request digest and expiry, the same proof as `latch hub gate --passkey`; the approval is used once. **Deny** needs no passkey. Standing grants and browser requests join the inbox once lane E2's browser records land.
 
 Every inbox request is signed by the device key over the Hub's origin and the exact body, with a time within two minutes and a fresh nonce. Opening the page approves nothing. Unpair a lost device from any other paired device, or with `latch hub inbox unpair <kid>` (`latch hub inbox devices` lists them). An unpaired device's page says so and offers to pair again.
 

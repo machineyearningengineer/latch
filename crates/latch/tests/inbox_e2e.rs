@@ -1,5 +1,5 @@
 //! The approval inbox end to end: pairing, signed requests, one passkey ceremony per
-//! approval, standing grants.
+//! approval, single use.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 #[path = "support/inbox.rs"]
@@ -141,15 +141,10 @@ async fn paired_device_lists_and_approves_with_one_passkey_ceremony() {
     let again = api(&mut hub, &device, json!({"type": "enroll_start"})).await;
     assert_eq!(again.0, StatusCode::CONFLICT);
 
-    // Two permission requests wait in one list; one offers a standing grant, fixed once made.
+    // Two permission requests wait in one list.
     let store = Store::open(&home.join("state.db")).unwrap();
     let order = pending(&store, 1, 60_000);
     let other = pending(&store, 2, 60_000);
-    let scope = shop_scope("https://shop.example");
-    let offer = latch::hub::inbox::offer_standing_grant;
-    assert!(offer(&store, order.id, &scope).unwrap());
-    assert!(offer(&store, order.id, &scope).unwrap());
-    assert!(!offer(&store, order.id, &shop_scope("https://work.example")).unwrap());
     let (_, list) = api(&mut hub, &device, list_op.clone()).await;
     let items = list["items"].as_array().unwrap();
     assert_eq!(items.len(), 2);
@@ -157,17 +152,11 @@ async fn paired_device_lists_and_approves_with_one_passkey_ceremony() {
     assert_eq!(shown["kind"], "permission");
     assert_eq!(shown["headline"], "Place order");
     assert_eq!(shown["digest"], "01".repeat(32));
-    assert_eq!(shown["offer"]["origin"], "https://shop.example");
-
-    // Remembering a scope other than the one offered is refused before any ceremony.
-    let other_scope = shop_scope("https://work.example");
-    let refused = approve_start(&mut hub, &device, &order, Some(&other_scope)).await;
-    assert_eq!(refused.0, StatusCode::CONFLICT);
 
     // An assertion binds the request it was started for: another gate's ceremony refuses it,
     // and the failed ticket is spent.
-    let (_, a) = approve_start(&mut hub, &device, &order, Some(&scope)).await;
-    let (_, b) = approve_start(&mut hub, &device, &other, None).await;
+    let (_, a) = approve_start(&mut hub, &device, &order).await;
+    let (_, b) = approve_start(&mut hub, &device, &other).await;
     let crossed = approve_finish(&mut hub, &device, &a, &b).await;
     assert_eq!(crossed.0, StatusCode::FORBIDDEN);
     let spent = approve_finish(&mut hub, &device, &a, &a).await;
@@ -176,22 +165,16 @@ async fn paired_device_lists_and_approves_with_one_passkey_ceremony() {
 
     // A ceremony belongs to the device that started it.
     let laptop = paired(&mut hub, [9; 32]).await;
-    let (_, a) = approve_start(&mut hub, &device, &order, Some(&scope)).await;
+    let (_, a) = approve_start(&mut hub, &device, &order).await;
     let theirs = approve_finish(&mut hub, &laptop, &a, &a).await;
     assert_eq!(theirs.0, StatusCode::GONE);
 
-    // One ceremony approves exactly one use and creates exactly the offered grant; its
-    // ticket cannot be used again.
+    // One ceremony approves exactly one use; its ticket cannot be used again.
     let (status, done) = approve_finish(&mut hub, &device, &a, &a).await;
     assert_eq!(status, StatusCode::OK, "{done}");
     assert!(consume(&store, &order));
     assert!(!consume(&store, &order));
-    let grant = store
-        .find_standing_grant(&scope, now_unix_ms())
-        .unwrap()
-        .unwrap();
-    assert_eq!(grant.source_gate, Some(order.id));
-    assert_eq!(done["grant"], Uuid::from_bytes(grant.id).to_string());
+    assert_eq!(done["approved"], gate_id(&order));
     let reused = approve_finish(&mut hub, &device, &a, &a).await;
     assert_eq!(reused.0, StatusCode::GONE);
 
@@ -202,73 +185,34 @@ async fn paired_device_lists_and_approves_with_one_passkey_ceremony() {
     assert_eq!(late.0, StatusCode::CONFLICT);
     assert!(!consume(&store, &other));
 
-    // Approving without ticking the offer creates no grant.
-    let plain = pending(&store, 4, 60_000);
-    let plain_scope = shop_scope("https://plain.example");
-    assert!(offer(&store, plain.id, &plain_scope).unwrap());
-    let (_, p) = approve_start(&mut hub, &device, &plain, None).await;
-    let (status, done) = approve_finish(&mut hub, &device, &p, &p).await;
-    assert_eq!(
-        (status, done["grant"].clone()),
-        (StatusCode::OK, Value::Null)
-    );
-    let none = store.find_standing_grant(&plain_scope, now_unix_ms());
-    assert!(none.unwrap().is_none());
-
-    // An expired request cannot be approved, before or during the ceremony; no grant is left.
+    // An expired request cannot be approved, before or during the ceremony.
     let gone = pending(&store, 3, 300);
     tokio::time::sleep(Duration::from_millis(400)).await;
-    let before = approve_start(&mut hub, &device, &gone, None).await;
+    let before = approve_start(&mut hub, &device, &gone).await;
     assert_eq!(before.0, StatusCode::CONFLICT);
     let expiring = pending(&store, 5, 1_500);
-    let expiring_scope = shop_scope("https://expiring.example");
-    assert!(offer(&store, expiring.id, &expiring_scope).unwrap());
-    let (_, e) = approve_start(&mut hub, &device, &expiring, Some(&expiring_scope)).await;
+    let (_, e) = approve_start(&mut hub, &device, &expiring).await;
     tokio::time::sleep(Duration::from_millis(1_700)).await;
     let during = approve_finish(&mut hub, &device, &e, &e).await;
     assert_ne!(during.0, StatusCode::OK);
     assert!(!consume(&store, &expiring));
-    let left = store.find_standing_grant(&expiring_scope, now_unix_ms());
-    assert!(left.unwrap().is_none());
 
-    // Standing grants are listed, every one of them, and revoked at once.
-    for n in 0..120 {
-        let s = shop_scope(&format!("https://site{n}.example"));
-        store
-            .insert_standing_grant(&s, now_unix_ms(), now_unix_ms() + 86_400_000, None)
-            .unwrap();
+    // Every waiting request is listed, a page at a time.
+    for n in 100..160u8 {
+        pending_on(&store, n, &format!("route{}", n % 2), 60_000);
     }
     let (_, list) = api(&mut hub, &device, list_op.clone()).await;
-    let mut grants = list["grants"].as_array().unwrap().clone();
-    let mut next = list["next"]["grants"].clone();
+    let mut items = list["items"].as_array().unwrap().clone();
+    let mut next = list["next"]["items"].clone();
+    assert!(next.is_string());
     while let Some(after) = next.as_str() {
-        let op = json!({"type": "more", "of": "grants", "after": after});
+        let op = json!({"type": "more", "of": "items", "after": after});
         let (_, page) = api(&mut hub, &device, op).await;
-        grants.extend(page["entries"].as_array().unwrap().iter().cloned());
+        items.extend(page["entries"].as_array().unwrap().iter().cloned());
         next = page["next"].clone();
     }
-    assert_eq!(grants.len(), 121);
-    let ids: std::collections::HashSet<_> = grants.iter().map(|g| g["id"].clone()).collect();
-    assert_eq!(ids.len(), 121);
-    let (ok, text) = cli(&home, &["grants"]);
-    assert!(ok && text.lines().count() == 121, "{text}");
-    assert!(text.contains("jobs on mac-chrome at https://shop.example: submit"));
-    let shop = grants
-        .iter()
-        .find(|g| g["origin"] == "https://shop.example")
-        .unwrap();
-    let revoke = json!({"type": "revoke_grant", "id": shop["id"]});
-    assert_eq!(
-        api(&mut hub, &device, revoke.clone()).await.0,
-        StatusCode::OK
-    );
-    assert!(
-        store
-            .find_standing_grant(&scope, now_unix_ms())
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(api(&mut hub, &device, revoke).await.0, StatusCode::CONFLICT);
+    let ids: std::collections::HashSet<_> = items.iter().map(|i| i["id"].clone()).collect();
+    assert_eq!((items.len(), ids.len()), (60, 60));
 
     // Unpairing from the CLI cuts the device off at once.
     let (ok, text) = cli(&home, &["unpair", &device.kid]);

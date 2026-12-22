@@ -57,7 +57,7 @@ pub enum HubCtlRequest {
         approve: bool,
     },
     SyncVault,
-    /// Approval inbox: pairing, devices and standing grants.
+    /// Approval inbox: pairing and paired devices.
     Inbox {
         request: crate::hub::inbox::InboxCtl,
     },

@@ -131,8 +131,7 @@ function node(tag, props = {}, ...children) {
 
 const minutes = (ms) => Math.max(0, Math.round(ms / 60000))
 
-// What the person set on a card, kept across refreshes: ticked offers and open Details.
-const ticked = new Set()
+// Details the person opened, kept open across refreshes.
 const opened = new Set()
 let scrolled = false
 
@@ -159,20 +158,10 @@ function permission(item, now) {
   const details = node('details', { open: opened.has(item.id) }, node('summary', { textContent: 'Details' }), node('pre', { textContent: item.details }))
   details.ontoggle = () => { if (details.open) opened.add(item.id); else opened.delete(item.id) }
   card.append(details)
-  let remember = null
-  if (item.offer) {
-    // Keyed by the exact scope too, so a tick never carries over to a different offer.
-    const key = JSON.stringify([item.id, item.offer])
-    remember = node('input', { type: 'checkbox', checked: ticked.has(key) })
-    remember.onchange = () => { if (remember.checked) ticked.add(key); else ticked.delete(key) }
-    const o = item.offer
-    card.append(node('label', {}, remember, `Also allow ${o.class} by ${o.agent} on ${o.identity} at ${o.origin} for 30 days`))
-  }
   const approve = node('button', { className: 'primary', textContent: `${item.verb || 'Allow'} with passkey` })
   const deny = node('button', { className: 'deny', textContent: 'Deny' })
   approve.onclick = () => act(approve, async () => {
-    // The offer is sent as shown; the Hub refuses the approval if it no longer matches.
-    const start = await api({ type: 'approve_start', gate: item.id, remember: remember?.checked ? item.offer : null })
+    const start = await api({ type: 'approve_start', gate: item.id })
     const credential = await navigator.credentials.get({ publicKey: publicKeyOptions(start.get) })
     await api({ type: 'approve_finish', ticket: start.ticket, response: credentialJson(credential) })
     status('Approved. It can be used once.')
@@ -183,18 +172,6 @@ function permission(item, now) {
   })
   card.append(node('div', { className: 'row' }, approve, deny))
   return card
-}
-
-function grant(g, now) {
-  const revoke = node('button', { className: 'deny', textContent: 'Revoke' })
-  revoke.onclick = () => act(revoke, async () => {
-    await api({ type: 'revoke_grant', id: g.id })
-    status('Revoked.')
-  })
-  return node('div', { className: 'item' },
-    node('h3', { textContent: `${g.agent} may ${g.class}` }),
-    node('div', { className: 'meta', textContent: `${g.origin}\non ${g.identity}\n${Math.ceil((g.expires_at_ms - now) / 86400000)} days left` }),
-    node('div', { className: 'row' }, revoke))
 }
 
 function pairedDevice(d) {
@@ -227,7 +204,7 @@ function list(target, nodes, empty) {
 // Every page of every list, so nothing is cut off.
 async function everything() {
   const data = await api({ type: 'list' })
-  for (const of of ['items', 'grants', 'devices']) {
+  for (const of of ['items', 'devices']) {
     let next = data.next[of]
     for (let pages = 0; next && pages < 100; pages += 1) {
       const page = await api({ type: 'more', of, after: next })
@@ -268,7 +245,6 @@ async function refresh() {
   }
   const now = data.now_ms
   list('items', data.items.map((i) => permission(i, now)), 'Nothing is waiting.')
-  list('grants', data.grants.map((g) => grant(g, now)), 'No standing grants.')
   list('devices', data.devices.map(pairedDevice), 'No paired devices.')
   const wanted = !scrolled && location.hash.startsWith('#item=') && el(`item-${location.hash.slice(6)}`)
   if (wanted) {

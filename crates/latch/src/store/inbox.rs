@@ -1,8 +1,7 @@
-//! Paired inbox devices and the standing-grant offers beside gates.
+//! Paired inbox devices, and paging through what the inbox lists.
 
 use rusqlite::{OptionalExtension, params};
 
-use super::grants::GrantScope;
 use super::queries_inbox as q;
 use super::{Store, StoreError};
 
@@ -57,6 +56,11 @@ pub struct InboxDevice {
 }
 
 impl Store {
+    pub(crate) fn ensure_inbox_tables(&self) -> Result<(), StoreError> {
+        self.conn.execute_batch(q::INBOX_DDL)?;
+        Ok(())
+    }
+
     /// Pins a newly paired device.
     pub fn insert_inbox_device(&self, device: &InboxDevice) -> Result<(), StoreError> {
         self.ensure_inbox_tables()?;
@@ -126,47 +130,6 @@ impl Store {
         }
         Ok(out)
     }
-
-    /// Records the standing grant a gate's approval may create (see `store::grants`). An
-    /// offer is fixed once made, so the person approves exactly the scope they were shown:
-    /// returns whether the gate now offers `scope` (`false` if it already offers another).
-    pub fn put_inbox_offer(
-        &self,
-        gate_id: [u8; 16],
-        scope: &GrantScope,
-    ) -> Result<bool, StoreError> {
-        if !scope.is_valid() {
-            return Err(StoreError::InvalidGrant);
-        }
-        self.ensure_inbox_tables()?;
-        self.conn.execute(
-            q::INSERT_INBOX_OFFER,
-            params![
-                gate_id.as_slice(),
-                scope.agent,
-                scope.identity,
-                scope.origin,
-                scope.class
-            ],
-        )?;
-        Ok(self.get_inbox_offer(gate_id)?.as_ref() == Some(scope))
-    }
-
-    /// The standing grant offered beside a gate, if any.
-    pub fn get_inbox_offer(&self, gate_id: [u8; 16]) -> Result<Option<GrantScope>, StoreError> {
-        self.ensure_inbox_tables()?;
-        Ok(self
-            .conn
-            .query_row(q::SELECT_INBOX_OFFER, params![gate_id.as_slice()], |row| {
-                Ok(GrantScope {
-                    agent: row.get(0)?,
-                    identity: row.get(1)?,
-                    origin: row.get(2)?,
-                    class: row.get(3)?,
-                })
-            })
-            .optional()?)
-    }
 }
 
 fn map_device(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<InboxDevice, StoreError>> {
@@ -181,4 +144,42 @@ fn map_device(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<InboxDevice, S
         paired_at_ms: row.get(3)?,
         revoked_at_ms: row.get(4)?,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn pages_list_every_device_once() {
+        let store = Store::open_in_memory().unwrap();
+        // Equal pairing times straddle a page boundary: the key ID breaks the tie.
+        for n in 0..7u8 {
+            let device = InboxDevice {
+                kid: format!("kid-{n}"),
+                public_key: [n; 32],
+                label: "phone".into(),
+                paired_at_ms: 1_000 + i64::from(n / 3),
+                revoked_at_ms: None,
+            };
+            store.insert_inbox_device(&device).unwrap();
+        }
+        let mut after = Cursor::START;
+        let mut seen = Vec::new();
+        loop {
+            let page = store.list_inbox_devices(&after, 2).unwrap();
+            let Some(last) = page.last() else { break };
+            after = Cursor {
+                at_ms: last.paired_at_ms,
+                key: last.kid.clone().into_bytes(),
+            };
+            seen.extend(page.into_iter().map(|d| d.kid));
+        }
+        assert_eq!(seen.len(), 7);
+        seen.dedup();
+        assert_eq!(seen.len(), 7);
+        assert_eq!(Cursor::decode(&after.encode()), Some(after));
+        assert_eq!(Cursor::decode("1.abc"), None);
+    }
 }

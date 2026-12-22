@@ -1,5 +1,4 @@
-//! What a paired device may ask. Reading, denying, unpairing and revoking a standing grant are
-//! safe directions and need only the device's signature. Approving and enrolling the first
+//! What a paired device may ask. Reading, denying and unpairing are safe directions and need only the device's signature. Approving and enrolling the first
 //! passkey need a WebAuthn ceremony the Hub started for that device.
 
 use std::time::Instant;
@@ -10,7 +9,6 @@ use http::StatusCode;
 use passkey_auth::{Challenge, RegistrationState};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use uuid::Uuid;
 
 use super::device::Call;
 use crate::custody::oauth::now_unix_ms;
@@ -19,7 +17,6 @@ use crate::hub::passkey::{configured_origin, relying_party};
 use crate::hub::state::HubState;
 use crate::presence::{self, Enrollment, Proof};
 use crate::store::Store;
-use crate::store::grants::{DEFAULT_GRANT_TTL_MS, GrantScope};
 use crate::store::m2::{GateRow, GateStatus};
 
 /// How long a started ceremony may take.
@@ -34,12 +31,8 @@ pub(super) enum Op {
         of: super::listing::Of,
         after: String,
     },
-    /// `remember` is the standing grant offered beside the gate, exactly as shown, when the
-    /// person chose to remember it.
     ApproveStart {
         gate: String,
-        #[serde(default)]
-        remember: Option<GrantScope>,
     },
     ApproveFinish {
         ticket: String,
@@ -52,9 +45,6 @@ pub(super) enum Op {
     EnrollFinish {
         ticket: String,
         response: Value,
-    },
-    RevokeGrant {
-        id: String,
     },
     Unpair {
         kid: String,
@@ -73,7 +63,6 @@ enum Pending {
         gate: Box<GateRow>,
         nonce: Vec<u8>,
         issued: u64,
-        remember: Option<GrantScope>,
     },
     Enroll(RegistrationState),
 }
@@ -95,7 +84,7 @@ pub(super) async fn handle(state: &HubState, call: Call) -> Reply {
     match call.op {
         Op::List => super::listing::list(state, &call.kid),
         Op::More { of, after } => super::listing::more(state, &call.kid, of, &after),
-        Op::ApproveStart { gate, remember } => approve_start(state, &call.kid, &gate, remember),
+        Op::ApproveStart { gate } => approve_start(state, &call.kid, &gate),
         Op::ApproveFinish { ticket, response } => {
             approve_finish(state, &call.kid, &ticket, response)
         }
@@ -109,9 +98,6 @@ pub(super) async fn handle(state: &HubState, call: Call) -> Reply {
         }
         Op::EnrollStart => enroll_start(state, &call.kid),
         Op::EnrollFinish { ticket, response } => enroll_finish(state, &call.kid, &ticket, response),
-        Op::RevokeGrant { id } => revoke_grant(state, &id)
-            .map(|()| json!({ "revoked": id }))
-            .map_err(|m| fail(StatusCode::CONFLICT, &m)),
         Op::Unpair { kid } => unpair(state, &kid)
             .map(|()| json!({ "unpaired": kid }))
             .map_err(|m| fail(StatusCode::CONFLICT, &m)),
@@ -159,26 +145,7 @@ fn take_ceremony(
     Ok(ceremony)
 }
 
-/// Refuses `remember` unless it is exactly the offer the gate carries.
-fn check_offer(
-    store: &Store,
-    gate: [u8; 16],
-    remember: Option<&GrantScope>,
-) -> Result<(), (StatusCode, Value)> {
-    let Some(shown) = remember else {
-        return Ok(());
-    };
-    if store.get_inbox_offer(gate).map_err(unavailable)?.as_ref() == Some(shown) {
-        Ok(())
-    } else {
-        Err(fail(
-            StatusCode::CONFLICT,
-            "this request offers no such standing grant; reload",
-        ))
-    }
-}
-
-fn approve_start(state: &HubState, kid: &str, gate: &str, remember: Option<GrantScope>) -> Reply {
+fn approve_start(state: &HubState, kid: &str, gate: &str) -> Reply {
     let origin =
         configured_origin(state).map_err(|_| fail(StatusCode::CONFLICT, "set hub.public_url"))?;
     let Some(Enrollment::Hub {
@@ -196,7 +163,6 @@ fn approve_start(state: &HubState, kid: &str, gate: &str, remember: Option<Grant
     }
     let id = parse_gate_id(gate).map_err(|_| fail(StatusCode::BAD_REQUEST, "bad id"))?;
     let store = Store::open(&state.db_path).map_err(unavailable)?;
-    check_offer(&store, id, remember.as_ref())?;
     let gate = store
         .get_gate_by_id(id)
         .map_err(unavailable)?
@@ -218,7 +184,6 @@ fn approve_start(state: &HubState, kid: &str, gate: &str, remember: Option<Grant
                 gate: Box::new(gate),
                 nonce,
                 issued,
-                remember,
             },
         },
     )?;
@@ -231,7 +196,6 @@ fn approve_finish(state: &HubState, kid: &str, ticket: &str, response: Value) ->
         gate,
         nonce,
         issued,
-        remember,
     } = ceremony.pending
     else {
         return Err(fail(
@@ -256,35 +220,11 @@ fn approve_finish(state: &HubState, kid: &str, ticket: &str, response: Value) ->
             "the passkey did not confirm this request",
         )
     })?;
-    // The grant is written first and withdrawn if the approval does not land, so a reply
-    // of success always means both happened and a failure means the gate was not approved.
-    let store = Store::open(&state.db_path).map_err(unavailable)?;
-    check_offer(&store, gate.id, remember.as_ref())?;
-    let now = now_unix_ms();
-    let grant = match &remember {
-        Some(scope) => Some(
-            store
-                .insert_standing_grant(scope, now, now + DEFAULT_GRANT_TTL_MS, Some(gate.id))
-                .map_err(unavailable)?,
-        ),
-        None => None,
-    };
-    let decided = state.gates.decide(gate.id, true, state.hub_owner_id);
-    if !matches!(decided, Ok(true)) {
-        if let Some(id) = grant
-            && let Err(error) = store.revoke_standing_grant(id, now_unix_ms())
-        {
-            tracing::error!(%error, "could not withdraw the grant of an approval that failed");
-        }
-        return Err(match decided {
-            Err(e) => unavailable(e),
-            _ => fail(StatusCode::CONFLICT, "already decided or expired"),
-        });
+    match state.gates.decide(gate.id, true, state.hub_owner_id) {
+        Ok(true) => Ok(json!({ "approved": format_gate_id(gate.id) })),
+        Ok(false) => Err(fail(StatusCode::CONFLICT, "already decided or expired")),
+        Err(e) => Err(unavailable(e)),
     }
-    Ok(json!({
-        "approved": format_gate_id(gate.id),
-        "grant": grant.map(|id| Uuid::from_bytes(id).to_string()),
-    }))
 }
 
 fn enroll_start(state: &HubState, kid: &str) -> Reply {
@@ -334,16 +274,6 @@ fn enroll_finish(state: &HubState, kid: &str, ticket: &str, response: Value) -> 
     )
     .map_err(|_| fail(StatusCode::CONFLICT, "a passkey is already enrolled"))?;
     Ok(json!({ "enrolled": true }))
-}
-
-pub(super) fn revoke_grant(state: &HubState, id: &str) -> Result<(), String> {
-    let uuid = Uuid::parse_str(id).map_err(|_| format!("'{id}' is not a grant id"))?;
-    let store = Store::open(&state.db_path).map_err(|e| e.to_string())?;
-    match store.revoke_standing_grant(*uuid.as_bytes(), now_unix_ms()) {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(format!("no live grant {id}")),
-        Err(e) => Err(e.to_string()),
-    }
 }
 
 pub(super) fn unpair(state: &HubState, kid: &str) -> Result<(), String> {
