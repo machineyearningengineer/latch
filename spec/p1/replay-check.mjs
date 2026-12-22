@@ -35,6 +35,7 @@ for (const [i, trace] of traces.entries()) {
   if (actions.length < 2 || actions[0][1] !== '0' || actions[0][2] !== 'init') {
     fail(`trace ${i + 1} does not start at init and replay a step after it`)
   }
+  if (actions.slice(1).some((a) => a[2] === 'init')) fail(`trace ${i + 1} runs init again`)
 }
 
 // One step: the action, its nondet picks, and the state after it.
