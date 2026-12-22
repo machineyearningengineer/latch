@@ -168,6 +168,12 @@ fn level_for(
 /// `type_switch` is the Identity's type-passwords switch (on at every level
 /// today). A gate is recorded before the signed decision is returned, so an
 /// answer can never arrive for a gate latch does not hold.
+///
+/// This does not check the lease. The caller must, and must keep a revoke of
+/// `op.lease_id` from landing between that check and the end of this call:
+/// hold one lock across both here, and across the revoke and
+/// [`Store::close_browser_gates_for_lease`] on the other side. Otherwise a
+/// gate recorded just after the revoke stays answerable until it expires.
 pub fn decide(
     store: &Store,
     key: &SigningKey,
