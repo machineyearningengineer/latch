@@ -150,7 +150,18 @@ async fn push_wakes_a_device_with_only_the_item_id_and_approves_nothing() {
     assert!(pushed.head.starts_with("post /sub/1 "), "{}", pushed.head);
     assert_eq!(header(&pushed, "content-encoding"), "aes128gcm");
     assert_eq!(header(&pushed, "ttl"), "600");
-    assert_eq!(header(&pushed, "topic"), gate_id(&gate).replace('-', ""));
+    // The Topic header lets the service collapse repeats; it is opaque, not the item ID.
+    let topic = header(&pushed, "topic");
+    assert_eq!(topic.len(), 32, "{topic}");
+    assert!(
+        topic
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    );
+    assert!(
+        !topic.contains(&gate_id(&gate).replace('-', "")[..8]),
+        "{topic}"
+    );
     let plain = open_push(&ua, &auth, &pushed.body);
     assert_eq!(
         serde_json::from_slice::<Value>(&plain).unwrap(),
@@ -218,4 +229,15 @@ async fn push_wakes_a_device_with_only_the_item_id_and_approves_nothing() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(gone, "a 410 removes the subscription");
+
+    // Unpairing a device forgets its subscription: nothing more is pushed to it.
+    let (status, _) = api(&mut hub, &device, subscribe(&format!("{service}/sub/2"))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (ok, text) = cli(&home, &["unpair", &device.kid]);
+    assert!(ok, "{text}");
+    pending(&store, 34, 60_000);
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(pushes.try_recv().is_err(), "no push after unpair");
+    let stored = store.get_push_subscription(&device.kid).unwrap();
+    assert!(stored.is_none(), "unpair deletes the subscription");
 }

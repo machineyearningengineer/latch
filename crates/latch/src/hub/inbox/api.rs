@@ -325,9 +325,15 @@ async fn subscribe(
     if !super::push::valid_subscription(&sub, loopback).await {
         return Err(bad());
     }
-    Store::open(&state.db_path)
+    let stored = Store::open(&state.db_path)
         .and_then(|s| s.put_push_subscription(&sub, now_unix_ms()))
         .map_err(unavailable)?;
+    if !stored {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "this device is no longer paired",
+        ));
+    }
     Ok(json!({ "subscribed": true }))
 }
 

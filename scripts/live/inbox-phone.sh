@@ -11,7 +11,7 @@
 #   2. pair    [label]      print the inbox address and a pairing code
 #   3. request              add a sample waiting request ("Place a test order")
 #   4. status               waiting requests and paired devices
-#   5. cleanup              stop nothing, delete the live home
+#   5. cleanup              delete the live home (stop serve first)
 #
 # `serve` listens on every interface at that port (INBOX_LIVE_BIND, default
 # 0.0.0.0), so run it on a network you trust. Run `serve` in one terminal and the rest in another. What to check on an
@@ -33,12 +33,18 @@ die() { echo "error: $*" >&2; exit 1; }
 # shellcheck source=scripts/live/common.sh
 . "$(dirname "$0")/common.sh"
 
+command -v python3 >/dev/null || die "python3 is needed"
 everyday_home="${LATCH_HOME:-$HOME/.latch}"
 LIVE="${INBOX_LIVE_HOME:-$HOME/.latch-inbox-live}"
 for everyday in "$HOME/.latch" "$everyday_home"; do
-  ! overlaps "$LIVE" "$everyday" \
-    || die "$LIVE overlaps your everyday latch home $everyday; use another INBOX_LIVE_HOME"
+  # Fail closed: only a clean "no" from the check lets the live home through.
+  rc=0
+  overlaps "$LIVE" "$everyday" || rc=$?
+  [ "$rc" -eq 1 ] \
+    || die "$LIVE overlaps your everyday latch home $everyday (or it could not be checked); use another INBOX_LIVE_HOME"
 done
+# Written by `serve` when it makes the live home. Nothing else is ever deleted.
+MARKER="$LIVE/.inbox-live-check"
 export LATCH_HUB_DIR="$LIVE"
 repo="$(cd "$(dirname "$0")/../.." && pwd)"
 LATCH="$repo/target/debug/latch"
@@ -57,8 +63,13 @@ case "$cmd" in
     for file in "$2" "$3"; do
       [ -r "$file" ] || die "cannot read $file"
     done
+    if [ -e "$LIVE" ] && [ ! -f "$MARKER" ]; then
+      [ -d "$LIVE" ] && [ -z "$(ls -A "$LIVE")" ] \
+        || die "$LIVE exists and was not made by this script; use another INBOX_LIVE_HOME"
+    fi
     mkdir -p "$LIVE"
     chmod 700 "$LIVE"
+    touch "$MARKER"
     cat > "$LIVE/hub.toml" <<TOML
 [hub]
 bind = "${INBOX_LIVE_BIND:-0.0.0.0}:$port"
@@ -67,6 +78,8 @@ tls_cert = "$(real "$2")"
 tls_key = "$(real "$3")"
 TOML
     build
+    # exec keeps this PID, so cleanup can tell whether the Hub still runs.
+    echo $$ > "$LIVE/serve.pid"
     exec "$LATCH" hub serve --state-dir "$LIVE" --config "$LIVE/hub.toml" --master-key-file "$LIVE/master.key"
     ;;
   pair)
@@ -86,8 +99,13 @@ TOML
     ;;
   cleanup)
     [ $# -eq 0 ] || usage
-    [ ! -S "$LIVE/hub-ctl.sock" ] || ! "$LATCH" hub inbox devices --state-dir "$LIVE" >/dev/null 2>&1 \
-      || die "the live Hub is still running; stop serve first"
+    [ -e "$LIVE" ] || { echo "nothing to remove at $LIVE"; exit 0; }
+    [ -f "$MARKER" ] || die "$LIVE was not made by this script; not removing it"
+    if [ -f "$LIVE/serve.pid" ]; then
+      pid="$(cat "$LIVE/serve.pid")"
+      case "$pid" in '' | *[!0-9]*) die "cannot read $LIVE/serve.pid; remove $LIVE by hand once serve has stopped" ;; esac
+      ! kill -0 "$pid" 2>/dev/null || die "serve (PID $pid) is still running; stop it first"
+    fi
     rm -rf -- "$LIVE"
     echo "removed $LIVE"
     ;;

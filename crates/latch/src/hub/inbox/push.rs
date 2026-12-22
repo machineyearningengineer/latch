@@ -29,6 +29,8 @@ const VAPID_FILE: &str = "inbox-vapid.p8";
 /// only lets the Hub send pushes to devices that subscribed with its public key.
 pub(super) struct Vapid {
     key: EcdsaKeyPair,
+    /// Keys the `Topic` header, so the push service sees an opaque tag, not the item's ID.
+    topic_key: [u8; 32],
 }
 
 impl Vapid {
@@ -58,7 +60,14 @@ impl Vapid {
         };
         let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &pkcs8)
             .map_err(|_| "the push key is unreadable".to_owned())?;
-        Ok(Self { key })
+        let topic_key = blake3::derive_key("latch inbox push topic v1", &pkcs8);
+        Ok(Self { key, topic_key })
+    }
+
+    /// A stable, opaque collapse tag for `item`: 32 base64url characters.
+    fn topic(&self, item: &str) -> String {
+        let tag = blake3::keyed_hash(&self.topic_key, item.as_bytes());
+        URL_SAFE_NO_PAD.encode(&tag.as_bytes()[..24])
     }
 
     /// The public key a browser subscribes with (`applicationServerKey`).
@@ -180,8 +189,9 @@ pub(super) async fn valid_subscription(sub: &PushSubscription, allow_loopback: b
 }
 
 /// Sends one push carrying only `item`. Never retries: the inbox keeps the item either way.
+/// The connection goes only to the addresses checked here, so a changed DNS answer is never
+/// used.
 pub(super) async fn send(
-    client: &reqwest::Client,
     vapid: &Vapid,
     subject: &str,
     sub: &PushSubscription,
@@ -191,12 +201,17 @@ pub(super) async fn send(
     let Ok(url) = url::Url::parse(&sub.endpoint) else {
         return Outcome::Gone;
     };
-    if crate::custody::http::validate_outbound_url(&url, allow_loopback)
-        .await
-        .is_err()
-    {
+    let Some(host) = url.host_str().map(str::to_owned) else {
+        return Outcome::Gone;
+    };
+    let Ok(addrs) = crate::custody::http::resolve_outbound_url(&url, allow_loopback).await else {
         return Outcome::Failed;
-    }
+    };
+    let Ok(client) =
+        crate::custody::http::build_pinned_client(Duration::from_secs(10), &host, &addrs)
+    else {
+        return Outcome::Failed;
+    };
     let audience = url.origin().ascii_serialization();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -208,22 +223,16 @@ pub(super) async fn send(
     ) else {
         return Outcome::Failed;
     };
-    // A topic lets the push service replace an undelivered push for the same item.
-    let topic: String = item
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .take(32)
-        .collect();
     let sent = client
         .post(url)
         .header("ttl", TTL_SECS.to_string())
         .header("urgency", "high")
-        .header("topic", topic)
+        // Lets the push service replace an undelivered push for the same item.
+        .header("topic", vapid.topic(item))
         .header("content-encoding", "aes128gcm")
         .header("content-type", "application/octet-stream")
         .header("authorization", authorization)
         .body(body)
-        .timeout(Duration::from_secs(10))
         .send()
         .await;
     match sent.map(|r| r.status().as_u16()) {
@@ -233,55 +242,72 @@ pub(super) async fn send(
     }
 }
 
-/// Announces each new waiting item once to every subscribed device, in the background. A
-/// push that fails is not retried; the item waits in the inbox regardless.
+/// Most pushes in flight at once.
+const CONCURRENT_PUSHES: usize = 8;
+
+/// Announces each new waiting item once to every subscribed device, at most
+/// [`CONCURRENT_PUSHES`] at a time; the next tick waits for this one. A push that fails is not
+/// retried; the item waits in the inbox regardless.
 pub(super) async fn announce_new(state: &std::sync::Arc<crate::hub::state::HubState>) {
     use crate::custody::oauth::now_unix_ms;
+    use crate::store::inbox::Cursor;
+    use futures_util::StreamExt as _;
     let Ok(store) = crate::store::Store::open(&state.db_path) else {
         return;
     };
     let now = now_unix_ms();
-    let Ok(gates) = store.list_pending_gates(now, 50) else {
-        return;
-    };
     let mut fresh = Vec::new();
-    for gate in gates {
-        let id = crate::gate::format_gate_id(gate.id);
-        if store.mark_inbox_notified(&id, now).unwrap_or(false) {
-            fresh.push(id);
+    let mut after = Cursor::START;
+    loop {
+        let Ok(page) = store.list_inbox_gates(now, &after, 100) else {
+            return;
+        };
+        let Some(last) = page.last() else { break };
+        after = Cursor {
+            at_ms: last.expires_at_ms,
+            key: last.id.to_vec(),
+        };
+        for gate in &page {
+            let id = crate::gate::format_gate_id(gate.id);
+            if store.mark_inbox_notified(&id, now).unwrap_or(false) {
+                fresh.push(id);
+            }
         }
     }
     if fresh.is_empty() {
         return;
     }
-    let Ok(subs) = store.list_push_subscriptions() else {
-        return;
-    };
-    let Some(sender) = super::sender(state) else {
-        return;
-    };
-    let Ok(subject) = crate::hub::passkey::configured_origin(state) else {
+    let (Ok(subs), Some(sender), Ok(subject)) = (
+        store.list_push_subscriptions(),
+        super::sender(state),
+        crate::hub::passkey::configured_origin(state),
+    ) else {
         return;
     };
     let loopback = state.current_config().hub.inbox_push_allow_loopback;
-    for item in fresh {
-        for sub in subs.clone() {
-            let (state, sender, subject, item) = (
+    let jobs: Vec<(String, PushSubscription)> = fresh
+        .iter()
+        .flat_map(|item| subs.iter().map(move |sub| (item.clone(), sub.clone())))
+        .collect();
+    futures_util::stream::iter(jobs)
+        .map(|(item, sub)| {
+            let (state, sender, subject) = (
                 std::sync::Arc::clone(state),
                 std::sync::Arc::clone(&sender),
                 subject.clone(),
-                item.clone(),
             );
-            tokio::spawn(async move {
-                let outcome = send(&sender.1, &sender.0, &subject, &sub, &item, loopback).await;
+            async move {
+                let outcome = send(&sender, &subject, &sub, &item, loopback).await;
                 if matches!(outcome, Outcome::Gone)
                     && let Ok(store) = crate::store::Store::open(&state.db_path)
                 {
                     let _ = store.delete_push_subscription(&sub.kid, Some(&sub.endpoint));
                 }
-            });
-        }
-    }
+            }
+        })
+        .buffer_unordered(CONCURRENT_PUSHES)
+        .collect::<Vec<()>>()
+        .await;
 }
 
 #[cfg(test)]

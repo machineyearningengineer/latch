@@ -99,7 +99,7 @@ pub(super) fn list(state: &HubState, kid: &str) -> Reply {
         .get_push_subscription(kid)
         .map_err(unavailable)?
         .is_some();
-    let vapid = super::sender(state).map(|s| s.0.public_b64());
+    let vapid = super::sender(state).map(|s| s.public_b64());
     let passkey = presence::load(&state.db_path)
         .map_err(unavailable)?
         .is_some();

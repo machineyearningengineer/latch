@@ -117,12 +117,14 @@ impl Store {
     }
 
     /// Unpairs a device for good. Returns whether a paired device was revoked.
+    /// Its push subscription goes with it, in the same transaction.
     pub fn revoke_inbox_device(&self, kid: &str, now_ms: i64) -> Result<bool, StoreError> {
         self.ensure_inbox_tables()?;
-        Ok(self
-            .conn
-            .execute(q::REVOKE_INBOX_DEVICE, params![kid, now_ms])?
-            == 1)
+        let tx = self.conn.unchecked_transaction()?;
+        let revoked = tx.execute(q::REVOKE_INBOX_DEVICE, params![kid, now_ms])? == 1;
+        tx.execute(q::DELETE_INBOX_PUSH, params![kid])?;
+        tx.commit()?;
+        Ok(revoked)
     }
 
     /// Runs `f` only if the gate still waits, holding the database's writer lock from the
@@ -145,18 +147,18 @@ impl Store {
         Ok(out)
     }
 
-    /// Stores or replaces a device's push subscription.
+    /// Stores or replaces a paired device's push subscription. Returns `false`, storing
+    /// nothing, if the device is not (or no longer) paired.
     pub fn put_push_subscription(
         &self,
         sub: &PushSubscription,
         now_ms: i64,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         self.ensure_inbox_tables()?;
-        self.conn.execute(
+        Ok(self.conn.execute(
             q::UPSERT_INBOX_PUSH,
             params![sub.kid, sub.endpoint, sub.p256dh, sub.auth, now_ms],
-        )?;
-        Ok(())
+        )? == 1)
     }
 
     /// Every stored subscription, a page at a time.

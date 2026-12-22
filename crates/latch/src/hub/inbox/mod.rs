@@ -36,21 +36,19 @@ pub struct Runtime {
     pairings: Mutex<HashMap<String, pairing::Slot>>,
     ceremonies: Mutex<HashMap<String, api::Ceremony>>,
     nonces: Mutex<HashMap<String, i64>>,
-    sender: OnceLock<Option<Arc<(push::Vapid, reqwest::Client)>>>,
+    sender: OnceLock<Option<Arc<push::Vapid>>>,
 }
 
 /// The Hub's push key and HTTP client, made once. `None` if either cannot be made.
-fn sender(state: &HubState) -> Option<Arc<(push::Vapid, reqwest::Client)>> {
+fn sender(state: &HubState) -> Option<Arc<push::Vapid>> {
     state
         .inbox
         .sender
         .get_or_init(|| {
-            let vapid = push::Vapid::load_or_create(&state.state_dir)
+            push::Vapid::load_or_create(&state.state_dir)
                 .map_err(|e| tracing::warn!(error = %e, "inbox push is off"))
-                .ok()?;
-            let client =
-                crate::custody::http::build_safe_client(std::time::Duration::from_secs(10)).ok()?;
-            Some(Arc::new((vapid, client)))
+                .ok()
+                .map(Arc::new)
         })
         .clone()
 }
@@ -60,6 +58,7 @@ pub(super) fn spawn(state: Arc<HubState>) {
     tokio::spawn(async move {
         let mut shutdown = state.shutdown_tx.subscribe();
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 _ = shutdown.changed() => if *shutdown.borrow() { break },

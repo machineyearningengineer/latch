@@ -313,6 +313,12 @@ async function subscription(vapid, create) {
   const reg = await navigator.serviceWorker.register('sw.js', { scope: './' })
   await navigator.serviceWorker.ready
   let sub = await reg.pushManager.getSubscription()
+  // A subscription made for another Hub key can never deliver; drop it.
+  const key = sub && sub.options && sub.options.applicationServerKey
+  if (key && b64url(new Uint8Array(key)) !== vapid) {
+    await sub.unsubscribe()
+    sub = null
+  }
   if (!sub && create) {
     sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: unb64url(vapid) })
   }
@@ -324,17 +330,26 @@ async function sendSubscription(sub) {
   await api({ type: 'subscribe', endpoint: json.endpoint, p256dh: json.keys.p256dh, auth: json.keys.auth })
 }
 
-let resent = false
+// Whether this browser holds a live subscription for the key last checked.
+let pushChecked = null
+let pushLocal = false
 async function syncPush(data) {
   const can = Boolean(data.vapid) && pushable()
-  el('notify').hidden = !can || (data.push && Notification.permission === 'granted')
-  // Browsers rotate subscriptions; send the current one once per page load.
-  if (!can || resent || Notification.permission !== 'granted') return
-  resent = true
-  try {
-    const sub = await subscription(data.vapid, false)
-    if (sub) await sendSubscription(sub)
-  } catch { /* the button stays available */ }
+  const granted = can && Notification.permission === 'granted'
+  // Once per page load and key: browsers rotate subscriptions, and the Hub
+  // may have forgotten this one, so check it locally and send it again.
+  if (granted && pushChecked !== data.vapid) {
+    pushChecked = data.vapid
+    try {
+      const sub = await subscription(data.vapid, false)
+      pushLocal = Boolean(sub)
+      if (sub) await sendSubscription(sub)
+    } catch {
+      pushLocal = false
+    }
+  }
+  // The button stays until both the Hub and this browser have a subscription.
+  el('notify').hidden = !can || (granted && data.push && pushLocal)
 }
 
 async function turnOnNotifications() {
@@ -344,9 +359,11 @@ async function turnOnNotifications() {
     throw new Error('Notifications are blocked. Allow them in the browser settings, then try again.')
   }
   await sendSubscription(await subscription(vapid, true))
+  pushChecked = vapid
+  pushLocal = true
+  el('notify').hidden = true
   status('Notifications are on.')
 }
-
 
 function showPairing() {
   el('inbox').hidden = true

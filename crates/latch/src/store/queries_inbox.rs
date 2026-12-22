@@ -41,10 +41,14 @@ pub const LIST_INBOX_DEVICES: &str = "SELECT kid, public_key, label, paired_at_m
 pub const REVOKE_INBOX_DEVICE: &str =
     "UPDATE inbox_devices SET revoked_at_ms = ?2 WHERE kid = ?1 AND revoked_at_ms IS NULL";
 
-pub const UPSERT_INBOX_PUSH: &str = "INSERT INTO inbox_push (kid, endpoint, p256dh, auth, updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?5) \
+/// Stores a subscription only for a device that is still paired, so a subscribe racing an
+/// unpair never brings the row back.
+pub const UPSERT_INBOX_PUSH: &str = "INSERT INTO inbox_push (kid, endpoint, p256dh, auth, updated_at_ms) \
+     SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM inbox_devices WHERE kid = ?1 AND revoked_at_ms IS NULL) \
      ON CONFLICT(kid) DO UPDATE SET endpoint = excluded.endpoint, p256dh = excluded.p256dh, auth = excluded.auth, updated_at_ms = excluded.updated_at_ms";
-pub const LIST_INBOX_PUSH: &str =
-    "SELECT kid, endpoint, p256dh, auth FROM inbox_push WHERE kid > ?1 ORDER BY kid LIMIT ?2";
+pub const LIST_INBOX_PUSH: &str = "SELECT p.kid, p.endpoint, p.p256dh, p.auth FROM inbox_push p \
+     WHERE p.kid > ?1 AND EXISTS (SELECT 1 FROM inbox_devices d WHERE d.kid = p.kid AND d.revoked_at_ms IS NULL) \
+     ORDER BY p.kid LIMIT ?2";
 pub const SELECT_INBOX_PUSH: &str =
     "SELECT kid, endpoint, p256dh, auth FROM inbox_push WHERE kid = ?1";
 pub const DELETE_INBOX_PUSH: &str = "DELETE FROM inbox_push WHERE kid = ?1";
