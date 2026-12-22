@@ -176,6 +176,43 @@ fn a_sent_call_is_cancelled_upstream_through_the_daemon() {
     a_sent_call_is_cancelled_upstream(true);
 }
 
+/// A call queued behind one that is then cancelled never holds back the cancel: the upstream
+/// reads it before the queued call.
+fn a_queued_call_never_holds_back_a_cancel(daemon: bool) {
+    let env = Env::new();
+    env.write_gated_tool(UNGATED);
+    if !daemon {
+        assert!(env.run(&["up", "--stop"]).status.success());
+    }
+    let mut one = serve(&env, "one.pid");
+    let received = env.upstream_calls().with_extension("received");
+    let cancelled = env.upstream_calls().with_extension("cancelled");
+    send(
+        &mut one.0,
+        1,
+        &json!({"operation": "list", "input": {"sleep": 2}}),
+    );
+    assert!(wait_for(|| lines(&received).len() == 1), "daemon={daemon}");
+    send(&mut one.0, 2, &json!({"operation": "list"}));
+    std::thread::sleep(Duration::from_millis(300));
+    cancel(&mut one.0, 1);
+    let next = one.0.rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(next["id"], 2, "daemon={daemon}: {next}");
+    // Read as the queued call's reply came: the upstream had the cancel first.
+    assert_eq!(lines(&cancelled).len(), 1, "daemon={daemon}");
+    stop(one);
+}
+
+#[test]
+fn a_queued_call_never_holds_back_a_cancel_without_the_daemon() {
+    a_queued_call_never_holds_back_a_cancel(false);
+}
+
+#[test]
+fn a_queued_call_never_holds_back_a_cancel_through_the_daemon() {
+    a_queued_call_never_holds_back_a_cancel(true);
+}
+
 /// An HTTP MCP server that answers a `tools/call` after three seconds, recording the id of each
 /// call and each cancel it receives.
 fn spawn_http(seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> u16 {
