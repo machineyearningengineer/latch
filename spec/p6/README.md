@@ -91,7 +91,8 @@ CI (`.github/workflows/p6.yml`) runs all of them.
   job. Reaching each state once does not mean the traces cover every way
   into it.
 - **Bounded windows.** See Bounded checks below.
-- **Mutants.** `mutants.mjs` removes one guard or rule at a time: the fix
+- **Mutants.** `mutants.mjs` (with the runner it shares with P5,
+  `spec/tools/mutants.mjs`) removes one guard or rule at a time: the fix
   for each review finding, the freshness and sync guards on dispatch, the
   approval wait and the release on a refused receipt. It fails unless the
   checks catch every one. It reads Quint's structured `--out` results. A

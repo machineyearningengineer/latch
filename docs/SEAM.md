@@ -703,6 +703,73 @@ Where the prose was silent, P6 decides:
   its `latest_seq` still raises the head (the validators do the same);
 - the heartbeat timeout counts from a heartbeat's issue time.
 
+P5 is in [spec/p5](../spec/p5/README.md) with its CI job; it has no driver
+yet, so replay comes with lanes F1 and F2. Where the prose was silent, P5
+decides:
+- sync frames go one way, extension to relay host; the host never sends a
+  jar anywhere, and an extension learns the host's sync state (switch,
+  sealing key, site epoch, its membership) from the host's signed reply;
+- a device becomes a member only by pairing with the relay host and then
+  the provider's member grant for that key; removal is a `device` revoke in
+  the revocation log and is permanent for that key, so a late grant never
+  undoes it; device key rotation is removal plus a new pairing. The
+  revocation log position the host has applied is the membership's removal
+  fence; grants only add, and revocation sync fetches them too, so a lost
+  grant only delays admission;
+- the host takes a jar, select or delete only while it could admit an agent
+  operation (provider channel up, revocation log synced, a fresh
+  heartbeat), so a removed device's jar gets in at most the heartbeat
+  timeout after the removal (P1's bound). Until then a lost device is a
+  member: its consent to replace a session counts like any member's, and it
+  can put back any session it holds, even one its person logged out of;
+  removal does not delete what it put there in time;
+  the provider channel's welcome and heartbeats raise the head as in P6;
+- every frame carries a per-key sequence number; the host keeps the highest
+  it has seen from each key and refuses a jar or select not above it. An
+  extension signs each send afresh and never resends a refused jar or
+  select: it exports its current session again, or the person selects
+  again. An extension shows the site unselected once the host's state
+  shows it unselected with its select neither queued nor in flight (the
+  host's last sequence number for the key is below the select's). It
+  queues a delete refused as busy or unavailable again while it still knows
+  that epoch, and drops queued jars and selects when it learns sync is off;
+- every frame carries the device's logout count, and the host stores it
+  with a jar, with the key that sent it. A logout applies by that count,
+  whatever its sequence number, its arrival order or the switch, from any
+  key paired with the host, granted or not yet, removed or not, and raises
+  that key's sequence number: the host deletes the stored jar, the browser
+  session, the previous copies and an import in progress that came from
+  that device, through that key or one the device held before it, with a
+  lower count. It leaves another device's session, a live sign-in, and what
+  the device's newer key sent, so a removed key has no say over its
+  replacement. The host knows which keys are one device because the person
+  says so when the device pairs again. The host keeps the highest logout
+  count it has seen from each key and refuses, as a replay, a jar from that
+  key with a lower count, so a jar made before a logout never lands after
+  it. The extension drops queued jars at logout;
+- a jar names its sealing key generation, site epoch, recipe version and
+  export time; the host refuses a retired sealing key (destroyed at
+  rotation, with no grace period: the extension re-exports), another site
+  epoch, an unknown recipe version and an export older than the 24 hour
+  queue limit;
+- deleting a site, on the host or from an extension, is a tombstone: the
+  site epoch moves on, the stored jar and a browser session that came from
+  sync are deleted (a live sign-in stays), and the site stays closed until a
+  member re-selects it under the new epoch; an extension that sees a new
+  epoch drops its queued jars and its selection. A delete applies by the
+  epoch it names, whatever its sequence number;
+- an import never replaces a valid session unless the person asked; one
+  import at a time per site, checked by the recipe's logged-in check and
+  then committed or rolled back to the previous jar and session, after which
+  the previous copies are deleted; a restart, turning sync off or the lock
+  mid-import rolls back at once;
+- `sync = off` refuses every jar and select; logouts and deletes still
+  apply, because they only remove;
+- every reply carries the host's sync state with a state counter; the
+  extension applies it as it applies a state read (so a `sync_off` refusal
+  turns its switch off at once) and ignores a state older than the last it
+  applied.
+
 Each model states its bounds. Bounded checks do
 not prove arbitrary sizes or that the code refines the spec; the plans say
 so where they make claims.
