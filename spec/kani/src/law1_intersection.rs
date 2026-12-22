@@ -7,10 +7,10 @@
 //! through `PolicyLayer::evaluate`. That splits the law in three:
 //!
 //! 1. `law1_union_*`: the algebra for every order two or three layers can
-//!    stand in, some equal or none, each with any `Option<u64>` cap and
-//!    either `allow_unpriced` (`sym::ranked`). It is stated as equality of
-//!    the composed `Policy`; verdicts, caps and `content_hash` are functions
-//!    of that value, so they agree too.
+//!    stand in, some equal or none, each with either `allow_unpriced`
+//!    (`sym::ranked`). It is stated as equality of the composed `Policy`;
+//!    verdicts, caps and `content_hash` are functions of that value, so they
+//!    agree too.
 //! 2. `law1_order_*`: the one thing the union needs from a layer is a total
 //!    order that agrees with equality. Each field a layer or a rule holds has
 //!    one, over every variant with one-letter names and sets of at most one
@@ -19,8 +19,8 @@
 //! 3. `law1_narrowing`: the composed verdict is at least as strict as each
 //!    side's whatever each layer decides. `PolicyLayer::evaluate` is replaced
 //!    by any function from layers to evaluations, so this holds for any
-//!    rules, tools, needs, target and context. `law1_caps_narrow` is the
-//!    same for the cap and `allow_unpriced`, and `law1_arguments_narrow` for
+//!    rules, tools, needs, target and context. `law1_caps_narrow_*` is the
+//!    same for any `Option<u64>` caps and `allow_unpriced`, and `law1_arguments_narrow` for
 //!    argument rules.
 //!
 //! `tests/proptest_laws.rs` in the kernel samples the law whole.
@@ -38,9 +38,9 @@ use latch_kernel::{
 use crate::alloc::allocating;
 use crate::sym::{self, any_route, any_tool, letter, ranked, set, text};
 
-const LOW: Verdict = Verdict::Allow;
-const MID: Verdict = Verdict::Gate;
-const HIGH: Verdict = Verdict::Deny;
+const LOW: u64 = 1;
+const MID: u64 = 2;
+const HIGH: u64 = 3;
 
 /// Runs `check` on two layers in each order they can stand in: the first
 /// lower, the first higher, and equal.
@@ -231,7 +231,7 @@ fn decided(layer: &PolicyLayer, _: &RequestTarget, _: &EvalContext) -> Evaluatio
     let Some((low, high)) = (unsafe { DECIDED }) else {
         unreachable!("the harness sets what the layers decide")
     };
-    if layer.rules[0].verdict == LOW {
+    if layer.max_budget_micros == Some(LOW) {
         low
     } else {
         high
@@ -267,25 +267,67 @@ allocating! {
     }
 }
 
-allocating! {
-    #[kani::unwind(5)]
-    fn law1_caps_narrow() {
-        every_pair(|a, b| {
-            let (a, b) = (policy(a), policy(b));
-            let ab = union(&a, &b);
-            let (ca, cb, cap) = (
-                a.max_budget_micros(),
-                b.max_budget_micros(),
-                ab.max_budget_micros(),
-            );
-            let within = |side: Option<u64>| side.is_none_or(|s| cap.is_some_and(|c| c <= s));
-            assert!(within(ca));
-            assert!(within(cb));
-            assert!(!ab.allow_unpriced() || (a.allow_unpriced() && b.allow_unpriced()));
-            kani::cover!(ca.is_some() && cb.is_some(), "both sides capped");
-            kani::cover!(ab.allow_unpriced(), "both sides allow unpriced");
-        });
+/// A layer with any cap and either `allow_unpriced`. One rule or none puts
+/// two of them in a known order whatever their caps are.
+fn capped(rule: bool) -> PolicyLayer {
+    let rules = if rule {
+        vec![PolicyRule {
+            matcher: RuleMatcher::McpTool {
+                route: RouteMatcher::Any,
+                tool: ToolMatcher::Any,
+                require_read_only: false,
+                reject_destructive: false,
+                require_destructive: false,
+            },
+            verdict: Verdict::Allow,
+        }]
+    } else {
+        Vec::new()
+    };
+    PolicyLayer {
+        rules,
+        max_budget_micros: kani::any(),
+        allow_unpriced: kani::any(),
+        ..PolicyLayer::default()
     }
+}
+
+/// Checks `a ∩ b`, and returns whether both sides are capped and whether the
+/// result allows unpriced calls.
+fn caps_narrow(a: PolicyLayer, b: PolicyLayer) -> (bool, bool) {
+    let caps = (a.max_budget_micros, b.max_budget_micros);
+    let unpriced = a.allow_unpriced && b.allow_unpriced;
+    let (a, b) = (policy(a), policy(b));
+    let ab = union(&a, &b);
+    let cap = ab.max_budget_micros();
+    let within = |side: Option<u64>| side.is_none_or(|s| cap.is_some_and(|c| c <= s));
+    assert!(within(caps.0));
+    assert!(within(caps.1));
+    assert!(!ab.allow_unpriced() || unpriced);
+    (caps.0.is_some() && caps.1.is_some(), ab.allow_unpriced())
+}
+
+macro_rules! caps_proof {
+    ($($name:ident: $layers:expr;)+) => {$(
+        allocating! {
+            #[kani::unwind(5)]
+            fn $name() {
+                let (a, b) = $layers;
+                let (capped, unpriced) = caps_narrow(a, b);
+                kani::cover!(capped, "both sides capped");
+                kani::cover!(unpriced, "both sides allow unpriced");
+            }
+        }
+    )+};
+}
+
+caps_proof! {
+    law1_caps_narrow_lower: (capped(false), capped(true));
+    law1_caps_narrow_higher: (capped(true), capped(false));
+    law1_caps_narrow_same: {
+        let layer = capped(false);
+        (layer.clone(), layer)
+    };
 }
 
 /// A call that breaks an argument rule is at least denied; one that breaks

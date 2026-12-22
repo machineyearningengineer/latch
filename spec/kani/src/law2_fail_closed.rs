@@ -24,29 +24,27 @@ use crate::alloc::allocating;
 use crate::hop::{self, hop_proof};
 use crate::sym::{any_ascii, http_target, ranked, set, text, tool_target};
 
-/// Allows every request, given `need`.
-fn allows_all(need: String) -> Policy {
+/// Allows every request of `target`'s kind, given `need`.
+fn allows_all(target: &RequestTarget, need: String) -> Policy {
+    let matcher = match target {
+        RequestTarget::Http { .. } => RuleMatcher::Http {
+            route: RouteMatcher::Any,
+            methods: MethodMatcher::Any,
+            path_prefix: CanonicalPath::parse("/").unwrap(),
+        },
+        RequestTarget::McpTool { .. } => RuleMatcher::McpTool {
+            route: RouteMatcher::Any,
+            tool: ToolMatcher::Any,
+            require_read_only: false,
+            reject_destructive: false,
+            require_destructive: false,
+        },
+    };
     Policy::from_layer(PolicyLayer {
-        rules: vec![
-            PolicyRule {
-                matcher: RuleMatcher::Http {
-                    route: RouteMatcher::Any,
-                    methods: MethodMatcher::Any,
-                    path_prefix: CanonicalPath::parse("/").unwrap(),
-                },
-                verdict: Verdict::Allow,
-            },
-            PolicyRule {
-                matcher: RuleMatcher::McpTool {
-                    route: RouteMatcher::Any,
-                    tool: ToolMatcher::Any,
-                    require_read_only: false,
-                    reject_destructive: false,
-                    require_destructive: false,
-                },
-                verdict: Verdict::Allow,
-            },
-        ],
+        rules: vec![PolicyRule {
+            matcher,
+            verdict: Verdict::Allow,
+        }],
         blocked_tools: BTreeSet::new(),
         needs: set([need]),
         max_budget_micros: Some(1_000_000),
@@ -65,7 +63,7 @@ fn denied(policy: &Policy, target: &RequestTarget, ctx: &EvalContext) {
 /// hold another need of 1, 2 or 3 bytes.
 fn missing_need<const M: usize>(target: &RequestTarget) {
     let missing = any_ascii::<M>();
-    let policy = ManuallyDrop::new(allows_all(text(&missing).to_owned()));
+    let policy = ManuallyDrop::new(allows_all(target, text(&missing).to_owned()));
     denied(&policy, target, &EvalContext::default());
     denied(&policy, target, &holds_other::<1>(&missing));
     denied(&policy, target, &holds_other::<2>(&missing));
@@ -103,7 +101,7 @@ missing_need_proof! {
 
 hop_proof! {
     fn law2_hop_refuses_missing_need() {
-        let policy = ManuallyDrop::new(Policy::from_layer(ranked(Verdict::Allow)));
+        let policy = ManuallyDrop::new(Policy::from_layer(ranked(1)));
         let missing = Evaluation {
             verdict: Verdict::Deny,
             reason: DecisionReason::UnsatisfiedNeed,

@@ -6,8 +6,8 @@
 use std::collections::BTreeSet;
 
 use latch_kernel::{
-    CanonicalPath, DecisionReason, Evaluation, HttpMethod, PolicyLayer, PolicyRule, RequestTarget,
-    RouteKey, RouteMatcher, RuleMatcher, ToolAnnotations, ToolMatcher, ToolName, Verdict,
+    CanonicalPath, DecisionReason, Evaluation, HttpMethod, PolicyLayer, RequestTarget, RouteKey,
+    ToolAnnotations, ToolName, Verdict,
 };
 
 /// Any one of `options`.
@@ -74,23 +74,12 @@ pub fn verdict() -> Verdict {
 }
 
 /// A layer that stands for any layer in a proof about code that only
-/// compares, copies or evaluates whole layers: any cap and either
-/// `allow_unpriced`, and one rule whose verdict, `rank`, places it. Layers of
-/// different rank compare as their ranks do, which CBMC then sees as a
-/// constant, so the shape of every set of them is one too.
-pub fn ranked(rank: Verdict) -> PolicyLayer {
+/// compares, copies or evaluates whole layers. Its cap, `rank`, places it:
+/// layers of different rank compare as their ranks do, which CBMC then sees
+/// as a constant, so the shape of every set of them is one too.
+pub fn ranked(rank: u64) -> PolicyLayer {
     PolicyLayer {
-        rules: vec![PolicyRule {
-            matcher: RuleMatcher::McpTool {
-                route: RouteMatcher::Any,
-                tool: ToolMatcher::Any,
-                require_read_only: false,
-                reject_destructive: false,
-                require_destructive: false,
-            },
-            verdict: rank,
-        }],
-        max_budget_micros: kani::any(),
+        max_budget_micros: Some(rank),
         allow_unpriced: kani::any(),
         ..PolicyLayer::default()
     }

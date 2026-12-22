@@ -33,11 +33,11 @@ hop_proof! {
     }
 }
 
-const LOW: Verdict = Verdict::Allow;
-const HIGH: Verdict = Verdict::Deny;
+const LOW: u64 = 1;
+const HIGH: u64 = 2;
 
 /// A policy that stands for any; see `sym::ranked`.
-fn policy(rank: Verdict) -> ManuallyDrop<Policy> {
+fn policy(rank: u64) -> ManuallyDrop<Policy> {
     ManuallyDrop::new(Policy::from_layer(sym::ranked(rank)))
 }
 
@@ -113,7 +113,9 @@ fn witness_soundness(policy: &Policy, obo: Option<&Policy>, target: RequestTarge
                     assert!(refused == AuthorizeError::Denied(evaluation.reason));
                 }
             }
-            Verdict::Hide => assert!(unapproved.unwrap_err() == AuthorizeError::Hidden),
+            Verdict::Hide => {
+                assert!(unapproved.unwrap_err() == AuthorizeError::Hidden);
+            }
         }
     });
 }
@@ -139,11 +141,15 @@ hop_proof! {
                                 if rule == hop::BROKEN.0 && argument == hop::BROKEN.1
                         ));
                     }
-                    Verdict::Deny => assert!(matches!(
-                        &*refused,
-                        Err(AuthorizeError::Denied(_) | AuthorizeError::UnsatisfiedNeed)
-                    )),
-                    Verdict::Hide => assert!(matches!(&*refused, Err(AuthorizeError::Hidden))),
+                    Verdict::Deny => {
+                        assert!(matches!(
+                            &*refused,
+                            Err(AuthorizeError::Denied(_) | AuthorizeError::UnsatisfiedNeed)
+                        ));
+                    }
+                    Verdict::Hide => {
+                        assert!(matches!(&*refused, Err(AuthorizeError::Hidden)));
+                    }
                 }
             }
         });
