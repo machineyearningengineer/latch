@@ -13,7 +13,7 @@ use tokio::sync::{mpsc, oneshot};
 
 /// What the upstream does next on one stream, and where it answers with
 /// what became of the write.
-pub(crate) type Order = (Feed, oneshot::Sender<Sent>);
+pub(crate) type Order = (Feed, oneshot::Sender<Result<Sent, String>>);
 
 /// What became of one of the upstream's writes to latch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,7 +29,7 @@ pub(crate) enum Sent {
     /// latch closed it is not observed.
     Closed,
     /// The upstream's side of the stream had already stopped, after an
-    /// earlier write failed.
+    /// earlier send on it ended other than `Written`.
     Gone,
 }
 
@@ -166,7 +166,12 @@ impl ClientStream {
             let Some(line) = self.buf.windows(2).position(|w| w == b"\r\n") else {
                 return;
             };
-            let size = std::str::from_utf8(&self.buf[..line])
+            let head = &self.buf[..line];
+            assert!(
+                !head.is_empty() && head.iter().all(u8::is_ascii_hexdigit),
+                "a chunk size line is hex digits only"
+            );
+            let size = std::str::from_utf8(head)
                 .ok()
                 .and_then(|h| usize::from_str_radix(h, 16).ok())
                 .expect("a chunk size line");
@@ -252,15 +257,15 @@ pub(crate) async fn upstream() -> (SocketAddr, Feeds, Arc<AtomicUsize>) {
                         (&*socket2::SockRef::from(&sock)).read(&mut probe)
                     };
                     let sent = match probed {
-                        Ok(0) => Sent::Closed,
-                        Ok(_) => panic!("latch sent bytes after the request"),
+                        Ok(0) => Ok(Sent::Closed),
+                        Ok(_) => Err("latch sent bytes after the request".to_owned()),
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             if sock.write_all(frame.as_bytes()).await.is_ok()
                                 && sock.flush().await.is_ok()
                             {
-                                Sent::Written
+                                Ok(Sent::Written)
                             } else {
-                                Sent::Failed
+                                Ok(Sent::Failed)
                             }
                         }
                         Err(e)
@@ -271,12 +276,15 @@ pub(crate) async fn upstream() -> (SocketAddr, Feeds, Arc<AtomicUsize>) {
                                     | std::io::ErrorKind::BrokenPipe
                             ) =>
                         {
-                            Sent::Closed
+                            Ok(Sent::Closed)
                         }
-                        Err(e) => panic!("the upstream's probe of latch's connection: {e}"),
+                        Err(e) => Err(format!("the upstream's probe of latch's connection: {e}")),
                     };
+                    // The driver fails the trace on an error; the upstream
+                    // stops after anything but a write.
+                    let stop = sent != Ok(Sent::Written);
                     let _ = ack.send(sent);
-                    if sent != Sent::Written {
+                    if stop {
                         return;
                     }
                 }

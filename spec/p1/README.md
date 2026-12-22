@@ -158,12 +158,12 @@ has read of it.
 | Action | Driver call |
 |---|---|
 | `open(r)` | `GET /l/<token>/up/local/stream/s<r>` through the proxy, until the response head |
-| `chunk(r)`, `finish(r)` | the driver first takes in anything latch has already written, which must be nothing; then the upstream writes a `data` chunk or its end to latch, and latch must write exactly that frame (same payload, well framed, nothing after an end) to the client's connection within 10 s, or the trace fails |
+| `chunk(r)`, `finish(r)` | the driver first takes in anything latch has already written, which must be nothing; then the upstream writes a `data` chunk or its end to latch, and latch must write exactly that frame (same payload, well framed, nothing after an end) to the client's connection within 10 s, and after an end close the connection within the same 10 s, or the trace fails. A panic or an unexpected stop on the upstream's side fails the trace too. |
 | `lateChunk(r)`, `lateFinish(r)` | the upstream tries to write a chunk or its end after the revoke. Just before writing it checks whether latch has closed the connection; the outcome (`written`, `failed`, `closed`, or `gone` after an earlier failure) is logged with the stream as `p1-late:`. If the client's connection is still open, the driver watches it for 300 ms. |
 | `revoke` | the driver takes in what latch has already written (a connection must not have closed before its end), then calls `HttpProxyState::revoke_lease`; every client connection, ended streams' included, must be seen closed within 10 s of the call, or the trace fails. The driver reads each to its end, so any byte after the revoke counts. |
 | `read(r)` | the client takes the next frame: a chunk, the end, or the connection closing without it (the cut) |
 | `ask` | a request on `s3`; waiting while the STS call is held, else its outcome |
-| `answer` | the STS answers; the request's outcome |
+| `answer` | the request must still be waiting on the STS; the STS answers, and must have answered once; the request's outcome |
 | relay actions, `tick` | nothing (lane D1) |
 
 | Field of `s.latch` | Observed as |

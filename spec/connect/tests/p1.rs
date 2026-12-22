@@ -93,6 +93,11 @@ struct World {
     exchange: String,
     pending: Option<tokio::task::JoinHandle<(u16, String)>>,
     hits: Arc<AtomicUsize>,
+    /// Streams whose upstream side has stopped, after a send that ended
+    /// other than `Written`.
+    stopped: BTreeSet<i64>,
+    /// Answers the provider has released.
+    sts_answers: Arc<AtomicUsize>,
 }
 
 /// Each trace gets its own runtime, so the mocks and the proxy of one trace
@@ -262,12 +267,13 @@ impl P1Driver {
         let w = self.world();
         let end = matches!(feed, Feed::End);
         let stream = w.streams.get_mut(&r).expect("stream opened");
-        stream.drain();
         let (fwd, wire) = (stream.fwd, stream.wire);
+        stream.drain();
         assert!(
-            !stream.ended && !stream.eof,
-            "latch had neither ended nor closed stream {r} before the upstream's frame"
+            stream.wire == wire && stream.buf.is_empty() && !stream.ended && !stream.eof,
+            "latch wrote nothing more on stream {r}, and kept it open, before the upstream's frame"
         );
+        let deadline = tokio::time::Instant::now() + WAIT;
         let sent = rt.block_on(w.send(r, feed));
         assert_eq!(
             sent,
@@ -279,8 +285,14 @@ impl P1Driver {
             stream.wire, wire,
             "latch wrote nothing on stream {r} before the upstream's frame"
         );
-        let arrived = rt.block_on(stream.pump(WAIT, |c| if end { c.ended } else { c.fwd > fwd }));
-        assert!(arrived, "latch wrote the upstream's frame on stream {r}");
+        let arrived =
+            rt.block_on(stream.pump_until(deadline, |c| if end { c.ended } else { c.fwd > fwd }));
+        // Judged by when the driver saw the frame, which is no earlier than
+        // when it arrived.
+        assert!(
+            arrived && tokio::time::Instant::now() <= deadline,
+            "latch wrote the upstream's frame on stream {r} within WAIT"
+        );
         // That frame alone: one more `data` chunk and no end, or the end
         // and no chunk (`parse` checks payloads and that nothing follows an
         // end).
@@ -289,6 +301,15 @@ impl P1Driver {
             stream.fwd == want && stream.ended == end && stream.buf.is_empty(),
             "latch wrote exactly the upstream's frame on stream {r}"
         );
+        if end {
+            // The client asked for `close`: after the end latch closes the
+            // connection, and anything before that is checked by `parse`.
+            rt.block_on(stream.pump_until(deadline, |_| false));
+            assert!(
+                stream.eof_at.is_some_and(|at| at <= deadline),
+                "latch closed stream {r}'s connection within WAIT of its end"
+            );
+        }
     }
 
     /// The upstream tries to send `feed` after the revoke, and the driver
@@ -301,8 +322,12 @@ impl P1Driver {
         let rt = self.rt().handle().clone();
         let w = self.world();
         let stream = w.streams.get_mut(&r).expect("stream opened");
-        stream.drain();
         let wire = stream.wire;
+        stream.drain();
+        assert_eq!(
+            stream.wire, wire,
+            "latch wrote nothing on stream {r} between steps"
+        );
         let sent = rt.block_on(w.send(r, feed));
         eprintln!("p1-late: r={r} {}", format!("{sent:?}").to_lowercase());
         let stream = w.streams.get_mut(&r).expect("stream opened");
@@ -372,14 +397,24 @@ impl P1Driver {
     fn answer(&mut self) {
         let rt = self.rt().handle().clone();
         let w = self.world();
-        w.sts_gate.send(()).unwrap();
         let task = w.pending.take().expect("an exchange is waiting");
+        assert!(
+            !task.is_finished(),
+            "the exchange still waits on the provider"
+        );
+        let answers = w.sts_answers.load(Ordering::SeqCst);
+        w.sts_gate.send(()).unwrap();
         let (status, body) = rt.block_on(async {
             tokio::time::timeout(WAIT, task)
                 .await
                 .expect("the request ends after the answer")
                 .unwrap()
         });
+        assert_eq!(
+            w.sts_answers.load(Ordering::SeqCst),
+            answers + 1,
+            "the provider answered the held exchange"
+        );
         w.exchange = outcome(status, &body);
     }
 
@@ -393,12 +428,14 @@ impl P1Driver {
         let w = self.world();
         for (r, stream) in &mut w.streams {
             if stream.sock.is_some() {
+                let wire = stream.wire;
                 stream.drain();
-                // Before the revoke latch closes a connection only after
-                // the response's end (the client asked for `close`).
+                // Nothing arrives between steps, and before the revoke latch
+                // closes a connection only after the response's end (`feed`
+                // waits for that close).
                 assert!(
-                    !stream.eof || stream.ended,
-                    "latch kept stream {r} open until its end before the revoke"
+                    stream.wire == wire && stream.buf.is_empty() && (!stream.eof || stream.ended),
+                    "latch wrote nothing more on stream {r}, and kept it open until its end, before the revoke"
                 );
                 stream.wire_at_revoke = Some(stream.wire);
             }
@@ -434,7 +471,7 @@ fn outcome(status: u16, body: &str) -> String {
 impl World {
     /// Hands `feed` to the upstream's side of stream `r` and returns what
     /// became of its write to latch.
-    async fn send(&self, r: i64, feed: Feed) -> Sent {
+    async fn send(&mut self, r: i64, feed: Feed) -> Sent {
         let sender = self
             .feeds
             .lock()
@@ -442,14 +479,23 @@ impl World {
             .get(&r)
             .cloned()
             .expect("stream reached upstream");
-        let (ack, sent) = oneshot::channel();
-        if sender.send((feed, ack)).is_err() {
+        if self.stopped.contains(&r) {
+            assert!(sender.is_closed(), "stream {r}'s upstream side stopped");
             return Sent::Gone;
         }
-        tokio::time::timeout(WAIT, sent)
+        let (ack, sent) = oneshot::channel();
+        sender
+            .send((feed, ack))
+            .unwrap_or_else(|_| panic!("stream {r}'s upstream side is running"));
+        let sent = tokio::time::timeout(WAIT, sent)
             .await
             .expect("the upstream answers within WAIT")
-            .unwrap_or(Sent::Gone)
+            .unwrap_or_else(|_| panic!("stream {r}'s upstream side answered"))
+            .unwrap_or_else(|e| panic!("stream {r}'s upstream: {e}"));
+        if sent != Sent::Written {
+            self.stopped.insert(r);
+        }
+        sent
     }
 
     /// Whether the lease is gone from the proxy and revoked in the store.
@@ -480,13 +526,18 @@ impl World {
         // The token provider holds each answer until the trace releases it.
         let (sts_gate, gate) = std_mpsc::channel::<()>();
         let gate = Mutex::new(gate);
+        let sts_answers = Arc::new(AtomicUsize::new(0));
+        let answers = Arc::clone(&sts_answers);
         let sts = mock_sts::MockSts::start("/", move |_, n| {
             // `block_in_place` hands this worker's other tasks to the rest,
             // so holding the answer stalls nothing else. A trace can end with
             // an answer held: the gate then closes and the provider fails the
             // call, which nothing observes any more.
             match tokio::task::block_in_place(|| gate.lock().unwrap().recv_timeout(WAIT * 3)) {
-                Ok(()) => (200, mock_sts::aws_reply(n)),
+                Ok(()) => {
+                    answers.fetch_add(1, Ordering::SeqCst);
+                    (200, mock_sts::aws_reply(n))
+                }
                 Err(_) => (503, String::new()),
             }
         })
@@ -581,6 +632,8 @@ impl World {
             exchange: "idle".to_owned(),
             pending: None,
             hits,
+            stopped: BTreeSet::new(),
+            sts_answers,
         }
     }
 }
