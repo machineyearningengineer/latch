@@ -134,6 +134,15 @@ pub struct RevocationNotice {
     pub revoked_at_ms: i64,
 }
 
+/// A person's signed answer to a browser gate, for the provider channel (lane D1) to send to
+/// the relay host. It is valid for two minutes and used once.
+#[derive(Debug, Clone)]
+pub struct BrowserAnswer {
+    pub request_id: String,
+    /// The signed seam `approval` envelope.
+    pub envelope: serde_json::Value,
+}
+
 /// Runtime state shared across all Hub HTTP/2 handlers and background watchers.
 pub struct HubState {
     pub state_dir: PathBuf,
@@ -150,6 +159,8 @@ pub struct HubState {
     pub revoked_roots: RwLock<BTreeSet<[u8; 16]>>,
     pub revoke_epoch_tx: watch::Sender<u64>,
     pub revocation_bus: broadcast::Sender<RevocationNotice>,
+    /// Answers from the approval inbox, as they are given.
+    pub browser_answers: broadcast::Sender<BrowserAnswer>,
     pub budgets: BudgetManager,
     pub gates: GateBroker,
     pub(super) ceremonies: super::passkey::Sessions,
@@ -228,6 +239,7 @@ impl HubState {
             revoked_roots: RwLock::new(BTreeSet::new()),
             revoke_epoch_tx,
             revocation_bus,
+            browser_answers: broadcast::channel(256).0,
             budgets,
             gates,
             ceremonies: Default::default(),

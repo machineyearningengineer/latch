@@ -173,6 +173,7 @@ fn arb_policy() -> impl Strategy<Value = Policy> {
                     needs,
                     max_budget_micros,
                     allow_unpriced,
+                    argument_rules: BTreeSet::new(),
                 })
             },
         )
@@ -282,6 +283,7 @@ proptest! {
             needs: BTreeSet::from([missing_need]),
             max_budget_micros: Some(1_000_000),
             allow_unpriced: true,
+            argument_rules: BTreeSet::new(),
         };
         let policy = Policy::from_layer(allow_all_layer);
         let empty_ctx = EvalContext::default();

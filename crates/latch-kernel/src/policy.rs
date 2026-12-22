@@ -2,7 +2,9 @@
 
 use std::collections::BTreeSet;
 
+use crate::argument::{ArgumentCheck, ArgumentRule, ArgumentValue, ArgumentViolation};
 use crate::canonical::{CanonicalPath, HttpMethod, RouteKey, ToolId, ToolName};
+use crate::hop::RequestFrame;
 
 /// Four-state policy verdict ordered from least to most restrictive:
 /// `Allow < Gate < Deny < Hide`.
@@ -28,6 +30,17 @@ impl Verdict {
         } else {
             other
         }
+    }
+}
+
+/// The verdict once a call's arguments are known: unchanged when they pass, and
+/// at least `Deny` when they do not. `Hide` stays `Hide`.
+#[must_use]
+pub const fn narrow_by_arguments(verdict: Verdict, pass: bool) -> Verdict {
+    if pass {
+        verdict
+    } else {
+        verdict.intersect(Verdict::Deny)
     }
 }
 
@@ -213,6 +226,8 @@ pub struct PolicyLayer {
     pub needs: BTreeSet<String>,
     pub max_budget_micros: Option<u64>,
     pub allow_unpriced: bool,
+    /// Rules on the arguments of calls the layer would otherwise let through.
+    pub argument_rules: BTreeSet<ArgumentRule>,
 }
 
 impl PolicyLayer {
@@ -336,7 +351,20 @@ impl Policy {
         Self { layers }
     }
 
+    /// The first argument rule, in any layer, that `frame` breaks.
+    #[must_use]
+    pub fn argument_violation(&self, frame: &RequestFrame<'_>) -> Option<ArgumentViolation> {
+        self.layers
+            .iter()
+            .flat_map(|layer| &layer.argument_rules)
+            .find(|rule| !rule.permits(frame))
+            .map(ArgumentRule::violation)
+    }
+
     /// Evaluates the composed policy fail-closed across all layers.
+    ///
+    /// This judges a target, for tool lists too, so it does not see argument
+    /// rules. [`crate::authorize_hop`] applies them to a call.
     #[must_use]
     pub fn evaluate(&self, target: &RequestTarget, ctx: &EvalContext) -> Evaluation {
         if self.layers.is_empty() {
@@ -386,10 +414,19 @@ impl Policy {
     #[must_use]
     pub fn content_hash(&self) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"latch-policy-v1\0");
+        // A policy without argument rules keeps the hash it always had.
+        let v2 = self.layers.iter().any(|l| !l.argument_rules.is_empty());
+        hasher.update(if v2 {
+            b"latch-policy-v2\0"
+        } else {
+            b"latch-policy-v1\0"
+        });
         hasher.update(&(self.layers.len() as u64).to_le_bytes());
         for layer in &self.layers {
             hash_layer(&mut hasher, layer);
+            if v2 {
+                hash_argument_rules(&mut hasher, &layer.argument_rules);
+            }
         }
         *hasher.finalize().as_bytes()
     }
@@ -410,57 +447,7 @@ fn hash_layer(h: &mut blake3::Hasher, layer: &PolicyLayer) {
     h.update(&(layer.rules.len() as u64).to_le_bytes());
     for rule in &layer.rules {
         h.update(&[rule.verdict as u8]);
-        match &rule.matcher {
-            RuleMatcher::Http {
-                route,
-                methods,
-                path_prefix,
-            } => {
-                h.update(&[1u8]);
-                hash_route_matcher(h, route);
-                match methods {
-                    MethodMatcher::Any => {
-                        h.update(&[0u8]);
-                    }
-                    MethodMatcher::OneOf(set) => {
-                        h.update(&[1u8]);
-                        h.update(&(set.len() as u64).to_le_bytes());
-                        for m in set {
-                            hash_len_str(h, m.as_str());
-                        }
-                    }
-                }
-                hash_len_str(h, path_prefix.as_str());
-            }
-            RuleMatcher::McpTool {
-                route,
-                tool,
-                require_read_only,
-                reject_destructive,
-                require_destructive,
-            } => {
-                h.update(&[2u8]);
-                hash_route_matcher(h, route);
-                match tool {
-                    ToolMatcher::Any => {
-                        h.update(&[0u8]);
-                    }
-                    ToolMatcher::Exact(t) => {
-                        h.update(&[1u8]);
-                        hash_len_str(h, t.as_str());
-                    }
-                    ToolMatcher::Prefix(p) => {
-                        h.update(&[2u8]);
-                        hash_len_str(h, p);
-                    }
-                }
-                h.update(&[
-                    u8::from(*require_read_only),
-                    u8::from(*reject_destructive),
-                    u8::from(*require_destructive),
-                ]);
-            }
-        }
+        hash_matcher(h, &rule.matcher);
     }
     h.update(&(layer.blocked_tools.len() as u64).to_le_bytes());
     for blocked in &layer.blocked_tools {
@@ -480,6 +467,101 @@ fn hash_layer(h: &mut blake3::Hasher, layer: &PolicyLayer) {
         }
     }
     h.update(&[u8::from(layer.allow_unpriced)]);
+}
+
+fn hash_matcher(h: &mut blake3::Hasher, matcher: &RuleMatcher) {
+    match matcher {
+        RuleMatcher::Http {
+            route,
+            methods,
+            path_prefix,
+        } => {
+            h.update(&[1u8]);
+            hash_route_matcher(h, route);
+            match methods {
+                MethodMatcher::Any => {
+                    h.update(&[0u8]);
+                }
+                MethodMatcher::OneOf(set) => {
+                    h.update(&[1u8]);
+                    h.update(&(set.len() as u64).to_le_bytes());
+                    for m in set {
+                        hash_len_str(h, m.as_str());
+                    }
+                }
+            }
+            hash_len_str(h, path_prefix.as_str());
+        }
+        RuleMatcher::McpTool {
+            route,
+            tool,
+            require_read_only,
+            reject_destructive,
+            require_destructive,
+        } => {
+            h.update(&[2u8]);
+            hash_route_matcher(h, route);
+            match tool {
+                ToolMatcher::Any => {
+                    h.update(&[0u8]);
+                }
+                ToolMatcher::Exact(t) => {
+                    h.update(&[1u8]);
+                    hash_len_str(h, t.as_str());
+                }
+                ToolMatcher::Prefix(p) => {
+                    h.update(&[2u8]);
+                    hash_len_str(h, p);
+                }
+            }
+            h.update(&[
+                u8::from(*require_read_only),
+                u8::from(*reject_destructive),
+                u8::from(*require_destructive),
+            ]);
+        }
+    }
+}
+
+fn hash_argument_rules(h: &mut blake3::Hasher, rules: &BTreeSet<ArgumentRule>) {
+    h.update(&(rules.len() as u64).to_le_bytes());
+    for rule in rules {
+        hash_len_str(h, &rule.name);
+        hash_matcher(h, &rule.matcher);
+        h.update(&(rule.argument.len() as u64).to_le_bytes());
+        for name in &rule.argument {
+            hash_len_str(h, name);
+        }
+        match &rule.check {
+            ArgumentCheck::OneOf(values) => {
+                h.update(&[1u8]);
+                h.update(&(values.len() as u64).to_le_bytes());
+                for value in values {
+                    match value {
+                        ArgumentValue::Text(v) => {
+                            h.update(&[1u8]);
+                            hash_len_str(h, v);
+                        }
+                        ArgumentValue::Integer(v) => {
+                            h.update(&[2u8]);
+                            h.update(&v.to_le_bytes());
+                        }
+                        ArgumentValue::Boolean(v) => {
+                            h.update(&[3u8, u8::from(*v)]);
+                        }
+                    }
+                }
+            }
+            ArgumentCheck::Matches(patterns) => {
+                h.update(&[2u8]);
+                h.update(&(patterns.len() as u64).to_le_bytes());
+                for pattern in patterns {
+                    hash_len_str(h, pattern.as_str());
+                }
+            }
+        }
+        h.update(&[u8::from(rule.optional)]);
+    }
 }
 
 fn hash_route_matcher(h: &mut blake3::Hasher, matcher: &RouteMatcher) {

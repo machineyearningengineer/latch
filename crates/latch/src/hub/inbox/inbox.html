@@ -7,6 +7,9 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Latch">
 <meta name="apple-mobile-web-app-status-bar-style" content="black">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon.svg">
 <title>Latch inbox</title>
 <style>
 :root{color-scheme:dark;background:#131317;color:#fafafa;font:16px/1.55 system-ui,sans-serif;--muted:#b2b2bd;--amber:#fbbf24;--coral:#f87171}
@@ -26,11 +29,14 @@ section>p,.empty{color:var(--muted);margin:.5rem 0}
 pre{white-space:pre-wrap;margin:.5rem 0}
 summary{cursor:pointer}
 .row{display:flex;gap:.75rem;flex-wrap:wrap;align-items:center;margin-top:.75rem}
-button{font:600 1rem system-ui;border-radius:999px;padding:.75rem 1.3rem;cursor:pointer;border:1px solid #4a4a52;background:transparent;color:#fafafa;min-height:44px}
-button.primary{background:#fafafa;color:#131317;border-color:#fafafa}
+button,a.button{font:600 1rem system-ui;border-radius:999px;padding:.75rem 1.3rem;cursor:pointer;border:1px solid #4a4a52;background:transparent;color:#fafafa;min-height:44px}
+a.button{text-decoration:none;box-sizing:border-box}
+.remember{display:flex;gap:.6rem;align-items:center;min-height:44px;margin-top:.5rem}
+.remember input{width:1.25rem;height:1.25rem;accent-color:#fafafa}
+button.primary,a.button.primary{background:#fafafa;color:#131317;border-color:#fafafa}
 button.deny{color:var(--coral);border-color:var(--coral)}
 button:disabled{opacity:.6;cursor:wait}
-button:focus-visible,input:focus-visible,summary:focus-visible{outline:3px solid #fff;outline-offset:3px}
+button:focus-visible,a.button:focus-visible,input:focus-visible,summary:focus-visible{outline:3px solid #fff;outline-offset:3px}
 input[type=text]{font:1.5rem ui-monospace,monospace;letter-spacing:.2em;width:9ch;padding:.5rem .75rem;background:#1c1c21;color:#fff;border:1px solid #4a4a52;border-radius:12px}
 #status{min-height:1.5rem;color:var(--muted)}
 #status.error{color:var(--coral)}
@@ -53,8 +59,15 @@ input[type=text]{font:1.5rem ui-monospace,monospace;letter-spacing:.2em;width:9c
 <p>Approvals need a passkey. Create one you can reach from your other devices.</p>
 <div class="row"><button id="enroll-button" class="primary">Create passkey</button></div>
 </div>
+<div id="notify" hidden>
+<h2>Notifications</h2>
+<p>Get a notification when something is waiting. It says only that; the details stay here.</p>
+<div class="row"><button id="notify-button" class="primary">Turn on notifications</button></div>
+</div>
 <h2>Waiting for you</h2>
 <div id="items"></div>
+<h2>Standing grants</h2>
+<div id="grants"></div>
 <h2>Paired devices</h2>
 <div id="devices"></div>
 </section>

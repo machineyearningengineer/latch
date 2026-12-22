@@ -1,6 +1,6 @@
-//! What the inbox lists: waiting requests and paired devices, a page at a
-//! time so none is ever cut off. `list` returns each first page and a cursor per list; `more`
-//! returns the next page of one list.
+//! What the inbox lists: waiting permission requests and paired devices, a page at a time so
+//! none is ever cut off, and every browser request and standing grant. `list` returns each
+//! first page and a cursor per paged list; `more` returns the next page of one list.
 
 use http::StatusCode;
 use serde::Deserialize;
@@ -89,22 +89,41 @@ fn page(
 
 /// The first page of every list, with a cursor for each that has more.
 pub(super) fn list(state: &HubState, kid: &str) -> Reply {
-    let store = Store::open(&state.db_path).map_err(unavailable)?;
+    let store = super::browser::open(state).map_err(unavailable)?;
     let now = now_unix_ms();
     let (items, next_items) =
         page(&store, Of::Items, kid, now, &Cursor::START).map_err(unavailable)?;
     let (devices, next_devices) =
         page(&store, Of::Devices, kid, now, &Cursor::START).map_err(unavailable)?;
+    let browser = super::browser::waiting(&store, now).map_err(unavailable)?;
+    let grants = super::browser::grants(&store, now).map_err(unavailable)?;
+    let push = store
+        .get_push_subscription(kid)
+        .map_err(unavailable)?
+        .is_some();
+    let vapid = super::sender(state).map(|s| s.public_b64());
     let passkey = presence::load(&state.db_path)
         .map_err(unavailable)?
         .is_some();
     Ok(json!({
         "items": items,
+        "browser": browser,
+        "grants": grants,
+        "viewer": viewer(state),
         "devices": devices,
         "next": {"items": next_items, "devices": next_devices},
         "passkey": passkey,
+        "push": push,
+        "vapid": vapid,
         "now_ms": now,
     }))
+}
+
+/// The relay viewer's address, if one is set and is a plain `https` URL.
+fn viewer(state: &HubState) -> Option<String> {
+    let url = url::Url::parse(&state.current_config().hub.browser_viewer_url?).ok()?;
+    let plain = url.scheme() == "https" && url.username().is_empty() && url.password().is_none();
+    plain.then(|| url.into())
 }
 
 /// The page of `of` after `after`.

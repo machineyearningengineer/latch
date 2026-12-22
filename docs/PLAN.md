@@ -77,6 +77,11 @@ browser, which reaches the many sites that have no API.
   ends is opened again from the agent's last one. To policy an event is a
   read-only tool, so `blocked_tools = ["browser_control"]` hides
   `browser.control`. Events of HTTP servers are not forwarded yet.
+- A route with `lease_channel = true` starts its command, Browser Relay's
+  adapter, with the lease channel on fd 3 and `--lease-fd 3` (SEAM C1). Each
+  agent session's adapter has a channel of its own, and no other child gets
+  one. latch reads and negotiates requests and refuses each as `unavailable`
+  until lane D1 can sign leases.
 - The README comparison with Cloudflare `federated_credentials` is in #36.
 - Each agent session has its own upstream connections: a keep-alive stdio
   process of its own, and an HTTP `Mcp-Session-Id` pinned under its lease,
@@ -228,6 +233,10 @@ Prerequisite for putting latch in front of Relay or any stateful MCP server.
 - Fronted topology (SEAM C1): when latch starts Relay's adapter, it hands
   the adapter a provider channel on an inherited file descriptor, never
   argv or env.
+  The setting SEAM C1 leaves to this lane, which makes a grant eligible for
+  the direct path, is the grant's `direct_agent`: the one agent name
+  `lease.sock` may issue it to. A grant without it is fronted only. Lane D1
+  builds it with the grants.
 - The other paths that can lose or repeat a call: `mcp_serve.rs:88-99,
   180-194` serializes input and drops notifications without IDs;
   `daemon/ipc.rs` opens a connection per request with a fixed deadline;
@@ -291,11 +300,15 @@ Implements SEAM.md C3.
 Implements SEAM.md C4. Built: a device pairs to the Hub's inbox page with
 SEAM's SPAKE2+ code, signs every request with its own key, lists waiting
 permission requests, and approves with one passkey ceremony bound to the
-gate's digest ([HUB.md](HUB.md#approval-inbox)). Still to come: web push;
-browser gates and standing grants on lane E2's browser records (E2 owns the
-grants, N lists and revokes them); human steps, missing-login and
-agent-passkey items. Touch ID enrollment still needs the
-Xcode Command Line Tools.
+gate's digest ([HUB.md](HUB.md#approval-inbox)), and gets one encrypted Web
+Push per new request that carries only its ID. Lane E2's browser gates and
+human steps join the list, approved by a passkey challenge over the whole
+gate, and standing grants are listed and revoked there. Signed answers go out
+on `HubState::browser_answers`, which D1 sends to the relay host. Still to
+come: opening live sign-in for one specific login, which needs D1 and D2 to
+say where it is (until then `hub.browser_viewer_url` opens the viewer), and
+agent-passkey items, which need a seam message (lane S) and a positive I1
+result. Touch ID enrollment still needs the Xcode Command Line Tools.
 Target: a paired phone gets a notification and approves with a passkey in one
 tap, no app install; permission requests and human steps in one list;
 standing grants visible and revocable there. A missing login follows one
@@ -390,8 +403,12 @@ lacks. Two gaps:
   not merged. Leaving a tool out of a profile's catalog is not the kernel's
   `Hide` decision, which denies dispatch; both are tested. For HTTP routes,
   query parameters are part of what rules check and what approval digests
-  bind. Approval digests bind the query and forwarded headers since #62;
-  argument rules on the query are still to come.
+  bind. Approval digests bind the query and forwarded headers since #62.
+- **Built in the kernel** (`argument.rs`): `PolicyLayer::argument_rules`,
+  applied by `authorize_hop` before a gate opens, for MCP arguments and HTTP
+  query parameters. The law is `law_argument_rules_never_widen`. HTTP bodies
+  are not read. Still to come: writing the rules in config, and virtual
+  tools.
 
 Done when a `cve-patching` profile exposes only read tools plus `open_pr`,
 cannot reach `merge_pull_request`, and a call with a forbidden argument value

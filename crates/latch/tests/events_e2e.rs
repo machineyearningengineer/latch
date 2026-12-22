@@ -17,7 +17,10 @@ const NAME: &str = "relay__browser.control";
 const ID: &str = "io.modelcontextprotocol/subscriptionId";
 
 fn setup(daemon: bool) -> Env {
-    let env = Env::new();
+    setup_in(Env::new(), daemon)
+}
+
+fn setup_in(env: Env, daemon: bool) -> Env {
     let server = env.tmp.join("relay.py");
     std::fs::write(&server, include_str!("fixtures/relay_events.py")).unwrap();
     std::fs::create_dir_all(&env.state).unwrap();
@@ -258,5 +261,77 @@ fn streams_have_a_limit_of_their_own() {
     assert_eq!(refused["error"]["data"]["max"], 16, "{refused}");
     act(&mut serve, json!(17), json!({}));
     assert_eq!(next(&serve)["id"], 17);
+    serve.close();
+}
+
+/// Open streams never keep the daemon from switching to a new build. One opened while the updater
+/// holds requests back waits its turn, and the session's calls all get their answers.
+#[test]
+fn the_daemon_switches_builds_under_open_streams() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::{fs::MetadataExt, net::UnixStream};
+
+    let mut env = Env::new();
+    let bin = env.tmp.join("latch");
+    std::fs::copy(env.bin, &bin).unwrap();
+    env.bin = Box::leak(bin.display().to_string().into_boxed_str());
+    let env = setup_in(env, true);
+    let socket = env.state.join("data.sock");
+    let bound = || socket.metadata().ok().map(|m| (m.ino(), m.ctime_nsec()));
+    let old = bound();
+    let mut serve = Serve::spawn_as(&env, r#"LATCH_AUTO_RESTART=0 "$BIN" mcp serve"#, "");
+    initialize(&mut serve);
+    stream(&mut serve, json!(1), Value::Null);
+    note(&serve, &json!(1), "active");
+    // Longer than the updater takes to look for a new build and hold requests back once.
+    act(&mut serve, json!(2), json!({"sleep": 18}));
+    std::fs::copy(&bin, env.tmp.join("new")).unwrap();
+    std::fs::rename(env.tmp.join("new"), &bin).unwrap();
+    let start = Instant::now();
+    loop {
+        assert!(start.elapsed() < Duration::from_secs(17), "never held back");
+        let mut ping = UnixStream::connect(&socket).unwrap();
+        let wait = Some(Duration::from_secs(1));
+        ping.set_read_timeout(wait).unwrap();
+        ping.write_all(b"{\"op\":\"ping\"}\n").unwrap();
+        if BufReader::new(ping).read_line(&mut String::new()).is_err() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    stream(&mut serve, json!(3), Value::Null);
+    act(&mut serve, json!(4), json!({}));
+
+    let (mut active, mut answers) = (false, std::collections::BTreeMap::new());
+    while !active || answers.len() < 4 {
+        let msg = next(&serve);
+        if let Some(id) = msg["id"].as_u64() {
+            answers.insert(id, msg);
+        } else if msg["method"] == "notifications/events/active" {
+            assert_eq!(msg["params"]["_meta"][ID], 3, "{msg}");
+            active = true;
+        }
+    }
+    for call in [2, 4] {
+        let answer = &answers[&call]["result"];
+        assert!(answer["content"].is_array(), "{answers:?}");
+        assert!(answer["structuredContent"].is_null(), "{answers:?}");
+    }
+    // The switch ended both streams.
+    for id in [1, 3] {
+        assert_eq!(answers[&id]["result"]["_meta"][ID], id, "{answers:?}");
+    }
+    happens(&env, "missed");
+    // One opened just as the daemon leaves ends as well, and is opened again.
+    stream(&mut serve, json!(5), json!("0"));
+    let mut opened = next(&serve);
+    if opened["id"] == 5 {
+        assert_eq!(opened["result"]["_meta"][ID], 5, "{opened}");
+        stream(&mut serve, json!(5), json!("0"));
+        opened = next(&serve);
+    }
+    assert_eq!(opened["method"], "notifications/events/active", "{opened}");
+    assert_eq!(note(&serve, &json!(5), "event")["data"]["word"], "missed");
+    assert_ne!(bound(), old, "the streams ended without a switch");
     serve.close();
 }

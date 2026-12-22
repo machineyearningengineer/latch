@@ -366,6 +366,7 @@ pub fn build_http_policy(
         needs: needs.clone(),
         max_budget_micros: budget_micros,
         allow_unpriced,
+        argument_rules: BTreeSet::new(),
     }))
 }
 

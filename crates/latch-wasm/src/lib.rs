@@ -143,6 +143,7 @@ impl Document {
                     .map_err(|e| e.to_string())?,
                 max_budget_micros: layer.budget,
                 allow_unpriced: false,
+                argument_rules: BTreeSet::new(),
             });
             policy = Some(match policy {
                 Some(p) => p.intersect(&next),

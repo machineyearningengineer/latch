@@ -48,6 +48,7 @@ bytes = "1.10"
 mlua = { version = "0.10", features = ["luau", "serialize", "async"] }
 rcgen = "0.13"
 rlimit = "0.10"
+rustix = { version = "1.1", features = ["process"] }
 proptest = "1.6"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "json", "stream"] }
 rusqlite = { version = "0.43", features = ["bundled", "backup"] }
@@ -64,6 +65,14 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 url = "2.5"
 uuid = { version = "1.16", features = ["v7"] }
 zeroize = { version = "1.8", features = ["derive"] }
+
+# Pairing's scrypt is slow by design. Optimize its arithmetic in debug builds
+# too, or each test pairing takes many seconds.
+[profile.dev.package]
+scrypt.opt-level = 3
+salsa20.opt-level = 3
+pbkdf2.opt-level = 3
+sha2.opt-level = 3
 
 [profile.release]
 lto = true

@@ -91,6 +91,7 @@ fn route(kind: &str, lifecycle: &str) -> RouteConfig {
         oauth: None,
         actions: std::collections::BTreeMap::new(),
         silence_secs: None,
+        lease_channel: false,
     }
 }
 
