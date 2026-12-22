@@ -741,8 +741,10 @@ decides:
   lower count. It leaves another device's session, a live sign-in, and what
   the device's newer key sent, so a removed key has no say over its
   replacement. The host knows which keys are one device because the person
-  says so when the device pairs again. The extension drops queued jars at
-  logout;
+  says so when the device pairs again. The host keeps the highest logout
+  count it has seen from each key and refuses, as a replay, a jar from that
+  key with a lower count, so a jar made before a logout never lands after
+  it. The extension drops queued jars at logout;
 - a jar names its sealing key generation, site epoch, recipe version and
   export time; the host refuses a retired sealing key (destroyed at
   rotation, with no grace period: the extension re-exports), another site

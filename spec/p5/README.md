@@ -28,14 +28,14 @@ Each topic SEAM.md lists for P5, and what checks it. A property is in
 | Topic | Properties | Scenarios | Mutants |
 |---|---|---|---|
 | Pairing | `grantedOnly`, `noLoggedOutSession` | `repairTest`, `lostGrantTest`, `pendingLogoutTest`, `logoutOtherDeviceTest` | `no-grant`, `no-pull-grants`, `pending-logout`, `pending-seq` |
-| Membership epochs | `removalHeard`, `memberFrames` | `removalHeartbeatTest`, `otherKeyBehindTest`, `reconnectTest`, `oldHeartbeatTest`, `unavailableTest` | `no-sync`, `no-welcome`, `old-heartbeat` |
+| Membership epochs | `removalHeard`, `memberFrames` | `removalHeartbeatTest`, `otherKeyBehindTest`, `reconnectTest`, `oldHeartbeatTest`, `unavailableTest`, `staleSelectTest` | `no-sync`, `no-welcome`, `old-heartbeat`, `select-stale` |
 | Device removal | `removalBound`, `removalHeard`, `memberFrames`, `logoutOwnKeys`, `removedWiped` | `removalTest`, `revokedKeyTest`, `removedSelectTest`, `removalBoundTest`, `lateHeartbeatTest`, `lateGrantTest`, `lostDeviceConsentTest`, `lostDeviceOldTokenTest`, `removedKeyLogoutTest`; window `initRemoval` | `no-fresh`, `heartbeat-arrival`, `unrevoke`, `revoked-lastseq`, `revoke-jar-only`, `logout-any-key`, `removed-keeps-queue` |
 | Key rotation (host sealing key, device key) | `currentKey`, `grantedOnly`, `logoutOwnKeys` | `hostKeyRotationTest`, `hostKeyRotationReplyTest`, `repairTest`, `removedKeyLogoutTest`, `newKeyLogoutTest` | `old-key`, `no-grant`, `logout-any-key` |
 | Stale offline copies | `importFresh`, `recipeOnly`, `noDeletedSession` | `staleCopyTest`, `dropOldTest`, `expiredTest`, `unknownRecipeTest`, `tombstoneTest`, `freshExportTest`; window `initStale` | `no-expiry`, `no-recipe`, `no-epoch` |
-| Replay | `noReplay`, `noLoggedOutSession`, `effectsApplied` | `replayTest`, `logoutOvertakesJarTest`, `noJarRetryTest`, `pendingJarReplayTest`, `overtakenSelectTest` | `no-replay`, `logout-no-seq`, `unknown-key-seq` |
+| Replay | `noReplay`, `noLoggedOutSession`, `effectsApplied` | `replayTest`, `logoutOvertakesJarTest`, `noJarRetryTest`, `pendingJarReplayTest`, `overtakenSelectTest`, `offReplayTest`, `copyLogoutTest` | `no-replay`, `logout-no-seq`, `unknown-key-seq`, `off-no-seq`, `jar-below-logout` |
 | Deletion tombstones | `noDeletedSession`, `deletionHolds`, `selectedOnly`, `memberFrames`, `deleteHeard` | `tombstoneTest`, `deleteTest`, `deleteKeepsLiveTest`, `overtakenDeleteTest`, `deleteRetryTest`, `busyDeleteRetryTest`, `lostReplyDeleteTest`, `staleDeleteReplayTest`, `reselectTest`, `removedSelectTest` | `no-epoch`, `stale-select`, `delete-keeps-session`, `delete-by-seq`, `delete-any-epoch`, `no-not-selected`, `reselect-stuck`, `no-busy-retry`, `lost-reply-undone`, `lost-logout-undone`, `revoke-jar-only` |
-| Concurrent session rotation | `validKept`, `storedChecked`, `backupsCleared` | `keepValidTest`, `rotationRollbackTest`, `deadImportTest`, `sameJarRecheckTest`, `rollbackCandidateTest`, `busyTest`, `restartTest`, `restoreKeepsLiveTest`; window `initImporting` | `clobber`, `concurrent-import`, `commit-always`, `check-same-token`, `rollback-candidate`, `keep-backup`, `restart-keeps`, `restore-over-live` |
-| Logout propagation | `noLoggedOutSession`, `logoutOwnKeys` | `logoutTest`, `logoutOtherDeviceTest`, `logoutOvertakesJarTest`, `overtakenLogoutTest`, `pendingLogoutTest`, `logoutEndsImportTest`, `lostReplyLogoutTest`, `staleLogoutReplayTest`, `noJarRetryTest`, `logoutDropsQueueTest`, `syncOffLogoutTest`, `removedKeyLogoutTest`, `newKeyLogoutTest`; window `initImporting` | `logout-noclear`, `logout-keeps-copy`, `logout-by-seq`, `logout-le`, `logout-any-key`, `pending-logout`, `logout-keeps-queue`, `lost-reply-undone`, `lost-logout-undone` |
+| Concurrent session rotation | `validKept`, `storedChecked`, `backupsCleared` | `keepValidTest`, `rotationRollbackTest`, `deadImportTest`, `sameJarRecheckTest`, `candidateInBrowserTest`, `rollbackCandidateTest`, `busyTest`, `restartTest`, `restoreKeepsLiveTest`; window `initImporting` | `clobber`, `concurrent-import`, `commit-always`, `check-same-token`, `import-keeps-browser`, `rollback-candidate`, `keep-backup`, `restart-keeps`, `restore-over-live` |
+| Logout propagation | `noLoggedOutSession`, `logoutOwnKeys` | `logoutTest`, `logoutOtherDeviceTest`, `logoutOvertakesJarTest`, `overtakenLogoutTest`, `pendingLogoutTest`, `logoutEndsImportTest`, `lostReplyLogoutTest`, `staleLogoutReplayTest`, `noJarRetryTest`, `logoutDropsQueueTest`, `syncOffLogoutTest`, `removedKeyLogoutTest`, `newKeyLogoutTest`, `copyLogoutTest`; window `initImporting` | `logout-noclear`, `logout-keeps-copy`, `logout-by-seq`, `logout-le`, `logout-any-key`, `pending-logout`, `logout-keeps-queue`, `lost-reply-undone`, `lost-logout-undone` |
 | The strict sync-off switch | `offNoLoad`, `lockHolds`, `offQueueEmpty` | `syncOffTest`, `offReplyTest`, `syncOffRestoreTest`, `offDuringImportTest`, `lockDuringImportTest`, `offNoRetryTest`, `offDropsSelectTest`, `offSelectTest`, `lockTest` | `off-jar`, `select-off`, `off-restore`, `off-mid-import`, `lock-mid-import`, `unlock`, `off-keeps-queue`, `off-keeps-select`, `off-reply-ignored`, `retry-jar` |
 | Offline devices | `offQueueEmpty`, `removedWiped`, `importFresh` | `tombstoneTest`, `staleCopyTest`, `deleteRetryTest`, `lostReplyTest`, `offlineReplyTest`, `offNoRetryTest`, `inflightSelectTest`, `overtakenSelectTest`; window `initStale` | `off-keeps-queue`, `removed-keeps-queue`, `retry-jar`, `retry-no-reply`, `inflight-select`, `no-expiry` |
 | Agent passkey, one assertion per approval | Next pull request | | |
@@ -52,21 +52,21 @@ evidence the property checks.
 |---|---|
 | `grantedOnly` | The host imports only from a device key the provider granted; pairing with the host alone is not enough. |
 | `removalBound` | A jar from a removed device key is imported at most TIMEOUT after the removal, however the provider channel behaves (P1's bound). |
-| `removalHeard` | Nothing is imported while the host has been told of a revocation log position (by the welcome or any provider frame) whose removal it has not applied, whichever key it names, and nothing from a key whose removal it has applied. |
-| `noReplay` | Each signed jar or select takes effect once, and a key's take effect in the order it sent them. |
+| `removalHeard` | Nothing is imported while the host has been told of a revocation log position (by the welcome or any provider frame) whose removal it has not applied, whichever key it names, nothing from a key whose removal it has applied, and nothing while the host could not admit an agent operation (channel up, log synced, heartbeat fresh; recorded at each import). |
+| `noReplay` | A jar or select takes effect only with a sequence number above every frame the host has decided from that key, whatever that frame's outcome (a ghost kept apart from the host's own counter), so each takes effect once and in the order sent. |
 | `currentKey` | A jar is opened only with the sealing key current at import. |
 | `importFresh` | No jar older than the offline queue limit is imported. |
 | `recipeOnly` | Only a jar under a recipe version the host has is imported. |
 | `noDeletedSession` | The stored jar, the browser and the previous copies hold no synced session made before the latest deletion. |
 | `deletionHolds` | Only a select made after the latest deletion re-opens the site. |
 | `selectedOnly` | Nothing is imported into a site no member has selected. |
-| `memberFrames` | A select or delete takes effect only from a key the provider granted, within P1's bound of its removal, never while the host is behind a log position it has heard of, and never after it applied the key's removal (ghost records of each one taken). |
+| `memberFrames` | A select or delete takes effect only from a key the provider granted, within P1's bound of its removal, never while the host is behind a log position it has heard of, never after it applied the key's removal, and only while the host could admit an agent operation (ghost records of each one taken). |
 | `deleteHeard` | A member's delete, once decided, has moved the site past its epoch, however it was ordered against that device's other frames. |
 | `noLoggedOutSession` | Once the host has a logout from a device's key, no copy holds a session made before it that the device sent with that key or an earlier one, however the logout was ordered and whether or not the key's grant had arrived. It speaks of honest frames: a lost device can put back a session it holds within `removalBound` (`lostDeviceOldTokenTest`). |
 | `logoutOwnKeys` | A logout deletes nothing else: not another device's session, a later one, or one a newer key of the device sent (compared before and after each logout). |
-| `effectsApplied` | Each decision took effect in the state its step left, whether or not the reply arrived: the outcome the host reports (the step's label) and its state agree. A logout has deleted what it covers, a delete moved the epoch on, a select opened the site and an import is being checked. It reads the step's label, so a change that drops a decision's effects and its ghost evidence together is still caught. |
+| `effectsApplied` | Each decision took effect in the state its step left, whether or not the reply arrived: the outcome the host reports (the step's label) and its state agree. A logout has deleted what it covers, a delete moved the epoch on, a select opened the site and an import is being checked with its candidate in the browser. It reads the step's label, so a change that drops a decision's effects and its ghost evidence together is still caught. |
 | `validKept` | An import never replaces a valid browser session unless a member's frame says the person asked. A lost device is a member until the host hears of its removal, so its consent counts only within `removalBound`. |
-| `storedChecked` | Outside an import, the stored jar is one the site accepted when it was committed (a ghost set of checked imports, each with its own ID, kept apart from rollback's choice), or none. |
+| `storedChecked` | Outside an import, the stored jar is one the site accepted when it was committed, with the candidate itself in the browser (a ghost set of checked imports, each with its own ID, kept apart from rollback's choice), or none. |
 | `backupsCleared` | Outside an import, there is no previous jar or session. |
 | `offNoLoad` | Nothing is imported, committed, restored or selected while sync is off, and no import is in progress then. |
 | `lockHolds` | Under the strict lock, sync is off. |
@@ -96,7 +96,7 @@ another checkout may run `quint verify` at the same time, pass
 `mutants.mjs`) with a port of your own: by default every run uses the
 Apalache server on port 8822, whichever checkout started it.
 
-- **Scenarios.** `quint test` runs 73 scripted runs: those listed by topic
+- **Scenarios.** `quint test` runs 77 scripted runs: those listed by topic
   above (including each trace from the reviews of this model), a few
   more (a plain sync, a restore after the browser lost its session), and one
   for each bounded window and its shared starting state that reaches that
@@ -111,7 +111,7 @@ Apalache server on port 8822, whichever checkout started it.
   recorded when it did) and an import under a rotated host key
   (`rotatedImport`). Reaching each once does not mean the traces cover every
   way into it.
-- **Mutants.** `mutants.mjs` removes one guard or rule at a time, 55 in
+- **Mutants.** `mutants.mjs` removes one guard or rule at a time, 59 in
   all, through the shared runner in `spec/tools/mutants.mjs` (the same rules
   as P6's: only an assertion failure, a SAFETY violation or an Apalache
   counterexample counts as a catch). Every one is caught by a scenario; five
@@ -187,15 +187,22 @@ partition heals) is not checked.
   each reply's state has a counter and the extension ignores one older than
   the last it applied, so a late reply cannot undo a newer state.
 - Cross-machine clock skew: one clock, as in P6.
+- Recovering a select lost on the wire. The extension stays selected while
+  the host's last sequence number for its key is below the select's, so a
+  select dropped with no later frame from that key leaves it waiting, and
+  `selectSite` is disabled. That is a liveness gap, not a safety one: F1
+  must let the person select again (a new frame with a new sequence
+  number), which the host takes like any select.
 
 ## Driver
 
 A driver replays a trace by mapping each action to one call and each
 variable to one observed field. F1 (Relay: extension and host import) and F2
 (latch: membership and revoke) implement it; the wire names are seam/v1's
-sync messages. `init` (and each window's init) is the harness's starting
-state: the listed devices paired and granted, the site selected, nobody
-signed in.
+sync messages. `init` is the harness's starting state: device 1 paired
+and granted, the site selected, nobody signed in. Each window's init is
+the state its row in [Bounded checks](#bounded-checks) describes; the
+scenario that reaches it from `init` gives the harness its setup.
 
 | Action | Call |
 |---|---|
@@ -222,7 +229,7 @@ signed in.
 | `s.host.jar`, `brw` | The stored jar's provenance (source device and key generation, logout count, export ID) and the browser's session, as the recipe's check and the host's log report them; never values |
 | `s.host.checking`, `prevJar`, `prevBrw` | Whether an import is being checked, and the previous jar and session kept for its rollback |
 | `s.host.paired`, `grants`, `revoked`, `known`, `head`, `lastHb` | The host's paired keys, membership and revocation log positions |
-| `s.host.lastSeq` | The host's last sequence number per device key |
+| `s.host.lastSeq`, `logouts` | The host's last sequence number and highest logout count per device key |
 | `s.dev[d].gen`, `seq`, `paired`, `removed`, `contacted`, `online` | The extension's key generation, next sequence number, pairing and removal state, whether it has read the host's state, and the harness's network switch |
 | `s.dev[d].queue`, `selected`, `selSeq`, `syncOn`, `hk`, `epoch`, `logouts` | The extension's queue and stored state, with the sequence number of its last select |
 | `s.dev[d].tok`, `s.valid`, `s.nextTok` | The synthetic site: each profile's session and the sessions it accepts |
