@@ -584,6 +584,7 @@ async fn handle_data_conn(
         heartbeats,
         cancels,
         progress,
+        events,
     }) = request
     {
         let opening = session::Opening {
@@ -593,6 +594,7 @@ async fn handle_data_conn(
             heartbeats,
             cancels,
             progress,
+            events,
         };
         let router = Arc::clone(&ctx.router);
         let activity = session::Activity {

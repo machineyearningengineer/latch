@@ -199,6 +199,26 @@ pub(super) async fn answer(
                 },
             }
         }
+        Ok(DataRequest::ListEvents { route }) => DataResponse::Events {
+            result: serde_json::json!({ "events": router.list_events(&route).await }),
+        },
+        Ok(DataRequest::PollEvents {
+            route,
+            event,
+            params,
+        }) if let Some(session) = session => {
+            match router.poll_events(&route, &event, &params, session).await {
+                Ok(result) => DataResponse::Events { result },
+                Err(error) => DataResponse::EventsRefused { error },
+            }
+        }
+        // A session's connection answers its streams itself (`daemon::session`).
+        Ok(DataRequest::PollEvents { .. } | DataRequest::StreamEvents { .. }) => {
+            DataResponse::Error {
+                code: "bad_request".to_owned(),
+                message: "events are heard only on an agent session".to_owned(),
+            }
+        }
         Err(e) => DataResponse::Error {
             code: "bad_request".to_owned(),
             message: format!(
