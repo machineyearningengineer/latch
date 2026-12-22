@@ -32,10 +32,11 @@ wording about order disagrees with this file, this file wins.
 - A lane updates the docs its change makes stale, in the same PR.
 - "Starts after X" means X's PRs are merged to `origin/main`, not just
   open. A lane branches from `origin/main` after that merge.
-- A lane merges its own PR (merge commit, not squash) once CI is green and
-  its Astra 6.3 xHigh review has no open P0 or P1 finding. Owen decided this
-  on 2026-12-21. Stacked PRs merge bottom-up. Owen still merges anything
-  that publishes or spends.
+- A lane merges its own PR (merge commit, not squash) once CI is green and no
+  reported P0 or P1 is open. The lane checks its own fixes; no outside review
+  is required (Owen, 2026-12-22, replacing the review rule of 2026-12-21).
+  Stacked PRs merge bottom-up. Owen still merges anything that publishes or
+  spends.
 - Relay's #15 approval flake is fixed (Relay #40). Every CI failure blocks. A
   macOS job that GitHub cancels before it gets a runner has not passed: rerun
   it.
