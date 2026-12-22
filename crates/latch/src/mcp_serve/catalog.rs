@@ -208,6 +208,13 @@ pub(crate) fn fingerprint(
         .to_string()
 }
 
+impl crate::pipe::mcp::protocol::McpToolDef {
+    /// Whether a call checked against `other` stands for this definition too.
+    pub(crate) fn defines_as(&self, other: &Self) -> bool {
+        matches_selection(self, &fingerprint(&other.input_schema, &other.annotations))
+    }
+}
+
 pub(crate) fn matches_selection(
     def: &crate::pipe::mcp::protocol::McpToolDef,
     expected: &str,
