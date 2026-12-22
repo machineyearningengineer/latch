@@ -430,11 +430,21 @@ mod tests {
         ));
         drop(daemon);
         for name in ["ctl.sock", "data.sock", "hub-ctl.sock"] {
-            let _listener = std::os::unix::net::UnixListener::bind(dir.join(name))?;
+            let socket = dir.join(name);
+            let listener = std::os::unix::net::UnixListener::bind(&socket)?;
             assert!(matches!(
                 Store::open(&db),
                 Err(StoreError::MigrationBusy(_))
             ));
+            drop(listener);
+            // A child another test is spawning can hold a copy of the
+            // listener until it execs, so the socket may answer a little
+            // longer (#108). The stale file stays, as after a crash.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+                assert!(std::time::Instant::now() < deadline, "{name} still answers");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
         }
         assert_eq!(schema_version(&Connection::open(&db)?)?, Some(2));
         let store = Store::open(&db)?;
