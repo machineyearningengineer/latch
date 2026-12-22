@@ -92,6 +92,7 @@ fn route(kind: &str, lifecycle: &str) -> RouteConfig {
         actions: std::collections::BTreeMap::new(),
         silence_secs: None,
         lease_channel: false,
+        argument_rules: Vec::new(),
     }
 }
 

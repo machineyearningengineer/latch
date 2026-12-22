@@ -105,6 +105,28 @@ a tool out if `{}` could run a default operation.
 day. Past a cap, calls wait at the gate again rather than fail, until the
 window frees up. Counts are kept in memory, so restarting the daemon resets them.
 
+To limit what an argument may be, add a rule to the route:
+
+```toml
+[[routes.example.argument_rules]]
+name = "deploy-env"
+tool = "deploy"
+argument = "env"             # nested: ["input", "env"]
+allow = ["test", "staging"]  # or match = ["feature/*"]
+```
+
+A call that breaks the rule is refused with the rule's name, before any
+approval. So is a call that leaves the argument out, unless the rule has
+`optional = true`. A list, a repeated name or a name in another case never
+passes. Patterns work as in [HUB.md](HUB.md#argument-rules).
+
+Without `tool`, a rule covers a query parameter of requests sent through
+`latch run`, optionally only for a `path` and `methods`. Each run uses the rules
+in place when it starts. A rule on a `tool` covers `latch mcp` calls only: a
+program that speaks MCP to the same server through `latch run` is not checked by
+it. Routes on a Hub use the Hub's own rules. An older latch ignores rules with at
+most a warning; set `min_version` if you rely on one.
+
 ### Pair with a Remote Hub (multi-machine, CI, or teams)
 
 Ask the user for their 6-digit pairing code and Hub host, then run:

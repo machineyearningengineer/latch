@@ -145,6 +145,7 @@ pub fn import_mcporter(
             actions: std::collections::BTreeMap::new(),
             silence_secs: None,
             lease_channel: false,
+            argument_rules: Vec::new(),
         };
 
         cfg.routes.insert(name.clone(), route_cfg);

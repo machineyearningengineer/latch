@@ -159,6 +159,7 @@ pub fn add_api_key_route(
         actions: std::collections::BTreeMap::new(),
         silence_secs: None,
         lease_channel: false,
+        argument_rules: Vec::new(),
     };
 
     let mut store = Store::open(&paths.db_file)?;
@@ -173,6 +174,7 @@ pub fn add_api_key_route(
         route_cfg.allow_destructive = existing.allow_destructive;
         route_cfg.require_env = existing.require_env.clone();
         route_cfg.actions = existing.actions.clone();
+        route_cfg.argument_rules = existing.argument_rules.clone();
     }
     cfg.routes.insert(spec.route_key.clone(), route_cfg.clone());
     // A stored credential replaces any OIDC exchange; never both.
