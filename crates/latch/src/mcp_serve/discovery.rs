@@ -1,0 +1,187 @@
+//! What one client was last shown, and when that is fetched again.
+use super::*;
+
+#[derive(Default)]
+pub(super) struct Published {
+    pub(super) catalog: Option<Arc<Catalog>>,
+    /// `None` once a call shows the catalog is out of date, or while a route is missing from it.
+    pub(super) loaded_at: Option<Instant>,
+}
+
+/// A catalog, and the tools in it that the client has not seen since they changed. Taken
+/// together, so a search still running never clears a tool for a call admitted before it.
+#[derive(Clone)]
+pub(super) struct Shown {
+    pub(super) catalog: Arc<Catalog>,
+    pub(super) changed: Arc<BTreeSet<String>>,
+}
+
+impl Serve {
+    pub(super) fn state(&self) -> std::sync::MutexGuard<'_, Published> {
+        self.published
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(super) fn published(&self) -> Option<Shown> {
+        let catalog = self.state().catalog.clone()?;
+        let changed = catalog.changed();
+        Some(Shown { catalog, changed })
+    }
+
+    async fn fetch(&self) -> Result<Found, String> {
+        fetch_all_visible_tools(
+            &self.paths,
+            self.local_router.as_ref(),
+            self.allowed_set.as_ref(),
+            &self.repo_blocked,
+        )
+        .await
+    }
+
+    /// Fetches and publishes the catalog. Returns whether what it lists changed. On failure the
+    /// last one stays: a call checked against it is checked again where it runs.
+    pub(super) async fn renew(
+        &self,
+        compact: bool,
+        warned_old_daemon: &mut bool,
+    ) -> Result<bool, String> {
+        let (tools, unavailable) = self.fetch().await.inspect_err(|_| {
+            self.state().loaded_at = None;
+        })?;
+        let unavailable = unavailable.unwrap_or_else(|| {
+            if !std::mem::replace(warned_old_daemon, true) {
+                eprintln!(
+                    "latch: the running daemon is older than this client and does not pass on read-only or destructive hints. Run latch up --restart when idle."
+                );
+            }
+            Vec::new()
+        });
+        let old = self.published().map(|shown| shown.catalog);
+        let fresh = Catalog::renew(old.as_deref(), tools, unavailable, compact, self.read_only);
+        report(old.as_deref(), &fresh);
+        let relisted = old.is_some_and(|old| old.listed != fresh.listed);
+        let mut state = self.state();
+        state.loaded_at = fresh.unavailable.is_empty().then(Instant::now);
+        state.catalog = Some(Arc::new(fresh));
+        Ok(relisted)
+    }
+
+    /// Looks for routes that were still starting, and tells the client when one changes what
+    /// is listed. It only looks: the client's next `tools/list` or search renews the catalog.
+    pub(super) async fn announce_late_routes(
+        self: Arc<Self>,
+        out: mpsc::Sender<(Value, Option<Ticket>)>,
+    ) {
+        loop {
+            self.waiting.notified().await;
+            for _ in 0..LATE_CHECKS {
+                tokio::time::sleep(LATE_CHECK_EVERY).await;
+                if self
+                    .published()
+                    .is_none_or(|s| s.catalog.unavailable.is_empty())
+                {
+                    break;
+                }
+                let Ok((tools, Some(missing))) = self.fetch().await else {
+                    continue;
+                };
+                let Some(Shown { catalog: old, .. }) = self.published() else {
+                    break;
+                };
+                let now = Catalog::renew(Some(&old), tools, missing, old.compact, self.read_only);
+                if now.listed != old.listed {
+                    if out.send((list_changed(), None)).await.is_err() {
+                        return;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn list_changed() -> Value {
+    json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"})
+}
+
+/// A route that was still starting is looked for this often, for a minute, so the client
+/// hears when it arrives.
+const LATE_CHECK_EVERY: Duration = Duration::from_secs(5);
+const LATE_CHECKS: u8 = 12;
+
+/// How long a search trusts the last discovery. The router keeps its own cache as long.
+const CATALOG_AGE: Duration = Duration::from_secs(60);
+
+pub(super) fn stale(loaded_at: Option<Instant>) -> bool {
+    loaded_at.is_none_or(|at| at.elapsed() > CATALOG_AGE)
+}
+
+/// Tells the operator what this session leaves out, once per change.
+fn report(old: Option<&Catalog>, fresh: &Catalog) {
+    if old.is_none_or(|old| old.hidden != fresh.hidden) {
+        for (tool, why) in &fresh.hidden {
+            eprintln!("latch: {tool} is hidden: {why}");
+        }
+    }
+    if old.is_none_or(|old| old.unavailable != fresh.unavailable) {
+        for route in &fresh.unavailable {
+            eprintln!("latch: {route} did not list its tools");
+        }
+    }
+}
+
+type Found = (
+    Vec<crate::pipe::mcp::NamespacedTool>,
+    // Routes that did not answer. `None` from a daemon too old to say.
+    Option<Vec<String>>,
+);
+
+async fn fetch_all_visible_tools(
+    paths: &StatePaths,
+    local_router: Option<&Arc<McpRouter>>,
+    allowed_set: Option<&BTreeSet<String>>,
+    repo_blocked: &BTreeSet<String>,
+) -> Result<Found, String> {
+    let (mut tools, unavailable) = if let Some(router) = local_router {
+        let (tools, unavailable) = router.discover("", None, allowed_set).await;
+        (tools, Some(unavailable))
+    } else {
+        // Use existing single-route IPC even with an older daemon. An empty scope
+        // performs no discovery at all.
+        let routes = match allowed_set {
+            Some(allowed) => allowed.iter().cloned().map(Some).collect::<Vec<_>>(),
+            None => vec![None],
+        };
+        let replies = futures_util::future::try_join_all(routes.into_iter().map(|route| async {
+            let request = DataRequest::SearchTools {
+                query: String::new(),
+                route,
+            };
+            match send_data(&paths.data_sock, &request).await {
+                Ok(DataResponse::Tools { tools, unavailable }) => Ok((tools, unavailable)),
+                Ok(DataResponse::Error { message, .. }) => Err(message),
+                Ok(_) => Err("unexpected daemon response".to_owned()),
+                Err(e) => Err(e.to_string()),
+            }
+        }))
+        .await?;
+        let mut tools = Vec::new();
+        let mut unavailable = Some(Vec::new());
+        for (found, missing) in replies {
+            tools.extend(found);
+            unavailable = unavailable.zip(missing).map(|(mut all, more)| {
+                all.extend(more);
+                all
+            });
+        }
+        (tools, unavailable)
+    };
+    if let Some(allow) = allowed_set {
+        tools.retain(|t| allow.contains(&t.route));
+    }
+    if !repo_blocked.is_empty() {
+        tools.retain(|t| !is_repo_blocked_tool(repo_blocked, &t.wire_name, &t.tool));
+    }
+    Ok((tools, unavailable))
+}
