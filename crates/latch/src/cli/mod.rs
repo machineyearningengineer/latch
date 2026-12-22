@@ -28,7 +28,7 @@ use crate::daemon::ipc::{
 };
 use crate::daemon::service::restart_via_manager;
 use crate::daemon::{
-    render_launch_agent_plist, render_systemd_user_unit, run_daemon, running_daemon_pid,
+    render_launch_agent_plist, render_systemd_user_unit, run_daemon, wait_daemon_exit,
 };
 use crate::import::{default_mcporter_path, import_mcporter};
 use crate::process::{ensure_not_inside_lease, scrubbed_command};
@@ -122,8 +122,13 @@ async fn cmd_up(args: &[String]) -> ExitCode {
         None
     };
     if let Some(request) = ctl {
+        let stopping = matches!(request, CtlRequest::Shutdown);
         return match send_ctl(&paths.ctl_sock, &request).await {
             Ok(CtlResponse::Ok { message }) => {
+                if stopping && !wait_daemon_exit(&paths.root).await {
+                    eprintln!("error: the daemon is still stopping");
+                    return ExitCode::from(1);
+                }
                 println!("{message}");
                 ExitCode::SUCCESS
             }
@@ -241,14 +246,7 @@ async fn cmd_up(args: &[String]) -> ExitCode {
         }
         if is_daemon_alive(&paths.data_sock).await {
             let _ = send_ctl(&paths.ctl_sock, &CtlRequest::Shutdown).await;
-            for _ in 0..40 {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                if !is_daemon_alive(&paths.data_sock).await
-                    && running_daemon_pid(&paths.root).is_none()
-                {
-                    break;
-                }
-            }
+            let _ = wait_daemon_exit(&paths.root).await;
         }
     }
 

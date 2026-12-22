@@ -10,12 +10,22 @@ use serve_env::{Env, Serve};
 
 const ACP: &str = "org.job-harness/acp-session";
 
-/// The `_meta` the mock upstream received with each `tools/call`, in order.
+/// The caller's `_meta` the mock upstream received with each `tools/call`, in order: what it
+/// got less latch's own `progressToken`, which every call carries (`Null` when nothing else).
 fn forwarded(env: &Env) -> Vec<Value> {
     std::fs::read_to_string(env.upstream_calls())
         .unwrap_or_default()
         .lines()
-        .map(|line| serde_json::from_str(line.trim_start_matches("called ")).unwrap())
+        .map(|line| {
+            let mut meta: Value = serde_json::from_str(line.trim_start_matches("called ")).unwrap();
+            let token = meta.as_object_mut().unwrap().remove("progressToken");
+            assert!(token.is_some_and(|t| t.is_u64()), "{line}");
+            if meta.as_object().unwrap().is_empty() {
+                Value::Null
+            } else {
+                meta
+            }
+        })
         .collect()
 }
 

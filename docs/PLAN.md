@@ -79,6 +79,12 @@ browser, which reaches the many sites that have no API.
   401 refresh, an expired session) happen before the upstream acts.
   `latch mcp call`, discovery and `tasks/get` still open a daemon connection
   per request with a fixed total deadline (`daemon/ipc.rs`).
+- Calls time out on silence, not length. Latch asks the upstream for progress
+  (`_meta.progressToken`); only progress the upstream reports for that call
+  resets the route's `silence_secs` (default 130 s). On a session connection the daemon
+  sends a heartbeat every 2 s while requests run, and the session gives up
+  after 12 s without one. Progress is not yet forwarded to the agent, and
+  cancellation is still to come.
 
 ## Workstreams
 

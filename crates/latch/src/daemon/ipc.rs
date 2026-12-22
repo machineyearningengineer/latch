@@ -138,6 +138,9 @@ pub enum DataRequest {
         lease: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         routes: Option<Vec<String>>,
+        /// The session reads `{"working": n}` heartbeats while its requests run.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        heartbeats: bool,
     },
     ListRoutes,
     ListTools {
@@ -298,6 +301,9 @@ pub enum DataResponse {
         lease: String,
         lease_id: String,
         expires_at_ms: u64,
+        /// The daemon will send heartbeats, as the session asked.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        heartbeats: bool,
     },
 }
 

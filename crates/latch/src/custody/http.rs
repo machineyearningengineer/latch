@@ -25,6 +25,20 @@ pub fn build_safe_client(timeout: Duration) -> Result<reqwest::Client, CustodyEr
         .map_err(|e| CustodyError::Http(e.to_string()))
 }
 
+/// Like [`build_safe_client`] with no deadline on a whole request; the caller bounds silence.
+pub fn build_safe_client_without_deadline() -> Result<reqwest::Client, CustodyError> {
+    reqwest::Client::builder()
+        .redirect(Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .user_agent(format!(
+            "{}/{}",
+            latch_kernel::brand::APP_NAME,
+            env!("CARGO_PKG_VERSION")
+        ))
+        .build()
+        .map_err(|e| CustodyError::Http(e.to_string()))
+}
+
 /// Validates a target URL and resolves its host, rejecting bogon/private/IMDS IPs.
 ///
 /// Set `allow_loopback = true` only for explicitly configured local desktop routes

@@ -247,6 +247,18 @@ pub fn running_daemon_pid(root: &Path) -> Option<String> {
     }
 }
 
+/// Waits up to 10 s for the daemon to release its lock, so whatever runs after a stop never
+/// races the stopping daemon's tasks. True once it has.
+pub async fn wait_daemon_exit(root: &Path) -> bool {
+    for _ in 0..200 {
+        if running_daemon_pid(root).is_none() {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    running_daemon_pid(root).is_none()
+}
+
 /// Device and inode of a bound socket path, so an exiting daemon can tell whether it still owns it.
 fn socket_identity(path: &Path) -> Option<(u64, u64)> {
     std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
@@ -562,12 +574,14 @@ async fn handle_data_conn(
         presenter,
         lease,
         routes,
+        heartbeats,
     }) = request
     {
         let opening = session::Opening {
             presenter,
             lease,
             routes,
+            heartbeats,
         };
         let router = Arc::clone(&ctx.router);
         let activity = session::Activity {

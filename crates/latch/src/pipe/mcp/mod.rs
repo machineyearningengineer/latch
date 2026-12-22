@@ -160,6 +160,37 @@ pub(crate) fn mark_dispatch() -> Result<(), McpError> {
     Ok(())
 }
 
+/// Asks the upstream to report progress on a `tools/call`, so a long call that keeps reporting
+/// never goes silent. The token is the request's own id, unique on its connection.
+pub(crate) fn ask_progress(method: &str, params: Option<Value>, id: u64) -> Option<Value> {
+    let mut params = params?;
+    if method == "tools/call"
+        && let Some(object) = params.as_object_mut()
+    {
+        let meta = object
+            .entry("_meta")
+            .or_insert_with(|| Value::Object(Default::default()));
+        if let Some(meta) = meta.as_object_mut() {
+            meta.insert("progressToken".to_owned(), Value::from(id));
+        }
+    }
+    Some(params)
+}
+
+/// Longest message read from an upstream: a line on stdio, a body over HTTP.
+pub(crate) const MAX_UPSTREAM_MESSAGE: usize = 16 * 1024 * 1024;
+
+/// Whether `msg` reports progress on the request whose token is `id`: the only message, other
+/// than the answer, that shows the request is still being worked on.
+pub(crate) fn reports_progress(msg: &Value, id: u64) -> bool {
+    msg.get("method").and_then(Value::as_str) == Some("notifications/progress")
+        && msg
+            .get("params")
+            .and_then(|p| p.get("progressToken"))
+            .and_then(Value::as_u64)
+            == Some(id)
+}
+
 tokio::task_local! {
     /// Set once the call the router is running has been written to its upstream, so a call
     /// dropped before its reply is audited as an unknown outcome.
