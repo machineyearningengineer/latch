@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use crate::argument_config::{QueryRuleConfig, compile_query_rules, refuse_route};
+use crate::argument_config::{ArgumentRuleConfig, compile_rules, rules_or_refusal};
 use latch_kernel::{
     CanonicalPath, HttpMethod, MethodMatcher, Policy, PolicyLayer, PolicyRule, RouteKey,
     RouteMatcher, RuleMatcher, ToolMatcher, Verdict,
@@ -164,7 +164,7 @@ pub struct HubRouteConfig {
     pub oidc_exchange: Option<OidcUpstreamConfig>,
     /// What query parameters may be (`[[routes.argument_rules]]`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub argument_rules: Vec<QueryRuleConfig>,
+    pub argument_rules: Vec<ArgumentRuleConfig>,
 }
 
 fn default_http_kind() -> String {
@@ -289,12 +289,20 @@ impl HubConfig {
             let key = RouteKey::parse(&route.key).map_err(|e| {
                 HubConfigError::Invalid(format!("invalid route key '{}': {e}", route.key))
             })?;
-            compile_query_rules(&key, &route.argument_rules)
+            compile_rules(&key, &route.argument_rules)
                 .map_err(|e| HubConfigError::Invalid(format!("route '{}': {e}", route.key)))?;
             if !seen_routes.insert(route.key.as_str()) {
                 return Err(HubConfigError::Invalid(format!(
                     "duplicate route key '{}'",
                     route.key
+                )));
+            }
+            // A Hub authorizes an MCP server's calls as HTTP requests, so such
+            // a rule would never apply.
+            if let Some(rule) = route.argument_rules.iter().find(|r| r.tool.is_some()) {
+                return Err(HubConfigError::Invalid(format!(
+                    "route '{}': argument rule '{}' names a tool; a Hub checks query parameters only",
+                    route.key, rule.name
                 )));
             }
             if let Some(oidc) = route.oidc_exchange.as_ref() {
@@ -369,10 +377,7 @@ impl HubConfig {
             let Ok(rk) = RouteKey::parse(&route.key) else {
                 continue;
             };
-            argument_rules.extend(
-                compile_query_rules(&rk, &route.argument_rules)
-                    .unwrap_or_else(|_| BTreeSet::from([refuse_route(&rk)])),
-            );
+            argument_rules.extend(rules_or_refusal(&rk, &route.argument_rules));
             for raw_tool in &route.blocked_tools {
                 // A tool name may contain `__`, so an entry can read both as a
                 // wire name and as a bare tool. Block both readings.

@@ -14,7 +14,7 @@ use latch_kernel::{
 use tokio::sync::watch;
 
 use crate::budget::BudgetManager;
-use crate::config::StatePaths;
+use crate::config::{StatePaths, UserConfig};
 use crate::custody::crypto::MasterKey;
 use crate::custody::oauth::now_unix_ms;
 use crate::custody::refresh::RefreshCoordinator;
@@ -161,7 +161,19 @@ impl HttpProxyState {
             .verify(&pk, &pk, now_ms, |_, _| false)
             .map_err(|e| format!("lease verify failed: {e}"))?;
 
-        let policy_hash = req.policy.content_hash();
+        // A Hub's routes have the Hub's rules; this laptop's config is for its own.
+        let to_hub = req.ephemeral_hub_session.is_some()
+            || req.hub_alias.as_deref().is_some_and(|hub| hub != "local");
+        let policy = if to_hub {
+            req.policy
+        } else {
+            let cfg = UserConfig::load(&self.paths.config_file).map_err(|e| e.to_string())?;
+            match cfg.argument_rule_policy(verified.routes()) {
+                Some(rules) => req.policy.intersect(&rules),
+                None => req.policy,
+            }
+        };
+        let policy_hash = policy.content_hash();
         let store = Store::open(&self.paths.db_file).map_err(|e| e.to_string())?;
         store
             .put_policy(policy_hash, &policy_hash)
@@ -185,9 +197,7 @@ impl HttpProxyState {
         let token = format!("lt_{}", URL_SAFE_NO_PAD.encode(rand_bytes));
 
         let (revoke_tx, revoke_rx) = watch::channel(false);
-        let hub_run = if req.ephemeral_hub_session.is_some()
-            || req.hub_alias.as_deref().is_some_and(|s| s != "local")
-        {
+        let hub_run = if to_hub {
             Some(Arc::new(crate::pipe::tunnel::HubRun::new(
                 lease_id,
                 expires_u64,
@@ -202,7 +212,7 @@ impl HttpProxyState {
             hub_alias: req.hub_alias.unwrap_or_else(|| "local".to_owned()),
             ephemeral_hub_session: req.ephemeral_hub_session,
             verified,
-            policy: req.policy,
+            policy,
             repo_scope_id: req.repo_scope_id,
             repo_budget_micros: req.repo_budget_micros,
             gate_wait_timeout: req.gate_wait_timeout.unwrap_or(GATE_WAIT_TIMEOUT),
