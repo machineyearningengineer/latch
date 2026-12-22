@@ -71,10 +71,14 @@ browser, which reaches the many sites that have no API.
   are `events/list` and `events/poll`; Job Harness needs a live event stream,
   which L3 still has to add.
 - The README comparison with Cloudflare `federated_credentials` is in #36.
-- Daemon IPC opens one connection per request with a fixed total deadline
-  (`daemon/ipc.rs:16-18, 263-283`); the HTTP MCP pipe keeps sessions under a
-  default client key. Its remaining retries (a 401 refresh, an expired
-  session) happen before the upstream acts. L3 covers both.
+- Each agent session has its own upstream connections: a keep-alive stdio
+  process of its own, and an HTTP `Mcp-Session-Id` pinned under its lease,
+  started once even when its first calls overlap. The daemon lets go of both
+  once the session's last connection closes. Listing and callers outside a
+  session still share the default ones. The HTTP pipe's remaining retries (a
+  401 refresh, an expired session) happen before the upstream acts.
+  `latch mcp call`, discovery and `tasks/get` still open a daemon connection
+  per request with a fixed total deadline (`daemon/ipc.rs`).
 
 ## Workstreams
 
