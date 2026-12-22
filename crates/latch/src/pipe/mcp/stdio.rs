@@ -354,12 +354,16 @@ impl StdioMcpPool {
         cfg: &RouteConfig,
         tool_name: &str,
         arguments: Value,
+        meta: Option<&Value>,
     ) -> Result<McpCallResult, McpError> {
         let ring = self.ring_for(route_key).await;
-        let params = json!({
+        let mut params = json!({
             "name": tool_name,
             "arguments": arguments,
         });
+        if let Some(meta) = meta {
+            params["_meta"] = meta.clone();
+        }
 
         let raw = if cfg.is_keep_alive() {
             let slot = self.slot_for(route_key, cfg).await;

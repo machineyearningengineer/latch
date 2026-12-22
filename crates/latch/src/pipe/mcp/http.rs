@@ -101,7 +101,12 @@ impl HttpMcpClient {
         cfg: &RouteConfig,
         tool_name: &str,
         arguments: Value,
+        meta: Option<&Value>,
     ) -> Result<McpCallResult, McpError> {
+        let mut params = json!({ "name": tool_name, "arguments": arguments });
+        if let Some(meta) = meta {
+            params["_meta"] = meta.clone();
+        }
         let raw = self
             .rpc_with_session(
                 db_path,
@@ -110,7 +115,7 @@ impl HttpMcpClient {
                 route_key,
                 cfg,
                 "tools/call",
-                Some(json!({ "name": tool_name, "arguments": arguments })),
+                Some(params),
             )
             .await?;
 

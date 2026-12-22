@@ -1,6 +1,7 @@
 //! Unified multi-version MCP router enforcing `AuthorizedHop`, `hide` filtering, and compact mode.
 
 mod call;
+pub(crate) mod caller_meta;
 #[cfg(test)]
 mod catalog_tests;
 pub mod eval;
@@ -432,6 +433,7 @@ impl McpRouter {
         hop: AuthorizedHop<'frame>,
         route_cfg: &RouteConfig,
         arguments: Value,
+        meta: Option<&Value>,
     ) -> Result<McpCallResult, McpError> {
         let RequestTarget::McpTool { route, tool, .. } = &hop.frame().target else {
             return Err(McpError::Protocol("expected MCP tool target".to_owned()));
@@ -441,7 +443,7 @@ impl McpRouter {
         match route_cfg.kind.as_str() {
             "stdio" => {
                 self.stdio_pool
-                    .call_tool(route.as_str(), route_cfg, tool.as_str(), arguments)
+                    .call_tool(route.as_str(), route_cfg, tool.as_str(), arguments, meta)
                     .await
             }
             "http" | "oauth2" => {
@@ -455,6 +457,7 @@ impl McpRouter {
                         route_cfg,
                         tool.as_str(),
                         arguments,
+                        meta,
                     )
                     .await
                 {

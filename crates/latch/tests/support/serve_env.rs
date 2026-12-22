@@ -87,7 +87,7 @@ for line in sys.stdin:
     elif method == "tools/list":
         res = {"tools": [{"name": "write_thing", "inputSchema": {"type": "object", "properties":{"x":{"type":"integer"},"operation":{"type":"string"}}}}]}
     elif method == "tools/call":
-        open(sys.argv[1], "a").write("called\n")
+        open(sys.argv[1], "a").write("called " + json.dumps(msg["params"].get("_meta")) + "\n")
         res = {"content": [{"type": "text", "text": "wrote:" + json.dumps(msg["params"].get("arguments"))}], "isError": False}
     else:
         continue
