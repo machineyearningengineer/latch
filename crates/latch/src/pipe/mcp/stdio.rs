@@ -190,8 +190,10 @@ impl StdioProcess {
             || McpError::OutcomeUnknown(format!("stdio MCP call '{method}' stopped being written"));
         // Kept across replies passed over: they are not being heard from.
         let mut heard = tokio::time::Instant::now();
+        // Progress on this request, under a name no other request shares.
+        let source = super::progress::source();
         loop {
-            let read = self.read_response(id, method, &mut heard, &started);
+            let read = self.read_response(id, method, &mut heard, &started, source);
             tokio::pin!(read);
             loop {
                 tokio::select! {
@@ -240,6 +242,7 @@ impl StdioProcess {
         method: &str,
         heard: &mut tokio::time::Instant,
         started: &io::Started,
+        source: u64,
     ) -> Result<Value, McpError> {
         let silence = self.silence;
         let silent = || {
@@ -282,6 +285,9 @@ impl StdioProcess {
             if super::reports_progress(&msg, id) {
                 // Progress on a request not yet sent reports nothing this call asked.
                 if started.get() {
+                    if method == "tools/call" {
+                        super::progress::upstream(&msg, source);
+                    }
                     *heard = tokio::time::Instant::now();
                 }
                 continue;

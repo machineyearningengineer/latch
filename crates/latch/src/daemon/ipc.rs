@@ -144,6 +144,9 @@ pub enum DataRequest {
         /// The session may send `{"cancel": id}` to stop a request it gave up on.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         cancels: bool,
+        /// The session reads `{"progress": id, "params": ...}` for requests that ask for it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        progress: bool,
     },
     ListRoutes,
     ListTools {
@@ -310,6 +313,9 @@ pub enum DataResponse {
         /// The daemon reads cancels, as the session asked.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         cancels: bool,
+        /// The daemon sends progress, as the session asked.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        progress: bool,
     },
 }
 

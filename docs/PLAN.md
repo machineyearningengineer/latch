@@ -83,7 +83,10 @@ browser, which reaches the many sites that have no API.
   (`_meta.progressToken`); only progress the upstream reports for that call
   resets the route's `silence_secs` (default 130 s). On a session connection the daemon
   sends a heartbeat every 2 s while requests run, and the session gives up
-  after 12 s without one. Progress is not yet forwarded to the agent.
+  after 12 s without one. An agent that asks for progress
+  (`_meta.progressToken`) hears the upstream's under its own token, and,
+  while its call waits for approval, that it waits and for which gate, every
+  10 s.
 - An agent's `notifications/cancelled` stops the call it names, with or
   without the daemon: a call waiting at its gate withdraws the gate and never
   runs; one already sent is cancelled upstream (`notifications/cancelled` by
@@ -255,10 +258,22 @@ Implements SEAM.md C3.
   intersection in `hop.rs`) or the safety rules in SEAM C3. Raising a level
   needs a person's approval, never an agent's request.
 
+  As built, the decision itself: `latch_kernel::browser::decide` (pure,
+  no I/O) passes all of S2's `policy-matrix.json` vectors. A class grant
+  counts only at `default`; at `strict` only a granted site opens anything.
+  Grants, relaxations and signed approvals are latch's, and D1 wires them
+  to the provider channel.
+
 ### L5. One approval inbox (lane N)
 
-Implements SEAM.md C4. Today a Hub passkey approval needs a fresh private link
-per request, and Touch ID enrollment needs the Xcode Command Line Tools.
+Implements SEAM.md C4. Built: a device pairs to the Hub's inbox page with
+SEAM's SPAKE2+ code, signs every request with its own key, lists waiting
+permission requests, and approves with one passkey ceremony bound to the
+gate's digest ([HUB.md](HUB.md#approval-inbox)). Still to come: web push;
+browser gates and standing grants on lane E2's browser records (E2 owns the
+grants, N lists and revokes them); human steps, missing-login and
+agent-passkey items. Touch ID enrollment still needs the
+Xcode Command Line Tools.
 Target: a paired phone gets a notification and approves with a passkey in one
 tap, no app install; permission requests and human steps in one list;
 standing grants visible and revocable there. A missing login follows one

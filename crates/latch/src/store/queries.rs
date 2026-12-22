@@ -672,7 +672,10 @@ pub fn audit_query_plans(conn: &Connection) -> Result<Vec<(String, Vec<String>)>
     let mut reports = Vec::with_capacity(REGISTERED_QUERIES.len());
     let mut failures = Vec::new();
 
-    for entry in REGISTERED_QUERIES {
+    for entry in REGISTERED_QUERIES
+        .iter()
+        .chain(super::queries_inbox::INBOX_QUERIES)
+    {
         let upper = entry.sql.to_ascii_uppercase();
         if upper.contains(" OFFSET ") {
             failures.push(format!(

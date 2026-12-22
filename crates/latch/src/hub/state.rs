@@ -57,6 +57,10 @@ pub enum HubCtlRequest {
         approve: bool,
     },
     SyncVault,
+    /// Approval inbox: pairing and paired devices.
+    Inbox {
+        request: crate::hub::inbox::InboxCtl,
+    },
     Shutdown,
 }
 
@@ -149,6 +153,7 @@ pub struct HubState {
     pub budgets: BudgetManager,
     pub gates: GateBroker,
     pub(super) ceremonies: super::passkey::Sessions,
+    pub(super) inbox: super::inbox::Runtime,
     pub refresh: RefreshCoordinator,
     pub presets: PresetRegistry,
     pub client: crate::upstream::AuthorizedHttpClient,
@@ -226,6 +231,7 @@ impl HubState {
             budgets,
             gates,
             ceremonies: Default::default(),
+            inbox: Default::default(),
             refresh,
             presets,
             client,
