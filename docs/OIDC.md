@@ -23,10 +23,13 @@ every `latch oidc` command and put the route in `hub.toml`.
 4. latch exchanges the token at the provider's STS. The result is cached
    for that lease alone and never outlives it.
 5. AWS: latch signs the request with SigV4. Google Cloud: latch adds an
-   `Authorization: Bearer` header. The caller's `Authorization` header and
-   the credential headers latch knows (`x-amz-*` on AWS, API-key and
-   proxy-authorization headers) are dropped first. On Google routes the
-   query string is sent as written, so keep credentials out of it.
+   `Authorization: Bearer` header. Before that, latch drops the caller's
+   `Authorization`, `Proxy-Authorization`, `Cookie` and API-key headers
+   (`x-api-key`, `x-goog-api-key`). On AWS it also drops the signing
+   headers it sets itself (`x-amz-date`, `x-amz-content-sha256`,
+   `x-amz-security-token`); other `x-amz-*` headers, such as
+   `x-amz-meta-*`, pass through and are signed. On Google routes the query
+   string is sent as written, so keep credentials out of it.
 
 `latch revoke` stops forwarding at once and refuses new exchanges.
 latch never prints or exports a token: no command or endpoint returns one.
@@ -234,11 +237,13 @@ see [Backups](#backups).
 
 `latch revoke <route>` stops the local leases that reach the route at once,
 and the daemon drops the credentials it cached for them. With no daemon
-running, it stops every local lease. On a Hub, `latch hub revoke <member>`
-does the same for that member's leases and the Hub's cache. Revoking on a
-laptop a run that goes through a Hub stops its requests at the laptop; the
-Hub drops what it cached for the lease when the lease ends or when you
-revoke the member on the Hub. AWS has its own emergency stop, which ends
+running, it stops every local lease. On a Hub, `latch hub revoke <lease-id>`
+stops that lease and drops what the Hub cached for it. `latch hub revoke
+<member>` goes further: it stops all of the member's leases and also revokes
+the member and the bots it owns, so none of them can start a new run.
+Revoking on a laptop a run that goes through a Hub stops its requests at the
+laptop; the Hub drops what it cached for the lease when the lease ends or
+when you revoke the lease or its member on the Hub. AWS has its own emergency stop, which ends
 **every** older session of a role, latch's or not:
 
 ```sh

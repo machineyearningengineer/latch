@@ -116,11 +116,15 @@ machine.
    can cover several routes, `lease.rs:31`). Two agents never share
    credentials. Expire the cache with the lease.
 6. Destination limits: each OIDC route lists the services, regions and hosts
-   it may reach. Latch strips any credentials the caller sent before signing,
-   as Cloudflare does.
-7. Request shape: lane A's first PR adds one authorized-request type in the
-   kernel (method, raw path, ordered query, host, allowed headers) that both
-   authorization and signing use, and E2 builds L9 on it. AWS routes keep
+   it may reach. Before signing, latch drops the credential headers it knows
+   (`Authorization`, `Proxy-Authorization`, `Cookie`, API-key headers, and
+   on AWS the SigV4 headers it sets), and refuses presigned `X-Amz-*` query
+   parameters on AWS. Other caller headers, including `x-amz-meta-*`, pass
+   through and are signed.
+7. Request shape: the plan was one authorized-request type in the kernel
+   (method, raw path, ordered query, host, allowed headers) shared by
+   authorization and signing, with E2 building L9 on it; what was built
+   differs, as the end of this item says. AWS routes keep
    the raw path: `canonical.rs:146-153` rejects `//` and strips a trailing
    slash, which can change which S3 object a path names. Policy matches
    path segments without collapsing them, and a path the kernel cannot
@@ -132,7 +136,8 @@ machine.
    would change is refused.
 8. Where routes live: OIDC routes work on a laptop-only latch as well as on
    a Hub. Existing GCP OIDC configuration (`subject_token_env`) keeps
-   working as is; there is no automatic migration. A route with OIDC never also uses a stored secret: if both are
+   working, now under the same destination limits (an
+   `https://<service>.googleapis.com` url); there is no automatic migration. A route with OIDC never also uses a stored secret: if both are
    configured, its requests are refused until one is removed, so a
    migration cannot leave a long-lived key in use. A grant name used in `sub` is never reused
    after deletion; a tombstone keeps it reserved.
