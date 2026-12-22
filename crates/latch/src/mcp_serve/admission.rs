@@ -309,33 +309,40 @@ mod tests {
         assert!(admission.admit(&json!(3)).is_ok());
     }
 
-    /// A note queued while its request was live, and still queued once it ended, is never
-    /// written; replies around it are.
+    /// A note still queued once its request ended, or once the gate wait it reports on ended,
+    /// is never written; a live note queued after them, and replies, are.
     #[tokio::test]
-    async fn a_note_whose_request_ended_is_never_written() {
-        use crate::pipe::mcp::progress::Reporter;
+    async fn a_note_whose_request_or_wait_ended_is_never_written() {
+        use crate::pipe::mcp::progress::{Reporter, Topic, scope};
+        use tokio::io::AsyncBufReadExt as _;
+        let queued = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reporter = || {
+            let into = Arc::clone(&queued);
+            Reporter::new(move |report, alive| into.lock().unwrap().push((report, alive)))
+        };
+        let (ended, live) = (reporter(), reporter());
+        let ending = ended.ending();
+        ended.relay(&json!({"progress": 1, "message": "request ended"}));
+        drop(ending);
+        let gate = Topic::new();
+        scope(Some(Arc::clone(&live)), async { gate.status("wait ended") }).await;
+        drop(gate);
+        live.relay(&json!({"progress": 9, "message": "live"}));
         let (out_tx, out_rx) = mpsc::channel(4);
         let (notes_tx, notes_rx) = mpsc::channel(4);
-        let queued = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let into = Arc::clone(&queued);
-        let reporter =
-            Reporter::new(move |report, alive| into.lock().unwrap().push((report, alive)));
-        let ending = reporter.ending();
-        reporter.relay(&json!({"progress": 1}));
-        let note = queued.lock().unwrap().pop().unwrap();
-        let (pipe, mut far) = tokio::io::duplex(4096);
+        let notes = std::mem::take(&mut *queued.lock().unwrap());
+        for note in notes {
+            notes_tx.send(note).await.unwrap();
+        }
+        let (pipe, far) = tokio::io::duplex(4096);
         let writer = spawn_writer_to(pipe, out_rx, notes_rx);
+        let mut lines = tokio::io::BufReader::new(far).lines();
+        let first = lines.next_line().await.unwrap().unwrap();
+        assert!(first.contains("\"live\""), "{first}");
         out_tx.send((json!({"reply": 1}), None)).await.unwrap();
-        notes_tx.send(note).await.unwrap();
-        drop(ending);
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        out_tx.send((json!({"reply": 2}), None)).await.unwrap();
         drop((out_tx, notes_tx));
         writer.await.unwrap();
-        let mut got = String::new();
-        tokio::io::AsyncReadExt::read_to_string(&mut far, &mut got)
-            .await
-            .unwrap();
-        assert_eq!(got, "{\"reply\":1}\n{\"reply\":2}\n");
+        assert_eq!(lines.next_line().await.unwrap().unwrap(), "{\"reply\":1}");
+        assert!(lines.next_line().await.unwrap().is_none());
     }
 }

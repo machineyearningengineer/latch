@@ -23,9 +23,10 @@ const MAX_MESSAGE: usize = 512;
 /// report repeats it.
 const MAX_TOKEN_BYTES: usize = 256;
 
-/// Upstream requests whose last progress a request remembers. One older than these that
+/// Upstream requests whose last progress a request remembers: every call a script may make,
+/// each written twice at most (once again to a fresh process). One older than these that
 /// reports again counts as new.
-const MAX_SOURCES: usize = 16;
+const MAX_SOURCES: usize = 2 * super::eval::MAX_SUB_CALLS;
 
 /// The progress token a request asked for, if it is one latch reports to.
 pub fn token(params: &Value) -> Option<Value> {
@@ -387,21 +388,50 @@ mod tests {
         let (reporter, sent) = collect();
         let gate = Topic::new();
         scope(Some(Arc::clone(&reporter)), async {
-            reporter.upstream(&json!({"progress": 0}), 1);
+            reporter.upstream(&json!({"progress": 0, "total": 100}), 1);
             gate.status("waiting");
-            reporter.upstream(&json!({"progress": 1}), 1);
-            reporter.upstream(&json!({"progress": 0}), 2);
-            reporter.upstream(&json!({"progress": 2}), 1);
-            reporter.upstream(&json!({"progress": 1}), 2);
+            reporter.upstream(&json!({"progress": 10, "total": 100}), 1);
+            reporter.upstream(&json!({"progress": 5}), 2);
+            reporter.upstream(&json!({"progress": 10, "total": 100}), 1);
+            reporter.upstream(&json!({"progress": 35, "total": 100}), 1);
+            reporter.upstream(&json!({"progress": 7}), 2);
+            // Many short calls between two reports of a long one do not reset it.
+            for source in 3..40 {
+                reporter.upstream(&json!({"progress": 0}), source);
+            }
+            reporter.upstream(&json!({"progress": 50, "total": 100}), 1);
         })
         .await;
-        let progress: Vec<f64> = sent
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|v| v["progress"].as_f64().unwrap())
-            .collect();
-        assert_eq!(progress, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        let sent = sent.lock().unwrap();
+        let at = |i: usize| (sent[i]["progress"].as_f64(), sent[i]["total"].as_f64());
+        assert_eq!(at(0), (Some(1.0), Some(101.0)));
+        assert_eq!(at(1), (Some(2.0), None));
+        assert_eq!(at(2), (Some(12.0), Some(102.0)));
+        assert_eq!(at(3), (Some(13.0), None));
+        assert_eq!(at(4), (Some(38.0), Some(103.0)));
+        assert_eq!(at(5), (Some(40.0), None));
+        assert_eq!(sent.len(), 6 + 37 + 1);
+        assert_eq!(at(43), (Some(92.0), Some(142.0)));
+    }
+
+    /// A step too small to show at a large size survives the JSON it crosses to an agent, as
+    /// through the daemon.
+    #[tokio::test]
+    async fn large_progress_survives_its_json() {
+        let (reporter, sent) = collect();
+        let gate = Topic::new();
+        scope(Some(Arc::clone(&reporter)), async {
+            reporter.upstream(&json!({"progress": 0}), 1);
+            reporter.upstream(&json!({"progress": 1e18}), 1);
+            gate.status("waiting");
+        })
+        .await;
+        let (relayed, got) = collect();
+        for report in sent.lock().unwrap().iter() {
+            let wire: Value = serde_json::from_str(&report.to_string()).unwrap();
+            relayed.relay(&wire);
+        }
+        assert_eq!(got.lock().unwrap().len(), 3);
     }
 
     /// Past the size where adding one changes nothing, each report is still larger.

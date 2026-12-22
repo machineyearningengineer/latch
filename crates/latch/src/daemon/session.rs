@@ -313,7 +313,13 @@ pub(super) async fn serve<F, Fut>(
                 }
             })
         });
-        let answering = tokio::spawn(progress::scope(reporter, answer(call.request, grant)));
+        // Answered or cancelled, the request reports nothing more, queued reports included.
+        let ending = reporter.as_ref().map(Reporter::ending);
+        let answer = answer(call.request, grant);
+        let answering = tokio::spawn(progress::scope(reporter, async move {
+            let _ending = ending;
+            answer.await
+        }));
         lock_work(&work).insert(call.id, answering.abort_handle());
         let work = Arc::clone(&work);
         tokio::spawn(async move {
