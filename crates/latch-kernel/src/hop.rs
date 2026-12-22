@@ -6,7 +6,10 @@
 use thiserror::Error;
 
 use crate::lease::{LeaseId, VerifiedLease};
-use crate::policy::{DecisionReason, EvalContext, Policy, RequestTarget, Verdict, min_budget_opt};
+use crate::policy::{
+    DecisionReason, EvalContext, Policy, RequestTarget, Verdict, min_budget_opt,
+    narrow_by_arguments,
+};
 use crate::request::AllowedHeaders;
 
 /// No headers: what [`RequestFrame::new`] binds for an HTTP target.
@@ -120,7 +123,7 @@ pub struct ApprovalProof {
 }
 
 /// Why a hop was refused before any secret injection or network I/O occurred.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum AuthorizeError {
     #[error("route is not permitted by lease scope")]
     RouteNotInLease,
@@ -134,6 +137,8 @@ pub enum AuthorizeError {
     InvalidApprovalProof,
     #[error("request denied by policy ({0:?})")]
     Denied(DecisionReason),
+    #[error("argument '{argument}' is refused by rule '{rule}'")]
+    ArgumentRefused { rule: String, argument: String },
     #[error("tool is hidden and denied by policy")]
     Hidden,
 }
@@ -222,7 +227,17 @@ pub fn authorize_hop<'frame>(
     let effective_budget_micros =
         min_budget_opt(lease.budget_micros(), effective_policy.max_budget_micros());
 
-    match evaluation.verdict {
+    // Before a gate opens or a proof is read: an approval never carries a call
+    // that a rule refuses. A call already denied or hidden is not read, so its
+    // error never names a rule.
+    let broken = if evaluation.verdict < Verdict::Deny {
+        effective_policy.argument_violation(frame)
+    } else {
+        None
+    };
+    let verdict = narrow_by_arguments(evaluation.verdict, broken.is_none());
+
+    match verdict {
         Verdict::Allow => Ok(AuthorizedHop {
             frame,
             root_lease_id: lease.root_lease_id(),
@@ -252,7 +267,12 @@ pub fn authorize_hop<'frame>(
             Some(_) => Err(AuthorizeError::InvalidApprovalProof),
         },
         Verdict::Deny => {
-            if evaluation.reason == DecisionReason::UnsatisfiedNeed {
+            if let Some(broken) = broken {
+                Err(AuthorizeError::ArgumentRefused {
+                    rule: broken.rule,
+                    argument: broken.argument,
+                })
+            } else if evaluation.reason == DecisionReason::UnsatisfiedNeed {
                 Err(AuthorizeError::UnsatisfiedNeed)
             } else {
                 Err(AuthorizeError::Denied(evaluation.reason))

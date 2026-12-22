@@ -447,6 +447,7 @@ impl HubConfig {
             needs: BTreeSet::new(),
             max_budget_micros: eff_budget,
             allow_unpriced: false,
+            argument_rules: BTreeSet::new(),
         })
     }
 }

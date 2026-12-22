@@ -5,6 +5,7 @@
 
 #![deny(clippy::indexing_slicing)]
 
+pub mod argument;
 pub mod brand;
 pub mod browser;
 pub mod canonical;
@@ -15,6 +16,10 @@ pub mod money;
 pub mod policy;
 pub mod request;
 
+pub use argument::{
+    ArgumentCheck, ArgumentPattern, ArgumentPatternError, ArgumentRule, ArgumentValue,
+    ArgumentViolation,
+};
 pub use canonical::{CanonicalError, CanonicalPath, HttpMethod, RouteKey, ToolId, ToolName};
 pub use hop::{ApprovalProof, AuthorizeError, AuthorizedHop, RequestFrame, authorize_hop};
 pub use lease::{
@@ -29,7 +34,7 @@ pub use money::{
 pub use policy::{
     DecisionReason, EvalContext, Evaluation, MethodMatcher, Policy, PolicyLayer, PolicyRule,
     RequestTarget, RouteMatcher, RuleMatcher, ToolAnnotations, ToolMatcher, Verdict,
-    min_budget_opt,
+    min_budget_opt, narrow_by_arguments,
 };
 pub use request::{
     AllowedHeaders, QueryParam, RawPath, RawQuery, RequestError, UpstreamHost, UpstreamRequest,

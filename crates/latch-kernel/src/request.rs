@@ -691,7 +691,7 @@ const fn hex_value(b: u8) -> Option<u8> {
 }
 
 /// Percent-decodes a segment already validated by [`RawPath::parse`].
-fn decode(segment: &str) -> Vec<u8> {
+pub(crate) fn decode(segment: &str) -> Vec<u8> {
     let bytes = segment.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0usize;

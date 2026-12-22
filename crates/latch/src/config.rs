@@ -366,6 +366,7 @@ impl RouteConfig {
             needs,
             max_budget_micros: None,
             allow_unpriced: true,
+            argument_rules: BTreeSet::new(),
         })
     }
 }
