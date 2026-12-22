@@ -7,4 +7,10 @@ exclude_re = [
     'replace < with <= in min_budget_opt',
     # At length two the trimmed fraction is identical to its first two bytes.
     'replace < with <= in format_money_micros',
+    # The same disjoint nibbles.
+    'replace \| with \^ in escape_at',
+    # The longest valid host is 259 bytes (a 253-byte name and `:65535`) and an
+    # empty one has an empty label, so later checks refuse all that this one does.
+    'request\.rs:\d+:27: replace \|\| with && in UpstreamHost::parse',
+    'replace > with (==|>=) in UpstreamHost::parse',
 ]

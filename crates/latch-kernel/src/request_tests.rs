@@ -381,3 +381,77 @@ fn request_joins_base_path_without_rewriting() {
         );
     }
 }
+
+/// Every limit, written as a number: the limit itself passes, one more fails.
+#[test]
+fn limits_are_exact() {
+    let path_of = |len: usize| format!("/{}", "a".repeat(len - 1));
+    assert!(RawPath::parse(&path_of(MAX_PATH_BYTES)).is_ok());
+    assert!(matches!(
+        RawPath::parse(&path_of(MAX_PATH_BYTES + 1)),
+        Err(RequestError::PathTooLong { .. })
+    ));
+
+    assert!(RawQuery::parse(&"a".repeat(8192)).is_ok());
+    assert!(matches!(
+        RawQuery::parse(&"a".repeat(8193)),
+        Err(RequestError::QueryTooLong { .. })
+    ));
+    assert!(RawQuery::parse(&vec!["a=1"; 256].join("&")).is_ok());
+    assert!(matches!(
+        RawQuery::parse(&vec!["a=1"; 257].join("&")),
+        Err(RequestError::TooManyQueryParams { .. })
+    ));
+
+    let headers = |count: usize, name: &'static str, value: &[u8]| {
+        AllowedHeaders::from_caller((0..count).map(|_| (name, value)))
+    };
+    assert_eq!(headers(128, "x", b"v").unwrap().len(), 128);
+    assert_eq!(headers(129, "x", b"v"), Err(RequestError::TooManyHeaders));
+    // Names and values count together.
+    assert!(headers(1, "x", &[b'v'; 65535]).is_ok());
+    assert_eq!(
+        headers(1, "x", &[b'v'; 65536]),
+        Err(RequestError::TooManyHeaders)
+    );
+    // Headers that will be stripped are limited too, to one over twice 128.
+    assert!(headers(257, "cookie", b"v").unwrap().is_empty());
+    assert_eq!(
+        headers(258, "cookie", b"v"),
+        Err(RequestError::TooManyHeaders)
+    );
+
+    assert_eq!(UpstreamHost::parse("h:65535").unwrap().port(), Some(65535));
+}
+
+#[test]
+fn raw_path_checks_the_byte_after_an_escape() {
+    // 0x20 is the first byte that is not a control.
+    assert_eq!(path("/aa%20b").as_str(), "/aa%20b");
+    assert_eq!(RawPath::parse("/aa%1f"), Err(RequestError::PathEscape));
+    assert_eq!(
+        RawPath::parse("/aa%20\"bbbb"),
+        Err(RequestError::PathCharacter)
+    );
+}
+
+#[test]
+fn accessors_report_what_was_parsed() {
+    assert!(AllowedHeaders::empty().is_empty());
+    let one = AllowedHeaders::from_caller([("accept", &b"*/*"[..])]).unwrap();
+    assert!(!one.is_empty());
+    let request = |query| {
+        UpstreamRequest::new(
+            HttpMethod::Get,
+            UpstreamHost::parse("h").unwrap(),
+            "",
+            path("/x"),
+            query,
+            AllowedHeaders::empty(),
+        )
+        .unwrap()
+    };
+    let query = RawQuery::parse("a=1").unwrap();
+    assert_eq!(request(Some(query.clone())).query(), Some(&query));
+    assert_eq!(request(None).query(), None);
+}
