@@ -31,7 +31,8 @@ fn setup_in(env: Env, daemon: bool) -> Env {
         env.tmp.display()
     );
     std::fs::write(env.state.join(brand::CONFIG_FILE), config).unwrap();
-    assert!(env.run(&["up"]).status.success());
+    let up = env.run(&["up"]);
+    assert!(up.status.success(), "{up:?}");
     if !daemon {
         assert!(env.run(&["up", "--stop"]).status.success());
     }

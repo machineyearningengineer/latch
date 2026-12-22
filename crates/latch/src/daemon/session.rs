@@ -280,6 +280,8 @@ pub(super) async fn serve<F, Fut>(
     let stream_slots = Arc::new(Semaphore::new(MAX_STREAMS));
     // Stopped, and so cancelled upstream, once the session hangs up.
     let mut streams = tokio::task::JoinSet::new();
+    // Holds the session for one that said it is coming back.
+    let mut keeping: Option<tokio::task::AbortHandle> = None;
     let mut line = String::new();
     loop {
         line.clear();
@@ -305,11 +307,18 @@ pub(super) async fn serve<F, Fut>(
                 continue;
             }
             Ok(Incoming::Returning(SessionReturning { returning })) => {
-                let kept = returning.then(|| Arc::clone(&attached));
-                tokio::spawn(async move {
-                    tokio::time::sleep(RETURN_WAIT).await;
-                    drop(kept);
-                });
+                // The last line counts, so a connection never has more than one of these.
+                if let Some(earlier) = keeping.take() {
+                    earlier.abort();
+                }
+                if returning {
+                    let kept = Arc::clone(&attached);
+                    let wait = tokio::spawn(async move {
+                        tokio::time::sleep(RETURN_WAIT).await;
+                        drop(kept);
+                    });
+                    keeping = Some(wait.abort_handle());
+                }
                 continue;
             }
             Err(_) => break,
