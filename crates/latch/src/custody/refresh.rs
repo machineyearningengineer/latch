@@ -85,6 +85,32 @@ impl RefreshCoordinator {
             row.generation
         };
 
+        // A refresh runs to the end on its own: a caller dropped after the provider rotated the
+        // refresh token, as when an agent cancels its call, must not lose the new one before it
+        // is stored. The caller, dropped, never uses the result.
+        let refresh = self.clone().refresh_locked(
+            db_path.to_owned(),
+            master_key.clone(),
+            account_id,
+            route_key.to_owned(),
+            (allow_loopback, force, observed_gen),
+        );
+        tokio::spawn(refresh)
+            .await
+            .map_err(|e| CustodyError::OAuth(format!("token refresh stopped: {e}")))?
+    }
+
+    /// The refresh itself, under both locks, from re-reading the stored token to storing the
+    /// new one.
+    async fn refresh_locked(
+        self,
+        db_path: PathBuf,
+        master_key: MasterKey,
+        account_id: [u8; 16],
+        route_key: String,
+        (allow_loopback, force, observed_gen): (bool, bool, i64),
+    ) -> Result<SecretBytes, CustodyError> {
+        let (db_path, master_key, route_key) = (db_path.as_path(), &master_key, route_key.as_str());
         // 1. In-process single-flight mutex per account_id.
         let mutex = self.account_mutex(account_id);
         let _in_proc_guard = mutex.lock().await;
@@ -276,8 +302,18 @@ mod tests {
     use super::*;
     use crate::store::UpsertAccount;
 
-    #[tokio::test]
-    async fn eight_parallel_expired_calls_trigger_exactly_one_refresh() {
+    /// A provider that answers each refresh after `delay` with `fresh-token-<n>` and
+    /// `rt-<n>`, and an account whose stored token has expired.
+    async fn expired_account(
+        delay: Duration,
+    ) -> (
+        PathBuf,
+        PathBuf,
+        MasterKey,
+        [u8; 16],
+        Arc<AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
         let dir = std::env::temp_dir().join(format!("latch-refresh-test-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("state.db");
@@ -296,7 +332,7 @@ mod tests {
                 let count = hits_srv.fetch_add(1, Ordering::SeqCst) + 1;
                 let mut buf = [0u8; 2048];
                 let _ = sock.read(&mut buf).await;
-                tokio::time::sleep(Duration::from_millis(40)).await;
+                tokio::time::sleep(delay).await;
                 let body = format!(
                     r#"{{"access_token":"fresh-token-{count}","refresh_token":"rt-{count}","expires_in":3600}}"#
                 );
@@ -344,13 +380,21 @@ mod tests {
             .unwrap();
         drop(store);
 
+        (dir, lock_dir, key, acct.id, hits, server)
+    }
+
+    #[tokio::test]
+    async fn eight_parallel_expired_calls_trigger_exactly_one_refresh() {
+        let (dir, lock_dir, key, account, hits, server) =
+            expired_account(Duration::from_millis(40)).await;
+        let db_path = dir.join("state.db");
         let coord = RefreshCoordinator::new(lock_dir).unwrap();
         let mut handles = Vec::new();
         for _ in 0..8 {
             let c = coord.clone();
             let p = db_path.clone();
             let k = key.clone();
-            let id = acct.id;
+            let id = account;
             handles.push(tokio::spawn(async move {
                 c.get_or_refresh_bearer(&p, &k, id, "porkbun", true, false)
                     .await
@@ -361,6 +405,48 @@ mod tests {
             let tok = h.await.unwrap().unwrap();
             assert_eq!(tok.as_slice(), b"fresh-token-1");
         }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A caller dropped while the provider answers, as when an agent cancels its call, still
+    /// leaves the rotated refresh token stored.
+    #[tokio::test]
+    async fn a_refresh_whose_caller_is_dropped_still_stores_the_new_token() {
+        let (dir, lock_dir, key, account, hits, server) =
+            expired_account(Duration::from_millis(300)).await;
+        let db_path = dir.join("state.db");
+        let coord = RefreshCoordinator::new(lock_dir).unwrap();
+        let (c, p, k) = (coord.clone(), db_path.clone(), key.clone());
+        let caller = tokio::spawn(async move {
+            c.get_or_refresh_bearer(&p, &k, account, "porkbun", true, false)
+                .await
+        });
+        while hits.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        tokio::time::sleep(Duration::from_millis(600)).await;
+
+        let row = Store::open(&db_path)
+            .unwrap()
+            .get_secret(account)
+            .unwrap()
+            .unwrap();
+        let stored = decode_tokens(&key, account, &row.ciphertext).unwrap();
+        assert_eq!(
+            stored.refresh_token.as_deref(),
+            Some("rt-1"),
+            "the rotated token was lost"
+        );
+        let tok = coord
+            .get_or_refresh_bearer(&db_path, &key, account, "porkbun", true, false)
+            .await
+            .unwrap();
+        assert_eq!(tok.as_slice(), b"fresh-token-1");
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
         server.abort();
