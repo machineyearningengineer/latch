@@ -20,6 +20,7 @@ use tokio::sync::{Semaphore, mpsc};
 
 use super::ipc::{DataRequest, DataResponse};
 use crate::pipe::mcp::McpRouter;
+use crate::pipe::mcp::progress::{self, Reporter};
 use crate::pipe::mcp::session::{SessionGrant, parse_presenter, proof_holds};
 
 /// Most requests one session runs at once, as `latch mcp serve` admits.
@@ -54,6 +55,16 @@ pub struct SessionProof {
 pub struct SessionCall {
     pub id: u64,
     pub request: DataRequest,
+    /// The request's agent asked for progress, on a session that negotiated it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub progress: bool,
+}
+
+/// Progress on the request `progress`, as `notifications/progress` params without the token.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SessionProgress {
+    pub progress: u64,
+    pub params: serde_json::Value,
 }
 
 /// How often the daemon tells a session it is still working on its requests.
@@ -72,6 +83,7 @@ pub struct Working {
 enum Outgoing {
     Reply(SessionReply),
     Working(Working),
+    Progress(SessionProgress),
 }
 
 /// The reply to the `SessionCall` with the same `id`.
@@ -88,6 +100,7 @@ pub(super) struct Opening {
     pub routes: Option<Vec<String>>,
     pub heartbeats: bool,
     pub cancels: bool,
+    pub progress: bool,
 }
 
 /// Stops the request with this id: it gets no reply. Whatever it waited on is let go, and a
@@ -166,6 +179,7 @@ pub(super) async fn serve<F, Fut>(
     let (read, mut write) = reader.into_inner().into_split();
     let mut read = BufReader::new(read);
     let heartbeats = opening.heartbeats;
+    let progress = opening.progress;
     let Some(grant) = open(&mut read, &mut write, opening, &router).await else {
         return;
     };
@@ -276,7 +290,20 @@ pub(super) async fn serve<F, Fut>(
         let attached = Arc::clone(&attached);
         let running = Running::start(&running);
         let broken = Arc::clone(&broken);
-        let answering = tokio::spawn(answer(call.request, grant));
+        // A report the writer has no room for is dropped; it holds no sender either.
+        let reporter = (progress && call.progress).then(|| {
+            let (tx, id) = (tx.downgrade(), call.id);
+            Reporter::new(move |params| {
+                if let Some(tx) = tx.upgrade() {
+                    let report = SessionProgress {
+                        progress: id,
+                        params,
+                    };
+                    let _ = tx.try_send((Outgoing::Progress(report), None));
+                }
+            })
+        });
+        let answering = tokio::spawn(progress::scope(reporter, answer(call.request, grant)));
         lock_work(&work).insert(call.id, answering.abort_handle());
         let work = Arc::clone(&work);
         tokio::spawn(async move {
@@ -354,6 +381,7 @@ async fn open(
         expires_at_ms: grant.expires_at_ms(),
         heartbeats: opening.heartbeats,
         cancels: opening.cancels,
+        progress: opening.progress,
     };
     write_line(write, &opened).await.ok()?;
     Some(grant)

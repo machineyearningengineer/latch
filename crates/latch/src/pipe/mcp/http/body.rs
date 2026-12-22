@@ -4,8 +4,9 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::pipe::mcp::MAX_UPSTREAM_MESSAGE;
+use crate::pipe::mcp::progress;
 use crate::pipe::mcp::protocol::parse_sse_events;
-use crate::pipe::mcp::{MAX_UPSTREAM_MESSAGE, reports_progress};
 
 /// Why a body could not be read whole.
 pub(super) enum BodyError {
@@ -53,7 +54,7 @@ pub(super) async fn read_body(
             let Ok(msg) = serde_json::from_str::<Value>(event.data.trim()) else {
                 continue;
             };
-            if reports_progress(&msg, id) {
+            if progress::heard(&msg, id) {
                 heard = tokio::time::Instant::now();
             }
             answered |= msg.get("id").and_then(Value::as_u64) == Some(id)

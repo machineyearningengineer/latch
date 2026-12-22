@@ -14,6 +14,7 @@ use crate::custody::crypto::load_or_create_master_key;
 use crate::daemon::ipc::{DataRequest, DataResponse, is_daemon_alive, send_data};
 use crate::pipe::mcp::McpRouter;
 use crate::pipe::mcp::extensions::{McpExtensions, load_lease_filtered_skills};
+use crate::pipe::mcp::progress;
 use crate::pipe::mcp::protocol::{
     DEFAULT_INIT_PROTOCOL_VERSION, McpCallResult, SUPPORTED_PROTOCOL_VERSIONS,
 };
@@ -216,10 +217,10 @@ pub(crate) async fn serve(
         let serve = Arc::clone(&serve);
         let out = out_tx.clone();
         let tracked = id.clone();
+        let reporter = progress_to(&params, &out);
         let work = handlers.spawn(async move {
-            let (reply, announce, received) = serve
-                .answer(&id, &method, &params, negotiated, shown, legacy_session)
-                .await;
+            let answering = serve.answer(&id, &method, &params, negotiated, shown, legacy_session);
+            let (reply, announce, received) = progress::scope(reporter, answering).await;
             if !received.is_empty() {
                 ticket.on_delivery(serve.deliver(received));
             }
@@ -256,6 +257,26 @@ pub(crate) async fn serve(
         let _ = tokio::time::timeout(Duration::from_secs(5), router.shutdown()).await;
     }
     Ok(())
+}
+
+/// Where a request that asked for progress (`_meta.progressToken`) hears it: ahead of its
+/// reply, on the same writer. A report the writer has no room for is dropped.
+fn progress_to(
+    params: &Value,
+    out: &mpsc::Sender<(Value, Option<Ticket>)>,
+) -> Option<Arc<progress::Reporter>> {
+    let token = params["_meta"]["progressToken"].clone();
+    if !(token.is_string() || token.is_i64() || token.is_u64()) {
+        return None;
+    }
+    let out = out.downgrade();
+    Some(progress::Reporter::new(move |mut report| {
+        report["progressToken"] = token.clone();
+        let note = json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": report});
+        if let Some(out) = out.upgrade() {
+            let _ = out.try_send((note, None));
+        }
+    }))
 }
 
 /// Most requests one client may have in flight; past it, a request is refused at once so the

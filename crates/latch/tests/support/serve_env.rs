@@ -101,10 +101,12 @@ for line in sys.stdin:
             time.sleep(0.5)
         time.sleep(given.get("sleep", 0))
         token = (msg["params"].get("_meta") or {}).get("progressToken")
-        for step in range(int(given.get("progress", 0) * 2)):
+        steps = int(given.get("progress", 0) * 2)
+        for step in range(steps):
             if token is not None:
                 sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/progress",
-                    "params": {"progressToken": token, "progress": step}}) + "\n")
+                    "params": {"progressToken": token, "progress": step, "total": steps,
+                        "message": "step %d" % step}}) + "\n")
                 sys.stdout.flush()
             time.sleep(0.5)
         open(sys.argv[1], "a").write("called " + json.dumps(msg["params"].get("_meta")) + "\n")
