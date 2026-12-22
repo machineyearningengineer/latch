@@ -7,7 +7,7 @@
 //!
 //! 1. `law5_parse_is_grammar`: `RouteKey::parse` and `ToolName::parse` accept
 //!    exactly the grammar written below, and keep the text as it is;
-//! 2. `law5_wire_name_is_joined`: the wire name of `r` and `t` is `r__t`;
+//! 2. `law5_wire_name_is_joined_*`: the wire name of `r` and `t` is `r__t`;
 //! 3. `law5_joined_parses_back`: `r__t` parses to `r` and `t`;
 //! 4. `law5_parsed_is_joined`: a wire name that parses to `r` and `t` is
 //!    `r__t`.
@@ -168,18 +168,26 @@ wire_proof! { 9, fn law5_parse_is_grammar() {
     kani::cover!(!is_route && is_tool, "a tool name holding `__`");
 } }
 
-wire_proof! { 9, fn law5_wire_name_is_joined() {
-    // Every pair of lengths up to 3, and every pair that adds up to at most
-    // 6, which is what a wire name of 8 bytes leaves.
+// Every pair of lengths up to 3, and every pair that adds up to at most 6,
+// which is what a wire name of 8 bytes leaves, by the route key's length.
+wire_proof! { 9, fn law5_wire_name_is_joined_1() {
     wire_name_is_joined::<1, 1, 4>();
     wire_name_is_joined::<1, 2, 5>();
     wire_name_is_joined::<1, 3, 6>();
     wire_name_is_joined::<1, 4, 7>();
     wire_name_is_joined::<1, 5, 8>();
+    kani::cover!(true, "every pair of lengths");
+} }
+
+wire_proof! { 9, fn law5_wire_name_is_joined_2() {
     wire_name_is_joined::<2, 1, 5>();
     wire_name_is_joined::<2, 2, 6>();
     wire_name_is_joined::<2, 3, 7>();
     wire_name_is_joined::<2, 4, 8>();
+    kani::cover!(true, "every pair of lengths");
+} }
+
+wire_proof! { 9, fn law5_wire_name_is_joined_3_to_5() {
     wire_name_is_joined::<3, 1, 6>();
     wire_name_is_joined::<3, 2, 7>();
     wire_name_is_joined::<3, 3, 8>();

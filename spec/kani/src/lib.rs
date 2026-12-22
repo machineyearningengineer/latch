@@ -14,14 +14,16 @@
 #[allow(dead_code)]
 mod alloc;
 mod grant;
-// The stubs are reached only through `#[kani::stub]`, which rustc does not count as a use.
+// Reached only through `#[kani::stub]`, as in `ideal` and `stubs`, which
+// rustc does not count as a use.
+#[allow(dead_code)]
+mod hop;
 #[allow(dead_code)]
 mod ideal;
 mod path_rule;
-mod sym;
-// Reached only through `#[kani::stub]`.
 #[allow(dead_code)]
 mod stubs;
+mod sym;
 
 mod law1_intersection;
 mod law2_fail_closed;

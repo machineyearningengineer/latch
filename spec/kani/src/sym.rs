@@ -6,9 +6,9 @@
 use std::collections::BTreeSet;
 
 use latch_kernel::{
-    CanonicalPath, EvalContext, HttpMethod, MethodMatcher, Policy, PolicyLayer, PolicyRule,
-    RequestTarget, RouteKey, RouteMatcher, RuleMatcher, ToolAnnotations, ToolId, ToolMatcher,
-    ToolName, Verdict,
+    CanonicalPath, DecisionReason, Evaluation, HttpMethod, MethodMatcher, Policy, PolicyLayer,
+    PolicyRule, RequestTarget, RouteKey, RouteMatcher, RuleMatcher, ToolAnnotations, ToolId,
+    ToolMatcher, ToolName, Verdict,
 };
 
 /// Any one of `options`.
@@ -16,22 +16,6 @@ pub fn pick<T: Clone>(options: &[T]) -> T {
     let i: usize = kani::any();
     kani::assume(i < options.len());
     options[i].clone()
-}
-
-/// Any ASCII string of `min..=N` bytes. Every parser under proof rejects
-/// non-ASCII bytes before using them, so ASCII covers every accepted input.
-pub fn ascii<const N: usize>(min: usize) -> String {
-    let len: usize = kani::any();
-    kani::assume(min <= len && len <= N);
-    let bytes: [u8; N] = kani::any();
-    let mut out = String::with_capacity(N);
-    for (i, b) in bytes.iter().enumerate() {
-        if i < len {
-            kani::assume(b.is_ascii());
-            out.push(char::from(*b));
-        }
-    }
-    out
 }
 
 /// A set built by inserting into an empty set. `BTreeSet::from` sorts and
@@ -187,23 +171,30 @@ pub fn layer<const RULES: usize>() -> PolicyLayer {
     }
 }
 
-pub fn policy<const RULES: usize>() -> Policy {
-    Policy::from_layer(layer::<RULES>())
+/// A layer with no rules, tools or needs, any cap and either
+/// `allow_unpriced`. It stands for any layer in a proof about code that only
+/// compares, copies or evaluates whole layers.
+pub fn flat_layer() -> PolicyLayer {
+    PolicyLayer {
+        max_budget_micros: kani::any(),
+        allow_unpriced: kani::any(),
+        ..PolicyLayer::default()
+    }
 }
 
-/// The empty context, or need `z` and any subset of `{x, y}`: `v` and `w`
-/// stand in for an absent `x` and `y`, so a non-empty set always has three
-/// members. A context of one or two needs is covered only through these
-/// stand-ins, so behaviour that depends on the set's size is not.
-pub fn ctx() -> EvalContext {
-    if kani::any() {
-        return EvalContext::default();
-    }
-    EvalContext {
-        satisfied_needs: set([
-            pick(&["x", "v"]).to_owned(),
-            pick(&["y", "w"]).to_owned(),
-            "z".to_owned(),
+pub fn flat_policy() -> Policy {
+    Policy::from_layer(flat_layer())
+}
+
+/// Any verdict with any reason, including pairs no layer gives.
+pub fn evaluation() -> Evaluation {
+    Evaluation {
+        verdict: verdict(),
+        reason: pick(&[
+            DecisionReason::RuleMatch,
+            DecisionReason::BlockedTool,
+            DecisionReason::UnsatisfiedNeed,
+            DecisionReason::DefaultDeny,
         ]),
     }
 }

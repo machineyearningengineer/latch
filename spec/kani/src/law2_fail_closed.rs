@@ -2,70 +2,107 @@
 //! `UnsatisfiedNeed` when its need is missing, and `authorize_hop` refuses the
 //! hop with `UnsatisfiedNeed`.
 //!
-//! Bounds: the missing need is any ASCII string of 1 to 3 bytes; the context
-//! is empty or holds one other need of 1 to 3 bytes; the target is any HTTP or
-//! MCP request over routes `{a, b}`; the payload is `{}`. The lease is the
-//! fixed root grant in `grant.rs`, verified under ideal signatures.
+//! 1. `law2_missing_need_denies`: the real evaluator, for any ASCII need of 1
+//!    to 3 bytes, a context that is empty or holds one other need of 1 to 3
+//!    bytes, and any HTTP or MCP request over the alphabets in `sym.rs`.
+//! 2. `law2_hop_refuses_missing_need`: whenever the evaluator says that, for
+//!    whatever policy, request and context, `authorize_hop` refuses with
+//!    `UnsatisfiedNeed`, approved or not. The evaluator is replaced as in
+//!    law 7 (`crate::hop`), and the lease is the fixed root grant in
+//!    `grant.rs`, verified under ideal signatures.
 
 use std::collections::BTreeSet;
 
 use latch_kernel::{
-    AuthorizeError, CanonicalPath, DecisionReason, EvalContext, MethodMatcher, Policy, PolicyLayer,
-    PolicyRule, RequestFrame, RouteMatcher, RuleMatcher, ToolMatcher, Verdict, authorize_hop,
+    AuthorizeError, CanonicalPath, DecisionReason, EvalContext, Evaluation, MethodMatcher, Policy,
+    PolicyLayer, PolicyRule, RequestTarget, RouteMatcher, RuleMatcher, ToolMatcher, Verdict,
 };
 
-use crate::grant::verified;
-use crate::ideal::ideal_crypto;
-use crate::sym::{ascii, set, target};
+use crate::alloc::allocating;
+use crate::hop::{self, hop_proof};
+use crate::sym::{any_ascii, flat_policy, set, target, text};
 
-ideal_crypto! {
+/// Allows every request, given `need`.
+fn allows_all(need: String) -> Policy {
+    Policy::from_layer(PolicyLayer {
+        rules: vec![
+            PolicyRule {
+                matcher: RuleMatcher::Http {
+                    route: RouteMatcher::Any,
+                    methods: MethodMatcher::Any,
+                    path_prefix: CanonicalPath::parse("/").unwrap(),
+                },
+                verdict: Verdict::Allow,
+            },
+            PolicyRule {
+                matcher: RuleMatcher::McpTool {
+                    route: RouteMatcher::Any,
+                    tool: ToolMatcher::Any,
+                    require_read_only: false,
+                    reject_destructive: false,
+                    require_destructive: false,
+                },
+                verdict: Verdict::Allow,
+            },
+        ],
+        blocked_tools: BTreeSet::new(),
+        needs: set([need]),
+        max_budget_micros: Some(1_000_000),
+        allow_unpriced: true,
+    })
+}
+
+fn denied(policy: &Policy, target: &RequestTarget, ctx: &EvalContext) {
+    let eval = policy.evaluate(target, ctx);
+    assert!(eval.verdict == Verdict::Deny);
+    assert!(eval.reason == DecisionReason::UnsatisfiedNeed);
+}
+
+/// A need of `M` bytes, missing from the empty context and from ones that
+/// hold another need of 1, 2 or 3 bytes.
+fn missing_need<const M: usize>(target: &RequestTarget) {
+    let missing = any_ascii::<M>();
+    let policy = allows_all(text(&missing).to_owned());
+    denied(&policy, target, &EvalContext::default());
+    denied(&policy, target, &holds_other::<1>(&missing));
+    denied(&policy, target, &holds_other::<2>(&missing));
+    denied(&policy, target, &holds_other::<3>(&missing));
+}
+
+fn holds_other<const O: usize>(missing: &[u8]) -> EvalContext {
+    let other = any_ascii::<O>();
+    kani::assume(other.as_slice() != missing);
+    EvalContext {
+        satisfied_needs: set([text(&other).to_owned()]),
+    }
+}
+
+allocating! {
     #[kani::unwind(5)]
-    fn law2_fail_closed_need() {
-        let missing = ascii::<3>(1);
-        let other = ascii::<3>(1);
-        kani::assume(other != missing);
-        let ctx = if kani::any() {
-            EvalContext::default()
-        } else {
-            EvalContext { satisfied_needs: set([other]) }
-        };
-        let policy = Policy::from_layer(PolicyLayer {
-            rules: vec![
-                PolicyRule {
-                    matcher: RuleMatcher::Http {
-                        route: RouteMatcher::Any,
-                        methods: MethodMatcher::Any,
-                        path_prefix: CanonicalPath::parse("/").unwrap(),
-                    },
-                    verdict: Verdict::Allow,
-                },
-                PolicyRule {
-                    matcher: RuleMatcher::McpTool {
-                        route: RouteMatcher::Any,
-                        tool: ToolMatcher::Any,
-                        require_read_only: false,
-                        reject_destructive: false,
-                        require_destructive: false,
-                    },
-                    verdict: Verdict::Allow,
-                },
-            ],
-            blocked_tools: BTreeSet::new(),
-            needs: set([missing]),
-            max_budget_micros: Some(1_000_000),
-            allow_unpriced: true,
-        });
+    fn law2_missing_need_denies() {
         let target = target();
-        kani::cover!(!ctx.satisfied_needs.is_empty(), "another need is satisfied");
-        kani::cover!(ctx.satisfied_needs.is_empty(), "no need is satisfied");
+        kani::cover!(matches!(target, RequestTarget::Http { .. }), "an HTTP request");
+        kani::cover!(matches!(target, RequestTarget::McpTool { .. }), "an MCP call");
+        missing_need::<1>(&target);
+        missing_need::<2>(&target);
+        missing_need::<3>(&target);
+        kani::cover!(true, "every need is checked");
+    }
+}
 
-        let eval = policy.evaluate(&target, &ctx);
-        assert_eq!(eval.verdict, Verdict::Deny);
-        assert_eq!(eval.reason, DecisionReason::UnsatisfiedNeed);
-
-        let lease = verified();
-        let frame = RequestFrame::new(target, b"{}");
-        let refused = authorize_hop(&lease, &policy, None, &frame, &ctx, None).unwrap_err();
-        assert_eq!(refused, AuthorizeError::UnsatisfiedNeed);
+hop_proof! {
+    fn law2_hop_refuses_missing_need() {
+        let policy = flat_policy();
+        let missing = Evaluation {
+            verdict: Verdict::Deny,
+            reason: DecisionReason::UnsatisfiedNeed,
+        };
+        let refused = hop::authorize(&policy, None, missing, |hop| {
+            let approval = hop.any_approval();
+            (hop.run(None).unwrap_err(), hop.run(Some(&approval)).unwrap_err())
+        });
+        assert!(refused.0 == AuthorizeError::UnsatisfiedNeed);
+        assert!(refused.1 == AuthorizeError::UnsatisfiedNeed);
+        kani::cover!(true, "the hop is refused");
     }
 }
