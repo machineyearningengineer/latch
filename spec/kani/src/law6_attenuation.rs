@@ -46,7 +46,7 @@ use latch_kernel::{
 use crate::alloc::allocating;
 use crate::grant::pk;
 use crate::ideal::{ideal_crypto, key};
-use crate::sym::text;
+use crate::sym::{letter, text};
 
 const ISSUER: [u8; 32] = [10; 32];
 const PARENT: [u8; 32] = [11; 32];
@@ -279,13 +279,6 @@ fn revoked_refused(terms: &Terms) {
     let refused =
         ManuallyDrop::new(chain.verify(&pk(ISSUER), &pk(CHILD), 1_000, |root, _| root == ROOT_ID));
     assert!(matches!(*refused, Err(LeaseError::Revoked)));
-}
-
-/// Any lower-case letter.
-fn letter() -> u8 {
-    let letter = kani::any();
-    kani::assume(letter >= b'a' && letter <= b'z');
-    letter
 }
 
 /// `Only` the routes with these one-letter names.

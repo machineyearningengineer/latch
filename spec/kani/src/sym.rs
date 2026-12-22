@@ -212,6 +212,13 @@ pub fn slash_then_any<const N: usize>() -> [u8; N] {
     buf
 }
 
+/// Any lower-case letter.
+pub fn letter() -> u8 {
+    let letter = kani::any();
+    kani::assume(letter >= b'a' && letter <= b'z');
+    letter
+}
+
 /// Any `N` ASCII bytes.
 pub fn any_ascii<const N: usize>() -> [u8; N] {
     let bytes: [u8; N] = kani::any();

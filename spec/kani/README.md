@@ -95,7 +95,7 @@ those are tests, not proofs.
 
 | Law | Proven in Kani | Exhaustively tested |
 | --- | --- | --- |
-| 1 OBO intersection | `law1_union_*`: union of one-layer policies is commutative, associative and idempotent, for layers told apart by any `Option<u64>` cap and either `allow_unpriced`. `law1_order_*`: the order those sets rely on is total and agrees with equality, over one-rule layers and rules from the alphabets in `src/sym.rs`; transitivity for rules only. `law1_narrowing`: verdicts narrow whatever each layer decides. `law1_caps_narrow`: so do the cap and `allow_unpriced` | no |
+| 1 OBO intersection | `law1_union_*`: union of one-layer policies is commutative, associative and idempotent, for layers told apart by any `Option<u64>` cap and either `allow_unpriced`. `law1_order_*`: the order those sets rely on is total and agrees with equality, for every field of a layer or rule with one-letter names and at most one set member, and for whole rules of one shape. `law1_narrowing`: verdicts narrow whatever each layer decides. `law1_caps_narrow`: so do the cap and `allow_unpriced` | no |
 | 2 Fail-closed need | `law2_missing_need_denies`: a missing need of 1 to 3 ASCII bytes, with no other need or one of 1 to 3 bytes satisfied, for any request over the alphabets. `law2_hop_refuses_missing_need`: `authorize_hop` then refuses, for any policy, approved or not | no |
 | 3 Canonical path | `law3_*`: any ASCII input of 1 to 5 bytes; a path of 2 to 5 bytes with `/c` or `_x` appended; escaping one byte of a path or prefix of 2 to 4 bytes changes no answer of `matches_prefix` | every ASCII string of 1 to 5 bytes; every pair of paths of 1 to 3 bytes, with each byte and all bytes escaped |
 | 4 Traversal | `law4_*`, one or two per attack: the attack alone, and after any `/` and 1 or 2 ASCII bytes | each of the 16 attacks after every prefix of 1 to 3 bytes that parses |
@@ -127,8 +127,8 @@ deletes its entry in the same PR.
 - Every bound in the table is a bound: a bug that needs a longer string, more
   rules, more layers or a second caveat is outside these proofs.
 - Law 1's three parts are joined by hand: `intersect` reads a layer only
-  through `Ord` and `Clone`, and `Policy::evaluate` only through
-  `PolicyLayer::evaluate`. No proof checks that; the proptest samples the law
+  through `Ord` and `Clone`, its derived `Ord` compares field by field, and
+  `Policy::evaluate` reads a layer only through `PolicyLayer::evaluate`. No proof checks that; the proptest samples the law
   whole.
 - Law 6 is joined the same way: apart from `is_subset_of`, the kernel copies,
   signs, encodes and returns a route scope without reading it. The tests with

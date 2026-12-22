@@ -10,9 +10,11 @@
 //!    `Option<u64>` cap and either `allow_unpriced`, as equality of the
 //!    composed `Policy`. Verdicts, caps and `content_hash` are functions of
 //!    that value, so they agree too.
-//! 2. `law1_order_*`: rules, blocked tools and needs over the alphabets in
-//!    `sym.rs` have the one thing the union needs from a layer: a total
-//!    order that agrees with equality.
+//! 2. `law1_order_*`: the one thing the union needs from a layer is a total
+//!    order that agrees with equality. Each field a layer or a rule holds has
+//!    one, over every variant with one-letter names and sets of at most one
+//!    member, and so do whole rules of one shape. `Ord` is derived, so it
+//!    compares field by field, which carries it to whole layers.
 //! 3. `law1_narrowing`: the composed verdict is at least as strict as each
 //!    side's whatever each layer decides. `PolicyLayer::evaluate` is replaced
 //!    by any function from layers to evaluations, so this holds for any
@@ -22,14 +24,17 @@
 //! `tests/proptest_laws.rs` in the kernel samples the law whole.
 
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
+use std::mem::ManuallyDrop;
 
 use latch_kernel::{
-    DecisionReason, EvalContext, Evaluation, HttpMethod, Policy, PolicyLayer, RequestTarget,
-    RouteKey, Verdict,
+    CanonicalPath, DecisionReason, EvalContext, Evaluation, HttpMethod, MethodMatcher, Policy,
+    PolicyLayer, PolicyRule, RequestTarget, RouteKey, RouteMatcher, RuleMatcher, ToolId,
+    ToolMatcher, ToolName, Verdict,
 };
 
 use crate::alloc::allocating;
-use crate::sym::{self, flat_layer, flat_policy};
+use crate::sym::{self, flat_layer, flat_policy, letter, set, text};
 
 allocating! {
     #[kani::unwind(5)]
@@ -54,45 +59,93 @@ allocating! {
     }
 }
 
-/// `x` and `y` compare the same way from both sides, and as equal exactly
-/// when they are.
-fn ordered<T: Ord>(x: &T, y: &T) -> Ordering {
-    let order = x.cmp(y);
-    assert!(y.cmp(x) == order.reverse());
-    assert!((order == Ordering::Equal) == (x == y));
-    order
+/// Any three values compare the same way from both sides, as equal exactly
+/// when they are, and transitively. Returns how the first two compare.
+fn total_order<T: Ord>(any: impl Fn() -> T) -> Ordering {
+    let (x, y, z) = (
+        ManuallyDrop::new(any()),
+        ManuallyDrop::new(any()),
+        ManuallyDrop::new(any()),
+    );
+    let (xy, yz, xz) = (x.cmp(&y), y.cmp(&z), x.cmp(&z));
+    assert!(y.cmp(&x) == xy.reverse());
+    assert!((xy == Ordering::Equal) == (*x == *y));
+    assert!(xy == Ordering::Greater || yz == Ordering::Greater || xz != Ordering::Greater);
+    xy
 }
 
-fn transitive<T: Ord>(x: &T, y: &T, z: &T) -> bool {
-    let chain = x.cmp(y) != Ordering::Greater && y.cmp(z) != Ordering::Greater;
-    assert!(!chain || x.cmp(z) != Ordering::Greater);
-    chain
+fn name() -> String {
+    text(&[letter()]).to_owned()
 }
 
-allocating! {
-    #[kani::unwind(5)]
-    fn law1_order_of_rules() {
-        let order = ordered(&sym::rule(), &sym::rule());
-        kani::cover!(order == Ordering::Equal, "equal rules");
-        kani::cover!(order == Ordering::Less, "different rules");
+fn route() -> RouteKey {
+    RouteKey::parse(text(&[letter()])).unwrap()
+}
+
+fn tool() -> ToolName {
+    ToolName::parse(text(&[letter()])).unwrap()
+}
+
+/// The set of `member`, or the empty set.
+fn at_most_one<T: Ord>(member: T) -> BTreeSet<T> {
+    if kani::any() {
+        set([member])
+    } else {
+        BTreeSet::new()
     }
 }
 
-allocating! {
-    #[kani::unwind(5)]
-    fn law1_order_of_rules_is_transitive() {
-        let chain = transitive(&sym::rule(), &sym::rule(), &sym::rule());
-        kani::cover!(chain, "a chain of rules");
-    }
+macro_rules! order_proof {
+    ($($name:ident: $any:expr;)+) => {$(
+        allocating! {
+            #[kani::unwind(5)]
+            #[kani::stub(core::slice::memchr::memchr, crate::stubs::memchr)]
+            fn $name() {
+                let order = total_order(|| $any);
+                kani::cover!(order == Ordering::Equal, "equal values");
+                kani::cover!(order == Ordering::Less, "different values");
+            }
+        }
+    )+};
 }
 
-allocating! {
-    #[kani::unwind(5)]
-    fn law1_order_of_layers() {
-        let order = ordered(&sym::layer::<1>(), &sym::layer::<1>());
-        kani::cover!(order == Ordering::Equal, "equal layers");
-        kani::cover!(order == Ordering::Less, "different layers");
-    }
+order_proof! {
+    law1_order_of_routes: if kani::any() {
+        RouteMatcher::Any
+    } else {
+        RouteMatcher::Exact(route())
+    };
+    law1_order_of_methods: if kani::any() {
+        MethodMatcher::Any
+    } else {
+        MethodMatcher::OneOf(at_most_one(sym::method()))
+    };
+    law1_order_of_tools: match kani::any::<u8>() % 3 {
+        0 => ToolMatcher::Any,
+        1 => ToolMatcher::Exact(tool()),
+        _ => ToolMatcher::Prefix(name()),
+    };
+    law1_order_of_paths: sym::path();
+    law1_order_of_blocked_tools: at_most_one(ToolId::new(route(), tool()));
+    law1_order_of_needs: at_most_one(name());
+    law1_order_of_http_rules: PolicyRule {
+        matcher: RuleMatcher::Http {
+            route: RouteMatcher::Exact(route()),
+            methods: MethodMatcher::Any,
+            path_prefix: sym::path(),
+        },
+        verdict: sym::verdict(),
+    };
+    law1_order_of_tool_rules: PolicyRule {
+        matcher: RuleMatcher::McpTool {
+            route: RouteMatcher::Exact(route()),
+            tool: ToolMatcher::Exact(tool()),
+            require_read_only: kani::any(),
+            reject_destructive: kani::any(),
+            require_destructive: kani::any(),
+        },
+        verdict: sym::verdict(),
+    };
 }
 
 /// What the stubbed layers decide: `DECIDED.0` for a layer equal to
@@ -126,7 +179,7 @@ allocating! {
         let target = RequestTarget::Http {
             route: RouteKey::parse("a").unwrap(),
             method: HttpMethod::Get,
-            path: latch_kernel::CanonicalPath::parse("/").unwrap(),
+            path: CanonicalPath::parse("/").unwrap(),
         };
         let ctx = EvalContext::default();
         let verdict = ab.evaluate(&target, &ctx).verdict;
