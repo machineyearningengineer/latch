@@ -14,6 +14,7 @@
 //! real evaluator, so the four cases are ones a policy can produce. The lease
 //! is the fixed root grant in `grant.rs`, under ideal signatures.
 
+use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::mem::ManuallyDrop;
 
@@ -25,6 +26,7 @@ use latch_kernel::{
 
 use crate::alloc::allocating;
 use crate::hop::{self, hop_proof};
+use crate::layer;
 use crate::sym;
 
 hop_proof! {
@@ -41,21 +43,25 @@ fn policy(rank: u64) -> ManuallyDrop<Policy> {
     ManuallyDrop::new(Policy::from_layer(sym::ranked(rank)))
 }
 
-// The policy and the user's in each order they can stand in.
+// The policy and the user's in each order they can stand in. Intersecting the
+// two compares the user's layer with the policy's, once.
 hop_proof! {
     fn law7_witness_soundness_with_obo_lower() {
+        layer::always(Ordering::Greater);
         witness_soundness(&policy(LOW), Some(&policy(HIGH)), sym::http_target());
     }
 }
 
 hop_proof! {
     fn law7_witness_soundness_with_obo_higher() {
+        layer::always(Ordering::Less);
         witness_soundness(&policy(HIGH), Some(&policy(LOW)), sym::http_target());
     }
 }
 
 hop_proof! {
     fn law7_witness_soundness_with_obo_same() {
+        layer::always(Ordering::Equal);
         let policy = policy(LOW);
         witness_soundness(&policy, Some(&policy), sym::http_target());
     }

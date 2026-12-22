@@ -20,6 +20,8 @@ mod grant;
 mod hop;
 #[allow(dead_code)]
 mod ideal;
+#[allow(dead_code)]
+mod layer;
 mod path_rule;
 #[allow(dead_code)]
 mod stubs;

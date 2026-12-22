@@ -80,7 +80,7 @@ pub fn new_uninit_in<T, A: Allocator>(allocator: A) -> Box<MaybeUninit<T>, A> {
 /// `Global::deallocate_impl_runtime`: frees nothing.
 pub fn leak(_: NonNull<u8>, _: Layout) {}
 
-/// A harness with every stub above.
+/// A harness with every stub above, and those of [`crate::layer`].
 macro_rules! allocating {
     ($(#[$meta:meta])* fn $name:ident() $body:block) => {
         #[kani::proof]
@@ -89,6 +89,9 @@ macro_rules! allocating {
         #[kani::stub(std::vec::Vec::push, crate::alloc::push)]
         #[kani::stub(std::boxed::Box::new_uninit_in, crate::alloc::new_uninit_in)]
         #[kani::stub(std::alloc::Global::deallocate_impl_runtime, crate::alloc::leak)]
+        #[kani::stub(<latch_kernel::PolicyLayer as std::clone::Clone>::clone, crate::layer::clone)]
+        #[kani::stub(<latch_kernel::PolicyLayer as std::cmp::Ord>::cmp, crate::layer::cmp)]
+        #[kani::stub(latch_kernel::PolicyLayer::eq, crate::layer::eq)]
         $(#[$meta])*
         fn $name() $body
     };

@@ -16,6 +16,11 @@
 //! does not see that, and explores levels that do not exist. [`TREE_LOOPS`]
 //! holds every loop and recursion over a tree's levels to one. A tree with a
 //! second level fails the proof with an unwinding assertion.
+//!
+//! In some harnesses the layers of a policy hold no rules, tools or needs.
+//! CBMC does not see that either, and explores dropping and comparing them.
+//! [`Entry::empty`] names the types there are none of, and every loop over a
+//! set or slice of one is held to no iterations, checked the same way.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -37,6 +42,8 @@ struct Entry {
     harness: &'static str,
     memcmp: u32,
     loops: &'static [LoopBound],
+    /// Types of which the harness's sets and vectors hold none.
+    empty: &'static [&'static str],
 }
 
 /// `CanonicalPath::parse`'s segment loop, and the search for each `/` in it:
@@ -70,19 +77,45 @@ macro_rules! entry {
             harness: $harness,
             memcmp: $memcmp,
             loops: $loops,
+            empty: &[],
+        }
+    };
+    ($harness:literal, $memcmp:literal, $loops:expr, $empty:expr) => {
+        Entry {
+            harness: $harness,
+            memcmp: $memcmp,
+            loops: $loops,
+            empty: $empty,
         }
     };
 }
 
+/// What a layer from `sym::ranked` has none of.
+const NO_RULES: &[&str] = &[
+    "latch_kernel::ArgumentPattern",
+    "latch_kernel::ArgumentRule",
+    "latch_kernel::ArgumentValue",
+    "latch_kernel::HttpMethod",
+    "latch_kernel::PolicyRule",
+    "latch_kernel::ToolId",
+    "std::string::String",
+];
+
 /// The first entry that matches a harness applies.
 const LOOP_BOUNDS: &[Entry] = &[
+    entry!("law1_intersection::law1_union_", 8, &[], NO_RULES),
+    entry!("law1_intersection::law1_narrowing", 8, &[], NO_RULES),
+    entry!("law1_intersection::law1_caps_", 8, &[], NO_RULES),
     // These reach no signature or digest, so they compare only short names,
     // or for the codec a chain's 64-byte fields or its whole encoding.
     entry!("law2_fail_closed::law2_missing_", 8, &[]),
+    entry!("law2_fail_closed::law2_hop_", 146, &[], NO_RULES),
     entry!("law6_attenuation::law6_subset_", 8, &[]),
     entry!("law6_attenuation::law6_encodes_", 360, &[]),
     entry!("law6_attenuation::law6_written_", 66, &[]),
     entry!("law7_witness::law7_every_", 8, &[]),
+    entry!("law7_witness::law7_witness_", 146, &[], NO_RULES),
+    entry!("law7_witness::law7_broken_", 146, &[], NO_RULES),
     entry!("law3_path::law3_accepted_", 4, path_loops!(6, 4)),
     entry!("law3_path::law3_canonical_", 4, path_loops!(6, 4)),
     entry!("law3_path::law3_leading_", 4, path_loops!(6, 4)),
@@ -159,6 +192,9 @@ pub fn unwindset(root: &Path, harness: &str, law: &Law) -> Result<Option<String>
     if law.trees {
         out.push_str(&tree_bounds(&listing));
     }
+    if let Some(entry) = entry {
+        out.push_str(&empty_bounds(entry.empty, &listing));
+    }
     Ok(Some(out))
 }
 
@@ -176,6 +212,25 @@ fn tree_bounds(listing: &str) -> String {
                 out.push_str(&format!(",{id}:1,{function}:1"));
             }
         } else if TREE_LOOPS.iter().any(|name| id.contains(name)) {
+            out.push_str(&format!(",{id}:1"));
+        }
+    }
+    out
+}
+
+/// `,ID:1` for each loop over a set or slice of one of the `empty` types. A
+/// loop [`tree_bounds`] has bounded already is given the same bound again.
+fn empty_bounds(empty: &[&str], listing: &str) -> String {
+    let mut out = String::new();
+    for (id, function) in parse_loops(listing) {
+        let over_many = ["btree", "slice", "drop_glue::<["]
+            .iter()
+            .any(|part| function.contains(part));
+        // A loop over layers may name what they hold.
+        if over_many
+            && !function.contains("latch_kernel::PolicyLayer")
+            && empty.iter().any(|name| function.contains(name))
+        {
             out.push_str(&format!(",{id}:1"));
         }
     }
@@ -350,6 +405,25 @@ Loop _R5other7next_kv.0:
             ",_R5btree4node16insert_recursing.0:1,_R5btree3map5clone13clone_subtree.0:1,\
              _R5btree3map5clone13clone_subtree:1"
         );
+    }
+
+    #[test]
+    fn loops_over_absent_members_do_not_run() {
+        let listing = "\
+Loop _Rdrop.0:
+  file /x/map.rs line 1 column 9 function <std::collections::btree_map::IntoIter<latch_kernel::ToolId, SetValZST> as std::ops::Drop>::drop
+
+Loop _Rlayers.0:
+  file /x/map.rs line 1 column 9 function <std::collections::btree_map::IntoIter<latch_kernel::PolicyLayer, SetValZST> as std::ops::Drop>::drop
+
+Loop _Rrules.0:
+  file /x/mod.rs line 1 column 1 function std::ptr::drop_glue::<[latch_kernel::PolicyRule]>
+
+Loop _Rparse.0:
+  file /x/canonical.rs line 1 column 1 function latch_kernel::ToolId::parse_wire
+";
+        assert_eq!(empty_bounds(NO_RULES, listing), ",_Rdrop.0:1,_Rrules.0:1");
+        assert_eq!(empty_bounds(&[], listing), "");
     }
 
     #[test]

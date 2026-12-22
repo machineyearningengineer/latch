@@ -36,59 +36,77 @@ use latch_kernel::{
 };
 
 use crate::alloc::allocating;
+use crate::layer::Ranks;
 use crate::sym::{self, any_route, any_tool, letter, ranked, set, text};
 
 const LOW: u64 = 1;
 const MID: u64 = 2;
 const HIGH: u64 = 3;
 
+/// A policy, and the ranks of its layers.
+struct Known {
+    policy: ManuallyDrop<Policy>,
+    ranks: Ranks,
+}
+
+impl Known {
+    fn new(layer: PolicyLayer, rank: u64) -> Self {
+        Self {
+            policy: ManuallyDrop::new(Policy::from_layer(layer)),
+            ranks: Ranks::one(rank),
+        }
+    }
+
+    fn ranked(rank: u64) -> Self {
+        Self::new(ranked(rank), rank)
+    }
+
+    /// `Policy::intersect`.
+    fn and(&self, other: &Self) -> Self {
+        let ranks = self.ranks.insert_all(other.ranks);
+        Self {
+            policy: ManuallyDrop::new(self.policy.intersect(&other.policy)),
+            ranks,
+        }
+    }
+}
+
 /// Runs `check` on two layers in each order they can stand in: the first
 /// lower, the first higher, and equal.
-fn every_pair(check: impl Fn(PolicyLayer, PolicyLayer)) {
-    check(ranked(LOW), ranked(HIGH));
-    check(ranked(HIGH), ranked(LOW));
-    let same = ranked(LOW);
-    check(same.clone(), same);
-}
-
-fn policy(layer: PolicyLayer) -> ManuallyDrop<Policy> {
-    ManuallyDrop::new(Policy::from_layer(layer))
-}
-
-fn union(a: &Policy, b: &Policy) -> ManuallyDrop<Policy> {
-    ManuallyDrop::new(a.intersect(b))
+fn every_pair(check: impl Fn(&Known, &Known)) {
+    let (low, high) = (Known::ranked(LOW), Known::ranked(HIGH));
+    check(&low, &high);
+    check(&high, &low);
+    check(&low, &low);
 }
 
 allocating! {
     #[kani::unwind(5)]
     fn law1_union_is_commutative_and_idempotent() {
         every_pair(|a, b| {
-            let (a, b) = (policy(a), policy(b));
-            let ab = union(&a, &b);
-            assert!(*ab == *union(&b, &a));
-            assert!(*union(&a, &a) == *a);
-            assert!(*union(&ab, &b) == *ab);
+            let ab = a.and(b);
+            assert!(*ab.policy == *b.and(a).policy);
+            assert!(*a.and(a).policy == *a.policy);
+            assert!(*ab.and(b).policy == *ab.policy);
         });
         kani::cover!(true, "every order of two layers");
     }
 }
 
-fn associative(a: PolicyLayer, b: PolicyLayer, c: PolicyLayer) {
-    let (a, b, c) = (policy(a), policy(b), policy(c));
-    let left = union(&union(&a, &b), &c);
-    let right = union(&a, &union(&b, &c));
-    assert!(*left == *right);
+fn associative(a: &Known, b: &Known, c: &Known) {
+    assert!(*a.and(b).and(c).policy == *a.and(&b.and(c)).policy);
 }
 
 allocating! {
     #[kani::unwind(5)]
     fn law1_union_is_associative_different() {
-        associative(ranked(LOW), ranked(MID), ranked(HIGH));
-        associative(ranked(LOW), ranked(HIGH), ranked(MID));
-        associative(ranked(MID), ranked(LOW), ranked(HIGH));
-        associative(ranked(MID), ranked(HIGH), ranked(LOW));
-        associative(ranked(HIGH), ranked(LOW), ranked(MID));
-        associative(ranked(HIGH), ranked(MID), ranked(LOW));
+        let (low, mid, high) = (Known::ranked(LOW), Known::ranked(MID), Known::ranked(HIGH));
+        associative(&low, &mid, &high);
+        associative(&low, &high, &mid);
+        associative(&mid, &low, &high);
+        associative(&mid, &high, &low);
+        associative(&high, &low, &mid);
+        associative(&high, &mid, &low);
         kani::cover!(true, "every order of three different layers");
     }
 }
@@ -97,9 +115,9 @@ allocating! {
     #[kani::unwind(5)]
     fn law1_union_is_associative_repeated() {
         every_pair(|twice, once| {
-            associative(twice.clone(), twice.clone(), once.clone());
-            associative(twice.clone(), once.clone(), twice.clone());
-            associative(once, twice.clone(), twice);
+            associative(twice, twice, once);
+            associative(twice, once, twice);
+            associative(once, twice, twice);
         });
         kani::cover!(true, "every order with a layer met twice or three times");
     }
@@ -253,11 +271,10 @@ allocating! {
             let (low, high) = (sym::evaluation(), sym::evaluation());
             // SAFETY: Kani harnesses are single-threaded.
             unsafe { DECIDED = Some((low, high)) };
-            let (a, b) = (policy(a), policy(b));
-            let verdict = union(&a, &b).evaluate(&target, &ctx).verdict;
+            let verdict = a.and(b).policy.evaluate(&target, &ctx).verdict;
             let (va, vb) = (
-                a.evaluate(&target, &ctx).verdict,
-                b.evaluate(&target, &ctx).verdict,
+                a.policy.evaluate(&target, &ctx).verdict,
+                b.policy.evaluate(&target, &ctx).verdict,
             );
             assert!(verdict >= va);
             assert!(verdict >= vb);
@@ -267,9 +284,9 @@ allocating! {
     }
 }
 
-/// A layer with any cap and either `allow_unpriced`. One rule or none puts
-/// two of them in a known order whatever their caps are.
-fn capped(rule: bool) -> PolicyLayer {
+/// A layer with any cap or none, either `allow_unpriced`, and one rule or
+/// none, which puts two of them in a known order whatever their caps are.
+fn capped(cap: bool, rule: bool) -> PolicyLayer {
     let rules = if rule {
         vec![PolicyRule {
             matcher: RuleMatcher::McpTool {
@@ -286,48 +303,56 @@ fn capped(rule: bool) -> PolicyLayer {
     };
     PolicyLayer {
         rules,
-        max_budget_micros: kani::any(),
+        max_budget_micros: if cap { Some(kani::any()) } else { None },
         allow_unpriced: kani::any(),
         ..PolicyLayer::default()
     }
 }
 
-/// Checks `a ∩ b`, and returns whether both sides are capped and whether the
-/// result allows unpriced calls.
-fn caps_narrow(a: PolicyLayer, b: PolicyLayer) -> (bool, bool) {
+/// Checks the cap and `allow_unpriced` of `a ∩ b` for two layers whose number
+/// of rules is `ranks`.
+fn caps_narrow(a: PolicyLayer, b: PolicyLayer, ranks: (u64, u64)) {
     let caps = (a.max_budget_micros, b.max_budget_micros);
     let unpriced = a.allow_unpriced && b.allow_unpriced;
-    let (a, b) = (policy(a), policy(b));
-    let ab = union(&a, &b);
+    let ab = Known::new(a, ranks.0).and(&Known::new(b, ranks.1)).policy;
     let cap = ab.max_budget_micros();
     let within = |side: Option<u64>| side.is_none_or(|s| cap.is_some_and(|c| c <= s));
     assert!(within(caps.0));
     assert!(within(caps.1));
     assert!(!ab.allow_unpriced() || unpriced);
-    (caps.0.is_some() && caps.1.is_some(), ab.allow_unpriced())
+    kani::cover!(ab.allow_unpriced(), "both sides allow unpriced");
 }
 
 macro_rules! caps_proof {
-    ($($name:ident: $layers:expr;)+) => {$(
+    ($($name:ident: $a_cap:literal, $a_rule:literal, $b_rule:literal;)+) => {$(
         allocating! {
             #[kani::unwind(5)]
             fn $name() {
-                let (a, b) = $layers;
-                let (capped, unpriced) = caps_narrow(a, b);
-                kani::cover!(capped, "both sides capped");
-                kani::cover!(unpriced, "both sides allow unpriced");
+                for b_cap in [true, false] {
+                    let (a, b) = (capped($a_cap, $a_rule), capped(b_cap, $b_rule));
+                    caps_narrow(a, b, ($a_rule as u64, $b_rule as u64));
+                }
             }
         }
     )+};
 }
 
+// Whether `a` has a cap, and whether each side has a rule.
 caps_proof! {
-    law1_caps_narrow_lower: (capped(false), capped(true));
-    law1_caps_narrow_higher: (capped(true), capped(false));
-    law1_caps_narrow_same: {
-        let layer = capped(false);
-        (layer.clone(), layer)
-    };
+    law1_caps_narrow_lower_capped: true, false, true;
+    law1_caps_narrow_lower_uncapped: false, false, true;
+    law1_caps_narrow_higher_capped: true, true, false;
+    law1_caps_narrow_higher_uncapped: false, true, false;
+}
+
+allocating! {
+    #[kani::unwind(5)]
+    fn law1_caps_narrow_same() {
+        for cap in [true, false] {
+            let layer = capped(cap, false);
+            caps_narrow(layer.clone(), layer, (0, 0));
+        }
+    }
 }
 
 /// A call that breaks an argument rule is at least denied; one that breaks

@@ -1,6 +1,16 @@
 //! The Kani stubs do what the functions they replace do: every input over a small alphabet,
 //! up to the lengths the harnesses search.
 
+use std::mem::ManuallyDrop;
+
+use latch_kernel::{
+    ArgumentCheck, ArgumentRule, ArgumentValue, PolicyLayer, PolicyRule, RouteKey, RouteMatcher,
+    RuleMatcher, ToolId, ToolMatcher, ToolName, Verdict,
+};
+
+#[allow(dead_code)]
+#[path = "../src/layer.rs"]
+mod layer;
 #[path = "../src/stubs.rs"]
 mod stubs;
 
@@ -76,5 +86,88 @@ fn push_and_push_str_match_string() {
             stubs::push_growing(&mut ours, c);
             assert_eq!(ours, format!("{start}{c}{c}"));
         }
+    }
+}
+
+fn rule() -> PolicyRule {
+    PolicyRule {
+        matcher: RuleMatcher::McpTool {
+            route: RouteMatcher::Any,
+            tool: ToolMatcher::Any,
+            require_read_only: false,
+            reject_destructive: false,
+            require_destructive: false,
+        },
+        verdict: Verdict::Allow,
+    }
+}
+
+#[test]
+fn a_cloned_layer_equals_the_original() {
+    let layer = PolicyLayer {
+        rules: vec![rule()],
+        blocked_tools: [ToolId::new(
+            RouteKey::parse("a").unwrap(),
+            ToolName::parse("b").unwrap(),
+        )]
+        .into(),
+        needs: ["n".to_owned()].into(),
+        max_budget_micros: Some(5),
+        allow_unpriced: true,
+        argument_rules: [ArgumentRule {
+            name: "r".to_owned(),
+            matcher: rule().matcher,
+            argument: vec!["x".to_owned()],
+            check: ArgumentCheck::OneOf([ArgumentValue::Integer(1)].into()),
+            optional: false,
+        }]
+        .into(),
+    };
+    // The copy shares the original's memory, so it must not be dropped.
+    let copy = ManuallyDrop::new(layer::clone(&layer));
+    assert_eq!(*copy, layer);
+    assert_eq!(*copy, layer.clone());
+}
+
+#[test]
+fn compare_matches_the_derived_order() {
+    let mut layers = Vec::new();
+    for rules in [vec![], vec![rule()]] {
+        for max_budget_micros in [None, Some(0), Some(1), Some(u64::MAX)] {
+            for allow_unpriced in [false, true] {
+                layers.push(PolicyLayer {
+                    rules: rules.clone(),
+                    max_budget_micros,
+                    allow_unpriced,
+                    ..PolicyLayer::default()
+                });
+            }
+        }
+    }
+    for a in &layers {
+        // `compare` takes no two layers that both have a rule.
+        for b in layers
+            .iter()
+            .filter(|b| a.rules.is_empty() || b.rules.is_empty())
+        {
+            assert_eq!(layer::compare(a, b), a.cmp(b));
+            assert_eq!(layer::eq(a, b), a == b);
+        }
+    }
+}
+
+#[test]
+fn compare_refuses_layers_it_does_not_read_in_full() {
+    let plain = PolicyLayer::default();
+    let ruled = PolicyLayer {
+        rules: vec![rule()],
+        ..PolicyLayer::default()
+    };
+    let needy = PolicyLayer {
+        needs: ["n".to_owned()].into(),
+        ..PolicyLayer::default()
+    };
+    for (a, b) in [(&ruled, &ruled), (&needy, &plain), (&plain, &needy)] {
+        assert!(std::panic::catch_unwind(|| layer::compare(a, b)).is_err());
     }
 }

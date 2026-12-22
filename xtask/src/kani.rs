@@ -43,8 +43,10 @@ const KNOWN_FAILING: &[(&str, &str)] = &[];
 /// proof; a harness found beyond these is proved too.
 const REQUIRED: &[&str] = &[
     "law1_intersection::law1_arguments_narrow",
-    "law1_intersection::law1_caps_narrow_higher",
-    "law1_intersection::law1_caps_narrow_lower",
+    "law1_intersection::law1_caps_narrow_higher_capped",
+    "law1_intersection::law1_caps_narrow_higher_uncapped",
+    "law1_intersection::law1_caps_narrow_lower_capped",
+    "law1_intersection::law1_caps_narrow_lower_uncapped",
     "law1_intersection::law1_caps_narrow_same",
     "law1_intersection::law1_narrowing",
     "law1_intersection::law1_order_of_argument_rules",
