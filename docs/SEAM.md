@@ -718,17 +718,22 @@ decides:
   operation (provider channel up, revocation log synced, a fresh
   heartbeat), so a removed device's jar gets in at most the heartbeat
   timeout after the removal (P1's bound). Until then a stolen device is a
-  member, and its consent to replace a session counts like any member's;
+  member: its consent to replace a session counts like any member's, and it
+  can put back any session it holds, even one its person logged out of;
+  removal does not delete what it put there in time;
   the provider channel's welcome and heartbeats raise the head as in P6;
 - every frame carries a per-key sequence number; the host keeps the highest
   it has seen from each key and refuses a jar or select not above it. An
   extension signs each send afresh and never resends a refused jar or
   select: it exports its current session again, or the person selects
-  again. It queues a delete refused as busy or unavailable again while it
-  still knows that epoch;
+  again (at its next contact an extension whose select did not take shows
+  the site unselected). It queues a delete refused as busy or unavailable
+  again while it still knows that epoch, and drops queued jars and selects
+  when it learns sync is off;
 - every frame carries the device's logout count, and the host stores it
   with a jar. A logout applies by that count, whatever its sequence number,
-  its arrival order or the switch: the host deletes the stored jar, the
+  its arrival order or the switch, from any key paired with the host,
+  granted or not yet, removed or not, and raises that key's sequence number: the host deletes the stored jar, the
   browser session, the previous copies and an import in progress that came
   from that device with a lower count, and leaves another device's session
   or a live sign-in. The extension drops queued jars at logout;
