@@ -221,9 +221,8 @@ impl RawPath {
     /// percent-escapes that canonicalization leaves byte-identical. Paths with
     /// `//`, a trailing slash or any escape return `None`, so policy written
     /// against `CanonicalPath` denies them rather than matching a rewritten
-    /// path. Escapes are refused because `CanonicalPath` policy compares
-    /// encoded bytes: `/b/%61dmin` would miss a rule on `/b/admin` that
-    /// [`Self::matches_prefix`] applies.
+    /// path. `CanonicalPath` policy reads escapes too, but refuses some that
+    /// this type allows (`%2F` among them), so all are refused here.
     #[must_use]
     pub fn to_canonical(&self) -> Option<CanonicalPath> {
         if self.0.contains('%') {
