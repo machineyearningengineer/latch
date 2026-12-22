@@ -118,7 +118,7 @@ impl Serve {
             Vec::new()
         });
         let old = self.published().map(|shown| shown.catalog);
-        let fresh = Catalog::renew(old.as_deref(), tools, unavailable, layout, self.read_only);
+        let fresh = Catalog::renew(old.as_deref(), tools, unavailable, layout, &self.surface);
         report(old.as_deref(), &fresh);
         let relisted = old.is_some_and(|old| old.listed != fresh.listed);
         let mut state = self.state();
@@ -146,7 +146,7 @@ impl Serve {
                 let Some(Shown { catalog: old, .. }) = self.published() else {
                     break;
                 };
-                let now = Catalog::renew(Some(&old), tools, missing, old.compact, self.read_only);
+                let now = Catalog::renew(Some(&old), tools, missing, old.compact, &self.surface);
                 if now.listed != old.listed {
                     if out.send((list_changed(), None)).await.is_err() {
                         return;

@@ -8,6 +8,8 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - Cloud routes with no stored key: latch is an OIDC issuer and exchanges its own token with AWS STS (S3 requests signed with SigV4) or Google STS, per lease, on a laptop or a Hub. See [OIDC.md](docs/OIDC.md).
 - `latch hub backup` includes the OIDC issuer and its retired grant names.
 - Argument rules limit an MCP tool's argument, or a query parameter, to allowed values or patterns: `[[routes.<route>.argument_rules]]` on a laptop, `[[routes.argument_rules]]` on a Hub (query parameters only). A call that breaks one is refused before any approval. See [agent setup](docs/AGENT-SETUP.md) and [HUB.md](docs/HUB.md#argument-rules).
+- A profile can expose only read-only tools (`read_only_tools`) and virtual tools: another tool under a new name with some arguments fixed (`[[profiles.<name>.virtual_tools]]`). See [agent setup](docs/AGENT-SETUP.md#expose-only-the-tools-a-job-needs).
+- `latch log` shows the tool behind each MCP call.
 - `latch doctor` shows the scheduled update channel, and reports when another install replaced the binary and stopped updates. `auto-update.py enable --adopt` resumes them.
 
 ### Changed

@@ -405,7 +405,10 @@ lacks. Two gaps:
   applied by `authorize_hop` before a gate opens, for MCP arguments and HTTP
   query parameters. The law is `law_argument_rules_never_widen`. HTTP bodies
   are not read. A Hub route sets them in `hub.toml` (query parameters
-  only), a laptop route in `config.toml`. Still to come: virtual tools.
+  only), a laptop route in `config.toml`.
+- **Virtual tools are built** (`mcp_serve/surface.rs`): a profile's
+  `read_only_tools` and `virtual_tools`, expanded by `mcp serve` before the
+  call is authorized. `virtual_tools_e2e.rs` is the `cve-patching` test below.
 
 Done when a `cve-patching` profile exposes only read tools plus `open_pr`,
 cannot reach `merge_pull_request`, and a call with a forbidden argument value

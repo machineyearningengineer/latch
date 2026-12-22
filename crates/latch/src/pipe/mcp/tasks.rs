@@ -37,8 +37,17 @@ impl McpRouter {
         acp_session: Option<String>,
         caller: Option<u32>,
     ) -> Result<CallOrTask, McpError> {
-        self.call_selected_task(route, tool, arguments, acp_session, caller, None, None)
-            .await
+        self.call_selected_task(
+            route,
+            tool,
+            arguments,
+            acp_session,
+            caller,
+            None,
+            None,
+            None,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -50,6 +59,7 @@ impl McpRouter {
         acp_session: Option<String>,
         caller: Option<u32>,
         selection: Option<String>,
+        listed_as: Option<&str>,
         session: Option<&super::session::SessionGrant>,
     ) -> Result<CallOrTask, McpError> {
         let mut id = [0u8; 16];
@@ -67,6 +77,7 @@ impl McpRouter {
                 arguments.clone(),
                 acp_session.as_deref(),
                 selection.as_deref(),
+                listed_as,
                 session,
                 open,
             )
@@ -213,6 +224,7 @@ impl McpRouter {
                     arguments,
                     acp,
                     task.selection.as_deref(),
+                    None,
                     session.as_ref(),
                     resume,
                 )
