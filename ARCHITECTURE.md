@@ -97,6 +97,7 @@ latch/
 │       ├── trust.rs           # 3-layer monotonic scoping ([scopes], --profile, .config/latch.toml TOFU)
 │       ├── add.rs             # CLI/stdin/.env secret ingestion & targeted --shred
 │       ├── web_intake.rs      # One-shot loopback browser card for single & batch secret sealing
+│       ├── browser_policy.rs  # Browser decisions, standing grants & single-use signed approvals (SEAM C3)
 │       ├── budget.rs          # Atomic pre-stream reservations & token buckets
 │       └── gate.rs            # Single-use BLAKE3 human approval broker
 └── xtask/                     # Mechanical workspace gate (`cargo xtask gate`)
