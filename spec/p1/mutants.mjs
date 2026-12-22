@@ -17,48 +17,49 @@ import { fileURLToPath } from 'node:url'
 const here = dirname(fileURLToPath(import.meta.url))
 const model = readFileSync(join(here, 'p1.qnt'), 'utf8')
 
-// [name, what it breaks, text in p1.qnt, replacement]
+// [name, what it breaks, text in p1.qnt, replacement, and 'init' if the
+// bounded check alone must catch it too]
 const MUTANTS = [
   ['open-after-revoke', 'admission skips the revoke check',
     'if (revoked) { ...l, stream: l.stream.set(r, "refused") }',
-    'if (false) { ...l, stream: l.stream.set(r, "refused") }'],
+    'if (false) { ...l, stream: l.stream.set(r, "refused") }', 'init'],
   ['chunk-after-revoke', 'the proxy forwards a chunk the upstream sent after the revoke',
     '      not(revoked),\n      l.stream.get(r) == "open",\n      l.got.get(r) < CHUNKS,',
-    '      l.stream.get(r) == "open",\n      l.got.get(r) < CHUNKS,'],
+    '      l.stream.get(r) == "open",\n      l.got.get(r) < CHUNKS,', 'init'],
   ['finish-after-revoke', 'a stream open at the revoke ends cleanly',
     '      not(revoked),\n      l.stream.get(r) == "open",\n      s\' = withLatch(s, { ...l, stream: l.stream.set(r, "done") }),',
-    '      l.stream.get(r) == "open",\n      s\' = withLatch(s, { ...l, stream: l.stream.set(r, "done") }),'],
+    '      l.stream.get(r) == "open",\n      s\' = withLatch(s, { ...l, stream: l.stream.set(r, "done") }),', 'init'],
   ['ask-after-revoke', 'the exchange skips its first revoke check',
     'if (revoked) s\' = withLatch(s, { ...l, exchange: "refused" })\n      else if (s.cached)',
-    'if (false) s\' = withLatch(s, { ...l, exchange: "refused" })\n      else if (s.cached)'],
+    'if (false) s\' = withLatch(s, { ...l, exchange: "refused" })\n      else if (s.cached)', 'init'],
   ['answer-after-revoke', 'the exchange uses an answer that arrived after the revoke',
     'if (revoked) s\' = { ...withLatch(s, { ...l, exchange: "refused" }), raced: true }',
-    'if (false) s\' = { ...withLatch(s, { ...l, exchange: "refused" }), raced: true }'],
+    'if (false) s\' = { ...withLatch(s, { ...l, exchange: "refused" }), raced: true }', 'init'],
   ['revoke-keeps-cache', 'the revoke leaves cached credentials',
     '      cached: false,\n      rev: 1,',
-    '      rev: 1,'],
+    '      rev: 1,', 'init'],
   ['stale-admit', 'the relay host admits with a stale heartbeat',
     'val canAdmit = s.relay.up and synced and fresh and not(s.relay.cut)',
-    'val canAdmit = s.relay.up and synced and not(s.relay.cut)'],
+    'val canAdmit = s.relay.up and synced and not(s.relay.cut)', 'init'],
   ['unsynced-admit', 'the relay host admits with its revocation log behind',
     'val canAdmit = s.relay.up and synced and fresh and not(s.relay.cut)',
     'val canAdmit = s.relay.up and fresh and not(s.relay.cut)'],
   ['heartbeat-arrival', 'silence counts from a heartbeat\'s arrival, not its issue time',
     'else { ...r, lastHb: max(r.lastHb, hb.t) }',
-    'else { ...r, lastHb: s.now }'],
+    'else { ...r, lastHb: s.now }', 'init'],
   ['heartbeat-position', 'a heartbeat naming an unapplied entry refreshes the window instead',
     'relay: if (hb.n > r.known) { ...r, head: max(r.head, hb.n) }',
-    'relay: if (false) { ...r, head: max(r.head, hb.n) }'],
+    'relay: if (false) { ...r, head: max(r.head, hb.n) }', 'init'],
   ['welcome-position', 'the welcome on reconnecting does not name latch\'s log position',
     'relay: { ...s.relay, up: true, head: max(s.relay.head, s.rev) }',
     'relay: { ...s.relay, up: true }'],
   ['revoke-no-cut', 'applying the revoke entry does not cut',
     'relay: { ...s.relay, known: 1, head: max(s.relay.head, 1), cut: true }',
-    'relay: { ...s.relay, known: 1, head: max(s.relay.head, 1) }'],
+    'relay: { ...s.relay, known: 1, head: max(s.relay.head, 1) }', 'init'],
 ]
 
-// The depth of the bounded windows; spec/p6/README.md and p6.yml use the same.
-const WINDOW_STEPS = '3'
+// The depth of the bounded check; p1.yml and spec/p1/README.md use the same.
+const WINDOW_STEPS = '12'
 // The diagnostics that mean a scenario's own assertion failed (see assertions()).
 const ASSERTIONS = new Set(['QNT508', 'QNT511', 'QNT513'])
 

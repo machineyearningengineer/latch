@@ -90,12 +90,17 @@ CI (`.github/workflows/p1.yml`) runs all of them on every pull request.
   the random traces only.
 - **Mutants.** `mutants.mjs` removes one guard or rule at a time and fails
   unless the checks catch every one, using P6's runner: a scenario catch
-  must be an assertion failure, a simulator catch a `violation`. All 12 are
-  caught: each revoke check on a stream and on the exchange, the purge of
-  cached credentials, the relay host's freshness and sync guards, counting
-  silence from issue time, a heartbeat or welcome naming the log position,
-  and the cut on applying the entry. They show that these guards are
-  checked, not that every guard is.
+  must be an assertion failure, a simulator or Apalache catch a
+  `violation`. It covers each revoke check on a stream and on the
+  exchange, the purge of cached credentials, the relay host's freshness
+  and sync guards, counting silence from issue time, a heartbeat or
+  welcome naming the log position, and the cut on applying the entry. All
+  12 are caught by a scenario. The bounded check alone also catches 10 of
+  them within 12 steps; the two it misses, admitting while the log is
+  behind and a welcome that does not name the position, break no SAFETY
+  property within the timeout, because the stale-heartbeat bound still
+  holds, and are caught by the scenarios' expectations. The mutants show
+  that these guards are checked, not that every guard is.
 - **Replay (Quint Connect).** The driver generates 100 random traces of up
   to 30 steps with `quint run --mbt` and replays each against a fresh
   laptop proxy, comparing `s.latch` after every step. A failure prints the
