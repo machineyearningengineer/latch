@@ -182,13 +182,13 @@ const fn law(prefix: &'static str, memcmp: u32, arrays: Option<u32>) -> Law {
 }
 
 const LAWS: &[Law] = &[
-    law("law1_", 8, Some(1024)),
-    law("law2_", 146, Some(1024)),
+    law("law1_", 8, Some(2048)),
+    law("law2_", 146, Some(2048)),
     law("law3_", 8, None),
     law("law4_", 20, None),
     law("law5_", 12, None),
     law("law6_", 172, Some(1024)),
-    law("law7_", 146, Some(1024)),
+    law("law7_", 146, Some(2048)),
     law("law8_", 24, Some(1024)),
 ];
 
