@@ -298,9 +298,96 @@ pub(super) async fn when_idle(
     }
 }
 
+/// What the scheduled updater (`scripts/auto-update.py`) last installed.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Updates {
+    /// It manages the binary: the channel, and the commit an Edge build came from.
+    On(String),
+    /// It will not touch the binary, and what puts that right.
+    Stopped(String),
+}
+
+/// Whether the scheduled updater set up under `home` still manages its binary. `None` when none
+/// is set up. It stops for good, and says so only in its own log, once another install replaces
+/// the binary, so `latch doctor` says it too.
+pub(crate) fn scheduled(home: &Path) -> Option<Updates> {
+    use sha2::{Digest, Sha256};
+    #[derive(serde::Deserialize)]
+    struct Channel {
+        channel: String,
+        binary: String,
+    }
+    let raw = std::fs::read(home.join(".local/share/latch/channel.json")).ok()?;
+    let stopped = |why: String| Some(Updates::Stopped(why));
+    let Ok(Channel { channel, binary }) = serde_json::from_slice(&raw) else {
+        return stopped("its settings are not readable".into());
+    };
+    let path = home.join(&binary);
+    let Ok(bytes) = std::fs::read(&path) else {
+        return stopped(format!("{} is not readable", path.display()));
+    };
+    let receipt = std::fs::read_to_string(path.with_file_name(".latch-release"));
+    let receipt = receipt.unwrap_or_default();
+    let mut fields = receipt.split_whitespace();
+    let marker = fields.next().unwrap_or_default();
+    let digest: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if !fields.any(|known| known == digest) {
+        return stopped(format!(
+            "another install replaced {}. To keep it and resume updates, run from a Latch checkout: \
+             python3 scripts/auto-update.py enable --channel {channel} --adopt --bin {binary}",
+            path.display()
+        ));
+    }
+    Some(Updates::On(match marker.strip_prefix("edge:") {
+        Some(commit) if commit != "initial" => {
+            format!("{channel} ({})", commit.get(..7).unwrap_or(commit))
+        }
+        _ => channel,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn a_replaced_binary_stops_scheduled_updates() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        assert_eq!(scheduled(home), None);
+        let settings = home.join(".local/share/latch");
+        std::fs::create_dir_all(&settings).unwrap();
+        std::fs::create_dir_all(home.join(".cargo/bin")).unwrap();
+        std::fs::write(
+            settings.join("channel.json"),
+            r#"{"channel":"edge","binary":".cargo/bin/latch"}"#,
+        )
+        .unwrap();
+        let receipt = home.join(".cargo/bin/.latch-release");
+        // sha256("abc")
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let commit = "a".repeat(40);
+        std::fs::write(home.join(".cargo/bin/latch"), "abc").unwrap();
+        for (text, want) in [
+            (format!("edge:initial {abc}\n"), "edge"),
+            (format!("edge:{commit} {abc}\n"), "edge (aaaaaaa)"),
+            // During a swap the receipt covers both files.
+            (format!("edge:{commit} new {abc}\n"), "edge (aaaaaaa)"),
+        ] {
+            std::fs::write(&receipt, text).unwrap();
+            assert_eq!(scheduled(home), Some(Updates::On(want.into())));
+        }
+        std::fs::write(home.join(".cargo/bin/latch"), "another build").unwrap();
+        let Some(Updates::Stopped(why)) = scheduled(home) else {
+            unreachable!("a replaced binary is reported");
+        };
+        assert!(why.contains("--channel edge --adopt --bin .cargo/bin/latch"));
+    }
+
     #[test]
     fn require_compatible_successor() {
         let mut build = Build::current();

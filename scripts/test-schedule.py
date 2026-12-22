@@ -48,7 +48,7 @@ class Schedule(unittest.TestCase):
     def test_ownership(self):
         with self.assertRaises(SystemExit):
             self.enable(adopt=False)
-        for receipt in ("v1.0.0 " + updates.digest(self.binary), "latest bogus"):
+        for receipt in ("v1.0.0 " + updates.digest(self.binary), "v1.0.0 bogus", "latest"):
             self.receipt.write_text(receipt)
             with self.assertRaises(SystemExit):
                 self.enable()
@@ -58,6 +58,25 @@ class Schedule(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.enable()
         self.assertFalse(self.calls)
+
+    def test_adopt_replaced_binary(self):
+        for channel, marker in (("edge", "edge:initial"), ("stable", "latest")):
+            for receipt in ("latest", f"edge:{HEAD}"):
+                with self.subTest(channel=channel, receipt=receipt):
+                    self.receipt.write_text(f"{receipt} bogus\n")
+                    before = self.receipt.read_bytes()
+                    with self.assertRaisesRegex(SystemExit, "--adopt"):
+                        updates.inspect(self.binary)
+                    with self.assertRaises(SystemExit):
+                        self.enable(channel, adopt=False)
+                    self.assertEqual(self.receipt.read_bytes(), before)
+                    self.enable(channel)
+                    self.assertEqual(self.receipt.read_text(), f"{marker} {updates.digest(self.binary)}\n")
+        self.receipt.write_text("latest bogus\n")
+        self.binary.write_text("#!/bin/sh\nexit 1\n")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.enable()
+        self.assertEqual(self.receipt.read_text(), "latest bogus\n")
 
     def test_native_updates(self):
         for system in ["Darwin", "Linux"]:
