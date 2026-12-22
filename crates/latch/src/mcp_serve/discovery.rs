@@ -6,14 +6,16 @@ pub(super) struct Published {
     pub(super) catalog: Option<Arc<Catalog>>,
     /// `None` once a call shows the catalog is out of date, or while a route is missing from it.
     pub(super) loaded_at: Option<Instant>,
+    /// Kept for tools that go away, so one that returns changed is still noticed.
+    seen: Arc<Seen>,
 }
 
-/// A catalog, and the tools in it that the client has not seen since they changed. Taken
-/// together, so a search still running never clears a tool for a call admitted before it.
+/// The catalog, and the definitions the client had received, as a request arrives. A call is
+/// refused when the two differ, so it never runs against a definition the client has not read.
 #[derive(Clone)]
 pub(super) struct Shown {
     pub(super) catalog: Arc<Catalog>,
-    pub(super) changed: Arc<BTreeSet<String>>,
+    pub(super) seen: Arc<Seen>,
 }
 
 impl Serve {
@@ -24,9 +26,16 @@ impl Serve {
     }
 
     pub(super) fn published(&self) -> Option<Shown> {
-        let catalog = self.state().catalog.clone()?;
-        let changed = catalog.changed();
-        Some(Shown { catalog, changed })
+        let state = self.state();
+        Some(Shown {
+            catalog: state.catalog.clone()?,
+            seen: Arc::clone(&state.seen),
+        })
+    }
+
+    /// Records what a delivered reply showed.
+    pub(super) fn received(&self, shown: Seen) {
+        Arc::make_mut(&mut self.state().seen).extend(shown);
     }
 
     async fn fetch(&self) -> Result<Found, String> {

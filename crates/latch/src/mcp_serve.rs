@@ -29,7 +29,7 @@ mod limit;
 mod modern;
 pub(crate) mod schema;
 mod skills;
-use catalog::{Catalog, Dispatch};
+use catalog::{Catalog, Dispatch, Seen};
 
 use admission::{Admission, Refusal, Ticket};
 use discovery::{Published, Shown, list_changed, stale};
@@ -178,7 +178,7 @@ pub(crate) async fn serve(
             }
             continue;
         }
-        let ticket = match admission.admit_after_write(&id).await {
+        let mut ticket = match admission.admit_after_write(&id).await {
             Ok(ticket) => ticket,
             Err(refusal) => {
                 let (code, message) = match refusal {
@@ -208,9 +208,13 @@ pub(crate) async fn serve(
         let serve = Arc::clone(&serve);
         let out = out_tx.clone();
         handlers.spawn(async move {
-            let (reply, announce) = serve
+            let (reply, announce, received) = serve
                 .answer(&id, &method, &params, negotiated, shown, legacy_session)
                 .await;
+            if !received.is_empty() {
+                let serve = Arc::clone(&serve);
+                ticket.on_delivery(move || serve.received(received));
+            }
             if !ticket.cancelled() {
                 let _ = out.send((reply, Some(ticket))).await;
             }
@@ -264,7 +268,8 @@ struct Serve {
 }
 
 impl Serve {
-    /// The reply, and whether the client should be told that the tool list changed.
+    /// The reply, whether the client should be told that the tool list changed, and the tool
+    /// definitions the client has once it reads the reply.
     /// `admitted` is the catalog published when the request was admitted.
     async fn answer(
         &self,
@@ -274,7 +279,7 @@ impl Serve {
         negotiated: Result<Option<modern::Modern>, Value>,
         admitted: Option<Shown>,
         legacy_session: bool,
-    ) -> (Value, bool) {
+    ) -> (Value, bool, Seen) {
         let paths = &self.paths;
         let local_router = &self.local_router;
         let compact = self.compact;
@@ -346,9 +351,10 @@ impl Serve {
         }
         let view = view.unwrap_or_else(|| Shown {
             catalog: Arc::default(),
-            changed: Arc::default(),
+            seen: Arc::default(),
         });
-        let changed = &view.changed;
+        let seen = &view.seen;
+        let mut received = Seen::new();
         let view = view.catalog.as_ref();
         let reply = if let Some(reply) = early {
             reply
@@ -374,7 +380,10 @@ impl Serve {
                     })
                 }
                 "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
-                "tools/list" => json!({"jsonrpc":"2.0","id":id,"result":{"tools":view.listed}}),
+                "tools/list" => {
+                    received = view.listing();
+                    json!({"jsonrpc":"2.0","id":id,"result":{"tools":view.listed}})
+                }
                 "tools/call" => {
                     handle_tools_call(
                         paths,
@@ -382,7 +391,8 @@ impl Serve {
                         compact,
                         read_only,
                         view,
-                        changed,
+                        seen,
+                        &mut received,
                         allowed_set.as_ref(),
                         effective_servers.as_deref(),
                         repo_blocked,
@@ -469,15 +479,15 @@ impl Serve {
             self.state().loaded_at = None;
             announce |= !view.compact;
         }
-        if matches!(method, "tools/call" | "tasks/get") {
-            limit::bound(&mut reply);
+        if matches!(method, "tools/call" | "tasks/get") && !limit::bound(&mut reply) {
+            received.clear();
         }
         let reply = if era.is_some() {
             modern::decorate(reply)
         } else {
             reply
         };
-        (reply, announce)
+        (reply, announce, received)
     }
 }
 
@@ -488,7 +498,8 @@ async fn handle_tools_call(
     compact: bool,
     read_only: bool,
     catalog: &Catalog,
-    changed: &BTreeSet<String>,
+    seen: &Seen,
+    received: &mut Seen,
     allowed_set: Option<&BTreeSet<String>>,
     allowed_slice: Option<&[String]>,
     repo_blocked: &BTreeSet<String>,
@@ -514,8 +525,8 @@ async fn handle_tools_call(
         let Some(script) = args.get("script").and_then(Value::as_str) else {
             return rpc_error(id, -32602, "eval requires string argument 'script'");
         };
-        return match run_eval_luau(paths, local_router, script, allowed_slice, repo_blocked_vec)
-            .await
+        let blocked = repo_blocked_vec;
+        return match run_eval_luau(paths, local_router, script, allowed_slice, blocked, seen).await
         {
             Ok(val) => {
                 let text = serde_json::to_string(&val).unwrap_or_else(|_| "null".to_owned());
@@ -538,12 +549,15 @@ async fn handle_tools_call(
         };
     }
 
-    let (wire_target, call_args, selection) =
-        match catalog.resolve(tool_name, args, compact, changed) {
-            Ok(Dispatch::Call(target, args, selection)) => (target, args, selection),
-            Err(why) => return rpc_error(id, -32602, &why),
-            Ok(Dispatch::Search(result)) => return json!({"jsonrpc":"2.0","id":id,"result":result}),
-        };
+    let (wire_target, call_args, selection) = match catalog.resolve(tool_name, args, compact, seen)
+    {
+        Ok(Dispatch::Call(target, args, selection)) => (target, args, selection),
+        Err(why) => return rpc_error(id, -32602, &why),
+        Ok(Dispatch::Search(result, shown)) => {
+            *received = shown;
+            return json!({"jsonrpc":"2.0","id":id,"result":result});
+        }
+    };
     let Ok(tool_id) = ToolId::parse_wire(&wire_target) else {
         return rpc_error(
             id,
@@ -673,12 +687,13 @@ async fn run_eval_luau(
     script: &str,
     allowed_slice: Option<&[String]>,
     blocked_tools: &[String],
+    seen: &Seen,
 ) -> Result<Value, EvalFailed> {
     let allowed_routes = allowed_slice.map(<[String]>::to_vec);
     let blocked_vec = blocked_tools.to_vec();
     if let Some(router) = local_router {
         return router
-            .eval_luau(script, allowed_routes, blocked_vec)
+            .eval_luau_seen(script, allowed_routes, blocked_vec, seen.clone())
             .await
             .map_err(|e| match e {
                 McpError::OutcomeUnknown(reason) => EvalFailed::Unknown(reason),
@@ -691,6 +706,7 @@ async fn run_eval_luau(
             script: script.to_owned(),
             allowed_routes,
             blocked_tools: blocked_vec,
+            seen: seen.clone(),
         },
     )
     .await;

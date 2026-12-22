@@ -82,6 +82,7 @@ impl Admission {
             ids: Arc::clone(&self.ids),
             freed: Arc::clone(&self.freed),
             key,
+            delivered: None,
             _slot: slot,
         })
     }
@@ -106,6 +107,8 @@ pub(super) struct Ticket {
     ids: Ids,
     freed: Arc<Notify>,
     key: String,
+    /// Runs once the reply is sure to be written.
+    delivered: Option<Box<dyn FnOnce() + Send>>,
     _slot: OwnedSemaphorePermit,
 }
 
@@ -114,16 +117,22 @@ impl Ticket {
         lock(&self.ids).get(&self.key).is_some_and(|e| e.cancelled)
     }
 
-    /// Marks the reply as being written, unless the client cancelled it first.
-    fn start_writing(&self) -> bool {
-        let mut ids = lock(&self.ids);
-        match ids.get_mut(&self.key) {
-            Some(entry) if !entry.cancelled => {
-                entry.writing = true;
-                true
-            }
-            _ => false,
+    /// Runs `then` when this reply goes out, and never if the client cancels it first.
+    pub(super) fn on_delivery(&mut self, then: impl FnOnce() + Send + 'static) {
+        self.delivered = Some(Box::new(then));
+    }
+
+    /// Marks the reply as being written, unless the client cancelled it first. What depends on
+    /// delivery runs before the write, so it holds by the time the client can act on the reply.
+    fn start_writing(&mut self) -> bool {
+        match lock(&self.ids).get_mut(&self.key) {
+            Some(entry) if !entry.cancelled => entry.writing = true,
+            _ => return false,
         }
+        if let Some(then) = self.delivered.take() {
+            then();
+        }
+        true
     }
 }
 
@@ -150,8 +159,8 @@ fn request_key(id: &Value) -> String {
 pub(super) fn spawn_writer(mut out_rx: mpsc::Receiver<(Value, Option<Ticket>)>) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
-        while let Some((reply, ticket)) = out_rx.recv().await {
-            if ticket.as_ref().is_some_and(|t| !t.start_writing()) {
+        while let Some((reply, mut ticket)) = out_rx.recv().await {
+            if ticket.as_mut().is_some_and(|t| !t.start_writing()) {
                 continue;
             }
             let Ok(mut encoded) = serde_json::to_string(&reply) else {
@@ -218,7 +227,7 @@ mod tests {
     #[tokio::test]
     async fn a_repeat_waits_while_its_reply_is_written() {
         let admission = Admission::new(2);
-        let ticket = admission.admit(&json!(5)).unwrap();
+        let mut ticket = admission.admit(&json!(5)).unwrap();
         assert!(ticket.start_writing());
         assert_eq!(admission.admit(&json!(5)).err(), Some(Refusal::Writing));
         let five = json!(5);
@@ -230,7 +239,8 @@ mod tests {
         let (repeat, ()) = tokio::join!(repeat, writer);
         assert!(repeat.is_ok());
 
-        let cancelled = admission.admit(&json!(6)).unwrap();
+        let mut cancelled = admission.admit(&json!(6)).unwrap();
+        cancelled.on_delivery(|| panic!("the client never got this reply"));
         admission.cancel(&json!(6));
         assert!(
             !cancelled.start_writing(),

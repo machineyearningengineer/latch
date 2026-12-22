@@ -5,6 +5,7 @@
 //! schema for the upstream to enforce, so an unusual schema never costs a working tool.
 use serde_json::{Value, json};
 use std::cell::Cell;
+use std::cmp::Ordering;
 
 /// Encoded once more inside a search result, this still fits one reply.
 const MAX_ESCAPED_BYTES: usize = 20_000;
@@ -112,8 +113,8 @@ fn under(keyword: &str) -> Option<Under> {
 }
 
 /// Whether any reference adds its fields to an object that also gets fields elsewhere.
-/// Closing the
-/// referenced schema would reject those other fields, so then only the root is closed.
+/// Closing the referenced schema would reject those other fields, so then only the root is
+/// closed.
 fn shares_reference(schema: &Value, shared: bool) -> bool {
     let Some(fields) = schema.as_object() else {
         return false;
@@ -148,7 +149,11 @@ fn undeclared_required(schema: &Value) -> bool {
 }
 
 /// Closes a tool's input to undeclared keys, or says why the tool must stay hidden.
+///
+/// A root that declares fields accepts only those, even if the upstream would take others, so
+/// that a mistyped name is caught here. One that declares nothing stays as free as it was.
 pub(crate) fn strict(schema: &mut Value) -> Result<(), &'static str> {
+    inline_root(schema);
     if schema["type"] != "object" {
         return Err("its input is not an object");
     }
@@ -161,12 +166,13 @@ pub(crate) fn strict(schema: &mut Value) -> Result<(), &'static str> {
     let root = schema.clone();
     let nested = !shares_reference(&root, false);
     tighten(schema, &root, true, nested)?;
+    let open = match schema.get("additionalProperties") {
+        Some(extra) => *extra != false,
+        None => schema.get("properties").is_none(),
+    };
     if schema.get("properties").is_none() {
         schema["properties"] = json!({});
     }
-    let open = schema
-        .get("additionalProperties")
-        .is_some_and(|extra| *extra != false);
     if declares_fields(schema) || !open {
         schema["additionalProperties"] = json!(false);
     }
@@ -174,6 +180,21 @@ pub(crate) fn strict(schema: &mut Value) -> Result<(), &'static str> {
         return Err("its input schema is over 20 KB");
     }
     Ok(())
+}
+
+/// Some generators write the whole input as one reference beside its definitions.
+fn inline_root(schema: &mut Value) {
+    let found = schema.get("$ref").and_then(|r| target(schema, r)).cloned();
+    if let (Some(Value::Object(found)), Some(fields)) = (found, schema.as_object_mut())
+        && !["properties", "required", "additionalProperties"]
+            .iter()
+            .any(|k| fields.contains_key(*k))
+    {
+        fields.remove("$ref");
+        for (keyword, value) in found {
+            fields.entry(keyword).or_insert(value);
+        }
+    }
 }
 
 fn tighten(
@@ -288,7 +309,30 @@ fn within(n: usize, min: &Value, max: &Value) -> bool {
 
 /// JSON Schema compares numbers by value, so `1` allows `1.0`.
 fn same(a: &Value, b: &Value) -> bool {
-    a == b || matches!((a.as_f64(), b.as_f64()), (Some(a), Some(b)) if a == b)
+    match (a, b) {
+        (Value::Number(_), Value::Number(_)) => order(a, b) == Some(Ordering::Equal),
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len() && a.iter().all(|(k, a)| b.get(k).is_some_and(|b| same(a, b)))
+        }
+        _ => a == b,
+    }
+}
+
+/// Compares two numbers. Whole ones compare exactly, past the 53 bits a float holds.
+fn order(a: &Value, b: &Value) -> Option<Ordering> {
+    #[allow(clippy::cast_possible_truncation)]
+    let whole = |n: &Value| {
+        let exact = n.as_i64().map(i128::from).or(n.as_u64().map(i128::from));
+        let float = || n.as_f64().filter(|f| f.fract() == 0.0 && f.abs() < 1e38);
+        exact.or_else(|| float().map(|f| f as i128))
+    };
+    match (whole(a), whole(b)) {
+        (Some(a), Some(b)) => Some(a.cmp(&b)),
+        _ => a.as_f64()?.partial_cmp(&b.as_f64()?),
+    }
 }
 
 struct Checker<'a> {
@@ -356,11 +400,13 @@ impl Checker<'_> {
             }
             return fail("is not one of the values its schema allows");
         }
-        if let Some(n) = value.as_f64()
-            && (schema["minimum"].as_f64().is_some_and(|m| n < m)
-                || schema["maximum"].as_f64().is_some_and(|m| n > m)
-                || schema["exclusiveMinimum"].as_f64().is_some_and(|m| n <= m)
-                || schema["exclusiveMaximum"].as_f64().is_some_and(|m| n >= m))
+        let is = |bound: &str, wrong: &[Ordering]| {
+            order(value, &schema[bound]).is_some_and(|found| wrong.contains(&found))
+        };
+        if is("minimum", &[Ordering::Less])
+            || is("maximum", &[Ordering::Greater])
+            || is("exclusiveMinimum", &[Ordering::Less, Ordering::Equal])
+            || is("exclusiveMaximum", &[Ordering::Greater, Ordering::Equal])
         {
             return fail("is out of range");
         }

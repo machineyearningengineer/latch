@@ -172,6 +172,10 @@ pub enum DataRequest {
         allowed_routes: Option<Vec<String>>,
         #[serde(default)]
         blocked_tools: Vec<String>,
+        /// The definition of each tool the caller last received, as a fingerprint by tool ID. A
+        /// script's call to one that has changed is refused.
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        seen: std::collections::BTreeMap<String, String>,
     },
     Logs {
         route: String,

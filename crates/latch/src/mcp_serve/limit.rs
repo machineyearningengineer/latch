@@ -9,7 +9,8 @@ const MAX_NAMED: usize = 3;
 const MAX_ERROR_CHARS: usize = 4000;
 
 /// Strips internal fields from a `tools/call` or `tasks/get` reply and cuts it to 32 KiB.
-pub(crate) fn bound(reply: &mut Value) {
+/// Returns whether the result is complete.
+pub(crate) fn bound(reply: &mut Value) -> bool {
     if let Some(Value::String(message)) = reply.pointer_mut("/error/message")
         && let Some((end, _)) = message.char_indices().nth(MAX_ERROR_CHARS)
     {
@@ -17,7 +18,7 @@ pub(crate) fn bound(reply: &mut Value) {
         message.push_str(" [cut by Latch]");
     }
     let Some(result) = reply.get_mut("result") else {
-        return;
+        return false;
     };
     clean(result);
     let target = if result["result"].is_object() {
@@ -27,6 +28,7 @@ pub(crate) fn bound(reply: &mut Value) {
     } else {
         result
     };
+    let whole = size(target) <= MAX_BYTES - ENVELOPE_BYTES;
     if !shrink(target, MAX_BYTES - ENVELOPE_BYTES) {
         let id = reply["id"].clone();
         *reply = json!({"jsonrpc":"2.0","id":id,"error":{
@@ -34,6 +36,15 @@ pub(crate) fn bound(reply: &mut Value) {
             "message":"Response exceeded 32 KiB. The call may have completed. Check before retrying."
         }});
     }
+    whole
+}
+
+/// Bytes of a result, without its media.
+fn size(result: &Value) -> usize {
+    let media = result["content"].as_array().map_or(0, |blocks| {
+        blocks.iter().filter_map(media).map(str::len).sum()
+    });
+    result.to_string().len().saturating_sub(media)
 }
 
 fn clean(result: &mut Value) {
@@ -121,10 +132,7 @@ fn cut(text: &mut String, mut room: usize) {
 
 /// Shortens an oversized result in place, first blocks first. Returns whether it now fits.
 fn shrink(result: &mut Value, max: usize) -> bool {
-    let blocks = result["content"].as_array().map_or(0, |blocks| {
-        blocks.iter().filter_map(media).map(str::len).sum()
-    });
-    let full = result.to_string().len().saturating_sub(blocks);
+    let full = size(result);
     if full <= max {
         return true;
     }
@@ -179,8 +187,10 @@ fn shrink(result: &mut Value, max: usize) -> bool {
         let label = name(block);
         if let Some(text) = text_mut(block) {
             let frame = size - text.chars().map(encoded_len).sum::<usize>();
-            cut(text, std::mem::take(&mut room).saturating_sub(frame));
-            if !text.is_empty() {
+            let left = room.saturating_sub(frame);
+            if text.chars().next().is_some_and(|c| encoded_len(c) <= left) {
+                cut(text, left);
+                room = 0;
                 return true;
             }
         }
@@ -311,6 +321,16 @@ mod tests {
         assert!(McpCallResult::is_outcome_unknown(&direct["result"]));
         let task = bounded(json!({"taskId":"t","status":"completed","result":lost}));
         assert!(McpCallResult::is_outcome_unknown(&task["result"]["result"]));
+    }
+
+    #[test]
+    fn a_resource_that_cannot_fit_leaves_its_room_to_the_next_block() {
+        let r = bounded(json!({"content":[
+            text(&"a".repeat(25_000)),
+            {"type":"resource","resource":{"uri":format!("file:///{}", "u".repeat(8_000)),"text":"t"}},
+            text("IMPORTANT")
+        ]}));
+        assert_eq!(r["result"]["content"][1]["text"], "IMPORTANT");
     }
 
     #[test]

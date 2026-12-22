@@ -29,7 +29,7 @@ impl SlowRoutes {
             Some(tried) if tried.elapsed() < RETRY_AFTER => None,
             Some(tried) => {
                 *tried = Instant::now();
-                Some(RETRY_WAIT)
+                Some(RETRY_WAIT.min(healthy))
             }
         })
     }
@@ -55,23 +55,38 @@ impl McpRouter {
         route_filter: Option<&str>,
         allowed: Option<&BTreeSet<String>>,
     ) -> (Vec<NamespacedTool>, Vec<String>) {
+        self.discover_within(ROUTE_WAIT, query, route_filter, allowed)
+            .await
+    }
+
+    async fn discover_within(
+        self: &Arc<Self>,
+        wait: Duration,
+        query: &str,
+        route_filter: Option<&str>,
+        allowed: Option<&BTreeSet<String>>,
+    ) -> (Vec<NamespacedTool>, Vec<String>) {
         let mut routes: Vec<String> = match route_filter {
             Some(r) => vec![r.to_owned()],
             None => self.config.read().await.routes.keys().cloned().collect(),
         };
         routes.retain(|r| allowed.is_none_or(|a| a.contains(r)));
-        let listings: Vec<_> = futures_util::stream::iter(routes)
-            .map(|route| async move {
-                let tools = self.list_within(&route, ROUTE_WAIT).await;
-                (route, tools)
+        // One deadline for all of them, however many are slow.
+        let deadline = Instant::now() + wait;
+        let mut listings: Vec<_> = futures_util::stream::iter(routes.into_iter().enumerate())
+            .map(|(at, route)| async move {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let tools = self.list_within(&route, left).await;
+                (at, route, tools)
             })
-            .buffered(PARALLEL_ROUTES)
+            .buffer_unordered(PARALLEL_ROUTES)
             .collect()
             .await;
+        listings.sort_unstable_by_key(|(at, ..)| *at);
         let needle = query.to_ascii_lowercase();
         let mut matches = Vec::new();
         let mut unavailable = Vec::new();
-        for (route, tools) in listings {
+        for (_, route, tools) in listings {
             let Some(tools) = tools else {
                 unavailable.push(route);
                 continue;
@@ -95,7 +110,7 @@ impl McpRouter {
     ) -> Option<Vec<NamespacedTool>> {
         let wait = self.slow_routes.wait(route, wait)?;
         let (router, name) = (Arc::clone(self), route.to_owned());
-        let listing = tokio::spawn(async move {
+        let mut listing = tokio::spawn(async move {
             let tools = router.list_tools(&name).await;
             if tools.is_ok() {
                 router.slow_routes.with(|slow| slow.remove(&name));
@@ -104,13 +119,17 @@ impl McpRouter {
             }
             tools
         });
-        match tokio::time::timeout(wait, listing).await {
-            Ok(done) => done.ok()?.ok(),
-            Err(_) => {
-                self.slow_routes.mark(route);
-                None
-            }
+        if let Ok(done) = tokio::time::timeout(wait, &mut listing).await {
+            return done.ok()?.ok();
         }
+        self.slow_routes.mark(route);
+        // It may have finished, and cleared its mark, just before it was marked again.
+        if listing.is_finished() {
+            let tools = listing.await.ok()?.ok()?;
+            self.slow_routes.with(|slow| slow.remove(route));
+            return Some(tools);
+        }
+        None
     }
 }
 
@@ -119,15 +138,13 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
 
-    #[tokio::test]
-    async fn a_slow_route_is_passed_over_then_found_once_it_starts() {
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = StatePaths::from_root(tmp.path().to_owned(), None);
+    fn router(dir: &std::path::Path, routes: &[(String, &str)]) -> Arc<McpRouter> {
+        let paths = StatePaths::from_root(dir.to_owned(), None);
         paths.ensure_dirs().unwrap();
         let fixture = include_str!("../../../tests/fixtures/mcp.py");
         let mut config = String::new();
-        for (route, delay) in [("quick", "0"), ("slow", "1"), ("broken", "1); exit(1")] {
-            let script = tmp.path().join(format!("{route}.py"));
+        for (route, delay) in routes {
+            let script = dir.join(format!("{route}.py"));
             std::fs::write(
                 &script,
                 format!("import time\ntime.sleep({delay})\n{fixture}"),
@@ -136,11 +153,33 @@ mod tests {
             config += &format!(
                 "[routes.{route}]\nkind=\"stdio\"\ncommand=\"python3\"\nargs=[\"{}\",\"{route}\",\"{}\"]\nlifecycle=\"keep-alive\"\n",
                 script.display(),
-                tmp.path().join("trace").display()
+                dir.join("trace").display()
             );
         }
         std::fs::write(&paths.config_file, config).unwrap();
-        let router = McpRouter::new(paths, MasterKey::generate().unwrap()).unwrap();
+        McpRouter::new(paths, MasterKey::generate().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn many_slow_routes_share_one_wait() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut routes: Vec<_> = (0..9).map(|i| (format!("r{i}"), "30")).collect();
+        routes.push(("s".into(), "0"));
+        let router = router(tmp.path(), &routes);
+        let wait = Duration::from_secs(2);
+        let started = Instant::now();
+        let (_, unavailable) = router.discover_within(wait, "", None, None).await;
+        assert!(started.elapsed() < wait * 3 / 2, "{:?}", started.elapsed());
+        assert!(unavailable.starts_with(&["r0".to_owned(), "r1".to_owned()]));
+        assert!(unavailable.len() >= 9);
+        let _ = tokio::time::timeout(Duration::from_millis(100), router.shutdown()).await;
+    }
+
+    #[tokio::test]
+    async fn a_slow_route_is_passed_over_then_found_once_it_starts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let routes = [("quick", "0"), ("slow", "1"), ("broken", "1); exit(1")];
+        let router = router(tmp.path(), &routes.map(|(r, d)| (r.to_owned(), d)));
         assert!(
             router
                 .list_within("slow", Duration::from_millis(100))

@@ -1,6 +1,7 @@
 //! Scoped bridge from compact scripts to normal MCP calls.
 use super::eval::{DEFAULT_WALL_CLOCK_TIMEOUT, EvalError, EvalHost};
 use super::*;
+use crate::mcp_serve::catalog::Seen;
 use std::future::Future;
 use std::pin::Pin;
 impl McpRouter {
@@ -15,10 +16,24 @@ impl McpRouter {
         allowed_routes: Option<Vec<String>>,
         blocked_tools: Vec<String>,
     ) -> Result<Value, McpError> {
+        self.eval_luau_seen(script, allowed_routes, blocked_tools, Seen::new())
+            .await
+    }
+
+    /// [`Self::eval_luau`] for a caller that received the tool definitions in `seen`. A
+    /// `latch.call` to a tool that changed since is refused.
+    pub async fn eval_luau_seen(
+        self: &Arc<Self>,
+        script: &str,
+        allowed_routes: Option<Vec<String>>,
+        blocked_tools: Vec<String>,
+        seen: Seen,
+    ) -> Result<Value, McpError> {
         struct RouterEvalHost {
             router: Arc<McpRouter>,
             allowed_routes: Option<BTreeSet<String>>,
             blocked_tools: BTreeSet<String>,
+            seen: Seen,
         }
 
         impl RouterEvalHost {
@@ -61,6 +76,9 @@ impl McpRouter {
                         &entry.input_schema,
                         &entry.annotations,
                     );
+                    if self.seen.get(&wire_tool).is_some_and(|s| *s != selection) {
+                        return Err(crate::mcp_serve::catalog::CHANGED.into());
+                    }
                     crate::mcp_serve::catalog::normalize(&mut entry)
                         .map_err(|why| format!("tool '{wire_tool}' is hidden: {why}"))?;
                     crate::mcp_serve::schema::check(&entry.input_schema, &arguments)?;
@@ -112,6 +130,7 @@ impl McpRouter {
             router: Arc::clone(self),
             allowed_routes: allowed_set,
             blocked_tools: blocked_set,
+            seen,
         });
         self.eval_pool
             .run_script(script, host, DEFAULT_WALL_CLOCK_TIMEOUT)

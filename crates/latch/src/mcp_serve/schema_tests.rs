@@ -200,3 +200,53 @@ fn a_union_error_names_the_shape_the_caller_meant() {
         "arguments.source.typ is not a declared field"
     );
 }
+
+#[test]
+fn numbers_compare_by_value_at_any_depth_and_size() {
+    let s = tightened(object(json!({
+        "same":{"const":{"a":[1,{"b":2}]}},
+        "pick":{"enum":[[1],"x"]},
+        "big":{"type":"integer","exclusiveMinimum":9_007_199_254_740_992_u64}
+    })));
+    for good in [
+        json!({"same":{"a":[1.0,{"b":2.0}]}}),
+        json!({"pick":[1.0]}),
+        json!({"big":9_007_199_254_740_993_u64}),
+    ] {
+        check(&s, &good).unwrap();
+    }
+    for bad in [
+        json!({"same":{"a":[1.0,{"b":2.5}]}}),
+        json!({"same":{"a":[1,{"b":2,"c":3}]}}),
+        json!({"pick":[1,1]}),
+        json!({"big":9_007_199_254_740_992_u64}),
+    ] {
+        assert!(check(&s, &bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn a_root_reference_is_inlined_and_an_empty_root_stays_free() {
+    let s = tightened(json!({"$ref":"#/definitions/Args","definitions":{
+        "Args":{"type":"object","properties":{"n":{"$ref":"#/definitions/N"}},"required":["n"]},
+        "N":{"type":"integer"}
+    }}));
+    check(&s, &json!({"n":1})).unwrap();
+    for bad in [json!({}), json!({"n":"1"}), json!({"n":1,"m":1})] {
+        assert!(check(&s, &bad).is_err());
+    }
+    for looped in [
+        json!({"$ref":"#"}),
+        json!({"type":"object","$ref":"#/$defs/A","$defs":{"A":{"$ref":"#/$defs/A"}}}),
+    ] {
+        assert!(strict(&mut looped.clone()).is_err());
+    }
+    check(&tightened(json!({"type":"object"})), &json!({"any":1})).unwrap();
+    assert!(check(&tightened(object(json!({}))), &json!({"any":1})).is_err());
+    let err = check(
+        &tightened(json!({"type":"object"})),
+        &json!({"password":"x"}),
+    )
+    .unwrap_err();
+    assert!(err.contains("credential"));
+}

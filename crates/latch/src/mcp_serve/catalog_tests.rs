@@ -16,12 +16,19 @@ fn compact(tools: Vec<NamespacedTool>) -> Catalog {
     Catalog::new(tools, true, false)
 }
 
-fn rows(catalog: &Catalog, args: Value) -> Vec<Value> {
-    let Ok(Dispatch::Search(found)) = catalog.resolve(SEARCH, args, false, &catalog.changed())
+/// Rows of a search, and the definitions it delivers.
+fn search(catalog: &Catalog, args: Value) -> (Vec<Value>, Seen) {
+    let Ok(Dispatch::Search(found, seen)) = catalog.resolve(SEARCH, args, false, &Seen::new())
     else {
         panic!("not a search")
     };
-    serde_json::from_str(found["content"][0]["text"].as_str().unwrap()).unwrap()
+    let text = found["content"][0]["text"].as_str().unwrap();
+    assert!(crate::mcp_serve::limit::bound(&mut json!({"result":found})));
+    (serde_json::from_str(text).unwrap(), seen)
+}
+
+fn rows(catalog: &Catalog, args: Value) -> Vec<Value> {
+    search(catalog, args).0
 }
 
 fn names(catalog: &Catalog, query: &str) -> Vec<String> {
@@ -86,9 +93,14 @@ fn the_first_five_matches_carry_a_schema_and_a_large_one_costs_no_row() {
     let fields: serde_json::Map<_, _> = (0..400)
         .map(|i| (format!("field_{i}"), json!({"type":"string"})))
         .collect();
+    for large in [0, 1] {
+        let mut tools = tools.clone();
+        tools[large].input_schema = json!({"type":"object","properties":fields});
+        expected = [true, true, true, true, true, false, false, false];
+        expected[large] = false;
+        assert_eq!(schemas(&tools), expected);
+    }
     tools[1].input_schema = json!({"type":"object","properties":fields});
-    expected[1] = false;
-    assert_eq!(schemas(&tools), expected);
     let alone = rows(&compact(tools), json!({"query":"real__page_1"}));
     assert!(alone[0]["inputSchema"].is_object());
 }
@@ -163,25 +175,89 @@ fn search_is_offered_while_every_route_is_starting() {
 }
 
 #[test]
-fn a_changed_tool_is_refused_until_a_search_shows_its_schema() {
+fn a_tool_that_differs_from_what_the_client_received_is_refused() {
     let call = json!({"tool":"real__get_page","arguments":{}});
-    let refused = |catalog: &Catalog| matches!(catalog.resolve(WRITE, call.clone(), false, &catalog.changed()), Err(why) if why == CHANGED);
+    let refused = |catalog: &Catalog, seen: &Seen| matches!(catalog.resolve(WRITE, call.clone(), false, seen), Err(why) if why == CHANGED);
     let others = || (0..6).map(|i| tool("real", &format!("other_{i}"), "Other"));
     let old = compact(others().chain([tool("real", "get_page", "")]).collect());
+    let seen = search(&old, json!({"query":"real__get_page"})).1;
+    assert_eq!(seen.len(), 1);
+    assert!(!refused(&old, &seen));
+
+    // It goes away, then comes back different.
+    let gone = Catalog::renew(Some(&old), others().collect(), vec![], true, false);
     let mut page = tool("real", "get_page", "");
     page.input_schema["properties"]["url"] = json!({"type":"string"});
     let tools: Vec<_> = others().chain([page]).collect();
-    let fresh = Catalog::renew(Some(&old), tools.clone(), vec![], true, false);
-    assert!(!refused(&old) && refused(&fresh));
-    // Neither another search nor browsing shows the new schema.
-    names(&fresh, "other");
-    rows(&fresh, json!({}));
-    // The refusal outlives another refresh.
-    let fresh = Catalog::renew(Some(&fresh), tools, vec![], true, false);
-    assert!(refused(&fresh));
-    // A call that arrived before the search answered is still refused.
-    let earlier = fresh.changed();
-    names(&fresh, "page");
-    assert!(!refused(&fresh));
-    assert!(fresh.resolve(WRITE, call.clone(), false, &earlier).is_err());
+    let back = Catalog::renew(Some(&gone), tools, vec![], true, false);
+    assert!(refused(&back, &seen));
+    // Browsing shows no schema, so it settles nothing.
+    assert!(search(&back, json!({})).1.is_empty());
+    let shown = search(&back, json!({"query":"real__get_page"})).1;
+    assert!(!refused(&back, &shown));
+
+    // Listed directly, `tools/list` is what delivers definitions.
+    assert_eq!(
+        Catalog::new(vec![tool("a", "b", "")], false, false)
+            .listing()
+            .len(),
+        1
+    );
+    assert!(back.listing().is_empty());
+}
+
+#[test]
+fn a_page_never_continues_in_another_catalog() {
+    let tools = |from: usize| -> Vec<_> {
+        (from..150)
+            .map(|i| tool("real", &format!("page_{i:03}"), &"long text ".repeat(20)))
+            .collect()
+    };
+    let first = compact(tools(1));
+    let next = rows(&first, json!({})).last().unwrap()["nextOffset"].clone();
+    let page = |catalog: &Catalog, offset: &Value| {
+        catalog
+            .resolve(SEARCH, json!({"offset":offset}), false, &Seen::new())
+            .map(|_| ())
+    };
+    let same = Catalog::renew(Some(&first), tools(1), vec![], true, false);
+    page(&same, &next).unwrap();
+    let changed = Catalog::renew(Some(&same), tools(0), vec![], true, false);
+    assert!(page(&changed, &next).unwrap_err().contains("Search again"));
+    let next = rows(&changed, json!({})).last().unwrap()["nextOffset"].clone();
+    page(&changed, &next).unwrap();
+    assert!(page(&first, &next).is_err());
+}
+
+#[test]
+fn one_tool_with_a_large_schema_and_description_arrives_whole() {
+    let mut large = tool("real", "large", &"\u{1f600}\"".repeat(2_000));
+    let fields: serde_json::Map<_, _> = (0..440)
+        .map(|i| (format!("field_{i}"), json!({"type":"string"})))
+        .collect();
+    large.input_schema = json!({"type":"object","properties":fields});
+    // `search` checks that the reply was not cut.
+    let (found, seen) = search(&compact(vec![large]), json!({"query":"real__large"}));
+    assert_eq!(
+        found[0]["inputSchema"]["properties"]
+            .as_object()
+            .unwrap()
+            .len(),
+        440
+    );
+    assert!(found[0]["description"].as_str().unwrap().len() > 500);
+    assert_eq!(seen.len(), 1);
+}
+
+#[test]
+fn an_exact_name_wins_over_the_same_name_in_another_case() {
+    let catalog = compact(vec![
+        tool("real", "getItem", ""),
+        tool("real", "getitem", ""),
+        tool("real", "find_post", ""),
+    ]);
+    assert_eq!(names(&catalog, "real__getitem"), ["real__getitem"]);
+    assert_eq!(names(&catalog, "real__getItem"), ["real__getItem"]);
+    assert_eq!(names(&catalog, "REAL__GETITEM").len(), 2);
+    assert_eq!(names(&catalog, "findPost")[0], "real__find_post");
 }

@@ -2,8 +2,7 @@
 use super::schema;
 use crate::pipe::mcp::NamespacedTool;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
 
 const SEARCH: &str = "search_tools";
 const READ: &str = "read_tool";
@@ -36,6 +35,10 @@ impl Entry {
             }),
             Err(why) => Err((tool.wire_name, why)),
         }
+    }
+
+    fn seen(&self) -> (String, String) {
+        (self.tool.wire_name.clone(), self.selection.clone())
     }
 
     /// 3 for a word in the name, 1 for one in the description, else 0.
@@ -175,7 +178,7 @@ fn direct(t: &NamespacedTool) -> Value {
 }
 
 pub(crate) const CHANGED: &str =
-    "Tool definition changed. Search for it again, or refresh tools/list, before retrying.";
+    "Tool definition changed. Search for its exact name, or refresh tools/list, before retrying.";
 
 /// The schema with long decimals rounded. Their last digit can move when the daemon passes
 /// them on as JSON.
@@ -212,8 +215,12 @@ pub(crate) fn matches_selection(
     fingerprint(&def.input_schema, &def.annotations) == expected
 }
 
+/// The definition of each tool the client last received, as a fingerprint by tool ID.
+pub type Seen = BTreeMap<String, String>;
+
 pub enum Dispatch {
-    Search(Value),
+    /// A result, and the definitions the client has once it is delivered.
+    Search(Value, Seen),
     Call(String, Value, String),
 }
 
@@ -227,8 +234,8 @@ pub struct Catalog {
     pub unavailable: Vec<String>,
     /// What the upstreams sent, to carry a route over while it is unavailable.
     source: Vec<NamespacedTool>,
-    /// Tools that changed since the model last saw them. A search that shows one clears it.
-    changed: std::sync::Mutex<Arc<BTreeSet<String>>>,
+    /// Counts the catalogs with other tools or another order before this one.
+    generation: u64,
     pub compact: bool,
 }
 impl Catalog {
@@ -257,25 +264,21 @@ impl Catalog {
         let mut fresh = Self::build(tools, unavailable, compact, read_only);
         fresh.source = source;
         if let Some(old) = old {
-            let mut changed = BTreeSet::clone(&old.changed());
-            changed.extend(fresh.tools.iter().filter_map(|e| {
-                let before = old
-                    .tools
-                    .iter()
-                    .find(|o| o.tool.wire_name == e.tool.wire_name)?;
-                (before.selection != e.selection).then(|| e.tool.wire_name.clone())
-            }));
-            fresh.changed = Arc::new(changed).into();
+            let same = old.tools.len() == fresh.tools.len()
+                && old.tools.iter().zip(&fresh.tools).all(|(a, b)| {
+                    a.tool.wire_name == b.tool.wire_name
+                        && a.selection == b.selection
+                        && a.full == b.full
+                });
+            fresh.generation = old.generation + u64::from(!same);
         }
         fresh
     }
 
-    /// Tools to refuse until a search shows them again.
-    pub fn changed(&self) -> Arc<BTreeSet<String>> {
-        self.changed
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+    /// The definitions a client has after reading [`Self::listed`].
+    pub fn listing(&self) -> Seen {
+        let direct = self.tools.iter().filter(|_| !self.compact);
+        direct.map(Entry::seen).collect()
     }
 
     fn build(
@@ -385,13 +388,13 @@ impl Catalog {
 
     /// Turns a client's call into a search result or one upstream call. The error tells the
     /// caller what to fix; nothing has reached an upstream yet.
-    /// `changed` is what [`Self::changed`] held when the call arrived.
+    /// `seen` is what the client had received when the call arrived.
     pub fn resolve(
         &self,
         name: &str,
         args: Value,
         legacy: bool,
-        changed: &BTreeSet<String>,
+        seen: &Seen,
     ) -> Result<Dispatch, String> {
         const UNKNOWN: &str = "Unknown tool. Check the listed name and caller.";
         let (id, inner) = if self.compact {
@@ -413,7 +416,8 @@ impl Catalog {
                 )?;
             check_wrapper_args(key, &def["inputSchema"], &args)?;
             if key == SEARCH {
-                return Ok(Dispatch::Search(self.search(&args, name == "search")));
+                let (result, shown) = self.search(&args, name == "search")?;
+                return Ok(Dispatch::Search(result, shown));
             }
             (
                 args["tool"].as_str().ok_or(UNKNOWN)?.to_owned(),
@@ -432,38 +436,43 @@ impl Catalog {
             .iter()
             .find(|e| e.tool.wire_name == id)
             .ok_or("Unknown tool ID. Use a name returned by search_tools.")?;
+        if seen.get(&id).is_some_and(|known| *known != entry.selection) {
+            return Err(CHANGED.into());
+        }
         let caller = group(&entry.tool);
         if self.compact && name != caller && !(legacy && name == "call") {
             return Err(format!("Call this tool with {caller}."));
-        }
-        if self.compact && changed.contains(&id) {
-            return Err(CHANGED.into());
         }
         schema::check(&entry.tool.input_schema, &inner)?;
         Ok(Dispatch::Call(id, inner, entry.selection.clone()))
     }
 
-    fn search(&self, args: &Value, legacy: bool) -> Value {
-        let query = args["query"]
-            .as_str()
-            .unwrap_or_default()
-            .trim()
-            .to_lowercase();
+    fn search(&self, args: &Value, legacy: bool) -> Result<(Value, Seen), String> {
+        let query = args["query"].as_str().unwrap_or_default().trim();
+        let cursor = args["offset"].as_u64().unwrap_or(0);
+        let offset = cursor % PAGES;
+        if cursor > 0 && cursor / PAGES != self.generation {
+            return Err("The tools changed since that page. Search again without offset.".into());
+        }
         let mut found: Vec<&Entry> = self
             .tools
             .iter()
             .filter(|e| args["route"].as_str().is_none_or(|r| r == e.tool.route))
             .collect();
-        if let Some(exact) = found
-            .iter()
-            .find(|e| e.tool.wire_name.to_lowercase() == query)
-        {
-            found = vec![exact];
+        let exact = |same: &dyn Fn(&str) -> bool| -> Vec<&Entry> {
+            let named = found.iter().filter(|e| same(&e.tool.wire_name));
+            named.copied().collect()
+        };
+        let mut named = exact(&|name| name == query);
+        if named.is_empty() {
+            named = exact(&|name| name.to_lowercase() == query.to_lowercase());
+        }
+        if !named.is_empty() {
+            found = named;
         } else if !query.is_empty() {
-            found = rank(found, &query);
+            found = rank(found, query);
         }
         let single = found.len() == 1;
-        let offset = args["offset"].as_u64().unwrap_or(0);
         let mut results = Vec::new();
         if !legacy && found.is_empty() {
             results.push(json!({"note":"No tool matched. Try another word, or browse one route.","routes":self.routes()}));
@@ -472,8 +481,8 @@ impl Catalog {
             results.push(json!({"note":"These routes did not answer, so tools may be missing. Search again later.","unavailable":self.unavailable}));
         }
         let notes = results.len();
-        let mut shown = Vec::new();
-        let mut size = 0;
+        let mut shown = Seen::new();
+        let (mut rows, mut schemas) = (0, 0);
         let mut next = None;
         for (at, entry) in found
             .iter()
@@ -481,31 +490,15 @@ impl Catalog {
             .skip(usize::try_from(offset).unwrap_or(usize::MAX))
         {
             let tool = &entry.tool;
-            let description = if single && !entry.full.is_empty() {
-                entry.full.chars().take(4000).collect()
-            } else {
-                tool.description.clone().unwrap_or_default()
-            };
             let mut row = if legacy {
                 json!(tool)
             } else {
                 json!({"name":tool.wire_name,"caller":group(tool)})
             };
-            row["description"] = json!(description);
-            if !legacy && !query.is_empty() && at < WITH_SCHEMA {
-                row["inputSchema"] = tool.input_schema.clone();
-            }
-            if size + row.to_string().len() > 12000
-                && results.len() > notes
-                && let Some(fields) = row.as_object_mut()
-                && !legacy
-            {
-                // A large schema should not push a good match off the page.
-                fields.remove("inputSchema");
-            }
-            size += row.to_string().len();
-            if size > 12000 && results.len() > notes {
-                let cursor = offset + (results.len() - notes) as u64;
+            row["description"] = json!(tool.description);
+            rows += encoded(&row);
+            if rows > PAGE_BYTES && results.len() > notes {
+                let cursor = self.generation * PAGES + offset + (results.len() - notes) as u64;
                 if legacy {
                     next = Some(cursor);
                 } else {
@@ -513,20 +506,50 @@ impl Catalog {
                 }
                 break;
             }
-            if row.get("inputSchema").is_some() || legacy {
-                shown.push(&tool.wire_name);
+            // A large schema should not push other matches off the page.
+            if !legacy && !query.is_empty() && at < WITH_SCHEMA {
+                let size = encoded(&tool.input_schema);
+                if single || schemas + size <= SCHEMA_BYTES {
+                    schemas += size;
+                    row["inputSchema"] = tool.input_schema.clone();
+                }
+            }
+            if single && !entry.full.is_empty() {
+                let first = |n| json!(entry.full.chars().take(n).collect::<String>());
+                let mut room = 4000;
+                row["description"] = first(room);
+                while encoded(&row) > SINGLE_BYTES && room > 0 {
+                    room /= 2;
+                    row["description"] = first(room);
+                }
+            }
+            if legacy || row.get("inputSchema").is_some() {
+                shown.extend([entry.seen()]);
             }
             results.push(row);
         }
-        Arc::make_mut(&mut self.changed.lock().unwrap_or_else(|e| e.into_inner()))
-            .retain(|name| !shown.contains(&name));
         let mut response = json!({"content":[{"type":"text","text":json!(results).to_string()}]});
         if let Some(offset) = next {
             response["nextOffset"] = json!(offset);
         }
-        response
+        Ok((response, shown))
     }
 }
+
+/// Size inside a result, where JSON is text and so encoded twice.
+fn encoded(value: &Value) -> usize {
+    json!(value.to_string()).to_string().len()
+}
+
+/// Together under the reply limit, so a page is never cut.
+const PAGE_BYTES: usize = 14_000;
+const SCHEMA_BYTES: usize = 12_000;
+/// One tool by itself. Its schema is at most 20,000 of these.
+const SINGLE_BYTES: usize = 28_000;
+
+/// An offset counts rows below this and catalog generations above it, so a page never
+/// continues in another catalog.
+const PAGES: u64 = 1_000_000;
 
 /// Search results that carry their input schema. The rest are for browsing.
 const WITH_SCHEMA: usize = 5;
@@ -560,6 +583,7 @@ fn rank<'a>(entries: Vec<&'a Entry>, query: &str) -> Vec<&'a Entry> {
             .collect();
     }
     // Part of a word, such as `scrap` for `webscraper`.
+    let query = &query.to_lowercase();
     entries
         .into_iter()
         .filter(|e| {

@@ -118,7 +118,7 @@ lifecycle="keep-alive"
         "read_tool",
         json!({"tool":"demo__ping"}),
         false,
-        &catalog.changed(),
+        &crate::mcp_serve::catalog::Seen::new(),
     ) else {
         panic!("read missing")
     };

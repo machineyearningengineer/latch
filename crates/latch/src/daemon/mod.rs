@@ -636,8 +636,9 @@ async fn handle_data_conn(
             script,
             allowed_routes,
             blocked_tools,
+            seen,
         }) => match router
-            .eval_luau(&script, allowed_routes, blocked_tools)
+            .eval_luau_seen(&script, allowed_routes, blocked_tools, seen)
             .await
         {
             Ok(value) => DataResponse::EvalResult { value },

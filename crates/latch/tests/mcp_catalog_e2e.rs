@@ -399,7 +399,7 @@ fn searching_again_recovers_from_a_changed_tool() {
     forget_listings(dir);
     let refused = serve.call("write_tool", old.clone());
     assert!(
-        refused.to_string().contains("Search for it again"),
+        refused.to_string().contains("Search for its exact name"),
         "{refused}"
     );
     assert!(serve.search("page")[0]["inputSchema"]["properties"]["url"].is_object());
@@ -413,6 +413,80 @@ fn searching_again_recovers_from_a_changed_tool() {
         2
     );
     serve.stop();
+}
+
+/// What counts is the definition the client received, not the last one Latch fetched.
+#[test]
+fn a_change_the_client_never_received_stops_calls_and_scripts() {
+    let tool = |fields: Value| json!([{"name":"get_page","inputSchema":{"type":"object","properties":fields}}]);
+    let text = json!({"type":"string"});
+    std::thread::scope(|scope| {
+        for (daemon, compact) in [(false, true), (false, false), (true, true), (true, false)] {
+            let (tool, text) = (&tool, &text);
+            scope.spawn(move || {
+                // A short path, for the daemon's socket.
+                let tmp = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+                let dir = tmp.path();
+                Serve::configure(dir, &tool(json!({"id":text})), "on-demand");
+                if daemon {
+                    assert!(Serve::latch(dir, &["up"]).output().unwrap().status.success());
+                }
+                let mut serve = Serve::spawn(dir, if compact { &["--compact"] } else { &[] });
+                let learn = |serve: &mut Serve| {
+                    if compact {
+                        serve.search("real__get_page");
+                    } else {
+                        serve.request("tools/list", json!({}));
+                    }
+                };
+                let call = |serve: &mut Serve| {
+                    let arguments = json!({"id":"1"});
+                    if compact {
+                        serve.call("write_tool", json!({"tool":"real__get_page","arguments":arguments}))
+                    } else {
+                        serve.call("real__get_page", arguments)
+                    }
+                };
+                let script = json!({"script":"return latch.call('real__get_page', {id='1'})"});
+                learn(&mut serve);
+                assert!(call(&mut serve)["result"].is_object());
+
+                let tools = tool(json!({"id":text,"force":text})).to_string();
+                fs::write(dir.join("tools.json"), tools).unwrap();
+                fs::write(dir.join("tools.json.delay"), "1").unwrap();
+                forget_listings(dir);
+                // Latch fetches the new definition, but the client cancels before it arrives.
+                let stdin = serve.child.stdin.as_mut().unwrap();
+                for message in [
+                    json!({"jsonrpc":"2.0","id":"gone","method":"tools/list"}),
+                    json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"gone"}}),
+                ] {
+                    writeln!(stdin, "{message}").unwrap();
+                }
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                fs::remove_file(dir.join("tools.json.delay")).unwrap();
+                let calls = || fs::read_to_string(dir.join("calls")).unwrap().lines().count();
+                let refused = call(&mut serve);
+                assert!(refused.to_string().contains("definition changed"), "{refused}");
+                if compact {
+                    let refused = serve.call("eval", script.clone());
+                    assert!(refused.to_string().contains("definition changed"), "{refused}");
+                }
+                assert_eq!(calls(), 1);
+
+                learn(&mut serve);
+                assert!(call(&mut serve)["result"].is_object());
+                if compact {
+                    assert!(serve.call("eval", script)["result"].is_object());
+                }
+                assert_eq!(calls(), if compact { 3 } else { 2 });
+                serve.stop();
+                if daemon {
+                    assert!(Serve::latch(dir, &["up", "--stop"]).output().unwrap().status.success());
+                }
+            });
+        }
+    });
 }
 
 /// Discovery stops waiting after ten seconds, so the session starts without the server's tools.
@@ -483,6 +557,10 @@ struct Serve {
 
 impl Serve {
     fn start(dir: &Path, tools: &Value, lifecycle: &str) -> Self {
+        Self::configure(dir, tools, lifecycle);
+        Self::spawn(dir, &["--compact"])
+    }
+    fn configure(dir: &Path, tools: &Value, lifecycle: &str) {
         let script = dir.join("mock.py");
         fs::write(dir.join("tools.json"), tools.to_string()).unwrap();
         fs::write(
@@ -513,11 +591,18 @@ for line in sys.stdin:
             ),
         )
         .unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_latch"))
-            .args(["mcp", "serve", "--compact"])
+    }
+    fn latch(dir: &Path, args: &[&str]) -> Command {
+        let mut latch = Command::new(env!("CARGO_BIN_EXE_latch"));
+        latch
+            .args(args)
             .current_dir(dir)
             .env("LATCH_HOME", dir)
-            .env("LATCH_MASTER_KEY_FILE", dir.join("key"))
+            .env("LATCH_MASTER_KEY_FILE", dir.join("key"));
+        latch
+    }
+    fn spawn(dir: &Path, flags: &[&str]) -> Self {
+        let mut child = Self::latch(dir, &[&["mcp", "serve"], flags].concat())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
