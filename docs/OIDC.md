@@ -24,14 +24,18 @@ every `latch oidc` command and put the route in `hub.toml`.
    for that lease alone and never outlives it.
 5. AWS: latch signs the request with SigV4. Google Cloud: latch adds an
    `Authorization: Bearer` header. Before that, latch drops the caller's
-   `Authorization`, `Proxy-Authorization`, `Cookie` and API-key headers
-   (`x-api-key`, `x-goog-api-key`). On AWS it also drops the signing
-   headers it sets itself (`x-amz-date`, `x-amz-content-sha256`,
-   `x-amz-security-token`) and `x-amz-s3session-token` and
-   `x-amz-region-set`. Other headers pass through. The signature covers
-   the remaining `x-amz-*` headers (such as `x-amz-meta-*`),
-   `content-type`, `content-md5`, `range` and the `if-*` conditions; the
-   rest are sent unsigned. On Google routes the query string is sent as
+   `Authorization`, `Proxy-Authorization`, `Cookie`, `x-api-key`,
+   `x-goog-api-key`, `Host`, `Content-Length`, `Connection` and
+   `Transfer-Encoding` headers; a Hub also drops `dpop`. On AWS the
+   kernel's header filter drops more: `dpop`, `x-latch-*`, every
+   hop-by-hop header and any header `Connection` names, the signing
+   headers latch sets itself (`x-amz-date`, `x-amz-content-sha256`,
+   `x-amz-security-token`), and `x-amz-s3session-token` and
+   `x-amz-region-set`. The signature covers the remaining `x-amz-*`
+   headers (such as `x-amz-meta-*`), `content-type`, `content-md5`,
+   `range` and the `if-*` conditions; other headers go unsigned. The
+   laptop proxy refuses a request that carries browser headers (`Origin`,
+   `Referer`, `Sec-Fetch-*`). On Google routes the query string is sent as
    written, so keep credentials out of it.
 
 `latch revoke` stops forwarding at once and refuses new exchanges.
@@ -223,8 +227,10 @@ federated principals directly. The route URL must be
 **The older form.** A Hub route may instead take a workload token from an
 environment variable (`subject_token_env = "NAME"` instead of `grant`).
 It is exchanged and cached per lease in the same way, and the route URL
-has the same limit. Its `token_endpoint` must be omitted or exactly
-`https://sts.googleapis.com/v1/token`; a regional STS endpoint is refused.
+has the same limit. Its `token_endpoint` must be omitted (or empty) or
+name `https://sts.googleapis.com/v1/token`; a regional STS endpoint is
+refused. Only a test route may point it at a local mock: on a Hub one
+with `allow_loopback = true`, on a laptop one whose url is loopback.
 
 ## Grant names
 
@@ -324,8 +330,10 @@ unlock since boot); that is part of the live check.
 
 ## Live checks
 
-CI tests everything above with a mock STS, a mock S3 and a local issuer.
-Two scripts check real clouds by hand, with their own latch home:
+CI tests the flow with a mock STS, a mock S3 and a local issuer, using
+software keys. The Secure Enclave test is marked ignored, because CI has
+no Enclave, so the Enclave result above was measured by hand. Two scripts
+check real clouds by hand, with their own latch home:
 
 - `scripts/live/oidc-aws.sh`: issuer, IAM provider and role, S3 read
   through `latch run`, revoke.

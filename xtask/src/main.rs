@@ -154,6 +154,7 @@ fn run_optional_external_checks(root: &Path) -> Result<(), String> {
                 "scripts/render-homebrew-formula.sh",
                 "scripts/live/oidc-aws.sh",
                 "scripts/live/oidc-gcp.sh",
+                "scripts/live/common.sh",
             ],
         )?;
     }

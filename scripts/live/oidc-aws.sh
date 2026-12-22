@@ -12,8 +12,9 @@
 #   4. smoke    <role-arn> <bucket> <region> <key>  read via latch run, revoke, read again
 #   5. cleanup  <role-name>                       delete the role iam created (provider kept)
 #
-# On a Mac the issuer key is created in the Secure Enclave; allow it once if
-# macOS asks. Results are appended to <home>/oidc-live.log.
+# <site-dir> is empty or holds only what `latch oidc publish` wrote. On a
+# Mac the issuer key is created in the Secure Enclave; allow it once if
+# macOS asks. Results are appended to <home>/oidc-live.log. Needs python3.
 set -euo pipefail
 
 LATCH_HOME="${OIDC_LIVE_HOME:-$HOME/.latch-oidc-live}"
@@ -28,7 +29,9 @@ CREATED="$LATCH_HOME/iam-role"
 
 log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$LOG"; }
 die() { echo "error: $*" >&2; exit 1; }
-usage() { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+# shellcheck source=scripts/live/common.sh
+. "$(dirname "$0")/common.sh"
+usage() { awk 'NR > 1 && !/^#/ { exit } NR > 1 { sub(/^# ?/, ""); print }' "$0"; exit 2; }
 issuer_url() { "$LATCH" oidc status | awk '$1 == "issuer" { print $2 }'; }
 
 cmd="${1:-}"
@@ -42,10 +45,12 @@ esac
 case "$cmd" in
   issuer)
     [ $# -eq 2 ] || usage
+    check_site "$2" "$LATCH_HOME" "$HOME/.latch"
     if ! "$LATCH" oidc status >/dev/null 2>&1; then
       "$LATCH" oidc init --issuer "$1" --key "$KEY"
     fi
     "$LATCH" oidc publish --out "$2"
+    check_site "$2" "$LATCH_HOME" "$HOME/.latch"
     "$LATCH" oidc status | tee -a "$LOG"
     echo "upload $2 so that $1/.well-known/openid-configuration is served, then: $0 activate"
     ;;

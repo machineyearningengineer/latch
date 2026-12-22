@@ -118,11 +118,10 @@ machine.
 6. Destination limits: each OIDC route lists the services, regions and hosts
    it may reach. Before signing, latch drops the credential headers it knows
    (`Authorization`, `Proxy-Authorization`, `Cookie`, API-key headers, and
-   on AWS the SigV4 headers it sets plus `x-amz-s3session-token` and
-   `x-amz-region-set`), and refuses presigned `X-Amz-*` query parameters
-   on AWS. Other caller headers pass through; SigV4 covers the remaining
-   `x-amz-*` headers (such as `x-amz-meta-*`), the body's type and digest,
-   `range` and the `if-*` conditions.
+   on AWS `dpop`, the SigV4 headers it sets, `x-amz-s3session-token` and
+   `x-amz-region-set`) along with hop-by-hop headers, and refuses
+   presigned `X-Amz-*` query parameters on AWS. The full list, and what
+   SigV4 covers, is step 5 of the flow in OIDC.md.
 7. Request shape: the plan was one authorized-request type in the kernel
    (method, raw path, ordered query, host, allowed headers) shared by
    authorization and signing, with E2 building L9 on it; what was built
@@ -140,8 +139,9 @@ machine.
    a Hub. Existing GCP OIDC configuration (`subject_token_env`) keeps
    working under the same limits as the `grant` form: an
    `https://<service>.googleapis.com` url, and a `token_endpoint` that is
-   omitted or exactly `https://sts.googleapis.com/v1/token` (a regional
-   STS endpoint is refused). An AWS route needs a `grant`;
+   omitted or names `https://sts.googleapis.com/v1/token` (a regional
+   STS endpoint is refused; a loopback test route may name a local
+   mock). An AWS route needs a `grant`;
    `subject_token_env` is GCP only. There is no automatic migration. A route with OIDC never also uses a stored secret: if both are
    configured, its requests are refused until one is removed, so a
    migration cannot leave a long-lived key in use. A grant name used in `sub` is never reused
