@@ -192,6 +192,11 @@ fn to_prove(root: &Path, module_prefix: &str) -> Result<Vec<String>, String> {
                 "KNOWN_FAILING names `{name}`, which is not a harness"
             ));
         }
+        if REQUIRED.contains(name) {
+            return Err(format!(
+                "`{name}` is required and cannot be skipped; mark its law not proven instead"
+            ));
+        }
         if name.starts_with(module_prefix) {
             eprintln!("kani: skipping {name}: {why}");
         }
@@ -321,7 +326,9 @@ fn check_output(output: &str, expected: usize) -> Result<(), String> {
         let Some(rest) = line.trim().strip_prefix("** ") else {
             continue;
         };
-        let Some(counts) = rest.strip_suffix(" cover properties satisfied") else {
+        // `** N of M cover properties satisfied`, which may end with a note
+        // such as ` (2 unreachable)`.
+        let Some((counts, _)) = rest.split_once(" cover properties satisfied") else {
             continue;
         };
         let mut parts = counts.split(" of ");
@@ -344,10 +351,10 @@ fn check_inventory(found: &[String]) -> Result<(), String> {
     if let Some(missing) = REQUIRED.iter().find(|r| !found.iter().any(|h| h == *r)) {
         return Err(format!("required harness `{missing}` is missing"));
     }
-    if let Some(stray) = found
-        .iter()
-        .find(|h| !MEMCMP_BOUNDS.iter().any(|(law, _)| h.starts_with(law)))
-    {
+    if let Some(stray) = found.iter().find(|h| {
+        !h.split_once("::")
+            .is_some_and(|(module, _)| MEMCMP_BOUNDS.iter().any(|(law, _)| module.starts_with(law)))
+    }) {
         return Err(format!(
             "`{stray}` is not in a `lawN_` module with a MEMCMP_BOUNDS entry"
         ));
@@ -504,6 +511,10 @@ mod tests {
         all.push("other::harness".to_owned());
         assert!(check_inventory(&all).is_err());
         all.pop();
+        // A crate-root harness named like a law module is not in one.
+        all.push("law1_root".to_owned());
+        assert!(check_inventory(&all).is_err());
+        all.pop();
         let forward = all
             .iter()
             .position(|h| h == "law5_tool_wire::law5_tool_id_wire_bijective")
@@ -531,6 +542,12 @@ mod tests {
         assert!(check_output(RUN, 3).is_err());
         let unsatisfied = RUN.replace("2 of 2 cover", "1 of 2 cover");
         assert!(check_output(&unsatisfied, 2).is_err());
+        // Kani 0.68's line when assumptions make covers unreachable.
+        let unreachable = RUN.replace(
+            "2 of 2 cover properties satisfied",
+            "0 of 2 cover properties satisfied (2 unreachable)",
+        );
+        assert!(check_output(&unreachable, 2).is_err());
         let failed = RUN.replacen("VERIFICATION:- SUCCESSFUL", "VERIFICATION:- FAILED", 1);
         assert!(check_output(&failed, 2).is_err());
     }
@@ -539,6 +556,7 @@ mod tests {
     fn known_failing_names_law_harnesses() {
         for (name, _) in KNOWN_FAILING {
             assert!(name.starts_with("law"), "{name}");
+            assert!(!REQUIRED.contains(name), "{name} is required");
         }
     }
 }

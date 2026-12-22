@@ -20,9 +20,10 @@ unsatisfied cover. Every harness in `REQUIRED` (`xtask/src/kani.rs`) must
 exist, so deleting or renaming one fails too.
 
 CI runs `--kernel` and every harness in `.github/workflows/assurance.yml`,
-one job per harness with a whole runner and up to 5.5 hours each, when the
-kernel, `spec/`, `xtask/` or the lockfile change. Nightly no longer runs
-Kani.
+one job per harness with a whole runner and up to 5.5 hours each, at most 6
+at once. It runs when `crates/latch-kernel`, `spec/kani`,
+`xtask/src/kani.rs` or the workflow change, and every night, which catches
+a dependency change in the lockfile. `nightly.yml` no longer runs Kani.
 
 ## What the proofs assume
 

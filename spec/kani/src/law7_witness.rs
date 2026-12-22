@@ -22,14 +22,14 @@ use crate::ideal::ideal_crypto;
 use crate::sym::{self, target};
 
 ideal_crypto! {
-    #[kani::unwind(4)]
+    #[kani::unwind(5)]
     fn law7_witness_soundness_without_obo() {
         witness_soundness(None);
     }
 }
 
 ideal_crypto! {
-    #[kani::unwind(4)]
+    #[kani::unwind(5)]
     fn law7_witness_soundness_with_obo() {
         witness_soundness(Some(sym::policy::<1>()));
     }

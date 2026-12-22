@@ -16,7 +16,7 @@
 use crate::sym::{ctx, policy, target};
 
 #[kani::proof]
-#[kani::unwind(4)]
+#[kani::unwind(5)]
 fn law1_commutative_and_idempotent() {
     let a = policy::<2>();
     let b = policy::<2>();
@@ -25,7 +25,7 @@ fn law1_commutative_and_idempotent() {
 }
 
 #[kani::proof]
-#[kani::unwind(4)]
+#[kani::unwind(5)]
 fn law1_associative() {
     let a = policy::<1>();
     let b = policy::<1>();
@@ -34,7 +34,7 @@ fn law1_associative() {
 }
 
 #[kani::proof]
-#[kani::unwind(4)]
+#[kani::unwind(5)]
 fn law1_narrowing() {
     let a = policy::<2>();
     let b = policy::<2>();

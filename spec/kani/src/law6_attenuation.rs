@@ -9,7 +9,7 @@
 //! Bounds: root and caveat expiries are any `u64` after the 1000 ms check
 //! time; budgets are any `Option<u64>`; read-only flags are either value.
 //! Route scopes are fixed per harness, so signed payload lengths vary only
-//! with the budgets: the widening proof covers eight root and caveat pairs (`All` and
+//! with the budgets: the widening proof covers nine root and caveat pairs (`All` and
 //! subsets of `{a, b}`, widening and narrowing, disjoint, to empty), and the
 //! other proofs delegate `{a, b}` to `{a}`; the issuer, parent and child
 //! keys are fixed and distinct; the tamper is any non-zero change to any one
