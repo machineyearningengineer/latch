@@ -104,6 +104,8 @@ latch run --hub team --route openai --budget 1.50 -- claude
 latch grant --hub team --route openai --budget 0.50 --read-only --ttl 3600 --save-as review-bot
 ```
 
+**Cloud routes with no stored key (AWS, Google Cloud):** give a route an `[routes.oidc_exchange]` table and the Hub exchanges its own signed token for short-lived credentials per lease. See [OIDC.md](OIDC.md).
+
 **Zero-secret CI (GitHub Actions / OIDC):**
 
 ```sh
