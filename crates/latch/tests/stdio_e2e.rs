@@ -74,6 +74,7 @@ for raw in sys.stdin:
                 actions: BTreeMap::new(),
                 silence_secs: None,
                 lease_channel: false,
+                argument_rules: Vec::new(),
             },
         );
         cfg.save(&paths.config_file).unwrap();

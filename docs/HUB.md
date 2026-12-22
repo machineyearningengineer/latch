@@ -35,6 +35,30 @@ secret_env = "OPENAI_API_KEY"
 budget_micros = 5_000_000 # $5.00 route cap
 ```
 
+### Argument rules
+
+A rule limits what one query parameter of a route may be:
+
+```toml
+[[routes]]
+key = "ci"
+kind = "http"
+url = "https://ci.example.com"
+
+[[routes.argument_rules]]
+name = "deploy-env"
+path = "/deploy"             # and everything below it; default: every path
+methods = ["POST"]           # default: every method
+argument = "env"
+allow = ["test", "staging"]  # or match = ["feature/*"]
+```
+
+A request that breaks a rule gets a 403 naming the rule. It is refused before any approval, so nobody can approve it. A request the rule covers must send the parameter exactly once, unless the rule has `optional = true`.
+
+In `match`, `**` stands for any text, and `*` for any text without spaces or `/ \ ? # @ : %`. A value with a `..` path segment never matches.
+
+Rules read the query only, not request bodies, so they don't cover the tools of an MCP server behind the Hub. A Hub older than this feature ignores them with at most a warning: set `min_version` if you rely on one.
+
 ## 2. Deploy the Hub
 
 Pick whichever fits your host: all three run the exact same binary and persist state in `/var/lib/latch`.

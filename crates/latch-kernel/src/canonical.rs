@@ -104,6 +104,12 @@ impl HttpMethod {
 pub struct CanonicalPath(String);
 
 impl CanonicalPath {
+    /// `/`, the prefix of every path.
+    #[must_use]
+    pub fn root() -> Self {
+        Self("/".to_owned())
+    }
+
     /// Parses and canonicalizes an HTTP path component (without query/fragment).
     pub fn parse(raw: &str) -> Result<Self, CanonicalError> {
         if raw.is_empty() {
