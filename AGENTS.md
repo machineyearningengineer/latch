@@ -1,6 +1,6 @@
 # Agent Contributor Guide
 
-Mechanical checks live in `cargo xtask gate` (`fmt`, `clippy`, `gate-repo`, `gate-types`, `gate-sql`, unit/E2E/proptests). Run `cargo xtask quick` while iterating and `cargo xtask gate` before finishing.
+Mechanical checks live in `cargo xtask gate` (`fmt`, `clippy`, `msrv` when that Rust is installed, `gate-repo`, `gate-types`, `gate-sql`, unit/E2E/proptests). Run `cargo xtask quick` while iterating and `cargo xtask gate` before finishing.
 
 This file covers only the judgment boundaries no linter can decide.
 
