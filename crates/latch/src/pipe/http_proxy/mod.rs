@@ -37,9 +37,9 @@ use crate::config::UserConfig;
 use crate::custody::http::validate_outbound_url;
 use crate::custody::oauth::now_unix_ms;
 use crate::pipe::http_proxy::helpers::{
-    error_response, extract_sse_usage_incremental, header_pairs, is_allowed_loopback_host,
-    load_route_auth_header, parse_capability_route, record_http_audit, send_last, unless_revoked,
-    wait_revoked,
+    OBO_USER_HEADER, error_response, extract_sse_usage_incremental, header_pairs,
+    is_allowed_loopback_host, load_route_auth_header, parse_capability_route, record_http_audit,
+    send_last, unless_revoked, wait_revoked,
 };
 use crate::pipe::http_proxy::leases::ActiveLease;
 use crate::presets::{TokenUsage, extract_usage};
@@ -313,7 +313,8 @@ async fn handle_request(req: Request<Incoming>, state: Arc<HttpProxyState>) -> R
             &upstream_path_raw,
             hop.frame().query,
             method.as_str(),
-            &caller_headers,
+            hop.frame().headers,
+            caller_headers.get(OBO_USER_HEADER),
             body_bytes.clone(),
             active_lease.verified.routes(),
             eff_budget,
@@ -336,7 +337,8 @@ async fn handle_request(req: Request<Incoming>, state: Arc<HttpProxyState>) -> R
             &upstream_path_raw,
             hop.frame().query,
             method.as_str(),
-            &caller_headers,
+            hop.frame().headers,
+            caller_headers.get(OBO_USER_HEADER),
             body_bytes.clone(),
             active_lease.verified.routes(),
             eff_budget,

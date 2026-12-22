@@ -213,7 +213,7 @@ pub async fn handle_hub_upstream_proxy(
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
     let obo_header = caller_headers
-        .get("x-latch-obo-user")
+        .get(crate::pipe::http_proxy::helpers::OBO_USER_HEADER)
         .and_then(|v| v.to_str().ok());
     let resolved = match resolve_obo_identity(
         &store,
