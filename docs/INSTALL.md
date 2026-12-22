@@ -122,12 +122,11 @@ immediately. `disable` removes the schedule and keeps the executable.
 Check `~/.local/share/latch/update.log` on macOS or
 `journalctl --user -u latch-update.service` on Linux for errors.
 
-If an update reports `Pinned or externally modified installation`, check
-whether another installer replaced the executable or pinned a version.
-For an unintended replacement, restore the last trusted executable whose
-SHA-256 matches the adjacent `.latch-release` receipt, then run the updater
-again. Keep the receipt intact. The updater will verify the installed bytes
-before switching to a newer build.
+Installing over a managed executable by hand, for example with `cargo install`,
+stops scheduled updates. `latch doctor` then reports `updates: stopped`. To keep
+the installed build and resume updates, run the `enable` command above again with
+`--adopt`. To go back instead, restore the executable whose SHA-256 matches the
+adjacent `.latch-release` receipt. Pinned versions stay pinned either way.
 
 Keep Homebrew and npm installations under their own package manager.
 For a containerized Hub, pull the desired image and redeploy with the existing

@@ -15,6 +15,7 @@ use crate::config::{RouteConfig, StatePaths, UserConfig};
 use crate::custody::crypto::load_or_create_master_key_with_backend;
 use crate::custody::oauth::now_unix_ms;
 use crate::daemon::ipc::{DataRequest, DataResponse, send_data};
+use crate::daemon::update::{Updates, scheduled};
 use crate::pipe::tunnel::{PairedHubSession, load_sealed_hub_session};
 use crate::store::Store;
 
@@ -80,6 +81,15 @@ pub async fn cmd_doctor(args: &[String]) -> ExitCode {
         }
     }
     println!("cli:     v{cli_ver}");
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    match home.as_deref().and_then(scheduled) {
+        Some(Updates::On(channel)) => println!("updates: {channel}"),
+        Some(Updates::Stopped(why)) => {
+            println!("updates: stopped, {why}");
+            issues += 1;
+        }
+        None => {}
+    }
     println!("state:   {}", paths.root.display());
 
     let loaded_key = match load_or_create_master_key_with_backend(
