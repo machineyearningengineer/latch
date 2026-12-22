@@ -32,6 +32,12 @@ for consumer, crate in (("latch", "latch-disclaim"), ("latch", "latch-kernel"), 
         rf'^{crate} = \{{ version = "[^"]+", path = "\.\./{crate}" \}}$',
         f'{crate} = {{ version = "{version}", path = "../{crate}" }}',
     )
+for crate, crate_dir in (("latch-cli", "latch"), ("latch-kernel", "latch-kernel")):
+    replace_once(
+        "spec/connect/Cargo.toml",
+        rf'^{crate} = \{{ version = "[^"]+", path = "\.\./\.\./crates/{crate_dir}" \}}$',
+        f'{crate} = {{ version = "{version}", path = "../../crates/{crate_dir}" }}',
+    )
 replace_once(
     "spec/kani/Cargo.toml",
     r'^latch-kernel = \{ version = "[^"]+", path = "\.\./\.\./crates/latch-kernel" \}$',

@@ -9,8 +9,9 @@ COPY Cargo.toml Cargo.lock clippy.toml ./
 COPY crates ./crates
 COPY xtask ./xtask
 COPY seam ./seam
-# A workspace member, so Cargo needs its manifest; never built into the image.
+# Workspace members, so Cargo needs them; never built into the image.
 COPY spec/kani ./spec/kani
+COPY spec/connect ./spec/connect
 RUN case "${TARGETARCH:-amd64}" in \
       amd64) TARGET="x86_64-unknown-linux-musl" ;; \
       arm64) TARGET="aarch64-unknown-linux-musl" ;; \

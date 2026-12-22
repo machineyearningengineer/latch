@@ -22,7 +22,6 @@ use crate::pipe::mcp::protocol::{
 use crate::process::disclaimed_command;
 
 const STDERR_RING_CAPACITY: usize = 200;
-const STDIO_RPC_TIMEOUT: Duration = Duration::from_secs(60);
 
 struct StdioProcess {
     last_used: std::time::Instant,
@@ -31,6 +30,10 @@ struct StdioProcess {
     stdout: BufReader<ChildStdout>,
     next_id: AtomicU64,
     protocol_version: String,
+    /// Set once it has been sent a `tools/call`; until then it holds no caller's state.
+    called: bool,
+    /// How long a request may hear nothing from it.
+    silence: Duration,
 }
 
 impl StdioProcess {
@@ -88,6 +91,8 @@ impl StdioProcess {
             stdin,
             stdout: BufReader::new(stdout),
             next_id: AtomicU64::new(1),
+            called: false,
+            silence: cfg.silence(),
             protocol_version: DEFAULT_INIT_PROTOCOL_VERSION.to_owned(),
         };
 
@@ -152,7 +157,7 @@ impl StdioProcess {
         params: Option<Value>,
     ) -> Result<u64, McpError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let req = JsonRpcRequest::new(id, method, params);
+        let req = JsonRpcRequest::new(id, method, super::ask_progress(method, params, id));
         let mut line =
             serde_json::to_string(&req).map_err(|e| McpError::Protocol(e.to_string()))?;
         line.push('\n');
@@ -161,63 +166,86 @@ impl StdioProcess {
         Ok(id)
     }
 
-    /// Reads until the reply to `id`. A lost reply is `OutcomeUnknown`.
+    /// Reads until the reply to `id`. A lost reply is `OutcomeUnknown`, and so is silence: the
+    /// route's silence window passing with neither the reply nor progress on this request.
+    /// Other output, noise or notifications, does not count as being heard from.
     async fn read_response(&mut self, id: u64, method: &str) -> Result<Value, McpError> {
-        let read_fut = async {
-            let mut buf = String::new();
-            loop {
-                buf.clear();
-                let n =
-                    self.stdout.read_line(&mut buf).await.map_err(|e| {
-                        McpError::OutcomeUnknown(format!("stdout read failed: {e}"))
-                    })?;
-                if n == 0 {
-                    return Err(McpError::OutcomeUnknown(
-                        "stdio MCP server closed stdout unexpectedly".to_owned(),
-                    ));
-                }
-                let trimmed = buf.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
-                    // Ignore stray non-JSON stdout noise emitted by buggy MCP servers.
-                    continue;
-                };
+        use tokio::io::AsyncReadExt as _;
+        let silence = self.silence;
+        let silent = || {
+            McpError::OutcomeUnknown(format!(
+                "stdio MCP call '{method}' went silent for {}s",
+                silence.as_secs()
+            ))
+        };
+        let mut heard = tokio::time::Instant::now();
+        let mut buf = String::new();
+        loop {
+            buf.clear();
+            let limit = super::MAX_UPSTREAM_MESSAGE as u64 + 1;
+            let mut limited = (&mut self.stdout).take(limit);
+            let read = limited.read_line(&mut buf);
+            let n = tokio::time::timeout_at(heard + silence, read)
+                .await
+                .map_err(|_| silent())?
+                .map_err(|e| McpError::OutcomeUnknown(format!("stdout read failed: {e}")))?;
+            if n == 0 {
+                return Err(McpError::OutcomeUnknown(
+                    "stdio MCP server closed stdout unexpectedly".to_owned(),
+                ));
+            }
+            if n > super::MAX_UPSTREAM_MESSAGE {
+                return Err(McpError::OutcomeUnknown(
+                    "stdio MCP server wrote a line too long to read".to_owned(),
+                ));
+            }
+            let trimmed = buf.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                // Ignore stray non-JSON stdout noise emitted by buggy MCP servers.
+                continue;
+            };
+            if super::reports_progress(&msg, id) {
+                heard = tokio::time::Instant::now();
+                continue;
+            }
 
-                // Fail-closed on upstream server-initiated requests (`sampling/createMessage`, `roots/list`).
-                if let (Some(srv_id), Some(srv_method)) =
-                    (msg.get("id"), msg.get("method").and_then(Value::as_str))
-                    && msg.get("result").is_none()
-                    && msg.get("error").is_none()
-                {
-                    let deny = fail_closed_server_request_reply(srv_id, srv_method);
-                    if let Ok(mut deny_line) = serde_json::to_string(&deny) {
-                        deny_line.push('\n');
+            // Fail-closed on upstream server-initiated requests (`sampling/createMessage`, `roots/list`).
+            if let (Some(srv_id), Some(srv_method)) =
+                (msg.get("id"), msg.get("method").and_then(Value::as_str))
+                && msg.get("result").is_none()
+                && msg.get("error").is_none()
+            {
+                let deny = fail_closed_server_request_reply(srv_id, srv_method);
+                if let Ok(mut deny_line) = serde_json::to_string(&deny) {
+                    deny_line.push('\n');
+                    // A child that stops reading cannot hold the call past its silence window.
+                    let write = async {
                         let _ = self.stdin.write_all(deny_line.as_bytes()).await;
                         let _ = self.stdin.flush().await;
-                    }
-                    continue;
-                }
-
-                if msg.get("id").and_then(Value::as_u64) == Some(id) {
-                    return match super::reply_error(&msg) {
-                        super::ReplyError::Error(emsg) => Err(McpError::Upstream(emsg.to_owned())),
-                        // An error that is no JSON-RPC error answers nothing; the call may have run.
-                        super::ReplyError::Malformed => Err(McpError::OutcomeUnknown(
-                            "the reply carried a malformed error".to_owned(),
-                        )),
-                        super::ReplyError::None => {
-                            Ok(msg.get("result").cloned().unwrap_or(Value::Null))
-                        }
                     };
+                    tokio::time::timeout_at(heard + silence, write)
+                        .await
+                        .map_err(|_| silent())?;
                 }
+                continue;
             }
-        };
 
-        tokio::time::timeout(STDIO_RPC_TIMEOUT, read_fut)
-            .await
-            .map_err(|_| McpError::OutcomeUnknown(format!("stdio MCP call '{method}' timed out")))?
+            if msg.get("id").and_then(Value::as_u64) == Some(id) {
+                return match super::reply_error(&msg) {
+                    super::ReplyError::Error(emsg) => Err(McpError::Upstream(emsg.to_owned())),
+                    // An error that is no JSON-RPC error answers nothing; the call may have run.
+                    super::ReplyError::Malformed => Err(McpError::OutcomeUnknown(
+                        "the reply carried a malformed error".to_owned(),
+                    )),
+                    super::ReplyError::None => {
+                        Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+                    }
+                };
+            }
+        }
     }
 }
 
@@ -233,12 +261,18 @@ impl Slot {
             && self.config.cwd == cfg.cwd
             && self.config.args == cfg.args
             && self.config.lifecycle == cfg.lifecycle
+            && self.config.silence_secs == cfg.silence_secs
     }
 }
 
+/// A pooled process: its route, and the agent session it serves (`None`: shared by callers
+/// outside a session, and by listing).
+type SlotKey = (String, Option<[u8; 16]>);
+
 /// Manages local `stdio` MCP processes (`keep-alive` pooled vs `on-demand` ephemeral) and stderr logs.
+/// A session's calls go to a process of its own, never shared with another session.
 pub struct StdioMcpPool {
-    processes: Mutex<HashMap<String, Slot>>,
+    processes: Mutex<HashMap<SlotKey, Slot>>,
     stderr_logs: Mutex<HashMap<String, Arc<Mutex<VecDeque<String>>>>>,
     /// Where `on-demand` tool lists are cached so listing never launches the server.
     tool_cache_dir: PathBuf,
@@ -264,17 +298,19 @@ impl StdioMcpPool {
     async fn slot_for(
         &self,
         route_key: &str,
+        session: Option<[u8; 16]>,
         cfg: &RouteConfig,
     ) -> Arc<Mutex<Option<StdioProcess>>> {
+        let key = (route_key.to_owned(), session);
         let mut map = self.processes.lock().await;
-        if let Some(slot) = map.get(route_key)
+        if let Some(slot) = map.get(&key)
             && slot.matches(cfg)
         {
             return slot.process.clone();
         }
         let process = Arc::new(Mutex::new(None));
         map.insert(
-            route_key.to_owned(),
+            key,
             Slot {
                 config: cfg.clone(),
                 process: process.clone(),
@@ -289,7 +325,35 @@ impl StdioMcpPool {
         self.processes
             .lock()
             .await
-            .retain(|key, slot| cfg.routes.get(key).is_some_and(|route| slot.matches(route)));
+            .retain(|(key, _), slot| cfg.routes.get(key).is_some_and(|route| slot.matches(route)));
+    }
+
+    /// The shared process when it has only been listed, never called, so a session's first call
+    /// need not start another. A busy one is left alone.
+    async fn take_unused(&self, route_key: &str, cfg: &RouteConfig) -> Option<StdioProcess> {
+        let shared = {
+            let map = self.processes.lock().await;
+            let slot = map.get(&(route_key.to_owned(), None))?;
+            if !slot.matches(cfg) {
+                return None;
+            }
+            slot.process.clone()
+        };
+        let mut guard = shared.try_lock().ok()?;
+        if guard.as_mut().is_some_and(|p| !p.called && p.is_alive()) {
+            guard.take()
+        } else {
+            None
+        }
+    }
+
+    /// Lets go of a session's processes once it has ended. A call still running keeps its process
+    /// until it finishes; `kill_on_drop` then reaps it.
+    pub(super) async fn end_session(&self, session: [u8; 16]) {
+        self.processes
+            .lock()
+            .await
+            .retain(|(_, owner), _| *owner != Some(session));
     }
 
     /// Lists all tools exposed by a `stdio` MCP server (follows `nextCursor` pagination).
@@ -300,7 +364,7 @@ impl StdioMcpPool {
     ) -> Result<Vec<McpToolDef>, McpError> {
         let ring = self.ring_for(route_key).await;
         if cfg.is_keep_alive() {
-            let slot = self.slot_for(route_key, cfg).await;
+            let slot = self.slot_for(route_key, None, cfg).await;
             let mut guard = slot.lock().await;
             for attempt in 0..2 {
                 let need_spawn = match guard.as_mut() {
@@ -355,14 +419,15 @@ impl StdioMcpPool {
         tool_name: &str,
         arguments: Value,
     ) -> Result<McpCallResult, McpError> {
-        self.call_tool_with_meta(route_key, cfg, tool_name, arguments, None)
+        self.call_tool_with_meta(route_key, None, cfg, tool_name, arguments, None)
             .await
     }
 
-    /// [`Self::call_tool`] with the caller's allowlisted `_meta`.
+    /// [`Self::call_tool`] for an agent session, if any, with the caller's allowlisted `_meta`.
     pub(crate) async fn call_tool_with_meta(
         &self,
         route_key: &str,
+        session: Option<[u8; 16]>,
         cfg: &RouteConfig,
         tool_name: &str,
         arguments: Value,
@@ -376,7 +441,7 @@ impl StdioMcpPool {
         super::caller_meta::UpstreamMeta::attach(meta, &mut params);
 
         let raw = if cfg.is_keep_alive() {
-            let slot = self.slot_for(route_key, cfg).await;
+            let slot = self.slot_for(route_key, session, cfg).await;
             let mut guard = slot.lock().await;
             let mut respawned = false;
             loop {
@@ -385,13 +450,21 @@ impl StdioMcpPool {
                     None => true,
                 };
                 if need_spawn {
-                    *guard = Some(
-                        StdioProcess::spawn_and_init(route_key, cfg, Arc::clone(&ring)).await?,
-                    );
+                    let unused = match session {
+                        Some(_) if !respawned => self.take_unused(route_key, cfg).await,
+                        _ => None,
+                    };
+                    *guard = Some(match unused {
+                        Some(process) => process,
+                        None => {
+                            StdioProcess::spawn_and_init(route_key, cfg, Arc::clone(&ring)).await?
+                        }
+                    });
                 }
                 let Some(proc) = guard.as_mut() else {
                     return Err(McpError::Process("stdio process slot empty".to_owned()));
                 };
+                proc.called = true;
                 // Marked under the process lock: a call queued behind a sibling's write checks
                 // again here whether its script may still send it.
                 super::mark_dispatch()?;
@@ -479,20 +552,24 @@ impl StdioMcpPool {
         }
     }
 
-    /// Terminates a single pooled `stdio` process (used by `latch revoke`).
+    /// Terminates a route's pooled `stdio` processes, every session's (used by `latch revoke`).
     pub async fn kill_route(&self, route_key: &str) -> bool {
-        let slot = {
+        let slots: Vec<_> = {
             let map = self.processes.lock().await;
-            map.get(route_key).map(|slot| slot.process.clone())
+            map.iter()
+                .filter(|((route, _), _)| route == route_key)
+                .map(|(_, slot)| slot.process.clone())
+                .collect()
         };
-        if let Some(slot) = slot {
+        let mut killed = false;
+        for slot in slots {
             let mut guard = slot.lock().await;
             if let Some(mut proc) = guard.take() {
                 let _ = proc.child.kill().await;
-                return true;
+                killed = true;
             }
         }
-        false
+        killed
     }
 
     /// Reaps all pooled child processes cleanly on daemon shutdown.

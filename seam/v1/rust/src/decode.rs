@@ -51,8 +51,9 @@ impl Stage {
 
 /// Runs the parse and schema stages and returns the checked JSON value.
 /// The schema stage is the validator, then the rules a JSON Schema cannot
-/// state: every origin is canonical, and a descriptor's `url` is at its
-/// `origin`, including a descriptor a provider-channel `describe` carries.
+/// state: every origin is canonical, a descriptor's `url` is at its
+/// `origin`, including a descriptor a provider-channel `describe` carries,
+/// and a sync reply's state is one a host can hold.
 pub fn decode_value(target: Target, bytes: &[u8]) -> Result<Value, ErrorTag> {
     let value = crate::json::parse(bytes)?;
     if !target.is_valid(&value) {
@@ -72,7 +73,22 @@ pub fn decode_value(target: Target, bytes: &[u8]) -> Result<Value, ErrorTag> {
             return Err(ErrorTag::SchemaInvalid);
         }
     }
+    if matches!(target, Target::SyncReply) && !sync_state_consistent(&value["state"]) {
+        return Err(ErrorTag::SchemaInvalid);
+    }
     Ok(value)
+}
+
+/// A sync state a relay host can hold: a locked switch is off, and each
+/// site appears once.
+fn sync_state_consistent(state: &Value) -> bool {
+    if state["locked"] == true && state["sync"] != "off" {
+        return false;
+    }
+    let mut seen = std::collections::HashSet::new();
+    state["sites"]
+        .as_array()
+        .is_none_or(|sites| sites.iter().all(|s| seen.insert(s["site"].as_str())))
 }
 
 /// Whether a schema-valid origin is exactly how the WHATWG URL standard

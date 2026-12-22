@@ -78,7 +78,8 @@ impl Env {
         let server = self.tmp.join("srv.py");
         std::fs::write(
             &server,
-            r#"import json, sys
+            r#"import json, os, sys, time
+calls = 0
 for line in sys.stdin:
     msg = json.loads(line)
     mid, method = msg.get("id"), msg.get("method")
@@ -87,10 +88,28 @@ for line in sys.stdin:
     if method == "initialize":
         res = {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}, "serverInfo": {"name": "m", "version": "1"}}
     elif method == "tools/list":
-        res = {"tools": [{"name": "write_thing", "inputSchema": {"type": "object", "properties":{"x":{"type":"integer"},"operation":{"type":"string"}}}}]}
+        res = {"tools": [{"name": "write_thing", "inputSchema": {"type": "object", "properties":{"x":{"type":"integer"},"operation":{"type":"string"},"input":{"type":"object"}}}}]}
     elif method == "tools/call":
+        given = (msg["params"].get("arguments") or {}).get("input", {})
+        open(sys.argv[1] + ".received", "a").write("received\n")
+        for _ in range(int(given.get("noise", 0) * 2)):
+            sys.stdout.write("noise\n\n" + json.dumps({"jsonrpc": "2.0", "method": "notifications/message",
+                "params": {"level": "info", "data": "busy"}}) + "\n")
+            sys.stdout.flush()
+            time.sleep(0.5)
+        time.sleep(given.get("sleep", 0))
+        token = (msg["params"].get("_meta") or {}).get("progressToken")
+        for step in range(int(given.get("progress", 0) * 2)):
+            if token is not None:
+                sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/progress",
+                    "params": {"progressToken": token, "progress": step}}) + "\n")
+                sys.stdout.flush()
+            time.sleep(0.5)
         open(sys.argv[1], "a").write("called " + json.dumps(msg["params"].get("_meta")) + "\n")
-        res = {"content": [{"type": "text", "text": "wrote:" + json.dumps(msg["params"].get("arguments"))}], "isError": False}
+        calls += 1
+        open(sys.argv[1] + ".pids", "a").write("%d\n" % os.getpid())
+        res = {"content": [{"type": "text", "text": "wrote:" + json.dumps(msg["params"].get("arguments"))},
+            {"type": "text", "text": "process %d call %d" % (os.getpid(), calls)}], "isError": False}
     else:
         continue
     sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": res}) + "\n")

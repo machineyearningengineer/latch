@@ -15,7 +15,7 @@ use crate::pipe::mcp::{McpError, NamespacedTool, RouteSummary};
 use crate::process::ensure_not_inside_lease;
 
 /// Outlives a gated tool call, so the caller hears the gate's outcome instead of timing out first.
-const IPC_TIMEOUT: Duration = Duration::from_secs(crate::gate::GATE_WAIT.as_secs() + 30);
+pub(crate) const IPC_TIMEOUT: Duration = Duration::from_secs(crate::gate::GATE_WAIT.as_secs() + 30);
 const _: () = assert!(IPC_TIMEOUT.as_secs() > crate::gate::GATE_WAIT.as_secs());
 
 /// IPC errors.
@@ -130,6 +130,18 @@ pub(super) fn map_mcp_err(err: McpError) -> DataResponse {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum DataRequest {
     Ping,
+    /// Opens an agent session on this connection (`daemon::session`). `lease` is the one the
+    /// session already holds, after a reconnect; `routes` limits a new session's lease.
+    OpenSession {
+        presenter: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lease: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        routes: Option<Vec<String>>,
+        /// The session reads `{"working": n}` heartbeats while its requests run.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        heartbeats: bool,
+    },
     ListRoutes,
     ListTools {
         route: String,
@@ -172,6 +184,10 @@ pub enum DataRequest {
         allowed_routes: Option<Vec<String>>,
         #[serde(default)]
         blocked_tools: Vec<String>,
+        /// The definition of each tool the caller last received, as a fingerprint by tool ID. A
+        /// script's call to one that has changed is refused.
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        seen: std::collections::BTreeMap<String, String>,
         /// The caller's ACP session tag, carried by each `latch.call` in the script.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         acp_session: Option<String>,
@@ -248,6 +264,10 @@ pub enum DataResponse {
     },
     Tools {
         tools: Vec<NamespacedTool>,
+        /// Searched routes that could not list their tools. A daemon older than this field
+        /// leaves it out, and also leaves out tool annotations.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unavailable: Option<Vec<String>>,
     },
     CallResult {
         result: McpCallResult,
@@ -258,6 +278,9 @@ pub enum DataResponse {
     },
     EvalResult {
         value: Value,
+        /// The definition of each tool the value shows, as a fingerprint by tool ID.
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        shown: std::collections::BTreeMap<String, String>,
     },
     Logs {
         lines: Vec<String>,
@@ -268,6 +291,19 @@ pub enum DataResponse {
     Error {
         code: String,
         message: String,
+    },
+    /// The nonce a session signs to prove it holds its key.
+    SessionChallenge {
+        nonce: String,
+    },
+    /// The session is open under `lease`, which it presents again after a reconnect.
+    SessionOpened {
+        lease: String,
+        lease_id: String,
+        expires_at_ms: u64,
+        /// The daemon will send heartbeats, as the session asked.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        heartbeats: bool,
     },
 }
 

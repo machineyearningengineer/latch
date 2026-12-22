@@ -790,5 +790,6 @@ fn route(
         require_env: Vec::new(),
         oauth: None,
         actions: BTreeMap::new(),
+        silence_secs: None,
     }
 }
