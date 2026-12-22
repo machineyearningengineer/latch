@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use latch_kernel::{RouteKey, RouteScope, ToolId, brand};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 
 use crate::config::{StatePaths, UserConfig};
 use crate::custody::crypto::load_or_create_master_key;
@@ -21,10 +22,13 @@ use crate::pipe::mcp::{McpError, McpRouter};
 use crate::store::Store;
 use crate::trust::{RepoManifest, compose_narrowing_scopes, verify_repo_if_present};
 
+mod admission;
 pub(crate) mod catalog;
 mod modern;
 mod skills;
 use catalog::{Catalog, Dispatch};
+
+use admission::{Admission, Refusal, Ticket};
 
 /// Serves an aggregated MCP JSON-RPC 2.0 server over stdio.
 ///
@@ -97,14 +101,46 @@ pub(crate) async fn serve(
         None => RouteScope::All,
     };
 
-    let mut stdin = BufReader::new(tokio::io::stdin()).lines();
-    let mut stdout = tokio::io::stdout();
-    let task_sock = local_router.is_none().then_some(paths.data_sock.as_path());
-    let mut legacy_session = false;
+    let serve = Arc::new(Serve {
+        paths,
+        read_only,
+        published: std::sync::Mutex::default(),
+        refresh: tokio::sync::Mutex::default(),
+        local_router,
+        local_ext,
+        compact,
+        allowed_set,
+        effective_servers,
+        repo_blocked,
+        repo_blocked_vec,
+        lease_scope,
+    });
+    // Replies leave in the order they finish. Each carries its ticket, so its id stays taken
+    // until the reply is written: a repeated request under it is refused, and a cancel still
+    // finds it. A reply whose request was cancelled while it waited is dropped.
+    let (out_tx, out_rx) = mpsc::channel::<(Value, Option<Ticket>)>(MAX_IN_FLIGHT);
+    let mut writer = admission::spawn_writer(out_rx);
 
-    let empty = Catalog::default();
-    let mut catalog = None;
-    while let Ok(Some(line)) = stdin.next_line().await {
+    let admission = Admission::new(MAX_IN_FLIGHT);
+    let mut handlers = JoinSet::new();
+    let mut stdin = admission::stdin_lines();
+    let mut legacy_session = false;
+    let mut writer_done = false;
+
+    loop {
+        // Nobody can read a reply once stdout fails: take on no more work. Checked first, so a
+        // line already waiting never wins over a failed writer.
+        let line = tokio::select! {
+            biased;
+            _ = &mut writer => {
+                writer_done = true;
+                break;
+            }
+            line = stdin.recv() => line,
+        };
+        let Some(line) = line else {
+            break;
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -112,31 +148,136 @@ pub(crate) async fn serve(
         let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
-
-        let Some(id) = msg.get("id").cloned() else {
-            continue;
-        };
         let method = msg
             .get("method")
             .and_then(Value::as_str)
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .to_owned();
         let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
 
-        let ext_ref = local_router.as_ref().map_or(&local_ext, |r| r.extensions());
-
+        // A notification gets no reply. Only `notifications/cancelled` changes anything.
+        let Some(id) = msg.get("id").cloned() else {
+            if method == "notifications/cancelled" {
+                admission.cancel(&params["requestId"]);
+            }
+            continue;
+        };
         // Every reply echoes the id. A long one could push a call's reply, an unknown outcome
-        // included, past the reply bound, so nothing runs under it, not even a task cancel.
+        // included, past the reply bound, so nothing runs under it.
         if serde_json::to_string(&id).map_or(true, |text| text.len() > MAX_ID_BYTES) {
-            let mut refusal = rpc_error(&Value::Null, -32600, "Request id too long.").to_string();
-            refusal.push('\n');
-            if stdout.write_all(refusal.as_bytes()).await.is_err() {
+            let refusal = rpc_error(&Value::Null, -32600, "Request id too long.");
+            if out_tx.send((refusal, None)).await.is_err() {
                 break;
             }
-            let _ = stdout.flush().await;
             continue;
         }
+        let ticket = match admission.admit_after_write(&id).await {
+            Ok(ticket) => ticket,
+            Err(refusal) => {
+                let (code, message) = match refusal {
+                    Refusal::Full => (-32000, "too many requests in flight; retry later"),
+                    _ => (-32600, "request id already in flight"),
+                };
+                if out_tx
+                    .send((rpc_error(&id, code, message), None))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
+            }
+        };
+        // Negotiation depends on the order of admitted messages, so it stays in this loop.
+        // The writer may have failed while this line was read.
+        if writer.is_finished() {
+            writer_done = true;
+            break;
+        }
+        let negotiated = modern::negotiate(&id, &method, &params, legacy_session);
+        legacy_session |= method == "initialize";
+        let shown = serve.published();
 
-        let (era, mut early) = match modern::negotiate(&id, method, &params, legacy_session) {
+        let serve = Arc::clone(&serve);
+        let out = out_tx.clone();
+        handlers.spawn(async move {
+            let reply = serve.answer(&id, &method, &params, negotiated, shown).await;
+            if !ticket.cancelled() {
+                let _ = out.send((reply, Some(ticket))).await;
+            }
+        });
+        while handlers.try_join_next().is_some() {}
+    }
+
+    // The client closed stdin, or stdout failed. Finish what was already asked, then stop.
+    while handlers.join_next().await.is_some() {}
+    drop(out_tx);
+    if !writer_done {
+        let _ = writer.await;
+    }
+    if let Some(router) = &serve.local_router {
+        router.shutdown().await;
+    }
+    Ok(())
+}
+
+/// Most requests one client may have in flight; past it, a request is refused at once so the
+/// loop keeps reading cancellations.
+const MAX_IN_FLIGHT: usize = 64;
+
+/// One client's view: its routes, its blocked tools, and where calls run.
+struct Serve {
+    paths: StatePaths,
+    read_only: bool,
+    /// The tools this client was last shown. A request takes it when admitted, so a call is
+    /// checked against the catalog as it stood when the call arrived.
+    published: std::sync::Mutex<Option<Arc<Catalog>>>,
+    /// Serializes fetching the catalog; reading `published` never waits on it.
+    refresh: tokio::sync::Mutex<()>,
+    local_router: Option<Arc<McpRouter>>,
+    local_ext: McpExtensions,
+    compact: bool,
+    allowed_set: Option<BTreeSet<String>>,
+    effective_servers: Option<Vec<String>>,
+    repo_blocked: BTreeSet<String>,
+    repo_blocked_vec: Vec<String>,
+    lease_scope: RouteScope,
+}
+
+impl Serve {
+    fn published(&self) -> Option<Arc<Catalog>> {
+        self.published
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// `admitted` is the catalog published when the request was admitted.
+    async fn answer(
+        &self,
+        id: &Value,
+        method: &str,
+        params: &Value,
+        negotiated: Result<Option<modern::Modern>, Value>,
+        admitted: Option<Arc<Catalog>>,
+    ) -> Value {
+        let paths = &self.paths;
+        let local_router = &self.local_router;
+        let compact = self.compact;
+        let read_only = self.read_only;
+        let allowed_set = &self.allowed_set;
+        let effective_servers = &self.effective_servers;
+        let repo_blocked = &self.repo_blocked;
+        let repo_blocked_vec = &self.repo_blocked_vec;
+        let lease_scope = &self.lease_scope;
+        let task_sock = local_router.is_none().then_some(paths.data_sock.as_path());
+        let ext_ref = local_router
+            .as_ref()
+            .map_or(&self.local_ext, |r| r.extensions());
+        let id = id.clone();
+        let params = params.clone();
+
+        let (era, mut early) = match negotiated {
             Ok(Some(era)) => {
                 let early = modern::handle(&id, method, &params, task_sock).await;
                 (Some(era), early)
@@ -144,12 +285,14 @@ pub(crate) async fn serve(
             Ok(None) => (None, None),
             Err(reply) => (None, Some(reply)),
         };
-        legacy_session |= method == "initialize";
         let tasks = era.as_ref().is_some_and(|era| era.tasks);
 
+        // One catalog per connection: fetched once, renewed by `tools/list`. A call uses the
+        // catalog as it stood when the call was admitted, whatever a later `tools/list` renews.
+        let mut view = admitted;
         if compact
             && method == "tools/call"
-            && catalog.is_none()
+            && view.is_none()
             && early.is_none()
             && !catalog::valid_wrapper(&params, read_only)
         {
@@ -160,25 +303,35 @@ pub(crate) async fn serve(
                 method,
                 "initialize" | "server/discover" | "tools/list" | "tools/call"
             )
-            && (catalog.is_none() || method == "tools/list")
+            && (view.is_none() || method == "tools/list")
         {
-            match fetch_all_visible_tools(
-                &paths,
-                local_router.as_ref(),
-                allowed_set.as_ref(),
-                &repo_blocked,
-            )
-            .await
-            {
-                Ok(tools) => catalog = Some(Catalog::new(tools, compact, read_only)),
-                Err(e) => {
-                    catalog = None;
-                    early = Some(rpc_error(&id, -32000, &e));
-                }
+            let _refreshing = self.refresh.lock().await;
+            // Another request may have fetched it while this one waited.
+            view = self.published();
+            if view.is_none() || method == "tools/list" {
+                let fetched = fetch_all_visible_tools(
+                    paths,
+                    local_router.as_ref(),
+                    allowed_set.as_ref(),
+                    repo_blocked,
+                )
+                .await
+                .map(|tools| Arc::new(Catalog::new(tools, compact, read_only)));
+                view = match fetched {
+                    Ok(catalog) => Some(catalog),
+                    Err(e) => {
+                        early = Some(rpc_error(&id, -32000, &e));
+                        None
+                    }
+                };
+                *self
+                    .published
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = view.clone();
             }
         }
-
-        let view = catalog.as_ref().unwrap_or(&empty);
+        let empty = Catalog::default();
+        let view: &Catalog = view.as_deref().unwrap_or(&empty);
         let reply = if let Some(reply) = early {
             reply
         } else {
@@ -206,15 +359,15 @@ pub(crate) async fn serve(
                 "tools/list" => json!({"jsonrpc":"2.0","id":id,"result":{"tools":view.listed}}),
                 "tools/call" => {
                     handle_tools_call(
-                        &paths,
+                        paths,
                         local_router.as_ref(),
                         compact,
                         read_only,
                         view,
                         allowed_set.as_ref(),
                         effective_servers.as_deref(),
-                        &repo_blocked,
-                        &repo_blocked_vec,
+                        repo_blocked,
+                        repo_blocked_vec,
                         &id,
                         &params,
                         tasks,
@@ -257,13 +410,13 @@ pub(crate) async fn serve(
                 }
                 "skills/list" | "skills/get" | "resources/list" | "resources/read" => {
                     let mut skills = match &local_router {
-                        Some(r) => r.list_skills(&lease_scope).await,
+                        Some(r) => r.list_skills(lease_scope).await,
                         None => {
                             let cfg = UserConfig::load(&paths.config_file).unwrap_or_default();
                             load_lease_filtered_skills(
                                 &paths.root.join("skills"),
                                 &cfg,
-                                &lease_scope,
+                                lease_scope,
                             )
                         }
                     };
@@ -271,7 +424,7 @@ pub(crate) async fn serve(
                         skills.retain(|sk| {
                             !sk.required_tools
                                 .iter()
-                                .any(|t| is_repo_blocked_tool(&repo_blocked, t, t))
+                                .any(|t| is_repo_blocked_tool(repo_blocked, t, t))
                         });
                     }
                     if method == "skills/list" && era.is_none() {
@@ -299,28 +452,15 @@ pub(crate) async fn serve(
         } else {
             reply
         };
-
-        if let Ok(mut encoded) = serde_json::to_string(&reply) {
-            if bounded && encoded.len() > 32768 {
-                encoded = rpc_error(
-                    &id,
-                    -32000,
-                    "Response exceeded 32 KiB. The call may have completed. Check before retrying.",
-                )
-                .to_string();
-            }
-            encoded.push('\n');
-            if stdout.write_all(encoded.as_bytes()).await.is_err() {
-                break;
-            }
-            let _ = stdout.flush().await;
+        if bounded && serde_json::to_string(&reply).is_ok_and(|encoded| encoded.len() > 32768) {
+            return rpc_error(
+                &id,
+                -32000,
+                "Response exceeded 32 KiB. The call may have completed. Check before retrying.",
+            );
         }
+        reply
     }
-
-    if let Some(router) = local_router {
-        router.shutdown().await;
-    }
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
