@@ -520,7 +520,7 @@ fn run_provider_to_host(
                 .collect();
             check_receipt_ack(&operation_id, *seq, &pending)
         }
-        ProviderToHost::Member { member } => sync::run_member(&member, ctx, &trusted),
+        ProviderToHost::Member { member } => sync::run_member(&member, ctx, trusted),
         _ => Ok(()),
     }
 }
