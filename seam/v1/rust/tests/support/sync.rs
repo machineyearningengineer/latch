@@ -314,6 +314,106 @@ pub fn accept_cases() -> Vec<Case> {
             set(|v| v["member"] = json!(false)),
             Some("not_member"),
         ),
+        // Each outcome wins over the next one in SyncOutcome's order when
+        // both apply.
+        decided(
+            "sync-order-not-member-replay",
+            "A removed key's replayed jar: not a member comes first.",
+            jar(),
+            set(|v| {
+                v["member"] = json!(false);
+                v["last_seq"] = json!(5);
+            }),
+            Some("not_member"),
+        ),
+        decided(
+            "sync-order-below-logout-off",
+            "A fresh sequence number, but a logout count below the key's last logout, with sync off: a replay.",
+            jar(),
+            set(|v| {
+                v["logouts"] = json!(2);
+                v["sync_on"] = json!(false);
+            }),
+            Some("replay"),
+        ),
+        decided(
+            "sync-order-off-unavailable",
+            "Sync off and the host not current: sync off comes first.",
+            jar(),
+            set(|v| {
+                v["sync_on"] = json!(false);
+                v["current"] = json!(false);
+            }),
+            Some("sync_off"),
+        ),
+        decided(
+            "sync-order-unavailable-busy",
+            "Not current and an import being checked: unavailable comes first.",
+            jar(),
+            set(|v| {
+                v["current"] = json!(false);
+                v["checking"] = json!(true);
+            }),
+            Some("unavailable"),
+        ),
+        decided(
+            "sync-order-busy-stale-key",
+            "An import being checked and a retired sealing key: busy comes first.",
+            jar(),
+            set(|v| {
+                v["checking"] = json!(true);
+                v["sealing_key"] = json!(x25519("next host sealing key"));
+            }),
+            Some("busy"),
+        ),
+        decided(
+            "sync-order-stale-key-recipe",
+            "A retired sealing key and a recipe version the host lacks: stale host key comes first.",
+            jar(),
+            set(|v| {
+                v["sealing_key"] = json!(x25519("next host sealing key"));
+                v["recipe_versions"] = json!([1]);
+            }),
+            Some("stale_host_key"),
+        ),
+        decided(
+            "sync-order-recipe-epoch",
+            "A recipe version the host lacks under an ended epoch: unknown recipe comes first.",
+            jar(),
+            set(|v| {
+                v["recipe_versions"] = json!([1]);
+                v["epoch"] = json!(4);
+            }),
+            Some("unknown_recipe"),
+        ),
+        decided(
+            "sync-order-epoch-not-selected",
+            "An ended epoch and the site not selected: stale epoch comes first.",
+            jar(),
+            set(|v| {
+                v["epoch"] = json!(4);
+                v["selected"] = json!(false);
+            }),
+            Some("stale_epoch"),
+        ),
+        decided(
+            "sync-order-not-selected-expired",
+            "The site not selected and the jar too old: not selected comes first.",
+            with(jar(), |v| {
+                v["exported_at_ms"] = json!(NOW_MS - SYNC_QUEUE_LIMIT_MS - 1)
+            }),
+            set(|v| v["selected"] = json!(false)),
+            Some("not_selected"),
+        ),
+        decided(
+            "sync-order-expired-kept",
+            "A jar too old, with a valid session in the host's browser: expired comes first.",
+            with(jar(), |v| {
+                v["exported_at_ms"] = json!(NOW_MS - SYNC_QUEUE_LIMIT_MS - 1)
+            }),
+            set(|v| v["valid_session"] = json!(true)),
+            Some("expired"),
+        ),
         decided(
             "sync-logout",
             "A sign-out on the device: the host deletes what came from this device with a lower logout count.",
@@ -376,6 +476,13 @@ pub fn accept_cases() -> Vec<Case> {
                 v["last_seq"] = json!(9);
                 v["sync_on"] = json!(false);
             }),
+            Some("delete"),
+        ),
+        decided(
+            "sync-delete-no-recipe",
+            "A delete applies after the host lost the site's recipe: the tombstone does not need one.",
+            frame("delete"),
+            set(|v| v["recipe_versions"] = json!([])),
             Some("delete"),
         ),
         decided(
@@ -543,6 +650,29 @@ pub fn reject_cases() -> Vec<Case> {
             "A frame message without its envelope.",
             json!({ "type": "frame" }),
             None,
+        ),
+        no(
+            "sync-reply-locked-on",
+            SyncToExtension,
+            E::SchemaInvalid,
+            "A state with the switch locked but sync on, which no host holds.",
+            reply_of(with(outcome_reply(), |v| {
+                v["state"]["locked"] = json!(true)
+            })),
+            Some(open_context()),
+        ),
+        no(
+            "sync-reply-duplicate-site",
+            SyncToExtension,
+            E::SchemaInvalid,
+            "A state listing one site twice, under two epochs.",
+            reply_of(with(outcome_reply(), |v| {
+                v["state"]["sites"] = json!([
+                    { "site": SITE, "epoch": 3, "selected": true, "recipe_version": 2 },
+                    { "site": SITE, "epoch": 4, "selected": false, "recipe_version": 2 },
+                ])
+            })),
+            Some(open_context()),
         ),
         no(
             "sync-reply-unknown-seq",

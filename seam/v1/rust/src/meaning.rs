@@ -558,7 +558,8 @@ pub struct SyncHost<'a> {
 /// The relay host's decision on a sync frame, in the order SyncOutcome
 /// lists (P5's `receive`). None for a state read, which decides nothing.
 /// A logout needs only a paired key; a delete applies by its epoch, whatever
-/// its sequence number and the switch.
+/// its sequence number, the switch and whether the host still has a recipe
+/// for the site.
 pub fn decide_sync(frame: &SyncFrame, host: &SyncHost<'_>) -> Option<SyncOutcome> {
     use SyncOutcome as O;
     let below_logout = matches!(frame, SyncFrame::Jar { logouts, .. } if logouts.0 < host.logouts);
@@ -575,7 +576,8 @@ pub fn decide_sync(frame: &SyncFrame, host: &SyncHost<'_>) -> Option<SyncOutcome
         SyncFrame::Jar { recipe_version, .. } => {
             host.recipe_versions.contains(&recipe_version.get())
         }
-        _ => !host.recipe_versions.is_empty(),
+        SyncFrame::Select { .. } => !host.recipe_versions.is_empty(),
+        _ => true,
     };
     Some(if !host.member {
         O::NotMember

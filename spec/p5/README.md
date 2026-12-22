@@ -217,7 +217,7 @@ scenario that reaches it from `init` gives the harness its setup.
 | `restore`, `loseSession`, `liveSignIn`, `hostRotate`, `hostSignOut` | Host browser: load the stored jar, clear the browser's cookies for the site, a person's live sign-in in the viewer, the site rotating or ending the host's session |
 | `deleteSite`, `setSync(on)`, `lock`, `rotateHostKey` | Host settings: delete the site, the sync switch, a strict install's lock, a new sealing key |
 | `grant(k)`, `removeDevice(d)`, `heartbeat` | Provider (latch in F2): the member grant, a `device` revoke, a heartbeat |
-| `hostProvider(p)`, `pull` | The host takes one provider frame; revocation sync with the member grants |
+| `hostProvider(p)`, `pull` | The host takes one provider frame; revocation sync, which re-requests each paired key with no grant or revoke and takes the provider's `member` answers before its `revocations` answer (SEAM.md C2, Membership) |
 | `lostKey(d, g, isLogout, tok, lo, replace)`, `lostKeyJar(d)` | A frame signed with device d's removed key of generation `g`, from a copy of that key outside the person's control: a jar carrying a session it chose (`tok` 0: a new one for its own account) or a logout, with the logout count it chose |
 | `goOnline(d)`, `goOffline(d)`, `connect`, `disconnect`, `drop`, `dropProvider`, `replay`, `hostRestart`, `tick` | Fault injection in the test harness; `connect` includes the welcome |
 

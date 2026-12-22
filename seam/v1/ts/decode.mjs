@@ -205,7 +205,15 @@ export function decodeBytes(message, bytes) {
   if (checked && !([checked.origin, checked.initiator].every((o) => typeof o !== 'string' || canonicalOrigin(o)) && urlAtOrigin(checked))) {
     fail('schema.invalid')
   }
+  if (message === 'SyncReply' && !syncStateConsistent(value.state)) fail('schema.invalid')
   return value
+}
+
+/** A sync state a relay host can hold: a locked switch is off, and each site appears once. */
+function syncStateConsistent(state) {
+  if (state.locked && state.sync !== 'off') return false
+  const sites = state.sites.map((s) => s.site)
+  return new Set(sites).size === sites.length
 }
 
 const ORIGIN_MESSAGES = new Set(['Decision', 'Approval', 'Descriptor'])
@@ -667,7 +675,7 @@ export const SYNC_QUEUE_LIMIT_MS = 24 * 60 * 60 * 1000
  * The relay host's decision on a sync frame from a paired key, in the order
  * SyncOutcome lists (P5's receive); null for a state read. A logout needs
  * only a paired key; a delete applies by its epoch, whatever its sequence
- * number and the switch. `host` mirrors the Rust SyncHost: member,
+ * number, the switch and whether the host still has a recipe for the site. `host` mirrors the Rust SyncHost: member,
  * last_seq, logouts, sync_on, current, checking, sealing_key, recipe_versions,
  * epoch, selected, valid_session, now_ms.
  */
@@ -679,7 +687,7 @@ export function decideSync(frame, host) {
   const jar = frame.type === 'jar'
   const recipeKnown = jar
     ? host.recipe_versions.includes(frame.recipe_version)
-    : host.recipe_versions.length > 0
+    : !select || host.recipe_versions.length > 0
   if (!host.member) return 'not_member'
   if ((!del && frame.seq <= host.last_seq) || (jar && frame.logouts < host.logouts)) return 'replay'
   if (!del && !host.sync_on) return 'sync_off'

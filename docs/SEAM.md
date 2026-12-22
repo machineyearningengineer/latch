@@ -269,10 +269,13 @@ what they mean (Formal models).
   DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305, to the host's
   current sealing key, which the jar names. `info` is
   `latch-seam/v1/sync-jar`. The associated data is `latch-seam/v1/sync-jar\0`
-  then, as 4-byte length-prefixed fields: the device key's ID, `site`, and
-  `epoch`, `recipe_version`, `logouts` and `exported_at_ms` as decimal
-  strings. So a sealed jar opens only in the frame it was sealed for, from
-  the device that sealed it. The host opens it only when it decides
+  then six fields, each as its UTF-8 bytes after a 4-byte big-endian
+  length: the device key's ID as its base64url text, `site`, and `epoch`,
+  `recipe_version`, `logouts` and `exported_at_ms` as decimal strings
+  without leading zeros. So a sealed jar opens only under the site, epoch,
+  recipe version, logout count and export time it was sealed for, from the
+  device that sealed it; `seq` and `replace` are bound by the frame's
+  signature, not the seal. The host opens it only when it decides
   `import`; if it does not open, the host replies `error` with
   `auth.bad_signature` and imports nothing. The plaintext's shape comes
   with the site recipe schema.
@@ -282,10 +285,20 @@ what they mean (Formal models).
   provider sends `member` (`ProviderToHost`), an envelope of payload type
   `member` signed by the provider key, once the person grants it, and again
   after every `welcome` for each granted key the host asked about that is
-  not revoked. The host accepts a grant only for a key it asked about
+  not revoked. A grant lost on the wire is recovered by revocation sync,
+  without a reconnect: with each `revocation_sync` the host sends
+  `member_request` again for every paired key it has neither a grant nor
+  a revoke for, and the provider sends `member` for each of those it has
+  granted before it sends the `revocations` answer, so a sync that
+  completes has every grant made before it (P5's `pull`). The host
+  accepts a grant only for a key it asked about
   (`meaning.unknown_operation`). Removal is a `device` revoke (C5).
-- `fixtures/{accept,reject}/sync-*` pin each outcome and reject; both
-  runners decide each frame against the host state its context gives.
+- `fixtures/{accept,reject}/sync-*` pin each outcome, each pair of
+  outcomes next to each other in that order, and each reject; both
+  runners decide each frame against the host state its context gives. A
+  reply's state must be one a host can hold: a locked switch is off and
+  each site appears once (`schema.invalid`). A delete needs no recipe: a
+  site whose recipe is gone can still be deleted.
   Every value in them is synthetic.
 
 ### C3. Authorizing browser actions

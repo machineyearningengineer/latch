@@ -942,7 +942,7 @@ export type SyncReply =
       state: SyncState;
     };
 /**
- * The relay host's decision on a sync frame, in the order it checks (SEAM C2, P5): not_member (the key is paired but not granted, or removed; never for logout), logout, replay (the sequence number is not above the key's last, not for delete; or a jar's logout count is below the highest the key has sent in a logout), sync_off (not for delete), unavailable (the host could not admit an agent operation now), busy (an import of the site is being checked; not for select), stale_host_key, unknown_recipe, stale_epoch, select, delete, not_selected, expired (exported more than 24 hours ago), kept (a valid session stays; the person did not ask to replace it), import.
+ * The relay host's decision on a sync frame, in the order it checks (SEAM C2, P5): not_member (the key is paired but not granted, or removed; never for logout), logout, replay (the sequence number is not above the key's last, not for delete; or a jar's logout count is below the highest the key has sent in a logout), sync_off (not for delete), unavailable (the host could not admit an agent operation now), busy (an import of the site is being checked; not for select), stale_host_key, unknown_recipe (the host has no recipe for the site, or not the jar's version; not for delete), stale_epoch, select, delete, not_selected, expired (exported more than 24 hours ago), kept (a valid session stays; the person did not ask to replace it), import.
  *
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "SyncOutcome".
@@ -1185,7 +1185,7 @@ export interface SealedJar {
   ct: Ciphertext;
 }
 /**
- * The relay host's sync state, as one device key may read it. state_seq grows with every change; an extension ignores a state older than the last it applied. locked means a strict install keeps sync off. last_seq is the highest sequence number the host has seen from this key, and logouts the highest logout count it has seen in a logout from it.
+ * The relay host's sync state, as one device key may read it. state_seq grows with every change; an extension ignores a state older than the last it applied. locked means a strict install keeps sync off, so a locked state's sync is off; each site appears once in sites (both checked at the schema stage). last_seq is the highest sequence number the host has seen from this key, and logouts the highest logout count it has seen in a logout from it.
  *
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "SyncState".
