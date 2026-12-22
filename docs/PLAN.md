@@ -391,8 +391,8 @@ lacks. Two gaps:
 - **Built in the kernel** (`argument.rs`): `PolicyLayer::argument_rules`,
   applied by `authorize_hop` before a gate opens, for MCP arguments and HTTP
   query parameters. The law is `law_argument_rules_never_widen`. HTTP bodies
-  are not read. Still to come: writing the rules in config, and virtual
-  tools.
+  are not read. A Hub route sets them in `hub.toml`. Still to come: rules in
+  the laptop's config, MCP tools included, and virtual tools.
 
 Done when a `cve-patching` profile exposes only read tools plus `open_pr`,
 cannot reach `merge_pull_request`, and a call with a forbidden argument value

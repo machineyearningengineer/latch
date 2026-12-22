@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use crate::argument_config::{QueryRuleConfig, compile_query_rules, refuse_route};
 use latch_kernel::{
     CanonicalPath, HttpMethod, MethodMatcher, Policy, PolicyLayer, PolicyRule, RouteKey,
     RouteMatcher, RuleMatcher, ToolMatcher, Verdict,
@@ -152,6 +153,9 @@ pub struct HubRouteConfig {
     pub github_app: Option<GitHubAppRouteConfig>,
     #[serde(default)]
     pub oidc_exchange: Option<OidcUpstreamConfig>,
+    /// What query parameters may be (`[[routes.argument_rules]]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub argument_rules: Vec<QueryRuleConfig>,
 }
 
 fn default_http_kind() -> String {
@@ -273,9 +277,11 @@ impl HubConfig {
         }
         let mut seen_routes = BTreeSet::new();
         for route in &self.routes {
-            RouteKey::parse(&route.key).map_err(|e| {
+            let key = RouteKey::parse(&route.key).map_err(|e| {
                 HubConfigError::Invalid(format!("invalid route key '{}': {e}", route.key))
             })?;
+            compile_query_rules(&key, &route.argument_rules)
+                .map_err(|e| HubConfigError::Invalid(format!("route '{}': {e}", route.key)))?;
             if !seen_routes.insert(route.key.as_str()) {
                 return Err(HubConfigError::Invalid(format!(
                     "duplicate route key '{}'",
@@ -346,6 +352,7 @@ impl HubConfig {
         let allow_all_routes = filter_set.contains("*");
 
         let mut blocked_tools = BTreeSet::new();
+        let mut argument_rules = BTreeSet::new();
         for route in &self.routes {
             if !allow_all_routes && !filter_set.contains(route.key.as_str()) {
                 continue;
@@ -353,6 +360,10 @@ impl HubConfig {
             let Ok(rk) = RouteKey::parse(&route.key) else {
                 continue;
             };
+            argument_rules.extend(
+                compile_query_rules(&rk, &route.argument_rules)
+                    .unwrap_or_else(|_| BTreeSet::from([refuse_route(&rk)])),
+            );
             for raw_tool in &route.blocked_tools {
                 // A tool name may contain `__`, so an entry can read both as a
                 // wire name and as a bare tool. Block both readings.
@@ -447,7 +458,7 @@ impl HubConfig {
             needs: BTreeSet::new(),
             max_budget_micros: eff_budget,
             allow_unpriced: false,
-            argument_rules: BTreeSet::new(),
+            argument_rules,
         })
     }
 }

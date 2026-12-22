@@ -7,6 +7,7 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 ### Added
 - Cloud routes with no stored key: latch is an OIDC issuer and exchanges its own token with AWS STS (S3 requests signed with SigV4) or Google STS, per lease, on a laptop or a Hub. See [OIDC.md](docs/OIDC.md).
 - `latch hub backup` includes the OIDC issuer and its retired grant names.
+- Argument rules on a Hub route: `[[routes.argument_rules]]` limits a query parameter to allowed values or patterns. A request that breaks one is refused before any approval. See [HUB.md](docs/HUB.md#argument-rules).
 
 ### Changed
 - An older GCP `oidc_exchange` route (`subject_token_env`) must point at `https://<service>.googleapis.com`, like the `grant` form, and its `token_endpoint` must be omitted, empty, or name `https://sts.googleapis.com/v1/token`; a regional STS endpoint is refused (a loopback test route may still name a local mock).

@@ -330,6 +330,7 @@ pub async fn handle_custody_push(
             allow_loopback: spec.allow_loopback,
             github_app: None,
             oidc_exchange: None,
+            argument_rules: Vec::new(),
         };
 
         let existing_idx = cfg.routes.iter().position(|r| r.key == spec.key);
@@ -527,6 +528,7 @@ fn merge_hub_route_cfg(prev: &HubRouteConfig, incoming: &HubRouteConfig) -> HubR
         allow_loopback: incoming.allow_loopback || prev.allow_loopback,
         github_app: prev.github_app.clone(),
         oidc_exchange: prev.oidc_exchange.clone(),
+        argument_rules: prev.argument_rules.clone(),
     }
 }
 
