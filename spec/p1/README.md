@@ -136,15 +136,17 @@ CI (`.github/workflows/p1.yml`) runs all of them on every pull request.
   request after it. The pinned seed keeps that requirement from depending
   on the draw; the random traces' coverage is reported.
 
-  In every replayed trace so far, a send after the revoke finds latch's
-  upstream connection already closed when the upstream checks, just before
-  writing; when latch closed it is not observed. So in the replay the late
-  steps show that latch has closed the upstream by then and writes nothing
-  more to the client; they cannot show what latch does with a frame that
-  reaches it while it still holds the connection, which is the in-flight
-  race of #73 and #77 (covered by unit tests instead; see below). `replay-check.mjs` credits a late send only when the
-  upstream itself saw the connection closed at that send, and counts any latch still accepted
-  (none so far). Run against a model
+  In most replayed traces a send after the revoke finds latch's upstream
+  connection already closed when the upstream checks, just before writing;
+  when latch closed it is not observed. A few sends (7 to 13 of 48 in runs of
+  the pinned seed since #104) are still accepted, because the client can see
+  the cut just before latch closes the upstream; none is when the driver
+  waits 5 ms first. Either way the late steps show that latch writes nothing
+  more to the client. They do not schedule a frame that reaches latch while
+  the client's connection is still open, which is the in-flight race of #73
+  and #77 (covered by unit tests instead; see below). `replay-check.mjs` credits a late send only when the
+  upstream itself saw the connection closed at that send, and counts any latch still accepted.
+  Run against a model
   with a wrong rule (a late chunk written, a cut read as a clean end, or a
   revoke that does not close), the replay fails. A failure prints the seed; `QUINT_SEED=<seed>` replays it. No
   mismatch has been found, so there are no regression traces yet; a
