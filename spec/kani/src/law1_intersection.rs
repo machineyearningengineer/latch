@@ -20,7 +20,8 @@
 //!    side's whatever each layer decides. `PolicyLayer::evaluate` is replaced
 //!    by any function from layers to evaluations, so this holds for any
 //!    rules, tools, needs, target and context. `law1_caps_narrow` is the
-//!    same for the cap and `allow_unpriced`.
+//!    same for the cap and `allow_unpriced`, and `law1_arguments_narrow` for
+//!    argument rules.
 //!
 //! `tests/proptest_laws.rs` in the kernel samples the law whole.
 
@@ -29,8 +30,9 @@ use std::collections::BTreeSet;
 use std::mem::ManuallyDrop;
 
 use latch_kernel::{
-    CanonicalPath, EvalContext, Evaluation, HttpMethod, MethodMatcher, Policy, PolicyLayer,
-    PolicyRule, RequestTarget, RouteKey, RouteMatcher, RuleMatcher, ToolId, ToolMatcher, Verdict,
+    ArgumentCheck, ArgumentRule, ArgumentValue, CanonicalPath, EvalContext, Evaluation, HttpMethod,
+    MethodMatcher, Policy, PolicyLayer, PolicyRule, RequestTarget, RouteKey, RouteMatcher,
+    RuleMatcher, ToolId, ToolMatcher, Verdict, narrow_by_arguments,
 };
 
 use crate::alloc::allocating;
@@ -184,6 +186,19 @@ order_proof! {
         at_most_one(one, || ToolId::new(any_route(), any_tool()))
     });
     law1_order_of_needs: total_order_of_shapes(|one| at_most_one(one, name));
+    law1_order_of_argument_rules: total_order_of_shapes(|one| at_most_one(one, || ArgumentRule {
+        name: name(),
+        matcher: RuleMatcher::McpTool {
+            route: RouteMatcher::Any,
+            tool: ToolMatcher::Any,
+            require_read_only: kani::any(),
+            reject_destructive: false,
+            require_destructive: false,
+        },
+        argument: vec![name()],
+        check: ArgumentCheck::OneOf(set([ArgumentValue::Integer(kani::any())])),
+        optional: kani::any(),
+    }));
     law1_order_of_http_rules: any_three(|| PolicyRule {
         matcher: RuleMatcher::Http {
             route: RouteMatcher::Exact(any_route()),
@@ -271,4 +286,18 @@ allocating! {
             kani::cover!(ab.allow_unpriced(), "both sides allow unpriced");
         });
     }
+}
+
+/// A call that breaks an argument rule is at least denied; one that breaks
+/// none keeps its verdict.
+#[kani::proof]
+fn law1_arguments_narrow() {
+    let (verdict, pass) = (sym::verdict(), kani::any());
+    let narrowed = narrow_by_arguments(verdict, pass);
+    assert!(narrowed >= verdict);
+    assert!(!pass || narrowed == verdict);
+    assert!(pass || narrowed >= Verdict::Deny);
+    assert!(verdict != Verdict::Hide || narrowed == Verdict::Hide);
+    kani::cover!(narrowed > verdict, "a broken rule refuses the call");
+    kani::cover!(pass && verdict == Verdict::Allow, "an allowed call");
 }

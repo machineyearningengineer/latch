@@ -6,6 +6,9 @@
 //! carrying its gate ID; `Deny` yields `UnsatisfiedNeed` for that reason and
 //! `Denied` with any other; `Hide` yields `Hidden`.
 //!
+//! A call that breaks an argument rule is refused with `ArgumentRefused`, or as
+//! it already was, approved or not (`law7_broken_rule_refuses`).
+//!
 //! The evaluation, the digest and the approval are any, for any policy and
 //! request (`crate::hop` says how). `law7_every_verdict_is_reached_*` run the
 //! real evaluator, so the four cases are ones a policy can produce. The lease
@@ -65,7 +68,7 @@ fn witness_soundness(policy: &Policy, obo: Option<&Policy>, target: RequestTarge
     kani::cover!(verdict == Verdict::Gate, "Gate");
     kani::cover!(verdict == Verdict::Deny, "Deny");
     kani::cover!(verdict == Verdict::Hide, "Hide");
-    hop::authorize(policy, obo, target, evaluation, |hop| {
+    hop::authorize(policy, obo, target, evaluation, false, |hop| {
         let unapproved = hop.run(None);
         match verdict {
             Verdict::Allow => {
@@ -115,6 +118,38 @@ fn witness_soundness(policy: &Policy, obo: Option<&Policy>, target: RequestTarge
     });
 }
 
+hop_proof! {
+    fn law7_broken_rule_refuses() {
+        let evaluation = sym::evaluation();
+        let target = sym::tool_target();
+        hop::authorize(&policy(LOW), None, target, evaluation, true, |hop| {
+            let approval = ApprovalProof {
+                gate_id: LeaseId(kani::any()),
+                lease_id: hop.lease.jti(),
+                request_digest: hop.digest,
+            };
+            for approval in [None, Some(&approval)] {
+                let refused = ManuallyDrop::new(hop.run(approval));
+                match evaluation.verdict {
+                    Verdict::Allow | Verdict::Gate => {
+                        kani::cover!(approval.is_some(), "an approved call that breaks a rule");
+                        assert!(matches!(
+                            &*refused,
+                            Err(AuthorizeError::ArgumentRefused { rule, argument })
+                                if rule == hop::BROKEN.0 && argument == hop::BROKEN.1
+                        ));
+                    }
+                    Verdict::Deny => assert!(matches!(
+                        &*refused,
+                        Err(AuthorizeError::Denied(_) | AuthorizeError::UnsatisfiedNeed)
+                    )),
+                    Verdict::Hide => assert!(matches!(&*refused, Err(AuthorizeError::Hidden))),
+                }
+            }
+        });
+    }
+}
+
 /// The real evaluator on one rule, one blocked tool and one need or none, in
 /// a context that satisfies no need.
 fn verdict_of(matcher: RuleMatcher, target: &RequestTarget, needs: BTreeSet<String>) -> Verdict {
@@ -143,6 +178,7 @@ fn verdict_of(matcher: RuleMatcher, target: &RequestTarget, needs: BTreeSet<Stri
         needs,
         max_budget_micros: None,
         allow_unpriced: false,
+        argument_rules: BTreeSet::new(),
     }));
     let verdict = policy.evaluate(target, &EvalContext::default()).verdict;
     assert!(verdict == expected);

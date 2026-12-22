@@ -51,6 +51,7 @@ fn allows_all(need: String) -> Policy {
         needs: set([need]),
         max_budget_micros: Some(1_000_000),
         allow_unpriced: true,
+        argument_rules: BTreeSet::new(),
     })
 }
 
@@ -107,7 +108,7 @@ hop_proof! {
             verdict: Verdict::Deny,
             reason: DecisionReason::UnsatisfiedNeed,
         };
-        let refused = hop::authorize(&policy, None, tool_target(), missing, |hop| {
+        let refused = hop::authorize(&policy, None, tool_target(), missing, false, |hop| {
             let approval = hop.any_approval();
             (hop.run(None).unwrap_err(), hop.run(Some(&approval)).unwrap_err())
         });

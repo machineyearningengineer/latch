@@ -1,13 +1,17 @@
 //! `authorize_hop` for any policy, request and context, for laws 2 and 7.
 //!
 //! `authorize_hop` reads the effective policy through `Policy::evaluate`, its
-//! cap and `allow_unpriced`, and the frame through its route and
-//! `RequestFrame::canonical_digest`. [`hop_proof`] replaces the two calls:
+//! cap and `allow_unpriced`, and `Policy::argument_violation`, and the frame
+//! through its route and `RequestFrame::canonical_digest`. [`hop_proof`]
+//! replaces the three calls:
 //!
 //! - `Policy::evaluate` returns the evaluation the harness chose, which can
 //!   be any. It asserts it was asked about the effective policy (the policy,
 //!   intersected with the user's when there is one), the frame's own target
 //!   and the caller's context, so evaluating anything else fails the proof.
+//! - `Policy::argument_violation` names a broken argument rule or none, as the
+//!   harness chose. It asserts it was asked about the effective policy and
+//!   the frame being authorised, and only for a call not already refused.
 //! - `RequestFrame::canonical_digest` returns 32 arbitrary bytes, the same
 //!   each time. It asserts it was asked about the frame being authorised.
 //!
@@ -18,8 +22,8 @@ use std::mem::ManuallyDrop;
 use std::ptr;
 
 use latch_kernel::{
-    ApprovalProof, AuthorizeError, AuthorizedHop, EvalContext, Evaluation, LeaseId, Policy,
-    RequestFrame, RequestTarget, VerifiedLease, authorize_hop,
+    ApprovalProof, ArgumentViolation, AuthorizeError, AuthorizedHop, EvalContext, Evaluation,
+    LeaseId, Policy, RequestFrame, RequestTarget, Verdict, VerifiedLease, authorize_hop,
 };
 
 use crate::grant::verified;
@@ -30,6 +34,7 @@ struct Expected {
     ctx: *const EvalContext,
     frame: *const u8,
     evaluation: Evaluation,
+    breaks_a_rule: bool,
     digest: [u8; 32],
 }
 
@@ -51,6 +56,26 @@ pub fn stub_evaluate(policy: &Policy, target: &RequestTarget, ctx: &EvalContext)
     assert!(ptr::eq(ctx, expected.ctx), "the caller's context");
     assert!(*policy == expected.effective, "the effective policy");
     expected.evaluation
+}
+
+/// The rule and argument a call breaks when it breaks one.
+pub const BROKEN: (&str, &str) = ("r", "a");
+
+pub fn stub_violation(policy: &Policy, frame: &RequestFrame<'_>) -> Option<ArgumentViolation> {
+    let expected = expected();
+    assert!(
+        ptr::from_ref(frame).cast::<u8>() == expected.frame,
+        "the frame being authorised"
+    );
+    assert!(*policy == expected.effective, "the effective policy");
+    assert!(
+        expected.evaluation.verdict < Verdict::Deny,
+        "a refused call's arguments are not read"
+    );
+    expected.breaks_a_rule.then(|| ArgumentViolation {
+        rule: BROKEN.0.to_owned(),
+        argument: BROKEN.1.to_owned(),
+    })
 }
 
 /// `'a: 'a` makes the lifetime a parameter of the function, as it is of the
@@ -102,12 +127,14 @@ impl<'a> Hop<'a> {
     }
 }
 
-/// Runs `check` on a hop for `target` whose effective policy evaluates to `evaluation`.
+/// Runs `check` on a hop for `target` whose effective policy evaluates to
+/// `evaluation`, and whose arguments break a rule or not.
 pub fn authorize<R>(
     policy: &Policy,
     obo: Option<&Policy>,
     target: RequestTarget,
     evaluation: Evaluation,
+    breaks_a_rule: bool,
     check: impl FnOnce(&Hop<'_>) -> R,
 ) -> R {
     let payload: [u8; 2] = kani::any();
@@ -127,6 +154,7 @@ pub fn authorize<R>(
             ctx: ptr::from_ref(&ctx),
             frame: ptr::from_ref(frame).cast(),
             evaluation,
+            breaks_a_rule,
             digest,
         });
     }
@@ -146,6 +174,7 @@ macro_rules! hop_proof {
         crate::ideal::ideal_crypto! {
             #[kani::unwind(5)]
             #[kani::stub(latch_kernel::Policy::evaluate, crate::hop::stub_evaluate)]
+            #[kani::stub(latch_kernel::Policy::argument_violation, crate::hop::stub_violation)]
             #[kani::stub(latch_kernel::RequestFrame::canonical_digest, crate::hop::stub_digest)]
             fn $name() $body
         }
