@@ -181,33 +181,39 @@ impl StdioProcess {
         let stdin = self.stdin.clone();
         let write = stdin.write(line, recheck, Some(started.clone()));
         tokio::pin!(write);
-        // Shared with the read: progress counts only once the whole request is in.
-        let written = std::sync::atomic::AtomicBool::new(false);
+        let mut written = false;
+        // The whole request is in within the silence window, whatever the child says meanwhile:
+        // one that read part of it and stopped cannot hold the call open with progress or an
+        // early answer.
+        let write_by = tokio::time::Instant::now() + silence;
+        let stopped =
+            || McpError::OutcomeUnknown(format!("stdio MCP call '{method}' stopped being written"));
         // Kept across replies passed over: they are not being heard from.
         let mut heard = tokio::time::Instant::now();
         loop {
-            let read = self.read_response(id, method, &mut heard, &written);
+            let read = self.read_response(id, method, &mut heard, &started);
             tokio::pin!(read);
             loop {
                 tokio::select! {
-                    sent = &mut write, if !written.load(Ordering::SeqCst) => {
+                    sent = &mut write, if !written => {
                         sent?;
-                        written.store(true, Ordering::SeqCst);
+                        written = true;
+                    }
+                    () = tokio::time::sleep_until(write_by), if !written => {
+                        return Err(stopped());
                     }
                     reply = &mut read => {
                         let answered = matches!(reply, Ok(_) | Err(McpError::Upstream(_)));
-                        if written.load(Ordering::SeqCst) || !answered {
+                        if written || !answered {
                             return reply;
                         }
                         if !started.get() {
                             break;
                         }
                         // Going out: the answer is the call's once the line is whole.
-                        tokio::time::timeout(silence, &mut write).await.map_err(|_| {
-                            McpError::OutcomeUnknown(format!(
-                                "stdio MCP call '{method}' stopped being written"
-                            ))
-                        })??;
+                        tokio::time::timeout_at(write_by, &mut write)
+                            .await
+                            .map_err(|_| stopped())??;
                         return reply;
                     }
                 }
@@ -233,7 +239,7 @@ impl StdioProcess {
         id: u64,
         method: &str,
         heard: &mut tokio::time::Instant,
-        written: &std::sync::atomic::AtomicBool,
+        started: &io::Started,
     ) -> Result<Value, McpError> {
         let silence = self.silence;
         let silent = || {
@@ -274,9 +280,8 @@ impl StdioProcess {
                 continue;
             };
             if super::reports_progress(&msg, id) {
-                // Progress on a request not wholly sent, as from a child that read part of it
-                // and stopped, never extends its silence.
-                if written.load(Ordering::SeqCst) {
+                // Progress on a request not yet sent reports nothing this call asked.
+                if started.get() {
                     *heard = tokio::time::Instant::now();
                 }
                 continue;

@@ -209,6 +209,8 @@ pub(super) struct Client {
     ended: bool,
     /// Its upstream sessions are being forgotten; true once they are.
     forgetting: Option<tokio::sync::watch::Receiver<bool>>,
+    /// Another last cancel ended while they were: they are forgotten once more.
+    again: bool,
 }
 
 /// Keeps a client's upstream sessions pinned while it lives.
@@ -238,6 +240,7 @@ impl Holds {
                     }
                 }
             };
+            // Closed only once the forget's guard has cleared the entry: looked at again.
             let _ = forgotten.wait_for(|done| *done).await;
         }
     }
@@ -281,37 +284,73 @@ impl Drop for Hold {
                 map.remove(&client);
                 return;
             }
+            // One forget at a time per client: the running one goes again.
+            if entry.forgetting.is_some() {
+                entry.again = true;
+                return;
+            }
             let (done, forgotten) = tokio::sync::watch::channel(false);
             entry.forgetting = Some(forgotten);
             done
         };
-        // Off the async threads, and counted by a drain: the database may be busy.
-        let forget = move || {
-            if let Err(error) =
-                Store::open(&db).and_then(|store| store.delete_client_upstream_sessions(&client))
-            {
-                tracing::warn!(%error, "could not clear an ended session's upstream sessions");
-            }
-            let mut map = lock(&holds.0);
-            if let Some(entry) = map.get_mut(&client) {
-                entry.forgetting = None;
-                entry.ended = false;
-                if entry.n == 0 {
-                    map.remove(&client);
-                }
-            }
-            done.send_replace(true);
+        let forget = Forget {
+            holds,
+            client,
+            db,
+            done,
         };
+        // Off the async threads, and counted by a drain: the database may be busy.
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
                 let pending = Pending::start();
                 drop(runtime.spawn_blocking(move || {
                     let _pending = pending;
-                    forget();
+                    forget.run();
                 }));
             }
-            Err(_) => forget(),
+            Err(_) => forget.run(),
         }
+    }
+}
+
+/// Forgets an ended client's upstream sessions. However it ends, run, unwound or dropped
+/// unrun, its entry is settled and a client waiting to return is let go.
+struct Forget {
+    holds: Holds,
+    client: String,
+    db: PathBuf,
+    done: tokio::sync::watch::Sender<bool>,
+}
+
+impl Forget {
+    fn run(self) {
+        loop {
+            if let Err(error) = Store::open(&self.db)
+                .and_then(|store| store.delete_client_upstream_sessions(&self.client))
+            {
+                tracing::warn!(%error, "could not clear an ended session's upstream sessions");
+            }
+            let mut map = lock(&self.holds.0);
+            match map.get_mut(&self.client) {
+                Some(entry) if entry.again => entry.again = false,
+                _ => return,
+            }
+        }
+    }
+}
+
+impl Drop for Forget {
+    fn drop(&mut self) {
+        let mut map = lock(&self.holds.0);
+        if let Some(entry) = map.get_mut(&self.client) {
+            entry.forgetting = None;
+            entry.again = false;
+            if entry.n == 0 {
+                map.remove(&self.client);
+            }
+        }
+        drop(map);
+        self.done.send_replace(true);
     }
 }
 
@@ -436,7 +475,17 @@ mod tests {
             dropped.elapsed() < Duration::from_millis(100),
             "the drop waited"
         );
+        // A late cancel of the same client meanwhile forgets them once more, not alongside.
+        drop(holds.hold("c", &db));
+        // Another client is never held up by it.
+        let other = std::time::Instant::now();
+        drop(holds.hold("other", &db));
+        assert!(
+            other.elapsed() < Duration::from_millis(100),
+            "another client waited"
+        );
         holds.resume("c").await;
+        assert!(store.get_upstream_session("web", "c").unwrap().is_none());
         assert!(
             dropped.elapsed() >= Duration::from_millis(250),
             "returned too soon"
@@ -449,5 +498,32 @@ mod tests {
         assert_eq!(pin.session_id, "s-2");
         release.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A forget dropped without running, as when its runtime shuts down, still lets a
+    /// returning client go.
+    #[tokio::test]
+    async fn a_forget_that_never_ran_still_lets_its_client_return() {
+        let holds = Holds::default();
+        let (done, forgotten) = tokio::sync::watch::channel(false);
+        lock(&holds.0).insert(
+            "c".to_owned(),
+            Client {
+                // A late cancel still out keeps the entry.
+                n: 1,
+                ended: true,
+                forgetting: Some(forgotten),
+                ..Client::default()
+            },
+        );
+        drop(Forget {
+            holds: holds.clone(),
+            client: "c".to_owned(),
+            db: PathBuf::new(),
+            done,
+        });
+        tokio::time::timeout(Duration::from_secs(1), holds.resume("c"))
+            .await
+            .expect("the return waited for a forget that never ran");
     }
 }
