@@ -36,7 +36,7 @@ enum Operation {
     },
 }
 
-fn relying_party(origin: &str) -> Result<Webauthn, StoreError> {
+pub(super) fn relying_party(origin: &str) -> Result<Webauthn, StoreError> {
     let url = url::Url::parse(origin).map_err(|_| StoreError::Presence)?;
     if url.scheme() != "https" || url.origin().ascii_serialization() != origin {
         return Err(StoreError::Presence);
@@ -49,7 +49,7 @@ fn relying_party(origin: &str) -> Result<Webauthn, StoreError> {
     )
 }
 
-fn configured_origin(state: &HubState) -> Result<String, StoreError> {
+pub(super) fn configured_origin(state: &HubState) -> Result<String, StoreError> {
     let url = state
         .current_config()
         .hub
