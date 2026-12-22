@@ -122,12 +122,50 @@ enum Frame {
     /// The prover gave up. SEAM's pairing `error` frame names no pairing: it ends the one
     /// that is open.
     Error {
-        #[allow(dead_code)]
         tag: String,
-        #[allow(dead_code)]
-        #[serde(default)]
+        #[serde(default, deserialize_with = "present")]
         message: Option<String>,
     },
+}
+
+/// A field that, when present, must be a string: SEAM refuses `null`.
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+
+/// SEAM's `ErrorTag` set (seam/v1/seam.schema.json).
+const ERROR_TAGS: &[&str] = &[
+    "parse.too_large",
+    "parse.malformed",
+    "parse.duplicate_key",
+    "parse.bad_number",
+    "parse.too_deep",
+    "schema.invalid",
+    "auth.unknown_key",
+    "auth.bad_signature",
+    "auth.wrong_payload_type",
+    "auth.not_yet_valid",
+    "auth.expired",
+    "auth.scope",
+    "auth.bad_share",
+    "auth.bad_confirmation",
+    "meaning.version_mismatch",
+    "meaning.no_common_capability",
+    "meaning.wrong_operation",
+    "meaning.stale_epoch",
+    "meaning.stale_ticket",
+    "meaning.expired",
+    "meaning.replay",
+    "meaning.wrong_channel",
+    "meaning.stale_sequence",
+    "meaning.sequence_gap",
+    "meaning.unknown_operation",
+    "meaning.approval_consumed",
+];
+
+/// Ends any open pairing: a request the Hub refused before reading it.
+pub(super) fn abort(state: &HubState) {
+    lock(state).clear();
 }
 
 type Reply = Result<Value, (StatusCode, Value)>;
@@ -149,8 +187,10 @@ pub(super) fn step(state: &HubState, body: &[u8]) -> Reply {
     let open = slots.drain().next();
     let frame: Frame = serde_json::from_slice(body).map_err(|_| error("schema.invalid"))?;
     let named = match &frame {
-        Frame::Error { message, .. } => {
-            if message.as_ref().is_some_and(|m| m.chars().count() > 512) {
+        Frame::Error { tag, message } => {
+            if !ERROR_TAGS.contains(&tag.as_str())
+                || message.as_ref().is_some_and(|m| m.chars().count() > 512)
+            {
                 return Err(error("schema.invalid"));
             }
             return Ok(json!({}));

@@ -60,6 +60,21 @@ async fn pairing_burns_a_code_on_any_failure_and_pins_one_key() {
     assert_eq!(pair_step(&mut hub, quit).await.0, StatusCode::OK);
     assert!(pair(&mut hub, &code, &phone, Finish::Honest).await.is_err());
 
+    // Frames SEAM refuses burn the code too: an unknown tag, a null message, a body too
+    // large to read.
+    let oversized =
+        json!({"type": "error", "tag": "auth.bad_confirmation", "message": "x".repeat(70_000)});
+    for frame in [
+        json!({"type": "error", "tag": "made.up"}),
+        json!({"type": "error", "tag": "auth.bad_confirmation", "message": null}),
+        oversized,
+    ] {
+        let code = open_pairing(&home);
+        pair_step(&mut hub, json!({"start": true})).await;
+        assert_ne!(pair_step(&mut hub, frame).await.0, StatusCode::OK);
+        assert!(pair(&mut hub, &code, &phone, Finish::Honest).await.is_err());
+    }
+
     // A new code replaces an open one, so the page never has to choose between two.
     let stale = open_pairing(&home);
     let code = open_pairing(&home);

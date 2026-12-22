@@ -92,7 +92,16 @@ pub(super) async fn serve(req: Request<Incoming>, state: &HubState) -> Response<
         ),
         (Method::POST, "/v1/inbox/pair") => match read(req, state).await {
             Ok((_, body)) => json(pairing::step(state, &body)),
-            Err(status) => respond(status, "application/json", "{}"),
+            // A request refused before it is read is a reject too: it burns the open code.
+            Err(status) => {
+                pairing::abort(state);
+                let body = if status == StatusCode::PAYLOAD_TOO_LARGE {
+                    r#"{"type":"error","tag":"parse.too_large"}"#
+                } else {
+                    "{}"
+                };
+                respond(status, "application/json", body)
+            }
         },
         (Method::POST, "/v1/inbox/api") => {
             let signature = req

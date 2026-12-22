@@ -12,7 +12,6 @@ const CONTEXT = enc.encode('latch-inbox/v1/request\0')
 let device = null
 let busy = false
 let loaded = false
-let refreshes = 0
 
 function status(text, error = false) {
   el('status').textContent = text
@@ -53,10 +52,17 @@ async function post(path, body, headers = {}) {
 class Unpaired extends Error {}
 
 // Forgets this tab's key only if it is still the stored one: another tab may have paired
-// again since.
+// again since. The read and the delete share one transaction.
 async function forget(kid) {
-  const saved = await stored()
-  if (saved && saved.kid === kid) await stored(null)
+  const conn = await db()
+  return new Promise((resolve, reject) => {
+    const tx = conn.transaction('device', 'readwrite')
+    const store = tx.objectStore('device')
+    const req = store.get('self')
+    req.onsuccess = () => { if (req.result && req.result.kid === kid) store.delete('self') }
+    tx.oncomplete = () => resolve()
+    tx.onerror = () => reject(tx.error)
+  })
 }
 
 async function api(op) {
@@ -94,18 +100,32 @@ async function pair(code) {
     type: 'pair_share', generation: GENERATION, tool: { name: 'latch-inbox', version: '1' },
     capabilities, pairing_id: hello.pairing_id, key: b64url(publicKey), share: b64url(shareP),
   })
-  if (reply.type !== 'pair_reply' || reply.pairing_id !== hello.pairing_id) throw new Error('meaning.unknown_operation')
-  const hubKey = unb64url(reply.key)
-  const shareV = unb64url(reply.share)
-  decodePoint(shareV)
+  // Any reject aborts the pairing: tell the Hub with SEAM's error frame, which burns the code.
+  const abort = async (tag) => {
+    await post('/v1/inbox/pair', JSON.stringify({ type: 'error', tag }))
+    throw new Error(tag)
+  }
+  if (reply.type !== 'pair_reply') await abort('meaning.wrong_operation')
+  if (reply.pairing_id !== hello.pairing_id) await abort('meaning.wrong_operation')
+  let hubKey, shareV, confirmV
+  try {
+    hubKey = unb64url(reply.key)
+    shareV = unb64url(reply.share)
+    confirmV = unb64url(reply.confirm)
+    if (hubKey.length !== 32 || confirmV.length !== 32) throw new Error('length')
+  } catch {
+    await abort('schema.invalid')
+  }
+  try {
+    decodePoint(shareV)
+  } catch {
+    await abort('auth.bad_share')
+  }
   const out = await proverFinish(x, secrets, {
     context: context(GENERATION, hello.pairing_id, hello.capabilities, capabilities),
     proverKey: publicKey, verifierKey: hubKey, shareP, shareV,
   })
-  if (!same(unb64url(reply.confirm), out.confirmV)) {
-    await post('/v1/inbox/pair', JSON.stringify({ type: 'error', tag: 'auth.bad_confirmation' }))
-    throw new Error('auth.bad_confirmation')
-  }
+  if (!same(confirmV, out.confirmV)) await abort('auth.bad_confirmation')
   const done = await pairStep({ type: 'pair_confirm', pairing_id: hello.pairing_id, confirm: b64url(out.confirmP) })
   device = { key: keys.privateKey, kid: done.paired, hub: hubKey }
   await stored(device)
@@ -224,25 +244,49 @@ async function everything() {
   return data
 }
 
-async function refresh() {
+// One refresh at a time: a request for another while one runs is served by one more run
+// after it, so a slow refresh is never thrown away by the next poll.
+let running = null
+let again = false
+function refresh() {
+  if (running) {
+    again = true
+    return running
+  }
+  running = (async () => {
+    try {
+      do {
+        again = false
+        await refreshOnce()
+      } while (again)
+    } finally {
+      running = null
+    }
+  })()
+  return running
+}
+
+async function refreshOnce() {
   if (!device) {
     showPairing()
     if (!loaded) status('')
     loaded = true
     return
   }
-  // Only the newest refresh for the current key may change the page.
+  // A refresh for a key this tab no longer holds changes nothing.
   const asked = device
-  const mine = ++refreshes
   let data
   try {
     data = await everything()
   } catch (error) {
-    if (mine !== refreshes || device !== asked) return
+    if (device !== asked) return
     if (error instanceof Unpaired) {
       await forget(asked.kid)
       device = (await stored()) || null
-      if (device) return refresh()
+      if (device) {
+        again = true
+        return
+      }
       showPairing()
       status('This device was unpaired. Run latch hub inbox pair and enter the new code to pair it again.', true)
       return
@@ -250,7 +294,7 @@ async function refresh() {
     status(error.message, true)
     return
   }
-  if (mine !== refreshes || device !== asked) return
+  if (device !== asked) return
   el('pairing').hidden = true
   el('inbox').hidden = false
   el('enroll').hidden = data.passkey

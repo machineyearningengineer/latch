@@ -224,7 +224,12 @@ fn approve_finish(state: &HubState, kid: &str, ticket: &str, response: Value) ->
         Ok(true) => Ok(json!({ "approved": format_gate_id(gate.id) })),
         Ok(false) => Err(fail(StatusCode::CONFLICT, "already decided or expired")),
         Err(e) => {
-            if let Err(error) = presence::discard(&state.db_path, &gate) {
+            // Withdraw the proof only while the gate still waits: if another path approved it
+            // meanwhile, its consumption needs the proof.
+            let waiting = Store::open(&state.db_path)
+                .and_then(|s| s.get_gate_by_id(gate.id))
+                .is_ok_and(|g| g.is_some_and(|g| g.status == GateStatus::Pending as i64));
+            if waiting && let Err(error) = presence::discard(&state.db_path, &gate) {
                 tracing::warn!(%error, "could not withdraw the proof of an approval that failed");
             }
             Err(unavailable(e))
