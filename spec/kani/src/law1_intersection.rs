@@ -11,7 +11,8 @@
 //! paths `{/, /p, /p/q, /q}` and tools `{t, tu, u}`, one blocked tool and one
 //! need, any `Option<u64>` cap (see `sym::layer`, where a rule on route `z`
 //! stands for an absent rule). The narrowing target is any HTTP or MCP request
-//! over the same alphabets, and the context any subset of needs `{x, y}`.
+//! over the same alphabets, and the context empty or three needs: `z`, `x`
+//! or the unused `v`, and `y` or the unused `w` (`sym::ctx`).
 
 use crate::sym::{ctx, policy, target};
 

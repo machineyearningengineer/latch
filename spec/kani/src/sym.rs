@@ -193,7 +193,8 @@ pub fn policy<const RULES: usize>() -> Policy {
 
 /// The empty context, or need `z` and any subset of `{x, y}`: `v` and `w`
 /// stand in for an absent `x` and `y`, so a non-empty set always has three
-/// members.
+/// members. A context of one or two needs is covered only through these
+/// stand-ins, so behaviour that depends on the set's size is not.
 pub fn ctx() -> EvalContext {
     if kani::any() {
         return EvalContext::default();

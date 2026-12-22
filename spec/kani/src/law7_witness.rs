@@ -8,8 +8,8 @@
 //!
 //! Bounds: the policy, and the OBO policy when there is one, are each one
 //! layer of one rule over the alphabets in `sym.rs`; the target is any HTTP
-//! or MCP request over those alphabets; the context is any subset of needs
-//! `{x, y}`, or empty; each layer has no need or one; the payload is any 2 bytes; the wrong proof is any gate ID,
+//! or MCP request over those alphabets; the context is empty or three needs,
+//! `z`, `x` or the unused `v`, and `y` or the unused `w` (`sym::ctx`); each layer has no need or one; the payload is any 2 bytes; the wrong proof is any gate ID,
 //! lease ID and digest except the matching pair. The lease is the fixed root
 //! grant in `grant.rs`. Hashing is the ideal oracle and signatures are ideal.
 

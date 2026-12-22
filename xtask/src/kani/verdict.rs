@@ -19,12 +19,12 @@ pub(super) enum Owner<'a> {
 /// not say which checks are the law's own. So each harness listed in `names`
 /// must have a result, and among the checks located in the harness's own
 /// file ([`Owner`]):
-///   - every `assert!` and `assert_eq!` (an `assertion` whose description
-///     begins `assertion failed`) succeeded, and there is at least one;
+///   - every assertion the harness wrote succeeded, and there is at least
+///     one. That is every `assertion` check except those the compiler adds
+///     ([`generated`]), so an `assert!` with its own message counts too;
 ///   - every cover was satisfied, with at least one under `Covers::Required`;
-///   - every other check, such as the division and overflow checks Kani also
-///     files as assertions, succeeded or was on a branch never taken
-///     (unreachable), and none failed or was undetermined.
+///   - every other check, the generated ones included, succeeded or was on a
+///     branch never taken (unreachable), and none failed or was undetermined.
 pub(super) fn check_results(
     json: &str,
     names: &[&str],
@@ -77,7 +77,7 @@ pub(super) fn check_results(
             let ok = if category == "cover" {
                 cover_count += 1;
                 status == "Satisfied"
-            } else if category == "assertion" && what.starts_with("assertion failed") {
+            } else if category == "assertion" && !generated(&what) {
                 assertions += 1;
                 status == "Success"
             } else {
@@ -109,6 +109,63 @@ pub(super) fn check_results(
         ));
     }
     Ok(())
+}
+
+/// Whether an `assertion` check is one the compiler adds rather than one a
+/// harness wrote: Rust's arithmetic checks (`attempt to add with overflow`,
+/// `attempt to calculate the remainder with a divisor of zero`, ...) and
+/// bounds checks. Anything else, including an unknown form, is the
+/// harness's, and must be reached.
+fn generated(description: &str) -> bool {
+    description.starts_with("attempt to ") || description.starts_with("index out of bounds")
+}
+
+/// Checks the jobs of a CI run (`gh api --paginate --slurp` of its
+/// `jobs?filter=all`, every attempt) against the harnesses it was to prove:
+/// each harness's job `kani (<harness>)` must have succeeded in its latest
+/// attempt. A job without a whole attempt number cannot be ordered against
+/// its retries, so it fails the check instead of letting an older attempt
+/// stand.
+pub(super) fn check_jobs(pages: &str, harnesses: &[String]) -> Result<(), String> {
+    let pages: serde_json::Value = serde_json::from_str(pages).map_err(|e| format!("jobs: {e}"))?;
+    let pages = pages.as_array().ok_or("jobs: expected an array of pages")?;
+    let mut latest: std::collections::BTreeMap<String, (u64, String)> = Default::default();
+    for page in pages {
+        let jobs = page["jobs"].as_array().ok_or("jobs: a page without jobs")?;
+        for job in jobs {
+            let name = job["name"].as_str().ok_or("jobs: a job without a name")?;
+            let attempt = job["run_attempt"]
+                .as_u64()
+                .filter(|a| *a > 0)
+                .ok_or_else(|| format!("jobs: {name} has no attempt number"))?;
+            let conclusion = job["conclusion"].as_str().unwrap_or("none").to_owned();
+            match latest.get(name) {
+                Some((seen, _)) if *seen > attempt => {}
+                Some((seen, _)) if *seen == attempt => {
+                    return Err(format!("jobs: {name} appears twice in attempt {attempt}"));
+                }
+                _ => {
+                    latest.insert(name.to_owned(), (attempt, conclusion));
+                }
+            }
+        }
+    }
+    if harnesses.is_empty() {
+        return Err("jobs: no harnesses to check".to_owned());
+    }
+    let failed: Vec<String> = harnesses
+        .iter()
+        .filter_map(|h| match latest.get(&format!("kani ({h})")) {
+            Some((_, c)) if c == "success" => None,
+            Some((a, c)) => Some(format!("{h}: {c} in attempt {a}")),
+            None => Some(format!("{h}: no job")),
+        })
+        .collect();
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("harnesses not verified: {}", failed.join("; ")))
+    }
 }
 
 /// Whether each harness must report a satisfied `kani::cover!`. The law
@@ -333,6 +390,44 @@ mod tests {
         check_results(&results(checks), &["law9::h"], covers, owner)
     }
 
+    fn page(jobs: &[(&str, Option<u64>, &str)]) -> String {
+        let jobs: Vec<String> = jobs
+            .iter()
+            .map(|(name, attempt, conclusion)| {
+                let attempt = attempt.map_or("null".to_owned(), |a| a.to_string());
+                format!(
+                    r#"{{"name":"{name}","run_attempt":{attempt},"conclusion":"{conclusion}"}}"#
+                )
+            })
+            .collect();
+        format!(r#"{{"jobs":[{}]}}"#, jobs.join(","))
+    }
+
+    #[test]
+    fn jobs_count_each_harness_by_its_latest_attempt() {
+        let harnesses = vec!["a".to_owned(), "b".to_owned()];
+        let check = |pages: &[String]| check_jobs(&format!("[{}]", pages.join(",")), &harnesses);
+        let first = page(&[
+            ("kani (a)", Some(1), "success"),
+            ("kani (b)", Some(1), "failure"),
+        ]);
+        assert!(check(std::slice::from_ref(&first)).is_err());
+        // b re-run and passed; a, not re-run, stands from attempt 1.
+        let retry = page(&[("kani (b)", Some(2), "success")]);
+        assert!(check(&[first.clone(), retry.clone()]).is_ok());
+        assert!(check(&[retry.clone(), first.clone()]).is_ok());
+        // A later failure overrides an earlier success.
+        let worse = page(&[("kani (a)", Some(2), "cancelled")]);
+        assert!(check(&[first.clone(), retry.clone(), worse]).is_err());
+        // A cancelled retry without an attempt number cannot be ordered, so
+        // the earlier success does not stand.
+        let unnumbered = page(&[("kani (a)", None, "cancelled")]);
+        assert!(check(&[first.clone(), retry.clone(), unnumbered]).is_err());
+        let missing = page(&[("kani (a)", Some(1), "success")]);
+        assert!(check(&[missing]).is_err());
+        assert!(check_jobs("[]", &[]).is_err());
+    }
+
     #[test]
     fn results_need_the_laws_own_assertions_reached() {
         let ideal = "spec/kani/src/ideal.rs";
@@ -374,6 +469,13 @@ mod tests {
             check("Undetermined", "arithmetic_overflow", OVERFLOW, LAW),
         ];
         assert!(verdict(&generated_undetermined, Covers::Required, LAW_DIR).is_err());
+        // An assert! with its own message is still the law's.
+        let messaged = [
+            law_assert("Success"),
+            cover("Satisfied"),
+            check("Unreachable", "assertion", "the hop is refused", LAW),
+        ];
+        assert!(verdict(&messaged, Covers::Required, LAW_DIR).is_err());
         let unsatisfied = [law_assert("Success"), cover("Unreachable")];
         assert!(verdict(&unsatisfied, Covers::Optional, LAW_DIR).is_err());
         let no_cover = [law_assert("Success")];

@@ -177,6 +177,12 @@ jobs:
     permissions:
       actions: read
     steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
       - name: Every harness verified
         # A matrix cancelled before its jobs get runners can still report
         # `success`, so each listed harness's own job must have succeeded,
@@ -191,20 +197,8 @@ jobs:
           test "${{ needs.harnesses.result }}" = success
           test "${{ needs.kani.result }}" = success
           test "${{ needs.kernel.result }}" = success
-          gh api "$JOBS" --paginate -q '.jobs[] | [.name, .run_attempt, .conclusion] | @tsv' > "$RUNNER_TEMP/all-jobs.tsv"
-          # The latest attempt of each job, by name.
-          sort -t "$(printf '\t')" -k1,1 -k2,2n "$RUNNER_TEMP/all-jobs.tsv" \
-            | awk -F '\t' '{ last[$1] = $3 } END { for (n in last) printf "%s\t%s\n", n, last[n] }' \
-            > "$RUNNER_TEMP/jobs.tsv"
-          missing=0
-          for h in $(echo "$HARNESSES" | jq -r '.[]'); do
-            if ! grep -qxF "$(printf 'kani (%s)\tsuccess' "$h")" "$RUNNER_TEMP/jobs.tsv"; then
-              echo "::error::harness $h did not verify"
-              missing=1
-            fi
-          done
-          test "$(echo "$HARNESSES" | jq length)" -gt 0
-          test "$missing" = 0
+          gh api "$JOBS" --paginate --slurp > "$RUNNER_TEMP/jobs.json"
+          cargo xtask kani jobs "$RUNNER_TEMP/jobs.json" "$HARNESSES"
 
   report:
     needs: [harnesses, kani, kernel, kani-all]

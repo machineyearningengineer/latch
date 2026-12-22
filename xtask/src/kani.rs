@@ -26,7 +26,7 @@ use crate::run_cmd;
 
 mod verdict;
 
-use verdict::{Covers, Owner, check_output, check_results};
+use verdict::{Covers, Owner, check_jobs, check_output, check_results};
 
 const KANI_VERSION: &str = "0.68.0";
 const HARNESS_CRATE: &str = "spec/kani";
@@ -139,8 +139,14 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
             check_version(root)?;
             prove_kernel(root)
         }
+        ["jobs", pages, harnesses] => {
+            let pages = fs::read_to_string(pages).map_err(|e| format!("read {pages}: {e}"))?;
+            let harnesses: Vec<String> =
+                serde_json::from_str(harnesses).map_err(|e| format!("harness list: {e}"))?;
+            check_jobs(&pages, &harnesses)
+        }
         _ => Err(
-            "expected: kani | kani setup | kani version | kani harnesses | kani --law N | kani --harness NAME | kani --kernel"
+            "expected: kani | kani setup | kani version | kani harnesses | kani --law N | kani --harness NAME | kani --kernel | kani jobs PAGES.json HARNESSES"
                 .to_owned(),
         ),
     }
