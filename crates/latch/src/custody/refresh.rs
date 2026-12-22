@@ -95,9 +95,13 @@ impl RefreshCoordinator {
             route_key.to_owned(),
             (allow_loopback, force, observed_gen),
         );
-        tokio::spawn(refresh)
-            .await
-            .map_err(|e| CustodyError::OAuth(format!("token refresh stopped: {e}")))?
+        let running = Running::start();
+        tokio::spawn(async move {
+            let _running = running;
+            refresh.await
+        })
+        .await
+        .map_err(|e| CustodyError::OAuth(format!("token refresh stopped: {e}")))?
     }
 
     /// The refresh itself, under both locks, from re-reading the stored token to storing the
@@ -207,6 +211,39 @@ impl RefreshCoordinator {
         file.lock()?;
         Ok(file)
     }
+}
+
+/// Refreshes running in this process, each in its own task.
+static RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Counts a refresh as running until its task ends, however it ends.
+struct Running;
+
+impl Running {
+    fn start() -> Self {
+        RUNNING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNNING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Waits, up to `wait`, for every refresh running in this process to end, so a process that
+/// is exiting never drops one after the provider rotated the refresh token and before latch
+/// stored the new one. True if none is left.
+pub async fn drain_refreshes(wait: Duration) -> bool {
+    let end = tokio::time::Instant::now() + wait;
+    while RUNNING.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+        if tokio::time::Instant::now() >= end {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    true
 }
 
 fn is_expiring(tokens: &OAuthTokenSet, now_ms: i64) -> bool {
@@ -429,7 +466,8 @@ mod tests {
         }
         caller.abort();
         assert!(caller.await.unwrap_err().is_cancelled());
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        // A process exiting now waits for the refresh first.
+        assert!(drain_refreshes(Duration::from_secs(5)).await);
 
         let row = Store::open(&db_path)
             .unwrap()

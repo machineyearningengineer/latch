@@ -197,6 +197,9 @@ pub(crate) fn reports_progress(msg: &Value, id: u64) -> bool {
             == Some(id)
 }
 
+/// How long a stopping router waits for credential refreshes still running.
+const REFRESH_DRAIN: std::time::Duration = std::time::Duration::from_secs(10);
+
 tokio::task_local! {
     /// Set once the call the router is running has been written to its upstream, so a call
     /// dropped before its reply is audited as an unknown outcome.
@@ -520,8 +523,10 @@ impl McpRouter {
         Ok(killed || cleared_session || cleared_secret)
     }
 
-    /// Reaps all pooled child processes cleanly.
+    /// Reaps all pooled child processes cleanly, once every credential refresh running in this
+    /// process has stored its result.
     pub async fn shutdown(&self) {
+        crate::custody::refresh::drain_refreshes(REFRESH_DRAIN).await;
         self.stdio_pool.shutdown_all().await;
     }
 

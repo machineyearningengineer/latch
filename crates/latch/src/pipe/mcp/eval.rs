@@ -302,6 +302,9 @@ impl EvalPool {
         let (cancel, mut cancelled) = tokio::sync::oneshot::channel::<()>();
         let ledger = Arc::new(CallLedger::default());
         let vm_ledger = Arc::clone(&ledger);
+        // Dropped, as when the agent cancels the request, the script sends nothing more, even
+        // a call its VM reaches before it next looks for the cancel.
+        let _stop = StopOnDrop(Arc::clone(&ledger));
         let join = tokio::task::spawn_blocking(move || {
             let _active_guard = _active_guard;
             let local = tokio::task::LocalSet::new();
@@ -332,6 +335,15 @@ impl EvalPool {
             }
         }
         .map_err(|e| EvalError::Runtime(format!("eval worker panicked: {e}")))?
+    }
+}
+
+/// Stops a script's calls when its run is dropped.
+struct StopOnDrop(Arc<CallLedger>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.stop();
     }
 }
 

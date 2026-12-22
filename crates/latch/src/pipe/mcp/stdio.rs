@@ -22,6 +22,8 @@ use crate::process::disclaimed_command;
 
 mod cache;
 mod io;
+#[cfg(test)]
+mod tests;
 use cache::{launch_fingerprint, read_tool_cache, write_tool_cache};
 
 const STDERR_RING_CAPACITY: usize = 200;
@@ -135,10 +137,7 @@ impl StdioProcess {
     async fn rpc(&mut self, method: &str, params: Option<Value>) -> Result<Value, McpError> {
         // Nothing here acts: any lost exchange, a cut write included, may be tried again.
         let (id, line) = self.frame(method, params)?;
-        let replied = match self.stdin.write(line).await {
-            Ok(()) => self.read_response(id, method).await,
-            Err(err) => Err(err),
-        };
+        let replied = self.exchange(id, line, method).await;
         match replied {
             Err(McpError::OutcomeUnknown(detail)) => Err(McpError::Process(detail)),
             other => other,
@@ -149,8 +148,28 @@ impl StdioProcess {
     /// never saw a whole line. Once it is written, a lost reply is `OutcomeUnknown`.
     async fn call_once(&mut self, method: &str, params: Option<Value>) -> Result<Value, McpError> {
         let (id, line) = self.frame(method, params)?;
-        self.stdin.write(line).await?;
-        self.read_response(id, method).await
+        self.exchange(id, line, method).await
+    }
+
+    /// Writes request `id` and reads its reply. Its stdout is read while the line is written,
+    /// so a child blocked writing a reply nobody waits for any more, as a cancelled call's, never
+    /// holds up the write; and the silence window bounds a child that stops reading.
+    async fn exchange(&mut self, id: u64, line: Vec<u8>, method: &str) -> Result<Value, McpError> {
+        let stdin = self.stdin.clone();
+        let write = stdin.write(line);
+        tokio::pin!(write);
+        let read = self.read_response(id, method);
+        tokio::pin!(read);
+        let mut written = false;
+        loop {
+            tokio::select! {
+                sent = &mut write, if !written => {
+                    sent?;
+                    written = true;
+                }
+                reply = &mut read => return reply,
+            }
+        }
     }
 
     /// A request line under the next id.
@@ -494,10 +513,7 @@ impl StdioMcpPool {
                     id,
                     armed: true,
                 };
-                let result = match proc.stdin.write(line).await {
-                    Ok(()) => proc.read_response(id, "tools/call").await,
-                    Err(e) => Err(e),
-                };
+                let result = proc.exchange(id, line, "tools/call").await;
                 abandoned.armed = false;
                 proc.last_used = std::time::Instant::now();
                 match result {

@@ -246,6 +246,8 @@ pub(crate) async fn serve(
     }
     if let Some(router) = &serve.local_router {
         // A hung server must not keep the session alive after its client has gone.
+        // A credential refresh the client's cancel left running still stores its result.
+        crate::custody::refresh::drain_refreshes(Duration::from_secs(10)).await;
         let _ = tokio::time::timeout(Duration::from_secs(5), router.shutdown()).await;
     }
     Ok(())

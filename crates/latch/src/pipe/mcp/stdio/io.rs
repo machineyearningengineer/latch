@@ -12,8 +12,9 @@ struct Frame {
 }
 
 /// The child's stdin, written by a task of its own in the order lines are queued. A caller
-/// dropped while its line is written leaves the line whole, and a line queued without the
-/// process lock, as a cancel is, still goes out before any line queued after it.
+/// dropped while its line is written leaves the line whole; one dropped before its line started
+/// sends none of it. A line queued without the process lock, as a cancel is, still goes out
+/// before any line queued after it.
 #[derive(Clone)]
 pub(super) struct Stdin {
     tx: mpsc::UnboundedSender<Frame>,
@@ -24,6 +25,15 @@ impl Stdin {
         let (tx, mut rx) = mpsc::unbounded_channel::<Frame>();
         tokio::spawn(async move {
             while let Some(frame) = rx.recv().await {
+                // Its caller stopped waiting before a byte of it went out, as a cancelled call
+                // does: it is never sent.
+                if frame
+                    .written
+                    .as_ref()
+                    .is_some_and(oneshot::Sender::is_closed)
+                {
+                    continue;
+                }
                 let res = write_line(&mut stdin, &frame.line).await;
                 let failed = res.is_err();
                 if let Some(written) = frame.written {
@@ -236,5 +246,33 @@ mod tests {
         near.write_all(&line[cut..]).await.unwrap();
         let got = whole(read_line(&mut reader, &mut partial, 1024).await.unwrap());
         assert_eq!(got, line);
+    }
+
+    /// A line whose caller stopped waiting before any of it went out, as a cancelled call queued
+    /// behind a blocked one, is never sent; the lines around it are.
+    #[tokio::test]
+    async fn a_line_dropped_before_it_started_is_never_sent() {
+        let (pipe, mut far) = tokio::io::duplex(8);
+        let stdin = Stdin::spawn(pipe);
+        let first = format!("{}\n", "a".repeat(64));
+        let blocked = tokio::spawn({
+            let (stdin, first) = (stdin.clone(), first.clone().into_bytes());
+            async move { stdin.write(first).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let dropped = tokio::spawn({
+            let stdin = stdin.clone();
+            async move { stdin.write(b"dropped\n".to_vec()).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        dropped.abort();
+        stdin.queue(b"cancel\n".to_vec());
+        drop(stdin);
+        let mut got = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut far, &mut got)
+            .await
+            .unwrap();
+        assert!(blocked.await.unwrap().is_ok());
+        assert_eq!(got, format!("{first}cancel\n"));
     }
 }

@@ -37,6 +37,8 @@ use secrets::Secrets;
 struct Target {
     url: Url,
     silence: Duration,
+    /// What a call's cancel checks before it is sent on the call's behalf.
+    standing: cancel::Standing,
 }
 /// The upstream session shared by callers outside an agent session, and by listing.
 const DEFAULT_CLIENT_KEY: &str = "default";
@@ -209,6 +211,13 @@ impl HttpMcpClient {
         let to = Target {
             url: url.clone(),
             silence: cfg.silence(),
+            standing: cancel::Standing {
+                db: db_path.to_owned(),
+                owner: owner_id,
+                route: route_key.to_owned(),
+                client: client.to_owned(),
+                allow_loopback,
+            },
         };
 
         // Attempt once, retrying with forced single-flight OAuth refresh if server returns HTTP 401
@@ -549,6 +558,9 @@ impl HttpMcpClient {
             armed: true,
             dispatched: Arc::clone(&dispatched),
             check: super::dispatch_check(),
+            standing: to.standing.clone(),
+            bearer: auth_header.is_some(),
+            session: session_id.map(str::to_owned),
         });
         let answered = self
             .post_request(

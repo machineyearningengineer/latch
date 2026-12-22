@@ -303,9 +303,15 @@ fn spawn_http(seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> u16 {
                 } else {
                     "200 OK"
                 };
+                // The call runs in an upstream session, which a route revoke ends.
+                let session = if msg["method"] == "initialize" {
+                    "mcp-session-id: s-1\r\n"
+                } else {
+                    ""
+                };
                 let _ = write!(
                     stream,
-                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n{session}content-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
                 );
             });
@@ -318,14 +324,26 @@ fn spawn_http(seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> u16 {
 /// the server got.
 #[test]
 fn a_sent_http_call_is_cancelled_upstream() {
-    a_sent_http_call_is_cancelled(false);
+    a_sent_http_call_is_cancelled(None);
 }
 
 /// A call whose agent session was revoked after the call was sent sends nothing more: its
 /// cancel never reaches the server.
 #[test]
 fn a_revoked_sessions_cancel_is_never_sent() {
-    a_sent_http_call_is_cancelled(true);
+    a_sent_http_call_is_cancelled(Some(Revoke::Sessions));
+}
+
+/// A call whose route was revoked after the call was sent sends nothing more either.
+#[test]
+fn a_revoked_routes_cancel_is_never_sent() {
+    a_sent_http_call_is_cancelled(Some(Revoke::Route));
+}
+
+#[derive(Clone, Copy)]
+enum Revoke {
+    Sessions,
+    Route,
 }
 
 /// Revokes every root lease: the agent sessions' own.
@@ -346,7 +364,7 @@ fn revoke_sessions(env: &Env) {
     }
 }
 
-fn a_sent_http_call_is_cancelled(revoked: bool) {
+fn a_sent_http_call_is_cancelled(revoked: Option<Revoke>) {
     let env = Env::new();
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let port = spawn_http(std::sync::Arc::clone(&seen));
@@ -374,15 +392,18 @@ fn a_sent_http_call_is_cancelled(revoked: bool) {
     writeln!(one.0.stdin, "{msg}").unwrap();
     let called = || seen.lock().unwrap().iter().any(|s| s.starts_with("called"));
     assert!(wait_for(called));
-    if revoked {
-        revoke_sessions(&env);
+    if let Some(revoke) = revoked {
+        match revoke {
+            Revoke::Sessions => revoke_sessions(&env),
+            Revoke::Route => assert!(env.run(&["revoke", "web"]).status.success()),
+        }
         cancel(&mut one.0, 101);
         std::thread::sleep(Duration::from_secs(4));
         let seen = seen.lock().unwrap().clone();
         assert_eq!(
             seen.len(),
             1,
-            "a revoked session reached the server: {seen:?}"
+            "a call reached the server after a revoke: {seen:?}"
         );
         stop(one);
         return;

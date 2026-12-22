@@ -370,6 +370,10 @@ fn spawn_writer(mut write: OwnedWriteHalf, pending: Pending) -> mpsc::UnboundedS
             if lock(&pending).is_none() {
                 break;
             }
+            // Its request was dropped before a byte of it went out: it is never sent.
+            if written.as_ref().is_some_and(oneshot::Sender::is_closed) {
+                continue;
+            }
             let res = async {
                 write.write_all(&line).await?;
                 write.flush().await

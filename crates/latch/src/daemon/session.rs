@@ -222,9 +222,11 @@ pub(super) async fn serve<F, Fut>(
         // Only a whole line, no longer than a message may be, is a request: one cut off by a
         // hang-up never runs.
         let mut limited = (&mut read).take(MAX_LINE as u64 + 1);
+        // A line already sent, as a cancel written just before a hang-up, is read first.
         let read_one = tokio::select! {
-            _ = tx.closed() => None,
+            biased;
             n = limited.read_line(&mut line) => Some(n),
+            _ = tx.closed() => None,
         };
         let ended = !matches!(read_one, Some(Ok(n)) if n > 0 && line.ends_with('\n'));
         if ended {
@@ -250,8 +252,10 @@ pub(super) async fn serve<F, Fut>(
                     message: "too many requests in flight; the request did not run".to_owned(),
                 },
             };
-            let tx = tx.clone();
-            tokio::spawn(async move { tx.send((Outgoing::Reply(refused), None)).await });
+            // A session that has stopped reading its replies is closed, not queued for.
+            if tx.try_send((Outgoing::Reply(refused), None)).is_err() {
+                break;
+            }
             continue;
         };
         // The daemon is being replaced: this request does not run, and the session reconnects.

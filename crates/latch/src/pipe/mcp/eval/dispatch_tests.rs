@@ -207,6 +207,29 @@ async fn no_call_leaves_after_the_deadline() {
     assert_eq!(host.dispatched.load(Ordering::SeqCst), 0);
 }
 
+/// A script whose request is cancelled sends no call after, even one its VM reaches before it
+/// next looks for the cancel.
+#[tokio::test]
+async fn no_call_leaves_after_the_script_is_cancelled() {
+    let host = gated(false);
+    let running = tokio::spawn({
+        let host = host.clone();
+        async move {
+            EvalPool::new()
+                .run_script(
+                    r#"return latch.call("demo__slow", {})"#,
+                    host,
+                    Duration::from_secs(10),
+                )
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    running.abort();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(host.dispatched.load(Ordering::SeqCst), 0);
+}
+
 /// An item that sent a call and then waits on a gate is withdrawn when its sibling fails: the
 /// batch never waits on an operator for a call that may not leave, and the item is not reported
 /// as one that never dispatched.
