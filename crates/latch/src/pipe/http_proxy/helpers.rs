@@ -230,6 +230,11 @@ pub(super) fn parse_capability_route(
     Some((token, hub.to_owned(), route, upstream_path))
 }
 
+/// A header map as the name and value pairs the kernel reads.
+pub(crate) fn header_pairs(map: &http::HeaderMap) -> impl Iterator<Item = (&str, &[u8])> {
+    map.iter().map(|(k, v)| (k.as_str(), v.as_bytes()))
+}
+
 pub(super) async fn wait_revoked(rx: &mut watch::Receiver<bool>) {
     while !*rx.borrow() {
         if rx.changed().await.is_err() {

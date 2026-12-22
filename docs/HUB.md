@@ -222,6 +222,6 @@ Links expire after three minutes or on Hub restart. A submitted assertion uses u
 
 ### What the check protects
 
-The signed challenge includes the gate ID, lease ID, request digest and expiry. The Hub adds a fresh nonce and issuance time. Latch checks the proof before recording approval and again inside the transaction that consumes it. A change to the approval status in SQLite alone cannot authorize a request.
+The request digest binds what is sent: for HTTP, the route, method, path, query, forwarded headers and body. The signed challenge includes the gate ID, lease ID, request digest and expiry. The Hub adds a fresh nonce and issuance time. Latch checks the proof before recording approval and again inside the transaction that consumes it. A change to the approval status in SQLite alone cannot authorize a request.
 
 Protect the private `state.db.presence` directory beside the database. Removing the directory makes a host appear unenrolled. An attacker with full access to the operator account can replace files or the executable. Run untrusted agents under a separate account or sandbox. If the only Hub passkey is lost, stop the Hub, secure its state and back it up, retire outstanding leases and pending approvals, then have a trusted host administrator move the enrollment directory aside and re-enroll before allowing traffic.

@@ -188,8 +188,12 @@ async fn sign(
     let cfg = state.current_config();
     let route = cfg.route("cloud").unwrap();
     let get = HttpMethod::parse("GET").unwrap();
+    let headers = latch_kernel::AllowedHeaders::from_caller(
+        caller.iter().map(|(k, v)| (k.as_str(), v.as_bytes())),
+    )
+    .unwrap();
     state
-        .sign_aws_request(route, None, l, get, path, None, caller, b"")
+        .sign_aws_request(route, None, l, get, path, None, &headers, b"")
         .await
 }
 

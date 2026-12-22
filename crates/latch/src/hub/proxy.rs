@@ -226,12 +226,26 @@ pub async fn handle_hub_upstream_proxy(
         Err(e) => return json_error(StatusCode::FORBIDDEN, &e.to_string()),
     };
 
-    let frame = RequestFrame::new(
+    // What is forwarded is what is authorized: the digest binds the query
+    // and these headers, and the request below reads both from the hop (#62).
+    let Ok(forwarded) = latch_kernel::AllowedHeaders::from_caller(
+        caller_headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_bytes())),
+    ) else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid or too many request headers",
+        );
+    };
+    let frame = RequestFrame::http(
         RequestTarget::Http {
             route: route_key.clone(),
             method,
             path: canonical_path.clone(),
         },
+        raw_query.as_deref(),
+        &forwarded,
         &body_bytes,
     );
     let ctx = EvalContext::default();
@@ -259,6 +273,7 @@ pub async fn handle_hub_upstream_proxy(
                     route: route_key.as_str(),
                     method: method.as_str(),
                     path: canonical_path.as_str(),
+                    query: frame.query,
                     body: &body_bytes,
                     actor: &resolved.principal.subject,
                     route_actions: None,
@@ -500,8 +515,8 @@ pub async fn handle_hub_upstream_proxy(
             &lease_ctx,
             method,
             upstream_path_raw,
-            raw_query.as_deref(),
-            &caller_headers,
+            hop.frame().query,
+            hop.frame().headers,
             &forward_body,
         )
         .await
@@ -522,9 +537,9 @@ pub async fn handle_hub_upstream_proxy(
 
     let base_trimmed = route_cfg.url.trim_end_matches('/');
     let mut full_url = format!("{base_trimmed}{}", canonical_path.as_str());
-    if let Some(q) = raw_query {
+    if let Some(q) = hop.frame().query {
         full_url.push('?');
-        full_url.push_str(&q);
+        full_url.push_str(q);
     }
     let parsed = signed
         .as_ref()
@@ -543,10 +558,8 @@ pub async fn handle_hub_upstream_proxy(
     for (k, v) in signed.iter().flat_map(|s| &s.headers) {
         builder = builder.header(k, v);
     }
-    for (k, v) in caller_headers.iter().filter(|_| signed.is_none()) {
-        if DROPPED_CALLER_HEADERS.contains(&k.as_str().to_ascii_lowercase().as_str()) {
-            continue;
-        }
+    // Already stripped of credentials and hop-by-hop headers by the kernel.
+    for (k, v) in hop.frame().headers.iter().filter(|_| signed.is_none()) {
         builder = builder.header(k, v);
     }
     if let Some((hdr_name, hdr_val)) = injected_auth {
@@ -738,15 +751,6 @@ pub async fn handle_hub_upstream_proxy(
         .body(ProxyBody::stream_until_revoked(rx, body_revoked))
         .unwrap_or_else(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "response build error"))
 }
-
-/// Caller headers never forwarded: hop-by-hop, the caller's own proof, and
-/// any credential the caller sent (the Hub's custody supplies the route's).
-#[rustfmt::skip]
-const DROPPED_CALLER_HEADERS: &[&str] = &[
-    "host", "authorization", "proxy-authorization", "x-api-key", "x-goog-api-key", "dpop",
-    "x-latch-obo-user", "cookie", "origin", "referer", "content-length", "connection",
-    "transfer-encoding",
-];
 
 #[allow(clippy::too_many_arguments)]
 fn record_hub_event(
