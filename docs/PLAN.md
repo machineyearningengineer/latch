@@ -59,8 +59,8 @@ browser, which reaches the many sites that have no API.
   `unknown` result (`pipe/mcp/stdio.rs`, `pipe/mcp/http.rs`). Relay allows
   120-second handoffs, so that timeout still cuts long ones short. Serve
   answers requests concurrently: a call that is waiting never holds up the
-  next request, and `notifications/cancelled` drops that request's reply
-  (the work itself runs on until L3 adds a real abort). L3 fixes the rest.
+  next request, and `notifications/cancelled` stops that request (see the
+  cancellation entry below). L3 fixes the rest.
 - With a `tools/call` it forwards the tool name, the arguments and the one
   `CallerMeta` key, `org.job-harness/acp-session`, when it is a valid
   `CallerTag`; every other `_meta` key is dropped.
@@ -83,8 +83,12 @@ browser, which reaches the many sites that have no API.
   (`_meta.progressToken`); only progress the upstream reports for that call
   resets the route's `silence_secs` (default 130 s). On a session connection the daemon
   sends a heartbeat every 2 s while requests run, and the session gives up
-  after 12 s without one. Progress is not yet forwarded to the agent, and
-  cancellation is still to come.
+  after 12 s without one. Progress is not yet forwarded to the agent.
+- An agent's `notifications/cancelled` stops the call it names, with or
+  without the daemon: a call waiting at its gate withdraws the gate and never
+  runs; one already sent is cancelled upstream (`notifications/cancelled` by
+  the id the upstream got, on stdio and HTTP), its outcome audited as
+  unknown, and its session goes on.
 
 ## Workstreams
 

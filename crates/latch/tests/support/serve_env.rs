@@ -84,6 +84,8 @@ for line in sys.stdin:
     msg = json.loads(line)
     mid, method = msg.get("id"), msg.get("method")
     if mid is None:
+        if method == "notifications/cancelled":
+            open(sys.argv[1] + ".cancelled", "a").write("%s\n" % msg["params"].get("requestId"))
         continue
     if method == "initialize":
         res = {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}, "serverInfo": {"name": "m", "version": "1"}}
@@ -91,7 +93,7 @@ for line in sys.stdin:
         res = {"tools": [{"name": "write_thing", "inputSchema": {"type": "object", "properties":{"x":{"type":"integer"},"operation":{"type":"string"},"input":{"type":"object"}}}}]}
     elif method == "tools/call":
         given = (msg["params"].get("arguments") or {}).get("input", {})
-        open(sys.argv[1] + ".received", "a").write("received\n")
+        open(sys.argv[1] + ".received", "a").write("%s\n" % mid)
         for _ in range(int(given.get("noise", 0) * 2)):
             sys.stdout.write("noise\n\n" + json.dumps({"jsonrpc": "2.0", "method": "notifications/message",
                 "params": {"level": "info", "data": "busy"}}) + "\n")

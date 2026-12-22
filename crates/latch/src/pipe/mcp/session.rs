@@ -350,7 +350,12 @@ impl McpRouter {
         self: &std::sync::Arc<Self>,
         session: [u8; 16],
     ) -> Attachment {
-        *self.attached.0.lock().await.entry(session).or_default() += 1;
+        let mut attached = self.attached.0.lock().await;
+        // A cancel still pending from before must not forget what this connection will use.
+        // Counted only once that is settled: an attach dropped while it waits holds nothing.
+        self.http_client.resume_session(session).await;
+        *attached.entry(session).or_default() += 1;
+        drop(attached);
         Attachment {
             router: std::sync::Arc::clone(self),
             session,

@@ -212,7 +212,7 @@ fn a_running_call_never_holds_up_the_next_answer(daemon: bool) {
     serve.close();
 }
 
-fn a_cancelled_request_gets_no_reply_and_its_id_stays_taken(daemon: bool) {
+fn a_cancelled_request_gets_no_reply_and_frees_its_id_once_stopped(daemon: bool) {
     let env = Env::new(daemon);
     let mut serve = Serve::spawn(&env);
 
@@ -222,26 +222,15 @@ fn a_cancelled_request_gets_no_reply_and_its_id_stays_taken(daemon: bool) {
         json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
         "params": {"requestId": 1, "reason": "user stopped"}}),
     );
-    // The cancelled call may already have acted, so its id is not free for another request.
-    serve.ping(1);
-    let reused = serve.recv();
-    assert_eq!(reused["id"], 1, "{reused}");
-    assert_eq!(reused["error"]["code"], -32600, "{reused}");
-    // The string id "1" is a different request.
-    serve.send(json!({"jsonrpc": "2.0", "id": "1", "method": "ping"}));
-    assert_eq!(serve.recv()["id"], "1");
-
-    std::fs::write(env.release(), "1").unwrap();
-    serve.ping(2);
-    let next = serve.recv();
-    assert_eq!(next["id"], 2, "the cancelled call was answered: {next}");
-    // Once the call finishes its id may be reused.
+    // The id stays taken until the cancelled call has stopped, so a request reusing it never
+    // gets the call's answer; then it is free.
     let start = Instant::now();
     loop {
         serve.ping(1);
         let after = serve.recv();
         assert_eq!(after["id"], 1, "{after}");
         if after["result"].is_object() {
+            assert!(after["result"].as_object().unwrap().is_empty(), "{after}");
             break;
         }
         assert_eq!(after["error"]["code"], -32600, "{after}");
@@ -251,6 +240,14 @@ fn a_cancelled_request_gets_no_reply_and_its_id_stays_taken(daemon: bool) {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+    // The string id "1" is a different request.
+    serve.send(json!({"jsonrpc": "2.0", "id": "1", "method": "ping"}));
+    assert_eq!(serve.recv()["id"], "1");
+
+    std::fs::write(env.release(), "1").unwrap();
+    serve.ping(2);
+    let next = serve.recv();
+    assert_eq!(next["id"], 2, "the cancelled call was answered: {next}");
     assert!(serve.rx.recv_timeout(Duration::from_millis(300)).is_err());
     assert_eq!(env.call_count(), 1);
     serve.close();
@@ -268,12 +265,12 @@ fn serve_answers_while_a_call_runs_through_the_daemon() {
 
 #[test]
 fn serve_drops_a_cancelled_reply_without_the_daemon() {
-    a_cancelled_request_gets_no_reply_and_its_id_stays_taken(false);
+    a_cancelled_request_gets_no_reply_and_frees_its_id_once_stopped(false);
 }
 
 #[test]
 fn serve_drops_a_cancelled_reply_through_the_daemon() {
-    a_cancelled_request_gets_no_reply_and_its_id_stays_taken(true);
+    a_cancelled_request_gets_no_reply_and_frees_its_id_once_stopped(true);
 }
 
 /// Once nobody can read its replies, `serve` stops taking requests and exits, though the client

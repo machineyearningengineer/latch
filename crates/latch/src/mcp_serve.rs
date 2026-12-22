@@ -215,7 +215,8 @@ pub(crate) async fn serve(
 
         let serve = Arc::clone(&serve);
         let out = out_tx.clone();
-        handlers.spawn(async move {
+        let tracked = id.clone();
+        let work = handlers.spawn(async move {
             let (reply, announce, received) = serve
                 .answer(&id, &method, &params, negotiated, shown, legacy_session)
                 .await;
@@ -229,11 +230,13 @@ pub(crate) async fn serve(
                 let _ = out.send((list_changed(), None)).await;
             }
         });
+        admission.track(&tracked, work);
         while handlers.try_join_next().is_some() {}
     }
 
     // The client closed stdin, or stdout failed. Finish what was already asked, then stop.
     while handlers.join_next().await.is_some() {}
+    serve.link.flush().await;
     // It holds a sender, and the writer ends once every sender is gone.
     late.abort();
     let _ = late.await;
@@ -243,6 +246,13 @@ pub(crate) async fn serve(
     }
     if let Some(router) = &serve.local_router {
         // A hung server must not keep the session alive after its client has gone.
+        // A credential refresh the client's cancel left running still stores its result.
+        use crate::custody::refresh::{REFRESH_DRAIN, close_refreshes};
+        // A cancel the client sent just before it left still goes out.
+        crate::pipe::mcp::http::drain_cancels(crate::pipe::mcp::http::CANCEL_WAIT).await;
+        if !close_refreshes(REFRESH_DRAIN).await {
+            eprintln!("warning: a token refresh was still running when latch stopped");
+        }
         let _ = tokio::time::timeout(Duration::from_secs(5), router.shutdown()).await;
     }
     Ok(())

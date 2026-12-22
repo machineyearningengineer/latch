@@ -11,12 +11,14 @@ use tokio::task::JoinHandle;
 /// In-flight requests by JSON id.
 type Ids = Arc<Mutex<HashMap<String, Entry>>>;
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default)]
 struct Entry {
     /// The client gave up on it: its reply is dropped.
     cancelled: bool,
     /// Its reply is being written: the client may reuse the id as soon as it reads it.
     writing: bool,
+    /// The work answering it, stopped if the client cancels first.
+    work: Option<tokio::task::AbortHandle>,
 }
 
 /// The requests one client has in flight, up to a fixed number.
@@ -87,16 +89,31 @@ impl Admission {
         })
     }
 
-    /// The client gave up on a request: it gets no reply. The work itself runs on, because a call
-    /// may already have reached the upstream and dropping it halfway could leave a stdio server
-    /// reading a torn request. Its id stays taken until it finishes, so a reused id never gets the
-    /// old answer.
+    /// The client gave up on a request: it gets no reply, and its work stops. The pipes stay
+    /// whole when work stops at any point (a stdio line is written whole, a half-read reply is
+    /// kept for the next reader), and a call already sent is cancelled upstream. Its id stays
+    /// taken until the work has stopped, so a reused id never gets the old answer.
     pub(super) fn cancel(&self, request_id: &Value) {
         if request_id.is_null() {
             return;
         }
         if let Some(entry) = lock(&self.ids).get_mut(&request_key(request_id)) {
             entry.cancelled = true;
+            // Stopping it drops whatever it waits on: a gate is withdrawn, a call not yet sent
+            // is never sent, and one already sent is cancelled upstream too.
+            if let Some(work) = entry.work.take() {
+                work.abort();
+            }
+        }
+    }
+
+    /// Records the work answering `id`, so a cancel can stop it. Work for a request already
+    /// cancelled stops at once.
+    pub(super) fn track(&self, id: &Value, work: tokio::task::AbortHandle) {
+        match lock(&self.ids).get_mut(&request_key(id)) {
+            Some(entry) if entry.cancelled => work.abort(),
+            Some(entry) => entry.work = Some(work),
+            None => {}
         }
     }
 }

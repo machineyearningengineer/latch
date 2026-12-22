@@ -45,6 +45,8 @@ pub async fn run_daemon(paths: StatePaths) -> Result<(), String> {
 }
 
 async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String> {
+    // A handover that failed left refreshes closed; this serving opens them again.
+    crate::custody::refresh::reopen_refreshes();
     let master_key = load_or_create_master_key(&paths.root, paths.master_key_override.as_deref())
         .map_err(|e| e.to_string())?;
     {
@@ -173,6 +175,11 @@ async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String
     let _ = data_task.await;
     if let Some(ht) = http_task {
         let _ = ht.await;
+    }
+    // The daemon is exiting: it sends no further token refresh and stores every one it sent.
+    use crate::custody::refresh::{REFRESH_DRAIN, close_refreshes};
+    if !close_refreshes(REFRESH_DRAIN).await {
+        eprintln!("warning: a token refresh was still running when the daemon stopped");
     }
     router.shutdown().await;
     for (path, ours) in owned_sockets {
@@ -575,6 +582,7 @@ async fn handle_data_conn(
         lease,
         routes,
         heartbeats,
+        cancels,
     }) = request
     {
         let opening = session::Opening {
@@ -582,6 +590,7 @@ async fn handle_data_conn(
             lease,
             routes,
             heartbeats,
+            cancels,
         };
         let router = Arc::clone(&ctx.router);
         let activity = session::Activity {

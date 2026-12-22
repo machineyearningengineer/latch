@@ -4,7 +4,7 @@ use http::HeaderValue;
 use serde_json::Value;
 use url::Url;
 
-use super::truncate_msg;
+use super::reply::truncate_msg;
 use crate::pipe::mcp::McpError;
 
 /// Longest upstream text an error carries, cut only after [`Secrets::scrub`].

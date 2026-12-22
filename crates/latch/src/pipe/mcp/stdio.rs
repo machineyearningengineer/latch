@@ -1,16 +1,15 @@
 //! Local `stdio` MCP child pool with scrubbed env, stderr ring buffer, and keep-alive management.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, ChildStdout};
 use tokio::sync::Mutex;
 
 use crate::config::{RouteConfig, UserConfig};
@@ -21,13 +20,21 @@ use crate::pipe::mcp::protocol::{
 };
 use crate::process::disclaimed_command;
 
+mod cache;
+pub(crate) mod io;
+#[cfg(test)]
+mod tests;
+use cache::{launch_fingerprint, read_tool_cache, write_tool_cache};
+
 const STDERR_RING_CAPACITY: usize = 200;
 
 struct StdioProcess {
     last_used: std::time::Instant,
     child: Child,
-    stdin: ChildStdin,
+    stdin: io::Stdin,
     stdout: BufReader<ChildStdout>,
+    /// What was read of a line whose reader was dropped before its newline.
+    partial: Vec<u8>,
     next_id: AtomicU64,
     protocol_version: String,
     /// Set once it has been sent a `tools/call`; until then it holds no caller's state.
@@ -88,8 +95,9 @@ impl StdioProcess {
         let mut proc = Self {
             last_used: std::time::Instant::now(),
             child,
-            stdin,
+            stdin: io::Stdin::spawn(stdin),
             stdout: BufReader::new(stdout),
+            partial: Vec::new(),
             next_id: AtomicU64::new(1),
             called: false,
             silence: cfg.silence(),
@@ -118,26 +126,23 @@ impl StdioProcess {
 
     async fn notify(&mut self, method: &str, params: Option<Value>) -> Result<(), McpError> {
         let msg = JsonRpcNotification::new(method, params);
-        let mut line =
-            serde_json::to_string(&msg).map_err(|e| McpError::Protocol(e.to_string()))?;
-        line.push('\n');
-        self.stdin
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|e| McpError::Process(format!("stdin write failed: {e}")))?;
-        self.stdin
-            .flush()
-            .await
-            .map_err(|e| McpError::Process(format!("stdin flush failed: {e}")))?;
-        Ok(())
+        let mut line = serde_json::to_vec(&msg).map_err(|e| McpError::Protocol(e.to_string()))?;
+        line.push(b'\n');
+        // A child that stops reading, a refusal it never took ahead of this, fails its start.
+        let write = tokio::time::timeout(self.silence, self.stdin.write(line, None, None));
+        match write.await {
+            Err(_) => Err(McpError::Process(format!(
+                "stdio MCP server stopped reading before '{method}'"
+            ))),
+            Ok(Err(McpError::OutcomeUnknown(e))) => Err(McpError::Process(e)),
+            Ok(other) => other,
+        }
     }
 
     async fn rpc(&mut self, method: &str, params: Option<Value>) -> Result<Value, McpError> {
         // Nothing here acts: any lost exchange, a cut write included, may be tried again.
-        let replied = match self.write_request(method, params).await {
-            Ok(id) => self.read_response(id, method).await,
-            Err(err) => Err(err),
-        };
+        let (id, line) = self.frame(method, params)?;
+        let replied = self.exchange(id, line, method, None, None).await;
         match replied {
             Err(McpError::OutcomeUnknown(detail)) => Err(McpError::Process(detail)),
             other => other,
@@ -146,31 +151,96 @@ impl StdioProcess {
 
     /// Sends a request that may act upstream. Only a failed write is `Process`: the server
     /// never saw a whole line. Once it is written, a lost reply is `OutcomeUnknown`.
-    async fn call_once(&mut self, method: &str, params: Option<Value>) -> Result<Value, McpError> {
-        let id = self.write_request(method, params).await?;
-        self.read_response(id, method).await
-    }
-
-    async fn write_request(
+    async fn call_once(
         &mut self,
         method: &str,
         params: Option<Value>,
-    ) -> Result<u64, McpError> {
+        recheck: Option<io::Recheck>,
+    ) -> Result<Value, McpError> {
+        let (id, line) = self.frame(method, params)?;
+        self.exchange(id, line, method, recheck, None).await
+    }
+
+    /// Writes request `id` and reads its reply. Its stdout is read while the line is written,
+    /// so a child blocked writing a reply nobody waits for any more, as a cancelled call's, never
+    /// holds up the write; and the silence window bounds a child that stops reading. `recheck`
+    /// runs again just before the line starts out; `started` is set once it has.
+    ///
+    /// A reply under `id` before a byte of the request went out answers nothing this call asked,
+    /// and is passed over. A read that fails first stops a line that has not started.
+    async fn exchange(
+        &mut self,
+        id: u64,
+        line: Vec<u8>,
+        method: &str,
+        recheck: Option<io::Recheck>,
+        started: Option<io::Started>,
+    ) -> Result<Value, McpError> {
+        let silence = self.silence;
+        let started = started.unwrap_or_default();
+        let stdin = self.stdin.clone();
+        let write = stdin.write(line, recheck, Some(started.clone()));
+        tokio::pin!(write);
+        let mut written = false;
+        // The whole request is in within the silence window, whatever the child says meanwhile:
+        // one that read part of it and stopped cannot hold the call open with progress or an
+        // early answer.
+        let write_by = tokio::time::Instant::now() + silence;
+        let stopped =
+            || McpError::OutcomeUnknown(format!("stdio MCP call '{method}' stopped being written"));
+        // Kept across replies passed over: they are not being heard from.
+        let mut heard = tokio::time::Instant::now();
+        loop {
+            let read = self.read_response(id, method, &mut heard, &started);
+            tokio::pin!(read);
+            loop {
+                tokio::select! {
+                    sent = &mut write, if !written => {
+                        sent?;
+                        written = true;
+                    }
+                    () = tokio::time::sleep_until(write_by), if !written => {
+                        return Err(stopped());
+                    }
+                    reply = &mut read => {
+                        let answered = matches!(reply, Ok(_) | Err(McpError::Upstream(_)));
+                        if written || !answered {
+                            return reply;
+                        }
+                        if !started.get() {
+                            break;
+                        }
+                        // Going out: the answer is the call's once the line is whole.
+                        tokio::time::timeout_at(write_by, &mut write)
+                            .await
+                            .map_err(|_| stopped())??;
+                        return reply;
+                    }
+                }
+            }
+        }
+    }
+
+    /// A request line under the next id.
+    fn frame(&self, method: &str, params: Option<Value>) -> Result<(u64, Vec<u8>), McpError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let req = JsonRpcRequest::new(id, method, super::ask_progress(method, params, id));
-        let mut line =
-            serde_json::to_string(&req).map_err(|e| McpError::Protocol(e.to_string()))?;
-        line.push('\n');
-
-        write_line(&mut self.stdin, line.as_bytes()).await?;
-        Ok(id)
+        let mut line = serde_json::to_vec(&req).map_err(|e| McpError::Protocol(e.to_string()))?;
+        line.push(b'\n');
+        Ok((id, line))
     }
 
     /// Reads until the reply to `id`. A lost reply is `OutcomeUnknown`, and so is silence: the
     /// route's silence window passing with neither the reply nor progress on this request.
-    /// Other output, noise or notifications, does not count as being heard from.
-    async fn read_response(&mut self, id: u64, method: &str) -> Result<Value, McpError> {
-        use tokio::io::AsyncReadExt as _;
+    /// Other output, noise or notifications, does not count as being heard from. `heard` is when
+    /// the call was last heard from.
+    async fn read_response(
+        &mut self,
+        id: u64,
+        method: &str,
+        heard: &mut tokio::time::Instant,
+        started: &io::Started,
+    ) -> Result<Value, McpError> {
         let silence = self.silence;
         let silent = || {
             McpError::OutcomeUnknown(format!(
@@ -178,37 +248,42 @@ impl StdioProcess {
                 silence.as_secs()
             ))
         };
-        let mut heard = tokio::time::Instant::now();
-        let mut buf = String::new();
         loop {
-            buf.clear();
-            let limit = super::MAX_UPSTREAM_MESSAGE as u64 + 1;
-            let mut limited = (&mut self.stdout).take(limit);
-            let read = limited.read_line(&mut buf);
-            let n = tokio::time::timeout_at(heard + silence, read)
+            // A read dropped before its newline, as when the agent cancels, keeps its half line.
+            let read = io::read_line(
+                &mut self.stdout,
+                &mut self.partial,
+                super::MAX_UPSTREAM_MESSAGE,
+            );
+            let line = match tokio::time::timeout_at(*heard + silence, read)
                 .await
                 .map_err(|_| silent())?
-                .map_err(|e| McpError::OutcomeUnknown(format!("stdout read failed: {e}")))?;
-            if n == 0 {
-                return Err(McpError::OutcomeUnknown(
-                    "stdio MCP server closed stdout unexpectedly".to_owned(),
-                ));
-            }
-            if n > super::MAX_UPSTREAM_MESSAGE {
-                return Err(McpError::OutcomeUnknown(
-                    "stdio MCP server wrote a line too long to read".to_owned(),
-                ));
-            }
-            let trimmed = buf.trim();
-            if trimmed.is_empty() {
+                .map_err(|e| McpError::OutcomeUnknown(format!("stdout read failed: {e}")))?
+            {
+                io::Line::Whole(line) => line,
+                io::Line::Closed => {
+                    return Err(McpError::OutcomeUnknown(
+                        "stdio MCP server closed stdout unexpectedly".to_owned(),
+                    ));
+                }
+                io::Line::TooLong => {
+                    return Err(McpError::OutcomeUnknown(
+                        "stdio MCP server wrote a line too long to read".to_owned(),
+                    ));
+                }
+            };
+            if line.trim_ascii().is_empty() {
                 continue;
             }
-            let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+            let Ok(msg) = serde_json::from_slice::<Value>(&line) else {
                 // Ignore stray non-JSON stdout noise emitted by buggy MCP servers.
                 continue;
             };
             if super::reports_progress(&msg, id) {
-                heard = tokio::time::Instant::now();
+                // Progress on a request not yet sent reports nothing this call asked.
+                if started.get() {
+                    *heard = tokio::time::Instant::now();
+                }
                 continue;
             }
 
@@ -219,16 +294,10 @@ impl StdioProcess {
                 && msg.get("error").is_none()
             {
                 let deny = fail_closed_server_request_reply(srv_id, srv_method);
-                if let Ok(mut deny_line) = serde_json::to_string(&deny) {
-                    deny_line.push('\n');
-                    // A child that stops reading cannot hold the call past its silence window.
-                    let write = async {
-                        let _ = self.stdin.write_all(deny_line.as_bytes()).await;
-                        let _ = self.stdin.flush().await;
-                    };
-                    tokio::time::timeout_at(heard + silence, write)
-                        .await
-                        .map_err(|_| silent())?;
+                if let Ok(mut deny_line) = serde_json::to_vec(&deny) {
+                    deny_line.push(b'\n');
+                    // Queued, not awaited: stdout is read on while it waits behind the request.
+                    self.stdin.queue(deny_line);
                 }
                 continue;
             }
@@ -245,6 +314,34 @@ impl StdioProcess {
                     }
                 };
             }
+        }
+    }
+}
+
+/// Armed from before a `tools/call` is written on a pooled process until its answer. Dropped
+/// armed, as when the agent cancels the call, it queues `notifications/cancelled` for the
+/// request on that process's stdin, behind the request itself and ahead of any later line. The
+/// call may still have run.
+struct Abandoned {
+    stdin: io::Stdin,
+    id: u64,
+    armed: bool,
+    /// Set once a byte of the request went out: a request that never did needs no cancel.
+    started: io::Started,
+}
+
+impl Drop for Abandoned {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let note = JsonRpcNotification::new(
+            "notifications/cancelled",
+            Some(json!({"requestId": self.id, "reason": "cancelled by the client"})),
+        );
+        if let Ok(mut line) = serde_json::to_vec(&note) {
+            line.push(b'\n');
+            self.stdin.queue_cancel(line, self.started.clone());
         }
     }
 }
@@ -439,6 +536,7 @@ impl StdioMcpPool {
             "arguments": arguments,
         });
         super::caller_meta::UpstreamMeta::attach(meta, &mut params);
+        let recheck = super::dispatch_recheck;
 
         let raw = if cfg.is_keep_alive() {
             let slot = self.slot_for(route_key, session, cfg).await;
@@ -468,7 +566,21 @@ impl StdioMcpPool {
                 // Marked under the process lock: a call queued behind a sibling's write checks
                 // again here whether its script may still send it.
                 super::mark_dispatch()?;
-                let result = proc.call_once("tools/call", Some(params.clone())).await;
+                let (id, line) = proc.frame("tools/call", Some(params.clone()))?;
+                let started = io::Started::default();
+                let mut abandoned = Abandoned {
+                    stdin: proc.stdin.clone(),
+                    id,
+                    armed: true,
+                    started: started.clone(),
+                };
+                // A call queued behind a sibling's write checks its session once more when its line
+                // can start, not only when it took the lock.
+                let recheck = recheck();
+                let result = proc
+                    .exchange(id, line, "tools/call", recheck, Some(started))
+                    .await;
+                abandoned.armed = false;
                 proc.last_used = std::time::Instant::now();
                 match result {
                     Ok(v) => break v,
@@ -495,7 +607,7 @@ impl StdioMcpPool {
                 let _ = proc.child.kill().await;
                 return Err(err);
             }
-            let res = proc.call_once("tools/call", Some(params)).await;
+            let res = proc.call_once("tools/call", Some(params), recheck()).await;
             let _ = proc.child.kill().await;
             res?
         };
@@ -587,96 +699,6 @@ impl StdioMcpPool {
     }
 }
 
-const TOOL_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
-
-#[derive(Serialize, Deserialize)]
-struct ToolCache {
-    fingerprint: String,
-    tools: Vec<McpToolDef>,
-}
-
-/// Identifies what an `on-demand` server would launch: version, command, args, cwd, and the
-/// resolved program's size + mtime (so upgrading the server binary invalidates the cache).
-/// Writes a request line. Only a write that took no byte is `Process`: the server saw nothing.
-/// Once any byte is in, a server decoding as it reads may have the whole request before the
-/// newline, act on it and close stdin, so a later failure is `OutcomeUnknown`.
-async fn write_line<W: tokio::io::AsyncWrite + Unpin>(
-    w: &mut W,
-    line: &[u8],
-) -> Result<(), McpError> {
-    let mut written = 0;
-    let failed = |written: usize, what: String| {
-        if written == 0 {
-            McpError::Process(what)
-        } else {
-            McpError::OutcomeUnknown(what)
-        }
-    };
-    while written < line.len() {
-        match w.write(&line[written..]).await {
-            Ok(0) => return Err(failed(written, "stdin closed".to_owned())),
-            Ok(n) => written += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(failed(written, format!("stdin write failed: {e}"))),
-        }
-    }
-    w.flush()
-        .await
-        .map_err(|e| McpError::OutcomeUnknown(format!("stdin flush failed: {e}")))
-}
-
-fn launch_fingerprint(cfg: &RouteConfig) -> String {
-    let program = cfg.command.as_deref().unwrap_or_default();
-    let resolved = if program.contains('/') {
-        Some(PathBuf::from(program))
-    } else {
-        std::env::var_os("PATH").and_then(|paths| {
-            std::env::split_paths(&paths)
-                .map(|dir| dir.join(program))
-                .find(|p| p.is_file())
-        })
-    };
-    let binary = resolved
-        .and_then(|p| std::fs::metadata(p).ok())
-        .map(|m| (m.len(), m.modified().ok()));
-    let spec = format!(
-        "{}\0{program}\0{:?}\0{:?}\0{binary:?}",
-        env!("CARGO_PKG_VERSION"),
-        cfg.args,
-        cfg.cwd
-    );
-    blake3::hash(spec.as_bytes()).to_hex().to_string()
-}
-
-fn read_tool_cache(path: &Path, fingerprint: &str) -> Option<Vec<McpToolDef>> {
-    let age = std::fs::metadata(path)
-        .ok()?
-        .modified()
-        .ok()?
-        .elapsed()
-        .ok()?;
-    if age > TOOL_CACHE_TTL {
-        return None;
-    }
-    let cache: ToolCache = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-    (cache.fingerprint == fingerprint).then_some(cache.tools)
-}
-
-/// Best-effort atomic write; a failed write only means the next list launches the server again.
-fn write_tool_cache(path: &Path, fingerprint: &str, tools: &[McpToolDef]) {
-    let Some(dir) = path.parent() else { return };
-    let Ok(bytes) = serde_json::to_vec(&ToolCache {
-        fingerprint: fingerprint.to_owned(),
-        tools: tools.to_vec(),
-    }) else {
-        return;
-    };
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    if std::fs::create_dir_all(dir).is_ok() && std::fs::write(&tmp, bytes).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
-    }
-}
-
 async fn fetch_all_tools(proc: &mut StdioProcess) -> Result<Vec<McpToolDef>, McpError> {
     let mut all = Vec::new();
     let mut cursor: Option<String> = None;
@@ -703,62 +725,4 @@ async fn fetch_all_tools(proc: &mut StdioProcess) -> Result<Vec<McpToolDef>, Mcp
     }
 
     Ok(all)
-}
-
-#[cfg(test)]
-mod write_tests {
-    use std::pin::Pin;
-    use std::task::{Context, Poll};
-
-    use super::*;
-
-    /// Accepts up to `room` bytes, then fails like a pipe whose reader closed.
-    struct Closing {
-        room: usize,
-        took: usize,
-    }
-
-    impl tokio::io::AsyncWrite for Closing {
-        fn poll_write(
-            mut self: Pin<&mut Self>,
-            _: &mut Context<'_>,
-            buf: &[u8],
-        ) -> Poll<std::io::Result<usize>> {
-            let n = buf.len().min(self.room - self.took);
-            if n == 0 {
-                return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
-            }
-            self.took += n;
-            Poll::Ready(Ok(n))
-        }
-        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-    }
-
-    /// The server took the whole request but not its newline: it may have acted, so the call is
-    /// never sent to a new process. Only a write that took nothing may be.
-    #[tokio::test]
-    async fn a_request_cut_before_its_newline_is_unknown() {
-        let line = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"}\n";
-        let mut cut = Closing {
-            room: line.len() - 1,
-            took: 0,
-        };
-        let res = write_line(&mut cut, line).await;
-        assert!(matches!(res, Err(McpError::OutcomeUnknown(_))), "{res:?}");
-
-        let mut closed = Closing { room: 0, took: 0 };
-        let res = write_line(&mut closed, line).await;
-        assert!(matches!(res, Err(McpError::Process(_))), "{res:?}");
-
-        let mut open = Closing {
-            room: line.len(),
-            took: 0,
-        };
-        assert!(write_line(&mut open, line).await.is_ok());
-    }
 }

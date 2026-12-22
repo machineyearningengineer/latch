@@ -87,6 +87,32 @@ pub(super) struct Opening {
     pub lease: Option<String>,
     pub routes: Option<Vec<String>>,
     pub heartbeats: bool,
+    pub cancels: bool,
+}
+
+/// Stops the request with this id: it gets no reply. Whatever it waited on is let go, and a
+/// call already sent upstream is cancelled there too, its outcome unknown.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SessionCancel {
+    pub cancel: u64,
+}
+
+/// A line a session writes once open.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Incoming {
+    Call(SessionCall),
+    Cancel(SessionCancel),
+}
+
+/// The requests running on a connection, by id, so a cancel can stop one.
+type Work = Arc<std::sync::Mutex<std::collections::HashMap<u64, tokio::task::AbortHandle>>>;
+
+fn lock_work(
+    work: &Work,
+) -> std::sync::MutexGuard<'_, std::collections::HashMap<u64, tokio::task::AbortHandle>> {
+    work.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Counts a request as running until it is dropped, however it ends.
@@ -189,28 +215,48 @@ pub(super) async fn serve<F, Fut>(
         });
     }
     let slots = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
+    let work: Work = Arc::default();
     let mut line = String::new();
     loop {
-        // At most `MAX_IN_FLIGHT` requests run at once; past that, the session waits to be read.
-        let slot = tokio::select! {
-            _ = tx.closed() => break,
-            slot = Arc::clone(&slots).acquire_owned() => slot,
-        };
-        let Ok(slot) = slot else { break };
         line.clear();
         // Only a whole line, no longer than a message may be, is a request: one cut off by a
         // hang-up never runs.
         let mut limited = (&mut read).take(MAX_LINE as u64 + 1);
+        // A line already sent, as a cancel written just before a hang-up, is read first.
         let read_one = tokio::select! {
-            _ = tx.closed() => None,
+            biased;
             n = limited.read_line(&mut line) => Some(n),
+            _ = tx.closed() => None,
         };
         let ended = !matches!(read_one, Some(Ok(n)) if n > 0 && line.ends_with('\n'));
         if ended {
             break;
         }
-        let Ok(call) = serde_json::from_str::<SessionCall>(line.trim()) else {
-            break;
+        let call = match serde_json::from_str::<Incoming>(line.trim()) {
+            Ok(Incoming::Call(call)) => call,
+            Ok(Incoming::Cancel(SessionCancel { cancel })) => {
+                if let Some(work) = lock_work(&work).remove(&cancel) {
+                    work.abort();
+                }
+                continue;
+            }
+            Err(_) => break,
+        };
+        // At most `MAX_IN_FLIGHT` requests run at once. One past that is refused at once, so
+        // the session is always read and a cancel never waits behind a full session.
+        let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
+            let refused = SessionReply {
+                id: call.id,
+                response: DataResponse::Error {
+                    code: "too_many_requests".to_owned(),
+                    message: "too many requests in flight; the request did not run".to_owned(),
+                },
+            };
+            // A session that has stopped reading its replies is closed, not queued for.
+            if tx.try_send((Outgoing::Reply(refused), None)).is_err() {
+                break;
+            }
+            continue;
         };
         // The daemon is being replaced: this request does not run, and the session reconnects.
         let Ok(active) = Arc::clone(&lock).try_read_owned() else {
@@ -230,10 +276,17 @@ pub(super) async fn serve<F, Fut>(
         let attached = Arc::clone(&attached);
         let running = Running::start(&running);
         let broken = Arc::clone(&broken);
+        let answering = tokio::spawn(answer(call.request, grant));
+        lock_work(&work).insert(call.id, answering.abort_handle());
+        let work = Arc::clone(&work);
         tokio::spawn(async move {
             let _attached = attached;
-            let response = match tokio::spawn(answer(call.request, grant)).await {
+            let answered = answering.await;
+            lock_work(&work).remove(&call.id);
+            let response = match answered {
                 Ok(response) => response,
+                // Cancelled by the session, which waits for no reply.
+                Err(e) if e.is_cancelled() => return,
                 Err(_) => {
                     broken.notify_one();
                     return;
@@ -300,6 +353,7 @@ async fn open(
         lease_id: uuid::Uuid::from_bytes(grant.lease_id()).to_string(),
         expires_at_ms: grant.expires_at_ms(),
         heartbeats: opening.heartbeats,
+        cancels: opening.cancels,
     };
     write_line(write, &opened).await.ok()?;
     Some(grant)
