@@ -16,7 +16,7 @@ use serde::Serialize;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::OwnedWriteHalf;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 use super::ipc::{DataRequest, DataResponse, IPC_TIMEOUT, IpcError, send_data};
 use super::session::{HEARTBEAT, SessionCancel, SessionProof, SessionReply, Working};
@@ -40,8 +40,13 @@ type Heard = Arc<Mutex<std::time::Instant>>;
 /// Requests waiting for their reply; `None` once the connection has ended.
 type Pending = Arc<Mutex<Option<HashMap<u64, oneshot::Sender<DataResponse>>>>>;
 
+/// A line for the connection's writer, and who waits to learn it was written.
+type Frame = (Vec<u8>, Option<oneshot::Sender<std::io::Result<()>>>);
+
 struct Conn {
-    write: tokio::sync::Mutex<OwnedWriteHalf>,
+    /// Lines go out whole, in the order queued, from a task that owns the socket: a request
+    /// dropped while its line is written never leaves half a line for the next.
+    writer: mpsc::UnboundedSender<Frame>,
     pending: Pending,
     heard: Heard,
     /// The daemon sends heartbeats; one that does not gets the fixed `IPC_TIMEOUT` per request.
@@ -62,14 +67,9 @@ impl Drop for CancelOnDrop {
         if !self.armed || !self.conn.cancels || self.conn.closed() {
             return;
         }
-        let (conn, cancel) = (Arc::clone(&self.conn), SessionCancel { cancel: self.id });
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                let mut write = conn.write.lock().await;
-                if write_line(&mut write, &cancel).await.is_err() {
-                    conn.close();
-                }
-            });
+        // Queued behind the request itself, so the daemon never reads a cancel first.
+        if let Ok(line) = frame(&SessionCancel { cancel: self.id }) {
+            let _ = self.conn.writer.send((line, None));
         }
     }
 }
@@ -86,18 +86,6 @@ impl Conn {
 
     fn closed(&self) -> bool {
         lock(&self.pending).is_none()
-    }
-
-    /// Ends the connection for every request still waiting: their replies are lost.
-    fn close(&self) {
-        lock(&self.pending).take();
-    }
-
-    /// Whether request `id` still waits here. False once the connection has ended.
-    fn waits(&self, id: u64) -> bool {
-        lock(&self.pending)
-            .as_ref()
-            .is_some_and(|map| map.contains_key(&id))
     }
 }
 
@@ -187,28 +175,35 @@ impl DaemonSession {
                 None => continue,
             };
             let _waiting = Waiting { conn: &conn, id };
-            {
-                let mut write = conn.write.lock().await;
-                // The connection ended while this request waited to be written: none of it was.
-                if !conn.waits(id) {
-                    continue;
-                }
-                if let Err(e) = write_line(&mut write, &CallRef { id, request: &req }).await {
-                    // Some of the request may have reached the daemon.
-                    conn.close();
-                    return Err(IpcError::ReplyLost(e.to_string()));
-                }
-            }
-            // No deadline on the request itself: it waits as long as the daemon says it is
-            // still working, as a call waiting for a person or a long upstream does.
-            let (mut rx, sent) = (rx, std::time::Instant::now());
+            let line = frame(&CallRef { id, request: &req }).map_err(IpcError::Io)?;
             // Dropped before its reply, as when the agent cancels the call, the request is
-            // stopped in the daemon too.
+            // stopped in the daemon too, even if it is dropped while its line is written.
             let mut cancel = CancelOnDrop {
                 conn: Arc::clone(&conn),
                 id,
                 armed: true,
             };
+            let (written, done) = oneshot::channel();
+            if conn.writer.send((line, Some(written))).is_err() {
+                cancel.armed = false;
+                continue;
+            }
+            match done.await {
+                Ok(Ok(())) => {}
+                // Some of the request may have reached the daemon.
+                Ok(Err(e)) => {
+                    cancel.armed = false;
+                    return Err(IpcError::ReplyLost(e.to_string()));
+                }
+                // The connection ended before the line was written: none of it was.
+                Err(_) => {
+                    cancel.armed = false;
+                    continue;
+                }
+            }
+            // No deadline on the request itself: it waits as long as the daemon says it is
+            // still working, as a call waiting for a person or a long upstream does.
+            let (mut rx, sent) = (rx, std::time::Instant::now());
             let answered = loop {
                 let patience = conn.patience(sent);
                 if patience.is_zero() {
@@ -309,8 +304,9 @@ impl DaemonSession {
         let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
         let heard: Heard = Arc::new(Mutex::new(std::time::Instant::now()));
         tokio::spawn(read_replies(read, Arc::clone(&pending), Arc::clone(&heard)));
+        let writer = spawn_writer(write, Arc::clone(&pending));
         Ok(Some(Conn {
-            write: tokio::sync::Mutex::new(write),
+            writer,
             pending,
             heard,
             heartbeats,
@@ -352,6 +348,40 @@ async fn read_replies(
     lock(&pending).take();
 }
 
+/// Writes the connection's lines in order. Once one fails, the connection is over: every
+/// request still waiting learns its reply is lost, and no later line is written.
+fn spawn_writer(mut write: OwnedWriteHalf, pending: Pending) -> mpsc::UnboundedSender<Frame> {
+    let (writer, mut frames) = mpsc::unbounded_channel::<Frame>();
+    tokio::spawn(async move {
+        while let Some((line, written)) = frames.recv().await {
+            // The connection has ended: this line and every later one are never written.
+            if lock(&pending).is_none() {
+                break;
+            }
+            let res = async {
+                write.write_all(&line).await?;
+                write.flush().await
+            }
+            .await;
+            let failed = res.is_err();
+            if let Some(written) = written {
+                let _ = written.send(res);
+            }
+            if failed {
+                lock(&pending).take();
+                break;
+            }
+        }
+    });
+    writer
+}
+
+fn frame<T: Serialize>(msg: &T) -> std::io::Result<Vec<u8>> {
+    let mut line = serde_json::to_vec(msg).map_err(std::io::Error::other)?;
+    line.push(b'\n');
+    Ok(line)
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -379,4 +409,34 @@ async fn read_reply(
         return Err(IpcError::DaemonUnavailable);
     }
     Ok(serde_json::from_str(line.trim())?)
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::AsyncReadExt as _;
+
+    use super::*;
+
+    /// A request dropped while its line is written, as when the agent cancels it, leaves the
+    /// line whole; its cancel and later lines follow it.
+    #[tokio::test]
+    async fn a_line_dropped_while_written_is_written_whole() {
+        let (near, mut far) = UnixStream::pair().unwrap();
+        let (_, write) = near.into_split();
+        let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
+        let writer = spawn_writer(write, pending);
+        let long = vec![b'x'; 4 << 20];
+        let (written, done) = oneshot::channel();
+        writer.send((long.clone(), Some(written))).unwrap();
+        // The caller stops waiting while the line is still being written.
+        let waiting = tokio::spawn(done);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        waiting.abort();
+        writer.send((b"\n{\"cancel\":1}\n".to_vec(), None)).unwrap();
+        drop(writer);
+        let mut got = Vec::new();
+        far.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got.len(), long.len() + 14);
+        assert!(got.ends_with(b"\n{\"cancel\":1}\n"));
+    }
 }

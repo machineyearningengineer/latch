@@ -218,12 +218,6 @@ pub(super) async fn serve<F, Fut>(
     let work: Work = Arc::default();
     let mut line = String::new();
     loop {
-        // At most `MAX_IN_FLIGHT` requests run at once; past that, the session waits to be read.
-        let slot = tokio::select! {
-            _ = tx.closed() => break,
-            slot = Arc::clone(&slots).acquire_owned() => slot,
-        };
-        let Ok(slot) = slot else { break };
         line.clear();
         // Only a whole line, no longer than a message may be, is a request: one cut off by a
         // hang-up never runs.
@@ -245,6 +239,20 @@ pub(super) async fn serve<F, Fut>(
                 continue;
             }
             Err(_) => break,
+        };
+        // At most `MAX_IN_FLIGHT` requests run at once. One past that is refused at once, so
+        // the session is always read and a cancel never waits behind a full session.
+        let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
+            let refused = SessionReply {
+                id: call.id,
+                response: DataResponse::Error {
+                    code: "too_many_requests".to_owned(),
+                    message: "too many requests in flight; the request did not run".to_owned(),
+                },
+            };
+            let tx = tx.clone();
+            tokio::spawn(async move { tx.send((Outgoing::Reply(refused), None)).await });
+            continue;
         };
         // The daemon is being replaced: this request does not run, and the session reconnects.
         let Ok(active) = Arc::clone(&lock).try_read_owned() else {

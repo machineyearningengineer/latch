@@ -213,6 +213,38 @@ fn a_queued_call_never_holds_back_a_cancel_through_the_daemon() {
     a_queued_call_never_holds_back_a_cancel(true);
 }
 
+/// A session full of requests still reads a cancel: the running call is cancelled upstream
+/// while the others wait behind it.
+#[test]
+fn a_full_session_still_reads_a_cancel() {
+    let env = Env::new();
+    env.write_gated_tool(UNGATED);
+    let mut one = serve(&env, "one.pid");
+    let received = env.upstream_calls().with_extension("received");
+    let cancelled = env.upstream_calls().with_extension("cancelled");
+    send(
+        &mut one.0,
+        1,
+        &json!({"operation": "list", "input": {"sleep": 4}}),
+    );
+    assert!(wait_for(|| lines(&received).len() == 1));
+    // 64 requests in flight, the most a session runs: the rest wait for the first's process.
+    for id in 2..=64 {
+        send(&mut one.0, id, &json!({"operation": "list"}));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    cancel(&mut one.0, 1);
+    // A session that read the cancel only once a request finished would read it too late.
+    assert!(
+        wait_for(|| lines(&cancelled).len() == 1),
+        "the cancel waited for room"
+    );
+    let got = replies(&one.0, Duration::from_secs(10));
+    assert!(got.iter().all(|r| r["id"] != 1), "{got:?}");
+    assert_eq!(got.len(), 63, "{got:?}");
+    stop(one);
+}
+
 /// An HTTP MCP server that answers a `tools/call` after three seconds, recording the id of each
 /// call and each cancel it receives.
 fn spawn_http(seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> u16 {
