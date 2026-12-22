@@ -11,12 +11,14 @@ on:
       - crates/latch-kernel/**
       - spec/kani/**
       - xtask/src/kani.rs
+      - xtask/src/kani/**
       - .github/workflows/assurance.yml
   pull_request:
     paths:
       - crates/latch-kernel/**
       - spec/kani/**
       - xtask/src/kani.rs
+      - xtask/src/kani/**
       - .github/workflows/assurance.yml
   schedule:
     - cron: "0 3 * * *"
@@ -177,17 +179,23 @@ jobs:
     steps:
       - name: Every harness verified
         # A matrix cancelled before its jobs get runners can still report
-        # `success`, so each listed harness's own job must have succeeded.
+        # `success`, so each listed harness's own job must have succeeded,
+        # in its latest attempt: a job re-run after a failure counts by the
+        # re-run, and one not re-run by its earlier attempt.
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           HARNESSES: ${{ needs.harnesses.outputs.list }}
-          JOBS: repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}/jobs
+          JOBS: repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs?filter=all&per_page=100
         run: |
           test "${{ needs.harnesses.result }}" = success
           test "${{ needs.kani.result }}" = success
           test "${{ needs.kernel.result }}" = success
-          gh api "$JOBS" --paginate -q '.jobs[] | [.name, .conclusion] | @tsv' > "$RUNNER_TEMP/jobs.tsv"
+          gh api "$JOBS" --paginate -q '.jobs[] | [.name, .run_attempt, .conclusion] | @tsv' > "$RUNNER_TEMP/all-jobs.tsv"
+          # The latest attempt of each job, by name.
+          sort -t "$(printf '\t')" -k1,1 -k2,2n "$RUNNER_TEMP/all-jobs.tsv" \
+            | awk -F '\t' '{ last[$1] = $3 } END { for (n in last) printf "%s\t%s\n", n, last[n] }' \
+            > "$RUNNER_TEMP/jobs.tsv"
           missing=0
           for h in $(echo "$HARNESSES" | jq -r '.[]'); do
             if ! grep -qxF "$(printf 'kani (%s)\tsuccess' "$h")" "$RUNNER_TEMP/jobs.tsv"; then
@@ -199,7 +207,7 @@ jobs:
           test "$missing" = 0
 
   report:
-    needs: [harnesses, kani, kernel]
+    needs: [harnesses, kani, kernel, kani-all]
     if: failure() && github.event_name == 'schedule'
     runs-on: ubuntu-latest
     permissions:

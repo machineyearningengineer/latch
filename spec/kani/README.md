@@ -23,8 +23,9 @@ for is verified, checked at least one property (a body that never runs
 checks none and still passes), and satisfied every `kani::cover!`, with at
 least one. Kani also reports success when every assertion is unreachable,
 so `cargo xtask kani` reads the per-check results Kani exports
-(`--export-json`) and requires every assertion and cover in the harness's
-own file to have been reached and to have held. Each law harness has a cover after its assumptions, so
+(`--export-json`) and requires every `assert!` and cover in the harness's
+own law module to have been reached and to have held; division and overflow
+checks Kani adds there may be unreachable but may not fail. Each law harness has a cover after its assumptions, so
 assumptions that rule out every input fail the proof instead of passing it
 vacuously, and covers for the cases worth reaching: a valid path other than
 `/` (law 3), an attack after a non-root prefix (law 4), a route key ending
@@ -33,7 +34,8 @@ one (law 6), every verdict (law 7), a fractional amount (law 8). Every
 harness in `REQUIRED` (`xtask/src/kani.rs`) must exist, so deleting or
 renaming one fails too.
 
-The `kani` check passes only if every listed harness's own job succeeded.
+The `kani` check passes only if every listed harness's own job succeeded,
+in its latest attempt.
 CI runs `--kernel` and every harness in `.github/workflows/assurance.yml`,
 one job per harness with a whole runner and up to 5.5 hours each, at most 6
 at once. It runs when `crates/latch-kernel`, `spec/kani`,

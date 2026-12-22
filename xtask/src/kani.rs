@@ -26,7 +26,7 @@ use crate::run_cmd;
 
 mod verdict;
 
-use verdict::{Covers, check_output, check_results};
+use verdict::{Covers, Owner, check_output, check_results};
 
 const KANI_VERSION: &str = "0.68.0";
 const HARNESS_CRATE: &str = "spec/kani";
@@ -231,8 +231,11 @@ fn prove(root: &Path, harnesses: &[&str]) -> Result<(), String> {
             .copied()
             .filter(|h| h.starts_with(law))
             .collect();
-        if !group.is_empty() && prove_group(root, &group, *bound).is_err() {
-            failed.push(law.trim_end_matches('_'));
+        if group.is_empty() {
+            continue;
+        }
+        if let Err(e) = prove_group(root, &group, *bound) {
+            failed.push(format!("{} ({e})", law.trim_end_matches('_')));
         }
     }
     if failed.is_empty() {
@@ -336,7 +339,11 @@ fn run_kani(root: &Path, args: &[&str], names: &[&str], covers: Covers) -> Resul
     }
     check_output(&output, names.len(), covers)?;
     let json = fs::read_to_string(&results).map_err(|e| format!("read {results}: {e}"))?;
-    check_results(&json, names, covers)
+    let owner = match covers {
+        Covers::Required => Owner::LawModule("spec/kani/src"),
+        Covers::Optional => Owner::Source,
+    };
+    check_results(&json, names, covers, owner)
 }
 
 /// Every harness in `spec/kani`, checked to belong to a law with a `memcmp`

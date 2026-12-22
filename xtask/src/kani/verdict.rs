@@ -2,17 +2,35 @@
 //! per-check results it exports with `--export-json`. Kani 0.68 reports
 //! success in several cases that prove nothing; each check here refuses one.
 
+/// Which file holds a harness's own checks.
+#[derive(Clone, Copy)]
+pub(super) enum Owner<'a> {
+    /// A law harness `lawN_x::name` in `spec/kani`: its module's file under
+    /// this directory. Kani reports a harness written through a macro
+    /// (`ideal_crypto!`) as defined where the macro is, so the module, not
+    /// the reported source, says which checks are the law's.
+    LawModule(&'a str),
+    /// The file Kani reports the harness in.
+    Source,
+}
+
 /// Checks Kani's `--export-json` results. Kani reports success while every
 /// assertion is unreachable, as long as no check fails, and its summary does
 /// not say which checks are the law's own. So each harness listed in `names`
-/// must have a result, and every check located in the harness's own source
-/// file in the `assertion` category (its `assert!`s, unwraps and the
-/// division checks Kani files there too) must have succeeded, and every
-/// cover there been satisfied: none unreachable, undetermined or failed.
-/// Other checks there must not fail or be undetermined. At least one
-/// assertion must be checked, and with `Covers::Required` at least one
-/// cover.
-pub(super) fn check_results(json: &str, names: &[&str], covers: Covers) -> Result<(), String> {
+/// must have a result, and among the checks located in the harness's own
+/// file ([`Owner`]):
+///   - every `assert!` and `assert_eq!` (an `assertion` whose description
+///     begins `assertion failed`) succeeded, and there is at least one;
+///   - every cover was satisfied, with at least one under `Covers::Required`;
+///   - every other check, such as the division and overflow checks Kani also
+///     files as assertions, succeeded or was on a branch never taken
+///     (unreachable), and none failed or was undetermined.
+pub(super) fn check_results(
+    json: &str,
+    names: &[&str],
+    covers: Covers,
+    owner: Owner<'_>,
+) -> Result<(), String> {
     let root: serde_json::Value =
         serde_json::from_str(json).map_err(|e| format!("kani results: {e}"))?;
     let str_at = |v: &serde_json::Value, path: &[&str]| -> Option<String> {
@@ -32,11 +50,19 @@ pub(super) fn check_results(json: &str, names: &[&str], covers: Covers) -> Resul
     for result in results {
         let name =
             str_at(result, &["harness_id"]).ok_or("kani results: a result without a harness")?;
-        let file = metadata
-            .iter()
-            .find(|m| str_at(m, &["pretty_name"]).as_deref() == Some(name.as_str()))
-            .and_then(|m| str_at(m, &["source", "file"]))
-            .ok_or_else(|| format!("kani results: no source file for {name}"))?;
+        let file = match owner {
+            Owner::LawModule(dir) => {
+                let (module, _) = name
+                    .split_once("::")
+                    .ok_or_else(|| format!("kani results: {name} is not in a law module"))?;
+                format!("{dir}/{module}.rs")
+            }
+            Owner::Source => metadata
+                .iter()
+                .find(|m| str_at(m, &["pretty_name"]).as_deref() == Some(name.as_str()))
+                .and_then(|m| str_at(m, &["source", "file"]))
+                .ok_or_else(|| format!("kani results: no source file for {name}"))?,
+        };
         let checks = result["checks"]
             .as_array()
             .ok_or_else(|| format!("kani results: no checks for {name}"))?;
@@ -47,22 +73,18 @@ pub(super) fn check_results(json: &str, names: &[&str], covers: Covers) -> Resul
             }
             let status = str_at(check, &["status"]).unwrap_or_default();
             let category = str_at(check, &["category"]).unwrap_or_default();
-            // Generated checks (pointer, overflow) on a branch the harness
-            // never takes may be unreachable; assertions and covers may not.
-            let ok = match category.as_str() {
-                "cover" => {
-                    cover_count += 1;
-                    status == "Satisfied"
-                }
-                "assertion" => {
-                    assertions += 1;
-                    status == "Success"
-                }
-                _ => status == "Success" || status == "Unreachable",
+            let what = str_at(check, &["description"]).unwrap_or_default();
+            let ok = if category == "cover" {
+                cover_count += 1;
+                status == "Satisfied"
+            } else if category == "assertion" && what.starts_with("assertion failed") {
+                assertions += 1;
+                status == "Success"
+            } else {
+                status == "Success" || status == "Unreachable"
             };
             if !ok {
                 let line = str_at(check, &["location", "line"]).unwrap_or_default();
-                let what = str_at(check, &["description"]).unwrap_or_default();
                 return Err(format!(
                     "kani: harness {name}: {category} at {file}:{line} is {status}: {what}"
                 ));
@@ -277,74 +299,85 @@ mod tests {
         assert!(check_output(RUN, 2, Covers::Required).is_ok());
     }
 
-    fn results(checks: &str) -> String {
+    // Harness `law9::h`, written through a macro defined in `ideal.rs`, so
+    // Kani reports `ideal.rs` as its source; its own checks are in `law9.rs`.
+    const LAW: &str = "spec/kani/src/law9.rs";
+    const LAW_DIR: Owner<'static> = Owner::LawModule("spec/kani/src");
+
+    fn results(checks: &[String]) -> String {
         format!(
-            r#"{{"harness_metadata":[{{"pretty_name":"law9::h","source":{{"file":"spec/kani/src/law9.rs"}}}}],
-            "verification_results":{{"results":[{{"harness_id":"law9::h","status":"Success","checks":[{checks}]}}]}}}}"#
+            r#"{{"harness_metadata":[{{"pretty_name":"law9::h","source":{{"file":"spec/kani/src/ideal.rs"}}}}],
+            "verification_results":{{"results":[{{"harness_id":"law9::h","status":"Success","checks":[{}]}}]}}}}"#,
+            checks.join(",")
         )
     }
 
-    fn check(status: &str, category: &str, file: &str) -> String {
+    fn check(status: &str, category: &str, what: &str, file: &str) -> String {
         format!(
-            r#"{{"status":"{status}","category":"{category}","description":"d","location":{{"file":"{file}","line":"1"}}}}"#
+            r#"{{"status":"{status}","category":"{category}","description":"{what}","location":{{"file":"{file}","line":"1"}}}}"#
         )
+    }
+
+    fn law_assert(status: &str) -> String {
+        check(status, "assertion", "assertion failed: a == b", LAW)
+    }
+
+    fn cover(status: &str) -> String {
+        check(status, "cover", "reached", LAW)
+    }
+
+    const REMAINDER: &str = "attempt to calculate the remainder with a divisor of zero";
+    const OVERFLOW: &str = "attempt to add with overflow";
+
+    fn verdict(checks: &[String], covers: Covers, owner: Owner<'_>) -> Result<(), String> {
+        check_results(&results(checks), &["law9::h"], covers, owner)
     }
 
     #[test]
-    fn results_need_every_own_check_reached() {
-        let law = "spec/kani/src/law9.rs";
+    fn results_need_the_laws_own_assertions_reached() {
+        let ideal = "spec/kani/src/ideal.rs";
         let good = [
-            check("Success", "assertion", law),
-            check("Satisfied", "cover", law),
-            check("Unreachable", "pointer_dereference", "src/elsewhere.rs"),
-        ]
-        .join(",");
-        assert!(check_results(&results(&good), &["law9::h"], Covers::Required).is_ok());
-        assert!(check_results(&results(&good), &["law9::h", "law9::g"], Covers::Required).is_err());
+            law_assert("Success"),
+            cover("Satisfied"),
+            // Generated checks elsewhere, or on a branch never taken.
+            check(
+                "Unreachable",
+                "assertion",
+                "assertion failed: n < 32",
+                ideal,
+            ),
+            check("Unreachable", "assertion", REMAINDER, LAW),
+            check("Unreachable", "arithmetic_overflow", OVERFLOW, LAW),
+        ];
+        assert!(verdict(&good, Covers::Required, LAW_DIR).is_ok());
+        let two = ["law9::h", "law9::g"];
+        assert!(check_results(&results(&good), &two, Covers::Required, LAW_DIR).is_err());
+        // The macro's file holds none of the law's checks.
+        assert!(verdict(&good, Covers::Required, Owner::Source).is_err());
         // A satisfied cover, then contradictory assumptions: the law's own
         // assertion is unreachable, and Kani still reports success.
-        let hidden = [
-            check("Satisfied", "cover", law),
-            check("Unreachable", "assertion", law),
-        ]
-        .join(",");
+        let hidden = [cover("Satisfied"), law_assert("Unreachable")];
         for covers in [Covers::Required, Covers::Optional] {
-            assert!(check_results(&results(&hidden), &["law9::h"], covers).is_err());
+            assert!(verdict(&hidden, covers, LAW_DIR).is_err());
         }
-        let undetermined = [
-            check("Undetermined", "assertion", law),
-            check("Satisfied", "cover", law),
-        ]
-        .join(",");
-        assert!(check_results(&results(&undetermined), &["law9::h"], Covers::Optional).is_err());
-        // A generated check on a branch never taken may be unreachable, but
-        // not undetermined.
-        let mut arithmetic = [
-            check("Success", "assertion", law),
-            check("Satisfied", "cover", law),
-            check("Unreachable", "arithmetic_overflow", law),
+        // A reached generated check does not stand in for the law.
+        let generated_only = [
+            cover("Satisfied"),
+            check("Success", "assertion", REMAINDER, LAW),
         ];
-        assert!(
-            check_results(
-                &results(&arithmetic.join(",")),
-                &["law9::h"],
-                Covers::Required
-            )
-            .is_ok()
-        );
-        arithmetic[2] = check("Undetermined", "arithmetic_overflow", law);
-        assert!(
-            check_results(
-                &results(&arithmetic.join(",")),
-                &["law9::h"],
-                Covers::Required
-            )
-            .is_err()
-        );
-        let no_cover = check("Success", "assertion", law);
-        assert!(check_results(&results(&no_cover), &["law9::h"], Covers::Required).is_err());
-        assert!(check_results(&results(&no_cover), &["law9::h"], Covers::Optional).is_ok());
-        let only_elsewhere = check("Success", "assertion", "src/elsewhere.rs");
-        assert!(check_results(&results(&only_elsewhere), &["law9::h"], Covers::Optional).is_err());
+        assert!(verdict(&generated_only, Covers::Required, LAW_DIR).is_err());
+        let undetermined = [law_assert("Undetermined"), cover("Satisfied")];
+        assert!(verdict(&undetermined, Covers::Optional, LAW_DIR).is_err());
+        let generated_undetermined = [
+            law_assert("Success"),
+            cover("Satisfied"),
+            check("Undetermined", "arithmetic_overflow", OVERFLOW, LAW),
+        ];
+        assert!(verdict(&generated_undetermined, Covers::Required, LAW_DIR).is_err());
+        let unsatisfied = [law_assert("Success"), cover("Unreachable")];
+        assert!(verdict(&unsatisfied, Covers::Optional, LAW_DIR).is_err());
+        let no_cover = [law_assert("Success")];
+        assert!(verdict(&no_cover, Covers::Required, LAW_DIR).is_err());
+        assert!(verdict(&no_cover, Covers::Optional, LAW_DIR).is_ok());
     }
 }
