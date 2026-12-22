@@ -151,11 +151,18 @@ while True:
 #[tokio::test]
 async fn replies_to_an_unsent_request_never_extend_its_silence() {
     for kind in ["reply", "progress"] {
-        an_unsent_request_goes_silent(kind).await;
+        an_unsent_request_goes_silent(kind, false).await;
     }
 }
 
-async fn an_unsent_request_goes_silent(kind: &str) {
+/// A child that read part of a request and stopped, reporting progress on it, still lets the
+/// call go silent: progress counts once the whole request is in.
+#[tokio::test]
+async fn progress_on_a_half_written_request_never_extends_its_silence() {
+    an_unsent_request_goes_silent("progress", true).await;
+}
+
+async fn an_unsent_request_goes_silent(kind: &str, partial: bool) {
     let dir = std::env::temp_dir().join(format!("latch-stdio-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir_all(&dir).unwrap();
     let script = dir.join("early.py");
@@ -171,15 +178,21 @@ async fn an_unsent_request_goes_silent(kind: &str) {
     let mut proc = StdioProcess::spawn_and_init("early", &cfg, ring)
         .await
         .unwrap();
-    // The child reads nothing more: a line of latch's own fills the pipe, so the call waits.
-    let filler = format!(
-        "{{\"method\":\"filler\",\"pad\":\"{}\"}}\n",
-        "z".repeat(512 << 10)
-    );
-    proc.stdin.queue(filler.into_bytes());
-    let (id, line) = proc
-        .frame("tools/call", Some(json!({"name": "t"})))
-        .unwrap();
+    // The child reads nothing more: a line of latch's own fills the pipe, so the call waits;
+    // or, partial, the call's own long line goes in only in part.
+    let pad = "z".repeat(2 << 20);
+    if !partial {
+        let filler = format!(
+            "{{\"method\":\"filler\",\"pad\":\"{}\"}}\n",
+            &pad[..512 << 10]
+        );
+        proc.stdin.queue(filler.into_bytes());
+    }
+    let params = match partial {
+        true => json!({"name": "t", "arguments": {"pad": pad}}),
+        false => json!({"name": "t"}),
+    };
+    let (id, line) = proc.frame("tools/call", Some(params)).unwrap();
     let res = tokio::time::timeout(
         Duration::from_secs(5),
         proc.exchange(id, line, "tools/call", None, None),
@@ -222,6 +235,10 @@ async fn a_child_that_stops_reading_fails_its_start() {
     let res = tokio::time::timeout(Duration::from_secs(5), start)
         .await
         .expect("the start waited past its silence window");
-    assert!(matches!(res, Err(McpError::Process(_))), "{:?}", res.err());
+    assert!(
+        matches!(res, Err(McpError::Process(ref e)) if e.contains("stopped reading before")),
+        "{:?}",
+        res.err()
+    );
     let _ = std::fs::remove_dir_all(dir);
 }

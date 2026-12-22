@@ -477,8 +477,8 @@ impl HttpMcpClient {
     }
 
     /// An agent session attached again: its upstream sessions stay.
-    pub(crate) fn resume_session(&self, session: [u8; 16]) {
-        self.holds.resume(&client_key(Some(session)));
+    pub(crate) async fn resume_session(&self, session: [u8; 16]) {
+        self.holds.resume(&client_key(Some(session))).await;
     }
 
     /// Forgets an ended agent session's upstream sessions on every route.

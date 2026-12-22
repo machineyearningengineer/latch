@@ -353,7 +353,7 @@ impl McpRouter {
         let mut attached = self.attached.0.lock().await;
         *attached.entry(session).or_default() += 1;
         // A cancel still pending from before must not forget what this connection will use.
-        self.http_client.resume_session(session);
+        self.http_client.resume_session(session).await;
         drop(attached);
         Attachment {
             router: std::sync::Arc::clone(self),

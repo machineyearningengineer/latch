@@ -181,21 +181,22 @@ impl StdioProcess {
         let stdin = self.stdin.clone();
         let write = stdin.write(line, recheck, Some(started.clone()));
         tokio::pin!(write);
-        let mut written = false;
+        // Shared with the read: progress counts only once the whole request is in.
+        let written = std::sync::atomic::AtomicBool::new(false);
         // Kept across replies passed over: they are not being heard from.
         let mut heard = tokio::time::Instant::now();
         loop {
-            let read = self.read_response(id, method, &mut heard, &started);
+            let read = self.read_response(id, method, &mut heard, &written);
             tokio::pin!(read);
             loop {
                 tokio::select! {
-                    sent = &mut write, if !written => {
+                    sent = &mut write, if !written.load(Ordering::SeqCst) => {
                         sent?;
-                        written = true;
+                        written.store(true, Ordering::SeqCst);
                     }
                     reply = &mut read => {
                         let answered = matches!(reply, Ok(_) | Err(McpError::Upstream(_)));
-                        if written || !answered {
+                        if written.load(Ordering::SeqCst) || !answered {
                             return reply;
                         }
                         if !started.get() {
@@ -232,7 +233,7 @@ impl StdioProcess {
         id: u64,
         method: &str,
         heard: &mut tokio::time::Instant,
-        started: &io::Started,
+        written: &std::sync::atomic::AtomicBool,
     ) -> Result<Value, McpError> {
         let silence = self.silence;
         let silent = || {
@@ -273,8 +274,9 @@ impl StdioProcess {
                 continue;
             };
             if super::reports_progress(&msg, id) {
-                // Progress on a request not yet sent reports nothing this call asked.
-                if started.get() {
+                // Progress on a request not wholly sent, as from a child that read part of it
+                // and stopped, never extends its silence.
+                if written.load(Ordering::SeqCst) {
                     *heard = tokio::time::Instant::now();
                 }
                 continue;

@@ -228,11 +228,12 @@ pub(crate) async fn start_write<W: AsyncWrite + Unpin, G>(
         if gone.as_mut().poll(cx).is_ready() {
             return Poll::Ready(Err(Unsent::Left));
         }
-        if let Err(refused) = check() {
-            return Poll::Ready(Err(Unsent::Refused(refused)));
-        }
         loop {
-            // A caller that left during the check, or a write interrupted, sends nothing.
+            // Checked each time the line could go, an interrupted write's retry included.
+            if let Err(refused) = check() {
+                return Poll::Ready(Err(Unsent::Refused(refused)));
+            }
+            // A caller that left during the check sends nothing.
             if gone.as_mut().poll(cx).is_ready() {
                 return Poll::Ready(Err(Unsent::Left));
             }
@@ -683,5 +684,53 @@ mod tests {
         assert!(matches!(res, Err(Unsent::Left)));
         drop(pipe);
         assert_eq!(read_all(far).await, "");
+    }
+
+    /// Its first try interrupted before a byte went, then refused by its check: it never goes.
+    struct InterruptedOnce(bool, Arc<AtomicBool>);
+
+    impl AsyncWrite for InterruptedOnce {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            if !self.0 {
+                self.0 = true;
+                // The script's batch fails while the write is retried.
+                self.1.store(true, Ordering::SeqCst);
+                return Poll::Ready(Err(std::io::ErrorKind::Interrupted.into()));
+            }
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A line whose write was interrupted is checked again before it is retried.
+    #[tokio::test]
+    async fn an_interrupted_line_is_checked_again() {
+        let failed = Arc::new(AtomicBool::new(false));
+        let mut pipe = InterruptedOnce(false, Arc::clone(&failed));
+        let check = || {
+            if failed.load(Ordering::SeqCst) {
+                Err("refused")
+            } else {
+                Ok(())
+            }
+        };
+        let gone = std::future::pending();
+        let res = start_write(&mut pipe, b"call\n", gone, check, None).await;
+        assert!(matches!(res, Err(Unsent::Refused("refused"))));
     }
 }

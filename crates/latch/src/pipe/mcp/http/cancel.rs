@@ -199,7 +199,17 @@ impl Drop for Abandoned {
 
 /// Agent sessions' upstream sessions kept pinned for cancels not yet sent, by client.
 #[derive(Clone, Default)]
-pub(super) struct Holds(Arc<Mutex<HashMap<String, (usize, bool)>>>);
+pub(super) struct Holds(Arc<Mutex<HashMap<String, Client>>>);
+
+#[derive(Default)]
+pub(super) struct Client {
+    /// Cancels not yet done.
+    n: usize,
+    /// The client ended: its upstream sessions go once its last cancel is done.
+    ended: bool,
+    /// Its upstream sessions are being forgotten; true once they are.
+    forgetting: Option<tokio::sync::watch::Receiver<bool>>,
+}
 
 /// Keeps a client's upstream sessions pinned while it lives.
 #[derive(Default)]
@@ -207,14 +217,28 @@ pub(super) struct Hold(Option<(Holds, String, PathBuf)>);
 
 impl Holds {
     pub fn hold(&self, client: &str, db: &std::path::Path) -> Hold {
-        lock(&self.0).entry(client.to_owned()).or_default().0 += 1;
+        lock(&self.0).entry(client.to_owned()).or_default().n += 1;
         Hold(Some((self.clone(), client.to_owned(), db.to_owned())))
     }
 
-    /// The client is back: its upstream sessions stay once its pending cancels are done.
-    pub fn resume(&self, client: &str) {
-        if let Some((_, ended)) = lock(&self.0).get_mut(client) {
-            *ended = false;
+    /// The client is back: its upstream sessions stay once its pending cancels are done. If
+    /// they are being forgotten, this waits until they are, so what it pins next is kept.
+    pub async fn resume(&self, client: &str) {
+        loop {
+            let mut forgotten = {
+                let mut map = lock(&self.0);
+                let Some(entry) = map.get_mut(client) else {
+                    return;
+                };
+                match &entry.forgetting {
+                    Some(forgotten) => forgotten.clone(),
+                    None => {
+                        entry.ended = false;
+                        return;
+                    }
+                }
+            };
+            let _ = forgotten.wait_for(|done| *done).await;
         }
     }
 
@@ -223,11 +247,12 @@ impl Holds {
     pub fn may_forget(&self, client: &str) -> bool {
         let mut holds = lock(&self.0);
         match holds.get_mut(client) {
-            Some((n, ended)) if *n > 0 => {
-                *ended = true;
+            Some(entry) if entry.n > 0 => {
+                entry.ended = true;
                 false
             }
-            _ => true,
+            Some(entry) => entry.forgetting.is_none(),
+            None => true,
         }
     }
 }
@@ -243,22 +268,50 @@ impl Drop for Hold {
         let Some((holds, client, db)) = self.0.take() else {
             return;
         };
-        // Under the lock a returning client's resume takes, so its new pins are never lost.
-        let mut map = lock(&holds.0);
-        let Some((n, ended)) = map.get_mut(&client) else {
-            return;
+        let done = {
+            let mut map = lock(&holds.0);
+            let Some(entry) = map.get_mut(&client) else {
+                return;
+            };
+            entry.n -= 1;
+            if entry.n > 0 {
+                return;
+            }
+            if !entry.ended {
+                map.remove(&client);
+                return;
+            }
+            let (done, forgotten) = tokio::sync::watch::channel(false);
+            entry.forgetting = Some(forgotten);
+            done
         };
-        *n -= 1;
-        if *n > 0 {
-            return;
-        }
-        if *ended
-            && let Err(error) =
+        // Off the async threads, and counted by a drain: the database may be busy.
+        let forget = move || {
+            if let Err(error) =
                 Store::open(&db).and_then(|store| store.delete_client_upstream_sessions(&client))
-        {
-            tracing::warn!(%error, "could not clear an ended session's upstream sessions");
+            {
+                tracing::warn!(%error, "could not clear an ended session's upstream sessions");
+            }
+            let mut map = lock(&holds.0);
+            if let Some(entry) = map.get_mut(&client) {
+                entry.forgetting = None;
+                entry.ended = false;
+                if entry.n == 0 {
+                    map.remove(&client);
+                }
+            }
+            done.send_replace(true);
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                let pending = Pending::start();
+                drop(runtime.spawn_blocking(move || {
+                    let _pending = pending;
+                    forget();
+                }));
+            }
+            Err(_) => forget(),
         }
-        map.remove(&client);
     }
 }
 
@@ -344,7 +397,10 @@ mod tests {
             let hold = holds.hold("c", &db);
             assert!(!holds.may_forget("c"));
             if resumed {
-                holds.resume("c");
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap();
+                runtime.block_on(holds.resume("c"));
             }
             drop(hold);
             assert_eq!(pinned(&store), resumed, "resumed={resumed}");
@@ -352,10 +408,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A session that ended and comes straight back after its last cancel keeps the pin it
-    /// makes then: the ended session's cleanup is done before the return is seen.
+    /// A session that ended comes back while its upstream sessions are being forgotten, the
+    /// database busy: the last cancel's end never blocks its thread, the return waits until
+    /// they are forgotten, and the session it pins then is kept.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_session_that_returns_after_its_cleanup_keeps_its_new_pin() {
+    async fn a_session_that_returns_while_forgotten_keeps_its_new_pin() {
         let dir = std::env::temp_dir().join(format!("latch-holds-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("state.db");
@@ -366,14 +423,31 @@ mod tests {
             .unwrap();
         let hold = holds.hold("c", &db);
         assert!(!holds.may_forget("c"));
+        // Another writer holds the database for a while.
+        let busy = rusqlite::Connection::open(&db).unwrap();
+        busy.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            busy.execute_batch("COMMIT").unwrap();
+        });
+        let dropped = std::time::Instant::now();
         drop(hold);
-        holds.resume("c");
+        assert!(
+            dropped.elapsed() < Duration::from_millis(100),
+            "the drop waited"
+        );
+        holds.resume("c").await;
+        assert!(
+            dropped.elapsed() >= Duration::from_millis(250),
+            "returned too soon"
+        );
         store
             .upsert_upstream_session("web", "c", "s-2", "2025-11-25", now_unix_ms())
             .unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
-        let pin = store.get_upstream_session("web", "c").unwrap();
-        assert!(pin.is_some(), "the returning session lost its new pin");
+        let pin = store.get_upstream_session("web", "c").unwrap().unwrap();
+        assert_eq!(pin.session_id, "s-2");
+        release.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
