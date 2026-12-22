@@ -27,9 +27,12 @@ every `latch oidc` command and put the route in `hub.toml`.
    `Authorization`, `Proxy-Authorization`, `Cookie` and API-key headers
    (`x-api-key`, `x-goog-api-key`). On AWS it also drops the signing
    headers it sets itself (`x-amz-date`, `x-amz-content-sha256`,
-   `x-amz-security-token`); other `x-amz-*` headers, such as
-   `x-amz-meta-*`, pass through and are signed. On Google routes the query
-   string is sent as written, so keep credentials out of it.
+   `x-amz-security-token`) and `x-amz-s3session-token` and
+   `x-amz-region-set`. Other headers pass through. The signature covers
+   the remaining `x-amz-*` headers (such as `x-amz-meta-*`),
+   `content-type`, `content-md5`, `range` and the `if-*` conditions; the
+   rest are sent unsigned. On Google routes the query string is sent as
+   written, so keep credentials out of it.
 
 `latch revoke` stops forwarding at once and refuses new exchanges.
 latch never prints or exports a token: no command or endpoint returns one.
@@ -166,8 +169,15 @@ gcloud iam workload-identity-pools providers create-oidc latch-issuer \
   --attribute-mapping google.subject=assertion.sub
 ```
 
+Use a pool of its own for latch: every provider in a pool maps into the
+same subject space, so another provider there could claim latch's
+subjects. A deleted provider's ID stays reserved for 30 days, so a rerun
+needs a new provider ID.
+
 Grant roles to the grant's principal directly. Get `<id>` from
-`latch oidc status`:
+`latch oidc status`. Cloud Storage serves federated principals only on a
+bucket with uniform bucket-level access; Google accepts the binding on
+other buckets but it grants nothing.
 
 ```sh
 gcloud storage buckets add-iam-policy-binding gs://my-bucket --role roles/storage.objectViewer \
@@ -213,7 +223,8 @@ federated principals directly. The route URL must be
 **The older form.** A Hub route may instead take a workload token from an
 environment variable (`subject_token_env = "NAME"` instead of `grant`).
 It is exchanged and cached per lease in the same way, and the route URL
-has the same limit.
+has the same limit. Its `token_endpoint` must be omitted or exactly
+`https://sts.googleapis.com/v1/token`; a regional STS endpoint is refused.
 
 ## Grant names
 

@@ -118,9 +118,11 @@ machine.
 6. Destination limits: each OIDC route lists the services, regions and hosts
    it may reach. Before signing, latch drops the credential headers it knows
    (`Authorization`, `Proxy-Authorization`, `Cookie`, API-key headers, and
-   on AWS the SigV4 headers it sets), and refuses presigned `X-Amz-*` query
-   parameters on AWS. Other caller headers, including `x-amz-meta-*`, pass
-   through and are signed.
+   on AWS the SigV4 headers it sets plus `x-amz-s3session-token` and
+   `x-amz-region-set`), and refuses presigned `X-Amz-*` query parameters
+   on AWS. Other caller headers pass through; SigV4 covers the remaining
+   `x-amz-*` headers (such as `x-amz-meta-*`), the body's type and digest,
+   `range` and the `if-*` conditions.
 7. Request shape: the plan was one authorized-request type in the kernel
    (method, raw path, ordered query, host, allowed headers) shared by
    authorization and signing, with E2 building L9 on it; what was built
@@ -128,16 +130,19 @@ machine.
    the raw path: `canonical.rs:146-153` rejects `//` and strips a trailing
    slash, which can change which S3 object a path names. Policy matches
    path segments without collapsing them, and a path the kernel cannot
-   represent unchanged is denied, never rewritten. SigV4 signs the final
-   request through a hook in `hub/proxy.rs` after the request is built
-   (today Hub custody resolves to one header first, 480-529). As built,
-   authorization reads the kernel's `RequestFrame` and SigV4 builds its
-   own `UpstreamRequest` from the same raw path and query; a request either
-   would change is refused.
+   represent unchanged is denied, never rewritten. As built, authorization
+   reads the kernel's `RequestFrame` (route, method, canonical path and
+   body; no query). SigV4 builds its own `UpstreamRequest` from the raw
+   path, query and allowed headers, and signs it after any body rewrite
+   and before the HTTP request is built (`hub/proxy.rs:481-528`). A
+   request either would change is refused.
 8. Where routes live: OIDC routes work on a laptop-only latch as well as on
    a Hub. Existing GCP OIDC configuration (`subject_token_env`) keeps
-   working, now under the same destination limits (an
-   `https://<service>.googleapis.com` url); there is no automatic migration. A route with OIDC never also uses a stored secret: if both are
+   working under the same limits as the `grant` form: an
+   `https://<service>.googleapis.com` url, and a `token_endpoint` that is
+   omitted or exactly `https://sts.googleapis.com/v1/token` (a regional
+   STS endpoint is refused). An AWS route needs a `grant`;
+   `subject_token_env` is GCP only. There is no automatic migration. A route with OIDC never also uses a stored secret: if both are
    configured, its requests are refused until one is removed, so a
    migration cannot leave a long-lived key in use. A grant name used in `sub` is never reused
    after deletion; a tombstone keeps it reserved.
