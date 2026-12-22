@@ -50,7 +50,7 @@ async fn a_long_reply_left_unread_never_blocks_the_next_call() {
     let args = json!({"name": "t", "arguments": {"size": big}});
     let (id, line) = proc.frame("tools/call", Some(args)).unwrap();
     // The first call is dropped as soon as it was sent, its long reply unread.
-    proc.stdin.write(line).await.unwrap();
+    proc.stdin.write(line, None).await.unwrap();
     let _ = id;
     tokio::time::sleep(Duration::from_millis(300)).await;
     let padding = "y".repeat(big);
@@ -58,7 +58,7 @@ async fn a_long_reply_left_unread_never_blocks_the_next_call() {
     let (id, line) = proc.frame("tools/call", Some(args)).unwrap();
     let reply = tokio::time::timeout(
         Duration::from_secs(15),
-        proc.exchange(id, line, "tools/call"),
+        proc.exchange(id, line, "tools/call", None),
     )
     .await
     .expect("the call and the unread reply blocked each other")
