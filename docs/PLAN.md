@@ -213,8 +213,10 @@ relay host (decision D2); the Hub never exports secrets.
 
 Prerequisite for putting latch in front of Relay or any stateful MCP server.
 - Session principal (SEAM C0): each `latch mcp serve` session gets its own
-  key and a lease delegated to that key, with expiry, reconnect within the
-  lease, and revoke. Replaces the per-call lease minted with the router key.
+  key and a lease delegated to that key, with expiry, reconnect and revoke.
+  A lease lasts 24 hours and is renewed under the same ID when the session
+  uses it, even after it lapsed; a revoked one never is. Replaces the
+  per-call lease minted with the router key.
 - A persistent connection per authorized agent session, never shared across
   sessions or agents.
 - Never retry a call that may have changed something. A lost reply is
