@@ -33,7 +33,7 @@ use crate::store::Store;
 /// Runs the local daemon until shutdown is requested via `ctl.sock` or `SIGINT`/`SIGTERM`.
 pub async fn run_daemon(paths: StatePaths) -> Result<(), String> {
     paths.ensure_dirs().map_err(|e| e.to_string())?;
-    let _lock = acquire_daemon_lock(&paths.root)?;
+    hold_daemon_lock(&paths.root)?;
     // Keep ownership even if a replacement disappears after draining. Reopen
     // the listeners with the loaded image, without trusting a different file.
     while let Some(next) = serve(&paths).await? {
@@ -209,6 +209,15 @@ pub(crate) fn acquire_daemon_lock(root: &Path) -> Result<DaemonLock, String> {
         .and_then(|()| write!(lock.0, "{}", std::process::id()))
         .map_err(|e| e.to_string())?;
     Ok(lock)
+}
+
+/// Takes `daemon.lock` until the process exits. `run_daemon` returns while its runtime still
+/// runs the tasks it spawned, and one of them may yet write to the state directory: a stop, or
+/// a new daemon, waits until none can.
+fn hold_daemon_lock(root: &Path) -> Result<(), String> {
+    // Leaked: dropping it would release it.
+    Box::leak(Box::new(acquire_daemon_lock(root)?));
+    Ok(())
 }
 
 /// Standalone upgrades use the same lock without stamping a daemon PID.
@@ -669,6 +678,16 @@ mod tests {
         drop(first);
         assert!(running_daemon_pid(&root).is_none());
         acquire_daemon_lock(&root).expect("lock is free after the first daemon exits");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `run_daemon` returns before the tasks it spawned are gone, so its lock outlives the call.
+    #[test]
+    fn a_daemons_lock_is_held_until_its_process_exits() {
+        let root = temp_dir("held-lock");
+        hold_daemon_lock(&root).expect("the daemon takes the lock");
+        assert!(running_daemon_pid(&root).is_some());
+        acquire_daemon_lock(&root).expect_err("the process still runs");
         let _ = std::fs::remove_dir_all(&root);
     }
 
