@@ -38,7 +38,7 @@ Each topic SEAM.md lists for P5, and what checks it. A property is in
 | Logout propagation | `noLoggedOutSession`, `logoutOwnKeys` | `logoutTest`, `logoutOtherDeviceTest`, `logoutOvertakesJarTest`, `overtakenLogoutTest`, `pendingLogoutTest`, `logoutEndsImportTest`, `lostReplyLogoutTest`, `staleLogoutReplayTest`, `noJarRetryTest`, `logoutDropsQueueTest`, `syncOffLogoutTest`, `removedKeyLogoutTest`, `newKeyLogoutTest`, `copyLogoutTest`; window `initImporting` | `logout-noclear`, `logout-keeps-copy`, `logout-by-seq`, `logout-le`, `logout-any-key`, `pending-logout`, `logout-keeps-queue`, `lost-reply-undone`, `lost-logout-undone` |
 | The strict sync-off switch | `offNoLoad`, `lockHolds`, `offQueueEmpty` | `syncOffTest`, `offReplyTest`, `syncOffRestoreTest`, `offDuringImportTest`, `lockDuringImportTest`, `offNoRetryTest`, `offDropsSelectTest`, `offSelectTest`, `lockTest` | `off-jar`, `select-off`, `off-restore`, `off-mid-import`, `lock-mid-import`, `unlock`, `off-keeps-queue`, `off-keeps-select`, `off-reply-ignored`, `retry-jar` |
 | Offline devices | `offQueueEmpty`, `removedWiped`, `importFresh` | `tombstoneTest`, `staleCopyTest`, `deleteRetryTest`, `lostReplyTest`, `offlineReplyTest`, `offNoRetryTest`, `inflightSelectTest`, `overtakenSelectTest`; window `initStale` | `off-keeps-queue`, `removed-keeps-queue`, `retry-jar`, `retry-no-reply`, `inflight-select`, `no-expiry` |
-| Agent passkey, one assertion per approval | `oneAssertion`, `approvedOnly`, `challengeBound`, `withinWindow`, `noAssertAfterRevoke`, `counterIncreases` (in `passkey.qnt`) | `assertOnceTest`, `secondCeremonyTest`, `racingChallengeTest`, `crashAfterAssertTest`, `noRearmAfterCrashTest`, `crashUnloadsTest`, `expiryTest`, `lateArmTest`, `lastTickTest`, `expiryInstantTest`, `armAtExpiryTest`, `armNoCeremonyTest`, `armOtherChallengeTest`, `lateEventTest`, `revokeTest`, `cancelTest`, `serialTest`; every trace of up to 8 steps from `init` | `unbound-permit`, `late-remove`, `rearm-after-crash`, `counter-not-reserved`, `arm-expired`, `tick-no-disarm`, `revoke-keeps-loaded`, `crash-keeps-loaded`, `cancel-keeps-loaded`, `two-armed`, `arm-at-expiry`, `tick-late-disarm`, `arm-no-ceremony`, `arm-other-challenge`, `event-unloads-any` (in `passkey-mutants.mjs`) |
+| Agent passkey, one assertion per approval | `oneAssertion`, `approvedOnly`, `challengeBound`, `withinWindow`, `noAssertAfterRevoke`, `counterIncreases` (in `passkey.qnt`) | `assertOnceTest`, `secondCeremonyTest`, `racingChallengeTest`, `crashAfterAssertTest`, `noRearmAfterCrashTest`, `crashUnloadsTest`, `expiryTest`, `lateArmTest`, `lastTickTest`, `expiryInstantTest`, `armAtExpiryTest`, `armNoCeremonyTest`, `armOtherChallengeTest`, `lateEventTest`, `crashKeepsExpiryTest`, `crashSpendsArmedTest`, `identicalSignaturesTest`, `noCrashRevokeTest`, `noCrashExpiryTest`, `revokeTest`, `cancelTest`, `serialTest`; every trace of up to 8 steps from `init` | `unbound-permit`, `late-remove`, `rearm-after-crash`, `counter-not-reserved`, `arm-expired`, `tick-no-disarm`, `revoke-keeps-loaded`, `crash-keeps-loaded`, `cancel-keeps-loaded`, `two-armed`, `arm-at-expiry`, `tick-late-disarm`, `arm-no-ceremony`, `arm-other-challenge`, `event-unloads-any`, `crash-renews`, `crash-reopens` (in `passkey-mutants.mjs`) |
 
 ## Properties
 
@@ -280,7 +280,7 @@ approvals and the stored counter survive.
 | `oneAssertion` | At most one assertion per approval, across crashes and racing ceremonies; each assertion is numbered, so two identical signatures count twice |
 | `approvedOnly` | Every assertion belongs to an approval |
 | `challengeBound` | Every assertion signs its approval's challenge |
-| `withinWindow` | Every assertion falls strictly before its approval expires |
+| `withinWindow` | Every assertion falls strictly before its approval expires, as approved |
 | `noAssertAfterRevoke` | Nothing is signed after a revoke |
 | `counterIncreases` | The signature counter strictly increases, across crashes |
 
@@ -295,8 +295,10 @@ quint verify spec/p5/passkey.qnt --invariant SAFETY --max-steps 8
 node spec/p5/passkey-mutants.mjs
 ```
 
-- **Scenarios.** 17, listed by topic above, including both sides of the
-  expiry instant and a late event for an earlier approval.
+- **Scenarios.** 22, listed by topic above, including both sides of the
+  expiry instant, a late event for an earlier approval, a crash that must
+  change no approval, and direct checks of `oneAssertion` and
+  `crashedAfterAssert`.
 - **Observations.** Two assertions in one trace (`twoAsserted`) and a crash
   just taken with an assertion whose event Relay never saw
   (`crashedAfterAssert`).
@@ -307,7 +309,7 @@ node spec/p5/passkey-mutants.mjs
   ceremonies, arms and assertions, and a step that frees the first arm).
   Races between two approvals are covered by the scenarios and the random
   runs only.
-- **Mutants.** 15, each removing or loosening one guard or rule, through
+- **Mutants.** 17, each removing or loosening one guard or rule, through
   the shared runner; every one is caught by a scenario, and five
   (`unbound-permit`, `late-remove`, `rearm-after-crash`, `arm-at-expiry`,
   `tick-late-disarm`) also by the 8-step check on its own.
@@ -338,5 +340,5 @@ Driver (lane I1, when it builds the mechanism):
 | `s.armedAp`, `s.stored`, `s.pending`, `s.revoked`, `s.now` | Relay's armed approval, stored counter, unseen events, revoke state and clock |
 | `s.cer` | The test page's live ceremonies |
 
-`asserts`, `lastCtr`, `ctrReused` and `afterRevoke` are ghosts. Not
+`asserts`, `nAsserts`, `lastCtr`, `ctrReused`, `afterRevoke` and `expAt` (each approval's expiry as approved) are ghosts. Not
 replayed yet: I1 has not built the mechanism.

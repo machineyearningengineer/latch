@@ -39,7 +39,7 @@
  *     yet seen. Durable state survives: approvals and the stored counter.
  *
  * Ghost variables: `asserts` (every assertion made, numbered by
- * `nAsserts`), `lastCtr`, `ctrReused` and `afterRevoke`.
+ * `nAsserts`), `lastCtr`, `ctrReused`, `afterRevoke` and `expAt`.
  *
  * Checks (spec/p5/README.md): `quint test` runs the scenarios below, `quint
  * run --invariant SAFETY` checks random traces, and `quint verify` checks
@@ -82,6 +82,8 @@ module passkey {
     lastCtr: int,
     ctrReused: bool,
     afterRevoke: bool,
+    // Each approval's expiry as the person approved it.
+    expAt: int -> int,
   }
 
   type Act = { kind: str, a: int, i: int, c: int }
@@ -102,6 +104,7 @@ module passkey {
     lastCtr: 0,
     ctrReused: false,
     afterRevoke: false,
+    expAt: APPROVALS.mapBy(_ => 0),
   }
 
   var s: State
@@ -124,7 +127,8 @@ module passkey {
   action approve(a: int, c: int): bool = all {
     not(s.revoked),
     s.ap.get(a).st == "none",
-    s' = { ...s, ap: s.ap.set(a, { ch: c, exp: s.now + TTL, st: "open" }) },
+    s' = { ...s, ap: s.ap.set(a, { ch: c, exp: s.now + TTL, st: "open" }),
+      expAt: s.expAt.set(a, s.now + TTL) },
     act' = mk("approve", a, 0, c),
   }
 
@@ -251,8 +255,9 @@ module passkey {
   // Every assertion belongs to an approval and signs the approved challenge.
   val approvedOnly = s.asserts.forall(x => x.a != NONE)
   val challengeBound = s.asserts.forall(x => x.a != NONE implies x.ch == s.ap.get(x.a).ch)
-  // Every assertion falls strictly before its approval expires.
-  val withinWindow = s.asserts.forall(x => x.a != NONE implies x.at < s.ap.get(x.a).exp)
+  // Every assertion falls strictly before its approval expires, as the
+  // person approved it.
+  val withinWindow = s.asserts.forall(x => x.a != NONE implies x.at < s.expAt.get(x.a))
   // Nothing is signed after a revoke.
   val noAssertAfterRevoke = not(s.afterRevoke)
   // The signature counter strictly increases across crashes.
@@ -349,6 +354,38 @@ module passkey {
       .expect(s.loaded and s.armedAp == 2 and s.ap.get(1).st == "done")
       .then(assertion(1))
       .expect(s.asserts.size() == 2 and SAFETY)
+
+  // A crash changes no approval: an open one keeps its expiry, and one
+  // armed before the crash stays spent even if it never signed.
+  run crashKeepsExpiryTest =
+    init.then(approve(1, 1)).then(tick).then(crash).then(tick).then(startCeremony(1, 1))
+      .then(arm(1, 1).fail())
+
+  run crashSpendsArmedTest =
+    init.then(approve(1, 1)).then(startCeremony(1, 1)).then(arm(1, 1)).then(crash)
+      .then(startCeremony(1, 1))
+      .then(arm(1, 1).fail())
+
+  // oneAssertion counts two otherwise identical signatures twice.
+  run identicalSignaturesTest =
+    init.then(all {
+      s' = { ...INIT, nAsserts: 2, asserts: Set(
+        { n: 0, a: 1, ch: 1, ctr: 1, at: 0 }, { n: 1, a: 1, ch: 1, ctr: 1, at: 0 }) },
+      act' = mk("assertion", 1, 1, 1),
+    })
+      .expect(not(oneAssertion))
+
+  // crashedAfterAssert needs a crash: a revoke or an expiry with the event
+  // unseen is not one.
+  run noCrashRevokeTest =
+    init.then(approve(1, 1)).then(startCeremony(1, 1)).then(arm(1, 1)).then(assertion(1)).then(revoke)
+      .expect(not(crashedAfterAssert))
+      .then(crash)
+      .expect(crashedAfterAssert)
+
+  run noCrashExpiryTest =
+    init.then(approve(1, 1)).then(startCeremony(1, 1)).then(arm(1, 1)).then(assertion(1)).then(tick).then(tick)
+      .expect(s.armedAp == NONE and not(crashedAfterAssert))
 
   // A revoke unloads the credential and closes open approvals.
   run revokeTest =

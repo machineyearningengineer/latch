@@ -56,6 +56,12 @@ const MUTANTS = [
   ['event-unloads-any', 'a late event for one approval unloads the credential armed for another',
     '      loaded: if (s.armedAp == a) false else s.loaded,',
     '      loaded: false,'],
+  ['crash-renews', 'a crash renews open approvals from the time of the crash',
+    '      cer: CERS.mapBy(_ => { ch: 0, live: false }) },',
+    '      cer: CERS.mapBy(_ => { ch: 0, live: false }),\n      ap: APPROVALS.mapBy(a => if (s.ap.get(a).st == "open") { ...s.ap.get(a), exp: s.now + TTL } else s.ap.get(a)) },'],
+  ['crash-reopens', 'a crash before the assertion reopens the armed approval',
+    '      cer: CERS.mapBy(_ => { ch: 0, live: false }) },',
+    '      cer: CERS.mapBy(_ => { ch: 0, live: false }),\n      ap: APPROVALS.mapBy(a => if (a == s.armedAp and not(s.pending.contains(a))) { ...s.ap.get(a), st: "open" } else s.ap.get(a)) },'],
 ]
 
 // The bounded check's depth; spec/p5/README.md and p5.yml use the same.

@@ -785,9 +785,10 @@ same workflow. It states what I1's mechanism must do, and decides:
 - an approval authorizes one signature over its challenge, whichever live
   ceremony carries it;
 - an approval arms and signs strictly before its expiry, never at it;
-  expiry, a cancelled ceremony, a revoke and a crash each unload the
-  credential at once; an approval armed and then lost to a crash or a
-  cancel is spent, and the person approves again;
+  expiry, a cancelled ceremony carrying the armed challenge, a revoke and
+  a crash each unload the credential at once; an approval armed and then
+  lost to a crash or a cancel is spent, and the person approves again; a
+  crash changes no approval's expiry;
 - a late `credentialAsserted` for one approval does not unload the
   credential armed for the next.
 
