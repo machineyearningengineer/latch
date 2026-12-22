@@ -10,7 +10,7 @@
 //!    canonical path, so it holds no unsafe segment or byte;
 //! 2. `law3_canonical_is_unchanged_*`: a canonical path parses to itself, and
 //!    every path of the proptest's grammar is canonical;
-//! 3. `law3_leading_slash_required`: an input without a leading `/`, which
+//! 3. `law3_leading_slash_required_*`: an input without a leading `/`, which
 //!    the harnesses above leave out, is never accepted;
 //! 4. `law3_suffix_keeps_canonical`: a canonical path other than `/` stays
 //!    canonical with `/c` or `_x` appended;
@@ -112,11 +112,15 @@ fn no_leading_slash<const N: usize>() {
     assert!(CanonicalPath::parse(text(&raw)).is_err());
 }
 
-path_proof! { 8, fn law3_leading_slash_required() {
+path_proof! { 8, fn law3_leading_slash_required_1_to_4() {
     no_leading_slash::<1>();
     no_leading_slash::<2>();
     no_leading_slash::<3>();
     no_leading_slash::<4>();
+    kani::cover!(true, "inputs without a leading slash");
+} }
+
+path_proof! { 8, fn law3_leading_slash_required_5() {
     no_leading_slash::<5>();
     kani::cover!(true, "inputs without a leading slash");
 } }

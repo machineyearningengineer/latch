@@ -4,7 +4,7 @@
 //! Bounds: the attack alone (the proptest replaces `/` with it), and after any
 //! ASCII prefix of 2 or 3 bytes that starts with `/`. That is stronger than
 //! the law, which only needs prefixes that parse; a prefix without a leading
-//! `/` never parses (`law3_leading_slash_required`). Each attack has its own
+//! `/` never parses (`law3_leading_slash_required_*`). Each attack has its own
 //! harness, so every length is a constant. Law 3 covers the general case: no
 //! accepted input of up to 5 bytes yields a `.` or `..` segment.
 
@@ -36,7 +36,6 @@ macro_rules! attack {
 
 attack!(law4_dotdot, 7, "/..");
 attack!(law4_dot, 6, "/.");
-attack!(law4_dotdot_etc, 18, "/../etc/passwd");
 attack!(law4_inner_dot, 10, "/a/./b");
 attack!(law4_inner_dotdot, 11, "/a/../b");
 attack!(law4_encoded_dotdot, 18, "/%2e%2e/secret");
@@ -50,3 +49,17 @@ attack!(law4_query, 10, "/a?x=1");
 attack!(law4_fragment, 11, "/a#frag");
 attack!(law4_encoded_nul, 10, "/a%00b");
 attack!(law4_space, 8, "/a b");
+
+// The longest attack takes a whole runner for its two prefix lengths
+// together, so each has its own harness.
+path_proof! { 18, fn law4_dotdot_etc() {
+    assert!(CanonicalPath::parse("/../etc/passwd").is_err());
+    kani::cover!(true, "the attack alone");
+    let two = rejected_after::<2, 16>("/../etc/passwd");
+    kani::cover!(canonical(&two), "the attack after a valid 2-byte prefix");
+} }
+
+path_proof! { 18, fn law4_dotdot_etc_after_3() {
+    let three = rejected_after::<3, 17>("/../etc/passwd");
+    kani::cover!(canonical(&three), "the attack after a valid 3-byte prefix");
+} }
