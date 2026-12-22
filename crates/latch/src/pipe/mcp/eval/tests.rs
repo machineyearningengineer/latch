@@ -477,3 +477,168 @@ async fn repeated_values_are_bounded_before_host_conversion() {
         assert!(err.to_string().contains("1 MiB"), "{err}");
     }
 }
+
+/// The first call's reply is lost; every call is counted.
+struct LosesFirstReply(AtomicUsize);
+
+impl EvalHost for LosesFirstReply {
+    fn call_tool(
+        &self,
+        _wire_tool: String,
+        _arguments: Value,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
+        Box::pin(async move {
+            let n = self.0.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                serde_json::to_value(McpCallResult::outcome_unknown("connection reset"))
+                    .map_err(|e| e.to_string())
+            } else {
+                Ok(json!({ "content": [] }))
+            }
+        })
+    }
+
+    fn search_tools(
+        &self,
+        _query: String,
+        _route: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
+        Box::pin(async { Ok(json!([])) })
+    }
+}
+
+/// A script cannot swallow an unknown outcome: no later call runs and the caller is told.
+#[tokio::test]
+async fn unknown_outcome_stops_the_script_and_reaches_the_caller() {
+    for script in [
+        r#"pcall(latch.parallel, {{ tool = "demo__a" }, { tool = "demo__b" }}, { concurrency = 1 })
+           return "finished""#,
+        r#"pcall(latch.call, "demo__a", {})
+           pcall(latch.call, "demo__b", {})
+           return "finished""#,
+    ] {
+        let host = Arc::new(LosesFirstReply(AtomicUsize::new(0)));
+        let res = EvalPool::new()
+            .run_script(script, host.clone(), DEFAULT_WALL_CLOCK_TIMEOUT)
+            .await;
+        assert!(
+            matches!(&res, Err(EvalError::OutcomeUnknown(r)) if r == "connection reset"),
+            "{res:?}"
+        );
+        assert_eq!(
+            host.0.load(Ordering::SeqCst),
+            1,
+            "no call runs after an unknown"
+        );
+    }
+}
+
+/// `demo__a` stays in flight (a gate, a slow upstream) until `release` says otherwise; `demo__b`
+/// loses its reply or fails. `done` counts calls that returned.
+struct Siblings {
+    b_unknown: bool,
+    a_returns: bool,
+    done: AtomicUsize,
+}
+
+impl EvalHost for Siblings {
+    fn call_tool(
+        &self,
+        wire_tool: String,
+        _arguments: Value,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
+        Box::pin(async move {
+            if wire_tool == "demo__a" {
+                if !self.a_returns {
+                    std::future::pending::<()>().await;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                self.done.fetch_add(1, Ordering::SeqCst);
+                return Ok(json!({ "content": [] }));
+            }
+            if self.b_unknown {
+                return serde_json::to_value(McpCallResult::outcome_unknown("connection reset"))
+                    .map_err(|e| e.to_string());
+            }
+            Err("denied".to_owned())
+        })
+    }
+
+    fn search_tools(
+        &self,
+        _query: String,
+        _route: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
+        Box::pin(async { Ok(json!([])) })
+    }
+}
+
+pub(super) const BATCH: &str = r#"local ok, err = pcall(latch.parallel, {{ tool = "demo__a" }, { tool = "demo__b" }}, { concurrency = 2 })
+   return tostring(err)"#;
+
+/// A sibling still waiting (here, for ever) never dispatches once another call's outcome is unknown.
+#[tokio::test]
+async fn unknown_outcome_stops_a_waiting_sibling() {
+    let host = Arc::new(Siblings {
+        b_unknown: true,
+        a_returns: false,
+        done: AtomicUsize::new(0),
+    });
+    let res = EvalPool::new()
+        .run_script(BATCH, host.clone(), DEFAULT_WALL_CLOCK_TIMEOUT)
+        .await;
+    assert!(
+        matches!(&res, Err(EvalError::OutcomeUnknown(r)) if r == "connection reset"),
+        "{res:?}"
+    );
+    assert_eq!(host.done.load(Ordering::SeqCst), 0);
+}
+
+/// An ordinary failure lets running siblings finish, and says they ran.
+#[tokio::test]
+async fn a_failed_item_waits_for_running_siblings() {
+    let host = Arc::new(Siblings {
+        b_unknown: false,
+        a_returns: true,
+        done: AtomicUsize::new(0),
+    });
+    let res = EvalPool::new()
+        .run_script(BATCH, host.clone(), DEFAULT_WALL_CLOCK_TIMEOUT)
+        .await
+        .unwrap();
+    let message = res.as_str().unwrap();
+    assert!(
+        message.contains("parallel item 2 failed after 1 other item(s) completed"),
+        "{message}"
+    );
+    assert_eq!(host.done.load(Ordering::SeqCst), 1);
+}
+
+/// A timeout that cuts off a call in flight reports an unknown outcome, not a plain timeout.
+#[tokio::test]
+async fn a_timeout_during_a_call_is_unknown() {
+    let host = Arc::new(Siblings {
+        b_unknown: false,
+        a_returns: false,
+        done: AtomicUsize::new(0),
+    });
+    let res = EvalPool::new()
+        .run_script(
+            r#"return latch.call("demo__a", {})"#,
+            host,
+            Duration::from_millis(200),
+        )
+        .await;
+    assert!(matches!(&res, Err(EvalError::OutcomeUnknown(_))), "{res:?}");
+    let idle = EvalPool::new()
+        .run_script(
+            "while true do end",
+            Arc::new(LosesFirstReply(AtomicUsize::new(0))),
+            Duration::from_millis(200),
+        )
+        .await;
+    assert!(
+        !matches!(&idle, Err(EvalError::OutcomeUnknown(_))),
+        "{idle:?}"
+    );
+}

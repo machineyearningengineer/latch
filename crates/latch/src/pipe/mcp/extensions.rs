@@ -100,6 +100,9 @@ impl McpExtensions {
         route: Option<&str>,
         payload: Value,
     ) -> McpEvent {
+        // The cursor is taken, stored and sent under one lock, so the ring and the stream see
+        // cursors in order and a reader past cursor `n` never misses one below it.
+        let mut ring = self.events.lock().await;
         let cursor = self.next_cursor.fetch_add(1, Ordering::SeqCst);
         let ev = McpEvent {
             cursor,
@@ -108,13 +111,10 @@ impl McpExtensions {
             route: route.map(str::to_owned),
             payload,
         };
-        {
-            let mut ring = self.events.lock().await;
-            if ring.len() >= MAX_EVENT_RING {
-                ring.pop_front();
-            }
-            ring.push_back(ev.clone());
+        if ring.len() >= MAX_EVENT_RING {
+            ring.pop_front();
         }
+        ring.push_back(ev.clone());
         let _ = self.event_tx.send(ev.clone());
         ev
     }
@@ -290,6 +290,27 @@ fn skill_permitted_by_lease(
 mod tests {
     use super::*;
     use crate::config::RouteConfig;
+
+    /// Concurrent publishers leave the ring in cursor order, so a reader resuming after cursor `n`
+    /// never skips one below it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_publishers_keep_cursors_in_order() {
+        let ext = std::sync::Arc::new(McpExtensions::new());
+        let mut publishers = tokio::task::JoinSet::new();
+        for n in 0..64 {
+            let ext = std::sync::Arc::clone(&ext);
+            publishers.spawn(async move { ext.publish_event("t", None, json!(n)).await });
+        }
+        while publishers.join_next().await.is_some() {}
+        let cursors: Vec<u64> = ext
+            .list_events(None, None, 64)
+            .await
+            .iter()
+            .map(|e| e.cursor)
+            .collect();
+        assert_eq!(cursors.len(), 64);
+        assert!(cursors.windows(2).all(|w| w[0] < w[1]), "{cursors:?}");
+    }
 
     #[tokio::test]
     async fn events_publish_and_poll() {

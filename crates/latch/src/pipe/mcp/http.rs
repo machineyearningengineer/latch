@@ -22,6 +22,9 @@ use crate::pipe::mcp::protocol::{
 };
 use crate::store::Store;
 
+mod secrets;
+use secrets::Secrets;
+
 const HTTP_RPC_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_CLIENT_KEY: &str = "default";
 
@@ -99,6 +102,27 @@ impl HttpMcpClient {
         tool_name: &str,
         arguments: Value,
     ) -> Result<McpCallResult, McpError> {
+        self.call_tool_with_meta(
+            db_path, master_key, owner_id, route_key, cfg, tool_name, arguments, None,
+        )
+        .await
+    }
+
+    /// [`Self::call_tool`] with the caller's allowlisted `_meta`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn call_tool_with_meta(
+        &self,
+        db_path: &Path,
+        master_key: &MasterKey,
+        owner_id: [u8; 16],
+        route_key: &str,
+        cfg: &RouteConfig,
+        tool_name: &str,
+        arguments: Value,
+        meta: Option<&super::caller_meta::UpstreamMeta>,
+    ) -> Result<McpCallResult, McpError> {
+        let mut params = json!({ "name": tool_name, "arguments": arguments });
+        super::caller_meta::UpstreamMeta::attach(meta, &mut params);
         let raw = self
             .rpc_with_session(
                 db_path,
@@ -107,12 +131,13 @@ impl HttpMcpClient {
                 route_key,
                 cfg,
                 "tools/call",
-                Some(json!({ "name": tool_name, "arguments": arguments })),
+                Some(params),
             )
             .await?;
 
-        serde_json::from_value(raw)
-            .map_err(|e| McpError::Protocol(format!("invalid tools/call result: {e}")))
+        // The server answered, so it may have acted: an unusable answer is still not resent. The
+        // reason is fixed: the parse error could quote whatever the upstream echoed back.
+        McpCallResult::from_reply(raw)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -145,9 +170,11 @@ impl HttpMcpClient {
             )
             .await?;
         validate_outbound_url(&url, allow_loopback).await?;
+        let acts = method == "tools/call";
 
         // Attempt once, retrying with forced single-flight OAuth refresh if server returns HTTP 401
-        // on an early-revoked/rotated access token.
+        // on an early-revoked/rotated access token. A `tools/call` is never resent: the refresh
+        // only readies the next call.
         for attempt in 0..2 {
             match self
                 .rpc_with_session_inner(
@@ -160,7 +187,40 @@ impl HttpMcpClient {
                 )
                 .await
             {
-                Ok(val) => return Ok(val),
+                // An upstream may echo its request URL or credential back in any text.
+                Ok(mut val) => {
+                    // Judged as sent: scrubbing may change a value's type (a numeric credential
+                    // becomes text), which must never make an unusable result usable.
+                    if acts && !McpCallResult::is_usable(&val) {
+                        return Err(McpError::OutcomeUnknown(
+                            "unusable tools/call result".to_owned(),
+                        ));
+                    }
+                    Secrets::of(&url, auth_header.as_ref()).scrub_value(method, &mut val)?;
+                    return Ok(val);
+                }
+                Err(McpError::Unauthorized) if acts => {
+                    if cfg.kind == "oauth2" {
+                        let refreshed = self
+                            .resolve_auth_header(
+                                db_path,
+                                master_key,
+                                owner_id,
+                                route_key,
+                                cfg,
+                                allow_loopback,
+                                true,
+                            )
+                            .await;
+                        // The call's answer stands: a failed refresh only means the next call
+                        // asks again.
+                        if refreshed.is_err() {
+                            tracing::debug!(route = route_key, "OAuth refresh after a 401 failed");
+                        }
+                    }
+                    // Not resent: the refresh readies the next call, and the agent learns to log in.
+                    return Err(McpError::Unauthorized);
+                }
                 Err(McpError::Unauthorized) if attempt == 0 && cfg.kind == "oauth2" => {
                     auth_header = self
                         .resolve_auth_header(
@@ -174,7 +234,7 @@ impl HttpMcpClient {
                         )
                         .await?;
                 }
-                Err(err) => return Err(err),
+                Err(err) => return Err(Secrets::of(&url, auth_header.as_ref()).scrub_error(err)),
             }
         }
         Err(McpError::Unauthorized)
@@ -218,22 +278,36 @@ impl HttpMcpClient {
                 if let Some(new_sid) = maybe_new_sid
                     && session_id.as_deref() != Some(new_sid.as_str())
                 {
-                    let store = Store::open(db_path)?;
-                    store.upsert_upstream_session(
-                        route_key,
-                        DEFAULT_CLIENT_KEY,
-                        &new_sid,
-                        &protocol_ver,
-                        now_unix_ms(),
-                    )?;
+                    // The answer stands even if the new session cannot be pinned.
+                    let pinned = Store::open(db_path).and_then(|store| {
+                        store.upsert_upstream_session(
+                            route_key,
+                            DEFAULT_CLIENT_KEY,
+                            &new_sid,
+                            &protocol_ver,
+                            now_unix_ms(),
+                        )
+                    });
+                    if let Err(error) = pinned {
+                        tracing::warn!(%error, route_key, "could not pin the upstream MCP session");
+                    }
                 }
                 Ok(result)
             }
             Err(McpError::SessionExpired) => {
                 // Auto-reinit on expired Mcp-Session-Id (HTTP 404 or session error) and retry once.
-                let store = Store::open(db_path)?;
-                let _ = store.delete_upstream_session(route_key, DEFAULT_CLIENT_KEY);
-                drop(store);
+                // Best effort: a store error must not replace an unknown outcome below.
+                if let Ok(store) = Store::open(db_path) {
+                    let _ = store.delete_upstream_session(route_key, DEFAULT_CLIENT_KEY);
+                }
+                // A `tools/call` is never resent, even after a refusal: a reply that names no
+                // request may still follow a call that acted. The next call starts a fresh session.
+                if method == "tools/call" {
+                    return Err(McpError::OutcomeUnknown(
+                        "the upstream MCP session ended during the call; it was not resent"
+                            .to_owned(),
+                    ));
+                }
 
                 let (fresh_sid, fresh_ver) = self
                     .initialize_session(db_path, route_key, url, auth_header)
@@ -375,7 +449,21 @@ impl HttpMcpClient {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let req = JsonRpcRequest::new(id, method, params);
         let headers = build_mcp_headers(auth_header, session_id, protocol_ver)?;
+        // A `tools/call` may act before its reply is lost. Past the connect, report that as
+        // `OutcomeUnknown` so nothing sends it again. Errors never name the URL: it may hold
+        // credentials.
+        let acts = method == "tools/call";
+        let lost = |what: String| {
+            if acts {
+                McpError::OutcomeUnknown(what)
+            } else {
+                McpError::Transport(what)
+            }
+        };
 
+        if acts {
+            super::mark_dispatch()?;
+        }
         let resp = self
             .client
             .post(url.clone())
@@ -383,7 +471,15 @@ impl HttpMcpClient {
             .json(&req)
             .send()
             .await
-            .map_err(|e| McpError::Transport(format!("HTTP POST {url} failed: {e}")))?;
+            .map_err(|e| {
+                let connect = e.is_connect();
+                let what = format!("HTTP POST failed: {}", e.without_url());
+                if connect {
+                    McpError::Transport(what)
+                } else {
+                    lost(what)
+                }
+            })?;
 
         let status = resp.status();
         let resp_sid = resp
@@ -398,47 +494,47 @@ impl HttpMcpClient {
             .unwrap_or("application/json")
             .to_owned();
 
-        if status == StatusCode::UNAUTHORIZED {
-            return Err(McpError::Unauthorized);
-        }
-        if status == StatusCode::NOT_FOUND && session_id.is_some() {
-            return Err(McpError::SessionExpired);
+        if !acts {
+            if status == StatusCode::UNAUTHORIZED {
+                return Err(McpError::Unauthorized);
+            }
+            if status == StatusCode::NOT_FOUND && session_id.is_some() {
+                return Err(McpError::SessionExpired);
+            }
         }
 
         let body = resp
             .text()
             .await
-            .map_err(|e| McpError::Transport(format!("response read failed: {e}")))?;
+            .map_err(|e| lost(format!("response read failed: {}", e.without_url())))?;
+
+        if acts {
+            let result = answer_to_call(status, session_id.is_some(), &content_type, &body, id)?;
+            return Ok((result, resp_sid));
+        }
 
         if !status.is_success() {
             let lower = body.to_ascii_lowercase();
             if session_id.is_some()
                 && (lower.contains("session") || status == StatusCode::BAD_REQUEST)
-                && (lower.contains("invalid")
-                    || lower.contains("expired")
-                    || lower.contains("not found"))
+                && names_dead_session(&lower)
             {
                 return Err(McpError::SessionExpired);
             }
-            return Err(McpError::Upstream(format!(
-                "HTTP {status} from {url}: {}",
-                truncate_msg(&body, 240)
-            )));
+            return Err(McpError::Upstream(format!("HTTP {status}: {body}")));
         }
 
         let msg = extract_jsonrpc_response(&content_type, &body, id).map_err(McpError::Protocol)?;
-        if let Some(err) = msg.get("error") {
-            let emsg = err
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("upstream JSON-RPC error");
+        let error = match super::reply_error(&msg) {
+            super::ReplyError::None => None,
+            super::ReplyError::Error(emsg) => Some(emsg),
+            super::ReplyError::Malformed => {
+                return Err(McpError::Protocol("malformed JSON-RPC error".to_owned()));
+            }
+        };
+        if let Some(emsg) = error {
             let lower = emsg.to_ascii_lowercase();
-            if session_id.is_some()
-                && lower.contains("session")
-                && (lower.contains("expired")
-                    || lower.contains("invalid")
-                    || lower.contains("not found"))
-            {
+            if session_id.is_some() && lower.contains("session") && names_dead_session(&lower) {
                 return Err(McpError::SessionExpired);
             }
             return Err(McpError::Upstream(emsg.to_owned()));
@@ -446,6 +542,71 @@ impl HttpMcpClient {
 
         Ok((msg.get("result").cloned().unwrap_or(Value::Null), resp_sid))
     }
+}
+
+/// Reads the response to a `tools/call`. `Unauthorized` and `SessionExpired` mark a refusal that
+/// answered no request; the caller reports them without resending, then readies the next call.
+fn answer_to_call(
+    status: StatusCode,
+    has_session: bool,
+    content_type: &str,
+    body: &str,
+    id: u64,
+) -> Result<Value, McpError> {
+    let answer = extract_jsonrpc_response(content_type, body, id)
+        .ok()
+        .filter(|msg| msg.get("id").and_then(Value::as_u64) == Some(id));
+    if let Some(msg) = answer {
+        // `"error": null` is no error: the call then stands on its result. An error that is no
+        // JSON-RPC error answers nothing: the call may have run.
+        match super::reply_error(&msg) {
+            super::ReplyError::Error(emsg) => return Err(McpError::Upstream(emsg.to_owned())),
+            super::ReplyError::Malformed => {
+                return Err(McpError::OutcomeUnknown(format!(
+                    "HTTP {status} with a malformed error"
+                )));
+            }
+            super::ReplyError::None => {}
+        }
+        return match msg.get("result").filter(|r| r.is_object()) {
+            Some(result) if status.is_success() => Ok(result.clone()),
+            _ => Err(McpError::OutcomeUnknown(format!(
+                "HTTP {status} with no usable result"
+            ))),
+        };
+    }
+    if status.is_success() {
+        return Err(McpError::OutcomeUnknown(
+            "the reply did not answer this call".to_owned(),
+        ));
+    }
+    let lower = body.to_ascii_lowercase();
+    if status == StatusCode::UNAUTHORIZED {
+        return Err(McpError::Unauthorized);
+    }
+    let dead_session = status == StatusCode::NOT_FOUND
+        || (status == StatusCode::BAD_REQUEST
+            && lower.contains("session")
+            && names_dead_session(&lower));
+    if dead_session {
+        // With no session to blame, the refusal may come from anything past the upstream's
+        // door: the call may have run.
+        return Err(if has_session {
+            McpError::SessionExpired
+        } else {
+            McpError::OutcomeUnknown(format!("HTTP {status} without this call's answer"))
+        });
+    }
+    // Only a client error refuses the request. A server error, or a redirect (an upstream may
+    // act on a POST, then answer `303 See Other`), leaves the call possibly run.
+    if !status.is_client_error() {
+        return Err(McpError::OutcomeUnknown(format!("HTTP {status}")));
+    }
+    Err(McpError::Upstream(format!("HTTP {status}: {body}")))
+}
+
+fn names_dead_session(lower: &str) -> bool {
+    lower.contains("invalid") || lower.contains("expired") || lower.contains("not found")
 }
 
 fn build_mcp_headers(
@@ -482,5 +643,55 @@ fn truncate_msg(s: &str, max: usize) -> &str {
             end -= 1;
         }
         &s[..end]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const JSON: &str = "application/json";
+
+    fn error_for(id: Value) -> String {
+        json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": "Session expired"}})
+            .to_string()
+    }
+
+    /// An error that answers this call is final; a refusal that names no request is told apart,
+    /// so the caller can ready the next call (it never resends this one).
+    #[test]
+    fn a_call_reply_is_told_from_a_refusal() {
+        let answered = error_for(json!(7));
+        let refused = error_for(Value::Null);
+        for status in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::NOT_FOUND,
+        ] {
+            let res = answer_to_call(status, true, JSON, &answered, 7);
+            assert!(
+                matches!(res, Err(McpError::Upstream(_))),
+                "{status}: {res:?}"
+            );
+        }
+        assert!(matches!(
+            answer_to_call(StatusCode::UNAUTHORIZED, true, JSON, &refused, 7),
+            Err(McpError::Unauthorized)
+        ));
+        assert!(matches!(
+            answer_to_call(StatusCode::UNAUTHORIZED, false, JSON, "", 7),
+            Err(McpError::Unauthorized)
+        ));
+        for status in [StatusCode::BAD_REQUEST, StatusCode::NOT_FOUND] {
+            let res = answer_to_call(status, true, JSON, &refused, 7);
+            assert!(
+                matches!(res, Err(McpError::SessionExpired)),
+                "{status}: {res:?}"
+            );
+        }
+        let res = answer_to_call(StatusCode::INTERNAL_SERVER_ERROR, true, JSON, "", 7);
+        assert!(matches!(res, Err(McpError::OutcomeUnknown(_))), "{res:?}");
+        let ok = json!({"jsonrpc": "2.0", "id": 7, "result": {"content": []}}).to_string();
+        assert!(answer_to_call(StatusCode::OK, true, JSON, &ok, 7).is_ok());
     }
 }

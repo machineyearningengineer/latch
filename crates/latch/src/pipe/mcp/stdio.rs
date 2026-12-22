@@ -128,32 +128,51 @@ impl StdioProcess {
     }
 
     async fn rpc(&mut self, method: &str, params: Option<Value>) -> Result<Value, McpError> {
+        // Nothing here acts: any lost exchange, a cut write included, may be tried again.
+        let replied = match self.write_request(method, params).await {
+            Ok(id) => self.read_response(id, method).await,
+            Err(err) => Err(err),
+        };
+        match replied {
+            Err(McpError::OutcomeUnknown(detail)) => Err(McpError::Process(detail)),
+            other => other,
+        }
+    }
+
+    /// Sends a request that may act upstream. Only a failed write is `Process`: the server
+    /// never saw a whole line. Once it is written, a lost reply is `OutcomeUnknown`.
+    async fn call_once(&mut self, method: &str, params: Option<Value>) -> Result<Value, McpError> {
+        let id = self.write_request(method, params).await?;
+        self.read_response(id, method).await
+    }
+
+    async fn write_request(
+        &mut self,
+        method: &str,
+        params: Option<Value>,
+    ) -> Result<u64, McpError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let req = JsonRpcRequest::new(id, method, params);
         let mut line =
             serde_json::to_string(&req).map_err(|e| McpError::Protocol(e.to_string()))?;
         line.push('\n');
 
-        self.stdin
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|e| McpError::Process(format!("stdin write failed: {e}")))?;
-        self.stdin
-            .flush()
-            .await
-            .map_err(|e| McpError::Process(format!("stdin flush failed: {e}")))?;
+        write_line(&mut self.stdin, line.as_bytes()).await?;
+        Ok(id)
+    }
 
+    /// Reads until the reply to `id`. A lost reply is `OutcomeUnknown`.
+    async fn read_response(&mut self, id: u64, method: &str) -> Result<Value, McpError> {
         let read_fut = async {
             let mut buf = String::new();
             loop {
                 buf.clear();
-                let n = self
-                    .stdout
-                    .read_line(&mut buf)
-                    .await
-                    .map_err(|e| McpError::Process(format!("stdout read failed: {e}")))?;
+                let n =
+                    self.stdout.read_line(&mut buf).await.map_err(|e| {
+                        McpError::OutcomeUnknown(format!("stdout read failed: {e}"))
+                    })?;
                 if n == 0 {
-                    return Err(McpError::Process(
+                    return Err(McpError::OutcomeUnknown(
                         "stdio MCP server closed stdout unexpectedly".to_owned(),
                     ));
                 }
@@ -182,21 +201,23 @@ impl StdioProcess {
                 }
 
                 if msg.get("id").and_then(Value::as_u64) == Some(id) {
-                    if let Some(err) = msg.get("error") {
-                        let emsg = err
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("upstream JSON-RPC error");
-                        return Err(McpError::Upstream(emsg.to_owned()));
-                    }
-                    return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
+                    return match super::reply_error(&msg) {
+                        super::ReplyError::Error(emsg) => Err(McpError::Upstream(emsg.to_owned())),
+                        // An error that is no JSON-RPC error answers nothing; the call may have run.
+                        super::ReplyError::Malformed => Err(McpError::OutcomeUnknown(
+                            "the reply carried a malformed error".to_owned(),
+                        )),
+                        super::ReplyError::None => {
+                            Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+                        }
+                    };
                 }
             }
         };
 
         tokio::time::timeout(STDIO_RPC_TIMEOUT, read_fut)
             .await
-            .map_err(|_| McpError::Process(format!("stdio MCP call '{method}' timed out")))?
+            .map_err(|_| McpError::OutcomeUnknown(format!("stdio MCP call '{method}' timed out")))?
     }
 }
 
@@ -334,18 +355,31 @@ impl StdioMcpPool {
         tool_name: &str,
         arguments: Value,
     ) -> Result<McpCallResult, McpError> {
+        self.call_tool_with_meta(route_key, cfg, tool_name, arguments, None)
+            .await
+    }
+
+    /// [`Self::call_tool`] with the caller's allowlisted `_meta`.
+    pub(crate) async fn call_tool_with_meta(
+        &self,
+        route_key: &str,
+        cfg: &RouteConfig,
+        tool_name: &str,
+        arguments: Value,
+        meta: Option<&super::caller_meta::UpstreamMeta>,
+    ) -> Result<McpCallResult, McpError> {
         let ring = self.ring_for(route_key).await;
-        let params = json!({
+        let mut params = json!({
             "name": tool_name,
             "arguments": arguments,
         });
+        super::caller_meta::UpstreamMeta::attach(meta, &mut params);
 
         let raw = if cfg.is_keep_alive() {
             let slot = self.slot_for(route_key, cfg).await;
             let mut guard = slot.lock().await;
-            let mut last_err = None;
-            let mut ok_val = None;
-            for attempt in 0..2 {
+            let mut respawned = false;
+            loop {
                 let need_spawn = match guard.as_mut() {
                     Some(p) => !p.is_alive(),
                     None => true,
@@ -358,42 +392,43 @@ impl StdioMcpPool {
                 let Some(proc) = guard.as_mut() else {
                     return Err(McpError::Process("stdio process slot empty".to_owned()));
                 };
-                let result = proc.rpc("tools/call", Some(params.clone())).await;
+                // Marked under the process lock: a call queued behind a sibling's write checks
+                // again here whether its script may still send it.
+                super::mark_dispatch()?;
+                let result = proc.call_once("tools/call", Some(params.clone())).await;
                 proc.last_used = std::time::Instant::now();
                 match result {
-                    Ok(v) => {
-                        ok_val = Some(v);
-                        break;
-                    }
-                    Err(McpError::Process(_)) if attempt == 0 => {
+                    Ok(v) => break v,
+                    // The child closed stdin before the request was written: send it to a new one.
+                    Err(McpError::Process(_)) if !respawned => {
+                        respawned = true;
                         if let Some(mut dead) = guard.take() {
                             let _ = dead.child.kill().await;
                         }
                     }
-                    Err(err) => {
-                        last_err = Some(err);
-                        break;
+                    // The child may have acted. Never resend; drop it so a late reply is not read.
+                    Err(err @ McpError::OutcomeUnknown(_)) => {
+                        if let Some(mut stale) = guard.take() {
+                            let _ = stale.child.kill().await;
+                        }
+                        return Err(err);
                     }
-                }
-            }
-            match (ok_val, last_err) {
-                (Some(v), _) => v,
-                (None, Some(err)) => return Err(err),
-                (None, None) => {
-                    return Err(McpError::Process(format!(
-                        "stdio route '{route_key}' failed after reconnect"
-                    )));
+                    Err(err) => return Err(err),
                 }
             }
         } else {
             let mut proc = StdioProcess::spawn_and_init(route_key, cfg, ring).await?;
-            let res = proc.rpc("tools/call", Some(params)).await;
+            if let Err(err) = super::mark_dispatch() {
+                let _ = proc.child.kill().await;
+                return Err(err);
+            }
+            let res = proc.call_once("tools/call", Some(params)).await;
             let _ = proc.child.kill().await;
             res?
         };
 
-        serde_json::from_value(raw)
-            .map_err(|e| McpError::Protocol(format!("invalid tools/call result: {e}")))
+        // The server answered, so it may have acted: an unusable answer is still not resent.
+        McpCallResult::from_reply(raw)
     }
 
     /// Returns recent stderr lines captured from `route_key`.
@@ -485,6 +520,34 @@ struct ToolCache {
 
 /// Identifies what an `on-demand` server would launch: version, command, args, cwd, and the
 /// resolved program's size + mtime (so upgrading the server binary invalidates the cache).
+/// Writes a request line. Only a write that took no byte is `Process`: the server saw nothing.
+/// Once any byte is in, a server decoding as it reads may have the whole request before the
+/// newline, act on it and close stdin, so a later failure is `OutcomeUnknown`.
+async fn write_line<W: tokio::io::AsyncWrite + Unpin>(
+    w: &mut W,
+    line: &[u8],
+) -> Result<(), McpError> {
+    let mut written = 0;
+    let failed = |written: usize, what: String| {
+        if written == 0 {
+            McpError::Process(what)
+        } else {
+            McpError::OutcomeUnknown(what)
+        }
+    };
+    while written < line.len() {
+        match w.write(&line[written..]).await {
+            Ok(0) => return Err(failed(written, "stdin closed".to_owned())),
+            Ok(n) => written += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(failed(written, format!("stdin write failed: {e}"))),
+        }
+    }
+    w.flush()
+        .await
+        .map_err(|e| McpError::OutcomeUnknown(format!("stdin flush failed: {e}")))
+}
+
 fn launch_fingerprint(cfg: &RouteConfig) -> String {
     let program = cfg.command.as_deref().unwrap_or_default();
     let resolved = if program.contains('/') {
@@ -563,4 +626,62 @@ async fn fetch_all_tools(proc: &mut StdioProcess) -> Result<Vec<McpToolDef>, Mcp
     }
 
     Ok(all)
+}
+
+#[cfg(test)]
+mod write_tests {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use super::*;
+
+    /// Accepts up to `room` bytes, then fails like a pipe whose reader closed.
+    struct Closing {
+        room: usize,
+        took: usize,
+    }
+
+    impl tokio::io::AsyncWrite for Closing {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let n = buf.len().min(self.room - self.took);
+            if n == 0 {
+                return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+            }
+            self.took += n;
+            Poll::Ready(Ok(n))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// The server took the whole request but not its newline: it may have acted, so the call is
+    /// never sent to a new process. Only a write that took nothing may be.
+    #[tokio::test]
+    async fn a_request_cut_before_its_newline_is_unknown() {
+        let line = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"}\n";
+        let mut cut = Closing {
+            room: line.len() - 1,
+            took: 0,
+        };
+        let res = write_line(&mut cut, line).await;
+        assert!(matches!(res, Err(McpError::OutcomeUnknown(_))), "{res:?}");
+
+        let mut closed = Closing { room: 0, took: 0 };
+        let res = write_line(&mut closed, line).await;
+        assert!(matches!(res, Err(McpError::Process(_))), "{res:?}");
+
+        let mut open = Closing {
+            room: line.len(),
+            took: 0,
+        };
+        assert!(write_line(&mut open, line).await.is_ok());
+    }
 }

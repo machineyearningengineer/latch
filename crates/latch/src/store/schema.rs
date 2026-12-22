@@ -210,7 +210,8 @@ CREATE TABLE IF NOT EXISTS mcp_tasks (
   outcome             TEXT,
   created_at_ms       INTEGER NOT NULL,
   updated_at_ms       INTEGER NOT NULL,
-  agent_pid           INTEGER
+  agent_pid           INTEGER,
+  selection           TEXT
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_mcp_tasks_status ON mcp_tasks(status);
 CREATE INDEX IF NOT EXISTS idx_mcp_tasks_created ON mcp_tasks(created_at_ms);
@@ -233,6 +234,22 @@ pub(super) fn initialize_file(
     migrate(conn, path, daemon_start)?;
     if daemon_start {
         conn.execute_batch(TASKS_DDL)?;
+        add_task_selection(conn)?;
+    }
+    Ok(())
+}
+
+/// Adds `selection` to a task table an older binary created. It holds the tool selection a task
+/// was started under, rechecked when it resumes, so `outcome` stays empty until the task is
+/// claimed or settled. Older binaries ignore it.
+fn add_task_selection(conn: &Connection) -> Result<(), StoreError> {
+    let present: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM pragma_table_info('mcp_tasks') WHERE name = 'selection'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !present {
+        conn.execute_batch("ALTER TABLE mcp_tasks ADD COLUMN selection TEXT")?;
     }
     Ok(())
 }
@@ -465,5 +482,31 @@ mod tests {
         drop(restored);
         std::fs::remove_dir_all(dir)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod task_selection_tests {
+    use super::*;
+
+    /// A task table an older binary made gains `selection`, once, keeping its rows.
+    #[test]
+    fn an_older_task_table_gains_the_selection_column() {
+        let conn = Connection::open_in_memory().unwrap();
+        let older = TASKS_DDL.replace(",\n  selection           TEXT", "");
+        assert_ne!(older, TASKS_DDL);
+        conn.execute_batch(&older).unwrap();
+        conn.execute(
+            "INSERT INTO mcp_tasks (id, route, tool, arguments, lease_expires_at_ms, status, created_at_ms, updated_at_ms) \
+             VALUES (x'01', 'r', 't', '{}', 0, 'working', 0, 0)",
+            [],
+        )
+        .unwrap();
+        add_task_selection(&conn).unwrap();
+        add_task_selection(&conn).unwrap();
+        let selection: Option<String> = conn
+            .query_row("SELECT selection FROM mcp_tasks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(selection, None);
     }
 }

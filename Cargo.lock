@@ -1486,6 +1486,7 @@ dependencies = [
  "hyper-util",
  "latch-disclaim",
  "latch-kernel",
+ "latch-seam",
  "mlua",
  "passkey-auth",
  "rcgen",

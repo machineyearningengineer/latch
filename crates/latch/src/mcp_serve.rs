@@ -6,21 +6,29 @@ use std::time::Duration;
 
 use latch_kernel::{RouteKey, RouteScope, ToolId, brand};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 
 use crate::config::{StatePaths, UserConfig};
 use crate::custody::crypto::load_or_create_master_key;
-use crate::daemon::ipc::{DataRequest, DataResponse, is_daemon_alive, send_data};
-use crate::pipe::mcp::McpRouter;
+use crate::daemon::ipc::{
+    DataRequest, DataResponse, OUTCOME_UNKNOWN_CODE, is_daemon_alive, send_data,
+};
 use crate::pipe::mcp::extensions::{McpExtensions, load_lease_filtered_skills};
-use crate::pipe::mcp::protocol::{DEFAULT_INIT_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS};
+use crate::pipe::mcp::protocol::{
+    DEFAULT_INIT_PROTOCOL_VERSION, McpCallResult, SUPPORTED_PROTOCOL_VERSIONS,
+};
+use crate::pipe::mcp::{McpError, McpRouter};
 use crate::store::Store;
 use crate::trust::{RepoManifest, compose_narrowing_scopes, verify_repo_if_present};
 
+mod admission;
 pub(crate) mod catalog;
 mod modern;
 mod skills;
 use catalog::{Catalog, Dispatch};
+
+use admission::{Admission, Refusal, Ticket};
 
 /// Serves an aggregated MCP JSON-RPC 2.0 server over stdio.
 ///
@@ -93,14 +101,46 @@ pub(crate) async fn serve(
         None => RouteScope::All,
     };
 
-    let mut stdin = BufReader::new(tokio::io::stdin()).lines();
-    let mut stdout = tokio::io::stdout();
-    let task_sock = local_router.is_none().then_some(paths.data_sock.as_path());
-    let mut legacy_session = false;
+    let serve = Arc::new(Serve {
+        paths,
+        read_only,
+        published: std::sync::Mutex::default(),
+        refresh: tokio::sync::Mutex::default(),
+        local_router,
+        local_ext,
+        compact,
+        allowed_set,
+        effective_servers,
+        repo_blocked,
+        repo_blocked_vec,
+        lease_scope,
+    });
+    // Replies leave in the order they finish. Each carries its ticket, so its id stays taken
+    // until the reply is written: a repeated request under it is refused, and a cancel still
+    // finds it. A reply whose request was cancelled while it waited is dropped.
+    let (out_tx, out_rx) = mpsc::channel::<(Value, Option<Ticket>)>(MAX_IN_FLIGHT);
+    let mut writer = admission::spawn_writer(out_rx);
 
-    let empty = Catalog::default();
-    let mut catalog = None;
-    while let Ok(Some(line)) = stdin.next_line().await {
+    let admission = Admission::new(MAX_IN_FLIGHT);
+    let mut handlers = JoinSet::new();
+    let mut stdin = admission::stdin_lines();
+    let mut legacy_session = false;
+    let mut writer_done = false;
+
+    loop {
+        // Nobody can read a reply once stdout fails: take on no more work. Checked first, so a
+        // line already waiting never wins over a failed writer.
+        let line = tokio::select! {
+            biased;
+            _ = &mut writer => {
+                writer_done = true;
+                break;
+            }
+            line = stdin.recv() => line,
+        };
+        let Some(line) = line else {
+            break;
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -108,19 +148,136 @@ pub(crate) async fn serve(
         let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
-
-        let Some(id) = msg.get("id").cloned() else {
-            continue;
-        };
         let method = msg
             .get("method")
             .and_then(Value::as_str)
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .to_owned();
         let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
 
-        let ext_ref = local_router.as_ref().map_or(&local_ext, |r| r.extensions());
+        // A notification gets no reply. Only `notifications/cancelled` changes anything.
+        let Some(id) = msg.get("id").cloned() else {
+            if method == "notifications/cancelled" {
+                admission.cancel(&params["requestId"]);
+            }
+            continue;
+        };
+        // Every reply echoes the id. A long one could push a call's reply, an unknown outcome
+        // included, past the reply bound, so nothing runs under it.
+        if serde_json::to_string(&id).map_or(true, |text| text.len() > MAX_ID_BYTES) {
+            let refusal = rpc_error(&Value::Null, -32600, "Request id too long.");
+            if out_tx.send((refusal, None)).await.is_err() {
+                break;
+            }
+            continue;
+        }
+        let ticket = match admission.admit_after_write(&id).await {
+            Ok(ticket) => ticket,
+            Err(refusal) => {
+                let (code, message) = match refusal {
+                    Refusal::Full => (-32000, "too many requests in flight; retry later"),
+                    _ => (-32600, "request id already in flight"),
+                };
+                if out_tx
+                    .send((rpc_error(&id, code, message), None))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
+            }
+        };
+        // Negotiation depends on the order of admitted messages, so it stays in this loop.
+        // The writer may have failed while this line was read.
+        if writer.is_finished() {
+            writer_done = true;
+            break;
+        }
+        let negotiated = modern::negotiate(&id, &method, &params, legacy_session);
+        legacy_session |= method == "initialize";
+        let shown = serve.published();
 
-        let (era, mut early) = match modern::negotiate(&id, method, &params, legacy_session) {
+        let serve = Arc::clone(&serve);
+        let out = out_tx.clone();
+        handlers.spawn(async move {
+            let reply = serve.answer(&id, &method, &params, negotiated, shown).await;
+            if !ticket.cancelled() {
+                let _ = out.send((reply, Some(ticket))).await;
+            }
+        });
+        while handlers.try_join_next().is_some() {}
+    }
+
+    // The client closed stdin, or stdout failed. Finish what was already asked, then stop.
+    while handlers.join_next().await.is_some() {}
+    drop(out_tx);
+    if !writer_done {
+        let _ = writer.await;
+    }
+    if let Some(router) = &serve.local_router {
+        router.shutdown().await;
+    }
+    Ok(())
+}
+
+/// Most requests one client may have in flight; past it, a request is refused at once so the
+/// loop keeps reading cancellations.
+const MAX_IN_FLIGHT: usize = 64;
+
+/// One client's view: its routes, its blocked tools, and where calls run.
+struct Serve {
+    paths: StatePaths,
+    read_only: bool,
+    /// The tools this client was last shown. A request takes it when admitted, so a call is
+    /// checked against the catalog as it stood when the call arrived.
+    published: std::sync::Mutex<Option<Arc<Catalog>>>,
+    /// Serializes fetching the catalog; reading `published` never waits on it.
+    refresh: tokio::sync::Mutex<()>,
+    local_router: Option<Arc<McpRouter>>,
+    local_ext: McpExtensions,
+    compact: bool,
+    allowed_set: Option<BTreeSet<String>>,
+    effective_servers: Option<Vec<String>>,
+    repo_blocked: BTreeSet<String>,
+    repo_blocked_vec: Vec<String>,
+    lease_scope: RouteScope,
+}
+
+impl Serve {
+    fn published(&self) -> Option<Arc<Catalog>> {
+        self.published
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// `admitted` is the catalog published when the request was admitted.
+    async fn answer(
+        &self,
+        id: &Value,
+        method: &str,
+        params: &Value,
+        negotiated: Result<Option<modern::Modern>, Value>,
+        admitted: Option<Arc<Catalog>>,
+    ) -> Value {
+        let paths = &self.paths;
+        let local_router = &self.local_router;
+        let compact = self.compact;
+        let read_only = self.read_only;
+        let allowed_set = &self.allowed_set;
+        let effective_servers = &self.effective_servers;
+        let repo_blocked = &self.repo_blocked;
+        let repo_blocked_vec = &self.repo_blocked_vec;
+        let lease_scope = &self.lease_scope;
+        let task_sock = local_router.is_none().then_some(paths.data_sock.as_path());
+        let ext_ref = local_router
+            .as_ref()
+            .map_or(&self.local_ext, |r| r.extensions());
+        let id = id.clone();
+        let params = params.clone();
+
+        let (era, mut early) = match negotiated {
             Ok(Some(era)) => {
                 let early = modern::handle(&id, method, &params, task_sock).await;
                 (Some(era), early)
@@ -128,12 +285,14 @@ pub(crate) async fn serve(
             Ok(None) => (None, None),
             Err(reply) => (None, Some(reply)),
         };
-        legacy_session |= method == "initialize";
         let tasks = era.as_ref().is_some_and(|era| era.tasks);
 
+        // One catalog per connection: fetched once, renewed by `tools/list`. A call uses the
+        // catalog as it stood when the call was admitted, whatever a later `tools/list` renews.
+        let mut view = admitted;
         if compact
             && method == "tools/call"
-            && catalog.is_none()
+            && view.is_none()
             && early.is_none()
             && !catalog::valid_wrapper(&params, read_only)
         {
@@ -144,25 +303,35 @@ pub(crate) async fn serve(
                 method,
                 "initialize" | "server/discover" | "tools/list" | "tools/call"
             )
-            && (catalog.is_none() || method == "tools/list")
+            && (view.is_none() || method == "tools/list")
         {
-            match fetch_all_visible_tools(
-                &paths,
-                local_router.as_ref(),
-                allowed_set.as_ref(),
-                &repo_blocked,
-            )
-            .await
-            {
-                Ok(tools) => catalog = Some(Catalog::new(tools, compact, read_only)),
-                Err(e) => {
-                    catalog = None;
-                    early = Some(rpc_error(&id, -32000, &e));
-                }
+            let _refreshing = self.refresh.lock().await;
+            // Another request may have fetched it while this one waited.
+            view = self.published();
+            if view.is_none() || method == "tools/list" {
+                let fetched = fetch_all_visible_tools(
+                    paths,
+                    local_router.as_ref(),
+                    allowed_set.as_ref(),
+                    repo_blocked,
+                )
+                .await
+                .map(|tools| Arc::new(Catalog::new(tools, compact, read_only)));
+                view = match fetched {
+                    Ok(catalog) => Some(catalog),
+                    Err(e) => {
+                        early = Some(rpc_error(&id, -32000, &e));
+                        None
+                    }
+                };
+                *self
+                    .published
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = view.clone();
             }
         }
-
-        let view = catalog.as_ref().unwrap_or(&empty);
+        let empty = Catalog::default();
+        let view: &Catalog = view.as_deref().unwrap_or(&empty);
         let reply = if let Some(reply) = early {
             reply
         } else {
@@ -190,15 +359,15 @@ pub(crate) async fn serve(
                 "tools/list" => json!({"jsonrpc":"2.0","id":id,"result":{"tools":view.listed}}),
                 "tools/call" => {
                     handle_tools_call(
-                        &paths,
+                        paths,
                         local_router.as_ref(),
                         compact,
                         read_only,
                         view,
                         allowed_set.as_ref(),
                         effective_servers.as_deref(),
-                        &repo_blocked,
-                        &repo_blocked_vec,
+                        repo_blocked,
+                        repo_blocked_vec,
                         &id,
                         &params,
                         tasks,
@@ -241,13 +410,13 @@ pub(crate) async fn serve(
                 }
                 "skills/list" | "skills/get" | "resources/list" | "resources/read" => {
                     let mut skills = match &local_router {
-                        Some(r) => r.list_skills(&lease_scope).await,
+                        Some(r) => r.list_skills(lease_scope).await,
                         None => {
                             let cfg = UserConfig::load(&paths.config_file).unwrap_or_default();
                             load_lease_filtered_skills(
                                 &paths.root.join("skills"),
                                 &cfg,
-                                &lease_scope,
+                                lease_scope,
                             )
                         }
                     };
@@ -255,7 +424,7 @@ pub(crate) async fn serve(
                         skills.retain(|sk| {
                             !sk.required_tools
                                 .iter()
-                                .any(|t| is_repo_blocked_tool(&repo_blocked, t, t))
+                                .any(|t| is_repo_blocked_tool(repo_blocked, t, t))
                         });
                     }
                     if method == "skills/list" && era.is_none() {
@@ -283,28 +452,15 @@ pub(crate) async fn serve(
         } else {
             reply
         };
-
-        if let Ok(mut encoded) = serde_json::to_string(&reply) {
-            if bounded && encoded.len() > 32768 {
-                encoded = rpc_error(
-                    &id,
-                    -32000,
-                    "Response exceeded 32 KiB. The call may have completed. Check before retrying.",
-                )
-                .to_string();
-            }
-            encoded.push('\n');
-            if stdout.write_all(encoded.as_bytes()).await.is_err() {
-                break;
-            }
-            let _ = stdout.flush().await;
+        if bounded && serde_json::to_string(&reply).is_ok_and(|encoded| encoded.len() > 32768) {
+            return rpc_error(
+                &id,
+                -32000,
+                "Response exceeded 32 KiB. The call may have completed. Check before retrying.",
+            );
         }
+        reply
     }
-
-    if let Some(router) = local_router {
-        router.shutdown().await;
-    }
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -339,9 +495,9 @@ async fn handle_tools_call(
         let Some(script) = args.get("script").and_then(Value::as_str) else {
             return rpc_error(id, -32602, "eval requires string argument 'script'");
         };
-        return match run_eval_luau(paths, local_router, script, allowed_slice, repo_blocked_vec)
-            .await
-        {
+        let acp = crate::pipe::mcp::caller_meta::acp_session(params);
+        let blocked = repo_blocked_vec;
+        return match run_eval_luau(paths, local_router, script, allowed_slice, blocked, acp).await {
             Ok(val) => {
                 let text = serde_json::to_string(&val).unwrap_or_else(|_| "null".to_owned());
                 json!({
@@ -354,7 +510,12 @@ async fn handle_tools_call(
                     }
                 })
             }
-            Err(e) => rpc_error(id, -32000, &e),
+            Err(EvalFailed::Unknown(reason)) => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": McpCallResult::outcome_unknown(&reason)
+            }),
+            Err(EvalFailed::Error(e)) => rpc_error(id, -32000, &e),
         };
     }
 
@@ -407,11 +568,7 @@ async fn handle_tools_call(
         &tool_id,
         call_args,
         selection,
-        std::env::var("ACP_SESSION_TAG").ok().or_else(|| {
-            params["_meta"]["org.job-harness/acp-session"]
-                .as_str()
-                .map(str::to_owned)
-        }),
+        crate::pipe::mcp::caller_meta::acp_session(params),
         tasks,
     )
     .await
@@ -509,7 +666,7 @@ async fn call_tool(
             return Ok(result);
         }
     }
-    match send_data(
+    let reply = send_data(
         &paths.data_sock,
         &DataRequest::CallTool {
             selection: Some(selection),
@@ -519,9 +676,17 @@ async fn call_tool(
             arguments,
         },
     )
-    .await
-    .map_err(|e| e.to_string())?
-    {
+    .await;
+    let reply = match reply {
+        Ok(reply) => reply,
+        // The daemon got the call and may have run it. Never send it again.
+        Err(e) if e.after_send() => {
+            let unknown = McpCallResult::outcome_unknown(&e.to_string());
+            return serde_json::to_value(unknown).map_err(|e| e.to_string());
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    match reply {
         DataResponse::CallResult { result } => {
             serde_json::to_value(result).map_err(|e| e.to_string())
         }
@@ -536,31 +701,50 @@ async fn run_eval_luau(
     script: &str,
     allowed_slice: Option<&[String]>,
     blocked_tools: &[String],
-) -> Result<Value, String> {
+    acp_session: Option<String>,
+) -> Result<Value, EvalFailed> {
     let allowed_routes = allowed_slice.map(<[String]>::to_vec);
     let blocked_vec = blocked_tools.to_vec();
     if let Some(router) = local_router {
         return router
-            .eval_luau(script, allowed_routes, blocked_vec)
+            .eval_luau_as(script, allowed_routes, blocked_vec, acp_session)
             .await
-            .map_err(|e| e.to_string());
+            .map_err(|e| match e {
+                McpError::OutcomeUnknown(reason) => EvalFailed::Unknown(reason),
+                other => EvalFailed::Error(other.to_string()),
+            });
     }
-    match send_data(
+    let reply = send_data(
         &paths.data_sock,
         &DataRequest::EvalLuau {
             script: script.to_owned(),
             allowed_routes,
             blocked_tools: blocked_vec,
+            acp_session,
         },
     )
-    .await
-    .map_err(|e| e.to_string())?
-    {
-        DataResponse::EvalResult { value } => Ok(value),
-        DataResponse::Error { message, .. } => Err(message),
-        _ => Err("unexpected daemon response".to_owned()),
+    .await;
+    match reply {
+        Ok(DataResponse::EvalResult { value }) => Ok(value),
+        Ok(DataResponse::Error { code, message }) if code == OUTCOME_UNKNOWN_CODE => {
+            Err(EvalFailed::Unknown(message))
+        }
+        Ok(DataResponse::Error { message, .. }) => Err(EvalFailed::Error(message)),
+        Ok(_) => Err(EvalFailed::Error("unexpected daemon response".to_owned())),
+        // The script may have made calls before its reply was lost.
+        Err(e) if e.after_send() => Err(EvalFailed::Unknown(e.to_string())),
+        Err(e) => Err(EvalFailed::Error(e.to_string())),
     }
 }
+
+/// Why a compact `eval` has no value: a call in it may have run, or it failed.
+enum EvalFailed {
+    Unknown(String),
+    Error(String),
+}
+
+/// Longest request id, as JSON, a request may carry.
+const MAX_ID_BYTES: usize = 256;
 
 fn rpc_error(id: &Value, code: i32, message: &str) -> Value {
     json!({

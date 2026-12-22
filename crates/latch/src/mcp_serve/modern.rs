@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::daemon::ipc::{DataRequest, DataResponse, send_data};
 use crate::pipe::mcp::extensions::McpExtensions;
-use crate::pipe::mcp::protocol::SUPPORTED_PROTOCOL_VERSIONS;
+use crate::pipe::mcp::protocol::{McpCallResult, SUPPORTED_PROTOCOL_VERSIONS};
 
 /// The stateless protocol revision, negotiated per request rather than by `initialize`.
 pub const MODERN_PROTOCOL_VERSION: &str = "2026-07-28";
@@ -120,10 +120,18 @@ pub fn decorate(mut reply: Value) -> Value {
 
 /// A `tools/call` as a task. `Ok(None)` if this daemon predates tasks.
 pub async fn start_task(data_sock: &Path, request: DataRequest) -> Result<Option<Value>, String> {
-    match send_data(data_sock, &request)
-        .await
-        .map_err(|e| e.to_string())?
-    {
+    let reply = match send_data(data_sock, &request).await {
+        Ok(reply) => reply,
+        // An ungated call may have run before the reply was lost. Never send it again.
+        Err(e) if e.after_send() => {
+            let unknown = McpCallResult::outcome_unknown(&e.to_string());
+            return serde_json::to_value(unknown)
+                .map(Some)
+                .map_err(|e| e.to_string());
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    match reply {
         DataResponse::Task { task } => Ok(Some(as_create_task(task))),
         DataResponse::CallResult { result } => Ok(Some(
             serde_json::to_value(result).map_err(|e| e.to_string())?,
