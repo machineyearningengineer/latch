@@ -423,7 +423,9 @@ pub(crate) fn map_lease_row(
     Ok(res)
 }
 
-fn map_gate_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<GateRow, StoreError>> {
+pub(super) fn map_gate_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<GateRow, StoreError>> {
     let id: Vec<u8> = row.get(0)?;
     let lease_id: Vec<u8> = row.get(1)?;
     let route: String = row.get(2)?;

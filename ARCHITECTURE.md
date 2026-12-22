@@ -89,7 +89,7 @@ latch/
 │   └── src/
 │       ├── custody/           # OS Keychain AEAD sealing, OAuth 2.1 single-writer refresh, SSRF-safe HTTP
 │       ├── daemon/            # Split ctl.sock / data.sock IPC & local daemon supervisor
-│       ├── hub/               # PQC TLS 1.3 Hub, SPAKE2+ pairing, DPoP, CI OIDC, OBO, webhooks, vault sync
+│       ├── hub/               # PQC TLS 1.3 Hub, SPAKE2+ pairing, DPoP, CI OIDC, OBO, webhooks, vault sync, approval inbox (`hub/inbox/`)
 │       ├── pipe/              # Loopback HTTP/2 proxy, MCP router (+ sandboxed Luau eval), Hub tunnel
 │       ├── store/             # STRICT SQLite schema + centralized indexed query registry
 │       ├── cli/               # Subcommand dispatch, doctor, hub admin, MCP CLI

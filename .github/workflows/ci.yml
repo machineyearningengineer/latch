@@ -44,6 +44,9 @@ jobs:
           node scripts/test-install.cjs
           python3 scripts/test-schedule.py
 
+      - name: Test the inbox page's SPAKE2+ prover against the seam fixture
+        run: node crates/latch/src/hub/inbox/pair_test.mjs
+
       - name: Run cargo xtask gate (locked)
         run: cargo xtask gate --locked
 

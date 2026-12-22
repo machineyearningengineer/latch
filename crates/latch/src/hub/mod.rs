@@ -8,6 +8,7 @@ pub mod custody_ext;
 pub mod custody_sync;
 pub mod custody_sync_client;
 pub mod dpop;
+pub mod inbox;
 pub mod obo;
 pub mod oidc;
 pub mod oidc_route;
