@@ -25,8 +25,10 @@
 mod mock_s3;
 #[path = "../../../crates/latch/src/oidc/mock_sts.rs"]
 mod mock_sts;
+#[path = "p1/wire.rs"]
+mod wire;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc as std_mpsc;
@@ -43,17 +45,19 @@ use latch_kernel::{RouteKey, brand};
 use quint_connect::{Driver, Result, State, Step, quint_run, switch};
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, watch};
+use tokio::net::TcpStream;
+use tokio::sync::{oneshot, watch};
 use zeroize::Zeroizing;
+
+use wire::{ClientStream, Feed, Feeds, Frame, Sent, chunk_payload, upstream};
 
 /// How long the driver waits for an effect it expects (a chunk, a provider
 /// call, a response). Never reached when latch behaves; a hang fails the
 /// trace instead of passing it.
 const WAIT: Duration = Duration::from_secs(10);
 
-/// How long the driver watches for a write latch must not make after the
-/// revoke.
+/// How long the driver watches the client's connection, if it is still
+/// open, for a write latch must not make after the revoke.
 const GRACE: Duration = Duration::from_millis(300);
 
 /// `s.latch` in the model.
@@ -64,96 +68,21 @@ struct Latch {
     stream: BTreeMap<i64, String>,
     fwd: BTreeMap<i64, i64>,
     got: BTreeMap<i64, i64>,
+    closed: BTreeMap<i64, bool>,
+    wrote_after_revoke: bool,
     stream_hits: i64,
     exchange: String,
     sts_calls: i64,
     cloud_hits: i64,
 }
 
-/// What the upstream does next on one stream.
-enum Feed {
-    Chunk(&'static str),
-    End,
-}
-
-/// What latch wrote on a stream's connection, in order.
-#[derive(Debug, PartialEq, Eq)]
-enum Frame {
-    Data,
-    End,
-}
-
-/// One response stream over a raw socket. Bytes read from the socket are
-/// what latch wrote; frames are taken off `arrived` only when the trace
-/// reads them.
-struct ClientStream {
-    status: String,
-    fwd: i64,
-    got: i64,
-    sock: Option<TcpStream>,
-    buf: Vec<u8>,
-    arrived: VecDeque<Frame>,
-    eof: bool,
-}
-
-impl ClientStream {
-    fn idle() -> Self {
-        Self {
-            status: "idle".to_owned(),
-            fwd: 0,
-            got: 0,
-            sock: None,
-            buf: Vec::new(),
-            arrived: VecDeque::new(),
-            eof: false,
-        }
-    }
-
-    /// Reads from the socket until `done` holds or `wait` passes.
-    async fn pump(&mut self, wait: Duration, done: impl Fn(&Self) -> bool) {
-        let deadline = tokio::time::Instant::now() + wait;
-        while !done(self) && !self.eof {
-            let Some(sock) = self.sock.as_mut() else {
-                return;
-            };
-            let mut chunk = [0u8; 4096];
-            match tokio::time::timeout_at(deadline, sock.read(&mut chunk)).await {
-                Err(_) => return,
-                Ok(Ok(0) | Err(_)) => self.eof = true,
-                Ok(Ok(n)) => {
-                    self.buf.extend_from_slice(&chunk[..n]);
-                    self.parse();
-                }
-            }
-        }
-    }
-
-    /// Moves every complete chunked-encoding frame from `buf` to `arrived`.
-    fn parse(&mut self) {
-        loop {
-            let Some(line) = self.buf.windows(2).position(|w| w == b"\r\n") else {
-                return;
-            };
-            let size = std::str::from_utf8(&self.buf[..line])
-                .ok()
-                .and_then(|h| usize::from_str_radix(h.trim(), 16).ok())
-                .expect("a chunk size line");
-            if size == 0 {
-                if self.buf.len() < line + 4 {
-                    return;
-                }
-                self.buf.drain(..line + 4);
-                self.arrived.push_back(Frame::End);
-            } else {
-                if self.buf.len() < line + 2 + size + 2 {
-                    return;
-                }
-                self.buf.drain(..line + 2 + size + 2);
-                self.arrived.push_back(Frame::Data);
-                self.fwd += 1;
-            }
-        }
-    }
+/// What the driver compares after each step: `s.latch`, and whether latch
+/// holds cached credentials (`s.cached`), read through
+/// `HttpProxyState::oidc_cached`. The rest of `s` is the relay half's.
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+struct Observed {
+    latch: Latch,
+    cached: bool,
 }
 
 /// One trace's latch, mocks and observations.
@@ -165,7 +94,7 @@ struct World {
     token: String,
     shutdown: watch::Sender<bool>,
     /// The upstream's side of each stream that reached it, by stream number.
-    feeds: Arc<Mutex<HashMap<i64, mpsc::UnboundedSender<Feed>>>>,
+    feeds: Feeds,
     sts: mock_sts::MockSts,
     sts_gate: std_mpsc::Sender<()>,
     s3: mock_s3::MockS3,
@@ -173,31 +102,45 @@ struct World {
     exchange: String,
     pending: Option<tokio::task::JoinHandle<(u16, String)>>,
     hits: Arc<AtomicUsize>,
+    /// Streams whose upstream side has stopped, after a send that ended
+    /// other than `Written`.
+    stopped: BTreeSet<i64>,
+    /// Answers the provider has released.
+    sts_answers: Arc<AtomicUsize>,
 }
 
+/// Each trace gets its own runtime, so the mocks and the proxy of one trace
+/// stop with it.
+#[derive(Default)]
 struct P1Driver {
-    rt: tokio::runtime::Runtime,
+    rt: Option<tokio::runtime::Runtime>,
     world: Option<World>,
 }
 
-impl Default for P1Driver {
-    fn default() -> Self {
-        Self {
-            // The mock STS blocks one worker while it holds an answer back.
-            rt: tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(4)
-                .enable_all()
-                .build()
-                .unwrap(),
-            world: None,
+impl Drop for P1Driver {
+    /// The last trace's teardown check, before its runtime and world drop.
+    fn drop(&mut self) {
+        if !std::thread::panicking()
+            && let Some(w) = self.world.as_mut()
+        {
+            w.quiet();
         }
     }
 }
 
-impl State<P1Driver> for Latch {
+impl State<P1Driver> for Observed {
     fn from_driver(driver: &P1Driver) -> Result<Self> {
         let w = driver.world.as_ref().expect("init ran");
         Ok(Self {
+            latch: Latch::observe(w),
+            cached: w.state.oidc_cached() > 0,
+        })
+    }
+}
+
+impl Latch {
+    fn observe(w: &World) -> Self {
+        Self {
             revoked: w.revoked(),
             stream: w
                 .streams
@@ -206,31 +149,53 @@ impl State<P1Driver> for Latch {
                 .collect(),
             fwd: w.streams.iter().map(|(r, s)| (*r, s.fwd)).collect(),
             got: w.streams.iter().map(|(r, s)| (*r, s.got)).collect(),
+            // The connection ended without the response's end.
+            closed: w
+                .streams
+                .iter()
+                .map(|(r, s)| (*r, s.eof && !s.ended))
+                .collect(),
+            wrote_after_revoke: w
+                .streams
+                .values()
+                .any(|s| s.wire_at_revoke.is_some_and(|at| s.wire > at)),
             stream_hits: i64::try_from(w.hits.load(Ordering::SeqCst)).unwrap(),
             exchange: w.exchange.clone(),
             sts_calls: i64::try_from(w.sts.calls()).unwrap(),
             cloud_hits: i64::try_from(w.s3.seen().len()).unwrap(),
-        })
+        }
     }
 }
 
 impl Driver for P1Driver {
-    type State = Latch;
+    type State = Observed;
 
     fn config() -> quint_connect::Config {
         quint_connect::Config {
-            state: &["s", "latch"],
+            state: &["s"],
             ..Default::default()
         }
     }
 
     fn step(&mut self, step: &Step) -> Result {
+        let result = self.dispatch(step);
+        // Before Quint Connect compares the state, nothing may have changed
+        // that no step asked for.
+        if let Some(w) = self.world.as_mut() {
+            w.quiet();
+        }
+        result
+    }
+}
+
+impl P1Driver {
+    fn dispatch(&mut self, step: &Step) -> Result {
         switch!(step {
             init => self.init(),
             open(r) => self.open(r),
-            chunk(r) => self.feed(r, Feed::Chunk("data")),
+            chunk(r) => self.chunk(r),
             finish(r) => self.feed(r, Feed::End),
-            lateChunk(r) => self.late(r, Feed::Chunk("late")),
+            lateChunk(r) => self.late(r, Feed::Chunk("late".to_owned())),
             lateFinish(r) => self.late(r, Feed::End),
             read(r) => self.read(r),
             ask => self.ask(),
@@ -255,18 +220,34 @@ impl P1Driver {
         self.world.as_mut().expect("init ran")
     }
 
+    fn rt(&self) -> &tokio::runtime::Runtime {
+        self.rt.as_ref().expect("init ran")
+    }
+
     fn init(&mut self) {
-        if let Some(old) = self.world.take() {
+        if let Some(mut old) = self.world.take() {
+            // The last step's check again, before anything is shut down, so
+            // whatever arrived after that step is caught too.
+            old.quiet();
             let _ = old.shutdown.send(true);
         }
-        let world = self.rt.block_on(World::start());
-        self.world = Some(world);
+        if let Some(old) = self.rt.take() {
+            old.shutdown_timeout(Duration::from_secs(2));
+        }
+        // The mock STS blocks one worker while it holds an answer back.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        self.world = Some(rt.block_on(World::start()));
+        self.rt = Some(rt);
     }
 
     /// A request on stream `r`: open once the response head arrives,
     /// refused if latch turns it away as revoked.
     fn open(&mut self, r: i64) {
-        let rt = self.rt.handle().clone();
+        let rt = self.rt().handle().clone();
         let w = self.world();
         let request = format!(
             "GET /l/{}/up/local/stream/s{r} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
@@ -310,46 +291,108 @@ impl P1Driver {
         if status == 200 {
             stream.status = "open".to_owned();
             stream.sock = Some(sock);
+            stream.wire = rest.len();
             stream.buf = rest;
             stream.parse();
+            stream.drain();
+            assert!(
+                stream.buf.is_empty() && !stream.ended && stream.fwd == 0 && !stream.eof,
+                "latch wrote nothing on stream {r}, and kept it open, before the upstream sent anything"
+            );
         } else {
             stream.status = outcome(status, &body);
         }
     }
 
-    /// The upstream sends `feed` on stream `r`, before the revoke. The driver
-    /// waits until latch has written it to the client's connection.
-    fn feed(&mut self, r: i64, feed: Feed) {
-        let rt = self.rt.handle().clone();
-        let w = self.world();
-        let end = matches!(feed, Feed::End);
-        w.send(r, feed);
-        let stream = w.streams.get_mut(&r).expect("stream opened");
-        let fwd = stream.fwd;
-        rt.block_on(stream.pump(WAIT, |c| {
-            if end {
-                c.arrived.back() == Some(&Frame::End)
-            } else {
-                c.fwd > fwd
-            }
-        }));
+    /// The upstream sends stream `r`'s next chunk, before the revoke.
+    fn chunk(&mut self, r: i64) {
+        let n = self.world().streams[&r].fwd + 1;
+        self.feed(r, Feed::Chunk(chunk_payload(r, n)));
     }
 
-    /// The upstream sends `feed` after the revoke. Latch must write nothing:
-    /// the driver collects whatever arrives within `GRACE`.
-    fn late(&mut self, r: i64, feed: Feed) {
-        let rt = self.rt.handle().clone();
+    /// The upstream sends `feed` on stream `r`, before the revoke. Latch must
+    /// write it to the client's connection within `WAIT`.
+    fn feed(&mut self, r: i64, feed: Feed) {
+        let rt = self.rt().handle().clone();
         let w = self.world();
-        w.send(r, feed);
+        let end = matches!(feed, Feed::End);
+        let stream = w.streams.get_mut(&r).expect("stream opened");
+        let (fwd, wire) = (stream.fwd, stream.wire);
+        stream.drain();
+        assert!(
+            stream.wire == wire && stream.buf.is_empty() && !stream.ended && !stream.eof,
+            "latch wrote nothing more on stream {r}, and kept it open, before the upstream's frame"
+        );
+        let deadline = tokio::time::Instant::now() + WAIT;
+        let sent = rt.block_on(w.send(r, feed));
+        assert_eq!(
+            sent,
+            Sent::Written,
+            "the upstream wrote to latch on stream {r}"
+        );
+        let stream = w.streams.get_mut(&r).expect("stream opened");
+        assert_eq!(
+            stream.wire, wire,
+            "latch wrote nothing on stream {r} before the upstream's frame"
+        );
+        let arrived =
+            rt.block_on(stream.pump_until(deadline, |c| if end { c.ended } else { c.fwd > fwd }));
+        // Judged by when the driver saw the frame, which is no earlier than
+        // when it arrived.
+        assert!(
+            arrived && tokio::time::Instant::now() <= deadline,
+            "latch wrote the upstream's frame on stream {r} within WAIT"
+        );
+        // That frame alone: one more `data` chunk and no end, or the end
+        // and no chunk (`parse` checks payloads and that nothing follows an
+        // end).
+        let want = if end { fwd } else { fwd + 1 };
+        assert!(
+            stream.fwd == want && stream.ended == end && stream.buf.is_empty(),
+            "latch wrote exactly the upstream's frame on stream {r}"
+        );
+        if end {
+            // The client asked for `close`: after the end latch closes the
+            // connection, and anything before that is checked by `parse`.
+            rt.block_on(stream.pump_until(deadline, |_| false));
+            assert!(
+                stream.eof_at.is_some_and(|at| at <= deadline),
+                "latch closed stream {r}'s connection within WAIT of its end"
+            );
+        }
+    }
+
+    /// The upstream tries to send `feed` after the revoke, and the driver
+    /// waits for the attempt to end (see `Sent`) and logs it, with the
+    /// stream, for `replay-check.mjs`. Latch must write nothing more to the
+    /// client; if the client's connection is still open, the driver watches
+    /// it for `GRACE`. The revoke has already required latch to close it
+    /// (see `revoke`), so a byte latch writes late is caught there or here.
+    fn late(&mut self, r: i64, feed: Feed) {
+        let rt = self.rt().handle().clone();
+        let w = self.world();
+        let stream = w.streams.get_mut(&r).expect("stream opened");
+        let wire = stream.wire;
+        stream.drain();
+        assert_eq!(
+            stream.wire, wire,
+            "latch wrote nothing on stream {r} between steps"
+        );
+        let sent = rt.block_on(w.send(r, feed));
+        eprintln!("p1-late: r={r} {}", format!("{sent:?}").to_lowercase());
         let stream = w.streams.get_mut(&r).expect("stream opened");
         rt.block_on(stream.pump(GRACE, |_| false));
+        assert_eq!(
+            stream.wire, wire,
+            "latch wrote nothing on stream {r} after the upstream's late send"
+        );
     }
 
     /// The client reads the next frame: a chunk, the clean end, or the cut
     /// (the connection closed without the end). Waiting longer than `WAIT`
     /// leaves the stream open, which the model never expects of a read.
     fn read(&mut self, r: i64) {
-        let rt = self.rt.handle().clone();
+        let rt = self.rt().handle().clone();
         let w = self.world();
         let stream = w.streams.get_mut(&r).expect("stream opened");
         rt.block_on(stream.pump(WAIT, |c| !c.arrived.is_empty()));
@@ -364,7 +407,7 @@ impl P1Driver {
     /// A request on the OIDC route. It ends at once (cached credentials, or a
     /// refusal) or stops at the provider, which holds its answer.
     fn ask(&mut self) {
-        let rt = self.rt.handle().clone();
+        let rt = self.rt().handle().clone();
         let w = self.world();
         let calls = w.sts.calls();
         let url = format!(
@@ -402,41 +445,110 @@ impl P1Driver {
 
     /// The provider answers the held exchange.
     fn answer(&mut self) {
-        let rt = self.rt.handle().clone();
+        let rt = self.rt().handle().clone();
         let w = self.world();
-        w.sts_gate.send(()).unwrap();
         let task = w.pending.take().expect("an exchange is waiting");
+        assert!(
+            !task.is_finished(),
+            "the exchange still waits on the provider"
+        );
+        let answers = w.sts_answers.load(Ordering::SeqCst);
+        w.sts_gate.send(()).unwrap();
         let (status, body) = rt.block_on(async {
             tokio::time::timeout(WAIT, task)
                 .await
                 .expect("the request ends after the answer")
                 .unwrap()
         });
+        // Counted when the gate releases the answer, before the mock writes
+        // its response: this shows the provider was released, not that
+        // latch received the answer.
+        assert_eq!(
+            w.sts_answers.load(Ordering::SeqCst),
+            answers + 1,
+            "the provider's gate released the held exchange"
+        );
         w.exchange = outcome(status, &body);
     }
 
+    /// Revokes the lease, then reads every connection until latch closes
+    /// it. Every connection, ended streams' included, must close within
+    /// `WAIT` of the call to `revoke_lease`, or the trace fails. Any byte
+    /// that arrives after the revoke, even part of a frame, counts as
+    /// written after it.
     fn revoke(&mut self) {
+        let rt = self.rt().handle().clone();
         let w = self.world();
+        for (r, stream) in &mut w.streams {
+            if stream.sock.is_some() {
+                let wire = stream.wire;
+                stream.drain();
+                // Nothing arrives between steps, and before the revoke latch
+                // closes a connection only after the response's end (`feed`
+                // waits for that close).
+                assert!(
+                    stream.wire == wire && stream.buf.is_empty() && (!stream.eof || stream.ended),
+                    "latch wrote nothing more on stream {r}, and kept it open until its end, before the revoke"
+                );
+                stream.wire_at_revoke = Some(stream.wire);
+            }
+        }
+        let answers = w.sts_answers.load(Ordering::SeqCst);
+        let start = tokio::time::Instant::now();
         w.state.revoke_lease(w.lease_id);
+        for (r, stream) in &mut w.streams {
+            if stream.sock.is_some() {
+                rt.block_on(stream.pump_until(start + WAIT, |_| false));
+                // Judged by when the driver saw the close, which is no
+                // earlier than when it happened.
+                assert!(
+                    stream.eof_at.is_some_and(|at| at <= start + WAIT),
+                    "latch closed stream {r}'s connection within WAIT of the revoke"
+                );
+            }
+        }
+        // An exchange waiting on the provider is abandoned at the revoke,
+        // and its request answered at once, while the provider still holds
+        // its answer (#78).
+        if let Some(task) = w.pending.take() {
+            let (status, body) = rt.block_on(async {
+                tokio::time::timeout_at(start + WAIT, task)
+                    .await
+                    .expect("latch answered the waiting exchange within WAIT of the revoke")
+                    .unwrap()
+            });
+            assert_eq!(
+                w.sts_answers.load(Ordering::SeqCst),
+                answers,
+                "the provider still holds its answer"
+            );
+            // Latch found the lease revoked mid-exchange: 403, never 401.
+            assert_eq!(
+                (status, body.contains("lease revoked")),
+                (403, true),
+                "the waiting exchange is refused as a revoked lease: {body}"
+            );
+            w.exchange = outcome(status, &body);
+        }
     }
 }
 
 /// `ok`, `refused` for latch's refusal of a revoked lease, or the status and
 /// body of anything else, which the model never expects. Latch refuses with
-/// 401 for a token it has dropped, 403 for a lease it finds revoked, and 502
-/// when an exchange in flight finds the lease revoked.
+/// 401 for a token it has dropped and 403 for a lease it finds revoked,
+/// an exchange in flight included (#74).
 fn outcome(status: u16, body: &str) -> String {
     match status {
         200 => "ok".to_owned(),
-        401 | 403 | 502 if body.contains("revoked") => "refused".to_owned(),
+        401 | 403 if body.contains("revoked") => "refused".to_owned(),
         _ => format!("unexpected {status}: {body}"),
     }
 }
 
 impl World {
-    /// Hands `feed` to the upstream's side of stream `r`, which may be gone
-    /// after a cut.
-    fn send(&self, r: i64, feed: Feed) {
+    /// Hands `feed` to the upstream's side of stream `r` and returns what
+    /// became of its write to latch.
+    async fn send(&mut self, r: i64, feed: Feed) -> Sent {
         let sender = self
             .feeds
             .lock()
@@ -444,7 +556,50 @@ impl World {
             .get(&r)
             .cloned()
             .expect("stream reached upstream");
-        let _ = sender.send(feed);
+        if self.stopped.contains(&r) {
+            assert!(sender.is_closed(), "stream {r}'s upstream side stopped");
+            return Sent::Gone;
+        }
+        let (ack, sent) = oneshot::channel();
+        sender
+            .send((feed, ack))
+            .unwrap_or_else(|_| panic!("stream {r}'s upstream side is running"));
+        let sent = tokio::time::timeout(WAIT, sent)
+            .await
+            .expect("the upstream answers within WAIT")
+            .unwrap_or_else(|_| panic!("stream {r}'s upstream side answered"))
+            .unwrap_or_else(|e| panic!("stream {r}'s upstream: {e}"));
+        if sent != Sent::Written {
+            self.stopped.insert(r);
+        }
+        sent
+    }
+
+    /// Checks, without waiting, that nothing happened that no step asked
+    /// for: no byte on a live connection, no partial frame, no close before
+    /// the end except by the revoke, and no held exchange that ended.
+    fn quiet(&mut self) {
+        for (r, stream) in &mut self.streams {
+            if stream.sock.is_none() {
+                continue;
+            }
+            let wire = stream.wire;
+            stream.drain();
+            assert!(
+                stream.wire == wire && stream.buf.is_empty(),
+                "latch wrote nothing on stream {r} that no step asked for"
+            );
+            assert!(
+                !stream.eof || stream.ended || stream.wire_at_revoke.is_some(),
+                "latch closed stream {r} only after its end or at the revoke"
+            );
+        }
+        if let Some(task) = &self.pending {
+            assert!(
+                !task.is_finished(),
+                "the held exchange still waits on the provider"
+            );
+        }
     }
 
     /// Whether the lease is gone from the proxy and revoked in the store.
@@ -475,12 +630,20 @@ impl World {
         // The token provider holds each answer until the trace releases it.
         let (sts_gate, gate) = std_mpsc::channel::<()>();
         let gate = Mutex::new(gate);
+        let sts_answers = Arc::new(AtomicUsize::new(0));
+        let answers = Arc::clone(&sts_answers);
         let sts = mock_sts::MockSts::start("/", move |_, n| {
             // `block_in_place` hands this worker's other tasks to the rest,
-            // so holding the answer stalls nothing else.
-            tokio::task::block_in_place(|| gate.lock().unwrap().recv_timeout(WAIT * 3))
-                .expect("released");
-            (200, mock_sts::aws_reply(n))
+            // so holding the answer stalls nothing else. A trace can end with
+            // an answer held: the gate then closes and the provider fails the
+            // call, which nothing observes any more.
+            match tokio::task::block_in_place(|| gate.lock().unwrap().recv_timeout(WAIT * 3)) {
+                Ok(()) => {
+                    answers.fetch_add(1, Ordering::SeqCst);
+                    (200, mock_sts::aws_reply(n))
+                }
+                Err(_) => (503, String::new()),
+            }
         })
         .await;
         let objects = [("/bucket/reports/q1.csv".to_owned(), b"q1,42\n".to_vec())].into();
@@ -568,76 +731,27 @@ impl World {
             s3,
             streams: [1, 2]
                 .into_iter()
-                .map(|r| (r, ClientStream::idle()))
+                .map(|r| (r, ClientStream::idle(r)))
                 .collect(),
             exchange: "idle".to_owned(),
             pending: None,
             hits,
+            stopped: BTreeSet::new(),
+            sts_answers,
         }
     }
-}
-
-type Feeds = Arc<Mutex<HashMap<i64, mpsc::UnboundedSender<Feed>>>>;
-
-/// An upstream that answers `GET /s<r>` with a chunked response and then
-/// sends what the driver feeds it for stream `r`. It counts every request
-/// that reaches it.
-async fn upstream() -> (SocketAddr, Feeds, Arc<AtomicUsize>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let feeds: Feeds = Arc::default();
-    let hits = Arc::new(AtomicUsize::new(0));
-    let registry = Arc::clone(&feeds);
-    let counter = Arc::clone(&hits);
-    tokio::spawn(async move {
-        while let Ok((mut sock, _)) = listener.accept().await {
-            let registry = Arc::clone(&registry);
-            let counter = Arc::clone(&counter);
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; 8192];
-                let mut n = 0;
-                while !buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
-                    let Ok(m) = sock.read(&mut buf[n..]).await else {
-                        return;
-                    };
-                    if m == 0 {
-                        return;
-                    }
-                    n += m;
-                }
-                let head = String::from_utf8_lossy(&buf[..n]).into_owned();
-                let path = head.split_whitespace().nth(1).unwrap_or_default();
-                let Some(r) = path.strip_prefix("/s").and_then(|r| r.parse::<i64>().ok()) else {
-                    return;
-                };
-                counter.fetch_add(1, Ordering::SeqCst);
-                // Registered before the head goes out, so the driver can feed
-                // the stream as soon as the client has the head.
-                let (tx, mut rx) = mpsc::unbounded_channel();
-                registry.lock().unwrap().insert(r, tx);
-                let header = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
-                if sock.write_all(header.as_bytes()).await.is_err() {
-                    return;
-                }
-                let _ = sock.flush().await;
-                while let Some(feed) = rx.recv().await {
-                    let frame = match feed {
-                        Feed::Chunk(data) => format!("{:x}\r\n{data}\r\n", data.len()),
-                        Feed::End => "0\r\n\r\n".to_owned(),
-                    };
-                    if sock.write_all(frame.as_bytes()).await.is_err() {
-                        return;
-                    }
-                    let _ = sock.flush().await;
-                }
-            });
-        }
-    });
-    (addr, feeds, hits)
 }
 
 #[quint_run(spec = "../p1/p1.qnt", max_samples = 100, max_steps = 30)]
 #[ignore = "needs quint on PATH; run by .github/workflows/p1.yml"]
 fn p1_random_traces() -> impl Driver {
+    P1Driver::default()
+}
+
+/// The same, from a seed whose traces reach every race `replay-check.mjs
+/// --cover` asks for, so CI's coverage does not depend on the draw.
+#[quint_run(spec = "../p1/p1.qnt", max_samples = 100, max_steps = 30, seed = "0x6")]
+#[ignore = "needs quint on PATH; run by .github/workflows/p1.yml"]
+fn p1_pinned_traces() -> impl Driver {
     P1Driver::default()
 }

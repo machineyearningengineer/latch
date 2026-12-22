@@ -188,8 +188,12 @@ async fn sign(
     let cfg = state.current_config();
     let route = cfg.route("cloud").unwrap();
     let get = HttpMethod::parse("GET").unwrap();
+    let headers = latch_kernel::AllowedHeaders::from_caller(
+        caller.iter().map(|(k, v)| (k.as_str(), v.as_bytes())),
+    )
+    .unwrap();
     state
-        .sign_aws_request(route, None, l, get, path, None, caller, b"")
+        .sign_aws_request(route, None, l, get, path, None, &headers, b"")
         .await
 }
 
@@ -287,9 +291,10 @@ async fn an_aws_route_signs_with_per_lease_credentials_and_stops_on_revoke() {
     let (status, err) = sign(&state, &lease(1), "/reports/q1.csv", &caller)
         .await
         .unwrap_err();
+    // Answered as every revoked request is, not as an upstream failure (#74).
     assert_eq!(
         (status, err.as_str()),
-        (StatusCode::BAD_GATEWAY, "the lease was revoked")
+        (StatusCode::FORBIDDEN, "lease revoked")
     );
     assert_eq!(sts.calls(), 2);
 }

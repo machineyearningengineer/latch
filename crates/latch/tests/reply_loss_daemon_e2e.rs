@@ -5,6 +5,8 @@
 use serde_json::{Value, json};
 
 /// A daemon that answers `ping`, then reads each other request and closes without a reply.
+/// With `sessions`, it opens an agent session first and loses the requests made on it;
+/// without, it refuses `open_session` as a daemon from before sessions does.
 mod lost_daemon {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
@@ -23,7 +25,7 @@ mod lost_daemon {
     }
 
     impl Daemon {
-        pub fn start() -> Self {
+        pub fn start(sessions: bool) -> Self {
             // Unix socket paths are short on macOS, so this lives under /tmp.
             let short = &uuid::Uuid::now_v7().simple().to_string()[20..];
             let dir = PathBuf::from(format!("/tmp/lr-{short}"));
@@ -34,31 +36,58 @@ mod lost_daemon {
             let seen = Arc::clone(&ops);
             std::thread::spawn(move || {
                 for stream in listener.incoming() {
-                    let Ok(mut stream) = stream else { return };
-                    let mut line = String::new();
-                    if BufReader::new(&stream).read_line(&mut line).is_err() {
-                        continue;
-                    }
-                    let req: Value = serde_json::from_str(&line).unwrap_or_default();
-                    let op = req["op"].as_str().unwrap_or_default().to_owned();
-                    if op == "ping" {
-                        let pong = json!({"status": "pong", "pid": 1}).to_string() + "\n";
-                        let _ = stream.write_all(pong.as_bytes());
-                    } else if op == "search_tools" {
-                        // Discovery answers, so serve lists the tool it then calls.
-                        let tools = json!({"status": "tools", "tools": [{
-                            "route": "demo", "tool": "send", "wire_name": "demo__send",
-                            "description": null, "input_schema": {"type": "object"}
-                        }]});
-                        let _ = stream.write_all((tools.to_string() + "\n").as_bytes());
-                    } else {
-                        seen.lock().unwrap().push(op);
-                    }
+                    let Ok(stream) = stream else { return };
+                    // One thread per connection: a session's stays open beside the others.
+                    let seen = Arc::clone(&seen);
+                    std::thread::spawn(move || lose(stream, sessions, &seen));
                 }
             });
             Self { dir, state, ops }
         }
+    }
 
+    fn lose(mut stream: std::os::unix::net::UnixStream, sessions: bool, seen: &Mutex<Vec<String>>) {
+        let mut read = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        if read.read_line(&mut line).is_err() {
+            return;
+        }
+        let req: Value = serde_json::from_str(&line).unwrap_or_default();
+        let op = req["op"].as_str().unwrap_or_default().to_owned();
+        if op == "open_session" && !sessions {
+            let old = json!({"status": "error", "code": "bad_request",
+                            "message": "could not decode data request"});
+            let _ = stream.write_all((old.to_string() + "\n").as_bytes());
+        } else if op == "open_session" {
+            let nonce = "A".repeat(43);
+            let challenge = json!({"status": "session_challenge", "nonce": nonce});
+            let _ = stream.write_all((challenge.to_string() + "\n").as_bytes());
+            let _ = read.read_line(&mut String::new());
+            let opened = json!({"status": "session_opened", "lease": "x",
+                            "lease_id": "l", "expires_at_ms": u64::MAX >> 12});
+            let _ = stream.write_all((opened.to_string() + "\n").as_bytes());
+            let mut frame = String::new();
+            if read.read_line(&mut frame).is_ok() {
+                let frame: Value = serde_json::from_str(&frame).unwrap_or_default();
+                let op = frame["request"]["op"].as_str().unwrap_or_default();
+                seen.lock().unwrap().push(op.to_owned());
+            }
+        } else if op == "ping" {
+            let pong = json!({"status": "pong", "pid": 1}).to_string() + "\n";
+            let _ = stream.write_all(pong.as_bytes());
+        } else if op == "search_tools" {
+            // Discovery answers, so serve lists the tool it then calls.
+            let tools = json!({"status": "tools", "tools": [{
+                "route": "demo", "tool": "send", "wire_name": "demo__send",
+                "description": null, "input_schema": {"type": "object"}
+            }]});
+            let _ = stream.write_all((tools.to_string() + "\n").as_bytes());
+        } else {
+            seen.lock().unwrap().push(op);
+        }
+    }
+
+    impl Daemon {
         pub fn cmd(&self) -> Command {
             let upper = brand::APP_NAME.to_ascii_uppercase();
             let mut c = Command::new(env!("CARGO_BIN_EXE_latch"));
@@ -119,29 +148,34 @@ fn assert_unknown_reply(reply: &Value) {
     assert_eq!(result["structuredContent"]["outcome"], "unknown", "{reply}");
 }
 
+/// On an agent session's connection, and per request to a daemon from before sessions.
 #[test]
 fn serve_reports_unknown_when_the_daemon_loses_a_call() {
-    let daemon = lost_daemon::Daemon::start();
-    let reply = daemon.serve(&[], json!({"name": "demo__send", "arguments": {}}));
-    assert_unknown_reply(&reply);
-    assert_eq!(daemon.ops(), ["call_tool"], "sent once, never resent");
+    for sessions in [true, false] {
+        let daemon = lost_daemon::Daemon::start(sessions);
+        let reply = daemon.serve(&[], json!({"name": "demo__send", "arguments": {}}));
+        assert_unknown_reply(&reply);
+        assert_eq!(daemon.ops(), ["call_tool"], "sent once, never resent");
+    }
 }
 
 #[test]
 fn compact_eval_reports_unknown_when_the_daemon_loses_it() {
-    let daemon = lost_daemon::Daemon::start();
-    let script = "return latch.call('demo__send', {})";
-    let reply = daemon.serve(
-        &["--compact"],
-        json!({"name": "eval", "arguments": {"script": script}}),
-    );
-    assert_unknown_reply(&reply);
-    assert_eq!(daemon.ops(), ["eval_luau"], "sent once, never resent");
+    for sessions in [true, false] {
+        let daemon = lost_daemon::Daemon::start(sessions);
+        let script = "return latch.call('demo__send', {})";
+        let reply = daemon.serve(
+            &["--compact"],
+            json!({"name": "eval", "arguments": {"script": script}}),
+        );
+        assert_unknown_reply(&reply);
+        assert_eq!(daemon.ops(), ["eval_luau"], "sent once, never resent");
+    }
 }
 
 #[test]
 fn cli_call_reports_unknown_when_the_daemon_loses_it() {
-    let daemon = lost_daemon::Daemon::start();
+    let daemon = lost_daemon::Daemon::start(true);
     let out = daemon.run(&["mcp", "call", "demo.send", "--json"]);
     assert_eq!(
         out.status.code(),

@@ -26,7 +26,8 @@ pub(super) struct OidcRequest<'a> {
     /// The caller's path and query, as received.
     pub raw_path: &'a str,
     pub raw_query: Option<&'a str>,
-    pub headers: &'a http::HeaderMap,
+    /// The headers authorization bound, which are the ones signed.
+    pub headers: &'a latch_kernel::AllowedHeaders,
     /// The exact bytes that will be sent.
     pub body: &'a [u8],
 }
@@ -83,10 +84,26 @@ pub(super) async fn oidc_auth(
     if revoked() {
         return Err((StatusCode::FORBIDDEN, "lease revoked".to_owned()));
     }
-    let credentials = oidc
-        .credentials(&state.oidc, &state.master_key, &context, &revoked)
-        .await
-        .map_err(bad_gateway)?;
+    // A refusal because the lease was revoked meanwhile answers as every
+    // other revoked request does, not as an upstream failure (#74).
+    // Raced against the lease's own signal, which `revoke_lease` sets as it
+    // marks the lease: a revoke stops the exchange even before the purge.
+    let mut signal = lease.revoke_rx.clone();
+    let exchange = oidc.credentials(&state.oidc, &state.master_key, &context, &revoked);
+    let credentials = tokio::select! {
+        biased;
+        () = super::helpers::wait_revoked(&mut signal) => {
+            return Err((StatusCode::FORBIDDEN, "lease revoked".to_owned()));
+        }
+        c = exchange => c,
+    }
+    .map_err(|e| {
+        if revoked() {
+            (StatusCode::FORBIDDEN, "lease revoked".to_owned())
+        } else {
+            bad_gateway(e)
+        }
+    })?;
     match unsigned {
         Some(unsigned) => {
             crate::oidc::sign_aws(unsigned, &credentials, req.body).map(OidcAuth::Signed)

@@ -1,0 +1,534 @@
+//! The daemon's end of an agent session's persistent connection (PLAN L3, SEAM C0).
+//!
+//! A session opens with `DataRequest::OpenSession`, naming its public key and, after a
+//! reconnect, the lease it already holds. The daemon answers with a fresh nonce; the session
+//! signs it (`SessionProof`), and only then does the daemon mint or take back the lease. After
+//! that the connection carries numbered requests (`SessionCall`) whose replies (`SessionReply`)
+//! come back in the order they finish, so a call waiting on a person holds up no other.
+
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use latch_kernel::{RouteKey, RouteScope};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+use tokio::sync::{Semaphore, mpsc};
+
+use super::ipc::{DataRequest, DataResponse};
+use crate::pipe::mcp::McpRouter;
+use crate::pipe::mcp::events::{EventNote, MAX_STREAMS, Refused};
+use crate::pipe::mcp::progress::{self, Alive, Reporter};
+use crate::pipe::mcp::session::{Attachment, SessionGrant, parse_presenter, proof_holds};
+
+/// Most requests one session runs at once, as `latch mcp serve` admits.
+const MAX_IN_FLIGHT: usize = 64;
+
+/// Longest request line a session may send.
+const MAX_LINE: usize = 16 * 1024 * 1024;
+
+/// The daemon's activity lock, which its updater takes whole to replace it, and the share this
+/// connection was admitted with.
+pub(super) struct Activity {
+    pub lock: Arc<tokio::sync::RwLock<()>>,
+    pub opening: tokio::sync::OwnedRwLockReadGuard<()>,
+}
+
+type Guard = Option<tokio::sync::OwnedRwLockReadGuard<()>>;
+
+/// How long a session has to answer the daemon's challenge.
+const PROOF_WAIT: Duration = Duration::from_secs(10);
+
+/// `DataResponse::Error` code for a session the daemon will not open or take back.
+pub const SESSION_REFUSED_CODE: &str = "session_refused";
+
+/// The session's answer to the daemon's challenge.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SessionProof {
+    pub signature: String,
+}
+
+/// A request on an open session.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SessionCall {
+    pub id: u64,
+    pub request: DataRequest,
+    /// The request's agent asked for progress, on a session that negotiated it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub progress: bool,
+}
+
+/// Progress on the request `progress`, as `notifications/progress` params without the token.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SessionProgress {
+    pub progress: u64,
+    pub params: serde_json::Value,
+}
+
+/// A notification for the open stream `event`, in order and ahead of the reply that ends it.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SessionEvent {
+    pub event: u64,
+    #[serde(flatten)]
+    pub note: EventNote,
+}
+
+/// How often the daemon tells a session it is still working on its requests.
+pub const HEARTBEAT: Duration = Duration::from_secs(2);
+
+/// Sent every [`HEARTBEAT`] while any of the session's requests runs: the daemon is alive and
+/// working, however long a call waits for a person or a slow upstream.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Working {
+    pub working: usize,
+}
+
+/// A line the daemon writes on a session.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum Outgoing {
+    Reply(SessionReply),
+    Working(Working),
+    Progress(SessionProgress),
+    Event(SessionEvent),
+}
+
+/// The reply to the `SessionCall` with the same `id`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SessionReply {
+    pub id: u64,
+    pub response: DataResponse,
+}
+
+/// What a session asked for when it opened.
+pub(super) struct Opening {
+    pub presenter: String,
+    pub lease: Option<String>,
+    pub routes: Option<Vec<String>>,
+    pub heartbeats: bool,
+    pub cancels: bool,
+    pub progress: bool,
+    pub events: bool,
+}
+
+/// Stops the request with this id: it gets no reply. Whatever it waited on is let go, and a
+/// call already sent upstream is cancelled there too, its outcome unknown.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SessionCancel {
+    pub cancel: u64,
+}
+
+/// A line a session writes once open.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Incoming {
+    Call(SessionCall),
+    Cancel(SessionCancel),
+}
+
+/// The requests running on a connection, by id, so a cancel can stop one.
+type Work = Arc<std::sync::Mutex<std::collections::HashMap<u64, tokio::task::AbortHandle>>>;
+
+fn lock_work(
+    work: &Work,
+) -> std::sync::MutexGuard<'_, std::collections::HashMap<u64, tokio::task::AbortHandle>> {
+    work.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Counts a request as running until it is dropped, however it ends.
+struct Running(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Running {
+    fn start(count: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn refused(message: &str) -> DataResponse {
+    DataResponse::Error {
+        code: SESSION_REFUSED_CODE.to_owned(),
+        message: message.to_owned(),
+    }
+}
+
+async fn write_line<T: Serialize>(
+    w: &mut tokio::net::unix::OwnedWriteHalf,
+    msg: &T,
+) -> std::io::Result<()> {
+    let mut out = serde_json::to_string(msg).map_err(std::io::Error::other)?;
+    out.push('\n');
+    w.write_all(out.as_bytes()).await?;
+    w.flush().await
+}
+
+/// Proves and opens the session, then answers its requests with `answer` until it hangs up.
+pub(super) async fn serve<F, Fut>(
+    reader: BufReader<UnixStream>,
+    opening: Opening,
+    router: Arc<McpRouter>,
+    activity: Activity,
+    answer: F,
+) where
+    F: Fn(DataRequest, Arc<SessionGrant>) -> Fut + Clone + Send + 'static,
+    Fut: Future<Output = DataResponse> + Send + 'static,
+{
+    let Activity {
+        lock,
+        opening: held,
+    } = activity;
+    let (read, mut write) = reader.into_inner().into_split();
+    let mut read = BufReader::new(read);
+    let heartbeats = opening.heartbeats;
+    let progress = opening.progress;
+    let Some(grant) = open(&mut read, &mut write, opening, &router).await else {
+        return;
+    };
+    // The session's upstream processes and sessions are let go once no connection holds it.
+    // Each request holds it too, so one still running after a hang-up keeps them.
+    let attached = Arc::new(router.attach_session(grant.lease_id()).await);
+    let grant = Arc::new(grant);
+    // An idle session holds nothing that keeps the daemon from being replaced; each request
+    // holds its own share while it runs and its reply is written.
+    drop(held);
+
+    let (tx, mut rx) = mpsc::channel::<(Outgoing, Guard)>(MAX_IN_FLIGHT);
+    // Progress waits in a queue of its own and is written only once no reply waits, and only
+    // while what it reports on is still under way.
+    let (notes_tx, mut notes_rx) = mpsc::channel::<(SessionProgress, Alive)>(MAX_IN_FLIGHT);
+    // A request that panicked has no reply, and the call may have run: the connection ends,
+    // so every request still waiting on it learns its reply is lost.
+    let broken = Arc::new(tokio::sync::Notify::new());
+    let writer = {
+        let broken = Arc::clone(&broken);
+        tokio::spawn(async move {
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    () = broken.notified() => None,
+                    next = rx.recv() => next,
+                    Some((note, alive)) = notes_rx.recv() => {
+                        if !alive.holds() {
+                            continue;
+                        }
+                        Some((Outgoing::Progress(note), None))
+                    }
+                };
+                let Some((reply, _active)) = next else { break };
+                if write_line(&mut write, &reply).await.is_err() {
+                    break;
+                }
+            }
+        })
+    };
+    let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // Beats while any request runs, until the last reply is written: it holds no sender, so
+    // it never keeps the connection open itself.
+    if heartbeats {
+        let (tx, running) = (tx.downgrade(), Arc::clone(&running));
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(HEARTBEAT);
+            every.tick().await;
+            loop {
+                every.tick().await;
+                let Some(tx) = tx.upgrade() else { break };
+                let working = running.load(std::sync::atomic::Ordering::SeqCst);
+                if working > 0 {
+                    let _ = tx.try_send((Outgoing::Working(Working { working }), None));
+                }
+            }
+        });
+    }
+    let slots = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
+    let work: Work = Arc::default();
+    let stream_slots = Arc::new(Semaphore::new(MAX_STREAMS));
+    // Stopped, and so cancelled upstream, once the session hangs up.
+    let mut streams = tokio::task::JoinSet::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        // Only a whole line, no longer than a message may be, is a request: one cut off by a
+        // hang-up never runs.
+        let mut limited = (&mut read).take(MAX_LINE as u64 + 1);
+        // A line already sent, as a cancel written just before a hang-up, is read first.
+        let read_one = tokio::select! {
+            biased;
+            n = limited.read_line(&mut line) => Some(n),
+            _ = tx.closed() => None,
+        };
+        let ended = !matches!(read_one, Some(Ok(n)) if n > 0 && line.ends_with('\n'));
+        if ended {
+            break;
+        }
+        let call = match serde_json::from_str::<Incoming>(line.trim()) {
+            Ok(Incoming::Call(call)) => call,
+            Ok(Incoming::Cancel(SessionCancel { cancel })) => {
+                if let Some(work) = lock_work(&work).remove(&cancel) {
+                    work.abort();
+                }
+                continue;
+            }
+            Err(_) => break,
+        };
+        while streams.try_join_next().is_some() {}
+        if let DataRequest::StreamEvents {
+            route,
+            event,
+            params,
+        } = call.request
+        {
+            // The daemon is being replaced: the session reconnects and opens its streams again.
+            // An open one holds no share of the lock, so it never keeps the daemon from that.
+            if lock.try_read().is_err() {
+                break;
+            }
+            let stream = Stream {
+                id: call.id,
+                slot: Arc::clone(&stream_slots).try_acquire_owned().ok(),
+                tx: tx.clone(),
+                broken: Arc::clone(&broken),
+                _running: Running::start(&running),
+                _attached: Arc::clone(&attached),
+            };
+            let (router, grant, work) = (Arc::clone(&router), Arc::clone(&grant), work.clone());
+            let id = call.id;
+            let mut started = lock_work(&work);
+            let task = streams.spawn({
+                let work = Arc::clone(&work);
+                async move {
+                    stream
+                        .answer(&router, &grant, &route, &event, &params)
+                        .await;
+                    lock_work(&work).remove(&id);
+                }
+            });
+            started.insert(id, task);
+            continue;
+        }
+        // At most `MAX_IN_FLIGHT` requests run at once. One past that is refused at once, so
+        // the session is always read and a cancel never waits behind a full session.
+        let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
+            let refused = SessionReply {
+                id: call.id,
+                response: DataResponse::Error {
+                    code: "too_many_requests".to_owned(),
+                    message: "too many requests in flight; the request did not run".to_owned(),
+                },
+            };
+            // A session that has stopped reading its replies is closed, not queued for.
+            if tx.try_send((Outgoing::Reply(refused), None)).is_err() {
+                break;
+            }
+            continue;
+        };
+        // The daemon is being replaced: this request does not run, and the session reconnects.
+        let Ok(active) = Arc::clone(&lock).try_read_owned() else {
+            let refused = SessionReply {
+                id: call.id,
+                response: DataResponse::Error {
+                    code: "daemon_restarting".to_owned(),
+                    message: "the daemon is restarting; the request did not run".to_owned(),
+                },
+            };
+            if let Ok(permit) = tx.reserve().await {
+                permit.send((Outgoing::Reply(refused), None));
+            }
+            break;
+        };
+        let (answer, grant, tx) = (answer.clone(), Arc::clone(&grant), tx.clone());
+        let attached = Arc::clone(&attached);
+        let running = Running::start(&running);
+        let broken = Arc::clone(&broken);
+        // A report the writer has no room for is dropped; it holds no sender either.
+        let reporter = (progress && call.progress).then(|| {
+            let (notes, id) = (notes_tx.downgrade(), call.id);
+            Reporter::new(move |params, alive| {
+                if let Some(notes) = notes.upgrade() {
+                    let report = SessionProgress {
+                        progress: id,
+                        params,
+                    };
+                    let _ = notes.try_send((report, alive));
+                }
+            })
+        });
+        // Answered or cancelled, the request reports nothing more, queued reports included.
+        let ending = reporter.as_ref().map(Reporter::ending);
+        let answer = answer(call.request, grant);
+        let answering = tokio::spawn(progress::scope(reporter, async move {
+            let _ending = ending;
+            answer.await
+        }));
+        lock_work(&work).insert(call.id, answering.abort_handle());
+        let work = Arc::clone(&work);
+        tokio::spawn(async move {
+            let _attached = attached;
+            let answered = answering.await;
+            lock_work(&work).remove(&call.id);
+            let response = match answered {
+                Ok(response) => response,
+                // Cancelled by the session, which waits for no reply.
+                Err(e) if e.is_cancelled() => return,
+                Err(_) => {
+                    broken.notify_one();
+                    return;
+                }
+            };
+            let reply = SessionReply {
+                id: call.id,
+                response,
+            };
+            let _ = tx.send((Outgoing::Reply(reply), Some(active))).await;
+            drop(running);
+            drop(slot);
+        });
+    }
+    drop(streams);
+    // Calls already running finish; their replies go out while the session still reads.
+    drop(tx);
+    let _ = writer.await;
+}
+
+/// One open event stream of a session.
+struct Stream {
+    id: u64,
+    slot: Option<tokio::sync::OwnedSemaphorePermit>,
+    tx: mpsc::Sender<(Outgoing, Guard)>,
+    broken: Arc<tokio::sync::Notify>,
+    _running: Running,
+    _attached: Arc<Attachment>,
+}
+
+impl Stream {
+    /// Sends the stream's events and then the reply that ends it. A session that reads slowly
+    /// slows this down, until the upstream's side has too many waiting and ends the stream.
+    async fn answer(
+        &self,
+        router: &McpRouter,
+        grant: &SessionGrant,
+        route: &str,
+        event: &str,
+        params: &serde_json::Value,
+    ) {
+        let ended = if self.slot.is_none() {
+            Err(Refused::too_many_streams())
+        } else {
+            let (notes, mut heard) = mpsc::channel(1);
+            let passing = async {
+                while let Some(note) = heard.recv().await {
+                    let event = Outgoing::Event(SessionEvent {
+                        event: self.id,
+                        note,
+                    });
+                    if self.tx.send((event, None)).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            let streaming = router.stream_events(route, event, params, grant, notes);
+            tokio::join!(streaming, passing).0
+        };
+        let response = match ended {
+            Ok(()) => DataResponse::Events {
+                result: serde_json::json!({}),
+            },
+            Err(error) => DataResponse::EventsRefused { error },
+        };
+        let reply = SessionReply {
+            id: self.id,
+            response,
+        };
+        let _ = self.tx.send((Outgoing::Reply(reply), None)).await;
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        // As for any request that panicked: the session must not wait for its reply.
+        if std::thread::panicking() {
+            self.broken.notify_one();
+        }
+    }
+}
+
+async fn open(
+    read: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+    write: &mut tokio::net::unix::OwnedWriteHalf,
+    opening: Opening,
+    router: &McpRouter,
+) -> Option<SessionGrant> {
+    let Some(presenter) = parse_presenter(&opening.presenter) else {
+        let _ = write_line(write, &refused("session key is not valid")).await;
+        return None;
+    };
+    let mut nonce = [0u8; 32];
+    getrandom::fill(&mut nonce).ok()?;
+    let challenge = DataResponse::SessionChallenge {
+        nonce: URL_SAFE_NO_PAD.encode(nonce),
+    };
+    write_line(write, &challenge).await.ok()?;
+    let mut line = String::new();
+    tokio::time::timeout(PROOF_WAIT, read.read_line(&mut line))
+        .await
+        .ok()?
+        .ok()?;
+    let proof: SessionProof = serde_json::from_str(line.trim()).ok()?;
+    if !proof_holds(
+        &presenter,
+        &nonce,
+        opening.lease.as_deref(),
+        &proof.signature,
+    ) {
+        let _ = write_line(write, &refused("session proof is not valid")).await;
+        return None;
+    }
+    let grant = match &opening.lease {
+        Some(token) => router.resume_session(token, presenter),
+        None => router.open_session(presenter, scope(opening.routes)),
+    };
+    let grant = match grant {
+        Ok(grant) => grant,
+        Err(e) => {
+            let _ = write_line(write, &refused(&e.to_string())).await;
+            return None;
+        }
+    };
+    let opened = DataResponse::SessionOpened {
+        lease: grant.token(),
+        lease_id: uuid::Uuid::from_bytes(grant.lease_id()).to_string(),
+        expires_at_ms: grant.expires_at_ms(),
+        heartbeats: opening.heartbeats,
+        cancels: opening.cancels,
+        progress: opening.progress,
+        events: opening.events,
+    };
+    write_line(write, &opened).await.ok()?;
+    Some(grant)
+}
+
+/// The routes a new session's lease covers: the ones it asked for, or all.
+fn scope(routes: Option<Vec<String>>) -> RouteScope {
+    match routes {
+        Some(routes) => RouteScope::Only(
+            routes
+                .iter()
+                .filter_map(|r| RouteKey::parse(r).ok())
+                .collect(),
+        ),
+        None => RouteScope::All,
+    }
+}
+
+#[cfg(test)]
+#[path = "session_tests.rs"]
+mod tests;

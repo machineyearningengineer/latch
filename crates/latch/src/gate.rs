@@ -21,6 +21,9 @@ const DEFAULT_GATE_TTL_MS: i64 = 600_000;
 /// How long an MCP tool call waits for an operator to decide its gate.
 pub const GATE_WAIT: Duration = Duration::from_secs(600);
 
+/// How often a call waiting for approval tells its agent so, if the agent asked for progress.
+const WAITING_STATUS: Duration = Duration::from_secs(10);
+
 /// Errors produced during operator presence verification or gate approval.
 #[derive(Debug, Error)]
 pub enum GateError {
@@ -328,10 +331,27 @@ impl GateBroker {
         self.open_gate(lease_id, route, request_digest, display_summary)?;
         let _parked = crate::pipe::mcp::eval::WaitGuard::enter(true);
         let deadline = tokio::time::Instant::now() + wait_timeout;
+        // An agent that asked for progress hears that its call waits, and which gate it is.
+        let mut tell = tokio::time::Instant::now();
+        // Once the wait is over, a waiting note still queued is never written.
+        let waiting = crate::pipe::mcp::progress::Topic::new();
         loop {
             {
                 let store = Store::open(&self.db_path)?;
                 let now = now_unix_ms();
+                if tokio::time::Instant::now() >= tell {
+                    tell += WAITING_STATUS;
+                    // Only while it still waits: not once decided, nor past its expiry.
+                    if let Some(gate) = store
+                        .get_gate_by_lease_digest(lease_id, request_digest)?
+                        .filter(|g| g.status == GateStatus::Pending as i64 && g.expires_at_ms > now)
+                    {
+                        waiting.status(&format!(
+                            "waiting for approval of gate {}",
+                            uuid::Uuid::from_bytes(gate.id)
+                        ));
+                    }
+                }
                 // A gate is approved once and keeps its decider: an approval seen here as
                 // recorded by `decide` is the one consumed. Until then it is not taken.
                 let take = if checked_only {

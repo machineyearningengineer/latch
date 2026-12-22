@@ -72,6 +72,7 @@ for raw in sys.stdin:
                 require_env: Vec::new(),
                 oauth: None,
                 actions: BTreeMap::new(),
+                silence_secs: None,
             },
         );
         cfg.save(&paths.config_file).unwrap();

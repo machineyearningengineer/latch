@@ -1,0 +1,244 @@
+//! A pooled stdio child's exchanges when calls are dropped halfway.
+
+use std::time::Duration;
+
+use super::*;
+
+/// A child that answers each request in order; it answers a request whose `size` argument is
+/// set with a reply that long, which it writes before reading anything more.
+const SEQUENTIAL: &str = r#"
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("id") is None:
+        continue
+    if msg["method"] == "initialize":
+        res = {"protocolVersion": "2025-11-25", "capabilities": {}, "serverInfo": {"name": "s", "version": "1"}}
+    else:
+        size = ((msg.get("params") or {}).get("arguments") or {}).get("size", 0)
+        res = {"content": [{"type": "text", "text": "x" * size}]}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": res}) + "\n")
+    sys.stdout.flush()
+"#;
+
+async fn sequential_child() -> (StdioProcess, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("latch-stdio-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("seq.py");
+    std::fs::write(&script, SEQUENTIAL).unwrap();
+    let cfg: RouteConfig = serde_json::from_value(json!({
+        "kind": "stdio",
+        "command": "python3",
+        "args": [script.display().to_string()],
+        "silence_secs": 20,
+    }))
+    .unwrap();
+    let ring = Arc::new(Mutex::new(VecDeque::new()));
+    let proc = StdioProcess::spawn_and_init("seq", &cfg, ring)
+        .await
+        .unwrap();
+    (proc, dir)
+}
+
+/// A call dropped while the child writes its long reply leaves the child blocked on a full
+/// stdout. The next call's long request is still written, because its reply is read meanwhile:
+/// neither side waits on the other.
+#[tokio::test]
+async fn a_long_reply_left_unread_never_blocks_the_next_call() {
+    let (mut proc, dir) = sequential_child().await;
+    let big = 4 << 20;
+    let args = json!({"name": "t", "arguments": {"size": big}});
+    let (id, line) = proc.frame("tools/call", Some(args)).unwrap();
+    // The first call is dropped as soon as it was sent, its long reply unread.
+    proc.stdin.write(line, None, None).await.unwrap();
+    let _ = id;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let padding = "y".repeat(big);
+    let args = json!({"name": "t", "arguments": {"pad": padding}});
+    let (id, line) = proc.frame("tools/call", Some(args)).unwrap();
+    let reply = tokio::time::timeout(
+        Duration::from_secs(15),
+        proc.exchange(id, line, "tools/call", None, None),
+    )
+    .await
+    .expect("the call and the unread reply blocked each other")
+    .unwrap();
+    assert!(reply["content"].is_array(), "{reply}");
+    let _ = proc.child.kill().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A child that answers `initialize`, then reads nothing for a second and a half, then logs
+/// every line it reads to the file named by its first argument.
+const LATE_READER: &str = r#"
+import json, sys, time
+msg = json.loads(sys.stdin.readline())
+res = {"protocolVersion": "2025-11-25", "capabilities": {}, "serverInfo": {"name": "s", "version": "1"}}
+sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": res}) + "\n")
+sys.stdout.flush()
+time.sleep(1.5)
+with open(sys.argv[1], "a") as log:
+    for line in sys.stdin:
+        log.write(json.loads(line).get("method", "?") + "\n")
+        log.flush()
+"#;
+
+/// A call whose read fails, here on silence, while its line still waits for room is never
+/// written once the child reads again.
+#[tokio::test]
+async fn a_call_that_went_silent_before_it_was_written_never_leaves() {
+    let dir = std::env::temp_dir().join(format!("latch-stdio-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (script, log) = (dir.join("late.py"), dir.join("read.log"));
+    std::fs::write(&script, LATE_READER).unwrap();
+    let cfg: RouteConfig = serde_json::from_value(json!({
+        "kind": "stdio",
+        "command": "python3",
+        "args": [script.display().to_string(), log.display().to_string()],
+        "silence_secs": 1,
+    }))
+    .unwrap();
+    let ring = Arc::new(Mutex::new(VecDeque::new()));
+    let mut proc = StdioProcess::spawn_and_init("late", &cfg, ring)
+        .await
+        .unwrap();
+    // A line of latch's own fills the pipe, so the call waits behind it.
+    let filler = format!(
+        "{{\"method\":\"filler\",\"pad\":\"{}\"}}\n",
+        "z".repeat(512 << 10)
+    );
+    proc.stdin.queue(filler.into_bytes());
+    let (id, line) = proc
+        .frame("tools/call", Some(json!({"name": "t"})))
+        .unwrap();
+    let res = proc.exchange(id, line, "tools/call", None, None).await;
+    assert!(matches!(res, Err(McpError::OutcomeUnknown(_))), "{res:?}");
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let read = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        !read.contains("tools/call"),
+        "the call left after its read failed: {read}"
+    );
+    assert!(read.contains("filler"), "{read}");
+    let _ = proc.child.kill().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A child that answers `initialize`, then, reading nothing more, keeps answering requests it
+/// was never sent.
+const EARLY_REPLIER: &str = r#"
+import json, sys, time
+msg = json.loads(sys.stdin.readline())
+res = {"protocolVersion": "2025-11-25", "capabilities": {}, "serverInfo": {"name": "s", "version": "1"}}
+sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": res}) + "\n")
+sys.stdout.flush()
+step = 0
+while True:
+    step += 1
+    for n in range(1, 50):
+        if sys.argv[1] == "progress":
+            note = {"progressToken": n, "progress": step}
+            out = {"jsonrpc": "2.0", "method": "notifications/progress", "params": note}
+        else:
+            out = {"jsonrpc": "2.0", "id": n, "result": {"early": True}}
+        sys.stdout.write(json.dumps(out) + "\n")
+    sys.stdout.flush()
+    time.sleep(0.2)
+"#;
+
+/// Replies to a request not yet written are passed over, and neither they nor progress on it
+/// hold the call past its silence window.
+#[tokio::test]
+async fn replies_to_an_unsent_request_never_extend_its_silence() {
+    for kind in ["reply", "progress"] {
+        an_unsent_request_goes_silent(kind, false).await;
+    }
+}
+
+/// A child that read part of a request and stopped, reporting progress on it, still lets the
+/// call go silent: progress counts once the whole request is in.
+#[tokio::test]
+async fn progress_on_a_half_written_request_never_extends_its_silence() {
+    an_unsent_request_goes_silent("progress", true).await;
+}
+
+async fn an_unsent_request_goes_silent(kind: &str, partial: bool) {
+    let dir = std::env::temp_dir().join(format!("latch-stdio-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("early.py");
+    std::fs::write(&script, EARLY_REPLIER).unwrap();
+    let cfg: RouteConfig = serde_json::from_value(json!({
+        "kind": "stdio",
+        "command": "python3",
+        "args": [script.display().to_string(), kind],
+        "silence_secs": 1,
+    }))
+    .unwrap();
+    let ring = Arc::new(Mutex::new(VecDeque::new()));
+    let mut proc = StdioProcess::spawn_and_init("early", &cfg, ring)
+        .await
+        .unwrap();
+    // The child reads nothing more: a line of latch's own fills the pipe, so the call waits;
+    // or, partial, the call's own long line goes in only in part.
+    let pad = "z".repeat(2 << 20);
+    if !partial {
+        let filler = format!(
+            "{{\"method\":\"filler\",\"pad\":\"{}\"}}\n",
+            &pad[..512 << 10]
+        );
+        proc.stdin.queue(filler.into_bytes());
+    }
+    let params = match partial {
+        true => json!({"name": "t", "arguments": {"pad": pad}}),
+        false => json!({"name": "t"}),
+    };
+    let (id, line) = proc.frame("tools/call", Some(params)).unwrap();
+    let res = tokio::time::timeout(
+        Duration::from_secs(5),
+        proc.exchange(id, line, "tools/call", None, None),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("early {kind} held the call past its silence window"));
+    assert!(matches!(res, Err(McpError::OutcomeUnknown(_))), "{res:?}");
+    let _ = proc.child.kill().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+const STOPS_READING: &str = r#"
+import json, sys, time
+msg = json.loads(sys.stdin.readline())
+ask = {"jsonrpc": "2.0", "id": "z" * (512 << 10), "method": "roots/list"}
+res = {"protocolVersion": "2025-11-25", "capabilities": {}, "serverInfo": {"name": "s", "version": "1"}}
+sys.stdout.write(json.dumps(ask) + "\n")
+sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": res}) + "\n")
+sys.stdout.flush()
+time.sleep(60)
+"#;
+
+/// A child that stops reading while latch's refusal of its request fills the pipe fails its
+/// start within its silence window, not waiting for ever to be told it started.
+#[tokio::test]
+async fn a_child_that_stops_reading_fails_its_start() {
+    let dir = std::env::temp_dir().join(format!("latch-stdio-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("stops.py");
+    std::fs::write(&script, STOPS_READING).unwrap();
+    let cfg: RouteConfig = serde_json::from_value(json!({
+        "kind": "stdio",
+        "command": "python3",
+        "args": [script.display().to_string()],
+        "silence_secs": 1,
+    }))
+    .unwrap();
+    let ring = Arc::new(Mutex::new(VecDeque::new()));
+    let start = StdioProcess::spawn_and_init("stops", &cfg, ring);
+    let res = tokio::time::timeout(Duration::from_secs(5), start)
+        .await
+        .expect("the start waited past its silence window");
+    assert!(
+        matches!(res, Err(McpError::Process(ref e)) if e.contains("stopped reading before")),
+        "{:?}",
+        res.err()
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}

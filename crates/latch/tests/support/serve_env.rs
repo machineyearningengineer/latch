@@ -40,7 +40,8 @@ impl Env {
         let mut c = Command::new(self.bin);
         c.env(Self::home_key(), &self.state)
             .env(Self::key_env(), &self.key)
-            .env_remove(brand::LEASE_ENV);
+            .env_remove(brand::LEASE_ENV)
+            .env_remove("ACP_SESSION_TAG");
         c
     }
 
@@ -56,7 +57,8 @@ impl Env {
             .env("T", &self.tmp)
             .env(Self::home_key(), &self.state)
             .env(Self::key_env(), &self.key)
-            .env_remove(brand::LEASE_ENV);
+            .env_remove(brand::LEASE_ENV)
+            .env_remove("ACP_SESSION_TAG");
         c
     }
 
@@ -76,19 +78,42 @@ impl Env {
         let server = self.tmp.join("srv.py");
         std::fs::write(
             &server,
-            r#"import json, sys
+            r#"import json, os, sys, time
+calls = 0
 for line in sys.stdin:
     msg = json.loads(line)
     mid, method = msg.get("id"), msg.get("method")
     if mid is None:
+        if method == "notifications/cancelled":
+            open(sys.argv[1] + ".cancelled", "a").write("%s\n" % msg["params"].get("requestId"))
         continue
     if method == "initialize":
         res = {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}, "serverInfo": {"name": "m", "version": "1"}}
     elif method == "tools/list":
-        res = {"tools": [{"name": "write_thing", "inputSchema": {"type": "object", "properties":{"x":{"type":"integer"},"operation":{"type":"string"}}}}]}
+        res = {"tools": [{"name": "write_thing", "inputSchema": {"type": "object", "properties":{"x":{"type":"integer"},"operation":{"type":"string"},"input":{"type":"object"}}}}]}
     elif method == "tools/call":
-        open(sys.argv[1], "a").write("called\n")
-        res = {"content": [{"type": "text", "text": "wrote:" + json.dumps(msg["params"].get("arguments"))}], "isError": False}
+        given = (msg["params"].get("arguments") or {}).get("input", {})
+        open(sys.argv[1] + ".received", "a").write("%s\n" % mid)
+        for _ in range(int(given.get("noise", 0) * 2)):
+            sys.stdout.write("noise\n\n" + json.dumps({"jsonrpc": "2.0", "method": "notifications/message",
+                "params": {"level": "info", "data": "busy"}}) + "\n")
+            sys.stdout.flush()
+            time.sleep(0.5)
+        time.sleep(given.get("sleep", 0))
+        token = (msg["params"].get("_meta") or {}).get("progressToken")
+        steps = int(given.get("progress", 0) * 2)
+        for step in range(steps):
+            if token is not None:
+                sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/progress",
+                    "params": {"progressToken": token, "progress": step, "total": steps,
+                        "message": "step %d" % step}}) + "\n")
+                sys.stdout.flush()
+            time.sleep(0.5)
+        open(sys.argv[1], "a").write("called " + json.dumps(msg["params"].get("_meta")) + "\n")
+        calls += 1
+        open(sys.argv[1] + ".pids", "a").write("%d\n" % os.getpid())
+        res = {"content": [{"type": "text", "text": "wrote:" + json.dumps(msg["params"].get("arguments"))},
+            {"type": "text", "text": "process %d call %d" % (os.getpid(), calls)}], "isError": False}
     else:
         continue
     sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": res}) + "\n")
@@ -97,10 +122,16 @@ for line in sys.stdin:
         )
         .unwrap();
         std::fs::create_dir_all(&self.state).unwrap();
+        // `extra` may set its own lifecycle.
+        let lifecycle = if extra.contains("lifecycle =") {
+            ""
+        } else {
+            "lifecycle = \"keep-alive\"\n"
+        };
         std::fs::write(
             self.state.join(brand::CONFIG_FILE),
             format!(
-                "[routes.mock]\nkind = \"stdio\"\ncommand = \"/usr/bin/python3\"\nargs = [\"{}\", \"{}\"]\nlifecycle = \"keep-alive\"\ngate_tools = [\"write_thing\"]\n{extra}",
+                "[routes.mock]\nkind = \"stdio\"\ncommand = \"/usr/bin/python3\"\nargs = [\"{}\", \"{}\"]\n{lifecycle}gate_tools = [\"write_thing\"]\n{extra}",
                 server.display(),
                 self.upstream_calls().display()
             ),
@@ -170,10 +201,15 @@ pub struct Serve {
 impl Serve {
     /// `after` runs in the agent host once `mcp serve` exits.
     pub fn spawn(env: &Env, after: &str) -> Self {
+        Self::spawn_as(env, r#""$BIN" mcp serve"#, after)
+    }
+
+    /// Like [`Self::spawn`], with `serve` as the shell command that runs the server.
+    pub fn spawn_as(env: &Env, serve: &str, after: &str) -> Self {
         use std::io::BufRead;
         use std::process::Stdio;
         let mut child = env
-            .sh(&format!(r#""$BIN" mcp serve; {after} true"#))
+            .sh(&format!("{serve}; {after} true"))
             .current_dir(&env.tmp)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

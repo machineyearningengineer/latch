@@ -99,9 +99,25 @@ jobs:
       - run: sh scripts/formal-tools.sh quint
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Replay 100 traces
+      # The pinned seed's traces reach every race, so coverage is required of
+      # them; the random traces explore and their coverage is reported.
+      - name: Replay 100 traces from the pinned seed, then 100 random ones
         run: |
           eval "$(sh scripts/formal-tools.sh env)"
-          set -o pipefail
-          QUINT_VERBOSE=1 cargo test -p latch-connect --test p1 -- --ignored --exact p1_random_traces --nocapture 2>&1 | tee "$RUNNER_TEMP/replay.log" | grep -E "Generating|Reproduce|test result|panicked" || true
-          node spec/p1/replay-check.mjs "$RUNNER_TEMP/replay.log" 100
+          for test in p1_pinned_traces p1_random_traces; do
+            log="$RUNNER_TEMP/$test.log"
+            rc=0
+            QUINT_VERBOSE=1 cargo test -p latch-connect --test p1 -- --ignored --exact "$test" --nocapture > "$log" 2>&1 || rc=$?
+            # A summary for the job log; the full log is checked below.
+            grep -E "Generating|Reproduce|test result|panicked" "$log" || true
+            if [ "$rc" != 0 ]; then
+              tail -200 "$log"
+              echo "::error::the P1 replay $test exited with $rc"
+              exit 1
+            fi
+            if [ "$test" = p1_pinned_traces ]; then
+              node spec/p1/replay-check.mjs "$log" 100 --cover
+            else
+              node spec/p1/replay-check.mjs "$log" 100
+            fi
+          done

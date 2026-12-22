@@ -1,13 +1,18 @@
 //! Unified multi-version MCP router enforcing `AuthorizedHop`, `hide` filtering, and compact mode.
 
 mod call;
+pub(crate) mod caller_meta;
 #[cfg(test)]
 mod catalog_tests;
+mod discovery;
 pub mod eval;
 mod eval_host;
+pub mod events;
 pub mod extensions;
 pub mod http;
+pub mod progress;
 pub mod protocol;
+pub mod session;
 pub mod stdio;
 pub mod tasks;
 mod ungated;
@@ -113,7 +118,10 @@ pub struct McpRouter {
     eval_pool: EvalPool,
     gates: GateBroker,
     catalog: tokio::sync::Mutex<HashMap<String, CatalogSlot>>,
+    slow_routes: discovery::SlowRoutes,
     ungated_calls: ungated::UngatedCalls,
+    /// Open daemon connections per agent session: its upstream connections go once none is.
+    attached: session::Attached,
 }
 
 /// The `error` of a JSON-RPC response.
@@ -144,15 +152,78 @@ pub(crate) fn reply_error(msg: &Value) -> ReplyError<'_> {
 /// withdrawing the call must assume it ran. A script that has stopped, whose batch failed or
 /// whose earlier call has an unknown outcome sends nothing more.
 pub(crate) fn mark_dispatch() -> Result<(), McpError> {
+    // A session revoked or expired while the call waited (for its process, a session or a
+    // gate) sends nothing.
+    if let Ok(Some(Err(e))) = SESSION.try_with(|check| check.as_ref().map(|c| c.verify())) {
+        return Err(e);
+    }
     eval::note_dispatch().map_err(|reason| McpError::Upstream(format!("not sent: {reason}")))?;
     let _ = SENT.try_with(|sent| sent.store(true, std::sync::atomic::Ordering::SeqCst));
     Ok(())
+}
+
+/// What checks the running call's agent session again, if it has one, as [`mark_dispatch`]
+/// does: for anything sent upstream on the call's behalf after it left.
+pub(crate) fn dispatch_check() -> Option<session::SessionCheck> {
+    SESSION.try_with(Clone::clone).ok().flatten()
+}
+
+/// What checks again, just before a call's line starts out, both its agent session and whether
+/// its script may still send it: a call marked and then queued behind another's write.
+pub(crate) fn dispatch_recheck() -> Option<Box<dyn Fn() -> Result<(), McpError> + Send + Sync>> {
+    let session = dispatch_check();
+    let script = eval::dispatch_recheck();
+    if session.is_none() && script.is_none() {
+        return None;
+    }
+    Some(Box::new(move || {
+        if let Some(check) = &session {
+            check.verify()?;
+        }
+        if let Some(script) = &script {
+            script().map_err(|reason| McpError::Upstream(format!("not sent: {reason}")))?;
+        }
+        Ok(())
+    }))
+}
+
+/// Asks the upstream to report progress on a `tools/call`, so a long call that keeps reporting
+/// never goes silent. The token is the request's own id, unique on its connection.
+pub(crate) fn ask_progress(method: &str, params: Option<Value>, id: u64) -> Option<Value> {
+    let mut params = params?;
+    if method == "tools/call"
+        && let Some(object) = params.as_object_mut()
+    {
+        let meta = object
+            .entry("_meta")
+            .or_insert_with(|| Value::Object(Default::default()));
+        if let Some(meta) = meta.as_object_mut() {
+            meta.insert("progressToken".to_owned(), Value::from(id));
+        }
+    }
+    Some(params)
+}
+
+/// Longest message read from an upstream: a line on stdio, a body over HTTP.
+pub(crate) const MAX_UPSTREAM_MESSAGE: usize = 16 * 1024 * 1024;
+
+/// Whether `msg` reports progress on the request whose token is `id`: the only message, other
+/// than the answer, that shows the request is still being worked on.
+pub(crate) fn reports_progress(msg: &Value, id: u64) -> bool {
+    msg.get("method").and_then(Value::as_str) == Some("notifications/progress")
+        && msg
+            .get("params")
+            .and_then(|p| p.get("progressToken"))
+            .and_then(Value::as_u64)
+            == Some(id)
 }
 
 tokio::task_local! {
     /// Set once the call the router is running has been written to its upstream, so a call
     /// dropped before its reply is audited as an unknown outcome.
     static SENT: std::sync::Arc<std::sync::atomic::AtomicBool>;
+    /// The agent session the running call belongs to, checked again by [`mark_dispatch`].
+    static SESSION: Option<session::SessionCheck>;
 }
 
 impl McpRouter {
@@ -198,7 +269,9 @@ impl McpRouter {
             eval_pool: EvalPool::new(),
             gates,
             catalog: Default::default(),
+            slow_routes: Default::default(),
             ungated_calls: ungated::UngatedCalls::default(),
+            attached: Default::default(),
         });
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let weak = Arc::downgrade(&router);
@@ -245,6 +318,7 @@ impl McpRouter {
         sync_accounts(&store, self.owner_id, &cfg)?;
         let mut current = self.config.write().await;
         self.catalog.lock().await.clear();
+        self.slow_routes.clear();
         self.stdio_pool.retain_unchanged(&cfg).await;
         *current = cfg;
         Ok(())
@@ -373,49 +447,6 @@ impl McpRouter {
         Ok(visible)
     }
 
-    /// Searches visible tools across one or all routes for `--compact` discovery (`search`).
-    pub async fn search_tools(
-        &self,
-        query: &str,
-        route_filter: Option<&str>,
-    ) -> Result<Vec<NamespacedTool>, McpError> {
-        self.search_scoped(query, route_filter, None).await
-    }
-
-    async fn search_scoped(
-        &self,
-        query: &str,
-        route_filter: Option<&str>,
-        allowed: Option<&BTreeSet<String>>,
-    ) -> Result<Vec<NamespacedTool>, McpError> {
-        let routes: Vec<String> = match route_filter {
-            Some(r) => vec![r.to_owned()],
-            None => self.config.read().await.routes.keys().cloned().collect(),
-        };
-        let needle = query.to_ascii_lowercase();
-        let mut matches = Vec::new();
-        for r in routes {
-            if allowed.is_some_and(|a| !a.contains(&r)) {
-                continue;
-            }
-            let Ok(tools) = self.list_tools(&r).await else {
-                continue;
-            };
-            for tool in tools {
-                let hay_name = tool.wire_name.to_ascii_lowercase();
-                let hay_desc = tool
-                    .description
-                    .as_deref()
-                    .unwrap_or_default()
-                    .to_ascii_lowercase();
-                if needle.is_empty() || hay_name.contains(&needle) || hay_desc.contains(&needle) {
-                    matches.push(tool);
-                }
-            }
-        }
-        Ok(matches)
-    }
-
     /// Authorizes via `latch_kernel::authorize_hop` and executes a tool call, recording an audit event.
     pub async fn call_tool(
         &self,
@@ -432,29 +463,41 @@ impl McpRouter {
         hop: AuthorizedHop<'frame>,
         route_cfg: &RouteConfig,
         arguments: Value,
+        meta: Option<&caller_meta::UpstreamMeta>,
+        session: Option<[u8; 16]>,
     ) -> Result<McpCallResult, McpError> {
         let RequestTarget::McpTool { route, tool, .. } = &hop.frame().target else {
             return Err(McpError::Protocol("expected MCP tool target".to_owned()));
         };
         // Each transport marks the call dispatched right before writing it, after any wait for
-        // its process or session (`mark_dispatch`).
+        // its process or session (`mark_dispatch`). An agent session's call uses its own upstream
+        // process or session.
         match route_cfg.kind.as_str() {
             "stdio" => {
                 self.stdio_pool
-                    .call_tool(route.as_str(), route_cfg, tool.as_str(), arguments)
+                    .call_tool_with_meta(
+                        route.as_str(),
+                        session,
+                        route_cfg,
+                        tool.as_str(),
+                        arguments,
+                        meta,
+                    )
                     .await
             }
             "http" | "oauth2" => {
                 match self
                     .http_client
-                    .call_tool(
+                    .call_tool_with_meta(
                         &self.paths.db_file,
                         &self.master_key,
                         self.owner_id,
                         route.as_str(),
+                        session,
                         route_cfg,
                         tool.as_str(),
                         arguments,
+                        meta,
                     )
                     .await
                 {
@@ -486,10 +529,12 @@ impl McpRouter {
     /// Revokes a route immediately: kills pooled stdio child, clears pinned session, and clears
     /// cached OAuth session tokens while preserving operator-sealed `api-key` secrets.
     pub async fn revoke_route(&self, route: &str) -> Result<bool, McpError> {
+        http::note_route_revoked(route);
         self.catalog.lock().await.remove(route);
         let killed = self.stdio_pool.kill_route(route).await;
         let store = Store::open(&self.paths.db_file)?;
-        let cleared_session = store.delete_upstream_session(route, "default")?;
+        // Every session's pin on the route, not only the shared one.
+        let cleared_session = store.delete_route_upstream_sessions(route)? > 0;
         let cleared_secret = match store.get_account(self.owner_id, route)? {
             Some(acct) if acct.kind == "oauth2" => store.delete_secret(acct.id)?,
             _ => false,
@@ -497,8 +542,13 @@ impl McpRouter {
         Ok(killed || cleared_session || cleared_secret)
     }
 
-    /// Reaps all pooled child processes cleanly.
+    /// Reaps all pooled child processes cleanly, once every credential refresh running in this
+    /// process has stored its result.
     pub async fn shutdown(&self) {
+        http::drain_cancels(http::CANCEL_WAIT).await;
+        if !crate::custody::refresh::drain_refreshes(crate::custody::refresh::REFRESH_DRAIN).await {
+            eprintln!("warning: a token refresh was still running when latch stopped");
+        }
         self.stdio_pool.shutdown_all().await;
     }
 

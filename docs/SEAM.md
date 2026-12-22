@@ -217,6 +217,62 @@ transcript.
   a site without a recipe never syncs; it uses live sign-in. Unknown storage
   is rejected. Recipes are versioned; a jar records the recipe version it
   was exported under, and the host refuses a version it does not have.
+- **Recipe schema.** A recipe is a `SiteRecipe` (`seam/v1`). It holds:
+  - its site, which is the registrable domain (eTLD+1; review checks it,
+    since the public suffix list is not part of the contract);
+  - its version;
+  - its https origins (at most 8);
+  - the cookies by name, domain, host-only flag, path and partition (a
+    CHIPS cookie's top-level site and cross-site ancestry, as Chrome's
+    `CookiePartitionKey` gives them);
+  - localStorage keys, IndexedDB records (database, store, canonical JSON
+    key) and OPFS files, by origin;
+  - a logged-in check: fetch a URL at one of the origins; logged in means
+    a listed status and, when the recipe gives a signed-out path, a final
+    path that is not it.
+
+  localStorage, IndexedDB and OPFS items are the origin's first-party
+  storage in a top-level context. Partitioned (third-party) storage is
+  never exported or imported.
+
+  The schema stage (`schema.invalid`) refuses:
+  - any other kind of storage;
+  - an item named twice;
+  - a non-canonical IndexedDB key;
+  - a cookie path or signed-out path the browser would rewrite (`%`,
+    `\`, or a `.` or `..` segment), and a `.` or `..` OPFS name;
+  - a `__Host-` or `__Host-Http-` cookie that is not host-only at `/`.
+
+  `check_recipe` / `checkRecipe` then refuses (`meaning.not_in_recipe`):
+  - an origin that is not https at or below the site;
+  - a cookie partitioned under anything but the site;
+  - storage at an origin the recipe does not list;
+  - a host-only cookie whose domain is not an origin's host;
+  - another cookie whose domain is not that host or a parent domain of it
+    at or below the site, or that is an IP address;
+  - a check URL at another origin.
+
+  A recipe names no DBSC cookie, passkey or rotating OAuth refresh token.
+  Review of each checked-in recipe keeps it so, since the schema cannot
+  tell those apart.
+- **Jar contents.** A sealed jar's plaintext is a `JarContents`: the site,
+  the recipe version, and the values of the items the recipe names, with
+  each cookie's attributes. It is at most 524272 bytes, the 512 KiB
+  ciphertext limit less the tag (`parse.too_large`); the extension checks
+  this before it seals. It holds at least one item, each once. Its
+  cookies obey the browser's rules: a partitioned, `SameSite=None`,
+  `__Secure-`, `__Host-`, `__Http-` or `__Host-Http-` cookie is secure, an
+  `__Http-` or `__Host-Http-` cookie is HttpOnly, and name and value
+  together are at most 4096 bytes. An IndexedDB value is JSON (`schema.invalid`).
+  The host opens it, then refuses it whole unless its site and version are
+  the recipe's and every item matches one the recipe names
+  (`check_jar_contents` / `checkJarContents`, `meaning.not_in_recipe`). A
+  jar may hold fewer items than its recipe. For a store with an inline key
+  path, the importer extracts the key from the value before it writes and
+  refuses the record unless a key is there and equals the declared one; it
+  never lets the store generate a key.
+- `fixtures/{accept,reject}/{recipe,jar}-*` pin good and bad recipes and
+  jars, with synthetic values.
 - Import accepts a jar only for its recipe's origins. Latch decides who may
   use jars and can revoke; it never receives the values.
 - If the host's browser already has a valid session for the site, an
@@ -241,6 +297,65 @@ transcript.
   need their own grant: a person approves provider, site and Identity
   together, sees the provider's retention terms, and gets a deletion step.
   Off by default.
+
+**Sync channel.** A paired browser extension and its relay host speak
+`SyncToHost` and `SyncToExtension` (capability `seam.sync`); P5 settles
+what they mean (Formal models).
+- Framing: one JSON object per line on the connection the extension paired
+  over (C1, pairing; F1 picks the transport), each line at most 1 MiB and
+  decoded in the four stages (Wire).
+- The extension sends `frame`: an envelope of payload type `sync`, signed
+  by its device key, whose payload is a `SyncFrame`: `jar`, `logout`,
+  `select`, `delete` or a `state` read. Every frame but `state` carries the
+  key's next sequence number (from 1) and the device's logout count. The
+  host replies `reply`: an envelope of payload type `sync_reply`, signed by
+  the host key, whose payload is a `SyncReply`: the `outcome` for that
+  frame's sequence number, or the answer to a `state` read, each with the
+  host's `SyncState` as that key may read it. Nothing on this channel
+  carries a jar to the extension.
+- The host opens a frame with the keys paired with it
+  (`auth.unknown_key`, `auth.bad_signature`, `auth.wrong_payload_type`)
+  and decides it in the order `SyncOutcome` lists. A reject before the
+  decision is an `error` reply; the connection stays open.
+- The extension checks a reply's envelope with the host key, then that it
+  answers one of this key's open frames or reads
+  (`meaning.unknown_operation`) and carries a state no older than the last
+  it applied (`meaning.stale_sequence`).
+- A jar's values travel only in `sealed`: HPKE (RFC 9180) base mode,
+  DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305, to the host's
+  current sealing key, which the jar names. `info` is
+  `latch-seam/v1/sync-jar`. The associated data is `latch-seam/v1/sync-jar\0`
+  then six fields, each as its UTF-8 bytes after a 4-byte big-endian
+  length: the device key's ID as its base64url text, `site`, and `epoch`,
+  `recipe_version`, `logouts` and `exported_at_ms` as decimal strings
+  without leading zeros. So a sealed jar opens only under the site, epoch,
+  recipe version, logout count and export time it was sealed for, from the
+  device that sealed it; `seq` and `replace` are bound by the frame's
+  signature, not the seal. The host opens it only when it decides
+  `import`; if it does not open, the host replies `error` with
+  `auth.bad_signature` and imports nothing. The plaintext is a
+  `JarContents`, checked against the recipe (above) before import.
+- Membership: after a device key pairs, the host sends the provider
+  `member_request` (`HostToProvider`) with the key and the device's label,
+  again after every `welcome` until the provider grants or revokes it. The
+  provider sends `member` (`ProviderToHost`), an envelope of payload type
+  `member` signed by the provider key, once the person grants it, and again
+  after every `welcome` for each granted key the host asked about that is
+  not revoked. A grant lost on the wire is recovered by revocation sync,
+  without a reconnect: with each `revocation_sync` the host sends
+  `member_request` again for every paired key it has neither a grant nor
+  a revoke for, and the provider sends `member` for each of those it has
+  granted before it sends the `revocations` answer, so a sync that
+  completes has every grant made before it (P5's `pull`). The host
+  accepts a grant only for a key it asked about
+  (`meaning.unknown_operation`). Removal is a `device` revoke (C5).
+- `fixtures/{accept,reject}/sync-*` pin each outcome, each pair of
+  outcomes next to each other in that order, and each reject; both
+  runners decide each frame against the host state its context gives. A
+  reply's state must be one a host can hold: a locked switch is off and
+  each site appears once (`schema.invalid`). A delete needs no recipe: a
+  site whose recipe is gone can still be deleted.
+  Every value in them is synthetic.
 
 ### C3. Authorizing browser actions
 
@@ -365,13 +480,13 @@ or `unknown`.
 Spend caps and OAuth exist only with latch. The shared acceptance suite
 asserts every row above for both providers from
 `seam/v1/suite/policy-matrix.json`; latch-only assertions are declared by
-capability (Wire). Where the table is silent, the suite assumes, pending
-Owen's confirmation: on a site without a grant, `read` at `strict` and
-`input` at `strict` and `default` ask as `navigate` does at that level
-(every time at `strict`; once, then a standing grant, at `default`); input
-to a password field with the type switch off is denied (`policy`) at every
-level; at `trusted`, an operation the person's relaxation does not name is
-decided as at `default`.
+capability (Wire). Where the table is silent, Owen decided (2026-12-22):
+on a site without a grant, `read` at `strict` and `input` at `strict` and
+`default` ask as `navigate` does at that level (every time at `strict`;
+once, then a standing grant, at `default`); input to a password field with
+the type switch off is denied (`policy`) at every level; at `trusted`, an
+operation the person's relaxation does not name is decided as at
+`default`.
 
 ### C4. One approval inbox
 
@@ -621,9 +736,10 @@ fallback from latch to built-in mode. Supported window: the current and
 previous release of each tool. A capability is retired only when no
 release in that window needs it. A capability's messages freeze when the
 first release offering it ships. Until then they may still change without
-a new capability, and Relay's pin bump carries the change. `seam.provider`
-and `seam.lease` have not shipped (latch's latest release, v0.2.1,
-predates them), which is how `receipt_answer` gained `pending`.
+a new capability, and Relay's pin bump carries the change. `seam.provider`,
+`seam.lease` and `seam.sync` have not shipped (latch's latest release,
+v0.2.1, predates them), which is how `receipt_answer` gained `pending` and
+the provider channel gained `member_request` and `member`.
 
 **Relay's pin.** `cargo xtask seam export` copies the `seam/` tree of
 `HEAD` from its committed blobs, regular files only, LF only, with a `SHA256SUMS` manifest of every file; the digest is
@@ -703,6 +819,96 @@ Where the prose was silent, P6 decides:
   its `latest_seq` still raises the head (the validators do the same);
 - the heartbeat timeout counts from a heartbeat's issue time.
 
+P5 is in [spec/p5](../spec/p5/README.md) with its CI job. It has no driver
+yet: replay comes with lanes F1 and F2, and its README maps each model
+action to the sync channel (C2). Where the prose was silent, P5
+decides:
+- sync frames go one way, extension to relay host; the host never sends a
+  jar anywhere, and an extension learns the host's sync state (switch,
+  sealing key, site epoch, its membership) from the host's signed reply;
+- a device becomes a member only by pairing with the relay host and then
+  the provider's member grant for that key; removal is a `device` revoke in
+  the revocation log and is permanent for that key, so a late grant never
+  undoes it; device key rotation is removal plus a new pairing. The
+  revocation log position the host has applied is the membership's removal
+  fence; grants only add, and revocation sync fetches them too, so a lost
+  grant only delays admission;
+- the host takes a jar, select or delete only while it could admit an agent
+  operation (provider channel up, revocation log synced, a fresh
+  heartbeat), so a removed device's jar gets in at most the heartbeat
+  timeout after the removal (P1's bound). Until then a lost device is a
+  member: its consent to replace a session counts like any member's, and it
+  can put back any session it holds, even one its person logged out of;
+  removal does not delete what it put there in time;
+  the provider channel's welcome and heartbeats raise the head as in P6;
+- every frame carries a per-key sequence number; the host keeps the highest
+  it has seen from each key and refuses a jar or select not above it. An
+  extension signs each send afresh and never resends a refused jar or
+  select: it exports its current session again, or the person selects
+  again. An extension shows the site unselected once the host's state
+  shows it unselected with its select neither queued nor in flight (the
+  host's last sequence number for the key is below the select's). It
+  queues a delete refused as busy or unavailable again while it still knows
+  that epoch, and drops queued jars and selects when it learns sync is off;
+- every frame carries the device's logout count, and the host stores it
+  with a jar, with the key that sent it. A logout applies by that count,
+  whatever its sequence number, its arrival order or the switch, from any
+  key paired with the host, granted or not yet, removed or not, and raises
+  that key's sequence number: the host deletes the stored jar, the browser
+  session, the previous copies and an import in progress that came from
+  that device, through that key or one the device held before it, with a
+  lower count. It leaves another device's session, a live sign-in, and what
+  the device's newer key sent, so a removed key has no say over its
+  replacement. The host knows which keys are one device because the person
+  says so when the device pairs again. The host keeps the highest logout
+  count it has seen from each key and refuses, as a replay, a jar from that
+  key with a lower count, so a jar made before a logout never lands after
+  it. The extension drops queued jars at logout;
+- a jar names the sealing key it was sealed to, its site epoch, recipe
+  version and export time; the host refuses a retired sealing key (destroyed at
+  rotation, with no grace period: the extension re-exports), another site
+  epoch, an unknown recipe version and an export older than the 24 hour
+  queue limit;
+- deleting a site, on the host or from an extension, is a tombstone: the
+  site epoch moves on, the stored jar and a browser session that came from
+  sync are deleted (a live sign-in stays), and the site stays closed until a
+  member re-selects it under the new epoch; an extension that sees a new
+  epoch drops its queued jars and its selection. A delete applies by the
+  epoch it names, whatever its sequence number;
+- an import never replaces a valid session unless the person asked; one
+  import at a time per site, checked by the recipe's logged-in check and
+  then committed or rolled back to the previous jar and session, after which
+  the previous copies are deleted; a restart, turning sync off or the lock
+  mid-import rolls back at once;
+- `sync = off` refuses every jar and select; logouts and deletes still
+  apply, because they only remove;
+- every reply carries the host's sync state with a state counter; the
+  extension applies it as it applies a state read (so a `sync_off` refusal
+  turns its switch off at once) and ignores a state older than the last it
+  applied.
+
+The agent passkey half of P5 is
+[spec/p5/passkey.qnt](../spec/p5/README.md#agent-passkey), checked by the
+same workflow. It states what I1's mechanism must do, and decides:
+- Relay arms one approval at a time; arming marks the approval consumed and
+  reserves the next signature counter value, both durably, before the
+  credential is loaded, so a crash never lets an approval sign twice or a
+  counter value repeat;
+- the authenticator's permit names the approved challenge (standing for
+  everything the approval binds) and is consumed by the assertion itself,
+  not by Relay after it sees `credentialAsserted`; without the first, a
+  page's ceremony for another challenge gets the signature, and without
+  the second, a page racing a second ceremony gets a second signature;
+- an approval authorizes one signature over its challenge, whichever live
+  ceremony carries it;
+- an approval arms and signs strictly before its expiry, never at it;
+  expiry, a cancelled ceremony carrying the armed challenge, a revoke and
+  a crash each unload the credential at once; an approval armed and then
+  lost to a crash or a cancel is spent, and the person approves again; a
+  crash changes no approval's expiry;
+- a late `credentialAsserted` for one approval does not unload the
+  credential armed for the next.
+
 Each model states its bounds. Bounded checks do
 not prove arbitrary sizes or that the code refines the spec; the plans say
 so where they make claims.
@@ -750,6 +956,9 @@ then pass adversarial tests: a page racing a second ceremony, concurrent
 requests, cancellation, a crash mid-ceremony and revoke. A finite suite
 cannot prove the property for every page; it checks the mechanism. If no
 mechanism works, the agent passkey stays off, and that is a valid finish.
+P5's [passkey model](../spec/p5/README.md#agent-passkey) states what the
+mechanism must achieve and shows, by its mutants, what fails without a
+permit bound to the approved challenge and consumed by the assertion.
 We do not fork Chromium for WebAuthn, as Executor Browse does.
 
 ## Decisions (Owen, 2026-12-20)

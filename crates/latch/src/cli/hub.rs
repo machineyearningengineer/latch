@@ -57,6 +57,7 @@ pub async fn cmd_hub(args: &[String]) -> ExitCode {
         "stop" => cmd_hub_ctl_simple(rest, HubCtlRequest::Shutdown).await,
         "revoke" => cmd_hub_revoke(rest).await,
         "gate" => cmd_hub_gate(rest).await,
+        "inbox" => super::hub_ops::cmd_hub_inbox(rest).await,
         "backup" => cmd_hub_backup(rest),
         "restore" => cmd_hub_restore(rest),
         "-h" | "--help" | "help" => {
@@ -515,6 +516,11 @@ async fn cmd_hub_serve(args: &[String]) -> ExitCode {
         _ = wait_shutdown(&mut shutdown_rx) => {}
     }
     let _ = running.handle.await;
+    // A rotated refresh token is stored before the Hub exits.
+    use crate::custody::refresh::{REFRESH_DRAIN, close_refreshes};
+    if !close_refreshes(REFRESH_DRAIN).await {
+        eprintln!("warning: a token refresh was still running when the hub stopped");
+    }
     let _ = std::fs::remove_file(&running.ctl_sock);
     ExitCode::SUCCESS
 }

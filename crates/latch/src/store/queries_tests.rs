@@ -9,6 +9,10 @@ fn gate_sql_all_registered_queries_indexed() {
     let conn = Connection::open_in_memory().unwrap();
     schema::initialize(&conn).unwrap();
     conn.execute_batch(schema::TASKS_DDL).unwrap();
+    conn.execute_batch(crate::store::queries_inbox::INBOX_DDL)
+        .unwrap();
+    conn.execute_batch(super::super::browser::BROWSER_DDL)
+        .unwrap();
 
     let owner_id = Uuid::now_v7().as_bytes().to_vec();
     conn.execute(
@@ -151,5 +155,9 @@ fn gate_sql_all_registered_queries_indexed() {
 
     conn.execute_batch("ANALYZE;").unwrap();
     let plans = audit_query_plans(&conn).unwrap();
-    assert_eq!(plans.len(), 60);
+    let inbox = crate::store::queries_inbox::INBOX_QUERIES
+        .iter()
+        .filter(|q| q.explainable)
+        .count();
+    assert_eq!(plans.len(), 60 + inbox + 13);
 }

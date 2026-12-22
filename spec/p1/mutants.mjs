@@ -27,26 +27,35 @@ const MUTANTS = [
     'phase: STREAMS.mapBy(r => if (s.phase.get(r) == "open") "cut" else s.phase.get(r)),',
     'phase: s.phase,', 'init'],
   ['late-chunk-written', 'the proxy writes a chunk the upstream sent after the revoke',
-    '    s\' = { ...s, late: s.late.set(r, true) },',
-    '    s\' = { ...s, late: s.late.set(r, true), latch: { ...s.latch, fwd: s.latch.fwd.set(r, s.latch.fwd.get(r) + 1) } },', 'init'],
+    '    s\' = { ...s, lateChunk: s.lateChunk.set(r, true) },',
+    '    s\' = { ...s, lateChunk: s.lateChunk.set(r, true), latch: { ...s.latch, fwd: s.latch.fwd.set(r, s.latch.fwd.get(r) + 1) } },', 'init'],
+  ['late-end-written', 'the proxy writes an end the upstream sent after the revoke',
+    '    s\' = { ...s, lateEnd: s.lateEnd.set(r, true) },',
+    '    s\' = { ...s, lateEnd: s.lateEnd.set(r, true), phase: s.phase.set(r, "ended") },', 'init'],
+  ['revoke-no-close', 'the revoke cuts a stream but leaves its connection open',
+    'closed: STREAMS.mapBy(r => s.latch.closed.get(r) or s.phase.get(r) == "open") },',
+    'closed: s.latch.closed },', 'init'],
   ['cut-read-as-done', 'a stream cut by the revoke ends cleanly',
-    '        s\' = withLatch(s, { ...l, stream: l.stream.set(r, "cut") }),',
-    '        s\' = withLatch(s, { ...l, stream: l.stream.set(r, "done") }),', 'init'],
+    's\' = { ...withLatch(s, { ...l, stream: l.stream.set(r, "cut") }),',
+    's\' = { ...withLatch(s, { ...l, stream: l.stream.set(r, "done") }),', 'init'],
   ['read-unwritten', 'the client reads a chunk latch never wrote',
     '      if (l.got.get(r) < l.fwd.get(r))',
     '      if (l.got.get(r) <= l.fwd.get(r))', 'init'],
   ['ask-after-revoke', 'the exchange skips its first revoke check',
     'if (revoked) s\' = withLatch(s, { ...l, exchange: "refused" })\n      else if (s.cached)',
     'if (false) s\' = withLatch(s, { ...l, exchange: "refused" })\n      else if (s.cached)', 'init'],
-  ['answer-after-revoke', 'the exchange uses an answer that arrived after the revoke',
-    'if (revoked) s\' = { ...withLatch(s, { ...l, exchange: "refused" }), raced: true }',
-    'if (false) s\' = { ...withLatch(s, { ...l, exchange: "refused" }), raced: true }', 'init'],
+  ['answer-after-revoke', 'the revoke leaves an exchange waiting, and its answer is used',
+    'exchange: if (s.latch.exchange == "waiting") "refused" else s.latch.exchange,',
+    'exchange: s.latch.exchange,', 'init'],
   ['revoke-keeps-cache', 'the revoke leaves cached credentials',
     '      cached: false,\n      rev: 1,',
     '      rev: 1,', 'init'],
   ['stale-admit', 'the relay host admits with a stale heartbeat',
     'val canAdmit = s.relay.up and synced and fresh and not(s.relay.cut)',
     'val canAdmit = s.relay.up and synced and not(s.relay.cut)', 'init'],
+  ['cut-admits', 'the relay host admits after it has cut the lease',
+    'val canAdmit = s.relay.up and synced and fresh and not(s.relay.cut)',
+    'val canAdmit = s.relay.up and synced and fresh', 'init'],
   ['unsynced-admit', 'the relay host admits with its revocation log behind',
     'val canAdmit = s.relay.up and synced and fresh and not(s.relay.cut)',
     'val canAdmit = s.relay.up and fresh and not(s.relay.cut)'],
@@ -149,8 +158,17 @@ function assertions(file, failed) {
 
 // True if Apalache finds a SAFETY violation within WINDOW_STEPS of `init`.
 function verify(file, init) {
-  const r = quint(['verify', file, '--init', init, '--invariant', 'SAFETY', '--max-steps', WINDOW_STEPS], 'verifying')
-  if (r.status === 'violation') return true
+  // QUINT_SERVER names an Apalache endpoint of this run's own, as in
+  // spec/tools/mutants.mjs: verify otherwise reuses any server on the
+  // default port, another checkout's included.
+  const server = process.env.QUINT_SERVER ? ['--server-endpoint', process.env.QUINT_SERVER] : []
+  const r = quint(['verify', file, '--init', init, '--invariant', 'SAFETY', '--max-steps', WINDOW_STEPS, ...server], 'verifying')
+  // Apalache reports a deadlock (no enabled step) as a violation too; only a
+  // counterexample to SAFETY is a catch, as in spec/p6/mutants.mjs.
+  if (r.status === 'violation') {
+    if (r.message === 'found a counterexample') return true
+    throw new Error(`quint verify: violation that is not a SAFETY counterexample: ${JSON.stringify(r.message)}`)
+  }
   if (r.status !== 'ok') throw new Error(`quint verify: unexpected status ${JSON.stringify(r.status)}`)
   return false
 }

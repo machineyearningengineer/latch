@@ -37,10 +37,11 @@ impl McpRouter {
         acp_session: Option<String>,
         caller: Option<u32>,
     ) -> Result<CallOrTask, McpError> {
-        self.call_selected_task(route, tool, arguments, acp_session, caller, None)
+        self.call_selected_task(route, tool, arguments, acp_session, caller, None, None)
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn call_selected_task(
         self: &Arc<Self>,
         route: &str,
@@ -49,6 +50,7 @@ impl McpRouter {
         acp_session: Option<String>,
         caller: Option<u32>,
         selection: Option<String>,
+        session: Option<&super::session::SessionGrant>,
     ) -> Result<CallOrTask, McpError> {
         let mut id = [0u8; 16];
         getrandom::fill(&mut id).map_err(|e| McpError::Config(format!("task id: {e}")))?;
@@ -65,6 +67,7 @@ impl McpRouter {
                 arguments.clone(),
                 acp_session.as_deref(),
                 selection.as_deref(),
+                session,
                 open,
             )
             .await?;
@@ -93,7 +96,7 @@ impl McpRouter {
         let store = Store::open(&self.paths.db_file)?;
         store.delete_tasks_before(now - TASK_TTL_MS)?;
         store.insert_task(&task)?;
-        self.spawn_task(task.clone());
+        self.spawn_task(task.clone(), session.cloned());
         Ok(CallOrTask::Task(task_json(&task)))
     }
 
@@ -126,7 +129,7 @@ impl McpRouter {
                 if let Some(pid) = task.agent_pid {
                     self.gates.note_task_agent(pid);
                 }
-                self.spawn_task(task);
+                self.spawn_task(task, None);
             } else {
                 let error = rpc_error("interrupted when the daemon stopped; start the call again");
                 store.settle_task_closing_gates(task.id, "failed", &error, now)?;
@@ -183,9 +186,16 @@ impl McpRouter {
         Ok(claimed)
     }
 
-    fn spawn_task(self: &Arc<Self>, task: TaskRow) {
+    /// Runs a gated task's call once approved. A task its session started runs as the session
+    /// (its upstream connection, and refused once the session is revoked), holding the session's
+    /// upstream connections open while it waits.
+    fn spawn_task(self: &Arc<Self>, task: TaskRow, session: Option<super::session::SessionGrant>) {
         let router = Arc::clone(self);
         tokio::spawn(async move {
+            let _attached = match &session {
+                Some(grant) => Some(router.attach_session(grant.lease_id()).await),
+                None => None,
+            };
             let lease = TaskLease {
                 id: task.id,
                 expires_at_ms: u64::try_from(task.lease_expires_at_ms).unwrap_or(0),
@@ -200,6 +210,7 @@ impl McpRouter {
                     arguments,
                     acp,
                     task.selection.as_deref(),
+                    session.as_ref(),
                     resume,
                 )
                 .await;

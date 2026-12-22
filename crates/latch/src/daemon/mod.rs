@@ -1,7 +1,10 @@
 //! Local daemon holding split `0600` Unix sockets (`ctl.sock` / `data.sock`) and authenticated HTTP/2 proxy.
 
+mod data;
 pub mod ipc;
 pub mod service;
+pub(crate) mod session;
+pub mod session_client;
 pub mod update;
 
 use std::collections::BTreeSet;
@@ -20,23 +23,17 @@ use tokio::sync::watch;
 
 use crate::config::StatePaths;
 use crate::custody::crypto::load_or_create_master_key;
-use crate::custody::oauth::now_unix_ms;
-use crate::daemon::ipc::{
-    CtlRequest, CtlResponse, DataRequest, DataResponse, PendingGateSummary, TopEventRow,
-    TopSnapshot,
-};
-use crate::gate::{format_gate_id, parse_gate_id};
+use crate::daemon::ipc::{CtlRequest, CtlResponse, DataRequest};
+use crate::gate::parse_gate_id;
 use crate::pipe::http_proxy::{HttpProxyState, MintLeaseRequest, bind_http_proxy};
 use crate::pipe::mcp::McpRouter;
-use crate::pipe::mcp::tasks::CallOrTask;
 use crate::run::build_http_policy;
 use crate::store::Store;
-use ipc::{map_mcp_err, task_reply};
 
 /// Runs the local daemon until shutdown is requested via `ctl.sock` or `SIGINT`/`SIGTERM`.
 pub async fn run_daemon(paths: StatePaths) -> Result<(), String> {
     paths.ensure_dirs().map_err(|e| e.to_string())?;
-    let _lock = acquire_daemon_lock(&paths.root)?;
+    hold_daemon_lock(&paths.root)?;
     // Keep ownership even if a replacement disappears after draining. Reopen
     // the listeners with the loaded image, without trusting a different file.
     while let Some(next) = serve(&paths).await? {
@@ -48,6 +45,8 @@ pub async fn run_daemon(paths: StatePaths) -> Result<(), String> {
 }
 
 async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String> {
+    // A handover that failed left refreshes closed; this serving opens them again.
+    crate::custody::refresh::reopen_refreshes();
     let master_key = load_or_create_master_key(&paths.root, paths.master_key_override.as_deref())
         .map_err(|e| e.to_string())?;
     {
@@ -143,8 +142,7 @@ async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String
                         let db = data_db.clone();
                         let ha = data_http_addr.clone();
                         tokio::spawn(async move {
-                            let _active = active;
-                            handle_data_conn(stream, r, hs, db, ha).await;
+                            handle_data_conn(stream, r, hs, db, ha, active).await;
                         });
                     }
                 }
@@ -178,6 +176,11 @@ async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String
     if let Some(ht) = http_task {
         let _ = ht.await;
     }
+    // The daemon is exiting: it sends no further token refresh and stores every one it sent.
+    use crate::custody::refresh::{REFRESH_DRAIN, close_refreshes};
+    if !close_refreshes(REFRESH_DRAIN).await {
+        eprintln!("warning: a token refresh was still running when the daemon stopped");
+    }
     router.shutdown().await;
     for (path, ours) in owned_sockets {
         remove_owned_socket(path, ours);
@@ -206,6 +209,15 @@ pub(crate) fn acquire_daemon_lock(root: &Path) -> Result<DaemonLock, String> {
         .and_then(|()| write!(lock.0, "{}", std::process::id()))
         .map_err(|e| e.to_string())?;
     Ok(lock)
+}
+
+/// Takes `daemon.lock` until the process exits. `run_daemon` returns while its runtime still
+/// runs the tasks it spawned, and one of them may yet write to the state directory: a stop, or
+/// a new daemon, waits until none can.
+fn hold_daemon_lock(root: &Path) -> Result<(), String> {
+    // Leaked: dropping it would release it.
+    Box::leak(Box::new(acquire_daemon_lock(root)?));
+    Ok(())
 }
 
 /// Standalone upgrades use the same lock without stamping a daemon PID.
@@ -249,6 +261,18 @@ pub fn running_daemon_pid(root: &Path) -> Option<String> {
         }
         Err(std::fs::TryLockError::Error(_)) => None,
     }
+}
+
+/// Waits up to 10 s for the daemon to release its lock, so whatever runs after a stop never
+/// races the stopping daemon's tasks. True once it has.
+pub async fn wait_daemon_exit(root: &Path) -> bool {
+    for _ in 0..200 {
+        if running_daemon_pid(root).is_none() {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    running_daemon_pid(root).is_none()
 }
 
 /// Device and inode of a bound socket path, so an exiting daemon can tell whether it still owns it.
@@ -542,6 +566,7 @@ async fn handle_data_conn(
     http_state: Arc<HttpProxyState>,
     db_path: PathBuf,
     http_addr: Option<String>,
+    active: tokio::sync::OwnedRwLockReadGuard<()>,
 ) {
     let peer = peer_pid(&stream);
     let mut reader = BufReader::new(stream);
@@ -554,150 +579,47 @@ async fn handle_data_conn(
     }
 
     let request = serde_json::from_str::<DataRequest>(line.trim());
-    if let (
-        Ok(
-            DataRequest::CallTool { .. }
-            | DataRequest::EvalLuau { .. }
-            | DataRequest::StartTask { .. }
-            | DataRequest::GetTask { .. }
-            | DataRequest::CancelTask { .. },
-        ),
-        Some(pid),
-    ) = (&request, peer)
+    let ctx = Arc::new(data::DataCtx {
+        router,
+        http_state,
+        db_path,
+        http_addr,
+        peer,
+    });
+    if let Ok(DataRequest::OpenSession {
+        presenter,
+        lease,
+        routes,
+        heartbeats,
+        cancels,
+        progress,
+        events,
+    }) = request
     {
-        http_state.gates.note_tool_caller(pid);
+        let opening = session::Opening {
+            presenter,
+            lease,
+            routes,
+            heartbeats,
+            cancels,
+            progress,
+            events,
+        };
+        let router = Arc::clone(&ctx.router);
+        let activity = session::Activity {
+            lock: Arc::clone(&ctx.http_state.activity),
+            opening: active,
+        };
+        session::serve(reader, opening, router, activity, move |req, grant| {
+            let ctx = Arc::clone(&ctx);
+            async move { data::answer(Ok(req), &ctx, Some(&grant)).await }
+        })
+        .await;
+        return;
     }
-    let resp = match request {
-        Ok(DataRequest::Ping) => DataResponse::Pong {
-            schema: Some(crate::store::schema::SCHEMA_VERSION),
-            pid: std::process::id(),
-            version: Some(crate::compat::current_version().to_owned()),
-            ipc_protocol: Some(crate::compat::IPC_PROTOCOL_VERSION),
-        },
-        Ok(DataRequest::ListRoutes) => match router.list_routes().await {
-            Ok(routes) => DataResponse::Routes { routes },
-            Err(e) => map_mcp_err(e),
-        },
-        Ok(DataRequest::ListTools { route, refresh }) => {
-            if refresh {
-                router.refresh_catalog(&route).await;
-            }
-            match router.list_tools(&route).await {
-                Ok(tools) => DataResponse::Tools { tools },
-                Err(e) => map_mcp_err(e),
-            }
-        }
-        Ok(DataRequest::SearchTools { query, route }) => {
-            match router.search_tools(&query, route.as_deref()).await {
-                Ok(tools) => DataResponse::Tools { tools },
-                Err(e) => map_mcp_err(e),
-            }
-        }
-        Ok(DataRequest::CallTool {
-            route,
-            tool,
-            arguments,
-            selection,
-            acp_session,
-        }) => match router
-            .call_with_context(
-                &route,
-                &tool,
-                arguments,
-                acp_session.as_deref(),
-                selection.as_deref(),
-            )
-            .await
-        {
-            Ok(result) => DataResponse::CallResult { result },
-            Err(e) => map_mcp_err(e),
-        },
-        Ok(DataRequest::StartTask {
-            route,
-            tool,
-            arguments,
-            selection,
-            acp_session,
-        }) => match router
-            .call_selected_task(&route, &tool, arguments, acp_session, peer, selection)
-            .await
-        {
-            Ok(CallOrTask::Result(result)) => DataResponse::CallResult { result },
-            Ok(CallOrTask::Task(task)) => DataResponse::Task { task },
-            Err(e) => map_mcp_err(e),
-        },
-        Ok(DataRequest::GetTask { task_id }) => task_reply(router.get_task(&task_id)),
-        Ok(DataRequest::CancelTask { task_id }) => task_reply(router.cancel_task(&task_id)),
-        Ok(DataRequest::EvalLuau {
-            script,
-            allowed_routes,
-            blocked_tools,
-        }) => match router
-            .eval_luau(&script, allowed_routes, blocked_tools)
-            .await
-        {
-            Ok(value) => DataResponse::EvalResult { value },
-            Err(e) => map_mcp_err(e),
-        },
-        Ok(DataRequest::Logs { route, limit }) => DataResponse::Logs {
-            lines: router.recent_logs(&route, limit).await,
-        },
-        Ok(DataRequest::Top) => {
-            let routes = router.list_routes().await.unwrap_or_default();
-            let store = Store::open(&db_path).ok();
-            let pending_gates = store
-                .as_ref()
-                .and_then(|s| s.list_pending_gates(now_unix_ms(), 20).ok())
-                .unwrap_or_default()
-                .into_iter()
-                .map(|g| PendingGateSummary {
-                    id: format_gate_id(g.id),
-                    route: g.route,
-                    summary: crate::action_card::ActionCard::decode_storage(&g.display_summary)
-                        .headline,
-                })
-                .collect();
-            let recent_events = store
-                .as_ref()
-                .and_then(|s| s.list_recent_events(20).ok())
-                .unwrap_or_default()
-                .into_iter()
-                .map(|ev| TopEventRow {
-                    route: ev.route,
-                    decision: ev.decision,
-                    status: ev.status,
-                    latency_us: ev.latency_us,
-                })
-                .collect();
-            let active_leases = http_state.active_lease_summaries();
-            let hourly_spend_micros = http_state.budgets.total_worktree_spend_micros();
-            DataResponse::Top {
-                snapshot: TopSnapshot {
-                    pid: std::process::id(),
-                    version: Some(crate::compat::current_version().to_owned()),
-                    ipc_protocol: Some(crate::compat::IPC_PROTOCOL_VERSION),
-                    active_keepalive: router.active_keepalive_count().await,
-                    parked_eval_vms: router.parked_eval_vms(),
-                    http_addr,
-                    routes,
-                    active_leases,
-                    hourly_spend_micros,
-                    pending_gates,
-                    recent_events,
-                },
-            }
-        }
-        Err(e) => DataResponse::Error {
-            code: "bad_request".to_owned(),
-            message: format!(
-                "daemon {} could not decode data request ({e}); if CLI and daemon versions differ, run: {} up --restart",
-                crate::compat::current_version(),
-                brand::APP_NAME
-            ),
-        },
-    };
-
+    let resp = data::answer(request, &ctx, None).await;
     let _ = write_json_line(reader.into_inner(), &resp).await;
+    drop(active);
 }
 
 fn bind_private_socket(path: &Path) -> Result<UnixListener, String> {
@@ -760,6 +682,16 @@ mod tests {
         drop(first);
         assert!(running_daemon_pid(&root).is_none());
         acquire_daemon_lock(&root).expect("lock is free after the first daemon exits");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `run_daemon` returns before the tasks it spawned are gone, so its lock outlives the call.
+    #[test]
+    fn a_daemons_lock_is_held_until_its_process_exits() {
+        let root = temp_dir("held-lock");
+        hold_daemon_lock(&root).expect("the daemon takes the lock");
+        assert!(running_daemon_pid(&root).is_some());
+        acquire_daemon_lock(&root).expect_err("the process still runs");
         let _ = std::fs::remove_dir_all(&root);
     }
 

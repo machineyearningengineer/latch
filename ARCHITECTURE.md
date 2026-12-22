@@ -89,7 +89,7 @@ latch/
 │   └── src/
 │       ├── custody/           # OS Keychain AEAD sealing, OAuth 2.1 single-writer refresh, SSRF-safe HTTP
 │       ├── daemon/            # Split ctl.sock / data.sock IPC & local daemon supervisor
-│       ├── hub/               # PQC TLS 1.3 Hub, SPAKE2+ pairing, DPoP, CI OIDC, OBO, webhooks, vault sync
+│       ├── hub/               # PQC TLS 1.3 Hub, SPAKE2+ pairing, DPoP, CI OIDC, OBO, webhooks, vault sync, approval inbox (`hub/inbox/`)
 │       ├── pipe/              # Loopback HTTP/2 proxy, MCP router (+ sandboxed Luau eval), Hub tunnel
 │       ├── store/             # STRICT SQLite schema + centralized indexed query registry
 │       ├── cli/               # Subcommand dispatch, doctor, hub admin, MCP CLI
@@ -97,6 +97,7 @@ latch/
 │       ├── trust.rs           # 3-layer monotonic scoping ([scopes], --profile, .config/latch.toml TOFU)
 │       ├── add.rs             # CLI/stdin/.env secret ingestion & targeted --shred
 │       ├── web_intake.rs      # One-shot loopback browser card for single & batch secret sealing
+│       ├── browser_policy.rs  # Browser decisions, standing grants & single-use signed approvals (SEAM C3)
 │       ├── budget.rs          # Atomic pre-stream reservations & token buckets
 │       └── gate.rs            # Single-use BLAKE3 human approval broker
 └── xtask/                     # Mechanical workspace gate (`cargo xtask gate`)
@@ -107,6 +108,7 @@ latch/
 - **Zero I/O in `latch-kernel`:** Enforced mechanically by `cargo xtask gate-types` (bans `std::net`, `std::fs`, `std::process`, `tokio`, `reqwest`, `rusqlite`) and 80,000 algebraic `proptest` cases ([proptest_laws.rs](./crates/latch-kernel/tests/proptest_laws.rs)).
 - **Unforgeable `AuthorizedHop` witness:** Outbound upstream sends require a kernel-minted witness; `SecretBytes` (`zeroize` on drop, no `Display`/`Serialize`) never enters `latch-kernel`, Luau, or child `env`.
 - **One upstream request shape:** [`latch_kernel::UpstreamRequest`](./crates/latch-kernel/src/request.rs) holds the method, upstream host, exact raw path, ordered query and forwardable caller headers. Authorization and request signing read the same value. Input a URL parser would rewrite (dot segments, characters it percent-encodes) is rejected, never normalised, so the request authorized, signed and sent are byte-identical.
+- **One browser policy table:** [`latch_kernel::browser::decide`](./crates/latch-kernel/src/browser.rs) answers each browser operation from its policy level, consequence class and what the provider knows (grants, adapter evidence, password switch, spend cap), as SEAM C3's matrix. Rules combine by precedence (deny, human step, ask, allow), so a grant or relaxation never makes an answer stricter and a new rule never makes one looser. It must pass every vector in `seam/v1/suite/policy-matrix.json`.
 - **Three-layer monotonic narrowing:** User `[scopes."<glob>"]` ∩ `--profile <name>` ∩ optional trusted `.config/latch.toml` (or `latch.toml`) ∩ CLI flags. Repo manifests are strictly narrow-only (`#[serde(deny_unknown_fields)]`), require interactive TTY `latch trust`, and fail closed if modified, ambiguous, or deleted.
 - **Control/data isolation:** Operator commands hard-refuse when `LATCH_LEASE` is set. Loopback HTTP (`127.0.0.1:4731`) requires a per-lease token, enforces a strict `Host` allowlist, and rejects browser headers (`Origin`, `Sec-Fetch-*`, `Referer`).
 - **Sound crypto & transport:** Delegated Ed25519 `LeaseChain` (`LCH1` binary codec; caveats can only narrow, never strip), RFC 9449 DPoP with replay cache, SPAKE2+ 6-digit pairing, and outbound HTTP/2 over TLS 1.3 (`X25519MLKEM768` post-quantum hybrid).

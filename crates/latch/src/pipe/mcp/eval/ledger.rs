@@ -77,19 +77,7 @@ impl CallMark {
     /// after the first write failed) asks again.
     pub(super) fn dispatch(&self) -> Result<(), &'static str> {
         let mut state = self.ledger.state();
-        let item_stopped = self
-            .item
-            .as_ref()
-            .is_some_and(|item| item.stopped.load(Ordering::SeqCst));
-        if state.unknown.is_some() {
-            return Err(UNKNOWN_BEFORE);
-        }
-        if state.stopped {
-            return Err(STOPPED);
-        }
-        if item_stopped {
-            return Err(SIBLING_FAILED);
-        }
+        self.refusal(&state)?;
         if self.dispatched.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
@@ -100,6 +88,39 @@ impl CallMark {
         }
         Ok(())
     }
+}
+
+impl CallMark {
+    /// Whether the call, already marked, may still leave: refused once the script stopped, its
+    /// batch item failed or an earlier call's outcome became unknown.
+    fn may_leave(&self) -> Result<(), &'static str> {
+        self.refusal(&self.ledger.state())
+    }
+
+    fn refusal(&self, state: &LedgerState) -> Result<(), &'static str> {
+        if state.unknown.is_some() {
+            return Err(UNKNOWN_BEFORE);
+        }
+        if state.stopped {
+            return Err(STOPPED);
+        }
+        let item_stopped = self
+            .item
+            .as_ref()
+            .is_some_and(|item| item.stopped.load(Ordering::SeqCst));
+        if item_stopped {
+            return Err(SIBLING_FAILED);
+        }
+        Ok(())
+    }
+}
+
+/// What asks again, where a transport's line can start, whether the running script may still
+/// send the call [`note_dispatch`] marked: one queued behind another sends nothing once its
+/// script stopped or its batch failed. `None` outside a script.
+pub(crate) fn dispatch_recheck() -> Option<impl Fn() -> Result<(), &'static str> + Send + Sync> {
+    let mark = DISPATCH.try_with(Arc::clone).ok()?;
+    Some(move || mark.may_leave())
 }
 
 const UNKNOWN_BEFORE: &str = "an earlier call's outcome is unknown; no further calls run";
