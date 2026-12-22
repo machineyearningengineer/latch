@@ -119,10 +119,7 @@ async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String
                         let replying = ctl_replies.clone().try_read_owned();
                         tokio::spawn(async move {
                             let _replying = replying;
-                            match hs.clone().admit(&mut stop).await {
-                                Some(_active) => handle_ctl_conn(stream, r, hs, ha, tx).await,
-                                None => refuse_conn(stream, &ipc::ctl_restarting()).await,
-                            }
+                            handle_ctl_conn(stream, r, hs, ha, tx, &mut stop).await;
                         });
                     }
                 }
@@ -200,10 +197,12 @@ async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String
     }
     router.shutdown().await;
     if replacement.is_some() {
+        // The sockets stay, refusing connections: clients take that as a daemon on its way back.
         let _ = tokio::time::timeout(Duration::from_secs(2), replies.write()).await;
-    }
-    for (path, ours) in owned_sockets {
-        remove_owned_socket(path, ours);
+    } else {
+        for (path, ours) in owned_sockets {
+            remove_owned_socket(path, ours);
+        }
     }
     Ok(replacement)
 }
@@ -402,18 +401,31 @@ async fn handle_ctl_conn(
     http_state: Arc<HttpProxyState>,
     http_addr: Option<String>,
     shutdown_tx: watch::Sender<bool>,
+    stop: &mut watch::Receiver<bool>,
 ) {
     let peer = peer_pid(&stream);
     let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    let Ok(n) = reader.read_line(&mut line).await else {
+    let Some(line) = first_line(&mut reader, FIRST_LINE_WAIT).await else {
         return;
     };
-    if n == 0 {
-        return;
-    }
+    let request = serde_json::from_str::<CtlRequest>(line.trim());
+    // A revoke or a decision never waits behind an updater that is waiting for the very call it
+    // would end. Both are stored, so they hold in the next daemon too.
+    let at_once = matches!(
+        request,
+        Ok(CtlRequest::Revoke { .. } | CtlRequest::DecideGate { .. })
+    ) && !*stop.borrow();
+    let _active = if at_once {
+        None
+    } else {
+        let Some(active) = http_state.admit(stop).await else {
+            let _ = write_json_line(reader.into_inner(), &ipc::ctl_restarting()).await;
+            return;
+        };
+        Some(active)
+    };
 
-    let resp = match serde_json::from_str::<CtlRequest>(line.trim()) {
+    let resp = match request {
         Ok(CtlRequest::Ping) => CtlResponse::Pong {
             pid: std::process::id(),
             active_keepalive: router.active_keepalive_count().await,
@@ -582,13 +594,9 @@ async fn handle_data_conn(
 ) {
     let peer = peer_pid(&stream);
     let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    let Ok(n) = reader.read_line(&mut line).await else {
+    let Some(line) = first_line(&mut reader, FIRST_LINE_WAIT).await else {
         return;
     };
-    if n == 0 {
-        return;
-    }
 
     let request = serde_json::from_str::<DataRequest>(line.trim());
     let ctx = Arc::new(data::DataCtx {
@@ -627,6 +635,16 @@ async fn handle_data_conn(
     let _ = write_json_line(reader.into_inner(), &resp).await;
     drop((activity, replying));
 }
+
+/// The request on a new connection. One that sends none is closed, so it cannot keep the daemon
+/// from being replaced.
+async fn first_line(reader: &mut BufReader<UnixStream>, wait: Duration) -> Option<String> {
+    let mut line = String::new();
+    let read = tokio::time::timeout(wait, reader.read_line(&mut line)).await;
+    matches!(read, Ok(Ok(n)) if n > 0).then_some(line)
+}
+
+const FIRST_LINE_WAIT: Duration = Duration::from_secs(30);
 
 /// Tells a client that connected as the daemon stopped that its request did not run.
 async fn refuse_conn<T: Serialize>(stream: UnixStream, refusal: &T) {
@@ -720,5 +738,21 @@ mod tests {
         assert!(!path.exists());
         drop((old, successor));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A connection that sends no request is closed, so it cannot keep an update waiting.
+    #[tokio::test]
+    async fn a_silent_connection_is_closed() {
+        let (_client, server) = UnixStream::pair().unwrap();
+        let mut reader = BufReader::new(server);
+        assert_eq!(
+            first_line(&mut reader, Duration::from_millis(50)).await,
+            None
+        );
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client.write_all(b"{}\n").await.unwrap();
+        let mut reader = BufReader::new(server);
+        let line = first_line(&mut reader, Duration::from_secs(5)).await;
+        assert_eq!(line.as_deref(), Some("{}\n"));
     }
 }

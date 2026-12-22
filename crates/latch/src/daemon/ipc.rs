@@ -319,37 +319,62 @@ pub const OUTCOME_UNKNOWN_CODE: &str = "outcome_unknown";
 /// Sends a control-plane request to `ctl_sock`, hard-refusing if `LATCH_LEASE` is set.
 pub async fn send_ctl(ctl_sock: &Path, req: &CtlRequest) -> Result<CtlResponse, IpcError> {
     ensure_not_inside_lease().map_err(|e| IpcError::LeaseRefused(e.to_string()))?;
-    send_json_line(ctl_sock, req).await
+    send_to_running(ctl_sock, req).await
 }
 
-/// Sends a data-plane request to `data_sock`, again if the daemon was restarting and did not
-/// run it.
+/// Sends a data-plane request to `data_sock`.
 pub async fn send_data(data_sock: &Path, req: &DataRequest) -> Result<DataResponse, IpcError> {
-    let mut returning: Option<Returning> = None;
-    let reply = loop {
-        let reply = send_json_line(data_sock, req).await;
-        let again = match &reply {
-            Ok(reply) if is_restarting(reply) => {
-                returning.get_or_insert_with(|| Returning::new(true))
-            }
-            // Nothing was sent. Before a daemon said that it is restarting, none is running.
-            Err(IpcError::DaemonUnavailable | IpcError::Io(_)) => match returning.as_mut() {
-                Some(returning) => returning,
-                None => break reply?,
-            },
-            _ => break reply?,
-        };
-        if !again.wait(data_sock).await {
-            break reply?;
-        }
-    };
-    match reply {
+    match send_to_running(data_sock, req).await? {
         // An older daemon passed any upstream result through: one with no list of content
         // blocks says nothing about the call, which may still have run.
         DataResponse::CallResult { result } if !McpCallResult::is_content(&result.content) => Err(
             IpcError::ReplyLost("the daemon relayed an unusable call result".to_owned()),
         ),
         reply => Ok(reply),
+    }
+}
+
+/// Sends `req`, again if the daemon was restarting and did not run it. A daemon switching builds
+/// leaves its socket in place. Where none runs, the error is immediate.
+async fn send_to_running<Req: Serialize, Resp: Reply>(
+    sock: &Path,
+    req: &Req,
+) -> Result<Resp, IpcError> {
+    let mut returning = Returning::new();
+    loop {
+        let reply = send_json_line::<_, Resp>(sock, req).await;
+        match &reply {
+            Ok(reply) if reply.code() == Some(DAEMON_RESTARTING_CODE) => returning.told(),
+            // Nothing was sent, or no whole line.
+            Err(IpcError::DaemonUnavailable | IpcError::Io(_)) if returning.may_be_back(sock) => {}
+            _ => return reply,
+        }
+        if !returning.wait(sock).await {
+            return reply;
+        }
+    }
+}
+
+trait Reply: for<'de> Deserialize<'de> {
+    /// The error code, if it is an error.
+    fn code(&self) -> Option<&str>;
+}
+
+impl Reply for DataResponse {
+    fn code(&self) -> Option<&str> {
+        match self {
+            Self::Error { code, .. } => Some(code),
+            _ => None,
+        }
+    }
+}
+
+impl Reply for CtlResponse {
+    fn code(&self) -> Option<&str> {
+        match self {
+            Self::Error { code, .. } => Some(code),
+            _ => None,
+        }
     }
 }
 
@@ -375,16 +400,24 @@ pub(super) fn ctl_restarting() -> CtlResponse {
 }
 
 pub(super) fn is_restarting(reply: &DataResponse) -> bool {
-    matches!(reply, DataResponse::Error { code, .. } if code == DAEMON_RESTARTING_CODE)
+    reply.code() == Some(DAEMON_RESTARTING_CODE)
 }
 
 /// Longest a daemon that said it is restarting takes to come back: it first finishes credential
 /// refreshes and upstream cancels.
-const RESTART_WAIT: Duration = Duration::from_secs(90);
+pub(super) const RESTART_WAIT: Duration = Duration::from_secs(90);
 
-/// Longest a daemon is away with nothing to show for it: between removing its sockets and
-/// binding them again, or before it said that it is restarting.
+/// Longest a daemon is away without having said so.
 const RESTART_GAP: Duration = Duration::from_secs(5);
+
+/// Whether the process that last held the daemon's lock is running. It keeps its PID through a
+/// switch. This does not try the lock, which could stop a daemon that is just taking it.
+fn daemon_process_lives(sock: &Path) -> bool {
+    std::fs::read_to_string(sock.with_file_name(super::DAEMON_LOCK))
+        .ok()
+        .and_then(|pid| rustix::process::Pid::from_raw(pid.trim().parse().ok()?))
+        .is_some_and(|pid| rustix::process::test_kill_process(pid) != Err(rustix::io::Errno::SRCH))
+}
 
 /// How long to keep looking for a daemon that went away.
 pub(super) struct Returning {
@@ -395,10 +428,10 @@ pub(super) struct Returning {
 }
 
 impl Returning {
-    pub(super) fn new(told: bool) -> Self {
+    pub(super) fn new() -> Self {
         Self {
             since: Instant::now(),
-            told,
+            told: false,
             gone: None,
         }
     }
@@ -406,6 +439,12 @@ impl Returning {
     /// The daemon said that it is restarting.
     pub(super) fn told(&mut self) {
         self.told = true;
+    }
+
+    /// Whether a daemon that did not answer is there, between two builds. A crashed one leaves
+    /// its socket too, but its process is gone.
+    fn may_be_back(&self, sock: &Path) -> bool {
+        self.told || self.gone.is_some() || (sock.exists() && daemon_process_lives(sock))
     }
 
     /// Pauses before another try. False once the daemon should have been back.
@@ -562,5 +601,36 @@ mod tests {
             let err = send_data(&sock, &call).await.unwrap_err();
             assert!(matches!(err, IpcError::ReplyLost(_)), "{result}: {err}");
         }
+    }
+
+    /// A daemon between two builds refuses connections for a while: its process lives and its
+    /// socket stays. Requests wait for it. One that crashed is reported missing at once.
+    #[tokio::test]
+    async fn a_request_waits_for_a_daemon_between_builds() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("data.sock");
+        drop(UnixListener::bind(&sock).unwrap());
+        let start = Instant::now();
+        let crashed = send_data(&sock, &DataRequest::Ping).await;
+        assert!(matches!(crashed, Err(IpcError::DaemonUnavailable)));
+        assert!(start.elapsed() < Duration::from_millis(90));
+
+        let lock = dir.path().join(super::super::DAEMON_LOCK);
+        std::fs::write(lock, std::process::id().to_string()).unwrap();
+        let at = sock.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            std::fs::remove_file(&at).unwrap();
+            let listener = UnixListener::bind(&at).unwrap();
+            for reply in [restarting(), DataResponse::Routes { routes: Vec::new() }] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                reader.read_line(&mut String::new()).await.unwrap();
+                let line = serde_json::to_string(&reply).unwrap() + "\n";
+                reader.get_mut().write_all(line.as_bytes()).await.unwrap();
+            }
+        });
+        let reply = send_data(&sock, &DataRequest::Ping).await.unwrap();
+        assert!(matches!(reply, DataResponse::Routes { .. }), "{reply:?}");
     }
 }

@@ -10,6 +10,9 @@ use std::os::unix::{
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
+#[path = "support/serve_env.rs"]
+mod serve_env;
+
 struct Daemon(Child);
 impl Drop for Daemon {
     fn drop(&mut self) {
@@ -112,15 +115,8 @@ for line in sys.stdin:
         print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": res}), flush=True)
 "#;
 
-/// Agents that never leave the daemon idle: it switches builds anyway, and every call runs once
-/// and gets its own answer.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_busy_daemon_is_replaced_without_losing_a_call() {
-    use latch::daemon::ipc::{DataRequest, DataResponse, send_data};
-    use latch::daemon::session_client::DaemonSession;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
+/// A daemon from a copy of the binary, in its own home, with that tool as `mock__wait`.
+fn daemon_with_slow_tool() -> (std::path::PathBuf, Daemon) {
     let root = std::path::Path::new("/tmp").join(format!("lb-{}", uuid::Uuid::now_v7()));
     fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
     let (bin, log, server) = (
@@ -137,8 +133,7 @@ async fn a_busy_daemon_is_replaced_without_losing_a_call() {
         ),
     )
     .unwrap();
-    let socket = root.join("data.sock");
-    let mut daemon = Daemon(
+    let daemon = Daemon(
         Command::new(&bin)
             .args(["up", "--foreground"])
             .env("LATCH_HOME", &root)
@@ -148,6 +143,31 @@ async fn a_busy_daemon_is_replaced_without_losing_a_call() {
             .spawn()
             .unwrap(),
     );
+    (root, daemon)
+}
+
+fn slow_call(name: &str, sleep: f64) -> latch::daemon::ipc::DataRequest {
+    latch::daemon::ipc::DataRequest::CallTool {
+        route: "mock".into(),
+        tool: "wait".into(),
+        arguments: serde_json::json!({"call": name, "sleep": sleep}),
+        acp_session: None,
+        selection: None,
+    }
+}
+
+/// Agents that never leave the daemon idle: it switches builds anyway, and every call runs once
+/// and gets its own answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_daemon_is_replaced_without_losing_a_call() {
+    use latch::daemon::ipc::{DataResponse, send_data};
+    use latch::daemon::session_client::DaemonSession;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let (root, mut daemon) = daemon_with_slow_tool();
+    let (bin, log) = (root.join("latch"), root.join("calls"));
+    let socket = root.join("data.sock");
     let bound = |old: Option<(u64, i64)>| {
         let socket = socket.clone();
         async move {
@@ -164,13 +184,6 @@ async fn a_busy_daemon_is_replaced_without_losing_a_call() {
     };
     let old = bound(None).await;
 
-    let call = |name: String, sleep: f64| DataRequest::CallTool {
-        route: "mock".into(),
-        tool: "wait".into(),
-        arguments: serde_json::json!({"call": name, "sleep": sleep}),
-        acp_session: None,
-        selection: None,
-    };
     let answered = |name: &str, reply: DataResponse| match reply {
         DataResponse::CallResult { result } => assert_eq!(result.content[0]["text"], name),
         other => unreachable!("{name}: {other:?}"),
@@ -178,7 +191,7 @@ async fn a_busy_daemon_is_replaced_without_losing_a_call() {
     let session = Arc::new(DaemonSession::open(socket.clone(), None).await.unwrap());
     answered(
         "first",
-        session.request(call("first".into(), 0.0)).await.unwrap(),
+        session.request(slow_call("first", 0.0)).await.unwrap(),
     );
     let (stop, made) = (
         Arc::new(AtomicBool::new(false)),
@@ -195,7 +208,7 @@ async fn a_busy_daemon_is_replaced_without_losing_a_call() {
                         return;
                     }
                     let name = format!("{n}-{i}");
-                    let request = call(name.clone(), 0.5 + f64::from(n) / 10.0);
+                    let request = slow_call(&name, 0.5 + f64::from(n) / 10.0);
                     made.fetch_add(1, Ordering::SeqCst);
                     let reply = if n < 4 {
                         session.request(request).await
@@ -231,4 +244,90 @@ async fn a_busy_daemon_is_replaced_without_losing_a_call() {
     ctl.write_all(b"{\"op\":\"shutdown\"}\n").unwrap();
     assert!(daemon.0.wait().unwrap().success());
     fs::remove_dir_all(root).unwrap();
+}
+
+/// While the updater holds new requests back for a long call, a revoke still goes through: it may
+/// be what ends that call.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoke_does_not_wait_for_an_update() {
+    use latch::daemon::ipc::{CtlRequest, DataRequest, send_ctl, send_data};
+
+    let (root, mut daemon) = daemon_with_slow_tool();
+    let socket = root.join("data.sock");
+    let start = Instant::now();
+    while send_data(&socket, &DataRequest::Ping).await.is_err() {
+        assert!(start.elapsed() < Duration::from_secs(40));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    fs::copy(root.join("latch"), root.join("new")).unwrap();
+    fs::rename(root.join("new"), root.join("latch")).unwrap();
+    let long = tokio::spawn({
+        let socket = socket.clone();
+        async move { send_data(&socket, &slow_call("long", 25.0)).await }
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mut held = false;
+    while !held {
+        assert!(!long.is_finished(), "new requests were never held back");
+        let ping = tokio::spawn({
+            let socket = socket.clone();
+            async move { send_data(&socket, &DataRequest::Ping).await }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        held = !ping.is_finished();
+        if held {
+            let asked = Instant::now();
+            let target = uuid::Uuid::now_v7().to_string();
+            let revoked = send_ctl(&root.join("ctl.sock"), &CtlRequest::Revoke { target }).await;
+            assert!(revoked.is_ok(), "{revoked:?}");
+            assert!(!ping.is_finished(), "the hold ended first");
+            assert!(asked.elapsed() < Duration::from_secs(2));
+        }
+        ping.await.unwrap().unwrap();
+    }
+    long.await.unwrap().unwrap();
+
+    let mut ctl = UnixStream::connect(root.join("ctl.sock")).unwrap();
+    ctl.write_all(b"{\"op\":\"shutdown\"}\n").unwrap();
+    assert!(daemon.0.wait().unwrap().success());
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// An approved task runs with no request or gate open. The daemon is replaced after it.
+#[test]
+fn an_approved_task_finishes_before_the_daemon_is_replaced() {
+    let mut env = serve_env::Env::new();
+    let bin = env.tmp.join("latch");
+    fs::copy(env.bin, &bin).unwrap();
+    env.bin = Box::leak(bin.display().to_string().into_boxed_str());
+    env.up_with_gated_tool();
+    let socket = env.state.join("data.sock");
+    let identity = || socket.metadata().ok().map(|m| (m.ino(), m.ctime_nsec()));
+    let old = identity();
+    let mut serve = serve_env::Serve::spawn(&env, "");
+    let call = serve.modern(
+        "tools/call",
+        serde_json::json!({"name": "mock__write_thing", "arguments": {"input": {"sleep": 14}}}),
+    );
+    let task = call["result"]["taskId"].as_str().unwrap().to_owned();
+    let gate = uuid::Uuid::from_bytes(env.wait_pending(1).remove(0).id).to_string();
+    let approve = env.run(&["approve", &gate, "--yes"]);
+    assert!(approve.status.success(), "{approve:?}");
+    fs::copy(&bin, env.tmp.join("new")).unwrap();
+    fs::rename(env.tmp.join("new"), &bin).unwrap();
+    let start = Instant::now();
+    let done = loop {
+        let task = serve.task(&task);
+        if task["status"] != "working" {
+            break task;
+        }
+        assert!(start.elapsed() < Duration::from_secs(40));
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    let text = done["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("wrote:"), "{done}");
+    while identity().is_none_or(|now| Some(now) == old) {
+        assert!(start.elapsed() < Duration::from_secs(60), "not replaced");
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }

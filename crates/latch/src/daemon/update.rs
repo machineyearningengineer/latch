@@ -182,6 +182,7 @@ pub(super) async fn when_idle(
     // back would not end it.
     let waits_long = || {
         router.parked_eval_vms() > 0
+            || router.running_tasks() > 0
             || !state.active_lease_summaries().is_empty()
             || !Store::open(&state.paths.db_file)
                 .and_then(|store| store.list_pending_gates(now_unix_ms(), 1))
@@ -204,7 +205,9 @@ pub(super) async fn when_idle(
                 && probe(&path).await.is_some_and(|build| build.compatible());
             if !ok {
                 retry_at = tokio::time::Instant::now() + Duration::from_secs(60);
-                eprintln!("Installed Latch failed update checks. Keeping the running daemon.");
+                if checked.is_none_or(|(last, _)| last != id) {
+                    eprintln!("Installed Latch failed update checks. Keeping the running daemon.");
+                }
             }
             checked = Some((id, ok));
         }

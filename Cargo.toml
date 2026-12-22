@@ -47,6 +47,7 @@ bytes = "1.10"
 mlua = { version = "0.10", features = ["luau", "serialize", "async"] }
 rcgen = "0.13"
 rlimit = "0.10"
+rustix = { version = "1.1", features = ["process"] }
 proptest = "1.6"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "json", "stream"] }
 rusqlite = { version = "0.43", features = ["bundled", "backup"] }

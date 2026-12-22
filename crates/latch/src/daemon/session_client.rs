@@ -20,7 +20,8 @@ use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::{mpsc, oneshot};
 
 use super::ipc::{
-    DataRequest, DataResponse, IPC_TIMEOUT, IpcError, Returning, is_restarting, send_data,
+    DataRequest, DataResponse, IPC_TIMEOUT, IpcError, RESTART_WAIT, Returning, is_restarting,
+    send_data,
 };
 use super::session::{HEARTBEAT, SessionCancel, SessionProof, SessionReply, Working};
 use crate::pipe::mcp::session::{SessionKey, encode_presenter};
@@ -130,6 +131,8 @@ pub struct DaemonSession {
     /// The daemon predates sessions: each request opens its own connection, as before.
     legacy: AtomicBool,
     conn: tokio::sync::Mutex<Option<Arc<Conn>>>,
+    /// When the daemon said that it is restarting, until the session is open again.
+    restarting: Mutex<Option<std::time::Instant>>,
     next_id: AtomicU64,
 }
 
@@ -144,6 +147,7 @@ impl DaemonSession {
             lease: Mutex::default(),
             legacy: AtomicBool::new(false),
             conn: tokio::sync::Mutex::default(),
+            restarting: Mutex::default(),
             next_id: AtomicU64::new(1),
         };
         session.live().await?;
@@ -160,7 +164,7 @@ impl DaemonSession {
 
     /// Sends `req` on the session and waits for its reply.
     pub async fn request(&self, req: DataRequest) -> Result<DataResponse, IpcError> {
-        let mut returning = Returning::new(false);
+        let mut returning = Returning::new();
         // A connection found ended before the request was written is replaced once.
         let mut replaced = 0;
         while replaced < 2 {
@@ -169,7 +173,7 @@ impl DaemonSession {
                 Ok(live) => live,
                 // The daemon this session was open on may be switching to a new build.
                 Err(IpcError::DaemonUnavailable | IpcError::Io(_))
-                    if self.lease().is_some() && returning.wait(&self.sock).await =>
+                    if self.lease().is_some() && self.away(&mut returning).await =>
                 {
                     continue;
                 }
@@ -239,8 +243,7 @@ impl DaemonSession {
             // The daemon did not run it, so the next one can.
             if answered.as_ref().is_ok_and(is_restarting) {
                 self.leave(&conn).await;
-                returning.told();
-                if returning.wait(&self.sock).await {
+                if self.away(&mut returning).await {
                     continue;
                 }
             }
@@ -267,6 +270,16 @@ impl DaemonSession {
         if slot.as_ref().is_some_and(|open| Arc::ptr_eq(open, conn)) {
             *slot = None;
         }
+        *lock(&self.restarting) = Some(std::time::Instant::now());
+    }
+
+    /// Pauses before looking for the daemon again. One that told any of the session's requests
+    /// that it is restarting is given longer. False once it should have been back.
+    async fn away(&self, returning: &mut Returning) -> bool {
+        if lock(&self.restarting).is_some_and(|told| told.elapsed() < RESTART_WAIT) {
+            returning.told();
+        }
+        returning.wait(&self.sock).await
     }
 
     /// The open connection, reconnecting if the last one dropped. `None` for an old daemon.
@@ -289,6 +302,7 @@ impl DaemonSession {
             }
         };
         *slot = Some(Arc::clone(&conn));
+        *lock(&self.restarting) = None;
         Ok(Some(conn))
     }
 
