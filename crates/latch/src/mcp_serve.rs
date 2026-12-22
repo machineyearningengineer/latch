@@ -524,8 +524,18 @@ async fn handle_tools_call(
         let Some(script) = args.get("script").and_then(Value::as_str) else {
             return rpc_error(id, -32602, "eval requires string argument 'script'");
         };
+        let acp = crate::pipe::mcp::caller_meta::acp_session(params);
         let blocked = repo_blocked_vec;
-        return match run_eval_luau(paths, local_router, script, allowed_slice, blocked, seen).await
+        return match run_eval_luau(
+            paths,
+            local_router,
+            script,
+            allowed_slice,
+            blocked,
+            acp,
+            seen,
+        )
+        .await
         {
             Ok((val, shown)) => {
                 *received = shown;
@@ -596,11 +606,7 @@ async fn handle_tools_call(
         &tool_id,
         call_args,
         selection,
-        std::env::var("ACP_SESSION_TAG").ok().or_else(|| {
-            params["_meta"]["org.job-harness/acp-session"]
-                .as_str()
-                .map(str::to_owned)
-        }),
+        crate::pipe::mcp::caller_meta::acp_session(params),
         tasks,
     )
     .await
@@ -687,13 +693,20 @@ async fn run_eval_luau(
     script: &str,
     allowed_slice: Option<&[String]>,
     blocked_tools: &[String],
+    acp_session: Option<String>,
     seen: &Seen,
 ) -> Result<(Value, Seen), EvalFailed> {
     let allowed_routes = allowed_slice.map(<[String]>::to_vec);
     let blocked_vec = blocked_tools.to_vec();
     if let Some(router) = local_router {
         return router
-            .eval_luau_seen(script, allowed_routes, blocked_vec, seen.clone())
+            .eval_luau_as(
+                script,
+                allowed_routes,
+                blocked_vec,
+                acp_session,
+                seen.clone(),
+            )
             .await
             .map_err(|e| match e {
                 McpError::OutcomeUnknown(reason) => EvalFailed::Unknown(reason),
@@ -707,6 +720,7 @@ async fn run_eval_luau(
             allowed_routes,
             blocked_tools: blocked_vec,
             seen: seen.clone(),
+            acp_session,
         },
     )
     .await;

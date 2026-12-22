@@ -102,6 +102,27 @@ impl HttpMcpClient {
         tool_name: &str,
         arguments: Value,
     ) -> Result<McpCallResult, McpError> {
+        self.call_tool_with_meta(
+            db_path, master_key, owner_id, route_key, cfg, tool_name, arguments, None,
+        )
+        .await
+    }
+
+    /// [`Self::call_tool`] with the caller's allowlisted `_meta`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn call_tool_with_meta(
+        &self,
+        db_path: &Path,
+        master_key: &MasterKey,
+        owner_id: [u8; 16],
+        route_key: &str,
+        cfg: &RouteConfig,
+        tool_name: &str,
+        arguments: Value,
+        meta: Option<&super::caller_meta::UpstreamMeta>,
+    ) -> Result<McpCallResult, McpError> {
+        let mut params = json!({ "name": tool_name, "arguments": arguments });
+        super::caller_meta::UpstreamMeta::attach(meta, &mut params);
         let raw = self
             .rpc_with_session(
                 db_path,
@@ -110,7 +131,7 @@ impl HttpMcpClient {
                 route_key,
                 cfg,
                 "tools/call",
-                Some(json!({ "name": tool_name, "arguments": arguments })),
+                Some(params),
             )
             .await?;
 

@@ -67,6 +67,10 @@ impl McpRouter {
         on_gate: OnGate,
     ) -> Result<Option<McpCallResult>, McpError> {
         let start = Instant::now();
+        // Only a valid ACP session tag is shown on an approval card or forwarded upstream.
+        let acp_session = acp_session.and_then(super::caller_meta::caller_tag);
+        let acp_session = acp_session.as_deref();
+        let meta = super::caller_meta::UpstreamMeta::for_session(acp_session);
         let resumed_task = match &on_gate {
             OnGate::Resume(t) => Some(t.id),
             OnGate::Wait | OnGate::Open(_) => None,
@@ -299,7 +303,10 @@ impl McpRouter {
             settled: false,
         };
         let result = super::SENT
-            .scope(sent, self.dispatch_authorized(hop, &route_cfg, arguments))
+            .scope(
+                sent,
+                self.dispatch_authorized(hop, &route_cfg, arguments, meta.as_ref()),
+            )
             .await;
         unanswered.settled = true;
         let status_code = match &result {

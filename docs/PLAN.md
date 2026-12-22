@@ -61,8 +61,9 @@ browser, which reaches the many sites that have no API.
   answers requests concurrently: a call that is waiting never holds up the
   next request, and `notifications/cancelled` drops that request's reply
   (the work itself runs on until L3 adds a real abort). L3 fixes the rest.
-- It forwards only tool name and arguments, so callers' correlation metadata
-  (Job Harness ACP tags) is dropped.
+- With a `tools/call` it forwards the tool name, the arguments and the one
+  `CallerMeta` key, `org.job-harness/acp-session`, when it is a valid
+  `CallerTag`; every other `_meta` key is dropped.
 - It has no stable agent identity: each ordinary call mints a fresh one-route
   lease signed by the router's own key (`pipe/mcp/call.rs:71-95`). Its events
   are `events/list` and `events/poll` (`mcp_serve.rs:195-228`); Job Harness
