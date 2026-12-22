@@ -13,4 +13,7 @@ exclude_re = [
     # empty one has an empty label, so later checks refuse all that this one does.
     'request\.rs:\d+:27: replace \|\| with && in UpstreamHost::parse',
     'replace > with (==|>=) in UpstreamHost::parse',
+    # Only an error for a type the visitor does not take prints this text, and it
+    # takes every type JSON has.
+    'JsonVisitor>::expecting',
 ]

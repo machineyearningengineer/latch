@@ -49,10 +49,14 @@ jobs:
           status=0
           cargo mutants -p latch-kernel --timeout 60 \
             --exclude-re "request\.rs:$line:9: replace \|\| with && in split_port" || status=$?
-          # 3 means no mutant was missed but some timed out. A parser loop whose
-          # `i +=` is changed never ends, so its timeout is a detection. Any
-          # other timeout may be a real hang.
+          # 3 means some mutants timed out, whether or not others were missed. A
+          # parser loop whose `i +=` is changed never ends, so its timeout is a
+          # detection. Any other timeout may be a real hang.
           if [ "$status" = 3 ]; then
+            if [ -s mutants.out/missed.txt ]; then
+              echo "::error::Some mutants were missed."
+              exit 2
+            fi
             if grep -vE 'request\.rs:[0-9:]+ replace \+= with (-=|\*=) in (RawPath::parse|RawQuery::parse|decode)$' mutants.out/timeout.txt; then
               echo "::error::The mutants above timed out and are not on the list."
               exit 3

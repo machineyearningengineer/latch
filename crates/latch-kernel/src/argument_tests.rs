@@ -217,3 +217,19 @@ fn a_pattern_rule_takes_only_text() {
     assert!(http(&r, "/deploy", Some("branch=feature%2Fx")));
     assert!(!http(&r, "/deploy", Some("branch=main")));
 }
+
+#[test]
+fn a_pattern_keeps_its_text() {
+    assert_eq!(ArgumentPattern::parse("a/*").unwrap().as_str(), "a/*");
+}
+
+/// The value is one the rule allows, so only the spelling is refused.
+#[test]
+fn an_allowed_query_value_is_refused_under_an_unclear_spelling() {
+    let env = rule(&["env"], one_of(&["test", "a+b"]), true);
+    assert!(http(&env, "/deploy", Some("env=test")));
+    assert!(http(&env, "/deploy", Some("env=a%2Bb")));
+    for query in ["env[]=test", "env[0]=test", "ENV=test", "env=a+b"] {
+        assert!(!http(&env, "/deploy", Some(query)), "{query}");
+    }
+}
