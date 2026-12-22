@@ -1,0 +1,93 @@
+name: P6
+on: [pull_request, workflow_dispatch]
+permissions:
+  contents: read
+concurrency:
+  group: p6-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  # The P6 model of the action lifecycle (spec/p6/README.md).
+  model:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/cache@v4
+        with:
+          path: target/formal
+          key: formal-${{ runner.os }}-${{ hashFiles('scripts/formal-tools.sh', 'spec/tools/package-lock.json') }}
+      - run: sh scripts/formal-tools.sh quint
+      - name: Model checks
+        run: |
+          eval "$(sh scripts/formal-tools.sh env)"
+          quint typecheck spec/p6/p6.qnt
+          quint test spec/p6/p6.qnt
+          quint run spec/p6/p6.qnt --invariant SAFETY --max-steps 50 --max-samples 100000 --n-threads 4
+      - name: Observations are reached under SAFETY
+        # --observation stops at the first trace that reaches the state and
+        # exits 0; it exits non-zero if no trace reaches it, if a trace
+        # violates SAFETY first, or if the name is unknown. So a typo or a
+        # tool failure fails the job instead of counting as coverage.
+        run: |
+          eval "$(sh scripts/formal-tools.sh env)"
+          for o in spendSent settled released reconciled receiptAcked dispatchAfterRevoke pagedCut queryPending; do
+            if ! quint run spec/p6/p6.qnt --invariant SAFETY --observation "$o" --max-steps 50 --max-samples 100000 --n-threads 4 > /dev/null; then
+              echo "::error::P6 observation $o was not reached under SAFETY"
+              exit 1
+            fi
+            echo "$o reached"
+          done
+  # Every trace of up to 3 steps from each bounded window (spec/p6/README.md,
+  # Bounded checks), with Apalache.
+  windows:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        init: [initQuery, initLateHeartbeat]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/cache@v4
+        with:
+          path: target/formal
+          key: formal-${{ runner.os }}-${{ hashFiles('scripts/formal-tools.sh', 'spec/tools/package-lock.json') }}
+      - run: sh scripts/formal-tools.sh quint
+      - name: SAFETY holds within 3 steps of ${{ matrix.init }}
+        env:
+          INIT: ${{ matrix.init }}
+        run: |
+          eval "$(sh scripts/formal-tools.sh env)"
+          status=0
+          quint verify spec/p6/p6.qnt --init "$INIT" --invariant SAFETY --max-steps 3 --out "$RUNNER_TEMP/verify.json" || status=$?
+          # Only Quint's own "ok" with no errors passes; a counterexample, an
+          # Apalache failure or a missing result fails.
+          node -e '
+            const r = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"))
+            console.log(r.stage, r.status, r.message ?? "")
+            if (r.stage !== "verifying" || r.status !== "ok" || r.errors.length || process.argv[2] !== "0") process.exit(1)
+          ' "$RUNNER_TEMP/verify.json" "$status"
+  # Each mutant drops one guard from p6.qnt; the checks above must catch all.
+  mutants:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/cache@v4
+        with:
+          path: target/formal
+          key: formal-${{ runner.os }}-${{ hashFiles('scripts/formal-tools.sh', 'spec/tools/package-lock.json') }}
+      - run: sh scripts/formal-tools.sh quint
+      - name: Every mutant is caught
+        run: |
+          eval "$(sh scripts/formal-tools.sh env)"
+          node spec/p6/mutants.mjs

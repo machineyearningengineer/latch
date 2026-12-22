@@ -15,12 +15,15 @@ use crate::config::RouteConfig;
 use crate::custody::CustodyError;
 use crate::custody::oauth::now_unix_ms;
 use crate::gate::GATE_WAIT;
-use crate::pipe::mcp::protocol::{McpCallResult, McpToolDef};
+use crate::pipe::mcp::protocol::McpCallResult;
 use crate::store::Store;
 use crate::store::m2::NewLease;
 
 /// How long an MCP call lease lives: the gate wait plus a minute to dispatch.
 pub(crate) const MCP_LEASE_MS: u64 = 660_000;
+
+/// Audit status of a call that reached the upstream and lost its reply.
+pub(crate) const OUTCOME_UNKNOWN_STATUS: i64 = 504;
 
 /// The lease of a durable task; a restarted daemon re-mints the same chain from it.
 #[derive(Debug, Clone, Copy)]
@@ -64,6 +67,10 @@ impl McpRouter {
         on_gate: OnGate,
     ) -> Result<Option<McpCallResult>, McpError> {
         let start = Instant::now();
+        let resumed_task = match &on_gate {
+            OnGate::Resume(t) => Some(t.id),
+            OnGate::Wait | OnGate::Open(_) => None,
+        };
         let route_key =
             RouteKey::parse(route).map_err(|e| McpError::Config(format!("invalid route: {e}")))?;
         let tool_name =
@@ -109,11 +116,17 @@ impl McpRouter {
                 return Err(McpError::Config(crate::mcp_serve::catalog::CHANGED.into()));
             }
         }
-        let cached_annotations = catalog
-            .iter()
-            .find(|t| t.name == tool)
-            .map(McpToolDef::kernel_annotations)
-            .unwrap_or_default();
+        // Approval reads the listed annotations. A tool the catalog lacks (never listed, or
+        // withheld because its list echoed a credential) has none to read, and one listed twice
+        // has two: neither runs.
+        let mut listed = catalog.iter().filter(|t| t.name == tool);
+        let (Some(def), None) = (listed.next(), listed.next()) else {
+            self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start);
+            return Err(McpError::Config(format!(
+                "tool '{tool}' is not listed exactly once by route '{route}'"
+            )));
+        };
+        let cached_annotations = def.kernel_annotations();
 
         let payload_bytes = serde_json::to_vec(&arguments).unwrap_or_default();
         let frame = RequestFrame::new(
@@ -124,7 +137,14 @@ impl McpRouter {
             },
             &payload_bytes,
         );
-        let policy = (self.ungated_calls).policy(&route_cfg, &route_key, route, tool, &arguments);
+        // A resumed task was gated when it began: it never spends the ungated allowance, which a
+        // restart resets, and it runs only on an operator's approval.
+        let policy = if resumed_task.is_some() {
+            route_cfg.compile_policy(&route_key, None)
+        } else {
+            (self.ungated_calls).policy(&route_cfg, &route_key, route, tool, &arguments)
+        };
+        let mut approved = false;
         let ctx = current_env_context(&route_cfg);
 
         let hop = match authorize_hop(&verified_lease, &policy, None, &frame, &ctx, None) {
@@ -173,9 +193,20 @@ impl McpRouter {
                         };
                     }
                     OnGate::Resume(_) => {
+                        let resumable = self
+                            .gates
+                            .may_resume(lease_id.0, request_digest)
+                            .map_err(|e| McpError::Upstream(format!("gate check failed: {e}")))?;
+                        if !resumable {
+                            self.record_audit(lease_id.0, route, Verdict::Gate as i64, 403, start);
+                            return Err(McpError::Upstream(
+                                "the task's approval no longer matches this call; start the call again"
+                                    .into(),
+                            ));
+                        }
                         let left = Duration::from_millis(lease_expires_ms.saturating_sub(now_ms));
                         self.gates
-                            .wait_for_approval(
+                            .wait_for_checked_approval(
                                 lease_id.0,
                                 route,
                                 request_digest,
@@ -187,6 +218,7 @@ impl McpRouter {
                 };
                 match waited {
                     Ok(proof) => {
+                        approved = true;
                         let current = Store::open(&self.paths.db_file)?.get_lease(lease_id.0)?;
                         let fresh = chain
                             .verify(
@@ -243,14 +275,46 @@ impl McpRouter {
                 "route revoked or reloaded during request".into(),
             ));
         }
-        let result = self.dispatch_authorized(hop, &route_cfg, arguments).await;
+        if resumed_task.is_some() && !approved {
+            self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start);
+            return Err(McpError::Upstream(
+                "the task was not approved; the call did not run".into(),
+            ));
+        }
+        // A task dispatches once, even if a restart finds it again with its gate still live.
+        if let Some(id) = resumed_task
+            && !self.claim_task(id)?
+        {
+            return Err(McpError::Upstream(
+                "task already settled or dispatched".into(),
+            ));
+        }
+        let sent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut unanswered = Unanswered {
+            router: self,
+            lease_id: lease_id.0,
+            route,
+            start,
+            sent: std::sync::Arc::clone(&sent),
+            settled: false,
+        };
+        let result = super::SENT
+            .scope(sent, self.dispatch_authorized(hop, &route_cfg, arguments))
+            .await;
+        unanswered.settled = true;
         let status_code = match &result {
             Ok(r) if !r.is_error => 200,
             Ok(_) => 500,
             Err(McpError::Unauthorized | McpError::Custody(CustodyError::AuthRequired { .. })) => {
                 401
             }
+            Err(McpError::OutcomeUnknown(_)) => OUTCOME_UNKNOWN_STATUS,
             Err(_) => 502,
+        };
+        // The agent learns the call may have run, as a tool result it can act on.
+        let result = match result {
+            Err(McpError::OutcomeUnknown(reason)) => Ok(McpCallResult::outcome_unknown(&reason)),
+            other => other,
         };
         self.record_audit(lease_id.0, route, Verdict::Allow as i64, status_code, start);
         if status_code == 401 {
@@ -271,6 +335,31 @@ impl McpRouter {
                 .await;
         }
         result.map(Some)
+    }
+}
+
+/// A dispatch dropped before its reply (an eval deadline, a cancelled request) after the call
+/// was written may have acted: it is audited as an unknown outcome.
+struct Unanswered<'a> {
+    router: &'a McpRouter,
+    lease_id: [u8; 16],
+    route: &'a str,
+    start: Instant,
+    sent: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    settled: bool,
+}
+
+impl Drop for Unanswered<'_> {
+    fn drop(&mut self) {
+        if !self.settled && self.sent.load(std::sync::atomic::Ordering::SeqCst) {
+            self.router.record_audit(
+                self.lease_id,
+                self.route,
+                Verdict::Allow as i64,
+                OUTCOME_UNKNOWN_STATUS,
+                self.start,
+            );
+        }
     }
 }
 

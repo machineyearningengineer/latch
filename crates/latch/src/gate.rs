@@ -121,6 +121,10 @@ pub struct GateBroker {
     db_path: PathBuf,
     notify: Arc<Notify>,
     requesters: Arc<Mutex<Requesters>>,
+    /// Gates approved through [`GateBroker::decide`], which its callers reach only after checking
+    /// who decides. A durable task consumes only these: an approval written to the store by
+    /// anything else (a stopped daemon's CLI fallback, an older daemon) was never checked here.
+    checked: Arc<Mutex<BTreeSet<[u8; 16]>>>,
 }
 
 /// Processes that asked the daemon for gated access. A gated agent runs beneath them.
@@ -147,7 +151,31 @@ impl GateBroker {
             db_path,
             notify: Arc::new(Notify::new()),
             requesters: Arc::default(),
+            checked: Arc::default(),
         }
+    }
+
+    /// Whether a task may wait on its gate for `(lease_id, request_digest)` again: the gate must
+    /// exist for this very request, and be pending or approved through this broker. A task never
+    /// takes a gate opened for another request, nor an approval no one here checked.
+    pub(crate) fn may_resume(
+        &self,
+        lease_id: [u8; 16],
+        request_digest: [u8; 32],
+    ) -> Result<bool, GateError> {
+        let row = Store::open(&self.db_path)?.get_gate_by_lease_digest(lease_id, request_digest)?;
+        Ok(row.is_some_and(|gate| {
+            gate.status == GateStatus::Pending as i64
+                || (gate.status == GateStatus::Approved as i64 && self.was_checked(gate.id))
+        }))
+    }
+
+    fn lock_checked(&self) -> std::sync::MutexGuard<'_, BTreeSet<[u8; 16]>> {
+        self.checked.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn was_checked(&self, gate_id: [u8; 16]) -> bool {
+        self.lock_checked().contains(&gate_id)
     }
 
     /// Records the process that minted a lease, so its agent cannot approve its own gates.
@@ -273,6 +301,30 @@ impl GateBroker {
         display_summary: &str,
         wait_timeout: Duration,
     ) -> Result<ApprovalProof, GateError> {
+        let request = (lease_id, route, request_digest, display_summary);
+        self.wait_on_gate(request, wait_timeout, false).await
+    }
+
+    /// As [`Self::wait_for_approval`], consuming only an approval made through
+    /// [`Self::decide`]. Any other approval of the gate refuses the wait.
+    pub(crate) async fn wait_for_checked_approval(
+        &self,
+        lease_id: [u8; 16],
+        route: &str,
+        request_digest: [u8; 32],
+        display_summary: &str,
+        wait_timeout: Duration,
+    ) -> Result<ApprovalProof, GateError> {
+        let request = (lease_id, route, request_digest, display_summary);
+        self.wait_on_gate(request, wait_timeout, true).await
+    }
+
+    async fn wait_on_gate(
+        &self,
+        (lease_id, route, request_digest, display_summary): ([u8; 16], &str, [u8; 32], &str),
+        wait_timeout: Duration,
+        checked_only: bool,
+    ) -> Result<ApprovalProof, GateError> {
         self.open_gate(lease_id, route, request_digest, display_summary)?;
         let _parked = crate::pipe::mcp::eval::WaitGuard::enter(true);
         let deadline = tokio::time::Instant::now() + wait_timeout;
@@ -280,7 +332,23 @@ impl GateBroker {
             {
                 let store = Store::open(&self.db_path)?;
                 let now = now_unix_ms();
-                if let Some(gate_id) = store.consume_approved_gate(lease_id, request_digest, now)? {
+                // A gate is approved once and keeps its decider: an approval seen here as
+                // recorded by `decide` is the one consumed. Until then it is not taken.
+                let take = if checked_only {
+                    let row = store.get_gate_by_lease_digest(lease_id, request_digest)?;
+                    match row.filter(|g| g.status == GateStatus::Approved as i64) {
+                        Some(gate) if self.was_checked(gate.id) => true,
+                        Some(_) => return Err(GateError::NotOperator),
+                        None => false,
+                    }
+                } else {
+                    true
+                };
+                if take
+                    && let Some(gate_id) =
+                        store.consume_approved_gate(lease_id, request_digest, now)?
+                {
+                    self.lock_checked().remove(&gate_id);
                     return Ok(ApprovalProof {
                         gate_id: LeaseId(gate_id),
                         lease_id: LeaseId(lease_id),
@@ -318,7 +386,14 @@ impl GateBroker {
         decided_by: [u8; 16],
     ) -> Result<bool, GateError> {
         let store = Store::open(&self.db_path)?;
+        // Held across the store's decision: a waiter that reads the approved row then asks
+        // whether it was checked waits for this record. Recorded only if this decision made it.
+        let mut checked = self.lock_checked();
         let changed = store.decide_gate(gate_id, approved, decided_by, now_unix_ms())?;
+        if approved && changed {
+            checked.insert(gate_id);
+        }
+        drop(checked);
         if changed {
             self.notify.notify_waiters();
         }

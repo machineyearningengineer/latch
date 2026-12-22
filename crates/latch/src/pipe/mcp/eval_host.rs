@@ -1,5 +1,5 @@
 //! Scoped bridge from compact scripts to normal MCP calls.
-use super::eval::{DEFAULT_WALL_CLOCK_TIMEOUT, EvalHost};
+use super::eval::{DEFAULT_WALL_CLOCK_TIMEOUT, EvalError, EvalHost};
 use super::*;
 use std::future::Future;
 use std::pin::Pin;
@@ -79,6 +79,11 @@ impl McpRouter {
                 })
             }
 
+            /// The call runs inline, so its transport marks its dispatch (`mark_dispatch`).
+            fn reports_dispatch(&self) -> bool {
+                true
+            }
+
             fn search_tools(
                 &self,
                 query: String,
@@ -111,6 +116,9 @@ impl McpRouter {
         self.eval_pool
             .run_script(script, host, DEFAULT_WALL_CLOCK_TIMEOUT)
             .await
-            .map_err(|e| McpError::Upstream(e.to_string()))
+            .map_err(|e| match e {
+                EvalError::OutcomeUnknown(reason) => McpError::OutcomeUnknown(reason),
+                other => McpError::Upstream(other.to_string()),
+            })
     }
 }

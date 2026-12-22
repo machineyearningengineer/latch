@@ -1,0 +1,8 @@
+{
+  "name": "latch-formal-tools",
+  "private": true,
+  "description": "Pinned Quint for the models under spec/. Install with scripts/formal-tools.sh.",
+  "dependencies": {
+    "@informalsystems/quint": "0.35.0"
+  }
+}

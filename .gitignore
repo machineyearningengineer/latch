@@ -7,3 +7,4 @@
 /npm/kernel/dist/
 /npm/kernel/*.tgz
 /site/playground.html
+/_apalache-out
