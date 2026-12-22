@@ -12,7 +12,7 @@ use crate::config::StatePaths;
 use crate::daemon::ipc::{DataRequest, DataResponse, IpcError, OUTCOME_UNKNOWN_CODE, send_data};
 use crate::daemon::session_client::DaemonSession;
 use crate::pipe::mcp::protocol::McpCallResult;
-use crate::pipe::mcp::session::{Caller, SessionGrant, SessionKey};
+use crate::pipe::mcp::session::{Attachment, Caller, SessionGrant, SessionKey};
 use crate::pipe::mcp::{McpError, McpRouter};
 
 /// A served session's principal: its lease, held here or by the daemon connection.
@@ -22,6 +22,7 @@ pub(super) enum SessionLink {
     Local {
         grant: SessionGrant,
         _key: SessionKey,
+        _attached: Attachment,
     },
     /// The daemon issued the lease to a key generated here, proven on the connection.
     Daemon(DaemonSession),
@@ -41,7 +42,12 @@ impl SessionLink {
                 let grant = router
                     .open_session(key.public(), scope.clone())
                     .map_err(|e| e.to_string())?;
-                Ok(Self::Local { grant, _key: key })
+                let _attached = router.attach_session(grant.lease_id()).await;
+                Ok(Self::Local {
+                    grant,
+                    _key: key,
+                    _attached,
+                })
             }
             None => DaemonSession::open(paths.data_sock.clone(), routes.cloned())
                 .await

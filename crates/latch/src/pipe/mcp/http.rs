@@ -40,7 +40,9 @@ fn client_key(session: Option<[u8; 16]>) -> String {
     )
 }
 
-type OpeningLock = Arc<tokio::sync::Mutex<()>>;
+/// Held while a client's `initialize` runs. Set once the route answered one with no session:
+/// a stateless server pins nothing, so later callers need not wait on each other.
+type OpeningLock = Arc<tokio::sync::Mutex<bool>>;
 
 /// Multi-version HTTP MCP client supporting Streamable HTTP + persistent `Mcp-Session-Id`.
 /// Each agent session pins its own upstream session, never shared with another.
@@ -294,11 +296,13 @@ impl HttpMcpClient {
                 if let Some(new_sid) = maybe_new_sid
                     && session_id.as_deref() != Some(new_sid.as_str())
                 {
-                    // The answer stands even if the new session cannot be pinned.
+                    // The answer stands even if the new session cannot be pinned. It replaces
+                    // only the session it was sent under: one pinned since stays.
                     let pinned = Store::open(db_path).and_then(|store| {
-                        store.upsert_upstream_session(
+                        store.repin_upstream_session(
                             route_key,
                             client,
+                            session_id.as_deref(),
                             &new_sid,
                             &protocol_ver,
                             now_unix_ms(),
@@ -411,12 +415,21 @@ impl HttpMcpClient {
                     .or_default(),
             )
         };
-        let _opening = lock.lock().await;
+        let mut opening = lock.lock().await;
         if let Some(session) = pinned()? {
             return Ok(session);
         }
-        self.initialize_session(db_path, route_key, client, url, auth_header)
-            .await
+        if *opening {
+            drop(opening);
+            return self
+                .initialize_session(db_path, route_key, client, url, auth_header)
+                .await;
+        }
+        let opened = self
+            .initialize_session(db_path, route_key, client, url, auth_header)
+            .await?;
+        *opening = opened.0.is_none();
+        Ok(opened)
     }
 
     /// Forgets an ended agent session's upstream sessions on every route.

@@ -474,7 +474,8 @@ impl McpRouter {
         self.catalog.lock().await.remove(route);
         let killed = self.stdio_pool.kill_route(route).await;
         let store = Store::open(&self.paths.db_file)?;
-        let cleared_session = store.delete_upstream_session(route, "default")?;
+        // Every session's pin on the route, not only the shared one.
+        let cleared_session = store.delete_route_upstream_sessions(route)? > 0;
         let cleared_secret = match store.get_account(self.owner_id, route)? {
             Some(acct) if acct.kind == "oauth2" => store.delete_secret(acct.id)?,
             _ => false,

@@ -211,6 +211,16 @@ pub const DELETE_UPSTREAM_SESSION: &str =
 pub const DELETE_UPSTREAM_SESSION_IF: &str =
     "DELETE FROM upstream_sessions WHERE route_key = ?1 AND client_key = ?2 AND session_id = ?3";
 
+pub const DELETE_ROUTE_UPSTREAM_SESSIONS: &str =
+    "DELETE FROM upstream_sessions WHERE route_key = ?1";
+
+pub const REPIN_UPSTREAM_SESSION: &str = "UPDATE upstream_sessions \
+     SET session_id = ?4, protocol_ver = ?5, updated_at_ms = ?6 \
+     WHERE route_key = ?1 AND client_key = ?2 AND session_id = ?3";
+
+pub const PIN_NEW_UPSTREAM_SESSION: &str = "INSERT INTO upstream_sessions (route_key, client_key, session_id, protocol_ver, updated_at_ms) \
+     VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(route_key, client_key) DO NOTHING";
+
 pub const DELETE_CLIENT_UPSTREAM_SESSIONS: &str =
     "DELETE FROM upstream_sessions WHERE client_key = ?1";
 

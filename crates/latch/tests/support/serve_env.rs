@@ -93,6 +93,7 @@ for line in sys.stdin:
         time.sleep((msg["params"].get("arguments") or {}).get("input", {}).get("sleep", 0))
         open(sys.argv[1], "a").write("called " + json.dumps(msg["params"].get("_meta")) + "\n")
         calls += 1
+        open(sys.argv[1] + ".pids", "a").write("%d\n" % os.getpid())
         res = {"content": [{"type": "text", "text": "wrote:" + json.dumps(msg["params"].get("arguments"))},
             {"type": "text", "text": "process %d call %d" % (os.getpid(), calls)}], "isError": False}
     else:

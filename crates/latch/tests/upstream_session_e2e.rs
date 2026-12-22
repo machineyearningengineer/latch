@@ -94,8 +94,36 @@ fn two_sessions_never_share_a_stdio_process(daemon: bool) {
     if !daemon {
         assert!(env.run(&["up", "--stop"]).status.success());
     }
+    // A process another caller has called is never handed to a session.
+    let shared = daemon.then(|| {
+        let out = env.run(&[
+            "mcp",
+            "call",
+            "mock.write_thing",
+            "--args",
+            r#"{"operation":"list"}"#,
+            "--json",
+        ]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let at = text.find("process ").unwrap();
+        let pid: u32 = text[at + 8..]
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        pid
+    });
     let (mut one, mut two) = (serve(&env, "one.pid"), serve(&env, "two.pid"));
     let a = process(&call(&mut one.0, 1, "mock__write_thing"));
+    if let Some(shared) = shared {
+        assert_ne!(a.0, shared);
+    }
     let b = process(&call(&mut two.0, 1, "mock__write_thing"));
     let a2 = process(&call(&mut one.0, 2, "mock__write_thing"));
     let b2 = process(&call(&mut two.0, 2, "mock__write_thing"));
@@ -278,6 +306,9 @@ fn two_sessions_never_share_an_http_session(daemon: bool) {
             std::thread::sleep(Duration::from_millis(100));
         }
         assert_eq!(pinned(), [b.trim_start_matches("session ").to_owned()]);
+        // Revoking the route clears every session's pin on it.
+        assert!(env.run(&["revoke", "web"]).status.success());
+        assert!(pinned().is_empty());
     }
     stop(two);
 }
@@ -290,4 +321,81 @@ fn two_sessions_never_share_an_http_session_without_the_daemon() {
 #[test]
 fn two_sessions_never_share_an_http_session_through_the_daemon() {
     two_sessions_never_share_an_http_session(true);
+}
+
+fn uuid(id: [u8; 16]) -> String {
+    uuid::Uuid::from_bytes(id).to_string()
+}
+
+fn approve(env: &Env, gate: [u8; 16]) {
+    let out = env.run(&["approve", &uuid(gate), "--yes"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A gated task a session starts runs, once approved, on the session's own process.
+#[test]
+fn a_sessions_gated_task_runs_on_its_process() {
+    let env = Env::new();
+    env.write_gated_tool(UNGATED);
+    let (mut one, mut two) = (serve(&env, "one.pid"), serve(&env, "two.pid"));
+    let mine = process(&call(&mut one.0, 1, "mock__write_thing"));
+    let theirs = process(&call(&mut two.0, 1, "mock__write_thing"));
+    assert_ne!(mine.0, theirs.0);
+    // `modern` declares tasks, so the gated call becomes a task that waits for approval.
+    let started = one.0.modern(
+        "tools/call",
+        json!({"name": "mock__write_thing", "arguments": {"x": 1}}),
+    );
+    assert_eq!(started["result"]["resultType"], "task", "{started}");
+    let task = started["result"]["taskId"].as_str().unwrap().to_owned();
+    approve(&env, env.wait_pending(1)[0].id);
+    let done = one.0.settled(&task);
+    assert_eq!(
+        process(&json!({"result": done["result"]})),
+        (mine.0, 2),
+        "{done}"
+    );
+    stop(one);
+    stop(two);
+}
+
+/// A call still waiting for approval when its session hangs up runs once approved, and the
+/// process it ran on goes with it: nothing is left behind under the ended session.
+#[test]
+fn a_call_approved_after_its_session_ended_leaves_no_process() {
+    let env = Env::new();
+    env.write_gated_tool(UNGATED);
+    let mut one = serve(&env, "one.pid");
+    let meta = json!({"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {}});
+    let gated = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": "mock__write_thing", "arguments": {"x": 1}, "_meta": meta}});
+    writeln!(one.0.stdin, "{gated}").unwrap();
+    let gate = env.wait_pending(1)[0].id;
+    // A second call finishes after the hang-up: its reply cannot be written, which ends the
+    // connection's writer while the gated call still waits.
+    let slow = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+        "name": "mock__write_thing", "arguments": {"operation": "list", "input": {"sleep": 1.0}},
+        "_meta": meta}});
+    writeln!(one.0.stdin, "{slow}").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    stop(one);
+    std::thread::sleep(Duration::from_millis(1500));
+    approve(&env, gate);
+    let pids = env.upstream_calls().with_extension("pids");
+    let ran_both = || std::fs::read_to_string(&pids).is_ok_and(|t| t.lines().count() == 2);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !ran_both() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let text = std::fs::read_to_string(&pids).unwrap();
+    let pid: u32 = text.lines().last().unwrap().parse().unwrap();
+    while !exited(pid) && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(exited(pid));
 }

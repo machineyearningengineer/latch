@@ -108,7 +108,8 @@ pub(super) async fn serve<F, Fut>(
         return;
     };
     // The session's upstream processes and sessions are let go once no connection holds it.
-    let _attached = router.attach_session(grant.lease_id()).await;
+    // Each request holds it too, so one still running after a hang-up keeps them.
+    let attached = Arc::new(router.attach_session(grant.lease_id()).await);
     let grant = Arc::new(grant);
     // An idle session holds nothing that keeps the daemon from being replaced; each request
     // holds its own share while it runs and its reply is written.
@@ -161,7 +162,9 @@ pub(super) async fn serve<F, Fut>(
             break;
         };
         let (answer, grant, tx) = (answer.clone(), Arc::clone(&grant), tx.clone());
+        let attached = Arc::clone(&attached);
         tokio::spawn(async move {
+            let _attached = attached;
             let response = answer(call.request, grant).await;
             let reply = SessionReply {
                 id: call.id,
