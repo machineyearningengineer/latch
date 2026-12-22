@@ -92,9 +92,11 @@ python3 scripts/auto-update.py enable --channel stable
 **Edge** checks every 15 minutes. It downloads source for the newest commit on
 `main` of `machineyearningengineer/latch` that passed the repository's push CI
 workflow. It skips newer commits whose run is pending, failed or cancelled. If
-no newer commit has passed, the current executable stays in place. The updater
-builds locally with `cargo build --locked --release` and rechecks that commit's
-CI before installing.
+no newer commit has passed, the current executable stays in place. The first
+update of a newly enabled or adopted install waits for the latest commit to
+pass, since the updater cannot tell how old that build is. The updater builds
+locally with `cargo build --locked --release`, then rechecks that the commit is
+still on `main` and its CI still passes.
 Switch an existing native install with the following command.
 
 ```sh
@@ -121,8 +123,8 @@ Re-run `enable` from a trusted checkout to refresh the installed updater.
 Selecting Stable again waits for a release with a higher version. Both channels
 refuse pins, symlinks, unrecognized binary changes, version or schema downgrades
 and IPC changes. The updater stages the executable beside the installed file
-and replaces it atomically. The daemon and each `latch mcp serve` then switch to it
-between requests.
+and replaces it atomically. Each `latch mcp serve` switches to it between requests. The
+daemon switches once no lease, approval or task needs it.
 
 ```sh
 python3 scripts/auto-update.py status

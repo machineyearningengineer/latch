@@ -115,15 +115,19 @@ def green(head):
                for run in push_runs(f"head_sha={head}&per_page=1"))
 
 
-def newest_green(installed):
-    """The newest commit on main that passed push CI. None if none is newer than `installed`."""
+def newest_green(installed, interrupted=False):
+    """The newest commit on main that passed push CI, or None if it is not newer than
+    `installed`. An interrupted update may install the same commit again."""
     runs = sorted(push_runs("per_page=30"), key=lambda run: run["run_number"], reverse=True)
-    for run in runs:
-        if run["head_sha"] == installed:
+    # Where an adopted build stands on main is unknown. Only the latest commit is surely no older.
+    for run in runs[:1] if installed == "initial" else runs:
+        if run["head_sha"] == installed and not interrupted:
             break
         if passed(run):
             return run["head_sha"]
-    if not runs or runs[0]["head_sha"] != installed:
+        if run["head_sha"] == installed:
+            break
+    if not runs or runs[0]["head_sha"] != installed or interrupted:
         print("Waiting for a newer commit on main to pass push CI")
     return None
 
@@ -133,12 +137,16 @@ def build(cache, head, previous, stage):
     target = cache / "target"
     with tempfile.TemporaryDirectory(dir=cache) as src:
         git("clone", "--quiet", "--no-checkout", "--single-branch", "--branch", "main", URL, src)
-        git("merge-base", "--is-ancestor", head, "refs/remotes/origin/main", cwd=src)
+        on_main = ("merge-base", "--is-ancestor", head, "refs/remotes/origin/main")
+        git(*on_main, cwd=src)
         if previous != "initial":
             git("merge-base", "--is-ancestor", previous, head, cwd=src)
         git("checkout", "--quiet", "--detach", head, cwd=src)
         subprocess.run(["cargo", "build", "--quiet", "--locked", "--release", "--bin", "latch",
                         "-j", "4", "--target-dir", target], cwd=src, check=True, timeout=3600)
+        # Still, after a long build.
+        git("fetch", "--quiet", "origin", "+refs/heads/main:refs/remotes/origin/main", cwd=src)
+        git(*on_main, cwd=src)
         shutil.copyfile(target / "release/latch", stage)
         stage.chmod(0o755)
 
@@ -149,8 +157,7 @@ def edge(binary, cache):
     if not channel.startswith("edge:"):
         sys.exit("Installation is no longer on Edge")
     previous = channel.split(":")[1]
-    # An interrupted update may need the same commit again.
-    head = newest_green(previous if original == expected else None)
+    head = newest_green(previous, interrupted=original != expected)
     if head is None:
         return
     old = metadata(binary)
