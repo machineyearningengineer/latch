@@ -78,6 +78,9 @@ pub struct SessionCall {
 pub struct SessionProgress {
     pub progress: u64,
     pub params: serde_json::Value,
+    /// The gate a waiting note is about: once it is decided, the note is stale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate: Option<String>,
 }
 
 /// A notification for the open stream `event`, in order and ahead of the reply that ends it.
@@ -399,6 +402,7 @@ pub(super) async fn serve<F, Fut>(
                     let report = SessionProgress {
                         progress: id,
                         params,
+                        gate: alive.gate().map(crate::gate::format_gate_id),
                     };
                     let _ = notes.try_send((report, alive));
                 }

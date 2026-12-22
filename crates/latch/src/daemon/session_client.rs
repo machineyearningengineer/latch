@@ -28,8 +28,9 @@ use super::session::{
     HEARTBEAT, SessionCancel, SessionEvent, SessionProgress, SessionProof, SessionReply,
     SessionReturning, Working,
 };
+use crate::config::StatePaths;
 use crate::pipe::mcp::events::{EventNote, Refused};
-use crate::pipe::mcp::progress::{self, Reporter};
+use crate::pipe::mcp::progress::{self, Reporter, WaitingGate};
 use crate::pipe::mcp::session::{SessionKey, encode_presenter};
 use crate::pipe::mcp::stdio::io::{Unsent, start_write};
 
@@ -523,7 +524,14 @@ impl DaemonSession {
 
         let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
         let heard: Heard = Arc::new(Mutex::new(std::time::Instant::now()));
-        tokio::spawn(read_replies(read, Arc::clone(&pending), Arc::clone(&heard)));
+        // The daemon's store is beside its socket.
+        let db = StatePaths::from_root(self.sock.with_file_name(""), None).db_file;
+        tokio::spawn(read_replies(
+            read,
+            Arc::clone(&pending),
+            Arc::clone(&heard),
+            db,
+        ));
         let writer = spawn_writer(write, Arc::clone(&pending));
         Ok(Some(Conn {
             writer,
@@ -544,6 +552,7 @@ async fn read_replies(
     mut read: BufReader<tokio::net::unix::OwnedReadHalf>,
     pending: Pending,
     heard: Heard,
+    db: PathBuf,
 ) {
     let mut line = String::new();
     loop {
@@ -561,7 +570,8 @@ async fn read_replies(
                     .and_then(|map| map.get(&report.progress))
                     .and_then(|w| w.progress.clone());
                 if let Some(to) = to {
-                    to.relay(&report.params);
+                    let gate = report.gate.and_then(|id| WaitingGate::parse(&db, &id));
+                    to.relay(&report.params, gate);
                 }
                 continue;
             }

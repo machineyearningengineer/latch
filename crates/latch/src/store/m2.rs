@@ -457,6 +457,24 @@ fn decode_hash32(bytes: &[u8], col: &'static str) -> Result<[u8; 32], StoreError
 }
 
 #[cfg(test)]
+impl Store {
+    /// A lease with the ID `id`, for a test's gates.
+    pub(crate) fn test_lease(&self, id: [u8; 16]) -> Result<(), StoreError> {
+        let policy_hash = [5; 32];
+        self.put_policy(policy_hash, b"snap")?;
+        self.insert_lease(&NewLease {
+            id,
+            root_lease_id: id,
+            parent_id: None,
+            principal_id: self.ensure_local_owner(1)?,
+            policy_hash,
+            budget_micros: None,
+            expires_at_ms: i64::MAX,
+        })
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
