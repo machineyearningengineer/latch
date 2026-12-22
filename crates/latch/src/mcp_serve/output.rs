@@ -33,7 +33,10 @@ impl Output {
         let _ = self.late.await;
         let failed = self.writer.is_finished();
         drop((self.replies, self.notes));
-        let _ = self.writer.await;
+        // Awaited as it ended, it must not be awaited again.
+        if !failed {
+            let _ = self.writer.await;
+        }
         !failed
     }
 }

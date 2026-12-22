@@ -374,11 +374,7 @@ impl Serve {
     ) -> (Value, bool, Seen) {
         let paths = &self.paths;
         let local_router = &self.local_router;
-        // A call names tools as the client was shown them, until it lists them again.
-        let compact = match self.shown_compact {
-            Some(shown) if method == "tools/call" => shown,
-            _ => self.compact,
-        };
+        let compact = self.compact;
         let read_only = self.read_only;
         let allowed_set = &self.allowed_set;
         let effective_servers = &self.effective_servers;
@@ -405,7 +401,12 @@ impl Serve {
         // One catalog per connection: fetched once, renewed by `tools/list`. A call uses the
         // catalog as it stood when the call was admitted, whatever a later `tools/list` renews.
         let mut view = admitted;
+        // The first call to a new build names tools as the last one listed them.
+        let shown_compact = self
+            .shown_compact
+            .filter(|_| method == "tools/call" && view.is_none());
         if compact
+            && shown_compact != Some(false)
             && method == "tools/call"
             && view.is_none()
             && early.is_none()
@@ -429,10 +430,12 @@ impl Serve {
             let mut warned_old_daemon = self.refresh.lock().await;
             // Another request may have fetched it while this one waited.
             if self.published().is_none() || method == "tools/list" || outdated() {
-                match self
-                    .renew(compact || searching, &mut warned_old_daemon)
-                    .await
-                {
+                let layout = match shown_compact {
+                    Some(true) => catalog::Layout::Compact,
+                    Some(false) => catalog::Layout::Direct,
+                    None => (compact || searching).into(),
+                };
+                match self.renew(layout, &mut warned_old_daemon).await {
                     Ok(relisted) => announce = searching && relisted,
                     Err(e) => early = Some(rpc_error(&id, -32000, &e)),
                 }

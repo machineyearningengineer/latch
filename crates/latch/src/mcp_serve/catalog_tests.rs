@@ -288,3 +288,20 @@ fn a_short_name_that_comes_to_mean_another_tool_is_refused() {
     seen.extend(new.listing());
     call(&new, &seen).unwrap();
 }
+
+/// Tools that no longer fit the direct list keep the names a client was shown before a switch.
+#[test]
+fn a_client_shown_a_direct_list_keeps_its_names_as_tools_are_added() {
+    let tools: Vec<_> = (0..30)
+        .map(|i| tool("real", &format!("page_{i}"), ""))
+        .collect();
+    assert!(Catalog::renew(None, tools.clone(), vec![], false, false).compact);
+    let catalog = Catalog::renew(None, tools, vec![], Layout::Direct, false);
+    assert!(!catalog.compact);
+    let seen = catalog.listing();
+    assert!(
+        catalog
+            .resolve("page_1_real", json!({}), false, &seen)
+            .is_ok()
+    );
+}

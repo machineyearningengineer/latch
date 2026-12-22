@@ -295,14 +295,18 @@ fn serve_stops_when_stdout_fails(daemon: bool) {
     )
     .unwrap();
     let start = Instant::now();
-    while child.try_wait().unwrap().is_none() {
+    let ended = loop {
+        if let Some(ended) = child.try_wait().unwrap() {
+            break ended;
+        }
         if start.elapsed() > Duration::from_secs(20) {
             let _ = child.kill();
             let _ = child.wait();
             panic!("serve kept reading after stdout failed");
         }
         std::thread::sleep(Duration::from_millis(50));
-    }
+    };
+    assert!(ended.success(), "{ended}");
     drop(stdin);
     assert_eq!(env.call_count(), 0);
 }
