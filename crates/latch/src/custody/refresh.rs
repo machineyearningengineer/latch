@@ -104,7 +104,7 @@ impl RefreshCoordinator {
         );
         tokio::spawn(refresh)
             .await
-        .map_err(|e| CustodyError::OAuth(format!("token refresh stopped: {e}")))?
+            .map_err(|e| CustodyError::OAuth(format!("token refresh stopped: {e}")))?
     }
 
     /// The refresh itself, under both locks, from re-reading the stored token to storing the
@@ -545,8 +545,14 @@ mod tests {
         let sent = admission.admit().unwrap();
         let closing = tokio::spawn(admission.drain(true, Duration::from_secs(5)));
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(!closing.is_finished(), "it did not wait for the sent refresh");
-        assert!(admission.admit().is_none(), "a refresh was sent while stopping");
+        assert!(
+            !closing.is_finished(),
+            "it did not wait for the sent refresh"
+        );
+        assert!(
+            admission.admit().is_none(),
+            "a refresh was sent while stopping"
+        );
         drop(sent);
         assert!(closing.await.unwrap());
         assert!(admission.drain(false, Duration::ZERO).await);

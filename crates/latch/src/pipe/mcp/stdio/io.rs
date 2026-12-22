@@ -64,8 +64,12 @@ impl Stdin {
                             }
                         }
                     }
-                    None => match start_write(&mut stdin, &frame.line, std::future::pending::<std::convert::Infallible>())
-                        .await
+                    None => match start_write(
+                        &mut stdin,
+                        &frame.line,
+                        std::future::pending::<std::convert::Infallible>(),
+                    )
+                    .await
                     {
                         Ok(first) => first,
                         Err(never) => match never {},
@@ -443,7 +447,10 @@ mod tests {
         assert_eq!(read_all(far).await, first);
         assert!(blocked.await.unwrap().is_ok());
         let refused = queued.await.unwrap();
-        assert!(matches!(refused, Err(McpError::Upstream(ref r)) if r == "revoked"), "{refused:?}");
+        assert!(
+            matches!(refused, Err(McpError::Upstream(ref r)) if r == "revoked"),
+            "{refused:?}"
+        );
     }
 
     /// Lines waiting for a child that stopped reading hold at most the queue's bytes; later ones
@@ -456,11 +463,17 @@ mod tests {
         for n in 0..4 {
             let stdin = stdin.clone();
             writers.push(tokio::spawn(async move {
-                stdin.write(format!("{n}{}\n", "x".repeat(62)).into_bytes(), None).await
+                stdin
+                    .write(format!("{n}{}\n", "x".repeat(62)).into_bytes(), None)
+                    .await
             }));
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        assert_eq!(stdin.queued.available_permits(), 0, "more than the budget was queued");
+        assert_eq!(
+            stdin.queued.available_permits(),
+            0,
+            "more than the budget was queued"
+        );
         let queued = Arc::clone(&stdin.queued);
         drop(stdin);
         let got = read_all(far).await;

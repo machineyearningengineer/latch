@@ -2,8 +2,8 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use http::HeaderMap;
@@ -306,7 +306,10 @@ mod tests {
         let standing = Standing::now(db.clone(), owner, &route, "default", true);
         assert!(standing.holds(false, None));
         note_route_revoked(&route);
-        assert!(!standing.holds(false, None), "a cancel went out past a route revoke");
+        assert!(
+            !standing.holds(false, None),
+            "a cancel went out past a route revoke"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

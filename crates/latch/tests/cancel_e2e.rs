@@ -424,9 +424,18 @@ fn a_sent_http_call_is_cancelled(revoked: Option<Revoke>, stateless: bool, leave
     }
     cancel(&mut one.0, 101);
     if leave {
-        let (Serve { mut child, stdin, .. }, _) = one;
+        let (
+            Serve {
+                mut child, stdin, ..
+            },
+            _,
+        ) = one;
         drop(stdin);
-        assert!(wait_for(|| seen.lock().unwrap().len() == 2), "{:?}", seen.lock().unwrap());
+        assert!(
+            wait_for(|| seen.lock().unwrap().len() == 2),
+            "{:?}",
+            seen.lock().unwrap()
+        );
         let _ = child.wait();
         return;
     }

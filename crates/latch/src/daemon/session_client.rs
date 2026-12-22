@@ -377,7 +377,13 @@ fn spawn_writer(mut write: OwnedWriteHalf, pending: Pending) -> mpsc::UnboundedS
                     Ok(first) => first,
                     Err(()) => continue,
                 },
-                None => match start_write(&mut write, &line, std::future::pending::<std::convert::Infallible>()).await {
+                None => match start_write(
+                    &mut write,
+                    &line,
+                    std::future::pending::<std::convert::Infallible>(),
+                )
+                .await
+                {
                     Ok(first) => first,
                     Err(never) => match never {},
                 },
