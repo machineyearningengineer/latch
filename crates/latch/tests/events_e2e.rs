@@ -345,7 +345,13 @@ fn serve_outlasts_an_agent_that_stops_reading() {
         ask(1, "events/stream", json!({"name": NAME, "cursor": null}))
     )
     .unwrap();
-    while read()["method"] != "notifications/events/active" {}
+    // The two come in either order.
+    let (mut ready, mut active) = (false, false);
+    while !(ready && active) {
+        let msg = read();
+        ready |= msg["id"] == 0;
+        active |= msg["method"] == "notifications/events/active";
+    }
 
     let word = "x".repeat(8 << 10);
     for _ in 0..64 {
