@@ -199,6 +199,22 @@ pub(super) async fn answer(
                 },
             }
         }
+        Ok(DataRequest::ListEvents { route }) => DataResponse::Events {
+            result: serde_json::json!({ "events": router.list_events(&route).await }),
+        },
+        Ok(DataRequest::PollEvents {
+            route,
+            event,
+            params,
+        }) => match session {
+            Some(session) => match router.poll_events(&route, &event, &params, session).await {
+                Ok(result) => DataResponse::Events { result },
+                Err(error) => DataResponse::EventsRefused { error },
+            },
+            None => events_need_a_session(),
+        },
+        // A session's connection answers its streams itself (`daemon::session`).
+        Ok(DataRequest::StreamEvents { .. }) => events_need_a_session(),
         Err(e) => DataResponse::Error {
             code: "bad_request".to_owned(),
             message: format!(
@@ -211,5 +227,12 @@ pub(super) async fn answer(
             code: "bad_request".to_owned(),
             message: "a session opens only as a connection's first request".to_owned(),
         },
+    }
+}
+
+fn events_need_a_session() -> DataResponse {
+    DataResponse::Error {
+        code: "bad_request".to_owned(),
+        message: "events are heard only on an agent session".to_owned(),
     }
 }

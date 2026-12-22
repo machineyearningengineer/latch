@@ -157,6 +157,13 @@ impl Replacement {
     }
 }
 
+/// Longest new requests are held back for the running ones to finish.
+const HOLD: Duration = Duration::from_secs(5);
+
+/// How soon to hold them back again when a request ran longer than that. Doubles each time.
+const HOLD_EVERY: Duration = Duration::from_secs(60);
+const HOLD_EVERY_MOST: Duration = Duration::from_secs(15 * 60);
+
 pub(super) async fn when_idle(
     state: Arc<HttpProxyState>,
     router: &crate::pipe::mcp::McpRouter,
@@ -171,6 +178,18 @@ pub(super) async fn when_idle(
     else {
         return std::future::pending().await;
     };
+    // A call waiting for a person, or a lease in use, can last for hours. Holding new requests
+    // back would not end it.
+    let waits_long = || {
+        router.parked_eval_vms() > 0
+            || router.running_tasks() > 0
+            || !state.active_lease_summaries().is_empty()
+            || !Store::open(&state.paths.db_file)
+                .and_then(|store| store.list_pending_gates(now_unix_ms(), 1))
+                .is_ok_and(|gates| gates.is_empty())
+    };
+    let mut hold_every = HOLD_EVERY;
+    let mut hold_at = tokio::time::Instant::now();
     let mut checked: Option<(Identity, bool)> = None;
     let mut retry_at = tokio::time::Instant::now();
     loop {
@@ -186,7 +205,9 @@ pub(super) async fn when_idle(
                 && probe(&path).await.is_some_and(|build| build.compatible());
             if !ok {
                 retry_at = tokio::time::Instant::now() + Duration::from_secs(60);
-                eprintln!("Installed Latch failed update checks. Keeping the running daemon.");
+                if checked.is_none_or(|(last, _)| last != id) {
+                    eprintln!("Installed Latch failed update checks. Keeping the running daemon.");
+                }
             }
             checked = Some((id, ok));
         }
@@ -195,16 +216,25 @@ pub(super) async fn when_idle(
         }
         // Admission and idle check must be indivisible. IPC connections,
         // HTTP bodies and upstream settlement tasks hold the read side.
-        let Ok(idle) = state.activity.clone().try_write_owned() else {
+        if waits_long() {
             continue;
+        }
+        let idle = match state.activity.clone().try_write_owned() {
+            Ok(idle) => idle,
+            Err(_) if tokio::time::Instant::now() < hold_at => continue,
+            // Busy agents may leave no quiet moment. Asking for the lock holds new requests back
+            // while the running ones finish; giving up lets them all go on.
+            Err(_) => {
+                let whole = state.activity.clone().write_owned();
+                let Ok(idle) = tokio::time::timeout(HOLD, whole).await else {
+                    hold_at = tokio::time::Instant::now() + hold_every;
+                    hold_every = (hold_every * 2).min(HOLD_EVERY_MOST);
+                    continue;
+                };
+                idle
+            }
         };
-        if router.parked_eval_vms() == 0
-            && state.active_lease_summaries().is_empty()
-            && Store::open(&state.paths.db_file)
-                .and_then(|store| store.list_pending_gates(now_unix_ms(), 1))
-                .is_ok_and(|gates| gates.is_empty())
-            && identity(&path) == Some(id)
-        {
+        if !waits_long() && identity(&path) == Some(id) {
             return Replacement {
                 path,
                 id,
@@ -214,9 +244,96 @@ pub(super) async fn when_idle(
     }
 }
 
+/// What the scheduled updater (`scripts/auto-update.py`) last installed.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Updates {
+    /// It manages the binary: the channel, and the commit an Edge build came from.
+    On(String),
+    /// It will not touch the binary, and what puts that right.
+    Stopped(String),
+}
+
+/// Whether the scheduled updater set up under `home` still manages its binary. `None` when none
+/// is set up. It stops for good, and says so only in its own log, once another install replaces
+/// the binary, so `latch doctor` says it too.
+pub(crate) fn scheduled(home: &Path) -> Option<Updates> {
+    use sha2::{Digest, Sha256};
+    #[derive(serde::Deserialize)]
+    struct Channel {
+        channel: String,
+        binary: String,
+    }
+    let raw = std::fs::read(home.join(".local/share/latch/channel.json")).ok()?;
+    let stopped = |why: String| Some(Updates::Stopped(why));
+    let Ok(Channel { channel, binary }) = serde_json::from_slice(&raw) else {
+        return stopped("its settings are not readable".into());
+    };
+    let path = home.join(&binary);
+    let Ok(bytes) = std::fs::read(&path) else {
+        return stopped(format!("{} is not readable", path.display()));
+    };
+    let receipt = std::fs::read_to_string(path.with_file_name(".latch-release"));
+    let receipt = receipt.unwrap_or_default();
+    let mut fields = receipt.split_whitespace();
+    let marker = fields.next().unwrap_or_default();
+    let digest: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if !fields.any(|known| known == digest) {
+        return stopped(format!(
+            "another install replaced {}. To keep it and resume updates, run from a Latch checkout: \
+             python3 scripts/auto-update.py enable --channel {channel} --adopt --bin {binary}",
+            path.display()
+        ));
+    }
+    Some(Updates::On(match marker.strip_prefix("edge:") {
+        Some(commit) if commit != "initial" => {
+            format!("{channel} ({})", commit.get(..7).unwrap_or(commit))
+        }
+        _ => channel,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn a_replaced_binary_stops_scheduled_updates() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        assert_eq!(scheduled(home), None);
+        let settings = home.join(".local/share/latch");
+        std::fs::create_dir_all(&settings).unwrap();
+        std::fs::create_dir_all(home.join(".cargo/bin")).unwrap();
+        std::fs::write(
+            settings.join("channel.json"),
+            r#"{"channel":"edge","binary":".cargo/bin/latch"}"#,
+        )
+        .unwrap();
+        let receipt = home.join(".cargo/bin/.latch-release");
+        // sha256("abc")
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let commit = "a".repeat(40);
+        std::fs::write(home.join(".cargo/bin/latch"), "abc").unwrap();
+        for (text, want) in [
+            (format!("edge:initial {abc}\n"), "edge"),
+            (format!("edge:{commit} {abc}\n"), "edge (aaaaaaa)"),
+            // During a swap the receipt covers both files.
+            (format!("edge:{commit} new {abc}\n"), "edge (aaaaaaa)"),
+        ] {
+            std::fs::write(&receipt, text).unwrap();
+            assert_eq!(scheduled(home), Some(Updates::On(want.into())));
+        }
+        std::fs::write(home.join(".cargo/bin/latch"), "another build").unwrap();
+        let Some(Updates::Stopped(why)) = scheduled(home) else {
+            unreachable!("a replaced binary is reported");
+        };
+        assert!(why.contains("--channel edge --adopt --bin .cargo/bin/latch"));
+    }
+
     #[test]
     fn require_compatible_successor() {
         let mut build = Build::current();

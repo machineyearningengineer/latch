@@ -427,3 +427,49 @@ fn request_digests_are_frozen() {
         "6149d25752cd75dcc7a8d8c4482eb8eca295633284e04193cf05f4c364fdec21"
     );
 }
+
+/// An upstream reads `/b/%61dmin` as `/b/admin`, so a gate on one must cover
+/// the other.
+#[test]
+fn a_gate_covers_every_spelling_of_its_path() {
+    let policy = Policy::from_layer(PolicyLayer {
+        rules: [("/", Verdict::Allow), ("/b/admin", Verdict::Gate)]
+            .map(|(prefix, verdict)| PolicyRule {
+                matcher: RuleMatcher::Http {
+                    route: RouteMatcher::Any,
+                    methods: MethodMatcher::Any,
+                    path_prefix: CanonicalPath::parse(prefix).unwrap(),
+                },
+                verdict,
+            })
+            .to_vec(),
+        ..Default::default()
+    });
+    let verdict = |path| {
+        policy
+            .evaluate(
+                &http("api", HttpMethod::Delete, path),
+                &EvalContext::default(),
+            )
+            .verdict
+    };
+    for gated in [
+        "/b/admin",
+        "/b/%61dmin",
+        "/%62/admin/x",
+        "/b/admi%6E/x",
+        "/b/admi%6e",
+    ] {
+        assert_eq!(verdict(gated), Verdict::Gate, "{gated}");
+    }
+    for other in ["/b", "/b/admins", "/b/%61dmins"] {
+        assert_eq!(verdict(other), Verdict::Allow, "{other}");
+    }
+    // The rule may be the escaped side.
+    let path = |raw| CanonicalPath::parse(raw).unwrap();
+    for (prefix, matches) in [("/b/%61dmin", true), ("/b/%61dm", false)] {
+        assert_eq!(path("/b/admin").matches_prefix(&path(prefix)), matches);
+        assert_eq!(path("/b/admin/x").matches_prefix(&path(prefix)), matches);
+        assert_eq!(path("/b/%61dmin").matches_prefix(&path(prefix)), matches);
+    }
+}

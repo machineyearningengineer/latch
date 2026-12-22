@@ -16,12 +16,14 @@ use latch_kernel::{RouteKey, RouteScope};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, mpsc, watch};
 
-use super::ipc::{DataRequest, DataResponse};
+use super::ipc::{DataRequest, DataResponse, restarting};
+use crate::pipe::http_proxy::Share;
 use crate::pipe::mcp::McpRouter;
+use crate::pipe::mcp::events::{EventNote, MAX_STREAMS, Refused};
 use crate::pipe::mcp::progress::{self, Alive, Reporter};
-use crate::pipe::mcp::session::{SessionGrant, parse_presenter, proof_holds};
+use crate::pipe::mcp::session::{Attachment, SessionGrant, parse_presenter, proof_holds};
 
 /// Most requests one session runs at once, as `latch mcp serve` admits.
 const MAX_IN_FLIGHT: usize = 64;
@@ -29,14 +31,25 @@ const MAX_IN_FLIGHT: usize = 64;
 /// Longest request line a session may send.
 const MAX_LINE: usize = 16 * 1024 * 1024;
 
-/// The daemon's activity lock, which its updater takes whole to replace it, and the share this
-/// connection was admitted with.
+/// What a request holds while it runs and its reply is written, so the daemon is not replaced
+/// under it.
 pub(super) struct Activity {
+    /// The daemon's updater takes it whole to replace the daemon. Asking for it whole makes new
+    /// requests wait.
     pub lock: Arc<tokio::sync::RwLock<()>>,
-    pub opening: tokio::sync::OwnedRwLockReadGuard<()>,
+    /// The share this connection was admitted with.
+    pub opening: Share,
+    /// Taken whole once the daemon stops, so replies already due are written first.
+    pub replies: Arc<tokio::sync::RwLock<()>>,
+    /// The daemon is stopping: a request not yet running is refused.
+    pub stop: watch::Receiver<bool>,
 }
 
-type Guard = Option<tokio::sync::OwnedRwLockReadGuard<()>>;
+/// What a line holds until it is written.
+type Held = (
+    Option<tokio::sync::OwnedRwLockReadGuard<()>>,
+    Option<tokio::sync::OwnedRwLockReadGuard<()>>,
+);
 
 /// How long a session has to answer the daemon's challenge.
 const PROOF_WAIT: Duration = Duration::from_secs(10);
@@ -67,6 +80,14 @@ pub struct SessionProgress {
     pub params: serde_json::Value,
 }
 
+/// A notification for the open stream `event`, in order and ahead of the reply that ends it.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SessionEvent {
+    pub event: u64,
+    #[serde(flatten)]
+    pub note: EventNote,
+}
+
 /// How often the daemon tells a session it is still working on its requests.
 pub const HEARTBEAT: Duration = Duration::from_secs(2);
 
@@ -84,6 +105,7 @@ enum Outgoing {
     Reply(SessionReply),
     Working(Working),
     Progress(SessionProgress),
+    Event(SessionEvent),
 }
 
 /// The reply to the `SessionCall` with the same `id`.
@@ -101,6 +123,7 @@ pub(super) struct Opening {
     pub heartbeats: bool,
     pub cancels: bool,
     pub progress: bool,
+    pub events: bool,
 }
 
 /// Stops the request with this id: it gets no reply. Whatever it waited on is let go, and a
@@ -175,6 +198,8 @@ pub(super) async fn serve<F, Fut>(
     let Activity {
         lock,
         opening: held,
+        replies,
+        stop,
     } = activity;
     let (read, mut write) = reader.into_inner().into_split();
     let mut read = BufReader::new(read);
@@ -191,7 +216,7 @@ pub(super) async fn serve<F, Fut>(
     // holds its own share while it runs and its reply is written.
     drop(held);
 
-    let (tx, mut rx) = mpsc::channel::<(Outgoing, Guard)>(MAX_IN_FLIGHT);
+    let (tx, mut rx) = mpsc::channel::<(Outgoing, Held)>(MAX_IN_FLIGHT);
     // Progress waits in a queue of its own and is written only once no reply waits, and only
     // while what it reports on is still under way.
     let (notes_tx, mut notes_rx) = mpsc::channel::<(SessionProgress, Alive)>(MAX_IN_FLIGHT);
@@ -210,10 +235,10 @@ pub(super) async fn serve<F, Fut>(
                         if !alive.holds() {
                             continue;
                         }
-                        Some((Outgoing::Progress(note), None))
+                        Some((Outgoing::Progress(note), (None, None)))
                     }
                 };
-                let Some((reply, _active)) = next else { break };
+                let Some((reply, _held)) = next else { break };
                 if write_line(&mut write, &reply).await.is_err() {
                     break;
                 }
@@ -233,13 +258,16 @@ pub(super) async fn serve<F, Fut>(
                 let Some(tx) = tx.upgrade() else { break };
                 let working = running.load(std::sync::atomic::Ordering::SeqCst);
                 if working > 0 {
-                    let _ = tx.try_send((Outgoing::Working(Working { working }), None));
+                    let _ = tx.try_send((Outgoing::Working(Working { working }), (None, None)));
                 }
             }
         });
     }
     let slots = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
     let work: Work = Arc::default();
+    let stream_slots = Arc::new(Semaphore::new(MAX_STREAMS));
+    // Stopped, and so cancelled upstream, once the session hangs up.
+    let mut streams = tokio::task::JoinSet::new();
     let mut line = String::new();
     loop {
         line.clear();
@@ -266,6 +294,50 @@ pub(super) async fn serve<F, Fut>(
             }
             Err(_) => break,
         };
+        while streams.try_join_next().is_some() {}
+        if let DataRequest::StreamEvents {
+            route,
+            event,
+            params,
+        } = call.request
+        {
+            let stream = Stream {
+                id: call.id,
+                slot: Arc::clone(&stream_slots).try_acquire_owned().ok(),
+                tx: tx.clone(),
+                broken: Arc::clone(&broken),
+                _running: Running::start(&running),
+                _attached: Arc::clone(&attached),
+            };
+            let (router, grant, work) = (Arc::clone(&router), Arc::clone(&grant), work.clone());
+            let id = call.id;
+            let (lock, mut stop) = (Arc::clone(&lock), stop.clone());
+            let replying = Arc::clone(&replies).try_read_owned().ok();
+            let mut started = lock_work(&work);
+            let task = streams.spawn({
+                let work = Arc::clone(&work);
+                async move {
+                    // It opens as any request runs, held back by an updater. Open, it holds no
+                    // share of the lock, so it never keeps the daemon from being replaced.
+                    let opening = tokio::select! {
+                        biased;
+                        _ = stop.wait_for(|stop| *stop) => None,
+                        active = lock.read_owned() => Some(active),
+                    };
+                    if let Some(opening) = opening {
+                        drop(replying);
+                        stream
+                            .answer(&router, &grant, &route, &event, &params, opening)
+                            .await;
+                    } else {
+                        stream.reply(restarting(), (None, replying)).await;
+                    }
+                    lock_work(&work).remove(&id);
+                }
+            });
+            started.insert(id, task);
+            continue;
+        }
         // At most `MAX_IN_FLIGHT` requests run at once. One past that is refused at once, so
         // the session is always read and a cancel never waits behind a full session.
         let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
@@ -277,25 +349,15 @@ pub(super) async fn serve<F, Fut>(
                 },
             };
             // A session that has stopped reading its replies is closed, not queued for.
-            if tx.try_send((Outgoing::Reply(refused), None)).is_err() {
+            if tx
+                .try_send((Outgoing::Reply(refused), (None, None)))
+                .is_err()
+            {
                 break;
             }
             continue;
         };
-        // The daemon is being replaced: this request does not run, and the session reconnects.
-        let Ok(active) = Arc::clone(&lock).try_read_owned() else {
-            let refused = SessionReply {
-                id: call.id,
-                response: DataResponse::Error {
-                    code: "daemon_restarting".to_owned(),
-                    message: "the daemon is restarting; the request did not run".to_owned(),
-                },
-            };
-            if let Ok(permit) = tx.reserve().await {
-                permit.send((Outgoing::Reply(refused), None));
-            }
-            break;
-        };
+        let replying = Arc::clone(&replies).try_read_owned().ok();
         let (answer, grant, tx) = (answer.clone(), Arc::clone(&grant), tx.clone());
         let attached = Arc::clone(&attached);
         let running = Running::start(&running);
@@ -315,10 +377,17 @@ pub(super) async fn serve<F, Fut>(
         });
         // Answered or cancelled, the request reports nothing more, queued reports included.
         let ending = reporter.as_ref().map(Reporter::ending);
-        let answer = answer(call.request, grant);
+        let (lock, mut stop) = (Arc::clone(&lock), stop.clone());
         let answering = tokio::spawn(progress::scope(reporter, async move {
             let _ending = ending;
-            answer.await
+            // An updater waiting for the running requests holds this one back. If the daemon is
+            // then replaced, it never ran, and the session sends it to the next daemon.
+            let active = tokio::select! {
+                biased;
+                _ = stop.wait_for(|stop| *stop) => return (restarting(), None),
+                active = lock.read_owned() => active,
+            };
+            (answer(call.request, grant).await, Some(active))
         }));
         lock_work(&work).insert(call.id, answering.abort_handle());
         let work = Arc::clone(&work);
@@ -326,8 +395,8 @@ pub(super) async fn serve<F, Fut>(
             let _attached = attached;
             let answered = answering.await;
             lock_work(&work).remove(&call.id);
-            let response = match answered {
-                Ok(response) => response,
+            let (response, active) = match answered {
+                Ok(answered) => answered,
                 // Cancelled by the session, which waits for no reply.
                 Err(e) if e.is_cancelled() => return,
                 Err(_) => {
@@ -339,14 +408,83 @@ pub(super) async fn serve<F, Fut>(
                 id: call.id,
                 response,
             };
-            let _ = tx.send((Outgoing::Reply(reply), Some(active))).await;
+            let _ = tx.send((Outgoing::Reply(reply), (active, replying))).await;
             drop(running);
             drop(slot);
         });
     }
+    drop(streams);
     // Calls already running finish; their replies go out while the session still reads.
     drop(tx);
     let _ = writer.await;
+}
+
+/// One open event stream of a session.
+struct Stream {
+    id: u64,
+    slot: Option<tokio::sync::OwnedSemaphorePermit>,
+    tx: mpsc::Sender<(Outgoing, Held)>,
+    broken: Arc<tokio::sync::Notify>,
+    _running: Running,
+    _attached: Arc<Attachment>,
+}
+
+impl Stream {
+    /// Sends the stream's events and then the reply that ends it. A session that reads slowly
+    /// slows this down, until the upstream's side has too many waiting and ends the stream.
+    /// `opening` is held until the upstream has been asked.
+    async fn answer(
+        &self,
+        router: &McpRouter,
+        grant: &SessionGrant,
+        route: &str,
+        event: &str,
+        params: &serde_json::Value,
+        opening: tokio::sync::OwnedRwLockReadGuard<()>,
+    ) {
+        let ended = if self.slot.is_none() {
+            Err(Refused::too_many_streams())
+        } else {
+            let (notes, mut heard) = mpsc::channel(1);
+            let passing = async {
+                while let Some(note) = heard.recv().await {
+                    let event = Outgoing::Event(SessionEvent {
+                        event: self.id,
+                        note,
+                    });
+                    if self.tx.send((event, (None, None))).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            let streaming = router.stream_events(route, event, params, grant, notes, opening);
+            tokio::join!(streaming, passing).0
+        };
+        let response = match ended {
+            Ok(()) => DataResponse::Events {
+                result: serde_json::json!({}),
+            },
+            Err(error) => DataResponse::EventsRefused { error },
+        };
+        self.reply(response, (None, None)).await;
+    }
+
+    async fn reply(&self, response: DataResponse, held: Held) {
+        let reply = SessionReply {
+            id: self.id,
+            response,
+        };
+        let _ = self.tx.send((Outgoing::Reply(reply), held)).await;
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        // As for any request that panicked: the session must not wait for its reply.
+        if std::thread::panicking() {
+            self.broken.notify_one();
+        }
+    }
 }
 
 async fn open(
@@ -398,6 +536,7 @@ async fn open(
         heartbeats: opening.heartbeats,
         cancels: opening.cancels,
         progress: opening.progress,
+        events: opening.events,
     };
     write_line(write, &opened).await.ok()?;
     Some(grant)
@@ -415,3 +554,7 @@ fn scope(routes: Option<Vec<String>>) -> RouteScope {
         None => RouteScope::All,
     }
 }
+
+#[cfg(test)]
+#[path = "session_tests.rs"]
+mod tests;

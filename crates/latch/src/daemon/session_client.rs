@@ -4,6 +4,7 @@
 //! a proof that this process holds the key; requests then share it, each numbered, so many can
 //! wait at once. If the daemon restarts, the next request reconnects and presents the lease
 //! again. A request written before the connection dropped is never resent: its reply is lost.
+//! One the daemon answered with `daemon_restarting` never ran, and is sent to the next daemon.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -18,10 +19,14 @@ use tokio::net::UnixStream;
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::{mpsc, oneshot};
 
-use super::ipc::{DataRequest, DataResponse, IPC_TIMEOUT, IpcError, send_data};
-use super::session::{
-    HEARTBEAT, SessionCancel, SessionProgress, SessionProof, SessionReply, Working,
+use super::ipc::{
+    DataRequest, DataResponse, IPC_TIMEOUT, IpcError, RESTART_WAIT, Returning, is_restarting,
+    send_data,
 };
+use super::session::{
+    HEARTBEAT, SessionCancel, SessionEvent, SessionProgress, SessionProof, SessionReply, Working,
+};
+use crate::pipe::mcp::events::{EventNote, Refused};
 use crate::pipe::mcp::progress::{self, Reporter};
 use crate::pipe::mcp::session::{SessionKey, encode_presenter};
 use crate::pipe::mcp::stdio::io::{Unsent, start_write};
@@ -36,6 +41,7 @@ const SILENCE: std::time::Duration = HEARTBEAT.saturating_mul(6);
 enum Incoming {
     Reply(SessionReply),
     Progress(SessionProgress),
+    Event(SessionEvent),
     Working(#[allow(dead_code)] Working),
 }
 
@@ -49,6 +55,8 @@ type Pending = Arc<Mutex<Option<HashMap<u64, Waiter>>>>;
 struct Waiter {
     reply: oneshot::Sender<DataResponse>,
     progress: Option<Arc<Reporter>>,
+    /// Where a stream's events go.
+    events: Option<mpsc::Sender<EventNote>>,
 }
 
 /// A line for the connection's writer, and who waits to learn it was written.
@@ -66,6 +74,8 @@ struct Conn {
     cancels: bool,
     /// The daemon sends progress for requests that ask for it.
     progress: bool,
+    /// The daemon answers `*_events` requests.
+    events: bool,
 }
 
 /// Tells the daemon to stop a request this session no longer waits for, unless its reply came.
@@ -141,6 +151,8 @@ pub struct DaemonSession {
     /// The daemon predates sessions: each request opens its own connection, as before.
     legacy: AtomicBool,
     conn: tokio::sync::Mutex<Option<Arc<Conn>>>,
+    /// When the daemon said that it is restarting, until the session is open again.
+    restarting: Mutex<Option<std::time::Instant>>,
     next_id: AtomicU64,
 }
 
@@ -155,10 +167,18 @@ impl DaemonSession {
             lease: Mutex::default(),
             legacy: AtomicBool::new(false),
             conn: tokio::sync::Mutex::default(),
+            restarting: Mutex::default(),
             next_id: AtomicU64::new(1),
         };
-        session.live().await?;
-        Ok(session)
+        let mut returning = Returning::new();
+        loop {
+            match session.live().await {
+                Err(IpcError::DaemonUnavailable | IpcError::Io(_))
+                    if (session.was_told() || returning.may_be_back(&session.sock))
+                        && session.away(&mut returning).await => {}
+                opened => return opened.map(|_| session),
+            }
+        }
     }
 
     /// The lease this session holds, unless the daemon predates sessions.
@@ -171,15 +191,55 @@ impl DaemonSession {
 
     /// Sends `req` on the session and waits for its reply.
     pub async fn request(&self, req: DataRequest) -> Result<DataResponse, IpcError> {
+        self.exchange(req, None).await
+    }
+
+    /// Opens an event stream (`StreamEvents`) and waits for the reply that ends it; its events
+    /// go to `events` meanwhile. One whose events are not taken in time is ended as lost.
+    pub async fn stream(
+        &self,
+        req: DataRequest,
+        events: mpsc::Sender<EventNote>,
+    ) -> Result<DataResponse, IpcError> {
+        self.exchange(req, Some(events)).await
+    }
+
+    async fn exchange(
+        &self,
+        req: DataRequest,
+        events: Option<mpsc::Sender<EventNote>>,
+    ) -> Result<DataResponse, IpcError> {
+        let about_events = matches!(
+            req,
+            DataRequest::ListEvents { .. }
+                | DataRequest::PollEvents { .. }
+                | DataRequest::StreamEvents { .. }
+        );
+        // An older daemon would close the session on a request it does not know.
+        let too_old = || DataResponse::EventsRefused {
+            error: Refused::no_events(),
+        };
+        let mut returning = Returning::new();
         // A connection found ended before the request was written is replaced once.
-        for _ in 0..2 {
+        let mut replaced = 0;
+        while replaced < 2 {
             // Nothing of `req` is sent while reconnecting, so no failure there is after sending.
-            let live = self.live().await.map_err(|e| match e {
-                IpcError::Timeout | IpcError::ReplyLost(_) => {
-                    IpcError::Io(std::io::Error::other(e))
+            let live = match self.live().await {
+                Ok(live) => live,
+                // The daemon this session was open on may be switching to a new build.
+                Err(IpcError::DaemonUnavailable | IpcError::Io(_))
+                    if self.lease().is_some() && self.away(&mut returning).await =>
+                {
+                    continue;
                 }
-                other => other,
-            })?;
+                Err(e @ (IpcError::Timeout | IpcError::ReplyLost(_))) => {
+                    return Err(IpcError::Io(std::io::Error::other(e)));
+                }
+                Err(e) => return Err(e),
+            };
+            if about_events && !live.as_ref().is_some_and(|conn| conn.events) {
+                return Ok(too_old());
+            }
             let Some(conn) = live else {
                 return send_data(&self.sock, &req).await;
             };
@@ -191,10 +251,14 @@ impl DaemonSession {
             let waiter = Waiter {
                 reply: tx,
                 progress,
+                events: events.clone(),
             };
             match lock(&conn.pending).as_mut() {
                 Some(map) => map.insert(id, waiter),
-                None => continue,
+                None => {
+                    replaced += 1;
+                    continue;
+                }
             };
             let _waiting = Waiting { conn: &conn, id };
             let call = CallRef {
@@ -213,6 +277,7 @@ impl DaemonSession {
             let (written, done) = oneshot::channel();
             if conn.writer.send((line, Some(written))).is_err() {
                 cancel.armed = false;
+                replaced += 1;
                 continue;
             }
             match done.await {
@@ -225,6 +290,7 @@ impl DaemonSession {
                 // The connection ended before the line was written: none of it was.
                 Err(_) => {
                     cancel.armed = false;
+                    replaced += 1;
                     continue;
                 }
             }
@@ -244,7 +310,16 @@ impl DaemonSession {
                     Err(_) => {}
                 }
             };
-            cancel.armed = false;
+            // A stream dropped here for falling behind still runs in the daemon.
+            cancel.armed = events.is_some() && answered.is_err();
+            // The daemon did not run it, so the next one can.
+            if answered.as_ref().is_ok_and(is_restarting) {
+                self.leave(&conn).await;
+                returning.told();
+                if self.away(&mut returning).await {
+                    continue;
+                }
+            }
             return answered;
         }
         Err(IpcError::DaemonUnavailable)
@@ -260,6 +335,30 @@ impl DaemonSession {
         if conn.writer.send((Vec::new(), Some(written))).is_ok() {
             let _ = tokio::time::timeout(wait, done).await;
         }
+    }
+
+    /// Makes the next request reconnect. Requests still waiting on `conn` keep it.
+    async fn leave(&self, conn: &Arc<Conn>) {
+        let mut slot = self.conn.lock().await;
+        // Another request may have reconnected already.
+        if slot.as_ref().is_none_or(|open| Arc::ptr_eq(open, conn)) {
+            *slot = None;
+            *lock(&self.restarting) = Some(std::time::Instant::now());
+        }
+    }
+
+    /// Whether the daemon said, lately, that it is restarting.
+    fn was_told(&self) -> bool {
+        lock(&self.restarting).is_some_and(|told| told.elapsed() < RESTART_WAIT)
+    }
+
+    /// Pauses before looking for the daemon again. One that told any of the session's requests
+    /// that it is restarting is given longer. False once it should have been back.
+    async fn away(&self, returning: &mut Returning) -> bool {
+        if self.was_told() {
+            returning.told();
+        }
+        returning.wait(&self.sock).await
     }
 
     /// The open connection, reconnecting if the last one dropped. `None` for an old daemon.
@@ -282,6 +381,7 @@ impl DaemonSession {
             }
         };
         *slot = Some(Arc::clone(&conn));
+        *lock(&self.restarting) = None;
         Ok(Some(conn))
     }
 
@@ -300,6 +400,7 @@ impl DaemonSession {
             heartbeats: true,
             cancels: true,
             progress: true,
+            events: true,
         };
         write_line(&mut write, &open).await?;
         let nonce = match read_reply(&mut read).await? {
@@ -312,12 +413,16 @@ impl DaemonSession {
             DataResponse::Error { code, .. } if code == "bad_request" && held.is_none() => {
                 return Ok(None);
             }
+            reply if is_restarting(&reply) => {
+                *lock(&self.restarting) = Some(std::time::Instant::now());
+                return Err(IpcError::DaemonUnavailable);
+            }
             DataResponse::Error { message, .. } => return Err(refused(&message)),
             _ => return Err(refused("unexpected daemon response")),
         };
         let signature = self.key.prove(&nonce, token.as_deref());
         write_line(&mut write, &SessionProof { signature }).await?;
-        let (lease, heartbeats, cancels, progress) = match read_reply(&mut read).await? {
+        let (lease, heartbeats, cancels, progress, events) = match read_reply(&mut read).await? {
             DataResponse::SessionOpened {
                 lease,
                 lease_id,
@@ -325,6 +430,7 @@ impl DaemonSession {
                 heartbeats,
                 cancels,
                 progress,
+                events,
             } => (
                 HeldLease {
                     token: lease,
@@ -334,6 +440,7 @@ impl DaemonSession {
                 heartbeats,
                 cancels,
                 progress,
+                events,
             ),
             DataResponse::Error { message, .. } => return Err(refused(&message)),
             _ => return Err(refused("unexpected daemon response")),
@@ -354,6 +461,7 @@ impl DaemonSession {
             heartbeats,
             cancels,
             progress,
+            events,
         }))
     }
 }
@@ -382,6 +490,18 @@ async fn read_replies(
                     .and_then(|w| w.progress.clone());
                 if let Some(to) = to {
                     to.relay(&report.params);
+                }
+                continue;
+            }
+            Ok(Incoming::Event(SessionEvent { event, note })) => {
+                *lock(&heard) = std::time::Instant::now();
+                let mut pending = lock(&pending);
+                if let Some(map) = pending.as_mut()
+                    && let Some(to) = map.get(&event).and_then(|w| w.events.as_ref())
+                    && to.try_send(note).is_err()
+                {
+                    // Behind: this connection carries calls too, so it never waits.
+                    map.remove(&event);
                 }
                 continue;
             }
@@ -568,5 +688,93 @@ mod tests {
         far.read_to_end(&mut got).await.unwrap();
         assert_eq!(got, b"before\nafter\n");
         assert!(lock(&pending).is_some(), "the flush ended the connection");
+    }
+
+    /// Plays the daemon for one session on `sock`: opens it, answers one request with `reply`,
+    /// and returns that request.
+    async fn answer_one(sock: &std::path::Path, reply: DataResponse) -> String {
+        let listener = tokio::net::UnixListener::bind(sock).unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut lines = BufReader::new(read).lines();
+        lines.next_line().await.unwrap().unwrap();
+        let nonce = URL_SAFE_NO_PAD.encode([0; 32]);
+        let challenge = DataResponse::SessionChallenge { nonce };
+        write_line(&mut write, &challenge).await.unwrap();
+        lines.next_line().await.unwrap().unwrap();
+        let opened = DataResponse::SessionOpened {
+            lease: "lease".into(),
+            lease_id: "id".into(),
+            expires_at_ms: 0,
+            heartbeats: true,
+            cancels: true,
+            progress: false,
+            events: false,
+        };
+        write_line(&mut write, &opened).await.unwrap();
+        let request = lines.next_line().await.unwrap().unwrap();
+        let reply = SessionReply {
+            id: serde_json::from_str::<serde_json::Value>(&request).unwrap()["id"]
+                .as_u64()
+                .unwrap(),
+            response: reply,
+        };
+        write_line(&mut write, &reply).await.unwrap();
+        std::fs::remove_file(sock).unwrap();
+        request
+    }
+
+    /// A request the daemon did not run, because it was restarting, goes to the next daemon,
+    /// however long that one takes to bind its socket.
+    #[tokio::test]
+    async fn a_request_refused_by_a_restarting_daemon_goes_to_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("data.sock");
+        let at = sock.clone();
+        let daemon = tokio::spawn(async move {
+            let first = answer_one(&at, super::super::ipc::restarting()).await;
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let error = DataResponse::Error {
+                code: "ran".into(),
+                message: String::new(),
+            };
+            (first, answer_one(&at, error).await)
+        });
+        while !sock.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let session = DaemonSession::open(sock, None).await.unwrap();
+        let reply = session.request(DataRequest::Ping).await.unwrap();
+        assert!(matches!(reply, DataResponse::Error { code, .. } if code == "ran"));
+        let (first, second) = daemon.await.unwrap();
+        assert!(first.contains("ping") && second.contains("ping"));
+    }
+
+    /// A new session refused by a restarting daemon opens on the next one, however long the
+    /// first takes to stop.
+    #[tokio::test]
+    async fn a_session_opens_on_the_daemon_that_comes_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("data.sock");
+        let pid = std::process::id().to_string();
+        std::fs::write(dir.path().join(crate::daemon::DAEMON_LOCK), pid).unwrap();
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let at = sock.clone();
+        let daemon = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            drop(listener);
+            let mut stream = BufReader::new(stream);
+            stream.read_line(&mut String::new()).await.unwrap();
+            let refusal = super::super::ipc::restarting();
+            write_line(&mut stream.into_inner().into_split().1, &refusal)
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+            std::fs::remove_file(&at).unwrap();
+            answer_one(&at, super::super::ipc::restarting()).await
+        });
+        let session = DaemonSession::open(sock, None).await.unwrap();
+        assert!(!session.was_told());
+        daemon.abort();
     }
 }

@@ -14,6 +14,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use latch_kernel::{RouteKey, brand};
 use serde::Serialize;
@@ -33,7 +34,7 @@ use crate::store::Store;
 /// Runs the local daemon until shutdown is requested via `ctl.sock` or `SIGINT`/`SIGTERM`.
 pub async fn run_daemon(paths: StatePaths) -> Result<(), String> {
     paths.ensure_dirs().map_err(|e| e.to_string())?;
-    let _lock = acquire_daemon_lock(&paths.root)?;
+    hold_daemon_lock(&paths.root)?;
     // Keep ownership even if a replacement disappears after draining. Reopen
     // the listeners with the loaded image, without trusting a different file.
     while let Some(next) = serve(&paths).await? {
@@ -91,6 +92,10 @@ async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String
         (Some(bound.to_string()), Some(handle))
     };
 
+    // Held for each reply due, so a daemon being replaced writes them all first.
+    let replies: Arc<tokio::sync::RwLock<()>> = Arc::default();
+    let ctl_replies = Arc::clone(&replies);
+    let data_replies = Arc::clone(&replies);
     let ctl_router = Arc::clone(&router);
     let ctl_http = Arc::clone(&http_state);
     let ctl_http_addr = http_addr_str.clone();
@@ -106,14 +111,15 @@ async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String
                 }
                 accepted = ctl_listener.accept() => {
                     if let Ok((stream, _)) = accepted {
-                        let Some(active) = ctl_http.admit(&mut ctl_rx).await else { break };
                         let r = Arc::clone(&ctl_router);
                         let hs = Arc::clone(&ctl_http);
                         let ha = ctl_http_addr.clone();
                         let tx = ctl_shutdown.clone();
+                        let mut stop = ctl_rx.clone();
+                        let replying = ctl_replies.clone().try_read_owned();
                         tokio::spawn(async move {
-                            let _active = active;
-                            handle_ctl_conn(stream, r, hs, ha, tx).await;
+                            let _replying = replying;
+                            handle_ctl_conn(stream, r, hs, ha, tx, &mut stop).await;
                         });
                     }
                 }
@@ -136,13 +142,21 @@ async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String
                 }
                 accepted = data_listener.accept() => {
                     if let Ok((stream, _)) = accepted {
-                        let Some(active) = data_http.admit(&mut data_rx).await else { break };
                         let r = Arc::clone(&data_router);
                         let hs = Arc::clone(&data_http);
                         let db = data_db.clone();
                         let ha = data_http_addr.clone();
+                        let mut stop = data_rx.clone();
+                        let replies = Arc::clone(&data_replies);
                         tokio::spawn(async move {
-                            handle_data_conn(stream, r, hs, db, ha, active).await;
+                            let replying = Arc::clone(&replies).try_read_owned();
+                            let Some(opening) = hs.admit(&mut stop).await else {
+                                refuse_conn(stream, &ipc::restarting()).await;
+                                return;
+                            };
+                            let lock = Arc::clone(&hs.activity);
+                            let activity = session::Activity { lock, opening, replies, stop };
+                            handle_data_conn(stream, r, hs, db, ha, activity, replying.ok()).await;
                         });
                     }
                 }
@@ -182,8 +196,13 @@ async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String
         eprintln!("warning: a token refresh was still running when the daemon stopped");
     }
     router.shutdown().await;
-    for (path, ours) in owned_sockets {
-        remove_owned_socket(path, ours);
+    if replacement.is_some() {
+        // The sockets stay, refusing connections: clients take that as a daemon on its way back.
+        let _ = tokio::time::timeout(Duration::from_secs(2), replies.write()).await;
+    } else {
+        for (path, ours) in owned_sockets {
+            remove_owned_socket(path, ours);
+        }
     }
     Ok(replacement)
 }
@@ -209,6 +228,15 @@ pub(crate) fn acquire_daemon_lock(root: &Path) -> Result<DaemonLock, String> {
         .and_then(|()| write!(lock.0, "{}", std::process::id()))
         .map_err(|e| e.to_string())?;
     Ok(lock)
+}
+
+/// Takes `daemon.lock` until the process exits. `run_daemon` returns while its runtime still
+/// runs the tasks it spawned, and one of them may yet write to the state directory: a stop, or
+/// a new daemon, waits until none can.
+fn hold_daemon_lock(root: &Path) -> Result<(), String> {
+    // Leaked: dropping it would release it.
+    Box::leak(Box::new(acquire_daemon_lock(root)?));
+    Ok(())
 }
 
 /// Standalone upgrades use the same lock without stamping a daemon PID.
@@ -382,18 +410,31 @@ async fn handle_ctl_conn(
     http_state: Arc<HttpProxyState>,
     http_addr: Option<String>,
     shutdown_tx: watch::Sender<bool>,
+    stop: &mut watch::Receiver<bool>,
 ) {
     let peer = peer_pid(&stream);
     let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    let Ok(n) = reader.read_line(&mut line).await else {
+    let Some(line) = first_line(&mut reader, FIRST_LINE_WAIT).await else {
         return;
     };
-    if n == 0 {
-        return;
-    }
+    let request = serde_json::from_str::<CtlRequest>(line.trim());
+    // A revoke or a decision never waits behind an updater that is waiting for the very call it
+    // would end. Both are stored, so they hold in the next daemon too.
+    let at_once = matches!(
+        request,
+        Ok(CtlRequest::Revoke { .. } | CtlRequest::DecideGate { .. })
+    ) && !*stop.borrow();
+    let _active = if at_once {
+        None
+    } else {
+        let Some(active) = http_state.admit(stop).await else {
+            let _ = write_json_line(reader.into_inner(), &ipc::ctl_restarting()).await;
+            return;
+        };
+        Some(active)
+    };
 
-    let resp = match serde_json::from_str::<CtlRequest>(line.trim()) {
+    let resp = match request {
         Ok(CtlRequest::Ping) => CtlResponse::Pong {
             pid: std::process::id(),
             active_keepalive: router.active_keepalive_count().await,
@@ -557,17 +598,14 @@ async fn handle_data_conn(
     http_state: Arc<HttpProxyState>,
     db_path: PathBuf,
     http_addr: Option<String>,
-    active: tokio::sync::OwnedRwLockReadGuard<()>,
+    activity: session::Activity,
+    replying: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
 ) {
     let peer = peer_pid(&stream);
     let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    let Ok(n) = reader.read_line(&mut line).await else {
+    let Some(line) = first_line(&mut reader, FIRST_LINE_WAIT).await else {
         return;
     };
-    if n == 0 {
-        return;
-    }
 
     let request = serde_json::from_str::<DataRequest>(line.trim());
     let ctx = Arc::new(data::DataCtx {
@@ -584,6 +622,7 @@ async fn handle_data_conn(
         heartbeats,
         cancels,
         progress,
+        events,
     }) = request
     {
         let opening = session::Opening {
@@ -593,12 +632,11 @@ async fn handle_data_conn(
             heartbeats,
             cancels,
             progress,
+            events,
         };
         let router = Arc::clone(&ctx.router);
-        let activity = session::Activity {
-            lock: Arc::clone(&ctx.http_state.activity),
-            opening: active,
-        };
+        // From here each of the session's requests holds its own.
+        drop(replying);
         session::serve(reader, opening, router, activity, move |req, grant| {
             let ctx = Arc::clone(&ctx);
             async move { data::answer(Ok(req), &ctx, Some(&grant)).await }
@@ -608,7 +646,26 @@ async fn handle_data_conn(
     }
     let resp = data::answer(request, &ctx, None).await;
     let _ = write_json_line(reader.into_inner(), &resp).await;
-    drop(active);
+    drop((activity, replying));
+}
+
+/// The request on a new connection. One that sends none is closed, so it cannot keep the daemon
+/// from being replaced.
+async fn first_line(reader: &mut BufReader<UnixStream>, wait: Duration) -> Option<String> {
+    let mut line = String::new();
+    let read = tokio::time::timeout(wait, reader.read_line(&mut line)).await;
+    matches!(read, Ok(Ok(n)) if n > 0).then_some(line)
+}
+
+const FIRST_LINE_WAIT: Duration = Duration::from_secs(30);
+
+/// Tells a client that connected as the daemon stopped that its request did not run.
+async fn refuse_conn<T: Serialize>(stream: UnixStream, refusal: &T) {
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    // Read first: closing with the request unread would reset the connection.
+    let _ = tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut line)).await;
+    let _ = write_json_line(reader.into_inner(), refusal).await;
 }
 
 fn bind_private_socket(path: &Path) -> Result<UnixListener, String> {
@@ -674,6 +731,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// `run_daemon` returns before the tasks it spawned are gone, so its lock outlives the call.
+    #[test]
+    fn a_daemons_lock_is_held_until_its_process_exits() {
+        let root = temp_dir("held-lock");
+        hold_daemon_lock(&root).expect("the daemon takes the lock");
+        assert!(running_daemon_pid(&root).is_some());
+        acquire_daemon_lock(&root).expect_err("the process still runs");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[tokio::test]
     async fn exiting_daemon_keeps_a_socket_it_no_longer_owns() {
         let root = temp_dir("sock");
@@ -694,5 +761,21 @@ mod tests {
         assert!(!path.exists());
         drop((old, successor));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A connection that sends no request is closed, so it cannot keep an update waiting.
+    #[tokio::test]
+    async fn a_silent_connection_is_closed() {
+        let (_client, server) = UnixStream::pair().unwrap();
+        let mut reader = BufReader::new(server);
+        assert_eq!(
+            first_line(&mut reader, Duration::from_millis(50)).await,
+            None
+        );
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client.write_all(b"{}\n").await.unwrap();
+        let mut reader = BufReader::new(server);
+        let line = first_line(&mut reader, Duration::from_secs(5)).await;
+        assert_eq!(line.as_deref(), Some("{}\n"));
     }
 }

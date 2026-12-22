@@ -1,5 +1,6 @@
 //! Local SQLite persistence layer backed by STRICT tables and centralized queries.
 
+mod browser;
 pub mod inbox;
 pub mod ledger;
 pub mod m2;
@@ -9,6 +10,8 @@ pub mod queries_inbox;
 pub mod schema;
 pub mod tasks;
 mod upstream_sessions;
+
+pub use browser::{BrowserGate, BrowserGrant, BrowserRelaxation, RelaxationScope};
 
 use std::path::Path;
 

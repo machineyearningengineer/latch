@@ -24,7 +24,7 @@ use crate::store::{NewEvent, Store};
 /// Streaming response body that aborts immediately when the sender drops on revocation.
 pub struct ProxyBody {
     inner: ProxyBodyInner,
-    pub(super) activity: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
+    pub(super) activity: Option<super::leases::Share>,
 }
 
 /// Asked before each queued frame is handed to the connection: `true` once
@@ -361,6 +361,18 @@ pub(super) fn error_response(status: StatusCode, msg: &str) -> Response<ProxyBod
         .header(CONTENT_TYPE, "application/json")
         .body(ProxyBody::text(body))
         .unwrap_or_else(|_| Response::new(ProxyBody::text("error")))
+}
+
+pub(super) fn current_eval_context(
+    lease: &latch_kernel::VerifiedLease,
+) -> latch_kernel::EvalContext {
+    let mut satisfied_needs = std::collections::BTreeSet::new();
+    for need in lease.needs() {
+        if std::env::var_os(need).is_some() {
+            satisfied_needs.insert(need.clone());
+        }
+    }
+    latch_kernel::EvalContext { satisfied_needs }
 }
 
 #[cfg(test)]

@@ -7,14 +7,19 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 ### Added
 - Cloud routes with no stored key: latch is an OIDC issuer and exchanges its own token with AWS STS (S3 requests signed with SigV4) or Google STS, per lease, on a laptop or a Hub. See [OIDC.md](docs/OIDC.md).
 - `latch hub backup` includes the OIDC issuer and its retired grant names.
+- `latch doctor` shows the scheduled update channel, and reports when another install replaced the binary and stopped updates. `auto-update.py enable --adopt` resumes them.
 
 ### Changed
+- The daemon switches to a newly installed build while agents keep calling tools. Before, it needed a moment with no request running.
 - An older GCP `oidc_exchange` route (`subject_token_env`) must point at `https://<service>.googleapis.com`, like the `grant` form, and its `token_endpoint` must be omitted, empty, or name `https://sts.googleapis.com/v1/token`; a regional STS endpoint is refused (a loopback test route may still name a local mock).
 - An AWS `oidc_exchange` route needs a `grant` and a `role_arn`; `subject_token_env` is GCP only.
 - `latch oidc retire-grant` also stops credentials already exchanged for the grant.
 - A Hub no longer forwards a caller's `proxy-authorization`, `x-api-key` or `x-goog-api-key` headers, as the laptop proxy already did.
 - Once a lease is revoked, latch writes no more of a response, including chunks queued for a client that had stopped reading or that came from a Hub, and makes no further OIDC provider call: an exchange in flight is abandoned. A request refused that way answers 403 `lease revoked`, not 502. A response whose client never reads is closed within about a second of the revoke, on the laptop and on a Hub; other streams on the same HTTP/2 connection stay open.
 - An approval of a gated HTTP request covers its query, its forwarded headers and the user a Hub request acts for (`x-latch-obo-user`), as well as its route, method, path and body. Before, approving `GET /a?v=1` also approved `GET /a?v=2`. The approval card shows the query and that user. Both proxies now forward only the caller headers the kernel allows (`AllowedHeaders`), and refuse a request whose headers it rejects with 400. The laptop sends its Hub only those headers and `x-latch-obo-user`, keeping repeated headers. HTTP approvals pending when you upgrade never match a request again: the request waits on a new gate. MCP approvals are unchanged.
+
+### Security
+- A gate on a path (`latch run --gate`, or `gate_paths` in a repo) also covers that path written with percent-escapes. Before, `DELETE /b/%61dmin` skipped a gate on `DELETE /b/admin`, although an upstream reads both as the same path.
 
 ## [0.2.1] - 2026-12-16
 

@@ -454,6 +454,10 @@ fn find_http_template<'a>(
     path: &str,
 ) -> Option<&'a ActionTemplate> {
     let map = actions?;
+    // An escaped spelling gets the same card as the plain path.
+    let canonical = latch_kernel::CanonicalPath::parse(path).ok();
+    let decoded = canonical.as_ref().map(latch_kernel::CanonicalPath::decoded);
+    let path = decoded.as_deref().unwrap_or(path);
     let exact = format!("{} {}", method.to_ascii_uppercase(), path);
     if let Some(t) = map.get(&exact) {
         return Some(t);
@@ -670,7 +674,7 @@ mod tests {
         let card = ActionCard::from_http(&HttpActionInput {
             route: "porkbun",
             method: "DELETE",
-            path: "/v1/dns/rec-42",
+            path: "/v1/%64ns/rec-42",
             query: None,
             acting_for: None,
             body: br#"{"domain":"example.com"}"#,

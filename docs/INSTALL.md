@@ -8,9 +8,11 @@ and IPC generation. Run `latch doctor` to compare them with the running daemon.
 
 The daemon checks its executable every ten seconds. After an atomic replacement
 it checks the file owner, permissions, version, schema and IPC generation. It
-waits for IPC requests, HTTP streams, active leases, pending approvals and
-parked evaluations to finish before switching in place. Idle HTTP connections
-can reconnect to the new daemon. Set `LATCH_AUTO_RESTART=0` in the daemon's environment to opt out.
+waits for active leases, pending approvals and parked evaluations to finish,
+then for IPC requests and HTTP streams. If those leave no quiet moment, it holds
+new requests back for up to five seconds so the running ones can finish, and
+tries again later if one runs longer. A request that arrives during the switch
+is sent to the new daemon. Idle HTTP connections can reconnect to it. Set `LATCH_AUTO_RESTART=0` in the daemon's environment to opt out.
 The daemon itself never downloads releases.
 
 On the first upgrade from a legacy daemon, check `latch top` for active work,
@@ -122,12 +124,11 @@ immediately. `disable` removes the schedule and keeps the executable.
 Check `~/.local/share/latch/update.log` on macOS or
 `journalctl --user -u latch-update.service` on Linux for errors.
 
-If an update reports `Pinned or externally modified installation`, check
-whether another installer replaced the executable or pinned a version.
-For an unintended replacement, restore the last trusted executable whose
-SHA-256 matches the adjacent `.latch-release` receipt, then run the updater
-again. Keep the receipt intact. The updater will verify the installed bytes
-before switching to a newer build.
+Installing over a managed executable by hand, for example with `cargo install`,
+stops scheduled updates. `latch doctor` then reports `updates: stopped`. To keep
+the installed build and resume updates, run the `enable` command above again with
+`--adopt`. To go back instead, restore the executable whose SHA-256 matches the
+adjacent `.latch-release` receipt. Pinned versions stay pinned either way.
 
 Keep Homebrew and npm installations under their own package manager.
 For a containerized Hub, pull the desired image and redeploy with the existing
