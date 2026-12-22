@@ -24,7 +24,9 @@ on:
 
 concurrency:
   # A scheduled run can take a day: it never cancels, and is never cancelled
-  # by, a push or a later scheduled run, which waits for it instead.
+  # by, a push or a later scheduled run. A later scheduled run waits for it;
+  # GitHub keeps one waiting run per group, so a third replaces the second
+  # while the first still runs, and the first always finishes.
   group: assurance-${{ github.event_name == 'schedule' && 'schedule' || github.ref }}
   cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
@@ -170,12 +172,31 @@ jobs:
     needs: [harnesses, kani, kernel]
     if: always()
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
     steps:
-      - name: Every law proved
+      - name: Every harness verified
+        # A matrix cancelled before its jobs get runners can still report
+        # `success`, so each listed harness's own job must have succeeded.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          HARNESSES: ${{ needs.harnesses.outputs.list }}
+          JOBS: repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}/jobs
         run: |
           test "${{ needs.harnesses.result }}" = success
           test "${{ needs.kani.result }}" = success
           test "${{ needs.kernel.result }}" = success
+          gh api "$JOBS" --paginate -q '.jobs[] | [.name, .conclusion] | @tsv' > "$RUNNER_TEMP/jobs.tsv"
+          missing=0
+          for h in $(echo "$HARNESSES" | jq -r '.[]'); do
+            if ! grep -qxF "$(printf 'kani (%s)\tsuccess' "$h")" "$RUNNER_TEMP/jobs.tsv"; then
+              echo "::error::harness $h did not verify"
+              missing=1
+            fi
+          done
+          test "$(echo "$HARNESSES" | jq length)" -gt 0
+          test "$missing" = 0
 
   report:
     needs: [harnesses, kani, kernel]
@@ -191,7 +212,7 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           title="Scheduled assurance failed"
-          n=$(gh issue list --label nightly --state open --search "\"$title\" in:title" --json number,title -q ".[] | select(.title == \"$title\") | .number" | head -1)
+          n=$(gh issue list --label nightly --state open --search "\"$title\" in:title" --json number,title -q "[.[] | select(.title == \"$title\")][0].number // empty")
           if [ -n "$n" ]; then
             gh issue comment "$n" --body "Failed again: $RUN_URL"
           else

@@ -259,9 +259,18 @@ fn prove_group(root: &Path, harnesses: &[&str], memcmp_bound: u32) -> Result<(),
     for harness in harnesses {
         args.extend(["--harness", harness]);
     }
+    let results = results_path(root);
+    args.extend(["--export-json", &results]);
     // Kani requires `--cbmc-args` to come last.
     args.extend(["--cbmc-args", "--unwindset", &unwindset]);
-    run_kani(root, &args, harnesses.len(), Covers::Required)
+    run_kani(root, &args, harnesses, Covers::Required)
+}
+
+/// Where Kani writes its per-check results (`--export-json`).
+fn results_path(root: &Path) -> String {
+    root.join("target/kani-results.json")
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// latch-kernel's own harnesses, each named, so an empty list fails instead
@@ -271,18 +280,36 @@ fn prove_kernel(root: &Path) -> Result<(), String> {
     if harnesses.is_empty() {
         return Err(format!("no Kani harnesses in {KERNEL_CRATE}"));
     }
-    let mut args = vec!["kani", "-p", "latch-kernel", "--exact"];
-    for harness in &harnesses {
-        args.extend(["--harness", harness.as_str()]);
+    let results = results_path(root);
+    let mut args = vec![
+        "kani",
+        "-p",
+        "latch-kernel",
+        "-Z",
+        "unstable-options",
+        "--export-json",
+        &results,
+        "--exact",
+    ];
+    let names: Vec<&str> = harnesses.iter().map(String::as_str).collect();
+    for harness in &names {
+        args.extend(["--harness", harness]);
     }
-    run_kani(root, &args, harnesses.len(), Covers::Optional)
+    run_kani(root, &args, &names, Covers::Optional)
 }
 
 /// Runs `cargo` with `args`, echoing its output, and fails unless it exits 0,
-/// Kani checked exactly `expected` harnesses and every `kani::cover!` was
+/// Kani checked exactly the harnesses in `names` and every `kani::cover!` was
 /// satisfied: Kani 0.68 exits 0 with an unsatisfied cover, which would let a
-/// harness whose interesting case became unreachable pass.
-fn run_kani(root: &Path, args: &[&str], expected: usize, covers: Covers) -> Result<(), String> {
+/// harness whose interesting case became unreachable pass. Then checks the
+/// per-check results Kani wrote with `--export-json`.
+fn run_kani(root: &Path, args: &[&str], names: &[&str], covers: Covers) -> Result<(), String> {
+    let results = results_path(root);
+    match fs::remove_file(&results) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("remove {results}: {e}")),
+    }
     let mut child = Command::new("cargo")
         .current_dir(root)
         .args(args)
@@ -303,7 +330,96 @@ fn run_kani(root: &Path, args: &[&str], expected: usize, covers: Covers) -> Resu
     if !status.success() {
         return Err(format!("`cargo {}` exited with {status}", args.join(" ")));
     }
-    check_output(&output, expected, covers)
+    check_output(&output, names.len(), covers)?;
+    let json = fs::read_to_string(&results).map_err(|e| format!("read {results}: {e}"))?;
+    check_results(&json, names, covers)
+}
+
+/// Checks Kani's `--export-json` results. Kani reports success while every
+/// assertion is unreachable, as long as no check fails, and its summary does
+/// not say which checks are the law's own. So each harness listed in `names`
+/// must have a result, and every check located in the harness's own source
+/// file in the `assertion` category (its `assert!`s, unwraps and the
+/// division checks Kani files there too) must have succeeded, and every
+/// cover there been satisfied: none unreachable, undetermined or failed.
+/// Other checks there must not fail or be undetermined. At least one
+/// assertion must be checked, and with `Covers::Required` at least one
+/// cover.
+fn check_results(json: &str, names: &[&str], covers: Covers) -> Result<(), String> {
+    let root: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!("kani results: {e}"))?;
+    let str_at = |v: &serde_json::Value, path: &[&str]| -> Option<String> {
+        let mut v = v;
+        for key in path {
+            v = v.get(key)?;
+        }
+        v.as_str().map(str::to_owned)
+    };
+    let metadata = root["harness_metadata"]
+        .as_array()
+        .ok_or("kani results: no harness_metadata")?;
+    let results = root["verification_results"]["results"]
+        .as_array()
+        .ok_or("kani results: no verification_results")?;
+    let mut seen = Vec::new();
+    for result in results {
+        let name =
+            str_at(result, &["harness_id"]).ok_or("kani results: a result without a harness")?;
+        let file = metadata
+            .iter()
+            .find(|m| str_at(m, &["pretty_name"]).as_deref() == Some(name.as_str()))
+            .and_then(|m| str_at(m, &["source", "file"]))
+            .ok_or_else(|| format!("kani results: no source file for {name}"))?;
+        let checks = result["checks"]
+            .as_array()
+            .ok_or_else(|| format!("kani results: no checks for {name}"))?;
+        let (mut assertions, mut cover_count) = (0, 0);
+        for check in checks {
+            if str_at(check, &["location", "file"]).as_deref() != Some(file.as_str()) {
+                continue;
+            }
+            let status = str_at(check, &["status"]).unwrap_or_default();
+            let category = str_at(check, &["category"]).unwrap_or_default();
+            // Generated checks (pointer, overflow) on a branch the harness
+            // never takes may be unreachable; assertions and covers may not.
+            let ok = match category.as_str() {
+                "cover" => {
+                    cover_count += 1;
+                    status == "Satisfied"
+                }
+                "assertion" => {
+                    assertions += 1;
+                    status == "Success"
+                }
+                _ => status == "Success" || status == "Unreachable",
+            };
+            if !ok {
+                let line = str_at(check, &["location", "line"]).unwrap_or_default();
+                let what = str_at(check, &["description"]).unwrap_or_default();
+                return Err(format!(
+                    "kani: harness {name}: {category} at {file}:{line} is {status}: {what}"
+                ));
+            }
+        }
+        if assertions == 0 {
+            return Err(format!(
+                "kani: harness {name}: no assertion in {file} was checked"
+            ));
+        }
+        if covers == Covers::Required && cover_count == 0 {
+            return Err(format!("kani: harness {name}: no cover in {file}"));
+        }
+        seen.push(name);
+    }
+    seen.sort();
+    let mut want: Vec<String> = names.iter().map(|n| (*n).to_owned()).collect();
+    want.sort();
+    if seen != want {
+        return Err(format!(
+            "kani results: expected harnesses {want:?}, got {seen:?}"
+        ));
+    }
+    Ok(())
 }
 
 /// Whether each harness must report a satisfied `kani::cover!`. The law
@@ -408,8 +524,9 @@ fn note_of(note: &str, line: &str) -> Result<(u64, u64), String> {
         .and_then(|n| n.strip_suffix(')'))
         .ok_or_else(unreadable)?;
     let (mut unreachable, mut undetermined) = (0, 0);
-    for part in inner.split(", ") {
-        let (count, kind) = part.split_once(' ').ok_or_else(unreadable)?;
+    // Kani 0.68 joins the notes with `,` (cbmc_property_renderer.rs).
+    for part in inner.split(',') {
+        let (count, kind) = part.trim().split_once(' ').ok_or_else(unreadable)?;
         let count: u64 = count.parse().map_err(|_| unreadable())?;
         match kind {
             "unreachable" => unreachable += count,
@@ -673,7 +790,7 @@ mod tests {
             assert!(check_output(&undetermined, 2, covers).is_err());
             let both = RUN.replace(
                 "0 of 3 failed (1 unreachable)",
-                "0 of 3 failed (1 undetermined, 1 unreachable)",
+                "0 of 3 failed (1 undetermined,1 unreachable)",
             );
             assert!(check_output(&both, 2, covers).is_err());
             let odd = RUN.replace("(1 unreachable)", "(1 skipped)");
@@ -682,6 +799,77 @@ mod tests {
         assert!(check_output(&no_covers, 2, Covers::Optional).is_err());
         // Some unreachable checks are fine while others are reached.
         assert!(check_output(RUN, 2, Covers::Required).is_ok());
+    }
+
+    fn results(checks: &str) -> String {
+        format!(
+            r#"{{"harness_metadata":[{{"pretty_name":"law9::h","source":{{"file":"spec/kani/src/law9.rs"}}}}],
+            "verification_results":{{"results":[{{"harness_id":"law9::h","status":"Success","checks":[{checks}]}}]}}}}"#
+        )
+    }
+
+    fn check(status: &str, category: &str, file: &str) -> String {
+        format!(
+            r#"{{"status":"{status}","category":"{category}","description":"d","location":{{"file":"{file}","line":"1"}}}}"#
+        )
+    }
+
+    #[test]
+    fn results_need_every_own_check_reached() {
+        let law = "spec/kani/src/law9.rs";
+        let good = [
+            check("Success", "assertion", law),
+            check("Satisfied", "cover", law),
+            check("Unreachable", "pointer_dereference", "src/elsewhere.rs"),
+        ]
+        .join(",");
+        assert!(check_results(&results(&good), &["law9::h"], Covers::Required).is_ok());
+        assert!(check_results(&results(&good), &["law9::h", "law9::g"], Covers::Required).is_err());
+        // A satisfied cover, then contradictory assumptions: the law's own
+        // assertion is unreachable, and Kani still reports success.
+        let hidden = [
+            check("Satisfied", "cover", law),
+            check("Unreachable", "assertion", law),
+        ]
+        .join(",");
+        for covers in [Covers::Required, Covers::Optional] {
+            assert!(check_results(&results(&hidden), &["law9::h"], covers).is_err());
+        }
+        let undetermined = [
+            check("Undetermined", "assertion", law),
+            check("Satisfied", "cover", law),
+        ]
+        .join(",");
+        assert!(check_results(&results(&undetermined), &["law9::h"], Covers::Optional).is_err());
+        // A generated check on a branch never taken may be unreachable, but
+        // not undetermined.
+        let mut arithmetic = [
+            check("Success", "assertion", law),
+            check("Satisfied", "cover", law),
+            check("Unreachable", "arithmetic_overflow", law),
+        ];
+        assert!(
+            check_results(
+                &results(&arithmetic.join(",")),
+                &["law9::h"],
+                Covers::Required
+            )
+            .is_ok()
+        );
+        arithmetic[2] = check("Undetermined", "arithmetic_overflow", law);
+        assert!(
+            check_results(
+                &results(&arithmetic.join(",")),
+                &["law9::h"],
+                Covers::Required
+            )
+            .is_err()
+        );
+        let no_cover = check("Success", "assertion", law);
+        assert!(check_results(&results(&no_cover), &["law9::h"], Covers::Required).is_err());
+        assert!(check_results(&results(&no_cover), &["law9::h"], Covers::Optional).is_ok());
+        let only_elsewhere = check("Success", "assertion", "src/elsewhere.rs");
+        assert!(check_results(&results(&only_elsewhere), &["law9::h"], Covers::Optional).is_err());
     }
 
     #[test]

@@ -112,17 +112,13 @@ fn verify(chain: &LeaseChain, presenter: PublicKeyBytes) -> Result<(), LeaseErro
         .map(|_| ())
 }
 
-fn widening_refused_and_authority_bounded(
-    root_routes: RouteScope,
-    child_routes: RouteScope,
-    narrows: bool,
-) {
-    let d = delegate(root_routes, child_routes, narrows);
+/// A scope pair whose caveat routes are within the root's: a caveat that
+/// widens anything else is refused, and any other verifies with authority
+/// no greater than the root's.
+fn widening_refused_and_authority_bounded(root_routes: RouteScope, child_routes: RouteScope) {
+    let d = delegate(root_routes, child_routes, true);
     kani::cover!(d.widening, "a widening caveat");
-    // A caveat that widens nothing but, perhaps, routes: a narrowing caveat
-    // where the routes narrow, and a widening by routes alone where they do
-    // not.
-    kani::cover!(!d.widens_beyond_routes, "routes decide");
+    kani::cover!(!d.widening, "a narrowing caveat");
     if d.widening {
         assert_eq!(d.attenuated.unwrap_err(), LeaseError::WideningAttempt);
         return;
@@ -141,6 +137,15 @@ fn widening_refused_and_authority_bounded(
     assert!(!d.root_ro || lease.read_only_only());
 }
 
+/// A scope pair whose caveat routes reach beyond the root's: every caveat
+/// is refused, including one that widens nothing else.
+fn route_widening_refused(root_routes: RouteScope, child_routes: RouteScope) {
+    let d = delegate(root_routes, child_routes, false);
+    kani::cover!(!d.widens_beyond_routes, "widening by routes alone");
+    assert!(d.widening);
+    assert_eq!(d.attenuated.unwrap_err(), LeaseError::WideningAttempt);
+}
+
 /// `All`, or `Only` the routes named.
 fn only(routes: &[&str]) -> RouteScope {
     let mut set = BTreeSet::new();
@@ -154,11 +159,19 @@ fn only(routes: &[&str]) -> RouteScope {
 /// lengths vary only with the budgets. The last argument is whether the
 /// caveat's routes are within the root's, written out by hand.
 macro_rules! widening {
-    ($name:ident, $root:expr, $child:expr, $narrows:expr) => {
+    ($name:ident, $root:expr, $child:expr, true) => {
         ideal_crypto! {
             #[kani::unwind(4)]
             fn $name() {
-                widening_refused_and_authority_bounded($root, $child, $narrows);
+                widening_refused_and_authority_bounded($root, $child);
+            }
+        }
+    };
+    ($name:ident, $root:expr, $child:expr, false) => {
+        ideal_crypto! {
+            #[kani::unwind(4)]
+            fn $name() {
+                route_widening_refused($root, $child);
             }
         }
     };
