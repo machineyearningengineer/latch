@@ -65,6 +65,8 @@ pub struct HttpActionInput<'a> {
     pub route: &'a str,
     pub method: &'a str,
     pub path: &'a str,
+    /// The query exactly as forwarded, which the approval binds (#62).
+    pub query: Option<&'a str>,
     pub body: &'a [u8],
     pub actor: &'a str,
     pub route_actions: Option<&'a BTreeMap<String, ActionTemplate>>,
@@ -138,22 +140,29 @@ impl ActionCard {
             };
 
         let by_val = format!("{} via {}", input.actor, input.route);
+        let request_line = match input.query {
+            Some(q) => format!("{} {}?{}", input.method, input.path, truncate_str(q, 512)),
+            None => format!("{} {}", input.method, input.path),
+        };
         let raw_preview = if input.body.is_empty() {
-            format!("{} {}", input.method, input.path)
+            request_line
         } else {
             let body_str = String::from_utf8_lossy(input.body);
             let clipped = truncate_str(&body_str, 512);
-            format!("{} {}\n{}", input.method, input.path, clipped)
+            format!("{request_line}\n{clipped}")
         };
+        let mut fields = vec![(target_label, target_val)];
+        // The approval binds the query, so the person sees it too.
+        if let Some(q) = input.query.filter(|q| !q.is_empty()) {
+            fields.push(("Query".to_owned(), truncate_str(q, 512)));
+        }
+        fields.push(("Affects".to_owned(), affects));
+        fields.push(("By".to_owned(), by_val));
 
         Self {
             headline,
             action_verb,
-            fields: vec![
-                (target_label, target_val),
-                ("Affects".to_owned(), affects),
-                ("By".to_owned(), by_val),
-            ],
+            fields,
             destructive,
             raw_detail: Some(raw_preview),
             arguments: None,
@@ -657,6 +666,7 @@ mod tests {
             route: "porkbun",
             method: "DELETE",
             path: "/v1/dns/rec-42",
+            query: None,
             body: br#"{"domain":"example.com"}"#,
             actor: "codex",
             route_actions: None,

@@ -230,6 +230,33 @@ pub(super) fn parse_capability_route(
     Some((token, hub.to_owned(), route, upstream_path))
 }
 
+/// A header map as the name and value pairs the kernel reads.
+pub(crate) fn header_pairs(map: &http::HeaderMap) -> impl Iterator<Item = (&str, &[u8])> {
+    map.iter().map(|(k, v)| (k.as_str(), v.as_bytes()))
+}
+
+/// Names the user a Hub request acts for. The Hub reads and checks it, and
+/// never forwards it upstream.
+pub(crate) const OBO_USER_HEADER: &str = "x-latch-obo-user";
+
+/// The headers a laptop sends its Hub: those authorization bound, repeats
+/// kept, and the user the request acts for. `None` if one is not a valid
+/// HTTP header.
+pub(crate) fn hub_headers(
+    bound: &latch_kernel::AllowedHeaders,
+    obo_user: Option<&http::HeaderValue>,
+) -> Option<http::HeaderMap> {
+    let mut out = http::HeaderMap::new();
+    for (name, value) in bound.iter() {
+        let name = http::HeaderName::from_bytes(name.as_bytes()).ok()?;
+        out.append(name, http::HeaderValue::from_bytes(value).ok()?);
+    }
+    if let Some(user) = obo_user {
+        out.insert(OBO_USER_HEADER, user.clone());
+    }
+    Some(out)
+}
+
 pub(super) async fn wait_revoked(rx: &mut watch::Receiver<bool>) {
     while !*rx.borrow() {
         if rx.changed().await.is_err() {
@@ -410,5 +437,31 @@ mod tests {
         assert_eq!(tail.into_data().unwrap(), "tail");
         // Nothing to send never waits on the revoke.
         assert!(send_last(std::future::pending::<()>(), &frames, None).await);
+    }
+
+    #[test]
+    fn a_hub_gets_the_bound_headers_and_nothing_else() {
+        let mut caller = http::HeaderMap::new();
+        for (name, value) in [
+            ("accept", "a/b"),
+            ("accept", "c/d"),
+            ("x-api-key", "k"),
+            ("proxy-authorization", "p"),
+            ("x-latch-protocol", "99"),
+            (OBO_USER_HEADER, "alice"),
+        ] {
+            caller.append(name, value.parse().unwrap());
+        }
+        let bound = latch_kernel::AllowedHeaders::from_caller(header_pairs(&caller)).unwrap();
+        let sent = hub_headers(&bound, caller.get(OBO_USER_HEADER)).unwrap();
+        let sent: Vec<_> = header_pairs(&sent).collect();
+        assert_eq!(
+            sent,
+            [
+                ("accept", b"a/b".as_slice()),
+                ("accept", b"c/d"),
+                (OBO_USER_HEADER, b"alice"),
+            ]
+        );
     }
 }
