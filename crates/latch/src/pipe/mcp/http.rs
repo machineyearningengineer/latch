@@ -28,6 +28,7 @@ use crate::store::Store;
 
 mod body;
 mod cancel;
+pub(crate) use cancel::note_route_revoked;
 mod reply;
 mod secrets;
 use reply::{answer_to_call, build_mcp_headers, names_dead_session};
@@ -64,6 +65,8 @@ pub struct HttpMcpClient {
     next_id: AtomicU64,
     /// One `initialize` at a time per route and client, so concurrent first calls share it.
     opening: std::sync::Mutex<HashMap<(String, String), OpeningLock>>,
+    /// Upstream sessions kept for cancels not yet sent.
+    holds: cancel::Holds,
 }
 
 impl HttpMcpClient {
@@ -75,6 +78,7 @@ impl HttpMcpClient {
             refresh,
             next_id: AtomicU64::new(first_request_id()),
             opening: std::sync::Mutex::default(),
+            holds: cancel::Holds::default(),
         })
     }
 
@@ -211,13 +215,13 @@ impl HttpMcpClient {
         let to = Target {
             url: url.clone(),
             silence: cfg.silence(),
-            standing: cancel::Standing {
-                db: db_path.to_owned(),
-                owner: owner_id,
-                route: route_key.to_owned(),
-                client: client.to_owned(),
+            standing: cancel::Standing::now(
+                db_path.to_owned(),
+                owner_id,
+                route_key,
+                client,
                 allow_loopback,
-            },
+            ),
         };
 
         // Attempt once, retrying with forced single-flight OAuth refresh if server returns HTTP 401
@@ -463,6 +467,10 @@ impl HttpMcpClient {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|(_, owner), _| *owner != client);
+        // A cancel still to be sent for one of its calls keeps them until it is.
+        if !self.holds.may_forget(&client) {
+            return;
+        }
         if let Err(error) =
             Store::open(db_path).and_then(|store| store.delete_client_upstream_sessions(&client))
         {
@@ -561,6 +569,7 @@ impl HttpMcpClient {
             standing: to.standing.clone(),
             bearer: auth_header.is_some(),
             session: session_id.map(str::to_owned),
+            hold: self.holds.hold(&to.standing.client, &to.standing.db),
         });
         let answered = self
             .post_request(

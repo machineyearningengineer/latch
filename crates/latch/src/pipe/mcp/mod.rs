@@ -508,6 +508,7 @@ impl McpRouter {
     /// Revokes a route immediately: kills pooled stdio child, clears pinned session, and clears
     /// cached OAuth session tokens while preserving operator-sealed `api-key` secrets.
     pub async fn revoke_route(&self, route: &str) -> Result<bool, McpError> {
+        http::note_route_revoked(route);
         self.catalog.lock().await.remove(route);
         let killed = self.stdio_pool.kill_route(route).await;
         let store = Store::open(&self.paths.db_file)?;

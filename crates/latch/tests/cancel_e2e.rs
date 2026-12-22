@@ -247,7 +247,8 @@ fn a_full_session_still_reads_a_cancel() {
 
 /// An HTTP MCP server that answers a `tools/call` after three seconds, recording the id of each
 /// call and each cancel it receives.
-fn spawn_http(seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> u16 {
+/// A server whose calls take three seconds; `stateless`, it pins no upstream session.
+fn spawn_http(seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>, stateless: bool) -> u16 {
     use std::io::{BufRead, BufReader, Read};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -304,7 +305,7 @@ fn spawn_http(seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> u16 {
                     "200 OK"
                 };
                 // The call runs in an upstream session, which a route revoke ends.
-                let session = if msg["method"] == "initialize" {
+                let session = if msg["method"] == "initialize" && !stateless {
                     "mcp-session-id: s-1\r\n"
                 } else {
                     ""
@@ -324,20 +325,33 @@ fn spawn_http(seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> u16 {
 /// the server got.
 #[test]
 fn a_sent_http_call_is_cancelled_upstream() {
-    a_sent_http_call_is_cancelled(None);
+    a_sent_http_call_is_cancelled(None, false, false);
+}
+
+/// A cancel the agent sends just before it leaves still reaches the server: the session's end
+/// keeps the upstream session the cancel goes out in until it has.
+#[test]
+fn a_cancel_sent_as_the_agent_leaves_still_reaches_the_server() {
+    a_sent_http_call_is_cancelled(None, false, true);
 }
 
 /// A call whose agent session was revoked after the call was sent sends nothing more: its
 /// cancel never reaches the server.
 #[test]
 fn a_revoked_sessions_cancel_is_never_sent() {
-    a_sent_http_call_is_cancelled(Some(Revoke::Sessions));
+    a_sent_http_call_is_cancelled(Some(Revoke::Sessions), false, false);
 }
 
 /// A call whose route was revoked after the call was sent sends nothing more either.
 #[test]
 fn a_revoked_routes_cancel_is_never_sent() {
-    a_sent_http_call_is_cancelled(Some(Revoke::Route));
+    a_sent_http_call_is_cancelled(Some(Revoke::Route), false, false);
+}
+
+/// Even on a route that keeps no credential and pins no upstream session.
+#[test]
+fn a_revoked_stateless_routes_cancel_is_never_sent() {
+    a_sent_http_call_is_cancelled(Some(Revoke::Route), true, false);
 }
 
 #[derive(Clone, Copy)]
@@ -364,10 +378,10 @@ fn revoke_sessions(env: &Env) {
     }
 }
 
-fn a_sent_http_call_is_cancelled(revoked: Option<Revoke>) {
+fn a_sent_http_call_is_cancelled(revoked: Option<Revoke>, stateless: bool, leave: bool) {
     let env = Env::new();
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let port = spawn_http(std::sync::Arc::clone(&seen));
+    let port = spawn_http(std::sync::Arc::clone(&seen), stateless);
     std::fs::create_dir_all(&env.state).unwrap();
     std::fs::write(
         env.state.join(latch_kernel::brand::CONFIG_FILE),
@@ -409,6 +423,13 @@ fn a_sent_http_call_is_cancelled(revoked: Option<Revoke>) {
         return;
     }
     cancel(&mut one.0, 101);
+    if leave {
+        let (Serve { mut child, stdin, .. }, _) = one;
+        drop(stdin);
+        assert!(wait_for(|| seen.lock().unwrap().len() == 2), "{:?}", seen.lock().unwrap());
+        let _ = child.wait();
+        return;
+    }
     assert!(wait_for(|| seen.lock().unwrap().len() == 2));
     let seen = seen.lock().unwrap().clone();
     let id = seen[0].trim_start_matches("called ");
