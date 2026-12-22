@@ -11,18 +11,18 @@ use tokio::task::JoinSet;
 
 use crate::config::{StatePaths, UserConfig};
 use crate::custody::crypto::load_or_create_master_key;
-use crate::daemon::ipc::{
-    DataRequest, DataResponse, OUTCOME_UNKNOWN_CODE, is_daemon_alive, send_data,
-};
+use crate::daemon::ipc::{DataRequest, DataResponse, is_daemon_alive, send_data};
+use crate::pipe::mcp::McpRouter;
 use crate::pipe::mcp::extensions::{McpExtensions, load_lease_filtered_skills};
 use crate::pipe::mcp::protocol::{
     DEFAULT_INIT_PROTOCOL_VERSION, McpCallResult, SUPPORTED_PROTOCOL_VERSIONS,
 };
-use crate::pipe::mcp::{McpError, McpRouter};
 use crate::store::Store;
 use crate::trust::{RepoManifest, compose_narrowing_scopes, verify_repo_if_present};
 
 mod admission;
+mod backend;
+use backend::{EvalFailed, SessionLink};
 pub(crate) mod catalog;
 mod discovery;
 mod limit;
@@ -105,9 +105,17 @@ pub(crate) async fn serve(
         None => RouteScope::All,
     };
 
+    let link = SessionLink::open(
+        &paths,
+        local_router.as_ref(),
+        effective_servers.as_ref(),
+        &lease_scope,
+    )
+    .await?;
     let serve = Arc::new(Serve {
         paths,
         read_only,
+        link,
         published: std::sync::Mutex::default(),
         refresh: tokio::sync::Mutex::default(),
         waiting: Notify::default(),
@@ -257,6 +265,8 @@ struct Serve {
     /// Woken when a catalog is published with a route missing.
     waiting: Notify,
     local_router: Option<Arc<McpRouter>>,
+    /// This session's principal: its own key and the lease delegated to it.
+    link: SessionLink,
     local_ext: McpExtensions,
     compact: bool,
     allowed_set: Option<BTreeSet<String>>,
@@ -387,6 +397,7 @@ impl Serve {
                     handle_tools_call(
                         paths,
                         local_router.as_ref(),
+                        &self.link,
                         compact,
                         read_only,
                         view,
@@ -494,6 +505,7 @@ impl Serve {
 async fn handle_tools_call(
     paths: &StatePaths,
     local_router: Option<&Arc<McpRouter>>,
+    link: &SessionLink,
     compact: bool,
     read_only: bool,
     catalog: &Catalog,
@@ -526,9 +538,10 @@ async fn handle_tools_call(
         };
         let acp = crate::pipe::mcp::caller_meta::acp_session(params);
         let blocked = repo_blocked_vec;
-        return match run_eval_luau(
+        return match backend::run_eval_luau(
             paths,
             local_router,
+            link,
             script,
             allowed_slice,
             blocked,
@@ -600,9 +613,10 @@ async fn handle_tools_call(
         );
     }
 
-    match call_tool(
+    match backend::call_tool(
         paths,
         local_router,
+        link,
         &tool_id,
         call_args,
         selection,
@@ -620,127 +634,6 @@ fn is_repo_blocked_tool(blocked: &BTreeSet<String>, wire_name: &str, bare_tool: 
     blocked.contains(wire_name)
         || blocked.contains(bare_tool)
         || ToolId::parse_wire(wire_name).is_ok_and(|id| blocked.contains(id.tool().as_str()))
-}
-
-async fn call_tool(
-    paths: &StatePaths,
-    local_router: Option<&Arc<McpRouter>>,
-    target: &ToolId,
-    arguments: Value,
-    selection: String,
-    acp_session: Option<String>,
-    tasks: bool,
-) -> Result<Value, String> {
-    let route = target.route().as_str();
-    let tool = target.tool().as_str();
-    if let Some(router) = local_router {
-        let result = router
-            .call_with_context(
-                route,
-                tool,
-                arguments,
-                acp_session.as_deref(),
-                Some(&selection),
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-        return serde_json::to_value(result).map_err(|e| e.to_string());
-    }
-    if tasks {
-        let request = DataRequest::StartTask {
-            selection: Some(selection.clone()),
-            acp_session: acp_session.clone(),
-            route: route.to_owned(),
-            tool: tool.to_owned(),
-            arguments: arguments.clone(),
-        };
-        if let Some(result) = modern::start_task(&paths.data_sock, request).await? {
-            return Ok(result);
-        }
-    }
-    let reply = send_data(
-        &paths.data_sock,
-        &DataRequest::CallTool {
-            selection: Some(selection),
-            acp_session,
-            route: route.to_owned(),
-            tool: tool.to_owned(),
-            arguments,
-        },
-    )
-    .await;
-    let reply = match reply {
-        Ok(reply) => reply,
-        // The daemon got the call and may have run it. Never send it again.
-        Err(e) if e.after_send() => {
-            let unknown = McpCallResult::outcome_unknown(&e.to_string());
-            return serde_json::to_value(unknown).map_err(|e| e.to_string());
-        }
-        Err(e) => return Err(e.to_string()),
-    };
-    match reply {
-        DataResponse::CallResult { result } => {
-            serde_json::to_value(result).map_err(|e| e.to_string())
-        }
-        DataResponse::Error { message, .. } => Err(message),
-        _ => Err("unexpected daemon response".to_owned()),
-    }
-}
-
-async fn run_eval_luau(
-    paths: &StatePaths,
-    local_router: Option<&Arc<McpRouter>>,
-    script: &str,
-    allowed_slice: Option<&[String]>,
-    blocked_tools: &[String],
-    acp_session: Option<String>,
-    seen: &Seen,
-) -> Result<(Value, Seen), EvalFailed> {
-    let allowed_routes = allowed_slice.map(<[String]>::to_vec);
-    let blocked_vec = blocked_tools.to_vec();
-    if let Some(router) = local_router {
-        return router
-            .eval_luau_as(
-                script,
-                allowed_routes,
-                blocked_vec,
-                acp_session,
-                seen.clone(),
-            )
-            .await
-            .map_err(|e| match e {
-                McpError::OutcomeUnknown(reason) => EvalFailed::Unknown(reason),
-                other => EvalFailed::Error(other.to_string()),
-            });
-    }
-    let reply = send_data(
-        &paths.data_sock,
-        &DataRequest::EvalLuau {
-            script: script.to_owned(),
-            allowed_routes,
-            blocked_tools: blocked_vec,
-            seen: seen.clone(),
-            acp_session,
-        },
-    )
-    .await;
-    match reply {
-        Ok(DataResponse::EvalResult { value, shown }) => Ok((value, shown)),
-        Ok(DataResponse::Error { code, message }) if code == OUTCOME_UNKNOWN_CODE => {
-            Err(EvalFailed::Unknown(message))
-        }
-        Ok(DataResponse::Error { message, .. }) => Err(EvalFailed::Error(message)),
-        Ok(_) => Err(EvalFailed::Error("unexpected daemon response".to_owned())),
-        // The script may have made calls before its reply was lost.
-        Err(e) if e.after_send() => Err(EvalFailed::Unknown(e.to_string())),
-        Err(e) => Err(EvalFailed::Error(e.to_string())),
-    }
-}
-
-/// Why a compact `eval` has no value: a call in it may have run, or it failed.
-enum EvalFailed {
-    Unknown(String),
-    Error(String),
 }
 
 /// Longest request id, as JSON, a request may carry.

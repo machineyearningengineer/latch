@@ -1,5 +1,6 @@
 //! Scoped bridge from compact scripts to normal MCP calls.
 use super::eval::{DEFAULT_WALL_CLOCK_TIMEOUT, EvalError, EvalHost};
+use super::session::Caller;
 use super::*;
 use crate::mcp_serve::catalog::Seen;
 use std::future::Future;
@@ -16,26 +17,33 @@ impl McpRouter {
         allowed_routes: Option<Vec<String>>,
         blocked_tools: Vec<String>,
     ) -> Result<Value, McpError> {
-        self.eval_luau_as(script, allowed_routes, blocked_tools, None, Seen::new())
-            .await
-            .map(|(value, _)| value)
+        self.eval_luau_as(
+            script,
+            allowed_routes,
+            blocked_tools,
+            Caller::default(),
+            Seen::new(),
+        )
+        .await
+        .map(|(value, _)| value)
     }
 
-    /// [`Self::eval_luau`] for a caller with an ACP session tag, which each `latch.call` carries
-    /// (validated in `call_gated`), and that received the tool definitions in `seen`. A
-    /// `latch.call` to a tool that changed since is refused. Also returns the definitions that
-    /// the script's value shows, if it passes on rows from `latch.search`.
+    /// [`Self::eval_luau`] for `caller`: each `latch.call` carries its ACP session tag
+    /// (validated in `call_gated`) and runs under its agent session's lease, if it has one.
+    /// `seen` holds the tool definitions the caller received; a `latch.call` to a tool that
+    /// changed since is refused. Also returns the definitions that the script's value shows,
+    /// if it passes on rows from `latch.search`.
     pub async fn eval_luau_as(
         self: &Arc<Self>,
         script: &str,
         allowed_routes: Option<Vec<String>>,
         blocked_tools: Vec<String>,
-        acp_session: Option<String>,
+        caller: Caller,
         seen: Seen,
     ) -> Result<(Value, Seen), McpError> {
         struct RouterEvalHost {
             router: Arc<McpRouter>,
-            acp_session: Option<String>,
+            caller: Caller,
             allowed_routes: Option<BTreeSet<String>>,
             blocked_tools: BTreeSet<String>,
             seen: Seen,
@@ -90,12 +98,13 @@ impl McpRouter {
                     crate::mcp_serve::schema::check(&entry.input_schema, &arguments)?;
                     let res = self
                         .router
-                        .call_with_context(
+                        .call_as(
                             tool_id.route().as_str(),
                             tool_id.tool().as_str(),
                             arguments,
-                            self.acp_session.as_deref(),
+                            self.caller.acp_session.as_deref(),
                             Some(&selection),
+                            self.caller.session.as_ref(),
                         )
                         .await
                         .map_err(|e| e.to_string())?;
@@ -147,7 +156,7 @@ impl McpRouter {
         let blocked_set = blocked_tools.into_iter().collect();
         let host = Arc::new(RouterEvalHost {
             router: Arc::clone(self),
-            acp_session,
+            caller,
             allowed_routes: allowed_set,
             blocked_tools: blocked_set,
             seen,

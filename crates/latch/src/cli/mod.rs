@@ -738,8 +738,8 @@ async fn cmd_revoke(args: &[String]) -> ExitCode {
             }
             let owner = store.ensure_local_owner(now_unix_ms()).ok();
             let s = store
-                .delete_upstream_session(target, "default")
-                .unwrap_or(false);
+                .delete_route_upstream_sessions(target)
+                .is_ok_and(|n| n > 0);
             let k = owner
                 .and_then(|o| store.get_account(o, target).ok().flatten())
                 .filter(|a| a.kind == "oauth2")

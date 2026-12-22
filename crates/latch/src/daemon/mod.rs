@@ -1,7 +1,10 @@
 //! Local daemon holding split `0600` Unix sockets (`ctl.sock` / `data.sock`) and authenticated HTTP/2 proxy.
 
+mod data;
 pub mod ipc;
 pub mod service;
+pub(crate) mod session;
+pub mod session_client;
 pub mod update;
 
 use std::collections::BTreeSet;
@@ -20,18 +23,12 @@ use tokio::sync::watch;
 
 use crate::config::StatePaths;
 use crate::custody::crypto::load_or_create_master_key;
-use crate::custody::oauth::now_unix_ms;
-use crate::daemon::ipc::{
-    CtlRequest, CtlResponse, DataRequest, DataResponse, PendingGateSummary, TopEventRow,
-    TopSnapshot,
-};
-use crate::gate::{format_gate_id, parse_gate_id};
+use crate::daemon::ipc::{CtlRequest, CtlResponse, DataRequest};
+use crate::gate::parse_gate_id;
 use crate::pipe::http_proxy::{HttpProxyState, MintLeaseRequest, bind_http_proxy};
 use crate::pipe::mcp::McpRouter;
-use crate::pipe::mcp::tasks::CallOrTask;
 use crate::run::build_http_policy;
 use crate::store::Store;
-use ipc::{map_mcp_err, task_reply};
 
 /// Runs the local daemon until shutdown is requested via `ctl.sock` or `SIGINT`/`SIGTERM`.
 pub async fn run_daemon(paths: StatePaths) -> Result<(), String> {
@@ -143,8 +140,7 @@ async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String
                         let db = data_db.clone();
                         let ha = data_http_addr.clone();
                         tokio::spawn(async move {
-                            let _active = active;
-                            handle_data_conn(stream, r, hs, db, ha).await;
+                            handle_data_conn(stream, r, hs, db, ha, active).await;
                         });
                     }
                 }
@@ -542,6 +538,7 @@ async fn handle_data_conn(
     http_state: Arc<HttpProxyState>,
     db_path: PathBuf,
     http_addr: Option<String>,
+    active: tokio::sync::OwnedRwLockReadGuard<()>,
 ) {
     let peer = peer_pid(&stream);
     let mut reader = BufReader::new(stream);
@@ -554,156 +551,39 @@ async fn handle_data_conn(
     }
 
     let request = serde_json::from_str::<DataRequest>(line.trim());
-    if let (
-        Ok(
-            DataRequest::CallTool { .. }
-            | DataRequest::EvalLuau { .. }
-            | DataRequest::StartTask { .. }
-            | DataRequest::GetTask { .. }
-            | DataRequest::CancelTask { .. },
-        ),
-        Some(pid),
-    ) = (&request, peer)
+    let ctx = Arc::new(data::DataCtx {
+        router,
+        http_state,
+        db_path,
+        http_addr,
+        peer,
+    });
+    if let Ok(DataRequest::OpenSession {
+        presenter,
+        lease,
+        routes,
+    }) = request
     {
-        http_state.gates.note_tool_caller(pid);
+        let opening = session::Opening {
+            presenter,
+            lease,
+            routes,
+        };
+        let router = Arc::clone(&ctx.router);
+        let activity = session::Activity {
+            lock: Arc::clone(&ctx.http_state.activity),
+            opening: active,
+        };
+        session::serve(reader, opening, router, activity, move |req, grant| {
+            let ctx = Arc::clone(&ctx);
+            async move { data::answer(Ok(req), &ctx, Some(&grant)).await }
+        })
+        .await;
+        return;
     }
-    let resp = match request {
-        Ok(DataRequest::Ping) => DataResponse::Pong {
-            schema: Some(crate::store::schema::SCHEMA_VERSION),
-            pid: std::process::id(),
-            version: Some(crate::compat::current_version().to_owned()),
-            ipc_protocol: Some(crate::compat::IPC_PROTOCOL_VERSION),
-        },
-        Ok(DataRequest::ListRoutes) => match router.list_routes().await {
-            Ok(routes) => DataResponse::Routes { routes },
-            Err(e) => map_mcp_err(e),
-        },
-        Ok(DataRequest::ListTools { route, refresh }) => {
-            if refresh {
-                router.refresh_catalog(&route).await;
-            }
-            match router.list_tools(&route).await {
-                Ok(tools) => DataResponse::Tools {
-                    tools,
-                    unavailable: None,
-                },
-                Err(e) => map_mcp_err(e),
-            }
-        }
-        Ok(DataRequest::SearchTools { query, route }) => {
-            let (tools, unavailable) = router.discover(&query, route.as_deref(), None).await;
-            DataResponse::Tools {
-                tools,
-                unavailable: Some(unavailable),
-            }
-        }
-        Ok(DataRequest::CallTool {
-            route,
-            tool,
-            arguments,
-            selection,
-            acp_session,
-        }) => match router
-            .call_with_context(
-                &route,
-                &tool,
-                arguments,
-                acp_session.as_deref(),
-                selection.as_deref(),
-            )
-            .await
-        {
-            Ok(result) => DataResponse::CallResult { result },
-            Err(e) => map_mcp_err(e),
-        },
-        Ok(DataRequest::StartTask {
-            route,
-            tool,
-            arguments,
-            selection,
-            acp_session,
-        }) => match router
-            .call_selected_task(&route, &tool, arguments, acp_session, peer, selection)
-            .await
-        {
-            Ok(CallOrTask::Result(result)) => DataResponse::CallResult { result },
-            Ok(CallOrTask::Task(task)) => DataResponse::Task { task },
-            Err(e) => map_mcp_err(e),
-        },
-        Ok(DataRequest::GetTask { task_id }) => task_reply(router.get_task(&task_id)),
-        Ok(DataRequest::CancelTask { task_id }) => task_reply(router.cancel_task(&task_id)),
-        Ok(DataRequest::EvalLuau {
-            script,
-            allowed_routes,
-            blocked_tools,
-            seen,
-            acp_session,
-        }) => match router
-            .eval_luau_as(&script, allowed_routes, blocked_tools, acp_session, seen)
-            .await
-        {
-            Ok((value, shown)) => DataResponse::EvalResult { value, shown },
-            Err(e) => map_mcp_err(e),
-        },
-        Ok(DataRequest::Logs { route, limit }) => DataResponse::Logs {
-            lines: router.recent_logs(&route, limit).await,
-        },
-        Ok(DataRequest::Top) => {
-            let routes = router.list_routes().await.unwrap_or_default();
-            let store = Store::open(&db_path).ok();
-            let pending_gates = store
-                .as_ref()
-                .and_then(|s| s.list_pending_gates(now_unix_ms(), 20).ok())
-                .unwrap_or_default()
-                .into_iter()
-                .map(|g| PendingGateSummary {
-                    id: format_gate_id(g.id),
-                    route: g.route,
-                    summary: crate::action_card::ActionCard::decode_storage(&g.display_summary)
-                        .headline,
-                })
-                .collect();
-            let recent_events = store
-                .as_ref()
-                .and_then(|s| s.list_recent_events(20).ok())
-                .unwrap_or_default()
-                .into_iter()
-                .map(|ev| TopEventRow {
-                    route: ev.route,
-                    decision: ev.decision,
-                    status: ev.status,
-                    latency_us: ev.latency_us,
-                })
-                .collect();
-            let active_leases = http_state.active_lease_summaries();
-            let hourly_spend_micros = http_state.budgets.total_worktree_spend_micros();
-            DataResponse::Top {
-                snapshot: TopSnapshot {
-                    pid: std::process::id(),
-                    version: Some(crate::compat::current_version().to_owned()),
-                    ipc_protocol: Some(crate::compat::IPC_PROTOCOL_VERSION),
-                    active_keepalive: router.active_keepalive_count().await,
-                    parked_eval_vms: router.parked_eval_vms(),
-                    http_addr,
-                    routes,
-                    active_leases,
-                    hourly_spend_micros,
-                    pending_gates,
-                    recent_events,
-                },
-            }
-        }
-        Err(e) => DataResponse::Error {
-            code: "bad_request".to_owned(),
-            message: format!(
-                "daemon {} could not decode data request ({e}); if CLI and daemon versions differ, run: {} up --restart",
-                crate::compat::current_version(),
-                brand::APP_NAME
-            ),
-        },
-    };
-
+    let resp = data::answer(request, &ctx, None).await;
     let _ = write_json_line(reader.into_inner(), &resp).await;
+    drop(active);
 }
 
 fn bind_private_socket(path: &Path) -> Result<UnixListener, String> {

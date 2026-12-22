@@ -1,6 +1,8 @@
 //! Streamable HTTP + legacy `/sse` MCP client with persistent `upstream_sessions` pinning.
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -26,13 +28,30 @@ mod secrets;
 use secrets::Secrets;
 
 const HTTP_RPC_TIMEOUT: Duration = Duration::from_secs(60);
+/// The upstream session shared by callers outside an agent session, and by listing.
 const DEFAULT_CLIENT_KEY: &str = "default";
 
+/// The client an upstream `Mcp-Session-Id` is pinned for: an agent session's own, by its lease,
+/// or the shared default.
+fn client_key(session: Option<[u8; 16]>) -> String {
+    session.map_or_else(
+        || DEFAULT_CLIENT_KEY.to_owned(),
+        |id| uuid::Uuid::from_bytes(id).to_string(),
+    )
+}
+
+/// Held while a client's `initialize` runs. Set once the route answered one with no session:
+/// a stateless server pins nothing, so later callers need not wait on each other.
+type OpeningLock = Arc<tokio::sync::Mutex<bool>>;
+
 /// Multi-version HTTP MCP client supporting Streamable HTTP + persistent `Mcp-Session-Id`.
+/// Each agent session pins its own upstream session, never shared with another.
 pub struct HttpMcpClient {
     client: reqwest::Client,
     refresh: RefreshCoordinator,
     next_id: AtomicU64,
+    /// One `initialize` at a time per route and client, so concurrent first calls share it.
+    opening: std::sync::Mutex<HashMap<(String, String), OpeningLock>>,
 }
 
 impl HttpMcpClient {
@@ -42,6 +61,7 @@ impl HttpMcpClient {
             client,
             refresh,
             next_id: AtomicU64::new(1),
+            opening: std::sync::Mutex::default(),
         })
     }
 
@@ -68,6 +88,7 @@ impl HttpMcpClient {
                     master_key,
                     owner_id,
                     route_key,
+                    DEFAULT_CLIENT_KEY,
                     cfg,
                     "tools/list",
                     params,
@@ -103,12 +124,12 @@ impl HttpMcpClient {
         arguments: Value,
     ) -> Result<McpCallResult, McpError> {
         self.call_tool_with_meta(
-            db_path, master_key, owner_id, route_key, cfg, tool_name, arguments, None,
+            db_path, master_key, owner_id, route_key, None, cfg, tool_name, arguments, None,
         )
         .await
     }
 
-    /// [`Self::call_tool`] with the caller's allowlisted `_meta`.
+    /// [`Self::call_tool`] for an agent session, if any, with the caller's allowlisted `_meta`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn call_tool_with_meta(
         &self,
@@ -116,6 +137,7 @@ impl HttpMcpClient {
         master_key: &MasterKey,
         owner_id: [u8; 16],
         route_key: &str,
+        session: Option<[u8; 16]>,
         cfg: &RouteConfig,
         tool_name: &str,
         arguments: Value,
@@ -129,6 +151,7 @@ impl HttpMcpClient {
                 master_key,
                 owner_id,
                 route_key,
+                &client_key(session),
                 cfg,
                 "tools/call",
                 Some(params),
@@ -147,6 +170,7 @@ impl HttpMcpClient {
         master_key: &MasterKey,
         owner_id: [u8; 16],
         route_key: &str,
+        client: &str,
         cfg: &RouteConfig,
         method: &str,
         params: Option<Value>,
@@ -180,6 +204,7 @@ impl HttpMcpClient {
                 .rpc_with_session_inner(
                     db_path,
                     route_key,
+                    client,
                     &url,
                     auth_header.as_ref(),
                     method,
@@ -240,28 +265,21 @@ impl HttpMcpClient {
         Err(McpError::Unauthorized)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn rpc_with_session_inner(
         &self,
         db_path: &Path,
         route_key: &str,
+        client: &str,
         url: &Url,
         auth_header: Option<&HeaderValue>,
         method: &str,
         params: Option<Value>,
     ) -> Result<Value, McpError> {
-        // Load pinned upstream session (e.g., executor-google sticky approval session).
-        let pinned = {
-            let store = Store::open(db_path)?;
-            store.get_upstream_session(route_key, DEFAULT_CLIENT_KEY)?
-        };
-
-        let (session_id, protocol_ver) = match pinned {
-            Some(row) => (Some(row.session_id), row.protocol_ver),
-            None => {
-                self.initialize_session(db_path, route_key, url, auth_header)
-                    .await?
-            }
-        };
+        // The client's pinned upstream session (e.g., executor-google sticky approval session).
+        let (session_id, protocol_ver) = self
+            .session_for(db_path, route_key, client, url, auth_header)
+            .await?;
 
         match self
             .post_jsonrpc(
@@ -278,11 +296,13 @@ impl HttpMcpClient {
                 if let Some(new_sid) = maybe_new_sid
                     && session_id.as_deref() != Some(new_sid.as_str())
                 {
-                    // The answer stands even if the new session cannot be pinned.
+                    // The answer stands even if the new session cannot be pinned. It replaces
+                    // only the session it was sent under: one pinned since stays.
                     let pinned = Store::open(db_path).and_then(|store| {
-                        store.upsert_upstream_session(
+                        store.repin_upstream_session(
                             route_key,
-                            DEFAULT_CLIENT_KEY,
+                            client,
+                            session_id.as_deref(),
                             &new_sid,
                             &protocol_ver,
                             now_unix_ms(),
@@ -297,8 +317,9 @@ impl HttpMcpClient {
             Err(McpError::SessionExpired) => {
                 // Auto-reinit on expired Mcp-Session-Id (HTTP 404 or session error) and retry once.
                 // Best effort: a store error must not replace an unknown outcome below.
-                if let Ok(store) = Store::open(db_path) {
-                    let _ = store.delete_upstream_session(route_key, DEFAULT_CLIENT_KEY);
+                // Only this session: another call may already have pinned a fresh one.
+                if let (Ok(store), Some(expired)) = (Store::open(db_path), session_id.as_deref()) {
+                    let _ = store.delete_upstream_session_if(route_key, client, expired);
                 }
                 // A `tools/call` is never resent, even after a refusal: a reply that names no
                 // request may still follow a call that acted. The next call starts a fresh session.
@@ -310,7 +331,7 @@ impl HttpMcpClient {
                 }
 
                 let (fresh_sid, fresh_ver) = self
-                    .initialize_session(db_path, route_key, url, auth_header)
+                    .session_for(db_path, route_key, client, url, auth_header)
                     .await?;
                 let (result, _) = self
                     .post_jsonrpc(
@@ -366,10 +387,70 @@ impl HttpMcpClient {
         Ok(Some(hv))
     }
 
+    /// The client's pinned upstream session, or a new one. Concurrent first calls wait for one
+    /// `initialize` and share its session.
+    async fn session_for(
+        &self,
+        db_path: &Path,
+        route_key: &str,
+        client: &str,
+        url: &Url,
+        auth_header: Option<&HeaderValue>,
+    ) -> Result<(Option<String>, String), McpError> {
+        let pinned = || -> Result<_, McpError> {
+            let row = Store::open(db_path)?.get_upstream_session(route_key, client)?;
+            Ok(row.map(|row| (Some(row.session_id), row.protocol_ver)))
+        };
+        if let Some(session) = pinned()? {
+            return Ok(session);
+        }
+        let lock = {
+            let mut opening = self
+                .opening
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(
+                opening
+                    .entry((route_key.to_owned(), client.to_owned()))
+                    .or_default(),
+            )
+        };
+        let mut opening = lock.lock().await;
+        if let Some(session) = pinned()? {
+            return Ok(session);
+        }
+        if *opening {
+            drop(opening);
+            return self
+                .initialize_session(db_path, route_key, client, url, auth_header)
+                .await;
+        }
+        let opened = self
+            .initialize_session(db_path, route_key, client, url, auth_header)
+            .await?;
+        *opening = opened.0.is_none();
+        Ok(opened)
+    }
+
+    /// Forgets an ended agent session's upstream sessions on every route.
+    pub(crate) fn end_session(&self, db_path: &Path, session: [u8; 16]) {
+        let client = client_key(Some(session));
+        self.opening
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(_, owner), _| *owner != client);
+        if let Err(error) =
+            Store::open(db_path).and_then(|store| store.delete_client_upstream_sessions(&client))
+        {
+            tracing::warn!(%error, "could not clear an ended session's upstream sessions");
+        }
+    }
+
     async fn initialize_session(
         &self,
         db_path: &Path,
         route_key: &str,
+        client: &str,
         url: &Url,
         auth_header: Option<&HeaderValue>,
     ) -> Result<(Option<String>, String), McpError> {
@@ -404,13 +485,7 @@ impl HttpMcpClient {
 
         if let Some(sid) = &session_id {
             let store = Store::open(db_path)?;
-            store.upsert_upstream_session(
-                route_key,
-                DEFAULT_CLIENT_KEY,
-                sid,
-                &protocol_ver,
-                now_unix_ms(),
-            )?;
+            store.upsert_upstream_session(route_key, client, sid, &protocol_ver, now_unix_ms())?;
         }
 
         Ok((session_id, protocol_ver))

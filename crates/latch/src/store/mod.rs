@@ -6,6 +6,7 @@ pub mod m4;
 pub mod queries;
 pub mod schema;
 pub mod tasks;
+mod upstream_sessions;
 
 use std::path::Path;
 
@@ -426,57 +427,6 @@ impl Store {
         let affected = self.conn.execute(
             queries::DELETE_ACCOUNT_SECRET,
             params![account_id.as_slice()],
-        )?;
-        Ok(affected > 0)
-    }
-
-    /// Retrieves a pinned upstream MCP session (`Mcp-Session-Id`).
-    pub fn get_upstream_session(
-        &self,
-        route_key: &str,
-        client_key: &str,
-    ) -> Result<Option<UpstreamSessionRow>, StoreError> {
-        self.conn
-            .query_row(
-                queries::SELECT_UPSTREAM_SESSION,
-                params![route_key, client_key],
-                |row| {
-                    Ok(UpstreamSessionRow {
-                        session_id: row.get(0)?,
-                        protocol_ver: row.get(1)?,
-                        updated_at_ms: row.get(2)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(StoreError::from)
-    }
-
-    /// Persists a pinned upstream MCP session ID.
-    pub fn upsert_upstream_session(
-        &self,
-        route_key: &str,
-        client_key: &str,
-        session_id: &str,
-        protocol_ver: &str,
-        now_ms: i64,
-    ) -> Result<(), StoreError> {
-        self.conn.execute(
-            queries::UPSERT_UPSTREAM_SESSION,
-            params![route_key, client_key, session_id, protocol_ver, now_ms],
-        )?;
-        Ok(())
-    }
-
-    /// Clears a pinned upstream MCP session ID.
-    pub fn delete_upstream_session(
-        &self,
-        route_key: &str,
-        client_key: &str,
-    ) -> Result<bool, StoreError> {
-        let affected = self.conn.execute(
-            queries::DELETE_UPSTREAM_SESSION,
-            params![route_key, client_key],
         )?;
         Ok(affected > 0)
     }

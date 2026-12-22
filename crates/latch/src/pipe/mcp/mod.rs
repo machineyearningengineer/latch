@@ -10,6 +10,7 @@ mod eval_host;
 pub mod extensions;
 pub mod http;
 pub mod protocol;
+pub mod session;
 pub mod stdio;
 pub mod tasks;
 mod ungated;
@@ -117,6 +118,8 @@ pub struct McpRouter {
     catalog: tokio::sync::Mutex<HashMap<String, CatalogSlot>>,
     slow_routes: discovery::SlowRoutes,
     ungated_calls: ungated::UngatedCalls,
+    /// Open daemon connections per agent session: its upstream connections go once none is.
+    attached: session::Attached,
 }
 
 /// The `error` of a JSON-RPC response.
@@ -147,6 +150,11 @@ pub(crate) fn reply_error(msg: &Value) -> ReplyError<'_> {
 /// withdrawing the call must assume it ran. A script that has stopped, whose batch failed or
 /// whose earlier call has an unknown outcome sends nothing more.
 pub(crate) fn mark_dispatch() -> Result<(), McpError> {
+    // A session revoked or expired while the call waited (for its process, a session or a
+    // gate) sends nothing.
+    if let Ok(Some(Err(e))) = SESSION.try_with(|check| check.as_ref().map(|c| c.verify())) {
+        return Err(e);
+    }
     eval::note_dispatch().map_err(|reason| McpError::Upstream(format!("not sent: {reason}")))?;
     let _ = SENT.try_with(|sent| sent.store(true, std::sync::atomic::Ordering::SeqCst));
     Ok(())
@@ -156,6 +164,8 @@ tokio::task_local! {
     /// Set once the call the router is running has been written to its upstream, so a call
     /// dropped before its reply is audited as an unknown outcome.
     static SENT: std::sync::Arc<std::sync::atomic::AtomicBool>;
+    /// The agent session the running call belongs to, checked again by [`mark_dispatch`].
+    static SESSION: Option<session::SessionCheck>;
 }
 
 impl McpRouter {
@@ -203,6 +213,7 @@ impl McpRouter {
             catalog: Default::default(),
             slow_routes: Default::default(),
             ungated_calls: ungated::UngatedCalls::default(),
+            attached: Default::default(),
         });
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let weak = Arc::downgrade(&router);
@@ -395,16 +406,25 @@ impl McpRouter {
         route_cfg: &RouteConfig,
         arguments: Value,
         meta: Option<&caller_meta::UpstreamMeta>,
+        session: Option<[u8; 16]>,
     ) -> Result<McpCallResult, McpError> {
         let RequestTarget::McpTool { route, tool, .. } = &hop.frame().target else {
             return Err(McpError::Protocol("expected MCP tool target".to_owned()));
         };
         // Each transport marks the call dispatched right before writing it, after any wait for
-        // its process or session (`mark_dispatch`).
+        // its process or session (`mark_dispatch`). An agent session's call uses its own upstream
+        // process or session.
         match route_cfg.kind.as_str() {
             "stdio" => {
                 self.stdio_pool
-                    .call_tool_with_meta(route.as_str(), route_cfg, tool.as_str(), arguments, meta)
+                    .call_tool_with_meta(
+                        route.as_str(),
+                        session,
+                        route_cfg,
+                        tool.as_str(),
+                        arguments,
+                        meta,
+                    )
                     .await
             }
             "http" | "oauth2" => {
@@ -415,6 +435,7 @@ impl McpRouter {
                         &self.master_key,
                         self.owner_id,
                         route.as_str(),
+                        session,
                         route_cfg,
                         tool.as_str(),
                         arguments,
@@ -453,7 +474,8 @@ impl McpRouter {
         self.catalog.lock().await.remove(route);
         let killed = self.stdio_pool.kill_route(route).await;
         let store = Store::open(&self.paths.db_file)?;
-        let cleared_session = store.delete_upstream_session(route, "default")?;
+        // Every session's pin on the route, not only the shared one.
+        let cleared_session = store.delete_route_upstream_sessions(route)? > 0;
         let cleared_secret = match store.get_account(self.owner_id, route)? {
             Some(acct) if acct.kind == "oauth2" => store.delete_secret(acct.id)?,
             _ => false,

@@ -15,7 +15,7 @@ use crate::pipe::mcp::{McpError, NamespacedTool, RouteSummary};
 use crate::process::ensure_not_inside_lease;
 
 /// Outlives a gated tool call, so the caller hears the gate's outcome instead of timing out first.
-const IPC_TIMEOUT: Duration = Duration::from_secs(crate::gate::GATE_WAIT.as_secs() + 30);
+pub(crate) const IPC_TIMEOUT: Duration = Duration::from_secs(crate::gate::GATE_WAIT.as_secs() + 30);
 const _: () = assert!(IPC_TIMEOUT.as_secs() > crate::gate::GATE_WAIT.as_secs());
 
 /// IPC errors.
@@ -130,6 +130,15 @@ pub(super) fn map_mcp_err(err: McpError) -> DataResponse {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum DataRequest {
     Ping,
+    /// Opens an agent session on this connection (`daemon::session`). `lease` is the one the
+    /// session already holds, after a reconnect; `routes` limits a new session's lease.
+    OpenSession {
+        presenter: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lease: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        routes: Option<Vec<String>>,
+    },
     ListRoutes,
     ListTools {
         route: String,
@@ -279,6 +288,16 @@ pub enum DataResponse {
     Error {
         code: String,
         message: String,
+    },
+    /// The nonce a session signs to prove it holds its key.
+    SessionChallenge {
+        nonce: String,
+    },
+    /// The session is open under `lease`, which it presents again after a reconnect.
+    SessionOpened {
+        lease: String,
+        lease_id: String,
+        expires_at_ms: u64,
     },
 }
 
