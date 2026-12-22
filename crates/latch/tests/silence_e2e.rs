@@ -265,6 +265,27 @@ fn http_calls_time_out_on_silence_not_length() {
         "{streamed}"
     );
     assert!(started.elapsed() < Duration::from_secs(7));
+    // An agent that asks hears the streamed progress, under its own token.
+    let msg = json!({"jsonrpc": "2.0", "id": 104, "method": "tools/call", "params": {
+        "name": "web__send", "arguments": {"operation": "list", "input": {}},
+        "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {}, "progressToken": "web-1"}}});
+    writeln!(one.0.stdin, "{msg}").unwrap();
+    let mut notes = Vec::new();
+    loop {
+        let got = one.0.rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        if got["id"] == 104 {
+            break;
+        }
+        if got["method"] == "notifications/progress" {
+            notes.push(got["params"].clone());
+        }
+    }
+    assert_eq!(notes.len(), 8, "{notes:?}");
+    assert!(
+        notes.iter().all(|n| n["progressToken"] == "web-1"),
+        "{notes:?}"
+    );
     for (id, silent) in [(102, "headers"), (103, "body")] {
         let started = Instant::now();
         let reply = call(&mut one.0, id, "web__send", &json!({"silent": silent}));
