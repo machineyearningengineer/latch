@@ -1,0 +1,27 @@
+[package]
+name = "latch-connect"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+description = "Quint Connect drivers: replay the spec/p1..p3 models against latch"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+latch-cli = { version = "0.2.1", path = "../../crates/latch" }
+latch-kernel = { version = "0.2.1", path = "../../crates/latch-kernel" }
+anyhow = "1.0"
+aws-lc-rs.workspace = true
+quint-connect = "=0.1.2"
+reqwest.workspace = true
+serde.workspace = true
+socket2 = "0.6"
+tempfile = "3"
+tokio.workspace = true
+url.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
