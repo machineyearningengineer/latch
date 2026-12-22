@@ -89,6 +89,35 @@ fn progress_keeps_a_long_call_alive_through_the_daemon() {
     progress_keeps_a_long_call_alive(true);
 }
 
+/// A person may take longer to approve than the route's two seconds of silence and the
+/// session's twelve: the call waits, then runs once. Through the daemon only, as approving
+/// without it needs a person at the keyboard.
+#[test]
+fn a_long_approval_never_times_out_the_call() {
+    let env = Env::new();
+    env.write_gated_tool("silence_secs = 2\n");
+    let mut one = serve(&env, "one.pid");
+    let msg = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": "mock__write_thing", "arguments": {"x": 1},
+        "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {}}}});
+    writeln!(one.0.stdin, "{msg}").unwrap();
+    let gate = env.wait_pending(1).remove(0);
+    let early = one.0.rx.recv_timeout(Duration::from_secs(15));
+    assert!(early.is_err(), "answered before the approval: {early:?}");
+    assert_eq!(env.upstream_count(), 0);
+
+    let gate = uuid::Uuid::from_bytes(gate.id).to_string();
+    let approve = env.run(&["approve", &gate, "--yes"]);
+    assert!(approve.status.success(), "{approve:?}");
+    let reply = one.0.rx.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert_eq!(reply["id"], 1, "{reply}");
+    assert_ne!(reply["result"]["isError"], true, "{reply}");
+    assert!(reply["result"]["content"].is_array(), "{reply}");
+    assert_eq!(env.upstream_count(), 1);
+    stop(one);
+}
+
 /// A stdio upstream that says nothing for longer than the route allows: the outcome is
 /// unknown as soon as the window passes, and the call is not sent again.
 fn a_silent_stdio_call_is_unknown(daemon: bool) {
