@@ -54,7 +54,7 @@ impl HubState {
         method: HttpMethod,
         raw_path: &str,
         raw_query: Option<&str>,
-        caller: &http::HeaderMap,
+        caller: &latch_kernel::AllowedHeaders,
         body: &[u8],
     ) -> Result<Option<SignedRequest>, (StatusCode, String)> {
         let Some(cfg) = route.oidc_exchange.as_ref() else {

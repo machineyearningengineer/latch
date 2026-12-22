@@ -147,11 +147,13 @@ machine.
    slash, which can change which S3 object a path names. Policy matches
    path segments without collapsing them, and a path the kernel cannot
    represent unchanged is denied, never rewritten. As built, authorization
-   reads the kernel's `RequestFrame` (route, method, canonical path and
-   body; no query). SigV4 builds its own `UpstreamRequest` from the raw
-   path, query and allowed headers, and signs it after any body rewrite
-   and before the HTTP request is built (`hub/proxy.rs:481-528`). A
-   request either would change is refused.
+   reads the kernel's `RequestFrame`: route, method, canonical path, the
+   exact query, the forwarded `AllowedHeaders` and the body, all bound by
+   the gate digest (`latch-request-frame-v2`, #62). Dispatch and SigV4
+   read the query and headers back from the `AuthorizedHop`, so what was
+   approved is what is sent and signed. SigV4 still builds its
+   `UpstreamRequest` from those, after any body rewrite. A request either
+   would change is refused.
 8. Where routes live: OIDC routes work on a laptop-only latch as well as on
    a Hub. Existing GCP OIDC configuration (`subject_token_env`) keeps
    working under the same limits as the `grant` form: an
@@ -349,9 +351,8 @@ lacks. Two gaps:
   not merged. Leaving a tool out of a profile's catalog is not the kernel's
   `Hide` decision, which denies dispatch; both are tested. For HTTP routes,
   query parameters are part of what rules check and what approval digests
-  bind. Today `hub/proxy.rs` authorizes the path alone (226-233) and appends
-  the query afterwards (490-493); E2 moves both to lane A's authorized-request
-  type.
+  bind. Approval digests bind the query and forwarded headers since #62;
+  argument rules on the query are still to come.
 
 Done when a `cve-patching` profile exposes only read tools plus `open_pr`,
 cannot reach `merge_pull_request`, and a call with a forbidden argument value

@@ -421,6 +421,12 @@ impl UpstreamHost {
 pub struct AllowedHeaders(Vec<(String, Vec<u8>)>);
 
 impl AllowedHeaders {
+    /// No headers.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self(Vec::new())
+    }
+
     /// Filters and validates caller headers. A stripped header is dropped, as
     /// is any header a `Connection` header nominates (RFC 9110 section 7.6.1);
     /// an invalid name or a value with a control byte other than tab rejects

@@ -26,7 +26,8 @@ pub(super) struct OidcRequest<'a> {
     /// The caller's path and query, as received.
     pub raw_path: &'a str,
     pub raw_query: Option<&'a str>,
-    pub headers: &'a http::HeaderMap,
+    /// The headers authorization bound, which are the ones signed.
+    pub headers: &'a latch_kernel::AllowedHeaders,
     /// The exact bytes that will be sent.
     pub body: &'a [u8],
 }
