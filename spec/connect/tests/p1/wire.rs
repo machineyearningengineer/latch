@@ -283,6 +283,11 @@ pub(crate) async fn upstream() -> (SocketAddr, Feeds, Arc<AtomicUsize>) {
                     // The driver fails the trace on an error; the upstream
                     // stops after anything but a write.
                     let stop = sent != Ok(Sent::Written);
+                    if stop {
+                        // Closed before the answer, so the driver finds it
+                        // closed on any later send.
+                        rx.close();
+                    }
                     let _ = ack.send(sent);
                     if stop {
                         return;

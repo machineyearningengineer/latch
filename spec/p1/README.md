@@ -137,7 +137,7 @@ CI (`.github/workflows/p1.yml`) runs all of them on every pull request.
   more to the client; they cannot show what latch does with a frame that
   reaches it while it still holds the connection, which is the in-flight
   race of #73 and #77. `replay-check.mjs` credits a late send only when the
-  upstream saw the connection closed, and counts any latch still accepted
+  upstream itself saw the connection closed at that send, and counts any latch still accepted
   (none so far). Run against a model
   with a wrong rule (a late chunk written, a cut read as a clean end, or a
   revoke that does not close), the replay fails. A failure prints the seed; `QUINT_SEED=<seed>` replays it. No
@@ -153,7 +153,10 @@ API-key route to an upstream the driver feeds one chunk at a time, and
 `s3`, an OIDC route whose STS answers only when the trace says so, in front
 of a mock S3. The stream client speaks HTTP/1.1 over a raw socket, so the
 driver sees what latch wrote to the connection apart from what the client
-has read of it.
+has read of it. After every step, and when a trace is torn down, the driver
+checks without waiting that nothing happened that no step asked for: no
+byte or partial frame on a live connection, no close before the end except
+by the revoke, and no held exchange that ended.
 
 | Action | Driver call |
 |---|---|
@@ -163,7 +166,7 @@ has read of it.
 | `revoke` | the driver takes in what latch has already written (a connection must not have closed before its end), then calls `HttpProxyState::revoke_lease`; every client connection, ended streams' included, must be seen closed within 10 s of the call, or the trace fails. The driver reads each to its end, so any byte after the revoke counts. |
 | `read(r)` | the client takes the next frame: a chunk, the end, or the connection closing without it (the cut) |
 | `ask` | a request on `s3`; waiting while the STS call is held, else its outcome |
-| `answer` | the request must still be waiting on the STS; the STS answers, and must have answered once; the request's outcome |
+| `answer` | the request must still be waiting on the STS; the STS's gate releases its answer (counted at release, before the mock writes it); the request's outcome |
 | relay actions, `tick` | nothing (lane D1) |
 
 | Field of `s.latch` | Observed as |

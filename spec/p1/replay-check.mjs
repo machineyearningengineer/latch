@@ -67,8 +67,6 @@ for (const trace of traces) {
   let answered = 0
   let gotAtRevoke = {}
   const lateEnd = new Set()
-  // Streams whose upstream saw latch's connection closed at a late send.
-  const upstreamClosed = new Set()
   // Streams that read a chunk after the revoke, credited once they read the cut.
   const readLate = new Set()
   let prev = null
@@ -89,13 +87,14 @@ for (const trace of traces) {
       if (!s.late || s.late.r !== r) fail(`${s.action}(${r}) has no p1-late line for its stream`)
       if (!['written', 'failed', 'closed', 'gone'].includes(s.late.sent)) fail(`unknown late outcome ${s.late.sent}`)
       // Credited only when the upstream saw latch's connection closed at
-      // the send, or gone after it had seen that on this stream. A failed
+      // the send. A failed
       // write shows nothing about latch. A frame in flight at the revoke is
       // #73 and #77, which this driver cannot schedule; a late send latch
       // still accepted is counted below, not required.
-      if (s.late.sent === 'closed') upstreamClosed.add(r)
       if (s.late.sent === 'written') lateWritten += 1
-      if (s.late.sent === 'closed' || (s.late.sent === 'gone' && upstreamClosed.has(r))) {
+      // Only a send the upstream itself made and saw refused counts: after
+      // `gone` the order never reached it.
+      if (s.late.sent === 'closed') {
         if (s.action === 'lateChunk') hit.add('a chunk sent after the revoke, latch\'s upstream connection already closed')
         else lateEnd.add(r)
       }

@@ -100,6 +100,16 @@ struct World {
     sts_answers: Arc<AtomicUsize>,
 }
 
+impl Drop for World {
+    /// The last step's check again, so whatever arrived after it, until the
+    /// trace is torn down, is caught too.
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.quiet();
+        }
+    }
+}
+
 /// Each trace gets its own runtime, so the mocks and the proxy of one trace
 /// stop with it.
 #[derive(Default)]
@@ -149,6 +159,18 @@ impl Driver for P1Driver {
     }
 
     fn step(&mut self, step: &Step) -> Result {
+        let result = self.dispatch(step);
+        // Before Quint Connect compares the state, nothing may have changed
+        // that no step asked for.
+        if let Some(w) = self.world.as_mut() {
+            w.quiet();
+        }
+        result
+    }
+}
+
+impl P1Driver {
+    fn dispatch(&mut self, step: &Step) -> Result {
         switch!(step {
             init => self.init(),
             open(r) => self.open(r),
@@ -252,8 +274,8 @@ impl P1Driver {
             stream.parse();
             stream.drain();
             assert!(
-                !stream.ended && stream.fwd == 0 && !stream.eof,
-                "latch wrote no frame on stream {r}, and kept it open, before the upstream sent anything"
+                stream.buf.is_empty() && !stream.ended && stream.fwd == 0 && !stream.eof,
+                "latch wrote nothing on stream {r}, and kept it open, before the upstream sent anything"
             );
         } else {
             stream.status = outcome(status, &body);
@@ -410,10 +432,13 @@ impl P1Driver {
                 .expect("the request ends after the answer")
                 .unwrap()
         });
+        // Counted when the gate releases the answer, before the mock writes
+        // its response: this shows the provider was released, not that
+        // latch received the answer.
         assert_eq!(
             w.sts_answers.load(Ordering::SeqCst),
             answers + 1,
-            "the provider answered the held exchange"
+            "the provider's gate released the held exchange"
         );
         w.exchange = outcome(status, &body);
     }
@@ -496,6 +521,33 @@ impl World {
             self.stopped.insert(r);
         }
         sent
+    }
+
+    /// Checks, without waiting, that nothing happened that no step asked
+    /// for: no byte on a live connection, no partial frame, no close before
+    /// the end except by the revoke, and no held exchange that ended.
+    fn quiet(&mut self) {
+        for (r, stream) in &mut self.streams {
+            if stream.sock.is_none() {
+                continue;
+            }
+            let wire = stream.wire;
+            stream.drain();
+            assert!(
+                stream.wire == wire && stream.buf.is_empty(),
+                "latch wrote nothing on stream {r} that no step asked for"
+            );
+            assert!(
+                !stream.eof || stream.ended || stream.wire_at_revoke.is_some(),
+                "latch closed stream {r} only after its end or at the revoke"
+            );
+        }
+        if let Some(task) = &self.pending {
+            assert!(
+                !task.is_finished(),
+                "the held exchange still waits on the provider"
+            );
+        }
     }
 
     /// Whether the lease is gone from the proxy and revoked in the store.
