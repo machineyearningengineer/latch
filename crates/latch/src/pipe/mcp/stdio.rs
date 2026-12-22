@@ -24,6 +24,7 @@ mod aside;
 mod cache;
 mod events;
 pub(crate) mod io;
+mod lease;
 #[cfg(test)]
 mod tests;
 use aside::{Aside, Owned, Proc};
@@ -42,6 +43,8 @@ struct StdioProcess {
     next_id: Arc<AtomicU64>,
     /// Requests answered beside its calls, all ended once the process is let go.
     aside: Owned,
+    /// Its lease channel, if its route has one: closed with it.
+    _lease: Option<lease::LeaseChannel>,
     protocol_version: String,
     /// Set once it has been sent a `tools/call`; until then it holds no caller's state.
     called: bool,
@@ -68,6 +71,10 @@ impl StdioProcess {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        let _lease = match cfg.lease_channel {
+            true => Some(lease::LeaseChannel::give(&mut std_cmd)?),
+            false => None,
+        };
 
         let mut tokio_cmd = tokio::process::Command::from(std_cmd);
         tokio_cmd.kill_on_drop(true);
@@ -103,6 +110,7 @@ impl StdioProcess {
         let mut proc = Self {
             last_used: std::time::Instant::now(),
             child,
+            _lease,
             aside: Owned(Aside::new(stdin.clone(), Arc::clone(&next_id))),
             stdin,
             stdout: BufReader::new(stdout),
@@ -410,6 +418,7 @@ pub(super) fn same_launch(a: &RouteConfig, b: &RouteConfig) -> bool {
         && a.args == b.args
         && a.lifecycle == b.lifecycle
         && a.silence_secs == b.silence_secs
+        && a.lease_channel == b.lease_channel
 }
 
 /// A pooled process: its route, and the agent session it serves (`None`: shared by callers
@@ -478,6 +487,10 @@ impl StdioMcpPool {
     /// The shared process when it has only been listed, never called, so a session's first call
     /// need not start another. A busy one is left alone.
     async fn take_unused(&self, route_key: &str, cfg: &RouteConfig) -> Option<StdioProcess> {
+        // Its lease channel stands for the session it was started for: listing's stands for none.
+        if cfg.lease_channel {
+            return None;
+        }
         let shared = {
             let map = self.processes.lock().await;
             let slot = map.get(&(route_key.to_owned(), None))?;

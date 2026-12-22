@@ -144,6 +144,7 @@ pub fn import_mcporter(
             oauth,
             actions: std::collections::BTreeMap::new(),
             silence_secs: None,
+            lease_channel: false,
         };
 
         cfg.routes.insert(name.clone(), route_cfg);
