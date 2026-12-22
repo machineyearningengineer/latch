@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::{HeaderMap, Request, Response, StatusCode};
+use http::{Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
@@ -517,7 +517,8 @@ allow_loopback = true
         "/v1/chat/completions",
         None,
         "POST",
-        &HeaderMap::new(),
+        &latch_kernel::AllowedHeaders::empty(),
+        None,
         Bytes::from(r#"{"model":"totally-unknown-model-xyz"}"#),
         &RouteScope::All,
         None,
@@ -536,7 +537,8 @@ allow_loopback = true
         "/v1/chat/completions",
         None,
         "POST",
-        &HeaderMap::new(),
+        &latch_kernel::AllowedHeaders::empty(),
+        None,
         Bytes::from(r#"{"model":"gpt-4o-mini","max_tokens":500}"#),
         &RouteScope::Only(BTreeSet::from([RouteKey::parse("openai").unwrap()])),
         Some(1),
@@ -559,7 +561,8 @@ allow_loopback = true
             "/v1/files/123",
             None,
             "DELETE",
-            &HeaderMap::new(),
+            &latch_kernel::AllowedHeaders::empty(),
+            None,
             Bytes::from(r#"{"model":"gpt-4o-mini"}"#),
             &RouteScope::All,
             None,
@@ -633,7 +636,8 @@ allow_loopback = true
         "/v1/write",
         None,
         "POST",
-        &HeaderMap::new(),
+        &latch_kernel::AllowedHeaders::empty(),
+        None,
         Bytes::from("{}"),
         &RouteScope::All,
         None,

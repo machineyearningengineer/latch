@@ -217,6 +217,9 @@ struct Cached {
 pub struct Exchanger {
     state_dir: PathBuf,
     cache: Mutex<HashMap<CacheKey, Cached>>,
+    /// Moves after each purge. A revoke purges after it marks the lease, so
+    /// an exchange in flight wakes here and asks `revoked` again.
+    purged: tokio::sync::watch::Sender<u64>,
 }
 
 impl fmt::Debug for Exchanger {
@@ -235,12 +238,16 @@ impl Exchanger {
         Self {
             state_dir,
             cache: Mutex::new(HashMap::new()),
+            purged: tokio::sync::watch::Sender::new(0),
         }
     }
 
     /// Credentials for `lease` at `target`, from the cache or a fresh
-    /// exchange. `revoked` is asked before a cached value is used and again
-    /// after the provider answers, so a revoke racing an exchange wins.
+    /// exchange. `revoked` is asked before a cached value is used, before
+    /// the provider is called, at each purge while it is called, and after
+    /// it answers, so a revoke racing an exchange wins. A revoke that
+    /// purges before the call starts stops it from starting; one during the
+    /// call abandons it.
     pub async fn credentials(
         &self,
         master: &MasterKey,
@@ -354,6 +361,9 @@ impl Exchanger {
                     .ok_or_else(|| OidcError::Exchange(format!("{name} is not set")))?,
             ),
         };
+        // Watch purges from before the last check, so a revoke landing
+        // between that check and the provider call is seen first (#78).
+        let mut purged = self.purged.subscribe();
         // Signing can wait on the issuer lock; a revoke in that time stops
         // the token before it reaches the provider.
         if revoked() {
@@ -362,9 +372,17 @@ impl Exchanger {
         if expired() {
             return Err(OidcError::Exchange("the lease has expired".to_owned()));
         }
-        let (credentials, lifetime_ms) = match target.provider {
-            Provider::Aws => aws_exchange(client, lease, target, &token).await?,
-            Provider::Gcp => gcp_exchange(client, target, &token).await?,
+        let call = async {
+            match target.provider {
+                Provider::Aws => aws_exchange(client, lease, target, &token).await,
+                Provider::Gcp => gcp_exchange(client, target, &token).await,
+            }
+        };
+        // Biased: a revoke already seen is never followed by the call.
+        let (credentials, lifetime_ms) = tokio::select! {
+            biased;
+            () = revoked_at_purge(&mut purged, revoked) => return Err(OidcError::Revoked),
+            reply = call => reply?,
         };
         // A grant retired while the provider answered gets nothing, and
         // nothing is cached for it.
@@ -411,12 +429,22 @@ impl Exchanger {
         Ok(credentials)
     }
 
-    /// Drops every cached credential of a lease in `revoked` or below one.
+    /// Drops every cached credential of a lease in `revoked` or below one,
+    /// and wakes any exchange in flight to check its lease again.
     pub fn purge(&self, revoked: &[[u8; 16]]) {
+        // First: waiting on the cache lock must not delay the wake-up.
+        self.notify_revoke();
         self.cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|_, c| !c.lineage.iter().any(|id| revoked.contains(id)));
+    }
+
+    /// Wakes every exchange in flight to ask `revoked` again. A caller that
+    /// marks a lease under a lock calls this under the same lock, so an
+    /// exchange that wakes sees the mark.
+    pub fn notify_revoke(&self) {
+        self.purged.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     /// Whether the issuer still holds `grant` for `binding`: `Err` once it
@@ -502,6 +530,21 @@ impl Exchanger {
             .map_err(stopped)??;
         }
         Ok(token)
+    }
+}
+
+/// Returns once a purge lands and `revoked` then holds; never otherwise.
+async fn revoked_at_purge(
+    purged: &mut tokio::sync::watch::Receiver<u64>,
+    revoked: &(dyn Fn() -> bool + Sync),
+) {
+    loop {
+        if purged.changed().await.is_err() {
+            return std::future::pending().await;
+        }
+        if revoked() {
+            return;
+        }
     }
 }
 
@@ -640,3 +683,7 @@ mod tests;
 #[cfg(test)]
 #[path = "exchange_timing_tests.rs"]
 mod timing_tests;
+
+#[cfg(test)]
+#[path = "exchange_revoke_tests.rs"]
+mod revoke_tests;

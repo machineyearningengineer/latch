@@ -2,6 +2,7 @@
 
 pub mod action_card;
 pub mod add;
+pub mod browser_policy;
 pub mod budget;
 pub mod cli;
 pub mod clock;

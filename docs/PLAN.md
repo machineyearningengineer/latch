@@ -67,9 +67,13 @@ browser, which reaches the many sites that have no API.
 - Each `latch mcp serve` session has its own key and a lease delegated to it
   (`pipe/mcp/session.rs`), held over one proven daemon connection
   (`daemon/session.rs`); its direct calls and `eval` run under that lease.
-  Durable tasks and `latch mcp call` still mint a lease per call. Its events
-  are `events/list` and `events/poll`; Job Harness needs a live event stream,
-  which L3 still has to add.
+  Durable tasks and `latch mcp call` still mint a lease per call. The
+  events of a kept-alive stdio server (SEP-3415) reach the agent as
+  `<route>__<event>` through `events/list`, `events/poll` and
+  `events/stream`, beside running calls. latch keeps no cursor: a stream that
+  ends is opened again from the agent's last one. To policy an event is a
+  read-only tool, so `blocked_tools = ["browser_control"]` hides
+  `browser.control`. Events of HTTP servers are not forwarded yet.
 - The README comparison with Cloudflare `federated_credentials` is in #36.
 - Each agent session has its own upstream connections: a keep-alive stdio
   process of its own, and an HTTP `Mcp-Session-Id` pinned under its lease,
@@ -83,7 +87,10 @@ browser, which reaches the many sites that have no API.
   (`_meta.progressToken`); only progress the upstream reports for that call
   resets the route's `silence_secs` (default 130 s). On a session connection the daemon
   sends a heartbeat every 2 s while requests run, and the session gives up
-  after 12 s without one. Progress is not yet forwarded to the agent.
+  after 12 s without one. An agent that asks for progress
+  (`_meta.progressToken`) hears the upstream's under its own token, and,
+  while its call waits for approval, that it waits and for which gate, every
+  10 s.
 - An agent's `notifications/cancelled` stops the call it names, with or
   without the daemon: a call waiting at its gate withdraws the gate and never
   runs; one already sent is cancelled upstream (`notifications/cancelled` by
@@ -151,11 +158,13 @@ machine.
    slash, which can change which S3 object a path names. Policy matches
    path segments without collapsing them, and a path the kernel cannot
    represent unchanged is denied, never rewritten. As built, authorization
-   reads the kernel's `RequestFrame` (route, method, canonical path and
-   body; no query). SigV4 builds its own `UpstreamRequest` from the raw
-   path, query and allowed headers, and signs it after any body rewrite
-   and before the HTTP request is built (`hub/proxy.rs:481-528`). A
-   request either would change is refused.
+   reads the kernel's `RequestFrame`: route, method, canonical path, the
+   exact query, the forwarded `AllowedHeaders` and the body, all bound by
+   the gate digest (`latch-request-frame-v2`, #62). Dispatch and SigV4
+   read the query and headers back from the `AuthorizedHop`, so what was
+   approved is what is sent and signed. SigV4 still builds its
+   `UpstreamRequest` from those, after any body rewrite. A request either
+   would change is refused.
 8. Where routes live: OIDC routes work on a laptop-only latch as well as on
    a Hub. Existing GCP OIDC configuration (`subject_token_env`) keeps
    working under the same limits as the `grant` form: an
@@ -258,8 +267,18 @@ Implements SEAM.md C3.
   As built, the decision itself: `latch_kernel::browser::decide` (pure,
   no I/O) passes all of S2's `policy-matrix.json` vectors. A class grant
   counts only at `default`; at `strict` only a granted site opens anything.
-  Grants, relaxations and signed approvals are latch's, and D1 wires them
-  to the provider channel.
+  Latch's side is `browser_policy.rs` over `store/browser.rs`: standing
+  grants (30 days, per agent, Identity, origin and class), a person's
+  expiring relaxations by Identity or route, each Identity's base level,
+  and gates. `decide` returns the signed seam `decision` and records any
+  gate first; `answer` signs a single-use `approval` (binding epoch,
+  ticket, expiry and adapter evidence) at most once per gate, never for a
+  human step, and records the grant in the same transaction when the
+  person keeps "remember", deriving it from the approved gate row. Gates
+  record their session lease, and revoking a lease closes its gates.
+  `latch-seam` stays a test-only dependency, so every decision and
+  approval the tests produce is opened and checked with it. D1 carries the
+  messages and closes a revoked lease's gates; N lists and revokes grants.
 
 ### L5. One approval inbox (lane N)
 
@@ -365,9 +384,8 @@ lacks. Two gaps:
   not merged. Leaving a tool out of a profile's catalog is not the kernel's
   `Hide` decision, which denies dispatch; both are tested. For HTTP routes,
   query parameters are part of what rules check and what approval digests
-  bind. Today `hub/proxy.rs` authorizes the path alone (226-233) and appends
-  the query afterwards (490-493); E2 moves both to lane A's authorized-request
-  type.
+  bind. Approval digests bind the query and forwarded headers since #62;
+  argument rules on the query are still to come.
 
 Done when a `cve-patching` profile exposes only read tools plus `open_pr`,
 cannot reach `merge_pull_request`, and a call with a forbidden argument value

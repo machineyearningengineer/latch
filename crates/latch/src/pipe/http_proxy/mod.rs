@@ -4,7 +4,7 @@ pub(crate) mod helpers;
 mod leases;
 mod oidc;
 
-pub use helpers::ProxyBody;
+pub use helpers::{ProxyBody, RevokeCheck};
 pub use leases::{HttpProxyState, MintLeaseRequest, MintedLease};
 
 use std::collections::BTreeSet;
@@ -23,8 +23,8 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
 use latch_kernel::{
-    AuthorizeError, AuthorizedHop, CanonicalPath, EvalContext, HttpMethod, RequestFrame,
-    RequestTarget, RouteKey, Verdict, authorize_hop,
+    AllowedHeaders, AuthorizeError, AuthorizedHop, CanonicalPath, EvalContext, HttpMethod,
+    RequestFrame, RequestTarget, RouteKey, Verdict, authorize_hop,
 };
 use serde_json::Value;
 use tokio::net::TcpListener;
@@ -37,8 +37,9 @@ use crate::config::UserConfig;
 use crate::custody::http::validate_outbound_url;
 use crate::custody::oauth::now_unix_ms;
 use crate::pipe::http_proxy::helpers::{
-    error_response, extract_sse_usage_incremental, is_allowed_loopback_host,
-    load_route_auth_header, parse_capability_route, record_http_audit, wait_revoked,
+    OBO_USER_HEADER, error_response, extract_sse_usage_incremental, header_pairs,
+    is_allowed_loopback_host, load_route_auth_header, parse_capability_route, record_http_audit,
+    send_last, unless_revoked, wait_revoked,
 };
 use crate::pipe::http_proxy::leases::ActiveLease;
 use crate::presets::{TokenUsage, extract_usage};
@@ -172,12 +173,22 @@ async fn handle_request(req: Request<Incoming>, state: Arc<HttpProxyState>) -> R
         return error_response(StatusCode::PAYLOAD_TOO_LARGE, "request body exceeds 16 MiB");
     }
 
-    let frame = RequestFrame::new(
+    // What is forwarded is what is authorized: the digest binds the query
+    // and these headers, and dispatch reads both back from the hop (#62).
+    let Ok(forwarded) = AllowedHeaders::from_caller(header_pairs(&caller_headers)) else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid or too many request headers",
+        );
+    };
+    let frame = RequestFrame::http(
         RequestTarget::Http {
             route: route_key.clone(),
             method,
             path: canonical_path.clone(),
         },
+        raw_query.as_deref(),
+        &forwarded,
         &body_bytes,
     );
     let ctx = current_eval_context(&active_lease.verified);
@@ -203,6 +214,7 @@ async fn handle_request(req: Request<Incoming>, state: Arc<HttpProxyState>) -> R
                 route: route_key.as_str(),
                 method: method.as_str(),
                 path: canonical_path.as_str(),
+                query: frame.query,
                 body: &body_bytes,
                 actor: "agent",
                 route_actions: route_actions.as_ref(),
@@ -299,9 +311,10 @@ async fn handle_request(req: Request<Incoming>, state: Arc<HttpProxyState>) -> R
             sess,
             route_key.as_str(),
             &upstream_path_raw,
-            raw_query.as_deref(),
+            hop.frame().query,
             method.as_str(),
-            &caller_headers,
+            hop.frame().headers,
+            caller_headers.get(OBO_USER_HEADER),
             body_bytes.clone(),
             active_lease.verified.routes(),
             eff_budget,
@@ -322,9 +335,10 @@ async fn handle_request(req: Request<Incoming>, state: Arc<HttpProxyState>) -> R
             &hub_alias,
             route_key.as_str(),
             &upstream_path_raw,
-            raw_query.as_deref(),
+            hop.frame().query,
             method.as_str(),
-            &caller_headers,
+            hop.frame().headers,
+            caller_headers.get(OBO_USER_HEADER),
             body_bytes.clone(),
             active_lease.verified.routes(),
             eff_budget,
@@ -338,10 +352,8 @@ async fn handle_request(req: Request<Incoming>, state: Arc<HttpProxyState>) -> R
         hop,
         &active_lease,
         &state,
-        caller_headers,
         body_bytes.clone(),
         &upstream_path_raw,
-        raw_query,
         start,
     )
     .await
@@ -352,12 +364,12 @@ async fn dispatch_authorized_http<'frame>(
     hop: AuthorizedHop<'frame>,
     active_lease: &ActiveLease,
     state: &Arc<HttpProxyState>,
-    caller_headers: http::HeaderMap,
     mut body_bytes: Bytes,
     upstream_path_raw: &str,
-    raw_query: Option<String>,
     start: Instant,
 ) -> Response<ProxyBody> {
+    // The query and headers the approval bound, never the caller's copies.
+    let (raw_query, forwarded) = (hop.frame().query, hop.frame().headers);
     let RequestTarget::Http {
         route,
         method,
@@ -459,8 +471,8 @@ async fn dispatch_authorized_http<'frame>(
     let oidc_req = oidc::OidcRequest {
         method: *method,
         raw_path: upstream_path_raw,
-        raw_query: raw_query.as_deref(),
-        headers: &caller_headers,
+        raw_query,
+        headers: forwarded,
         body: &body_bytes,
     };
     let (signed, oidc_header) = match oidc::oidc_auth(
@@ -483,7 +495,7 @@ async fn dispatch_authorized_http<'frame>(
     let mut full_url = format!("{base_trimmed}{}", path.as_str());
     if let Some(q) = raw_query {
         full_url.push('?');
-        full_url.push_str(&q);
+        full_url.push_str(q);
     }
     let parsed = signed
         .as_ref()
@@ -512,24 +524,8 @@ async fn dispatch_authorized_http<'frame>(
     for (k, v) in signed.iter().flat_map(|s| &s.headers) {
         builder = builder.header(k, v);
     }
-    for (k, v) in caller_headers.iter().filter(|_| !is_signed) {
-        let lower = k.as_str().to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "host"
-                | "authorization"
-                | "cookie"
-                | "origin"
-                | "referer"
-                | "proxy-authorization"
-                | "content-length"
-                | "connection"
-                | "transfer-encoding"
-                | "x-api-key"
-                | "x-goog-api-key"
-        ) {
-            continue;
-        }
+    // Already stripped of credentials and hop-by-hop headers by the kernel.
+    for (k, v) in forwarded.iter().filter(|_| !is_signed) {
         builder = builder.header(k, v);
     }
     if let Some((hdr_name, mut hdr_val)) = injected_header {
@@ -620,16 +616,13 @@ async fn dispatch_authorized_http<'frame>(
         let mut usage = TokenUsage::default();
         let mut sse_buf = String::new();
         let mut json_buf = Vec::new();
-        let mut aborted = false;
-        let mut complete = false;
+        let (mut aborted, mut complete, mut last) = (false, false, None);
 
         loop {
-            let next_chunk = tokio::select! {
-                c = upstream_resp.chunk() => c,
-                _ = wait_revoked(&mut revoke_rx) => {
-                    aborted = true;
-                    break;
-                }
+            let Some(next_chunk) = unless_revoked(&mut revoke_rx, upstream_resp.chunk()).await
+            else {
+                aborted = true;
+                break;
             };
 
             match next_chunk {
@@ -648,31 +641,31 @@ async fn dispatch_authorized_http<'frame>(
                         json_buf.extend_from_slice(&chunk);
                     }
 
-                    if tx.send(Ok(Frame::data(chunk))).await.is_err() {
-                        break;
+                    // A client not reading leaves this waiting; a revoke ends it.
+                    match unless_revoked(&mut revoke_rx, tx.send(Ok(Frame::data(chunk)))).await {
+                        None => {
+                            aborted = true;
+                            break;
+                        }
+                        Some(Err(_)) => break,
+                        Some(Ok(())) => {}
                     }
                 }
                 Ok(None) => {
-                    if let Some(h) = held.take() {
-                        let _ = tx.send(Ok(Frame::data(h.finish()))).await;
-                    }
-                    complete = true;
+                    (last, complete) = (held.take().map(|h| Ok(Frame::data(h.finish()))), true);
                     break;
                 }
                 Err(e) => {
-                    let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
+                    last = Some(Err(std::io::Error::other(e.to_string())));
                     break;
                 }
             }
         }
 
-        if aborted {
-            let _ = tx
-                .send(Err(std::io::Error::new(
-                    std::io::ErrorKind::ConnectionAborted,
-                    "lease revoked mid-stream",
-                )))
-                .await;
+        if !send_last(wait_revoked(&mut revoke_rx), &tx, last).await || aborted {
+            aborted = true;
+            // The body ends with the cut by itself (#77); this wakes it.
+            drop(tx);
         } else if !is_sse
             && !json_buf.is_empty()
             && let Ok(val) = serde_json::from_slice::<Value>(&json_buf)
@@ -711,8 +704,10 @@ async fn dispatch_authorized_http<'frame>(
         );
     });
 
+    let body_revoke = active_lease.revoke_rx.clone();
+    let revoked = Box::new(move || *body_revoke.borrow());
     resp_builder
-        .body(ProxyBody::stream(rx))
+        .body(ProxyBody::stream_until_revoked(rx, revoked))
         .unwrap_or_else(|_| {
             error_response(StatusCode::INTERNAL_SERVER_ERROR, "response build error")
         })

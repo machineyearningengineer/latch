@@ -308,11 +308,14 @@ impl EvalPool {
         // A worker still winding down after its request was cancelled may yet drop an HTTP call:
         // a drain before exit waits for it, and so for that call's cancel.
         let pending = super::http::Pending::start();
+        // The script's calls report to the request running it, on the VM's own thread.
+        let reporter = super::progress::current();
         let join = tokio::task::spawn_blocking(move || {
             let _pending = pending;
             let _active_guard = _active_guard;
             let local = tokio::task::LocalSet::new();
-            rt_handle.block_on(local.run_until(TIMER.scope(tx.clone(), async move {
+            let scoped = |work| super::progress::scope(reporter, work);
+            rt_handle.block_on(local.run_until(scoped(TIMER.scope(tx.clone(), async move {
                 let lua = build_sandboxed_vm(host, tx.subscribe(), Arc::clone(&vm_ledger))?;
                 let res = tokio::select! {
                     biased;
@@ -324,7 +327,7 @@ impl EvalPool {
                     return Err(EvalError::OutcomeUnknown(reason));
                 }
                 res
-            })))
+            }))))
         });
 
         tokio::select! {
