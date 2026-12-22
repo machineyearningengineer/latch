@@ -72,6 +72,11 @@ const MUTANTS = [
 
 // The depth of the bounded windows; spec/p6/README.md and p6.yml use the same.
 const WINDOW_STEPS = '3'
+// One seed for both runs of a mutant's scenarios, so the re-run that reads
+// diagnostics replays exactly the run --out judged. A seed drops randomized
+// tests to one sample unless --max-samples says otherwise, so it does.
+const TEST_SEED = '0x5eed'
+const TEST_ARGS = ['--seed', TEST_SEED, '--max-samples', '10000']
 // The diagnostics that mean a scenario's own assertion failed (see assertions()).
 const ASSERTIONS = new Set(['QNT508', 'QNT511', 'QNT513'])
 
@@ -108,7 +113,7 @@ if (survived.length) {
 // failure is an error in this script, not a catch.
 function check(file) {
   run(['typecheck', file])
-  const test = quint(['test', file], 'testing')
+  const test = quint(['test', file, ...TEST_ARGS], 'testing')
   if (test.failed.length) {
     assertions(file, test.failed)
     return `scenario ${test.failed.join(', ')}`
@@ -128,7 +133,9 @@ function check(file) {
 function assertions(file, failed) {
   let text = ''
   try {
-    execFileSync('quint', ['test', file, '--match', `^(${failed.join('|')})$`], { stdio: ['ignore', 'pipe', 'pipe'] })
+    execFileSync('quint', ['test', file, ...TEST_ARGS, '--match', `^(${failed.join('|')})$`], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
   } catch (e) {
     text = `${e.stdout}${e.stderr}`
   }
@@ -145,7 +152,12 @@ function assertions(file, failed) {
 // True if Apalache finds a SAFETY violation within WINDOW_STEPS of `init`.
 function verify(file, init) {
   const r = quint(['verify', file, '--init', init, '--invariant', 'SAFETY', '--max-steps', WINDOW_STEPS], 'verifying')
-  if (r.status === 'violation') return true
+  // Apalache reports a deadlock (no enabled step) as a violation too; only a
+  // counterexample to SAFETY is a catch.
+  if (r.status === 'violation') {
+    if (r.message === 'found a counterexample') return true
+    throw new Error(`quint verify: violation that is not a SAFETY counterexample: ${JSON.stringify(r.message)}`)
+  }
   if (r.status !== 'ok') throw new Error(`quint verify: unexpected status ${JSON.stringify(r.status)}`)
   return false
 }

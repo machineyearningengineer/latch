@@ -697,4 +697,15 @@ async fn a_grant_name_keeps_its_first_role_and_a_retired_one_signs_nothing() {
         .unwrap_err();
     assert!(err.to_string().contains("was retired"), "{err}");
     assert_eq!(sts.calls(), 1);
+
+    // Lease 1 still has credentials cached for the grant; they stop at
+    // their next use.
+    assert_eq!(ex.cached(), 1);
+    let l = lease(1, "*");
+    let err = ex
+        .credentials(&master, &client(), &l, &aws(&sts.url), &never(), T0_MS)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("was retired"), "{err}");
+    assert_eq!((ex.cached(), sts.calls()), (0, 1));
 }
