@@ -12,6 +12,7 @@ const CONTEXT = enc.encode('latch-inbox/v1/request\0')
 let device = null
 let busy = false
 let loaded = false
+let lastVapid = null
 
 function status(text, error = false) {
   el('status').textContent = text
@@ -289,6 +290,8 @@ async function refreshOnce() {
   el('pairing').hidden = true
   el('inbox').hidden = false
   el('enroll').hidden = data.passkey
+  lastVapid = data.vapid
+  syncPush(data)
   if (!loaded) {
     loaded = true
     status('')
@@ -302,6 +305,48 @@ async function refreshOnce() {
     wanted.scrollIntoView()
   }
 }
+
+// Web Push needs a service worker and, on iPhone, a Home Screen install.
+const pushable = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window
+
+async function subscription(vapid, create) {
+  const reg = await navigator.serviceWorker.register('sw.js', { scope: './' })
+  await navigator.serviceWorker.ready
+  let sub = await reg.pushManager.getSubscription()
+  if (!sub && create) {
+    sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: unb64url(vapid) })
+  }
+  return sub
+}
+
+async function sendSubscription(sub) {
+  const json = sub.toJSON()
+  await api({ type: 'subscribe', endpoint: json.endpoint, p256dh: json.keys.p256dh, auth: json.keys.auth })
+}
+
+let resent = false
+async function syncPush(data) {
+  const can = Boolean(data.vapid) && pushable()
+  el('notify').hidden = !can || (data.push && Notification.permission === 'granted')
+  // Browsers rotate subscriptions; send the current one once per page load.
+  if (!can || resent || Notification.permission !== 'granted') return
+  resent = true
+  try {
+    const sub = await subscription(data.vapid, false)
+    if (sub) await sendSubscription(sub)
+  } catch { /* the button stays available */ }
+}
+
+async function turnOnNotifications() {
+  if (!pushable()) throw new Error('This browser cannot show notifications. On an iPhone, open the inbox from the Home Screen.')
+  const vapid = lastVapid
+  if (await Notification.requestPermission() !== 'granted') {
+    throw new Error('Notifications are blocked. Allow them in the browser settings, then try again.')
+  }
+  await sendSubscription(await subscription(vapid, true))
+  status('Notifications are on.')
+}
+
 
 function showPairing() {
   el('inbox').hidden = true
@@ -332,6 +377,7 @@ el('enroll-button').onclick = () => act(el('enroll-button'), async () => {
   await api({ type: 'enroll_finish', ticket: start.ticket, response: credentialJson(credential) })
   status('Passkey created.')
 })
+el('notify-button').onclick = () => act(el('notify-button'), turnOnNotifications)
 document.addEventListener('visibilitychange', () => { if (!document.hidden && !busy) refresh() })
 setInterval(() => { if (!document.hidden && !busy) refresh() }, 15000)
 

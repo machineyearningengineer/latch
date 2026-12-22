@@ -57,6 +57,9 @@ pub struct HubSettings {
     pub hot_reload_ms: u64,
     #[serde(default)]
     pub global_budget_micros: Option<u64>,
+    /// Lets inbox push subscriptions name a loopback `http` endpoint. Tests only.
+    #[serde(default)]
+    pub inbox_push_allow_loopback: bool,
 }
 
 impl Default for HubSettings {
@@ -68,6 +71,7 @@ impl Default for HubSettings {
             tls_key: None,
             hot_reload_ms: default_reload_interval_ms(),
             global_budget_micros: None,
+            inbox_push_allow_loopback: false,
         }
     }
 }

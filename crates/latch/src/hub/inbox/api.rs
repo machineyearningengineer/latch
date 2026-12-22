@@ -17,6 +17,7 @@ use crate::hub::passkey::{configured_origin, relying_party};
 use crate::hub::state::HubState;
 use crate::presence::{self, Enrollment, Proof};
 use crate::store::Store;
+use crate::store::inbox::PushSubscription;
 use crate::store::m2::{GateRow, GateStatus};
 
 /// How long a started ceremony may take.
@@ -48,6 +49,12 @@ pub(super) enum Op {
     },
     Unpair {
         kid: String,
+    },
+    /// Stores this device's Web Push subscription (`PushSubscription.toJSON()`'s fields).
+    Subscribe {
+        endpoint: String,
+        p256dh: String,
+        auth: String,
     },
 }
 
@@ -98,6 +105,11 @@ pub(super) async fn handle(state: &HubState, call: Call) -> Reply {
         }
         Op::EnrollStart => enroll_start(state, &call.kid),
         Op::EnrollFinish { ticket, response } => enroll_finish(state, &call.kid, &ticket, response),
+        Op::Subscribe {
+            endpoint,
+            p256dh,
+            auth,
+        } => subscribe(state, call.kid, endpoint, &p256dh, &auth).await,
         Op::Unpair { kid } => unpair(state, &kid)
             .map(|()| json!({ "unpaired": kid }))
             .map_err(|m| fail(StatusCode::CONFLICT, &m)),
@@ -284,6 +296,39 @@ fn enroll_finish(state: &HubState, kid: &str, ticket: &str, response: Value) -> 
     )
     .map_err(|_| fail(StatusCode::CONFLICT, "a passkey is already enrolled"))?;
     Ok(json!({ "enrolled": true }))
+}
+
+async fn subscribe(
+    state: &HubState,
+    kid: String,
+    endpoint: String,
+    p256dh: &str,
+    auth: &str,
+) -> Reply {
+    let bad = || {
+        fail(
+            StatusCode::BAD_REQUEST,
+            "this push subscription cannot be used",
+        )
+    };
+    let sub = PushSubscription {
+        kid,
+        endpoint,
+        p256dh: URL_SAFE_NO_PAD
+            .decode(p256dh.trim_end_matches('='))
+            .map_err(|_| bad())?,
+        auth: URL_SAFE_NO_PAD
+            .decode(auth.trim_end_matches('='))
+            .map_err(|_| bad())?,
+    };
+    let loopback = state.current_config().hub.inbox_push_allow_loopback;
+    if !super::push::valid_subscription(&sub, loopback).await {
+        return Err(bad());
+    }
+    Store::open(&state.db_path)
+        .and_then(|s| s.put_push_subscription(&sub, now_unix_ms()))
+        .map_err(unavailable)?;
+    Ok(json!({ "subscribed": true }))
 }
 
 pub(super) fn unpair(state: &HubState, kid: &str) -> Result<(), String> {

@@ -6,7 +6,8 @@
 
 use super::queries::RegisteredQuery;
 
-/// Paired inbox devices, and an index to page through waiting gates. Idempotent.
+/// Paired inbox devices, their push subscriptions, items already announced, and an index to
+/// page through waiting gates. Idempotent.
 pub const INBOX_DDL: &str = r"
 CREATE TABLE IF NOT EXISTS inbox_devices (
   kid           TEXT PRIMARY KEY,
@@ -16,6 +17,18 @@ CREATE TABLE IF NOT EXISTS inbox_devices (
   revoked_at_ms INTEGER
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_inbox_devices_live ON inbox_devices(paired_at_ms, kid) WHERE revoked_at_ms IS NULL;
+CREATE TABLE IF NOT EXISTS inbox_push (
+  kid           TEXT PRIMARY KEY,
+  endpoint      TEXT NOT NULL,
+  p256dh        BLOB NOT NULL,
+  auth          BLOB NOT NULL,
+  updated_at_ms INTEGER NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS inbox_notified (
+  item  TEXT PRIMARY KEY,
+  at_ms INTEGER NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_inbox_notified_at ON inbox_notified(at_ms);
 CREATE INDEX IF NOT EXISTS idx_gates_inbox ON gates(expires_at_ms, id) WHERE status = 0;
 ";
 
@@ -27,6 +40,19 @@ pub const LIST_INBOX_DEVICES: &str = "SELECT kid, public_key, label, paired_at_m
      WHERE revoked_at_ms IS NULL AND (paired_at_ms, kid) > (?1, ?2) ORDER BY paired_at_ms, kid LIMIT ?3";
 pub const REVOKE_INBOX_DEVICE: &str =
     "UPDATE inbox_devices SET revoked_at_ms = ?2 WHERE kid = ?1 AND revoked_at_ms IS NULL";
+
+pub const UPSERT_INBOX_PUSH: &str = "INSERT INTO inbox_push (kid, endpoint, p256dh, auth, updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?5) \
+     ON CONFLICT(kid) DO UPDATE SET endpoint = excluded.endpoint, p256dh = excluded.p256dh, auth = excluded.auth, updated_at_ms = excluded.updated_at_ms";
+pub const LIST_INBOX_PUSH: &str =
+    "SELECT kid, endpoint, p256dh, auth FROM inbox_push WHERE kid > ?1 ORDER BY kid LIMIT ?2";
+pub const SELECT_INBOX_PUSH: &str =
+    "SELECT kid, endpoint, p256dh, auth FROM inbox_push WHERE kid = ?1";
+pub const DELETE_INBOX_PUSH: &str = "DELETE FROM inbox_push WHERE kid = ?1";
+pub const DELETE_INBOX_PUSH_ENDPOINT: &str =
+    "DELETE FROM inbox_push WHERE kid = ?1 AND endpoint = ?2";
+pub const INSERT_INBOX_NOTIFIED: &str =
+    "INSERT OR IGNORE INTO inbox_notified (item, at_ms) VALUES (?1, ?2)";
+pub const PRUNE_INBOX_NOTIFIED: &str = "DELETE FROM inbox_notified WHERE at_ms < ?1";
 
 /// Waiting gates a page at a time, soonest expiry first.
 pub const LIST_INBOX_GATES: &str = "SELECT id, lease_id, route, request_digest, display_summary, status, expires_at_ms, decided_by, decided_at_ms, consumed_at_ms \
@@ -46,4 +72,15 @@ pub const INBOX_QUERIES: &[RegisteredQuery] = &[
     q("LIST_INBOX_DEVICES", LIST_INBOX_DEVICES, true),
     q("REVOKE_INBOX_DEVICE", REVOKE_INBOX_DEVICE, true),
     q("LIST_INBOX_GATES", LIST_INBOX_GATES, true),
+    q("UPSERT_INBOX_PUSH", UPSERT_INBOX_PUSH, false),
+    q("LIST_INBOX_PUSH", LIST_INBOX_PUSH, true),
+    q("SELECT_INBOX_PUSH", SELECT_INBOX_PUSH, true),
+    q("DELETE_INBOX_PUSH", DELETE_INBOX_PUSH, true),
+    q(
+        "DELETE_INBOX_PUSH_ENDPOINT",
+        DELETE_INBOX_PUSH_ENDPOINT,
+        true,
+    ),
+    q("INSERT_INBOX_NOTIFIED", INSERT_INBOX_NOTIFIED, false),
+    q("PRUNE_INBOX_NOTIFIED", PRUNE_INBOX_NOTIFIED, true),
 ];

@@ -13,10 +13,11 @@ mod api;
 mod device;
 mod listing;
 mod pairing;
+mod push;
 pub(crate) mod spake;
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use http::{Method, Request, Response, StatusCode};
 use hyper::body::Incoming;
@@ -35,6 +36,37 @@ pub struct Runtime {
     pairings: Mutex<HashMap<String, pairing::Slot>>,
     ceremonies: Mutex<HashMap<String, api::Ceremony>>,
     nonces: Mutex<HashMap<String, i64>>,
+    sender: OnceLock<Option<Arc<(push::Vapid, reqwest::Client)>>>,
+}
+
+/// The Hub's push key and HTTP client, made once. `None` if either cannot be made.
+fn sender(state: &HubState) -> Option<Arc<(push::Vapid, reqwest::Client)>> {
+    state
+        .inbox
+        .sender
+        .get_or_init(|| {
+            let vapid = push::Vapid::load_or_create(&state.state_dir)
+                .map_err(|e| tracing::warn!(error = %e, "inbox push is off"))
+                .ok()?;
+            let client =
+                crate::custody::http::build_safe_client(std::time::Duration::from_secs(10)).ok()?;
+            Some(Arc::new((vapid, client)))
+        })
+        .clone()
+}
+
+/// Starts the loop that announces new waiting items to subscribed devices.
+pub(super) fn spawn(state: Arc<HubState>) {
+    tokio::spawn(async move {
+        let mut shutdown = state.shutdown_tx.subscribe();
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => if *shutdown.borrow() { break },
+                _ = tick.tick() => push::announce_new(&state).await,
+            }
+        }
+    });
 }
 
 /// Operator requests on `hub-ctl.sock`.
@@ -85,6 +117,19 @@ pub(super) async fn serve(req: Request<Incoming>, state: &HubState) -> Response<
             "text/javascript; charset=utf-8",
             include_str!("inbox.js"),
         ),
+        (Method::GET, "/v1/inbox/sw.js") => respond(
+            StatusCode::OK,
+            "text/javascript; charset=utf-8",
+            include_str!("sw.js"),
+        ),
+        (Method::GET, "/v1/inbox/manifest.webmanifest") => respond(
+            StatusCode::OK,
+            "application/manifest+json",
+            include_str!("manifest.webmanifest"),
+        ),
+        (Method::GET, "/v1/inbox/icon.svg") => {
+            respond(StatusCode::OK, "image/svg+xml", include_str!("icon.svg"))
+        }
         (Method::GET, "/v1/inbox/pair.mjs") => respond(
             StatusCode::OK,
             "text/javascript; charset=utf-8",

@@ -266,8 +266,8 @@ Implements SEAM.md C3.
 Implements SEAM.md C4. Built: a device pairs to the Hub's inbox page with
 SEAM's SPAKE2+ code, signs every request with its own key, lists waiting
 permission requests, and approves with one passkey ceremony bound to the
-gate's digest ([HUB.md](HUB.md#approval-inbox)). Still to come: web push;
-browser gates and standing grants on lane E2's browser records (E2 owns the
+gate's digest ([HUB.md](HUB.md#approval-inbox)), and gets one encrypted Web
+Push per new request that carries only its ID. Still to come: browser gates and standing grants on lane E2's browser records (E2 owns the
 grants, N lists and revokes them); human steps, missing-login and
 agent-passkey items. Touch ID enrollment still needs the
 Xcode Command Line Tools.

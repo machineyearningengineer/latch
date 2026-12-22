@@ -7,6 +7,9 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Latch">
 <meta name="apple-mobile-web-app-status-bar-style" content="black">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon.svg">
 <title>Latch inbox</title>
 <style>
 :root{color-scheme:dark;background:#131317;color:#fafafa;font:16px/1.55 system-ui,sans-serif;--muted:#b2b2bd;--amber:#fbbf24;--coral:#f87171}
@@ -52,6 +55,11 @@ input[type=text]{font:1.5rem ui-monospace,monospace;letter-spacing:.2em;width:9c
 <h2>Passkey</h2>
 <p>Approvals need a passkey. Create one you can reach from your other devices.</p>
 <div class="row"><button id="enroll-button" class="primary">Create passkey</button></div>
+</div>
+<div id="notify" hidden>
+<h2>Notifications</h2>
+<p>Get a notification when something is waiting. It says only that; the details stay here.</p>
+<div class="row"><button id="notify-button" class="primary">Turn on notifications</button></div>
 </div>
 <h2>Waiting for you</h2>
 <div id="items"></div>
