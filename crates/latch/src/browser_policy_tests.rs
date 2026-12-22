@@ -24,6 +24,7 @@ fn setup() -> (Store, SigningKey) {
 fn op(class: Class) -> Operation<'static> {
     Operation {
         operation_id: "op-1",
+        lease_id: "lease-1",
         identity: "mac-chrome",
         origin: ORIGIN,
         class,
@@ -53,6 +54,49 @@ fn seam_class(class: Class) -> ConsequenceClass {
 
 fn envelope(value: &Value) -> Envelope {
     serde_json::from_value(value.clone()).unwrap()
+}
+
+/// `browser_policy::decide`, with every signed decision opened by
+/// `latch-seam` (signature, schema) and checked against the operation.
+fn decide(
+    store: &Store,
+    key: &SigningKey,
+    agent: &str,
+    op: &Operation<'_>,
+    spend: Spend,
+    type_switch: bool,
+    now: i64,
+) -> Result<Decided, BrowserPolicyError> {
+    let decided = super::decide(store, key, agent, op, spend, type_switch, now)?;
+    let decision: Decision = open_as(
+        &envelope(&decided.envelope),
+        &[key.verifying_key()],
+        PayloadType::Decision,
+        Target::Decision,
+    )
+    .unwrap();
+    let clock = Clock {
+        now_ms: now as u64,
+        consumed: &[],
+    };
+    check_decision(&decision, &held(op, None, None), &clock).unwrap();
+    Ok(decided)
+}
+
+/// `browser_policy::answer`, with every signed approval opened by
+/// `latch-seam` (signature, schema).
+fn answer(
+    store: &Store,
+    key: &SigningKey,
+    request_id: &str,
+    approved: bool,
+    remember: bool,
+    now: i64,
+) -> Result<Value, BrowserPolicyError> {
+    let env = super::answer(store, key, request_id, approved, remember, now)?;
+    let approval = open_approval(key, &env);
+    assert_eq!(approval.request_id.as_str(), request_id);
+    Ok(env)
 }
 
 fn decide_now(store: &Store, key: &SigningKey, op: &Operation<'_>, now: i64) -> Decided {
@@ -88,7 +132,7 @@ fn open_approval(key: &SigningKey, env: &Value) -> Approval {
 
 #[test]
 fn a_new_site_asks_once_then_the_approval_leaves_a_standing_grant() {
-    let (mut store, key) = setup();
+    let (store, key) = setup();
     let navigate = op(Class::Navigate);
     let first = decide_now(&store, &key, &navigate, NOW);
     assert_eq!(first.verdict, BrowserVerdict::Gate(GateKind::Ask));
@@ -109,7 +153,7 @@ fn a_new_site_asks_once_then_the_approval_leaves_a_standing_grant() {
     check_decision(&decision, &held(&navigate, None, None), &clock).unwrap();
 
     let env = answer(
-        &mut store,
+        &store,
         &key,
         &gate.request_id,
         true,
@@ -135,15 +179,15 @@ fn a_new_site_asks_once_then_the_approval_leaves_a_standing_grant() {
 
 #[test]
 fn a_gate_is_answered_at_most_once() {
-    let (mut store, key) = setup();
+    let (store, key) = setup();
     let gate = decide_now(&store, &key, &op(Class::Submit), NOW)
         .gate
         .unwrap();
-    answer(&mut store, &key, &gate.request_id, false, false, NOW + 1).unwrap();
+    answer(&store, &key, &gate.request_id, false, false, NOW + 1).unwrap();
     for approved in [true, false] {
         assert!(matches!(
             answer(
-                &mut store,
+                &store,
                 &key,
                 &gate.request_id,
                 approved,
@@ -158,13 +202,13 @@ fn a_gate_is_answered_at_most_once() {
 
 #[test]
 fn an_expired_gate_signs_nothing() {
-    let (mut store, key) = setup();
+    let (store, key) = setup();
     let gate = decide_now(&store, &key, &op(Class::Submit), NOW)
         .gate
         .unwrap();
     assert!(matches!(
         answer(
-            &mut store,
+            &store,
             &key,
             &gate.request_id,
             true,
@@ -178,13 +222,13 @@ fn an_expired_gate_signs_nothing() {
 
 #[test]
 fn a_human_step_cannot_be_approved_for_the_agent() {
-    let (mut store, key) = setup();
+    let (store, key) = setup();
     let unknown = decide_now(&store, &key, &op(Class::Unknown), NOW);
     assert_eq!(unknown.verdict, BrowserVerdict::Gate(GateKind::HumanStep));
     let gate = unknown.gate.unwrap();
     assert!(matches!(
         answer(
-            &mut store,
+            &store,
             &key,
             &gate.request_id,
             true,
@@ -193,13 +237,13 @@ fn a_human_step_cannot_be_approved_for_the_agent() {
         ),
         Err(BrowserPolicyError::HumanStep)
     ));
-    let env = answer(&mut store, &key, &gate.request_id, false, false, NOW + 1).unwrap();
+    let env = answer(&store, &key, &gate.request_id, false, false, NOW + 1).unwrap();
     assert_eq!(open_approval(&key, &env).outcome, ApprovalOutcome::Denied);
 }
 
 #[test]
 fn strict_never_leaves_a_standing_grant() {
-    let (mut store, key) = setup();
+    let (store, key) = setup();
     store
         .set_browser_level("mac-chrome", "strict", NOW)
         .unwrap();
@@ -208,7 +252,7 @@ fn strict_never_leaves_a_standing_grant() {
         let gate = decide_now(&store, &key, &navigate, NOW + t).gate.unwrap();
         assert!(!gate.grants_standing);
         answer(
-            &mut store,
+            &store,
             &key,
             &gate.request_id,
             true,
@@ -222,7 +266,7 @@ fn strict_never_leaves_a_standing_grant() {
 
 #[test]
 fn an_approved_payment_binds_the_adapter_evidence_and_never_stands() {
-    let (mut store, key) = setup();
+    let (store, key) = setup();
     let pay = Operation {
         evidence: Some(evidence()),
         ..op(Class::Pay)
@@ -234,7 +278,7 @@ fn an_approved_payment_binds_the_adapter_evidence_and_never_stands() {
         let approval = open_approval(
             &key,
             &answer(
-                &mut store,
+                &store,
                 &key,
                 &gate.request_id,
                 true,
@@ -343,11 +387,11 @@ fn a_relaxation_that_lifts_caps_allows_past_the_cap() {
 
 #[test]
 fn a_revoked_grant_stops_covering_the_site() {
-    let (mut store, key) = setup();
+    let (store, key) = setup();
     let input = op(Class::Input);
     let gate = decide_now(&store, &key, &input, NOW).gate.unwrap();
     answer(
-        &mut store,
+        &store,
         &key,
         &gate.request_id,
         true,
@@ -369,11 +413,11 @@ fn a_revoked_grant_stops_covering_the_site() {
 
 #[test]
 fn a_grant_is_per_agent() {
-    let (mut store, key) = setup();
+    let (store, key) = setup();
     let navigate = op(Class::Navigate);
     let gate = decide_now(&store, &key, &navigate, NOW).gate.unwrap();
     answer(
-        &mut store,
+        &store,
         &key,
         &gate.request_id,
         true,
@@ -416,10 +460,10 @@ fn typing_a_password_with_the_switch_off_is_denied_even_when_trusted() {
 
 #[test]
 fn declining_remember_leaves_no_grant_and_a_stale_remember_is_refused() {
-    let (mut store, key) = setup();
+    let (store, key) = setup();
     let navigate = op(Class::Navigate);
     let gate = decide_now(&store, &key, &navigate, NOW).gate.unwrap();
-    answer(&mut store, &key, &gate.request_id, true, false, NOW).unwrap();
+    answer(&store, &key, &gate.request_id, true, false, NOW).unwrap();
     assert!(store.list_browser_grants(NOW + 1).unwrap().is_empty());
 
     store
@@ -427,7 +471,7 @@ fn declining_remember_leaves_no_grant_and_a_stale_remember_is_refused() {
         .unwrap();
     let gate = decide_now(&store, &key, &navigate, NOW + 1).gate.unwrap();
     assert!(matches!(
-        answer(&mut store, &key, &gate.request_id, true, true, NOW + 1),
+        answer(&store, &key, &gate.request_id, true, true, NOW + 1),
         Err(BrowserPolicyError::NothingToRemember)
     ));
     // Refused before anything was settled: the gate still waits.
@@ -441,11 +485,11 @@ fn declining_remember_leaves_no_grant_and_a_stale_remember_is_refused() {
 
 #[test]
 fn a_grant_names_the_gate_it_came_from() {
-    let (mut store, key) = setup();
+    let (store, key) = setup();
     let gate = decide_now(&store, &key, &op(Class::Submit), NOW)
         .gate
         .unwrap();
-    answer(&mut store, &key, &gate.request_id, true, true, NOW).unwrap();
+    answer(&store, &key, &gate.request_id, true, true, NOW).unwrap();
     let grants = store.list_browser_grants(NOW).unwrap();
     assert_eq!(
         grants[0].source_request_id.as_deref(),
@@ -457,4 +501,57 @@ fn a_grant_names_the_gate_it_came_from() {
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn revoking_a_lease_closes_only_its_gates() {
+    let (store, key) = setup();
+    let mine = decide_now(&store, &key, &op(Class::Navigate), NOW)
+        .gate
+        .unwrap();
+    let other_op = Operation {
+        lease_id: "lease-2",
+        operation_id: "op-2",
+        ..op(Class::Navigate)
+    };
+    let other = decide_now(&store, &key, &other_op, NOW).gate.unwrap();
+    assert_eq!(
+        store
+            .close_browser_gates_for_lease("lease-1", NOW + 1)
+            .unwrap(),
+        1
+    );
+    assert!(matches!(
+        answer(&store, &key, &mine.request_id, true, true, NOW + 2),
+        Err(BrowserPolicyError::AlreadySettled)
+    ));
+    assert!(store.list_browser_grants(NOW + 2).unwrap().is_empty());
+    answer(&store, &key, &other.request_id, true, true, NOW + 2).unwrap();
+    assert_eq!(store.list_browser_grants(NOW + 2).unwrap().len(), 1);
+}
+
+#[test]
+fn an_expired_grant_or_relaxation_cannot_be_revoked() {
+    let (store, key) = setup();
+    let gate = decide_now(&store, &key, &op(Class::Submit), NOW)
+        .gate
+        .unwrap();
+    answer(&store, &key, &gate.request_id, true, true, NOW).unwrap();
+    let grant = store.list_browser_grants(NOW).unwrap().remove(0);
+    assert!(
+        !store
+            .revoke_browser_grant(&grant.id, grant.expires_at_ms)
+            .unwrap()
+    );
+    store
+        .insert_browser_relaxation(
+            "r1",
+            RelaxationScope::Identity("mac-chrome"),
+            false,
+            NOW,
+            NOW + 10,
+        )
+        .unwrap();
+    assert!(!store.revoke_browser_relaxation("r1", NOW + 10).unwrap());
+    assert!(store.revoke_browser_relaxation("r1", NOW + 9).unwrap());
 }

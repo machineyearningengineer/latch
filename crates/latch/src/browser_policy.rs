@@ -19,7 +19,7 @@ use latch_kernel::browser::{self as kernel, BrowserVerdict, Class, Facts, GateKi
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
-use crate::store::{BrowserGate, BrowserGrant, RelaxationScope, Store, StoreError};
+use crate::store::{BrowserGate, RelaxationScope, Store, StoreError};
 
 /// How long a standing grant lasts unless a person says otherwise.
 pub const STANDING_GRANT_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
@@ -56,6 +56,10 @@ pub enum BrowserPolicyError {
 #[derive(Debug, Clone)]
 pub struct Operation<'a> {
     pub operation_id: &'a str,
+    /// The session lease the operation is attributed to: the `action`'s, or
+    /// for a `page` descriptor the current driver's. Revoking it closes the
+    /// operation's gate.
+    pub lease_id: &'a str,
     pub identity: &'a str,
     /// WHATWG-serialized, exactly as the descriptor carried it.
     pub origin: &'a str,
@@ -175,8 +179,12 @@ pub fn decide(
 ) -> Result<Decided, BrowserPolicyError> {
     let class = op.class;
     let class_name = class_name(class);
+    // One snapshot for every fact, so a person's change between two reads
+    // (revoke a grant, then lower the level) never mixes into a looser state.
+    let snapshot = store.read_snapshot()?;
     let granted = store.browser_grant_classes(agent, op.identity, op.origin, now_ms)?;
     let (level, relaxation) = level_for(store, op.identity, now_ms)?;
+    drop(snapshot);
     let facts = Facts {
         site_granted: !granted.is_empty(),
         standing_grant: granted.iter().any(|c| c == class_name),
@@ -209,6 +217,7 @@ pub fn decide(
                 request_id: new_id(),
                 decision_id: decision_id.clone(),
                 operation_id: op.operation_id.to_owned(),
+                lease_id: op.lease_id.to_owned(),
                 agent: agent.to_owned(),
                 identity: op.identity.to_owned(),
                 origin: op.origin.to_owned(),
@@ -265,7 +274,7 @@ pub fn decide(
 /// and signs nothing. A human step cannot be approved for the agent; it can
 /// only be dismissed.
 pub fn answer(
-    store: &mut Store,
+    store: &Store,
     key: &SigningKey,
     request_id: &str,
     approved: bool,
@@ -309,23 +318,14 @@ pub fn answer(
         map.insert("evidence".into(), evidence);
     }
     let envelope = signed(key, "approval", &payload)?;
-    let grant = (approved && remember && gate.grants_standing).then(|| BrowserGrant {
-        id: new_id(),
-        agent: gate.agent.clone(),
-        identity: gate.identity.clone(),
-        origin: gate.origin.clone(),
-        class: gate.class.clone(),
-        created_at_ms: now_ms,
-        expires_at_ms: now_ms.saturating_add(STANDING_GRANT_TTL_MS),
-        source_request_id: Some(gate.request_id.clone()),
+    let grant_id = new_id();
+    let grant = (approved && remember).then(|| {
+        (
+            grant_id.as_str(),
+            now_ms.saturating_add(STANDING_GRANT_TTL_MS),
+        )
     });
-    if !store.settle_browser_gate_with_grant(
-        request_id,
-        outcome,
-        Some(&approval_id),
-        grant.as_ref(),
-        now_ms,
-    )? {
+    if !store.settle_browser_gate(request_id, approved, &approval_id, grant, now_ms)? {
         return Err(BrowserPolicyError::AlreadySettled);
     }
     Ok(envelope)

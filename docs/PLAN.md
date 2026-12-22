@@ -265,9 +265,11 @@ Implements SEAM.md C3.
   gate first; `answer` signs a single-use `approval` (binding epoch,
   ticket, expiry and adapter evidence) at most once per gate, never for a
   human step, and records the grant in the same transaction when the
-  person keeps "remember". `latch-seam` stays a test-only dependency, so
-  the tests open every envelope with it. D1 carries the messages; N lists
-  and revokes grants.
+  person keeps "remember", deriving it from the approved gate row. Gates
+  record their session lease, and revoking a lease closes its gates.
+  `latch-seam` stays a test-only dependency, so every decision and
+  approval the tests produce is opened and checked with it. D1 carries the
+  messages and closes a revoked lease's gates; N lists and revokes grants.
 
 ### L5. One approval inbox (lane N)
 

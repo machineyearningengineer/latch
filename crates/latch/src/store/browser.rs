@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS browser_gates (
   request_id      TEXT PRIMARY KEY,
   decision_id     TEXT NOT NULL UNIQUE,
   operation_id    TEXT NOT NULL,
+  lease_id        TEXT NOT NULL,
   agent           TEXT NOT NULL,
   identity        TEXT NOT NULL,
   origin          TEXT NOT NULL,
@@ -54,19 +55,20 @@ CREATE TABLE IF NOT EXISTS browser_gates (
   grants_standing INTEGER NOT NULL CHECK (grants_standing IN (0, 1)),
   created_at_ms   INTEGER NOT NULL,
   expires_at_ms   INTEGER NOT NULL,
-  outcome         TEXT CHECK (outcome IN ('approved', 'denied')),
+  outcome         TEXT CHECK (outcome IN ('approved', 'denied', 'revoked')),
   approval_id     TEXT UNIQUE,
   decided_at_ms   INTEGER
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_browser_gates_expiry ON browser_gates(expires_at_ms);
+CREATE INDEX IF NOT EXISTS idx_browser_gates_lease ON browser_gates(lease_id);
 "#;
 
 /// The browser queries `gate-sql` audits.
 pub(crate) const BROWSER_QUERIES: &[RegisteredQuery] = &[
     RegisteredQuery {
-        name: "BROWSER_INSERT_GRANT",
-        sql: queries::BROWSER_INSERT_GRANT,
-        explainable: false,
+        name: "BROWSER_GRANT_FROM_GATE",
+        sql: queries::BROWSER_GRANT_FROM_GATE,
+        explainable: true,
     },
     RegisteredQuery {
         name: "BROWSER_SITE_GRANT_CLASSES",
@@ -134,6 +136,11 @@ pub(crate) const BROWSER_QUERIES: &[RegisteredQuery] = &[
         explainable: true,
     },
     RegisteredQuery {
+        name: "BROWSER_CLOSE_LEASE_GATES",
+        sql: queries::BROWSER_CLOSE_LEASE_GATES,
+        explainable: true,
+    },
+    RegisteredQuery {
         name: "BROWSER_SETTLE_GATE",
         sql: queries::BROWSER_SETTLE_GATE,
         explainable: true,
@@ -187,6 +194,8 @@ pub struct BrowserGate {
     pub request_id: String,
     pub decision_id: String,
     pub operation_id: String,
+    /// The session lease whose connection issued the operation.
+    pub lease_id: String,
     pub agent: String,
     pub identity: String,
     pub origin: String,
@@ -200,7 +209,7 @@ pub struct BrowserGate {
     pub grants_standing: bool,
     pub created_at_ms: i64,
     pub expires_at_ms: i64,
-    /// `approved` or `denied` once settled.
+    /// `approved`, `denied`, or `revoked` with its lease, once settled.
     pub outcome: Option<String>,
     pub approval_id: Option<String>,
 }
@@ -210,19 +219,20 @@ fn gate_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BrowserGate> {
         request_id: row.get(0)?,
         decision_id: row.get(1)?,
         operation_id: row.get(2)?,
-        agent: row.get(3)?,
-        identity: row.get(4)?,
-        origin: row.get(5)?,
-        class: row.get(6)?,
-        epoch: row.get(7)?,
-        ticket: row.get(8)?,
-        evidence: row.get(9)?,
-        kind: row.get(10)?,
-        grants_standing: row.get(11)?,
-        created_at_ms: row.get(12)?,
-        expires_at_ms: row.get(13)?,
-        outcome: row.get(14)?,
-        approval_id: row.get(15)?,
+        lease_id: row.get(3)?,
+        agent: row.get(4)?,
+        identity: row.get(5)?,
+        origin: row.get(6)?,
+        class: row.get(7)?,
+        epoch: row.get(8)?,
+        ticket: row.get(9)?,
+        evidence: row.get(10)?,
+        kind: row.get(11)?,
+        grants_standing: row.get(12)?,
+        created_at_ms: row.get(13)?,
+        expires_at_ms: row.get(14)?,
+        outcome: row.get(15)?,
+        approval_id: row.get(16)?,
     })
 }
 
@@ -230,24 +240,6 @@ impl Store {
     /// Creates the browser policy tables if they are missing.
     pub fn ensure_browser_tables(&self) -> Result<(), StoreError> {
         self.conn.execute_batch(BROWSER_DDL)?;
-        Ok(())
-    }
-
-    /// Records a standing grant. Only a person's approval may call this.
-    pub fn insert_browser_grant(&self, grant: &BrowserGrant) -> Result<(), StoreError> {
-        self.conn.execute(
-            queries::BROWSER_INSERT_GRANT,
-            params![
-                grant.id,
-                grant.agent,
-                grant.identity,
-                grant.origin,
-                grant.class,
-                grant.created_at_ms,
-                grant.expires_at_ms,
-                grant.source_request_id
-            ],
-        )?;
         Ok(())
     }
 
@@ -387,6 +379,7 @@ impl Store {
                 gate.request_id,
                 gate.decision_id,
                 gate.operation_id,
+                gate.lease_id,
                 gate.agent,
                 gate.identity,
                 gate.origin,
@@ -439,52 +432,56 @@ impl Store {
         rows.collect::<Result<_, _>>().map_err(StoreError::from)
     }
 
-    /// Settles a pending, unexpired gate exactly once. Returns false if it
-    /// was already settled, has expired or does not exist.
-    pub fn settle_browser_gate(
+    /// Settles a pending, unexpired gate exactly once, durably, and when
+    /// `grant` is given records the standing grant the approved gate offered,
+    /// in the same transaction. The grant's agent, Identity, origin and class
+    /// come from the gate row itself, and only an approved gate that offered
+    /// one yields it. Returns false, changing nothing, if the gate was
+    /// already settled, has expired, does not exist, or offered no grant
+    /// when one was asked for.
+    pub(crate) fn settle_browser_gate(
         &self,
         request_id: &str,
-        outcome: &str,
-        approval_id: Option<&str>,
+        approved: bool,
+        approval_id: &str,
+        grant: Option<(&str, i64)>,
         now_ms: i64,
     ) -> Result<bool, StoreError> {
-        Ok(self.conn.execute(
+        // Durable before the signed answer leaves: a power loss must not
+        // bring the gate back pending to be answered a second time.
+        self.conn.pragma_update(None, "synchronous", "FULL")?;
+        let tx = self.conn.unchecked_transaction()?;
+        let outcome = if approved { "approved" } else { "denied" };
+        if tx.execute(
             queries::BROWSER_SETTLE_GATE,
             params![request_id, outcome, approval_id, now_ms],
-        )? > 0)
-    }
-
-    /// Settles a gate and, when the person approved one that leaves a
-    /// standing grant, records the grant in the same transaction.
-    pub fn settle_browser_gate_with_grant(
-        &mut self,
-        request_id: &str,
-        outcome: &str,
-        approval_id: Option<&str>,
-        grant: Option<&BrowserGrant>,
-        now_ms: i64,
-    ) -> Result<bool, StoreError> {
-        let tx = self.conn.transaction()?;
-        let settled = tx.execute(
-            queries::BROWSER_SETTLE_GATE,
-            params![request_id, outcome, approval_id, now_ms],
-        )? > 0;
-        if settled && let Some(g) = grant {
-            tx.execute(
-                queries::BROWSER_INSERT_GRANT,
-                params![
-                    g.id,
-                    g.agent,
-                    g.identity,
-                    g.origin,
-                    g.class,
-                    g.created_at_ms,
-                    g.expires_at_ms,
-                    g.source_request_id
-                ],
-            )?;
+        )? == 0
+        {
+            return Ok(false);
+        }
+        if let Some((id, expires_at_ms)) = grant
+            && tx.execute(
+                queries::BROWSER_GRANT_FROM_GATE,
+                params![request_id, id, now_ms, expires_at_ms],
+            )? != 1
+        {
+            // The gate offered no grant: roll the settlement back too.
+            return Ok(false);
         }
         tx.commit()?;
-        Ok(settled)
+        Ok(true)
+    }
+
+    /// Ends every pending gate of a revoked session lease. A later answer to
+    /// any of them signs nothing and leaves no grant.
+    pub fn close_browser_gates_for_lease(
+        &self,
+        lease_id: &str,
+        now_ms: i64,
+    ) -> Result<usize, StoreError> {
+        Ok(self.conn.execute(
+            queries::BROWSER_CLOSE_LEASE_GATES,
+            params![lease_id, now_ms],
+        )?)
     }
 }
