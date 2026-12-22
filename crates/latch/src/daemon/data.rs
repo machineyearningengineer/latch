@@ -206,19 +206,15 @@ pub(super) async fn answer(
             route,
             event,
             params,
-        }) if let Some(session) = session => {
-            match router.poll_events(&route, &event, &params, session).await {
+        }) => match session {
+            Some(session) => match router.poll_events(&route, &event, &params, session).await {
                 Ok(result) => DataResponse::Events { result },
                 Err(error) => DataResponse::EventsRefused { error },
-            }
-        }
+            },
+            None => events_need_a_session(),
+        },
         // A session's connection answers its streams itself (`daemon::session`).
-        Ok(DataRequest::PollEvents { .. } | DataRequest::StreamEvents { .. }) => {
-            DataResponse::Error {
-                code: "bad_request".to_owned(),
-                message: "events are heard only on an agent session".to_owned(),
-            }
-        }
+        Ok(DataRequest::StreamEvents { .. }) => events_need_a_session(),
         Err(e) => DataResponse::Error {
             code: "bad_request".to_owned(),
             message: format!(
@@ -231,5 +227,12 @@ pub(super) async fn answer(
             code: "bad_request".to_owned(),
             message: "a session opens only as a connection's first request".to_owned(),
         },
+    }
+}
+
+fn events_need_a_session() -> DataResponse {
+    DataResponse::Error {
+        code: "bad_request".to_owned(),
+        message: "events are heard only on an agent session".to_owned(),
     }
 }
