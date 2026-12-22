@@ -37,6 +37,8 @@ struct Delegation {
     child_routes: RouteScope,
     root_ro: bool,
     widening: bool,
+    /// The caveat widens expiry, budget or read-only, apart from routes.
+    widens_beyond_routes: bool,
     attenuated: Result<LeaseChain, LeaseError>,
 }
 
@@ -64,14 +66,14 @@ fn delegate(root_routes: RouteScope, child_routes: RouteScope, narrows: bool) ->
             needs: BTreeSet::new(),
         },
     );
-    let widening = child_exp > root_exp
+    let widens_beyond_routes = child_exp > root_exp
         || match (root_budget, child_budget) {
             (Some(root), Some(child)) => child > root,
             (Some(_), None) => true,
             _ => false,
         }
-        || !narrows
         || (root_ro && !child_ro);
+    let widening = widens_beyond_routes || !narrows;
     let attenuated = LeaseChain::from_root(root).attenuate(
         &key(PARENT),
         CaveatSpec {
@@ -90,6 +92,7 @@ fn delegate(root_routes: RouteScope, child_routes: RouteScope, narrows: bool) ->
         child_routes,
         root_ro,
         widening,
+        widens_beyond_routes,
         attenuated,
     }
 }
@@ -116,8 +119,10 @@ fn widening_refused_and_authority_bounded(
 ) {
     let d = delegate(root_routes, child_routes, narrows);
     kani::cover!(d.widening, "a widening caveat");
-    // Where the routes allow a narrowing, one is reached.
-    kani::cover!(!d.widening || !narrows, "a narrowing caveat");
+    // A caveat that widens nothing but, perhaps, routes: a narrowing caveat
+    // where the routes narrow, and a widening by routes alone where they do
+    // not.
+    kani::cover!(!d.widens_beyond_routes, "routes decide");
     if d.widening {
         assert_eq!(d.attenuated.unwrap_err(), LeaseError::WideningAttempt);
         return;

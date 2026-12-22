@@ -23,8 +23,10 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: assurance-${{ github.ref }}
-  cancel-in-progress: true
+  # A scheduled run can take a day: it never cancels, and is never cancelled
+  # by, a push or a later scheduled run, which waits for it instead.
+  group: assurance-${{ github.event_name == 'schedule' && 'schedule' || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -189,7 +191,7 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           title="Scheduled assurance failed"
-          n=$(gh issue list --label nightly --state open --search "\"$title\" in:title" --json number -q '.[0].number')
+          n=$(gh issue list --label nightly --state open --search "\"$title\" in:title" --json number,title -q ".[] | select(.title == \"$title\") | .number" | head -1)
           if [ -n "$n" ]; then
             gh issue comment "$n" --body "Failed again: $RUN_URL"
           else

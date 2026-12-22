@@ -1,9 +1,12 @@
 # Kani proofs of the kernel laws
 
-`latch-kani` proves the eight laws that `crates/latch-kernel/tests/proptest_laws.rs`
-samples. Proptest checks 10,000 random cases per law; Kani checks every case
-within the bounds below. The harnesses call only the kernel's public API, so
-they prove the shipped code.
+`latch-kani` states as Kani harnesses the eight laws that
+`crates/latch-kernel/tests/proptest_laws.rs` samples. Proptest checks
+10,000 random cases per law; Kani checks every case within the bounds below.
+The harnesses call only the kernel's public API, so a harness that verifies
+proves the shipped code within its bounds. A law is proven only once every
+one of its harnesses has verified in CI; [Status](#status) records which
+have, with the run.
 
 ```sh
 cargo xtask kani setup                 # once: installs the pinned Kani
@@ -69,6 +72,17 @@ function, or a chain of real signatures; the proptests and the
 | 6 Attenuation | `law6_widening_*` (9 scope pairs), `law6_codec_round_trip`, `law6_stripped_caveat_refused`, `law6_tampered_signature_refused`, `law6_revoked_root_refused` | any `u64` expiries after the check time, any `Option<u64>` budgets, either read-only flag; widening over 9 root/caveat scope pairs (`All`, subsets of `{a, b}`, disjoint, to empty), the rest over `{a, b}` to `{a}`, which `law6_widening_ab_to_a` proves verifies untouched; fixed distinct keys; any non-zero change to any one signature byte. Whether each scope pair narrows is written by hand, not computed by the kernel | both |
 | 7 Hop witness | `law7_witness_soundness_without_obo`, `law7_witness_soundness_with_obo` | policy and OBO policy of one layer and one rule over the alphabets of law 1; any HTTP or MCP target over them; the context is empty, or need `z` with any subset of `{x, y}`, and covers require `Allow` and `Gate` under the empty context and every verdict; any 2-byte payload; any wrong proof | both |
 | 8 Money | `law8_money_decimal_parse_format_exact` | amounts below 1,000 units (`10^9` micros); currencies of 3–4 uppercase letters | none |
+
+## Status
+
+A law counts as proven when each of its harnesses has verified in an
+`assurance.yml` run, through the checks above. A harness that cannot finish
+on a hosted runner is listed here as not proven, with its issue.
+
+| Law | Status |
+| --- | --- |
+| 1–8 | Not yet proven: no law harness has finished in CI. The per-harness jobs take hours each on hosted runners; this table is filled in from the first complete run. |
+| kernel `policy.rs` | Verified in every run (about one minute). |
 
 ## Known failing
 

@@ -356,23 +356,28 @@ fn check_harness(lines: &[&str], covers: Covers) -> Result<(), String> {
             continue;
         };
         // `** N of M failed` or `** N of M cover properties satisfied`, either
-        // of which may end with a note such as ` (2 unreachable)`.
-        if let Some((counts, _)) = rest.split_once(" cover properties satisfied") {
+        // of which may end with a note such as ` (2 unreachable)` or
+        // ` (1 undetermined, 2 unreachable)`. Kani counts unreachable checks
+        // in M and still reports success, so a harness whose assertions are
+        // all unreachable would otherwise pass.
+        if let Some((counts, note)) = rest.split_once(" cover properties satisfied") {
             let (n, m) = counts_of(counts, line)?;
-            if n != m {
+            let (unreachable, undetermined) = note_of(note, line)?;
+            if n != m || unreachable > 0 || undetermined > 0 {
                 return Err(format!("an unsatisfied cover: `{line}`"));
             }
             if m == 0 {
                 return Err(format!("no cover properties: `{line}`"));
             }
             cover_lines += 1;
-        } else if let Some((counts, _)) = rest.split_once(" failed") {
+        } else if let Some((counts, note)) = rest.split_once(" failed") {
             let (n, m) = counts_of(counts, line)?;
-            if n != 0 {
-                return Err(format!("a failed check: `{line}`"));
+            let (unreachable, undetermined) = note_of(note, line)?;
+            if n != 0 || undetermined > 0 {
+                return Err(format!("a failed or undetermined check: `{line}`"));
             }
-            if m == 0 {
-                return Err(format!("no properties checked: `{line}`"));
+            if m <= unreachable {
+                return Err(format!("no reachable properties checked: `{line}`"));
             }
             checks += 1;
         }
@@ -388,6 +393,31 @@ fn check_harness(lines: &[&str], covers: Covers) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// The unreachable and undetermined counts in a summary's note, such as
+/// ` (1 undetermined, 2 unreachable)`. Anything else in the note is refused.
+fn note_of(note: &str, line: &str) -> Result<(u64, u64), String> {
+    let note = note.trim();
+    if note.is_empty() {
+        return Ok((0, 0));
+    }
+    let unreadable = || format!("unreadable summary: `{line}`");
+    let inner = note
+        .strip_prefix('(')
+        .and_then(|n| n.strip_suffix(')'))
+        .ok_or_else(unreadable)?;
+    let (mut unreachable, mut undetermined) = (0, 0);
+    for part in inner.split(", ") {
+        let (count, kind) = part.split_once(' ').ok_or_else(unreadable)?;
+        let count: u64 = count.parse().map_err(|_| unreadable())?;
+        match kind {
+            "unreachable" => unreachable += count,
+            "undetermined" => undetermined += count,
+            _ => return Err(unreadable()),
+        }
+    }
+    Ok((unreachable, undetermined))
 }
 
 fn counts_of(counts: &str, line: &str) -> Result<(u64, u64), String> {
@@ -628,6 +658,30 @@ mod tests {
         assert!(check_output(&no_covers, 2, Covers::Optional).is_ok());
         let zero_covers = RUN.replace("1 of 1 cover", "0 of 0 cover");
         assert!(check_output(&zero_covers, 2, Covers::Optional).is_err());
+    }
+
+    #[test]
+    fn output_refuses_unreachable_or_undetermined_checks() {
+        // A satisfied cover, then contradictory assumptions: the only
+        // assertion is unreachable and Kani still reports success.
+        let all_unreachable = RUN.replace(" ** 0 of 1 failed", " ** 0 of 1 failed (1 unreachable)");
+        let no_covers = all_unreachable.replace(" ** 1 of 1 cover properties satisfied\n", "");
+        for covers in [Covers::Required, Covers::Optional] {
+            assert!(check_output(&all_unreachable, 2, covers).is_err());
+            let undetermined =
+                RUN.replace(" ** 0 of 1 failed", " ** 0 of 1 failed (1 undetermined)");
+            assert!(check_output(&undetermined, 2, covers).is_err());
+            let both = RUN.replace(
+                "0 of 3 failed (1 unreachable)",
+                "0 of 3 failed (1 undetermined, 1 unreachable)",
+            );
+            assert!(check_output(&both, 2, covers).is_err());
+            let odd = RUN.replace("(1 unreachable)", "(1 skipped)");
+            assert!(check_output(&odd, 2, covers).is_err());
+        }
+        assert!(check_output(&no_covers, 2, Covers::Optional).is_err());
+        // Some unreachable checks are fine while others are reached.
+        assert!(check_output(RUN, 2, Covers::Required).is_ok());
     }
 
     #[test]
