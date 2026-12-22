@@ -24,6 +24,7 @@ use std::process::{Command, Stdio};
 
 use crate::run_cmd;
 
+mod loops;
 mod verdict;
 
 use verdict::{Covers, Owner, check_jobs, check_output, check_results};
@@ -45,7 +46,17 @@ const REQUIRED: &[&str] = &[
     "law1_intersection::law1_commutative_and_idempotent",
     "law1_intersection::law1_narrowing",
     "law2_fail_closed::law2_fail_closed_need",
-    "law3_path::law3_canonical_path_idempotent_and_safe",
+    "law3_path::law3_accepted_is_canonical_2_to_4",
+    "law3_path::law3_accepted_is_canonical_5",
+    "law3_path::law3_canonical_is_unchanged_1_to_4",
+    "law3_path::law3_canonical_is_unchanged_5",
+    "law3_path::law3_child_is_unchanged_4",
+    "law3_path::law3_child_is_unchanged_5",
+    "law3_path::law3_leading_slash_required",
+    "law3_path::law3_prefix_match",
+    "law3_path::law3_sibling_is_unchanged_4",
+    "law3_path::law3_sibling_is_unchanged_5",
+    "law3_path::law3_suffix_keeps_canonical",
     "law4_traversal::law4_backslash",
     "law4_traversal::law4_dot",
     "law4_traversal::law4_dotdot",
@@ -62,8 +73,10 @@ const REQUIRED: &[&str] = &[
     "law4_traversal::law4_inner_dotdot",
     "law4_traversal::law4_query",
     "law4_traversal::law4_space",
-    "law5_tool_wire::law5_tool_id_wire_bijective",
-    "law5_tool_wire::law5_tool_id_wire_parse_inverse",
+    "law5_tool_wire::law5_joined_parses_back",
+    "law5_tool_wire::law5_parse_is_grammar",
+    "law5_tool_wire::law5_parsed_is_joined",
+    "law5_tool_wire::law5_wire_name_is_joined",
     "law6_attenuation::law6_codec_round_trip",
     "law6_attenuation::law6_revoked_root_refused",
     "law6_attenuation::law6_stripped_caveat_refused",
@@ -237,10 +250,7 @@ fn prove(root: &Path, harnesses: &[&str]) -> Result<(), String> {
             .copied()
             .filter(|h| h.starts_with(law))
             .collect();
-        if group.is_empty() {
-            continue;
-        }
-        if let Err(e) = prove_group(root, &group, *bound) {
+        if let Err(e) = prove_law(root, &group, *bound) {
             failed.push(format!("{} ({e})", law.trim_end_matches('_')));
         }
     }
@@ -251,8 +261,35 @@ fn prove(root: &Path, harnesses: &[&str]) -> Result<(), String> {
     }
 }
 
-fn prove_group(root: &Path, harnesses: &[&str], memcmp_bound: u32) -> Result<(), String> {
-    let unwindset = format!("memcmp.0:{memcmp_bound}");
+/// Proves one law's harnesses: each that has loop bounds of its own
+/// ([`loops`]) by itself, since CBMC refuses a bound for a loop the harness
+/// does not have, and the rest together. Tries them all before failing.
+fn prove_law(root: &Path, harnesses: &[&str], memcmp_bound: u32) -> Result<(), String> {
+    let mut rest = Vec::new();
+    let mut failed = Vec::new();
+    for harness in harnesses {
+        match loops::unwindset(root, harness)? {
+            Some(unwindset) => {
+                if let Err(e) = prove_group(root, &[harness], &unwindset) {
+                    failed.push(format!("{harness}: {e}"));
+                }
+            }
+            None => rest.push(*harness),
+        }
+    }
+    if !rest.is_empty()
+        && let Err(e) = prove_group(root, &rest, &format!("memcmp.0:{memcmp_bound}"))
+    {
+        failed.push(e);
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(failed.join("; "))
+    }
+}
+
+fn prove_group(root: &Path, harnesses: &[&str], unwindset: &str) -> Result<(), String> {
     let mut args = vec![
         "kani",
         "-p",
@@ -275,7 +312,7 @@ fn prove_group(root: &Path, harnesses: &[&str], memcmp_bound: u32) -> Result<(),
     let results = results_path(root);
     args.extend(["--export-json", &results]);
     // Kani requires `--cbmc-args` to come last.
-    args.extend(["--cbmc-args", "--unwindset", &unwindset]);
+    args.extend(["--cbmc-args", "--unwindset", unwindset]);
     run_kani(root, &args, harnesses, Covers::Required)
 }
 
@@ -530,7 +567,7 @@ mod tests {
         all.pop();
         let forward = all
             .iter()
-            .position(|h| h == "law5_tool_wire::law5_tool_id_wire_bijective")
+            .position(|h| h == "law5_tool_wire::law5_parsed_is_joined")
             .unwrap();
         all.remove(forward);
         assert!(check_inventory(&all).is_err());

@@ -6,12 +6,22 @@
 //! prove the shipped code, not a copy. Two cryptographic primitives are
 //! replaced by ideal models (see [`ideal`]); everything else runs unchanged.
 #![cfg(kani)]
+// For the stubs in `alloc`. Kani compiles on its own pinned nightly.
+#![feature(allocator_api)]
+// Each stub on a harness expands recursively.
+#![recursion_limit = "512"]
 
+#[allow(dead_code)]
+mod alloc;
 mod grant;
 // The stubs are reached only through `#[kani::stub]`, which rustc does not count as a use.
 #[allow(dead_code)]
 mod ideal;
+mod path_rule;
 mod sym;
+// Reached only through `#[kani::stub]`.
+#[allow(dead_code)]
+mod stubs;
 
 mod law1_intersection;
 mod law2_fail_closed;

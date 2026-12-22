@@ -130,6 +130,21 @@ jobs:
       - name: Prove ${{ matrix.harness }}
         run: cargo xtask kani --harness "${{ matrix.harness }}"
 
+  # Every input at the laws' stated bounds, run natively: tests, not proofs.
+  exhaustive:
+    name: exhaustive tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test the search stubs and every input within the bounds
+        run: cargo test --locked --release -p latch-kani -- --include-ignored
+
   kernel:
     name: kani (kernel)
     runs-on: ubuntu-latest
@@ -171,7 +186,7 @@ jobs:
 
   kani-all:
     name: kani
-    needs: [harnesses, kani, kernel]
+    needs: [harnesses, kani, kernel, exhaustive]
     if: always()
     runs-on: ubuntu-latest
     permissions:
@@ -197,11 +212,12 @@ jobs:
           test "${{ needs.harnesses.result }}" = success
           test "${{ needs.kani.result }}" = success
           test "${{ needs.kernel.result }}" = success
+          test "${{ needs.exhaustive.result }}" = success
           gh api "$JOBS" --paginate --slurp > "$RUNNER_TEMP/jobs.json"
           cargo xtask kani jobs "$RUNNER_TEMP/jobs.json" "$HARNESSES"
 
   report:
-    needs: [harnesses, kani, kernel, kani-all]
+    needs: [harnesses, kani, kernel, exhaustive, kani-all]
     if: failure() && github.event_name == 'schedule'
     runs-on: ubuntu-latest
     permissions:

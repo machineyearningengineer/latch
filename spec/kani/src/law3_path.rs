@@ -3,65 +3,193 @@
 //! prefix-matches `/seg/c`.
 //!
 //! Stronger than the proptest, which starts from valid paths only: here the
-//! input is any ASCII string of 1 to 5 bytes. Every input in the proptest's
-//! valid grammar must parse to itself, and every accepted path is also shown
-//! to hold no empty, `.` or `..` segment, no `\`, `?`, `#`, control byte or
-//! space.
+//! input is any ASCII string of 1 to 5 bytes. The law is split at a rule for
+//! canonical paths written without the kernel (`path_rule::canonical`):
+//!
+//! 1. `law3_accepted_is_canonical_*`: whatever `parse` accepts gives a
+//!    canonical path, so it holds no unsafe segment or byte;
+//! 2. `law3_canonical_is_unchanged_*`: a canonical path parses to itself, and
+//!    every path of the proptest's grammar is canonical;
+//! 3. `law3_leading_slash_required`: an input without a leading `/`, which
+//!    the harnesses above leave out, is never accepted;
+//! 4. `law3_suffix_keeps_canonical`: a canonical path other than `/` stays
+//!    canonical with `/c` or `_x` appended;
+//! 5. `law3_child_is_unchanged_*`, `law3_sibling_is_unchanged_*`: those
+//!    longer paths parse to themselves (up to 5 bytes, 2 covers them);
+//! 6. `law3_prefix_match`: the first matches the path as a prefix, the second
+//!    does not.
+//!
+//! 1 and 2 give idempotence: a parsed path is canonical, so it parses to
+//! itself. 1, 4, 5 and 6 give the prefix rule for every parsed path. Each
+//! proof parses at most one input per length, which is what lets it fit a
+//! runner. Lengths and the leading `/` are constants in every harness.
 
 use latch_kernel::CanonicalPath;
 
-use crate::sym::ascii;
+use crate::path_rule::{canonical, copy, in_valid_grammar, join, same};
+use crate::sym::{path_proof, slash_then_any, text};
 
-#[kani::proof]
-#[kani::unwind(9)]
-fn law3_canonical_path_idempotent_and_safe() {
-    let raw = ascii::<5>(1);
-    let result = CanonicalPath::parse(&raw);
-    // Every path the proptest generates (`/`, or `/` and segments of
-    // `[A-Za-z0-9_-]` joined by `/`) is accepted unchanged.
-    if in_valid_grammar(&raw) {
-        kani::cover!(raw != "/", "a valid path other than `/`");
-        assert_eq!(result.as_ref().map(CanonicalPath::as_str), Ok(raw.as_str()));
-    }
-    let Ok(parsed) = result else {
-        return;
-    };
-    let text = parsed.as_str();
-    kani::cover!(text != raw, "a path accepted in another form");
-    assert_eq!(CanonicalPath::parse(text).as_ref(), Ok(&parsed));
-
-    assert!(text.starts_with('/'));
-    for b in text.bytes() {
-        assert!(b > 0x20 && b < 0x7f && b != b'\\' && b != b'?' && b != b'#');
-    }
-    if text != "/" {
-        for seg in text[1..].split('/') {
-            assert!(!seg.is_empty() && seg != "." && seg != "..");
-        }
-
-        let mut suffixed = text.to_owned();
-        suffixed.push_str("_x");
-        let suffixed = CanonicalPath::parse(&suffixed).unwrap();
-        assert!(!suffixed.matches_prefix(&parsed));
-
-        let mut child = text.to_owned();
-        child.push_str("/c");
-        let child = CanonicalPath::parse(&child).unwrap();
-        assert!(child.matches_prefix(&parsed));
-        kani::cover!(true, "a non-root path is checked");
-    }
+/// What `parse` did with an input, for the covers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Refused,
+    Unchanged,
+    HexUpperCased,
+    SlashDropped,
 }
 
-/// The proptest's `arb_valid_path` grammar, written without the kernel.
-fn in_valid_grammar(raw: &str) -> bool {
-    let Some(rest) = raw.strip_prefix('/') else {
-        return false;
+/// `N` bytes in; `SHORT` is `N - 1`, the length less a dropped slash.
+fn accepted_is_canonical<const N: usize, const SHORT: usize>() -> Outcome {
+    let raw = slash_then_any::<N>();
+    let Ok(parsed) = CanonicalPath::parse(text(&raw)) else {
+        return Outcome::Refused;
     };
-    rest.is_empty()
-        || rest.split('/').all(|seg| {
-            !seg.is_empty()
-                && seg
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        })
+    let parsed = parsed.as_str().as_bytes();
+    let (good, outcome) = if parsed.len() == N {
+        let outcome = if same(parsed, &raw) {
+            Outcome::Unchanged
+        } else {
+            Outcome::HexUpperCased
+        };
+        (canonical(&copy::<N>(parsed)), outcome)
+    } else if parsed.len() == SHORT {
+        (canonical(&copy::<SHORT>(parsed)), Outcome::SlashDropped)
+    } else {
+        (false, Outcome::Refused)
+    };
+    assert!(good);
+    outcome
+}
+
+path_proof! { 8, fn law3_accepted_is_canonical_2_to_4() {
+    let two = accepted_is_canonical::<2, 1>();
+    kani::cover!(two == Outcome::Unchanged, "a 2-byte path");
+    let three = accepted_is_canonical::<3, 2>();
+    kani::cover!(three == Outcome::SlashDropped, "a trailing slash dropped");
+    let four = accepted_is_canonical::<4, 3>();
+    kani::cover!(four == Outcome::HexUpperCased, "hex made upper-case");
+} }
+
+path_proof! { 8, fn law3_accepted_is_canonical_5() {
+    let five = accepted_is_canonical::<5, 4>();
+    kani::cover!(five == Outcome::Unchanged, "a path accepted as it is");
+    kani::cover!(five == Outcome::HexUpperCased, "hex made upper-case");
+    kani::cover!(five == Outcome::SlashDropped, "a trailing slash dropped");
+} }
+
+/// A canonical path parses to itself. Returns whether the path is one the
+/// proptest generates.
+fn canonical_is_unchanged<const N: usize>() -> bool {
+    let path = slash_then_any::<N>();
+    let valid = in_valid_grammar(&path);
+    assert!(!valid || canonical(&path));
+    kani::assume(canonical(&path));
+    let parsed = CanonicalPath::parse(text(&path));
+    assert!(parsed.is_ok_and(|p| same(p.as_str().as_bytes(), &path)));
+    valid
+}
+
+path_proof! { 8, fn law3_canonical_is_unchanged_1_to_4() {
+    let root = canonical_is_unchanged::<1>();
+    kani::cover!(root, "the path `/`");
+    let two = canonical_is_unchanged::<2>();
+    let three = canonical_is_unchanged::<3>();
+    let four = canonical_is_unchanged::<4>();
+    kani::cover!(two && three && four, "valid paths other than `/`");
+} }
+
+path_proof! { 8, fn law3_canonical_is_unchanged_5() {
+    let five = canonical_is_unchanged::<5>();
+    kani::cover!(five, "a valid path other than `/`");
+    kani::cover!(!five, "a canonical path the proptest never generates");
+} }
+
+/// Any ASCII string of `N` bytes that does not start with `/` is refused.
+fn no_leading_slash<const N: usize>() {
+    let mut raw = slash_then_any::<N>();
+    raw[0] = kani::any();
+    kani::assume(raw[0].is_ascii() && raw[0] != b'/');
+    assert!(CanonicalPath::parse(text(&raw)).is_err());
+}
+
+path_proof! { 8, fn law3_leading_slash_required() {
+    no_leading_slash::<1>();
+    no_leading_slash::<2>();
+    no_leading_slash::<3>();
+    no_leading_slash::<4>();
+    no_leading_slash::<5>();
+    kani::cover!(true, "inputs without a leading slash");
+} }
+
+const CHILD: &[u8; 2] = b"/c";
+const SIBLING: &[u8; 2] = b"_x";
+
+/// `M` is `N + 2`, the length with a suffix.
+fn suffix_keeps_canonical<const N: usize, const M: usize>() {
+    let path = slash_then_any::<N>();
+    kani::assume(canonical(&path));
+    assert!(canonical(&join::<M>(&path, CHILD)));
+    assert!(canonical(&join::<M>(&path, SIBLING)));
+}
+
+#[kani::proof]
+#[kani::unwind(8)]
+fn law3_suffix_keeps_canonical() {
+    suffix_keeps_canonical::<2, 4>();
+    suffix_keeps_canonical::<3, 5>();
+    suffix_keeps_canonical::<4, 6>();
+    suffix_keeps_canonical::<5, 7>();
+    kani::cover!(true, "canonical paths of 2 to 5 bytes");
+}
+
+/// `N` bytes then `suffix`: if that is canonical, it parses to itself.
+fn longer_is_unchanged<const N: usize, const M: usize>(suffix: &[u8; 2]) {
+    let path = join::<M>(&slash_then_any::<N>(), suffix);
+    kani::assume(canonical(&path));
+    let parsed = CanonicalPath::parse(text(&path));
+    assert!(parsed.is_ok_and(|p| same(p.as_str().as_bytes(), &path)));
+}
+
+macro_rules! longer {
+    ($name:ident, $n:literal, $m:literal, $suffix:expr) => {
+        path_proof! { 9, fn $name() {
+            longer_is_unchanged::<$n, $m>($suffix);
+            kani::cover!(true, "a canonical path, extended");
+        } }
+    };
+}
+
+// Paths of 2 and 3 bytes extend to 4 and 5, which 2 above already proves.
+longer!(law3_child_is_unchanged_4, 4, 6, CHILD);
+longer!(law3_child_is_unchanged_5, 5, 7, CHILD);
+longer!(law3_sibling_is_unchanged_4, 4, 6, SIBLING);
+longer!(law3_sibling_is_unchanged_5, 5, 7, SIBLING);
+
+/// The `CanonicalPath` that holds `bytes`, built without `parse`. Harnesses
+/// 2 and 5 prove `parse` returns exactly this value for a canonical path.
+fn holding(bytes: &[u8]) -> CanonicalPath {
+    // SAFETY: `CanonicalPath` is a struct of one `String`, which `transmute`
+    // checks for size; the assertion below checks it reads back.
+    let path: CanonicalPath = unsafe { std::mem::transmute(text(bytes).to_owned()) };
+    assert!(path.as_str().len() == bytes.len());
+    path
+}
+
+fn prefix_match<const N: usize, const M: usize>() {
+    let bytes = slash_then_any::<N>();
+    kani::assume(canonical(&bytes));
+    let path = holding(&bytes);
+    assert!(same(path.as_str().as_bytes(), &bytes));
+    assert!(holding(&join::<M>(&bytes, CHILD)).matches_prefix(&path));
+    assert!(!holding(&join::<M>(&bytes, SIBLING)).matches_prefix(&path));
+}
+
+#[kani::proof]
+#[kani::unwind(8)]
+fn law3_prefix_match() {
+    prefix_match::<2, 4>();
+    prefix_match::<3, 5>();
+    prefix_match::<4, 6>();
+    prefix_match::<5, 7>();
+    kani::cover!(true, "a non-root path is checked");
 }

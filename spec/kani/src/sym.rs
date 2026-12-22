@@ -207,3 +207,52 @@ pub fn ctx() -> EvalContext {
         ]),
     }
 }
+
+/// `/`, then `N - 1` ASCII bytes. The slash and the length are constants, so
+/// CBMC does not model every position of every search.
+pub fn slash_then_any<const N: usize>() -> [u8; N] {
+    let mut buf = [b'/'; N];
+    let mut i = 1;
+    while i < N {
+        buf[i] = kani::any();
+        kani::assume(buf[i].is_ascii());
+        i += 1;
+    }
+    buf
+}
+
+/// Any `N` ASCII bytes.
+pub fn any_ascii<const N: usize>() -> [u8; N] {
+    let bytes: [u8; N] = kani::any();
+    let mut i = 0;
+    while i < N {
+        kani::assume(bytes[i].is_ascii());
+        i += 1;
+    }
+    bytes
+}
+
+/// `bytes` as a string; every caller passes ASCII.
+pub fn text(bytes: &[u8]) -> &str {
+    // SAFETY: ASCII bytes are UTF-8.
+    unsafe { std::str::from_utf8_unchecked(bytes) }
+}
+
+/// Wraps a harness that parses paths with the allocation stubs
+/// (`crate::alloc`) and the search stubs (`crate::stubs`).
+/// `xtask/src/kani/loops.rs` bounds the loops it runs.
+macro_rules! path_proof {
+    ($unwind:literal, fn $name:ident() $body:block) => {
+        crate::alloc::allocating! {
+            #[kani::unwind($unwind)]
+            #[kani::stub(core::slice::memchr::memchr, crate::stubs::memchr)]
+            #[kani::stub(std::string::String::push, crate::stubs::push)]
+            #[kani::stub(
+                <&str as core::str::pattern::Pattern>::is_contained_in,
+                crate::stubs::str_contains
+            )]
+            fn $name() $body
+        }
+    };
+}
+pub(crate) use path_proof;
