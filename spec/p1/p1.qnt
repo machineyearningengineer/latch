@@ -39,12 +39,13 @@
  * (`closed`), so the client is not left waiting on a stream the upstream
  * never ends; the driver requires that within its wait of the revoke.
  *
- * Two known races break the rule in latch, and the driver cannot schedule
- * either, because it waits for each chunk to reach the client before the
- * next step (spec/p1/README.md): the stream loop's unbiased `select!` can
- * pick a chunk ready at the revoke (#73), and chunks queued for a client
- * that was not reading are written after the revoke (#77). The model
- * states the intended rule.
+ * The driver cannot schedule two races here, because it waits for each
+ * chunk to reach the client before the next step (spec/p1/README.md): a
+ * chunk ready at the same moment as the revoke (#73), and chunks queued for
+ * a client that was not reading (#77). Latch's stream loop prefers the
+ * revoke, and the response body asks whether the lease is revoked before it
+ * yields each queued chunk; unit tests in `pipe/http_proxy/helpers.rs`
+ * cover both.
  *
  * The time bound (C5). Latch cuts its own streams at once. A relay host cuts
  * when it applies the revoke entry, which needs the provider channel. While
@@ -59,11 +60,12 @@
  *
  * Token exchange after revoke is refused at every point it can race:
  *   - asked after the revoke: refused before the provider is called. The
- *     check and the provider call are one step here; in latch a check that
- *     passed just before the revoke can still call the provider (#78),
- *     whose answer the next case refuses;
- *   - asked before, answered after: the answer is dropped, nothing is
- *     cached and no request goes upstream with it;
+ *     check and the provider call are one step here; in latch the call
+ *     races the revoke's purge and loses to it, so a revoke between the
+ *     last check and the call stops the call (#78);
+ *   - asked before, still waiting at the revoke: latch abandons the call at
+ *     the revoke and refuses the request, so nothing is cached and no
+ *     request goes upstream; the provider's answer, if any, reaches no one;
  *   - cached before: the revoke purges it, so a later request is refused.
  *
  * Abstractions:
@@ -75,8 +77,8 @@
  *   - Fields outside `s.latch` are never compared with the implementation:
  *     latch's side of each stream (`phase`), `cached`, the relay host, and
  *     ghosts such as the time of the revoke and what was counted then.
- *     Whether credentials are purged is checked here only: latch exposes
- *     its credential cache to no public API (spec/p1/README.md).
+ *     The driver also compares `cached` with latch's credential cache,
+ *     through `HttpProxyState::oidc_cached` (#74).
  *
  * Checks (spec/p1/README.md): `quint test` runs the scenarios below, `quint
  * run --invariant SAFETY` checks random traces, each observation must be
@@ -310,26 +312,29 @@ module p1 {
     }
   }
 
-  // The provider answers. Latch asks again whether the lease is revoked, and
-  // caches and uses the credentials only if not.
+  // The provider answers. Only an exchange still waiting can be answered,
+  // and the revoke ends every waiting one, so the lease is not revoked here:
+  // latch caches and uses the credentials.
   action answer = {
     val l = s.latch
     all {
       l.exchange == "waiting",
-      if (revoked) s' = { ...withLatch(s, { ...l, exchange: "refused" }), raced: true }
-      else s' = { ...withLatch(s, { ...l, exchange: "ok", cloudHits: l.cloudHits + 1 }), cached: true },
+      s' = { ...withLatch(s, { ...l, exchange: "ok", cloudHits: l.cloudHits + 1 }), cached: true },
     }
   }
 
   // Latch revokes the lease: the linearization point. It cuts every open
-  // stream at once, whether or not the upstream sends anything more, purges
-  // cached credentials, appends to its revocation log and sends the live
-  // revoke if the provider channel is up.
+  // stream at once, whether or not the upstream sends anything more,
+  // abandons an exchange waiting on the provider and refuses its request,
+  // purges cached credentials, appends to its revocation log and sends the
+  // live revoke if the provider channel is up.
   action revoke = all {
     not(revoked),
     s' = { ...s,
       latch: { ...s.latch, revoked: true,
+        exchange: if (s.latch.exchange == "waiting") "refused" else s.latch.exchange,
         closed: STREAMS.mapBy(r => s.latch.closed.get(r) or s.phase.get(r) == "open") },
+      raced: s.raced or s.latch.exchange == "waiting",
       phase: STREAMS.mapBy(r => if (s.phase.get(r) == "open") "cut" else s.phase.get(r)),
       cached: false,
       rev: 1,
@@ -520,13 +525,15 @@ module p1 {
       .then(revoke).expect(not(s.latch.closed.get(1)))
       .then(readR(1)).then(readR(1)).expect(all { s.latch.stream.get(1) == "done", SAFETY })
 
-  // Exchange answered after the revoke: refused, nothing cached, no upstream.
+  // Exchange waiting at the revoke: abandoned and refused at once, nothing
+  // cached, no upstream, and no answer can follow.
   run racedExchangeTest =
     init
       .then(ask).expect(s.latch.exchange == "waiting")
-      .then(revoke)
-      .then(answer).expect(all {
-        s.latch.exchange == "refused", not(s.cached), s.latch.cloudHits == 0, s.latch.stsCalls == 1, SAFETY })
+      .then(revoke).expect(all {
+        s.latch.exchange == "refused", s.raced, not(s.cached), s.latch.cloudHits == 0,
+        s.latch.stsCalls == 1, SAFETY })
+      .then(answer.fail())
 
   // Credentials cached before the revoke are not used after it.
   run cachedExchangeTest =

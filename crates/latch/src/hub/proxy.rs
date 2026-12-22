@@ -2,6 +2,7 @@
 //! RFC 9449 DPoP (`jti` replay protection), OBO (`bot ∩ user`), `min()` budgets, and `<100 ms` revoke.
 
 mod lineage;
+mod revoke;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -18,7 +19,7 @@ use latch_kernel::{
     Verdict, VerifiedLease, authorize_hop, decode_lease_chain,
 };
 use serde_json::Value;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
 use url::Url;
 
 use crate::budget::{BudgetReservation, ScopeCap};
@@ -31,6 +32,8 @@ use crate::pipe::http_proxy::ProxyBody;
 use crate::presets::{TokenUsage, extract_usage};
 use crate::store::m2::BudgetScopeKind;
 use crate::store::{NewEvent, Store};
+use revoke::hub_revoke_check;
+pub(crate) use revoke::wait_hub_revoked;
 
 const MAX_HUB_BODY_BYTES: usize = 16 * 1024 * 1024;
 
@@ -478,6 +481,17 @@ pub async fn handle_hub_upstream_proxy(
     };
 
     let lease_ctx = crate::oidc::lease_context(&caller.lease, &caller.lineage, hop.lease_id().0);
+    // Refused because the lease was revoked meanwhile: answered as every
+    // revoked request is, not as an upstream failure (#74).
+    let root = caller.lease.root_lease_id().0;
+    let refused = |status: StatusCode, e: &str| match caller
+        .lineage
+        .iter()
+        .any(|id| state.is_lease_revoked(root, *id))
+    {
+        true => json_error(StatusCode::FORBIDDEN, "lease revoked"),
+        false => json_error(status, e),
+    };
     // AWS routes: sign the exact request sent, after any body rewrite.
     let signed = match state
         .sign_aws_request(
@@ -493,7 +507,7 @@ pub async fn handle_hub_upstream_proxy(
         .await
     {
         Ok(s) => s,
-        Err((status, e)) => return json_error(status, &e),
+        Err((status, e)) => return refused(status, &e),
     };
     let injected_auth = match &signed {
         Some(_) => None,
@@ -502,7 +516,7 @@ pub async fn handle_hub_upstream_proxy(
             .await
         {
             Ok(a) => a,
-            Err(e) => return json_error(StatusCode::BAD_GATEWAY, &e),
+            Err(e) => return refused(StatusCode::BAD_GATEWAY, &e),
         },
     };
 
@@ -545,6 +559,7 @@ pub async fn handle_hub_upstream_proxy(
     let root_id = caller.lease.root_lease_id().0;
     let lease_jti = hop.lease_id().0;
     let lineage = caller.lineage;
+    let lineage_body = lineage.clone();
     let mut revoke_rx = state.revoke_epoch_tx.subscribe();
 
     if caller.lease.expires_at_ms() <= u64::try_from(now_unix_ms()).unwrap_or(u64::MAX) {
@@ -644,7 +659,17 @@ pub async fn handle_hub_upstream_proxy(
                     } else if json_buf.len() + chunk.len() <= 2 * 1024 * 1024 {
                         json_buf.extend_from_slice(&chunk);
                     }
-                    if tx.send(Ok(Frame::data(chunk))).await.is_err() {
+                    // A client that is not reading leaves this waiting;
+                    // the revoke still ends it.
+                    let sent = tokio::select! {
+                        biased;
+                        _ = &mut revoked => {
+                            aborted = true;
+                            break;
+                        }
+                        r = tx.send(Ok(Frame::data(chunk))) => r,
+                    };
+                    if sent.is_err() {
                         break;
                     }
                 }
@@ -663,12 +688,8 @@ pub async fn handle_hub_upstream_proxy(
         }
 
         if aborted {
-            let _ = tx
-                .send(Err(std::io::Error::new(
-                    std::io::ErrorKind::ConnectionAborted,
-                    "hub lease revoked mid-stream",
-                )))
-                .await;
+            // The body ends with the cut by itself (#77); this wakes it.
+            drop(tx);
         }
 
         if !aborted && !is_sse && !json_buf.is_empty() {
@@ -711,8 +732,10 @@ pub async fn handle_hub_upstream_proxy(
         );
     });
 
+    // Frames already queued when the revoke lands are never written (P1 #77).
+    let body_revoked = hub_revoke_check(&state, root_id, lineage_body);
     resp_builder
-        .body(ProxyBody::stream(rx))
+        .body(ProxyBody::stream_until_revoked(rx, body_revoked))
         .unwrap_or_else(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "response build error"))
 }
 
@@ -724,25 +747,6 @@ const DROPPED_CALLER_HEADERS: &[&str] = &[
     "x-latch-obo-user", "cookie", "origin", "referer", "content-length", "connection",
     "transfer-encoding",
 ];
-
-pub(crate) async fn wait_hub_revoked(
-    state: &HubState,
-    rx: &mut watch::Receiver<u64>,
-    root_id: [u8; 16],
-    lineage: &[[u8; 16]],
-) {
-    loop {
-        if lineage
-            .iter()
-            .any(|id| state.is_lease_revoked(root_id, *id))
-        {
-            return;
-        }
-        if rx.changed().await.is_err() {
-            std::future::pending::<()>().await;
-        }
-    }
-}
 
 #[allow(clippy::too_many_arguments)]
 fn record_hub_event(

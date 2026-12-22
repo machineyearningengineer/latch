@@ -1,0 +1,84 @@
+//! When a Hub lease is revoked, for streams and their response bodies.
+
+use std::sync::Arc;
+
+use tokio::sync::watch;
+
+use crate::hub::state::HubState;
+use crate::pipe::http_proxy::RevokeCheck;
+
+pub(crate) async fn wait_hub_revoked(
+    state: &HubState,
+    rx: &mut watch::Receiver<u64>,
+    root_id: [u8; 16],
+    lineage: &[[u8; 16]],
+) {
+    loop {
+        if lineage
+            .iter()
+            .any(|id| state.is_lease_revoked(root_id, *id))
+        {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// A body's revoke check for a Hub lease: the full check once, then again
+/// each time the revoke epoch moves (a revoke marks the lease before it
+/// moves the epoch), so a frame costs one watch read.
+pub(super) fn hub_revoke_check(
+    state: &Arc<HubState>,
+    root_id: [u8; 16],
+    lineage: Vec<[u8; 16]>,
+) -> RevokeCheck {
+    let state = Arc::clone(state);
+    let mut epoch = state.revoke_epoch_tx.subscribe();
+    let mut revoked: Option<bool> = None;
+    Box::new(move || {
+        if revoked == Some(true) {
+            return true;
+        }
+        if revoked.is_none() || epoch.has_changed().unwrap_or(false) {
+            epoch.borrow_and_update();
+            revoked = Some(
+                lineage
+                    .iter()
+                    .any(|id| state.is_lease_revoked(root_id, *id)),
+            );
+        }
+        revoked == Some(true)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::custody::crypto::MasterKey;
+    use crate::custody::oauth::now_unix_ms;
+
+    #[test]
+    fn a_body_stops_once_any_lease_above_it_is_revoked() {
+        let dir = tempfile::tempdir().unwrap();
+        let master = MasterKey::generate().unwrap();
+        let key_file = dir.path().join("master.key");
+        std::fs::write(&key_file, master.encode_hex().as_bytes()).unwrap();
+        let config = dir.path().join("hub.toml");
+        std::fs::write(&config, "[hub]\nbind = \"127.0.0.1:0\"\n").unwrap();
+        let state = HubState::init(dir.path().join("state"), config, Some(&key_file)).unwrap();
+
+        let (root, child) = ([0xAA; 16], [0xBB; 16]);
+        let mut revoked = hub_revoke_check(&state, root, vec![root, child]);
+        let mut other = hub_revoke_check(&state, [0xCC; 16], vec![[0xCC; 16]]);
+        assert!(!revoked());
+        assert!(!revoked());
+        state.broadcast_revocations(&[root], now_unix_ms());
+        assert!(revoked());
+        assert!(revoked());
+        assert!(!other());
+    }
+}

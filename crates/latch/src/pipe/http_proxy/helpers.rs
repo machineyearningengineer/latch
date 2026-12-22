@@ -26,9 +26,19 @@ pub struct ProxyBody {
     pub(super) activity: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
 }
 
+/// Asked before each queued frame is handed to the connection: `true` once
+/// the lease is revoked.
+pub type RevokeCheck = Box<dyn FnMut() -> bool + Send>;
+
 enum ProxyBodyInner {
     Full(Full<Bytes>),
     Stream(mpsc::Receiver<Result<Frame<Bytes>, std::io::Error>>),
+    /// A stream that stops at the revoke, frames already queued included.
+    Guarded {
+        rx: mpsc::Receiver<Result<Frame<Bytes>, std::io::Error>>,
+        revoked: RevokeCheck,
+        cut: bool,
+    },
 }
 
 impl ProxyBody {
@@ -49,6 +59,31 @@ impl ProxyBody {
             inner: ProxyBodyInner::Stream(rx),
         }
     }
+
+    /// A stream cut at the revoke: once `revoked` returns `true` no further
+    /// frame is written, not even one queued before the revoke (P1
+    /// `noBytesAfterRevoke`). The body then ends with an error, so the
+    /// connection closes without the response's end.
+    pub fn stream_until_revoked(
+        rx: mpsc::Receiver<Result<Frame<Bytes>, std::io::Error>>,
+        revoked: RevokeCheck,
+    ) -> Self {
+        Self {
+            activity: None,
+            inner: ProxyBodyInner::Guarded {
+                rx,
+                revoked,
+                cut: false,
+            },
+        }
+    }
+}
+
+fn cut_error() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::ConnectionAborted,
+        "lease revoked mid-stream",
+    )
 }
 
 impl Body for ProxyBody {
@@ -62,6 +97,20 @@ impl Body for ProxyBody {
         match &mut self.get_mut().inner {
             ProxyBodyInner::Full(f) => Pin::new(f).poll_frame(cx).map_err(|never| match never {}),
             ProxyBodyInner::Stream(rx) => rx.poll_recv(cx),
+            ProxyBodyInner::Guarded { rx, revoked, cut } => {
+                if *cut {
+                    return Poll::Ready(None);
+                }
+                // Asked after the frame is taken, so a revoke that lands
+                // while this waited still stops it.
+                let next = rx.poll_recv(cx);
+                if revoked() {
+                    *cut = true;
+                    rx.close();
+                    return Poll::Ready(Some(Err(cut_error())));
+                }
+                next
+            }
         }
     }
 }
@@ -189,6 +238,19 @@ pub(super) async fn wait_revoked(rx: &mut watch::Receiver<bool>) {
     }
 }
 
+/// `next`'s output, or `None` once the lease is revoked. A revoke ready at
+/// the same moment as `next` wins, so nothing is taken after it (#73).
+pub(super) async fn unless_revoked<F: std::future::Future>(
+    rx: &mut watch::Receiver<bool>,
+    next: F,
+) -> Option<F::Output> {
+    tokio::select! {
+        biased;
+        () = wait_revoked(rx) => None,
+        out = next => Some(out),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn record_http_audit(
     state: &HttpProxyState,
@@ -229,4 +291,72 @@ pub(super) fn error_response(status: StatusCode, msg: &str) -> Response<ProxyBod
         .header(CONTENT_TYPE, "application/json")
         .body(ProxyBody::text(body))
         .unwrap_or_else(|_| Response::new(ProxyBody::text("error")))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::future::poll_fn;
+
+    use super::*;
+
+    async fn next(body: &mut ProxyBody) -> Option<Result<Frame<Bytes>, std::io::Error>> {
+        poll_fn(|cx| Pin::new(&mut *body).poll_frame(cx)).await
+    }
+
+    #[tokio::test]
+    async fn a_revoke_ready_with_a_chunk_wins_every_time() {
+        let (tx, mut rx) = watch::channel(false);
+        tx.send(true).unwrap();
+        // An unbiased choice would take the chunk about half the time.
+        for _ in 0..200 {
+            let next = unless_revoked(&mut rx, std::future::ready("chunk")).await;
+            assert_eq!(next, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn frames_queued_before_the_revoke_are_never_yielded() {
+        let (frames, queue) = mpsc::channel(16);
+        for i in 0..3 {
+            frames
+                .send(Ok(Frame::data(Bytes::from(format!("c{i}")))))
+                .await
+                .unwrap();
+        }
+        let (revoke, seen) = watch::channel(false);
+        let mut body = ProxyBody::stream_until_revoked(queue, Box::new(move || *seen.borrow()));
+
+        let first = next(&mut body).await.unwrap().unwrap();
+        assert_eq!(first.into_data().unwrap(), Bytes::from("c0"));
+        // The client stopped reading with two frames queued; then the revoke.
+        revoke.send(true).unwrap();
+        let cut = next(&mut body).await.unwrap().unwrap_err();
+        assert_eq!(cut.kind(), std::io::ErrorKind::ConnectionAborted);
+        assert!(next(&mut body).await.is_none());
+        // The sender sees the body gone.
+        assert!(
+            frames
+                .send(Ok(Frame::data(Bytes::from("c3"))))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unrevoked_guarded_stream_ends_cleanly() {
+        let (frames, queue) = mpsc::channel(4);
+        frames
+            .send(Ok(Frame::data(Bytes::from("c0"))))
+            .await
+            .unwrap();
+        drop(frames);
+        let mut body = ProxyBody::stream_until_revoked(queue, Box::new(|| false));
+        assert_eq!(
+            next(&mut body).await.unwrap().unwrap().into_data().unwrap(),
+            "c0"
+        );
+        assert!(next(&mut body).await.is_none());
+    }
 }

@@ -4,7 +4,7 @@ pub(crate) mod helpers;
 mod leases;
 mod oidc;
 
-pub use helpers::ProxyBody;
+pub use helpers::{ProxyBody, RevokeCheck};
 pub use leases::{HttpProxyState, MintLeaseRequest, MintedLease};
 
 use std::collections::BTreeSet;
@@ -38,7 +38,8 @@ use crate::custody::http::validate_outbound_url;
 use crate::custody::oauth::now_unix_ms;
 use crate::pipe::http_proxy::helpers::{
     error_response, extract_sse_usage_incremental, is_allowed_loopback_host,
-    load_route_auth_header, parse_capability_route, record_http_audit, wait_revoked,
+    load_route_auth_header, parse_capability_route, record_http_audit, unless_revoked,
+    wait_revoked,
 };
 use crate::pipe::http_proxy::leases::ActiveLease;
 use crate::presets::{TokenUsage, extract_usage};
@@ -624,12 +625,10 @@ async fn dispatch_authorized_http<'frame>(
         let mut complete = false;
 
         loop {
-            let next_chunk = tokio::select! {
-                c = upstream_resp.chunk() => c,
-                _ = wait_revoked(&mut revoke_rx) => {
-                    aborted = true;
-                    break;
-                }
+            let Some(next_chunk) = unless_revoked(&mut revoke_rx, upstream_resp.chunk()).await
+            else {
+                aborted = true;
+                break;
             };
 
             match next_chunk {
@@ -648,8 +647,14 @@ async fn dispatch_authorized_http<'frame>(
                         json_buf.extend_from_slice(&chunk);
                     }
 
-                    if tx.send(Ok(Frame::data(chunk))).await.is_err() {
-                        break;
+                    // A client not reading leaves this waiting; a revoke ends it.
+                    match unless_revoked(&mut revoke_rx, tx.send(Ok(Frame::data(chunk)))).await {
+                        None => {
+                            aborted = true;
+                            break;
+                        }
+                        Some(Err(_)) => break,
+                        Some(Ok(())) => {}
                     }
                 }
                 Ok(None) => {
@@ -667,12 +672,8 @@ async fn dispatch_authorized_http<'frame>(
         }
 
         if aborted {
-            let _ = tx
-                .send(Err(std::io::Error::new(
-                    std::io::ErrorKind::ConnectionAborted,
-                    "lease revoked mid-stream",
-                )))
-                .await;
+            // The body ends with the cut by itself (#77); this wakes it.
+            drop(tx);
         } else if !is_sse
             && !json_buf.is_empty()
             && let Ok(val) = serde_json::from_slice::<Value>(&json_buf)
@@ -711,8 +712,10 @@ async fn dispatch_authorized_http<'frame>(
         );
     });
 
+    let body_revoke = active_lease.revoke_rx.clone();
+    let revoked = Box::new(move || *body_revoke.borrow());
     resp_builder
-        .body(ProxyBody::stream(rx))
+        .body(ProxyBody::stream_until_revoked(rx, revoked))
         .unwrap_or_else(|_| {
             error_response(StatusCode::INTERNAL_SERVER_ERROR, "response build error")
         })

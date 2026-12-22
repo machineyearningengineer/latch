@@ -44,14 +44,16 @@ function steps(trace) {
     const action = chunk.match(/Action taken: (\w+)/)?.[1]
     const [picksText = '', stateText = ''] = chunk.split('Next state:')
     const picks = Object.fromEntries([...picksText.matchAll(/\+ (\w+): (\w+)\n/g)].map((m) => [m[1], m[2]]))
+    // The driver compares all of `s`, so `latch`'s fields print inside its record.
     const map = (name) => Object.fromEntries(
-      [...(stateText.match(new RegExp(`\\+ ${name}: Map\\(([^)]*)\\)`))?.[1] ?? '').matchAll(/(\d+) -> "?(\w+)"?/g)]
+      [...(stateText.match(new RegExp(`[\\s{,]${name}: Map\\(([^)]*)\\)`))?.[1] ?? '').matchAll(/(\d+) -> "?(\w+)"?/g)]
         .map((m) => [m[1], m[2]]))
     // The driver logs what became of a late send after Quint Connect logs
     // the step, so it ends this step's text.
     const late = chunk.match(/p1-late: r=(\d+) (\w+)/)
     return {
       action, picks, stream: map('stream'), got: map('got'), closed: map('closed'),
+      raced: /\+ raced: true/.test(stateText),
       late: late && { r: late[1], sent: late[2] },
     }
   })
@@ -59,7 +61,7 @@ function steps(trace) {
 
 // Each race, on one stream where it names one, within one trace.
 const races = [
-  'an exchange answered after the revoke',
+  'an exchange waiting at the revoke, abandoned by it',
   'a chunk sent after the revoke, latch\'s upstream connection already closed',
   'an end sent after the revoke, latch\'s upstream connection already closed, then the cut read',
   'a chunk written before the revoke, read after it, then the cut',
@@ -71,8 +73,6 @@ let lateWritten = 0
 for (const trace of traces) {
   const hit = new Set()
   let revoked = false
-  let asked = 0
-  let answered = 0
   let gotAtRevoke = {}
   const lateEnd = new Set()
   // Streams that read a chunk after the revoke, credited once they read the cut.
@@ -83,14 +83,10 @@ for (const trace of traces) {
     if (s.action === 'revoke') {
       revoked = true
       gotAtRevoke = { ...s.got }
+      if (s.raced && !prev?.raced) hit.add('an exchange waiting at the revoke, abandoned by it')
       if (Object.entries(s.closed).some(([k, v]) => v === 'true' && prev?.stream[k] === 'open')) {
         hit.add('a stream open at the revoke, closed by it')
       }
-    } else if (s.action === 'ask') {
-      if (!revoked) asked += 1
-    } else if (s.action === 'answer') {
-      if (revoked && asked > answered) hit.add('an exchange answered after the revoke')
-      answered += 1
     } else if (revoked && (s.action === 'lateChunk' || s.action === 'lateFinish')) {
       if (!s.late || s.late.r !== r) fail(`${s.action}(${r}) has no p1-late line for its stream`)
       if (!['written', 'failed', 'closed', 'gone'].includes(s.late.sent)) fail(`unknown late outcome ${s.late.sent}`)

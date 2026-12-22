@@ -83,10 +83,18 @@ pub(super) async fn oidc_auth(
     if revoked() {
         return Err((StatusCode::FORBIDDEN, "lease revoked".to_owned()));
     }
+    // A refusal because the lease was revoked meanwhile answers as every
+    // other revoked request does, not as an upstream failure (#74).
     let credentials = oidc
         .credentials(&state.oidc, &state.master_key, &context, &revoked)
         .await
-        .map_err(bad_gateway)?;
+        .map_err(|e| {
+            if revoked() {
+                (StatusCode::FORBIDDEN, "lease revoked".to_owned())
+            } else {
+                bad_gateway(e)
+            }
+        })?;
     match unsigned {
         Some(unsigned) => {
             crate::oidc::sign_aws(unsigned, &credentials, req.body).map(OidcAuth::Signed)

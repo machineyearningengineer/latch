@@ -39,9 +39,14 @@ A chunk or end the upstream sends afterwards is never written, not even in
 part, and the client reads what was written, then the cut. A stream whose
 end was written before the revoke reads as a clean end.
 
-Two races in latch break this rule today, and the driver cannot schedule
-either (see Known bugs): a chunk ready at the same moment as the revoke
-(#73), and chunks queued for a client that was not reading (#77).
+The driver cannot schedule two races against this rule (see Races the
+driver cannot schedule): a chunk ready at the same moment as the revoke
+(#73), and chunks queued for a client that was not reading (#77). Latch
+handles both, and unit tests cover them.
+
+An OIDC exchange waiting on the provider when the revoke lands is
+abandoned at the revoke: latch refuses its request at once with 403, and
+the provider's answer, if it comes, reaches no one.
 
 ## Properties
 
@@ -53,7 +58,7 @@ either (see Known bugs): a chunk ready at the same moment as the revoke
 | `noBytesAfterRevoke` | Latch writes no byte after the revoke, not even part of a chunk, and the client reads nothing latch did not write. |
 | `cutAtRevoke` | Bounded closure: at the revoke latch cuts every stream that was open and closes its connection, whatever the upstream or the client does; it closes no other stream that way. |
 | `cutNotDone` | A stream open at the revoke ends cut, never done. |
-| `noExchangeAfterRevoke` | After the revoke: no provider call, no credentialed request upstream and no cached credentials, whether the exchange was asked after the revoke, asked before and answered after, or cached before. The model takes the revoke check and the provider call as one step; in latch a check that passed just before the revoke can still call the provider (#78), whose answer is then refused. The cache part is checked in the model only (#74). |
+| `noExchangeAfterRevoke` | After the revoke: no provider call, no credentialed request upstream and no cached credentials, whether the exchange was asked after the revoke, waiting on the provider at the revoke, or cached before. The model takes the revoke check and the provider call as one step; in latch the call races the revoke's purge, which wins (#78). The driver compares the cache with latch's (#74). |
 | `appliedCuts` | A relay host that applied the revoke entry has cut the lease. |
 | `cutRefuses` | A relay host that has cut the lease admits nothing more on it. |
 | `cutBound` | The relay host admits nothing later than `TIMEOUT` after the revoke, however the channel behaves (SEAM C5). |
@@ -90,7 +95,8 @@ CI (`.github/workflows/p1.yml`) runs all of them on every pull request.
   - a silent upstream cut, and its connection closed, by the revoke alone;
   - an end sent after the revoke, still read as the cut;
   - an end written before the revoke, read as a clean end;
-  - an exchange answered after the revoke, and credentials cached before it;
+  - an exchange waiting at the revoke, abandoned by it, and credentials
+    cached before it;
   - a partition that drops the revoke;
   - a revoke lost on a live channel with a heartbeat delivered late;
   - a stale heartbeat ignored, as in P6, with no fresh heartbeat at start.
@@ -109,7 +115,8 @@ CI (`.github/workflows/p1.yml`) runs all of them on every pull request.
   `scripts/formal-tools.sh`) checks `SAFETY` over every trace of up to 12
   steps from `init`. Each race the scenarios script fits in 12 steps. Past
   12 steps, coverage is the random traces only.
-- **Mutants.** `mutants.mjs` breaks one rule at a time. All 19 mutants are
+- **Mutants.** `mutants.mjs` breaks one rule at a time (`answer-after-revoke`
+  now leaves a waiting exchange waiting at the revoke). All 19 mutants are
   caught: 17 by a scenario, and `revoke-no-cut` and `cut-admits` by the
   random `SAFETY` run. The 12-step bounded check from `init` alone also
   catches 15 of them. The
@@ -124,7 +131,7 @@ CI (`.github/workflows/p1.yml`) runs all of them on every pull request.
   100 random ones. `replay-check.mjs` fails CI unless each replay test ran
   and passed and replayed exactly 100 traces, each starting at `init`, and, for the pinned seed,
   some trace reached each race, on the stream it names: an exchange
-  answered after the revoke; a chunk sent after it; an end sent after it
+  waiting at the revoke, abandoned by it; a chunk sent after it; an end sent after it
   and then the cut read; a chunk written before it and read after it, then
   the cut read; a stream open at the revoke and closed by it; and a
   request after it. The pinned seed keeps that requirement from depending
@@ -136,7 +143,7 @@ CI (`.github/workflows/p1.yml`) runs all of them on every pull request.
   steps show that latch has closed the upstream by then and writes nothing
   more to the client; they cannot show what latch does with a frame that
   reaches it while it still holds the connection, which is the in-flight
-  race of #73 and #77. `replay-check.mjs` credits a late send only when the
+  race of #73 and #77 (covered by unit tests instead; see below). `replay-check.mjs` credits a late send only when the
   upstream itself saw the connection closed at that send, and counts any latch still accepted
   (none so far). Run against a model
   with a wrong rule (a late chunk written, a cut read as a clean end, or a
@@ -163,10 +170,10 @@ by the revoke, and no held exchange that ended.
 | `open(r)` | `GET /l/<token>/up/local/stream/s<r>` through the proxy, until the response head |
 | `chunk(r)`, `finish(r)` | the driver first takes in anything latch has already written, which must be nothing; then the upstream writes a chunk, whose payload names its stream and its place (`r1c2`), or its end to latch, and latch must write exactly that frame (that payload, well framed, nothing after an end) to the client's connection within 10 s, and after an end close the connection within the same 10 s, or the trace fails. A panic or an unexpected stop on the upstream's side fails the trace too. |
 | `lateChunk(r)`, `lateFinish(r)` | the upstream tries to write a chunk or its end after the revoke. Just before writing it checks whether latch has closed the connection; the outcome (`written`, `failed`, `closed`, or `gone` after an earlier failure) is logged with the stream as `p1-late:`. If the client's connection is still open, the driver watches it for 300 ms. |
-| `revoke` | the driver takes in what latch has already written (a connection must not have closed before its end), then calls `HttpProxyState::revoke_lease`; every client connection, ended streams' included, must be seen closed within 10 s of the call, or the trace fails. The driver reads each to its end, so any byte after the revoke counts. |
+| `revoke` | the driver takes in what latch has already written (a connection must not have closed before its end), then calls `HttpProxyState::revoke_lease`; every client connection, ended streams' included, must be seen closed within 10 s of the call, or the trace fails. The driver reads each to its end, so any byte after the revoke counts. An exchange waiting on the provider must be answered within the same 10 s while the provider still holds its answer, and that answer is its outcome. |
 | `read(r)` | the client takes the next frame: a chunk, the end, or the connection closing without it (the cut) |
 | `ask` | a request on `s3`; waiting while the STS call is held, else its outcome |
-| `answer` | the request must still be waiting on the STS; the STS's gate releases its answer (counted at release, before the mock writes it); the request's outcome |
+| `answer` | (before the revoke only) the request must still be waiting on the STS; the STS's gate releases its answer (counted at release, before the mock writes it); the request's outcome |
 | relay actions, `tick` | nothing (lane D1) |
 
 | Field of `s.latch` | Observed as |
@@ -177,27 +184,31 @@ by the revoke, and no held exchange that ended.
 | `closed` | the connection ended without the response's end |
 | `wroteAfterRevoke` | any byte arrived on a stream's connection after the revoke, a partial frame included |
 | `streamHits` | requests the upstream received, counted by the upstream |
-| `exchange` | the last `s3` request: waiting, ok (200) or refused. Refused means latch's revoke refusal: 401 for a dropped token, 403 or 502 with "revoked" in the body. Anything else is recorded as unexpected, which the model never matches |
+| `exchange` | the last `s3` request: waiting, ok (200) or refused. Refused means latch's revoke refusal: 401 for a dropped token, 403 with "revoked" in the body. Anything else is recorded as unexpected, which the model never matches |
 | `stsCalls`, `cloudHits` | calls the mock STS and the mock S3 received |
+| `cached` (in `s`, outside `s.latch`) | `HttpProxyState::oidc_cached() > 0` |
 
-## Known bugs and gaps
+## Races the driver cannot schedule
 
-- **#73:** the stream loop waits on the upstream and the revoke with an
-  unbiased `select!`. A chunk already waiting at the proxy when the revoke
-  lands may still be written, which breaks `noBytesAfterRevoke`. The driver
-  cannot schedule that race, so replay passes; the model states the rule
-  the fix restores.
-- **#77:** chunks the stream task queued before the revoke, for a client
-  that was not reading, are still written after it: the response body
-  drains its channel after the abort. The driver waits for each chunk to
-  reach the client, so no backlog builds and replay passes.
-- **#78:** the exchange checks the revoke, then calls the provider. A revoke
-  between the two lets the provider call go out after it; its answer is
-  refused, so no credentials are used. The model takes the check and call
-  as one step and the driver cannot revoke between them.
-- **#74:** the credential cache is visible to no public API, so the cache
-  part of `noExchangeAfterRevoke` is checked in the model only. A raced
-  refusal answers 502, not 403.
+Each was a known bug, fixed in latch with a unit test that fails without
+the fix. The Hub's proxy has the same fixes.
+
+- **#73:** a chunk ready at the same moment as the revoke. The stream loop
+  prefers the revoke (`unless_revoked`, `pipe/http_proxy/helpers.rs`).
+- **#77:** chunks queued for a client that was not reading. The response
+  body asks whether the lease is revoked before it yields each queued
+  frame, and ends with an error instead (`ProxyBody::stream_until_revoked`).
+  Bytes hyper took from the body before the revoke may still reach the
+  socket; nothing queued inside latch's channel does.
+- **#78:** a revoke between the exchange's last check and the provider
+  call. Each purge wakes exchanges in flight, which ask again; the call
+  loses to a revoke seen first (`oidc/exchange.rs`). A request already
+  handed to the HTTP connection cannot be recalled; latch drops the call
+  and never uses its answer. A lease revoked through the store alone, by
+  another process, is not purged here, so its exchange is refused by the
+  check after the answer instead.
+- **#74:** fixed: the driver reads the credential cache through
+  `HttpProxyState::oidc_cached`, and a refused exchange answers 403.
 
 ## Bounds
 
