@@ -42,8 +42,10 @@ const KNOWN_FAILING: &[(&str, &str)] = &[];
 /// so deleting or renaming one fails the task instead of shrinking the
 /// proof; a harness found beyond these is proved too.
 const REQUIRED: &[&str] = &[
+    "law1_intersection::law1_arguments_narrow",
     "law1_intersection::law1_caps_narrow",
     "law1_intersection::law1_narrowing",
+    "law1_intersection::law1_order_of_argument_rules",
     "law1_intersection::law1_order_of_blocked_tools",
     "law1_intersection::law1_order_of_http_rules",
     "law1_intersection::law1_order_of_method_sets",
@@ -134,6 +136,7 @@ const REQUIRED: &[&str] = &[
     "law6_attenuation::law6_written_decodes_1_0",
     "law6_attenuation::law6_written_decodes_1_1",
     "law6_attenuation::law6_written_decodes_a_route",
+    "law7_witness::law7_broken_rule_refuses",
     "law7_witness::law7_every_verdict_is_reached_http",
     "law7_witness::law7_every_verdict_is_reached_tool",
     "law7_witness::law7_witness_soundness_with_obo_higher",
