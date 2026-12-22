@@ -14,9 +14,6 @@ use super::{Store, StoreError, decode_uuid};
 /// Default lifetime of a standing grant: 30 days (latch PLAN L4).
 pub const DEFAULT_GRANT_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
 
-/// Most grants one listing returns.
-pub const MAX_LISTED_GRANTS: i64 = 200;
-
 /// What a standing grant covers. All four must match exactly.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GrantScope {
@@ -47,6 +44,7 @@ impl GrantScope {
                 });
         let origin = url::Url::parse(&self.origin).is_ok_and(|u| {
             matches!(u.scheme(), "http" | "https")
+                && u.port() != Some(0)
                 && u.origin().ascii_serialization() == self.origin
         });
         !self.agent.is_empty()
@@ -105,11 +103,16 @@ impl Store {
         Ok(id)
     }
 
-    /// Live grants (unexpired, unrevoked), soonest expiry first.
-    pub fn list_standing_grants(&self, now_ms: i64) -> Result<Vec<StandingGrant>, StoreError> {
+    /// Up to `limit` live grants (unexpired, unrevoked), soonest expiry first, after `after`.
+    pub fn list_standing_grants(
+        &self,
+        now_ms: i64,
+        after: &super::inbox::Cursor,
+        limit: i64,
+    ) -> Result<Vec<StandingGrant>, StoreError> {
         self.ensure_inbox_tables()?;
         let mut stmt = self.conn.prepare(q::LIST_STANDING_GRANTS)?;
-        let rows = stmt.query_map(params![now_ms, MAX_LISTED_GRANTS], map_grant)?;
+        let rows = stmt.query_map(params![now_ms, after.at_ms, after.key, limit], map_grant)?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row??);
@@ -217,7 +220,11 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(store.list_standing_grants(2_000).unwrap().len(), 1);
+        let start = super::super::inbox::Cursor::START;
+        assert_eq!(
+            store.list_standing_grants(2_000, &start, 50).unwrap().len(),
+            1
+        );
         assert!(store.revoke_standing_grant(id, 3_000).unwrap());
         assert!(!store.revoke_standing_grant(id, 3_001).unwrap());
         assert!(
@@ -226,7 +233,40 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert!(store.list_standing_grants(3_000).unwrap().is_empty());
+        assert!(
+            store
+                .list_standing_grants(3_000, &start, 50)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn pages_list_every_grant_once() {
+        use super::super::inbox::Cursor;
+        let store = Store::open_in_memory().unwrap();
+        // Equal expiries straddle a page boundary: the ID breaks the tie.
+        for n in 0..7 {
+            let mut s = scope("submit");
+            s.origin = format!("https://s{n}.example");
+            store
+                .insert_standing_grant(&s, 1, 10_000 + n / 3, None)
+                .unwrap();
+        }
+        let mut after = Cursor::START;
+        let mut seen = Vec::new();
+        loop {
+            let page = store.list_standing_grants(2, &after, 2).unwrap();
+            let Some(last) = page.last() else { break };
+            after = Cursor {
+                at_ms: last.expires_at_ms,
+                key: last.id.to_vec(),
+            };
+            seen.extend(page.iter().map(|g| g.id));
+        }
+        seen.dedup();
+        assert_eq!(seen.len(), 7);
+        assert_eq!(Cursor::decode(&after.encode()), Some(after));
     }
 
     #[test]
@@ -243,6 +283,7 @@ mod tests {
             "https://Shop.example",
             "https://shop.example/",
             "https://shop.example:443",
+            "https://shop.example:0",
             "ftp://x.example",
         ] {
             let mut s = scope("submit");

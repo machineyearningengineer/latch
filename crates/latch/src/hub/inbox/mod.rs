@@ -10,6 +10,7 @@
 
 mod api;
 mod device;
+mod listing;
 mod pairing;
 pub(crate) mod spake;
 
@@ -57,6 +58,8 @@ pub enum InboxCtl {
 
 /// Offers a standing grant beside a pending gate: an approval with "remember" ticked creates
 /// exactly `scope`, for the default 30 days. Lane E2 calls this when it opens such a gate.
+/// An offer is fixed once made: returns `false`, changing nothing, if the gate already offers
+/// a different scope.
 ///
 /// # Errors
 ///
@@ -65,16 +68,16 @@ pub fn offer_standing_grant(
     store: &Store,
     gate_id: [u8; 16],
     scope: &GrantScope,
-) -> Result<(), crate::store::StoreError> {
+) -> Result<bool, crate::store::StoreError> {
     store.put_inbox_offer(gate_id, scope)
 }
 
 pub(super) fn ctl(state: &HubState, request: InboxCtl) -> HubCtlResponse {
     let result = match request {
         InboxCtl::Pair { label } => pairing::open(state, &label),
-        InboxCtl::Devices => api::devices_text(state),
+        InboxCtl::Devices => listing::devices_text(state),
         InboxCtl::Unpair { kid } => api::unpair(state, &kid).map(|()| format!("unpaired {kid}")),
-        InboxCtl::Grants => api::grants_text(state),
+        InboxCtl::Grants => listing::grants_text(state),
         InboxCtl::RevokeGrant { id } => {
             api::revoke_grant(state, &id).map(|()| format!("revoked {id}"))
         }

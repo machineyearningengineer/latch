@@ -48,12 +48,16 @@ async function post(path, body, headers = {}) {
   return { ok: reply.ok, status: reply.status, data }
 }
 
+// The Hub says this device's key was unpaired.
+class Unpaired extends Error {}
+
 async function api(op) {
   const nonce = b64url(crypto.getRandomValues(new Uint8Array(16)))
   const body = JSON.stringify({ kid: device.kid, at: Date.now(), nonce, op })
   const message = concat(CONTEXT, enc.encode(location.origin), Uint8Array.of(0), enc.encode(body))
   const signature = new Uint8Array(await crypto.subtle.sign('Ed25519', device.key, message))
   const reply = await post('/v1/inbox/api', body, { 'X-Latch-Signature': b64url(signature) })
+  if (reply.status === 410) throw new Unpaired()
   if (reply.status === 401) {
     // Unpaired, or this device's clock is off by minutes.
     throw new Error('This device is not paired with the Hub, or its clock is wrong.')
@@ -91,7 +95,7 @@ async function pair(code) {
     proverKey: publicKey, verifierKey: hubKey, shareP, shareV,
   })
   if (!same(unb64url(reply.confirm), out.confirmV)) {
-    await post('/v1/inbox/pair', JSON.stringify({ type: 'error', tag: 'auth.bad_confirmation' }))
+    await post('/v1/inbox/pair', JSON.stringify({ type: 'error', tag: 'auth.bad_confirmation', pairing_id: hello.pairing_id }))
     throw new Error('auth.bad_confirmation')
   }
   const done = await pairStep({ type: 'pair_confirm', pairing_id: hello.pairing_id, confirm: b64url(out.confirmP) })
@@ -127,6 +131,11 @@ function node(tag, props = {}, ...children) {
 
 const minutes = (ms) => Math.max(0, Math.round(ms / 60000))
 
+// What the person set on a card, kept across refreshes: ticked offers and open Details.
+const ticked = new Set()
+const opened = new Set()
+let scrolled = false
+
 async function act(button, work) {
   if (busy) return
   busy = true
@@ -147,20 +156,25 @@ function permission(item, now) {
   card.append(node('h3', { textContent: item.headline }))
   for (const [label, value] of item.fields || []) card.append(node('div', { className: 'meta', textContent: `${label.padEnd(9)} ${value}` }))
   card.append(node('div', { className: 'meta', textContent: `Expires in ${minutes(item.expires_at_ms - now)} min` }))
-  const details = node('details', {}, node('summary', { textContent: 'Details' }), node('pre', { textContent: item.details }))
+  const details = node('details', { open: opened.has(item.id) }, node('summary', { textContent: 'Details' }), node('pre', { textContent: item.details }))
+  details.ontoggle = () => { if (details.open) opened.add(item.id); else opened.delete(item.id) }
   card.append(details)
   let remember = null
   if (item.offer) {
-    remember = node('input', { type: 'checkbox' })
+    // Keyed by the exact scope too, so a tick never carries over to a different offer.
+    const key = JSON.stringify([item.id, item.offer])
+    remember = node('input', { type: 'checkbox', checked: ticked.has(key) })
+    remember.onchange = () => { if (remember.checked) ticked.add(key); else ticked.delete(key) }
     const o = item.offer
     card.append(node('label', {}, remember, `Also allow ${o.class} by ${o.agent} on ${o.identity} at ${o.origin} for 30 days`))
   }
   const approve = node('button', { className: 'primary', textContent: `${item.verb || 'Allow'} with passkey` })
   const deny = node('button', { className: 'deny', textContent: 'Deny' })
   approve.onclick = () => act(approve, async () => {
-    const start = await api({ type: 'approve_start', gate: item.id })
+    // The offer is sent as shown; the Hub refuses the approval if it no longer matches.
+    const start = await api({ type: 'approve_start', gate: item.id, remember: remember?.checked ? item.offer : null })
     const credential = await navigator.credentials.get({ publicKey: publicKeyOptions(start.get) })
-    await api({ type: 'approve_finish', ticket: start.ticket, response: credentialJson(credential), remember: Boolean(remember?.checked) })
+    await api({ type: 'approve_finish', ticket: start.ticket, response: credentialJson(credential) })
     status('Approved. It can be used once.')
   })
   deny.onclick = () => act(deny, async () => {
@@ -210,12 +224,38 @@ function list(target, nodes, empty) {
   el(target).replaceChildren(...(nodes.length ? nodes : [node('p', { className: 'empty', textContent: empty })]))
 }
 
+// Every page of every list, so nothing is cut off.
+async function everything() {
+  const data = await api({ type: 'list' })
+  for (const of of ['items', 'grants', 'devices']) {
+    let next = data.next[of]
+    for (let pages = 0; next && pages < 100; pages += 1) {
+      const page = await api({ type: 'more', of, after: next })
+      data[of].push(...page.entries)
+      next = page.next
+    }
+  }
+  return data
+}
+
 async function refresh() {
-  if (!device) return showPairing()
+  if (!device) {
+    showPairing()
+    if (!loaded) status('')
+    loaded = true
+    return
+  }
   let data
   try {
-    data = await api({ type: 'list' })
+    data = await everything()
   } catch (error) {
+    if (error instanceof Unpaired) {
+      await stored(null)
+      device = null
+      showPairing()
+      status('This device was unpaired. Run latch hub inbox pair and enter the new code to pair it again.', true)
+      return
+    }
     status(error.message, true)
     return
   }
@@ -230,8 +270,11 @@ async function refresh() {
   list('items', data.items.map((i) => permission(i, now)), 'Nothing is waiting.')
   list('grants', data.grants.map((g) => grant(g, now)), 'No standing grants.')
   list('devices', data.devices.map(pairedDevice), 'No paired devices.')
-  const wanted = location.hash.startsWith('#item=') && el(`item-${location.hash.slice(6)}`)
-  if (wanted) wanted.scrollIntoView()
+  const wanted = !scrolled && location.hash.startsWith('#item=') && el(`item-${location.hash.slice(6)}`)
+  if (wanted) {
+    scrolled = true
+    wanted.scrollIntoView()
+  }
 }
 
 function showPairing() {
@@ -239,7 +282,6 @@ function showPairing() {
   el('pairing').hidden = false
   const ios = /iP(hone|ad|od)/.test(navigator.userAgent)
   el('homescreen').hidden = !(ios && !navigator.standalone)
-  status('')
 }
 
 el('host').textContent = location.host

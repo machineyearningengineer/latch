@@ -51,7 +51,6 @@ pub(super) fn verify(
     let device = store
         .get_inbox_device(&head.kid)
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        .filter(|d| d.revoked_at_ms.is_none())
         .ok_or(StatusCode::UNAUTHORIZED)?;
     let signature = signature
         .and_then(|s| super::pairing::canonical_b64(s, 64))
@@ -65,6 +64,10 @@ pub(super) fn verify(
     message.extend_from_slice(body);
     key.verify_strict(&message, &signature)
         .map_err(|_| StatusCode::UNAUTHORIZED)?;
+    // Only the unpaired device itself learns that it was unpaired, so it can offer to pair again.
+    if device.revoked_at_ms.is_some() {
+        return Err(StatusCode::GONE);
+    }
     let envelope: Envelope = serde_json::from_slice(body).map_err(|_| StatusCode::BAD_REQUEST)?;
     if (envelope.at - now_ms).abs() > SKEW_MS {
         return Err(StatusCode::UNAUTHORIZED);

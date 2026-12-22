@@ -4,7 +4,8 @@
 //! person types the code into is the prover. Over HTTPS each step is one POST to
 //! `/v1/inbox/pair`: `{"start": true}` (or naming `pairing_id`) returns `pair_hello`,
 //! `pair_share` returns `pair_reply`, and `pair_confirm` pins the device's key. Any failure
-//! answers SEAM's `error` frame and burns the code, so a guess gets one try.
+//! answers SEAM's `error` frame and burns the code, so a guess gets one try. One code is open
+//! at a time: opening another cancels the last, so a device never has to choose.
 
 use std::time::{Duration, Instant};
 
@@ -25,7 +26,6 @@ const GENERATION: &str = "seam/v1";
 const CAPABILITY: &str = "seam.pairing";
 /// A code lives long enough to add the page to an iPhone's Home Screen first.
 const TTL: Duration = Duration::from_secs(600);
-const MAX_SLOTS: usize = 8;
 const MAX_LABEL: usize = 64;
 
 pub(super) struct Slot {
@@ -63,10 +63,7 @@ pub(super) fn open(state: &HubState, label: &str) -> Result<String, String> {
     let pairing_id = URL_SAFE_NO_PAD.encode(id);
     let reg = spake::register(&digits, &pairing_id).ok_or("pairing setup failed")?;
     let mut slots = lock(state);
-    slots.retain(|_, s| s.opened.elapsed() < TTL);
-    if slots.len() >= MAX_SLOTS {
-        return Err("too many open pairings; wait for one to expire".into());
-    }
+    slots.clear();
     slots.insert(
         pairing_id,
         Slot {
@@ -119,13 +116,24 @@ enum Frame {
         share: String,
     },
     PairConfirm {
+        // Read through `Named` before the frame is parsed.
+        #[allow(dead_code)]
         pairing_id: String,
         confirm: String,
     },
     Error {
         #[allow(dead_code)]
         tag: String,
+        #[allow(dead_code)]
+        #[serde(default)]
+        pairing_id: Option<String>,
     },
+}
+
+/// The `pairing_id` a frame names, read without trusting the rest of it.
+#[derive(Deserialize)]
+struct Named {
+    pairing_id: Option<String>,
 }
 
 type Reply = Result<Value, (StatusCode, Value)>;
@@ -139,20 +147,22 @@ pub(super) fn step(state: &HubState, body: &[u8]) -> Reply {
     if let Ok(start) = serde_json::from_slice::<Start>(body) {
         return hello(state, &start);
     }
-    let frame: Frame = serde_json::from_slice(body).map_err(|_| error("schema.invalid"))?;
-    let id = match &frame {
-        Frame::PairShare { pairing_id, .. } | Frame::PairConfirm { pairing_id, .. } => {
-            pairing_id.clone()
-        }
-        // The prover gave up: burn whichever slot it was on is unknowable, so do nothing.
-        Frame::Error { .. } => return Ok(json!({})),
-    };
     let mut slots = lock(state);
     slots.retain(|_, s| s.opened.elapsed() < TTL);
-    // Every frame after `pair_hello` consumes the slot unless it moves it on.
-    let mut slot = slots
-        .remove(&id)
-        .ok_or_else(|| error("meaning.unknown_operation"))?;
+    // Every frame after `pair_hello` consumes the slot it names (or, naming none, the one
+    // slot that is open) unless it moves it on, malformed and `error` frames included.
+    let named = serde_json::from_slice::<Named>(body)
+        .ok()
+        .and_then(|n| n.pairing_id);
+    let id = named.or_else(|| slots.keys().next().cloned());
+    let slot = id.as_ref().and_then(|id| slots.remove(id));
+    let frame: Frame = serde_json::from_slice(body).map_err(|_| error("schema.invalid"))?;
+    if let Frame::Error { .. } = frame {
+        return Ok(json!({}));
+    }
+    let (Some(id), Some(mut slot)) = (id, slot) else {
+        return Err(error("meaning.unknown_operation"));
+    };
     let result = match (frame, &slot.stage) {
         (share @ Frame::PairShare { .. }, Stage::Hello) => on_share(state, &mut slot, share),
         (Frame::PairConfirm { confirm, .. }, Stage::Replied { .. }) => {
@@ -224,7 +234,9 @@ fn on_share(state: &HubState, slot: &mut Slot, frame: Frame) -> Reply {
             .version
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b));
-    let caps_ok = capabilities.len() <= 32
+    let unique: std::collections::HashSet<&String> = capabilities.iter().collect();
+    let caps_ok = capabilities.len() <= 64
+        && unique.len() == capabilities.len()
         && capabilities.iter().all(|c| {
             (1..=64).contains(&c.len())
                 && c.as_bytes()[0].is_ascii_lowercase()

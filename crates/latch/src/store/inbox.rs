@@ -6,8 +6,43 @@ use super::grants::GrantScope;
 use super::queries_inbox as q;
 use super::{Store, StoreError};
 
-/// Most devices a Hub lists.
-pub const MAX_DEVICES: i64 = 64;
+/// Where a page of a listing ends: the last entry's sort key. The first page starts after
+/// [`Cursor::START`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cursor {
+    pub at_ms: i64,
+    pub key: Vec<u8>,
+}
+
+impl Cursor {
+    pub const START: Self = Self {
+        at_ms: i64::MIN,
+        key: Vec::new(),
+    };
+
+    /// `"<at_ms>.<hex key>"`, opaque to callers.
+    #[must_use]
+    pub fn encode(&self) -> String {
+        let hex: String = self.key.iter().map(|b| format!("{b:02x}")).collect();
+        format!("{}.{hex}", self.at_ms)
+    }
+
+    #[must_use]
+    pub fn decode(text: &str) -> Option<Self> {
+        let (at, hex) = text.split_once('.')?;
+        if hex.len() % 2 != 0 || hex.len() > 256 {
+            return None;
+        }
+        let key = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+            .collect::<Option<Vec<u8>>>()?;
+        Some(Self {
+            at_ms: at.parse().ok()?,
+            key,
+        })
+    }
+}
 
 /// A device paired to the inbox by SEAM's SPAKE2+ pairing. Its Ed25519 key signs every
 /// inbox request it makes; approvals still need the operator's passkey.
@@ -46,11 +81,16 @@ impl Store {
             .transpose()
     }
 
-    /// Devices that are still paired, oldest first.
-    pub fn list_inbox_devices(&self) -> Result<Vec<InboxDevice>, StoreError> {
+    /// Up to `limit` devices that are still paired, oldest first, after `after`.
+    pub fn list_inbox_devices(
+        &self,
+        after: &Cursor,
+        limit: i64,
+    ) -> Result<Vec<InboxDevice>, StoreError> {
         self.ensure_inbox_tables()?;
+        let kid = String::from_utf8_lossy(&after.key);
         let mut stmt = self.conn.prepare(q::LIST_INBOX_DEVICES)?;
-        let rows = stmt.query_map(params![0i64, MAX_DEVICES], map_device)?;
+        let rows = stmt.query_map(params![after.at_ms, kid, limit], map_device)?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row??);
@@ -67,14 +107,40 @@ impl Store {
             == 1)
     }
 
-    /// Records the standing grant a gate's approval may create (see `store::grants`).
-    pub fn put_inbox_offer(&self, gate_id: [u8; 16], scope: &GrantScope) -> Result<(), StoreError> {
+    /// Up to `limit` waiting gates, soonest expiry first, after `after`.
+    pub fn list_inbox_gates(
+        &self,
+        now_ms: i64,
+        after: &Cursor,
+        limit: i64,
+    ) -> Result<Vec<super::m2::GateRow>, StoreError> {
+        self.ensure_inbox_tables()?;
+        let mut stmt = self.conn.prepare(q::LIST_INBOX_GATES)?;
+        let rows = stmt.query_map(
+            params![now_ms, after.at_ms, after.key, limit],
+            super::m2::map_gate_row,
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row??);
+        }
+        Ok(out)
+    }
+
+    /// Records the standing grant a gate's approval may create (see `store::grants`). An
+    /// offer is fixed once made, so the person approves exactly the scope they were shown:
+    /// returns whether the gate now offers `scope` (`false` if it already offers another).
+    pub fn put_inbox_offer(
+        &self,
+        gate_id: [u8; 16],
+        scope: &GrantScope,
+    ) -> Result<bool, StoreError> {
         if !scope.is_valid() {
             return Err(StoreError::InvalidGrant);
         }
         self.ensure_inbox_tables()?;
         self.conn.execute(
-            q::UPSERT_INBOX_OFFER,
+            q::INSERT_INBOX_OFFER,
             params![
                 gate_id.as_slice(),
                 scope.agent,
@@ -83,7 +149,7 @@ impl Store {
                 scope.class
             ],
         )?;
-        Ok(())
+        Ok(self.get_inbox_offer(gate_id)?.as_ref() == Some(scope))
     }
 
     /// The standing grant offered beside a gate, if any.

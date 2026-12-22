@@ -234,7 +234,7 @@ fn first_positional_arg(args: &[String]) -> Option<String> {
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
-        if matches!(a, "--state-dir" | "--config" | "--label") {
+        if matches!(a, "--state-dir" | "--config") {
             i += 2;
             continue;
         }
@@ -260,7 +260,23 @@ pub async fn cmd_hub_inbox(args: &[String]) -> ExitCode {
         return usage();
     };
     let rest = &args[1..];
-    let arg = first_positional_arg(rest);
+    // A device ID is base64url and may start with `-`, so only the known flags and their
+    // values are skipped; whatever else is given is the operand.
+    let mut operands = Vec::new();
+    let mut i = 0;
+    while i < rest.len() {
+        if matches!(rest[i].as_str(), "--state-dir" | "--config" | "--label") {
+            i += 2;
+        } else {
+            operands.push(rest[i].clone());
+            i += 1;
+        }
+    }
+    let arg = match operands.len() {
+        0 => None,
+        1 => operands.pop(),
+        _ => return usage(),
+    };
     let request = match (action.as_str(), arg) {
         ("pair", None) => InboxCtl::Pair {
             label: flag_value(rest, "--label").unwrap_or_else(|| "phone".to_owned()),

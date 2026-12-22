@@ -13,33 +13,37 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::device::Call;
-use crate::action_card::ActionCard;
 use crate::custody::oauth::now_unix_ms;
 use crate::gate::{format_gate_id, parse_gate_id};
 use crate::hub::passkey::{configured_origin, relying_party};
 use crate::hub::state::HubState;
 use crate::presence::{self, Enrollment, Proof};
 use crate::store::Store;
-use crate::store::grants::DEFAULT_GRANT_TTL_MS;
+use crate::store::grants::{DEFAULT_GRANT_TTL_MS, GrantScope};
 use crate::store::m2::{GateRow, GateStatus};
 
 /// How long a started ceremony may take.
 const CEREMONY_SECS: u64 = 180;
 const MAX_CEREMONIES: usize = 64;
-const MAX_LISTED_GATES: i64 = 50;
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Op {
     List,
+    More {
+        of: super::listing::Of,
+        after: String,
+    },
+    /// `remember` is the standing grant offered beside the gate, exactly as shown, when the
+    /// person chose to remember it.
     ApproveStart {
         gate: String,
+        #[serde(default)]
+        remember: Option<GrantScope>,
     },
     ApproveFinish {
         ticket: String,
         response: Value,
-        #[serde(default)]
-        remember: bool,
     },
     Deny {
         gate: String,
@@ -66,9 +70,10 @@ pub(super) struct Ceremony {
 
 enum Pending {
     Approve {
-        gate: GateRow,
+        gate: Box<GateRow>,
         nonce: Vec<u8>,
         issued: u64,
+        remember: Option<GrantScope>,
     },
     Enroll(RegistrationState),
 }
@@ -88,13 +93,12 @@ fn unavailable<E>(_: E) -> (StatusCode, Value) {
 
 pub(super) async fn handle(state: &HubState, call: Call) -> Reply {
     match call.op {
-        Op::List => list(state, &call.kid),
-        Op::ApproveStart { gate } => approve_start(state, &call.kid, &gate),
-        Op::ApproveFinish {
-            ticket,
-            response,
-            remember,
-        } => approve_finish(state, &call.kid, &ticket, response, remember),
+        Op::List => super::listing::list(state, &call.kid),
+        Op::More { of, after } => super::listing::more(state, &call.kid, of, &after),
+        Op::ApproveStart { gate, remember } => approve_start(state, &call.kid, &gate, remember),
+        Op::ApproveFinish { ticket, response } => {
+            approve_finish(state, &call.kid, &ticket, response)
+        }
         Op::Deny { gate } => {
             let id = parse_gate_id(&gate).map_err(|_| fail(StatusCode::BAD_REQUEST, "bad id"))?;
             match state.gates.decide(id, false, state.hub_owner_id) {
@@ -112,67 +116,6 @@ pub(super) async fn handle(state: &HubState, call: Call) -> Reply {
             .map(|()| json!({ "unpaired": kid }))
             .map_err(|m| fail(StatusCode::CONFLICT, &m)),
     }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn list(state: &HubState, kid: &str) -> Reply {
-    let store = Store::open(&state.db_path).map_err(unavailable)?;
-    let now = now_unix_ms();
-    let mut items = Vec::new();
-    for gate in store
-        .list_pending_gates(now, MAX_LISTED_GATES)
-        .map_err(unavailable)?
-    {
-        let card = ActionCard::decode_storage(&gate.display_summary);
-        let offer = store.get_inbox_offer(gate.id).map_err(unavailable)?;
-        items.push(json!({
-            "kind": "permission",
-            "id": format_gate_id(gate.id),
-            "route": gate.route,
-            "headline": card.headline,
-            "verb": card.action_verb,
-            "fields": card.fields,
-            "destructive": card.destructive,
-            "details": card.render_details(&gate.request_digest, false).trim(),
-            "digest": hex(&gate.request_digest),
-            "expires_at_ms": gate.expires_at_ms,
-            "offer": offer,
-        }));
-    }
-    let grants: Vec<Value> = store
-        .list_standing_grants(now)
-        .map_err(unavailable)?
-        .into_iter()
-        .map(|g| {
-            json!({
-                "id": Uuid::from_bytes(g.id).to_string(),
-                "agent": g.scope.agent,
-                "identity": g.scope.identity,
-                "origin": g.scope.origin,
-                "class": g.scope.class,
-                "expires_at_ms": g.expires_at_ms,
-            })
-        })
-        .collect();
-    let devices: Vec<Value> = store
-        .list_inbox_devices()
-        .map_err(unavailable)?
-        .into_iter()
-        .map(|d| json!({"kid": d.kid, "label": d.label, "paired_at_ms": d.paired_at_ms, "this": d.kid == kid}))
-        .collect();
-    let passkey = presence::load(&state.db_path)
-        .map_err(unavailable)?
-        .is_some();
-    Ok(json!({
-        "items": items,
-        "grants": grants,
-        "devices": devices,
-        "passkey": passkey,
-        "now_ms": now,
-    }))
 }
 
 fn store_ceremony(state: &HubState, ceremony: Ceremony) -> Result<String, (StatusCode, Value)> {
@@ -216,7 +159,26 @@ fn take_ceremony(
     Ok(ceremony)
 }
 
-fn approve_start(state: &HubState, kid: &str, gate: &str) -> Reply {
+/// Refuses `remember` unless it is exactly the offer the gate carries.
+fn check_offer(
+    store: &Store,
+    gate: [u8; 16],
+    remember: Option<&GrantScope>,
+) -> Result<(), (StatusCode, Value)> {
+    let Some(shown) = remember else {
+        return Ok(());
+    };
+    if store.get_inbox_offer(gate).map_err(unavailable)?.as_ref() == Some(shown) {
+        Ok(())
+    } else {
+        Err(fail(
+            StatusCode::CONFLICT,
+            "this request offers no such standing grant; reload",
+        ))
+    }
+}
+
+fn approve_start(state: &HubState, kid: &str, gate: &str, remember: Option<GrantScope>) -> Reply {
     let origin =
         configured_origin(state).map_err(|_| fail(StatusCode::CONFLICT, "set hub.public_url"))?;
     let Some(Enrollment::Hub {
@@ -233,8 +195,10 @@ fn approve_start(state: &HubState, kid: &str, gate: &str) -> Reply {
         ));
     }
     let id = parse_gate_id(gate).map_err(|_| fail(StatusCode::BAD_REQUEST, "bad id"))?;
-    let gate = Store::open(&state.db_path)
-        .and_then(|s| s.get_gate_by_id(id))
+    let store = Store::open(&state.db_path).map_err(unavailable)?;
+    check_offer(&store, id, remember.as_ref())?;
+    let gate = store
+        .get_gate_by_id(id)
         .map_err(unavailable)?
         .filter(|g| g.status == GateStatus::Pending as i64 && g.expires_at_ms > now_unix_ms())
         .ok_or_else(|| fail(StatusCode::CONFLICT, "already decided or expired"))?;
@@ -251,27 +215,23 @@ fn approve_start(state: &HubState, kid: &str, gate: &str) -> Reply {
             started: Instant::now(),
             origin,
             pending: Pending::Approve {
-                gate,
+                gate: Box::new(gate),
                 nonce,
                 issued,
+                remember,
             },
         },
     )?;
     Ok(json!({ "ticket": ticket, "get": options }))
 }
 
-fn approve_finish(
-    state: &HubState,
-    kid: &str,
-    ticket: &str,
-    response: Value,
-    remember: bool,
-) -> Reply {
+fn approve_finish(state: &HubState, kid: &str, ticket: &str, response: Value) -> Reply {
     let ceremony = take_ceremony(state, kid, ticket)?;
     let Pending::Approve {
         gate,
         nonce,
         issued,
+        remember,
     } = ceremony.pending
     else {
         return Err(fail(
@@ -296,23 +256,35 @@ fn approve_finish(
             "the passkey did not confirm this request",
         )
     })?;
-    match state.gates.decide(gate.id, true, state.hub_owner_id) {
-        Ok(true) => {}
-        Ok(false) => return Err(fail(StatusCode::CONFLICT, "already decided or expired")),
-        Err(e) => return Err(unavailable(e)),
-    }
-    let mut grant = None;
-    if remember {
-        let store = Store::open(&state.db_path).map_err(unavailable)?;
-        if let Some(scope) = store.get_inbox_offer(gate.id).map_err(unavailable)? {
-            let now = now_unix_ms();
-            let id = store
-                .insert_standing_grant(&scope, now, now + DEFAULT_GRANT_TTL_MS, Some(gate.id))
-                .map_err(unavailable)?;
-            grant = Some(Uuid::from_bytes(id).to_string());
+    // The grant is written first and withdrawn if the approval does not land, so a reply
+    // of success always means both happened and a failure means the gate was not approved.
+    let store = Store::open(&state.db_path).map_err(unavailable)?;
+    check_offer(&store, gate.id, remember.as_ref())?;
+    let now = now_unix_ms();
+    let grant = match &remember {
+        Some(scope) => Some(
+            store
+                .insert_standing_grant(scope, now, now + DEFAULT_GRANT_TTL_MS, Some(gate.id))
+                .map_err(unavailable)?,
+        ),
+        None => None,
+    };
+    let decided = state.gates.decide(gate.id, true, state.hub_owner_id);
+    if !matches!(decided, Ok(true)) {
+        if let Some(id) = grant
+            && let Err(error) = store.revoke_standing_grant(id, now_unix_ms())
+        {
+            tracing::error!(%error, "could not withdraw the grant of an approval that failed");
         }
+        return Err(match decided {
+            Err(e) => unavailable(e),
+            _ => fail(StatusCode::CONFLICT, "already decided or expired"),
+        });
     }
-    Ok(json!({ "approved": format_gate_id(gate.id), "grant": grant }))
+    Ok(json!({
+        "approved": format_gate_id(gate.id),
+        "grant": grant.map(|id| Uuid::from_bytes(id).to_string()),
+    }))
 }
 
 fn enroll_start(state: &HubState, kid: &str) -> Reply {
@@ -381,41 +353,4 @@ pub(super) fn unpair(state: &HubState, kid: &str) -> Result<(), String> {
         Ok(false) => Err(format!("no paired device {kid}")),
         Err(e) => Err(e.to_string()),
     }
-}
-
-pub(super) fn devices_text(state: &HubState) -> Result<String, String> {
-    let store = Store::open(&state.db_path).map_err(|e| e.to_string())?;
-    let devices = store.list_inbox_devices().map_err(|e| e.to_string())?;
-    if devices.is_empty() {
-        return Ok("No paired devices".into());
-    }
-    Ok(devices
-        .iter()
-        .map(|d| format!("{}  {}", d.kid, d.label))
-        .collect::<Vec<_>>()
-        .join("\n"))
-}
-
-pub(super) fn grants_text(state: &HubState) -> Result<String, String> {
-    let store = Store::open(&state.db_path).map_err(|e| e.to_string())?;
-    let now = now_unix_ms();
-    let grants = store.list_standing_grants(now).map_err(|e| e.to_string())?;
-    if grants.is_empty() {
-        return Ok("No standing grants".into());
-    }
-    Ok(grants
-        .iter()
-        .map(|g| {
-            let days = (g.expires_at_ms - now) / 86_400_000;
-            format!(
-                "{}  {} on {} at {}: {} ({days} days left)",
-                Uuid::from_bytes(g.id),
-                g.scope.agent,
-                g.scope.identity,
-                g.scope.origin,
-                g.scope.class
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n"))
 }

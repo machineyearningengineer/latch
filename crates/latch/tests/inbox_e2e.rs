@@ -1,371 +1,127 @@
-//! The approval inbox end to end: a real `latch hub serve`, a software device that pairs with
-//! SEAM's SPAKE2+ (latch-seam's prover) and signs its requests, and a software passkey.
+//! The approval inbox end to end: pairing, signed requests, one passkey ceremony per
+//! approval, standing grants.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
-use ed25519_dalek::{Signer, SigningKey};
-use http::{HeaderMap, Method, StatusCode};
-use latch::{
-    custody::oauth::now_unix_ms,
-    pipe::tunnel::HubH2Client,
-    store::{
-        Store,
-        grants::GrantScope,
-        m2::{GateRow, NewLease},
-    },
-};
-use latch_seam::pairing;
-use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use std::{path::Path, process::Command, time::Duration};
-use uuid::Uuid;
-
-struct Hub {
-    _dir: tempfile::TempDir,
-    home: std::path::PathBuf,
-    origin: String,
-    client: HubH2Client,
-    _child: tokio::process::Child,
-}
-
-async fn start_hub() -> Hub {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
-    let home = dir.path().to_owned();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let origin = format!("https://localhost:{port}");
-    let config = home.join("hub.toml");
-    std::fs::write(
-        &config,
-        format!("[hub]\nbind = \"127.0.0.1:{port}\"\npublic_url = \"{origin}\"\n"),
-    )
-    .unwrap();
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_latch"))
-        .args(["hub", "serve", "--state-dir"])
-        .arg(&home)
-        .arg("--config")
-        .arg(config)
-        .arg("--master-key-file")
-        .arg(home.join("master.key"))
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    for _ in 0..200 {
-        assert!(child.try_wait().unwrap().is_none());
-        if home.join("hub-ctl.sock").exists() && home.join("hub-tls.crt").exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    let client = HubH2Client::connect(
-        &origin,
-        Some(&std::fs::read(home.join("hub-tls.crt")).unwrap()),
-    )
-    .await
-    .unwrap();
-    Hub {
-        _dir: dir,
-        home,
-        origin,
-        client,
-        _child: child,
-    }
-}
-
-fn cli(home: &Path, args: &[&str]) -> (bool, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_latch"))
-        .args(["hub", "inbox"])
-        .args(args)
-        .arg("--state-dir")
-        .arg(home)
-        .output()
-        .unwrap();
-    let text = String::from_utf8_lossy(if out.status.success() {
-        &out.stdout
-    } else {
-        &out.stderr
-    })
-    .into_owned();
-    (out.status.success(), text)
-}
-
-/// Opens a pairing slot and returns its six digits.
-fn open_pairing(home: &Path) -> String {
-    let (ok, text) = cli(home, &["pair", "--label", "test phone"]);
-    assert!(ok, "{text}");
-    assert!(text.contains("/v1/inbox/"), "{text}");
-    let code = text.split("Code: ").nth(1).unwrap();
-    code.chars().take(7).filter(char::is_ascii_digit).collect()
-}
-
-async fn post(hub: &mut Hub, path: &str, body: &[u8], headers: HeaderMap) -> (StatusCode, Value) {
-    let mut h = headers;
-    h.insert("origin", hub.origin.parse().unwrap());
-    h.insert("content-type", "application/json".parse().unwrap());
-    let (status, bytes) = hub
-        .client
-        .send_json(Method::POST, path, Some(body.to_vec().into()), h)
-        .await
-        .unwrap();
-    (
-        status,
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-    )
-}
-
-async fn pair_step(hub: &mut Hub, frame: Value) -> (StatusCode, Value) {
-    post(
-        hub,
-        "/v1/inbox/pair",
-        frame.to_string().as_bytes(),
-        HeaderMap::new(),
-    )
-    .await
-}
-
-/// Pairs a software device as SEAM's prover. With `tamper`, sends a wrong confirmation.
-async fn pair(
-    hub: &mut Hub,
-    code: &str,
-    device: &SigningKey,
-    tamper: bool,
-) -> Result<String, Value> {
-    let (status, hello) = pair_step(hub, json!({"start": true})).await;
-    if status != StatusCode::OK {
-        return Err(hello);
-    }
-    assert_eq!(hello["type"], "pair_hello");
-    let id = hello["pairing_id"].as_str().unwrap().to_owned();
-    let secrets = pairing::derive(code, &id).unwrap();
-    let x: [u8; 32] = Sha256::digest(b"inbox test scalar").into();
-    let share_p = pairing::prover_share(&x, &secrets.w0);
-    let caps = ["seam.pairing"];
-    let key = device.verifying_key().to_bytes();
-    let (status, reply) = pair_step(
-        hub,
-        json!({"type": "pair_share", "generation": "seam/v1", "tool": {"name": "inbox-test", "version": "1"},
-               "capabilities": caps, "pairing_id": id, "key": B64.encode(key), "share": B64.encode(share_p)}),
-    )
-    .await;
-    if status != StatusCode::OK {
-        return Err(reply);
-    }
-    let share_v = pairing::share_from_wire(reply["share"].as_str().unwrap()).unwrap();
-    let hub_key = B64.decode(reply["key"].as_str().unwrap()).unwrap();
-    let cap = latch_seam::types::Capability::try_from("seam.pairing").unwrap();
-    let ctx = pairing::context(
-        "seam/v1",
-        &id,
-        std::slice::from_ref(&cap),
-        std::slice::from_ref(&cap),
-    );
-    let parties = pairing::Parties {
-        context: &ctx,
-        prover_key: &key,
-        verifier_key: &hub_key,
-        share_p: &share_p,
-        share_v: &share_v,
-    };
-    let keys = pairing::prover_finish(&x, &secrets, &parties).unwrap();
-    // The prover checks the Hub's confirmation; a wrong code fails here.
-    if !tamper {
-        pairing::check_confirmation(
-            &keys.k_confirm_v,
-            &share_p,
-            reply["confirm"].as_str().unwrap(),
-        )
-        .unwrap();
-    }
-    let mut confirm = keys.confirm_p;
-    if tamper {
-        confirm[0] ^= 1;
-    }
-    let (status, done) = pair_step(
-        hub,
-        json!({"type": "pair_confirm", "pairing_id": id, "confirm": B64.encode(confirm)}),
-    )
-    .await;
-    if status != StatusCode::OK {
-        return Err(done);
-    }
-    Ok(done["paired"].as_str().unwrap().to_owned())
-}
-
-struct Device {
-    key: SigningKey,
-    kid: String,
-}
-
-fn signed(hub: &Hub, device: &Device, op: Value, nonce: &str, at: i64) -> (Vec<u8>, HeaderMap) {
-    let body = json!({"kid": device.kid, "at": at, "nonce": nonce, "op": op}).to_string();
-    let mut message = b"latch-inbox/v1/request\0".to_vec();
-    message.extend_from_slice(hub.origin.as_bytes());
-    message.push(0);
-    message.extend_from_slice(body.as_bytes());
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        "x-latch-signature",
-        B64.encode(device.key.sign(&message).to_bytes())
-            .parse()
-            .unwrap(),
-    );
-    (body.into_bytes(), headers)
-}
-
-async fn api(hub: &mut Hub, device: &Device, op: Value) -> (StatusCode, Value) {
-    let nonce = B64.encode(Uuid::now_v7().as_bytes());
-    let (body, headers) = signed(hub, device, op, &nonce, now_unix_ms());
-    post(hub, "/v1/inbox/api", &body, headers).await
-}
-
-// Minimal Ed25519 software authenticator: CTAP2 none attestation, UP + UV.
-fn authenticator(origin: &str, challenge: &Value, register: bool) -> Value {
-    let key = SigningKey::from_bytes(&[7; 32]);
-    let op = if register {
-        "webauthn.create"
-    } else {
-        "webauthn.get"
-    };
-    let client =
-        json!({"type":op,"challenge":challenge,"origin":origin,"crossOrigin":false}).to_string();
-    let mut data = Sha256::digest(b"localhost").to_vec();
-    let id = [9; 16];
-    let mut response = json!({"id":B64.encode(id),"clientDataJSON":B64.encode(&client)});
-    if register {
-        data.extend([0x45, 0, 0, 0, 0]);
-        data.extend([0; 16]);
-        data.extend([0, 16]);
-        data.extend(id);
-        data.extend([0xa4, 1, 1, 3, 0x27, 0x20, 6, 0x21, 0x58, 32]);
-        data.extend(key.verifying_key().to_bytes());
-        let mut att = b"\xa3\x63fmt\x64none\x67attStmt\xa0\x68authData\x58".to_vec();
-        att.push(u8::try_from(data.len()).unwrap());
-        att.extend(data);
-        response["attestationObject"] = B64.encode(att).into();
-    } else {
-        data.extend([5, 0, 0, 0, 1]);
-        response["authenticatorData"] = B64.encode(&data).into();
-        data.extend(Sha256::digest(client));
-        response["signature"] = B64.encode(key.sign(&data).to_bytes()).into();
-    }
-    response
-}
-
-fn pending(store: &Store, id: u8, ttl_ms: i64) -> GateRow {
-    let now = now_unix_ms();
-    let hash = [3; 32];
-    store.put_policy(hash, &hash).unwrap();
-    let lease = [id; 16];
-    store
-        .insert_lease(&NewLease {
-            id: lease,
-            root_lease_id: lease,
-            parent_id: None,
-            principal_id: store.ensure_local_owner(now).unwrap(),
-            policy_hash: hash,
-            budget_micros: None,
-            expires_at_ms: now + 60_000,
-        })
-        .unwrap();
-    store
-        .create_or_get_gate(
-            lease,
-            "shop",
-            [id; 32],
-            "Place order",
-            now + ttl_ms,
-            now,
-            50,
-        )
-        .unwrap()
-        .unwrap()
-}
-
-fn gate_id(gate: &GateRow) -> String {
-    Uuid::from_bytes(gate.id).to_string()
-}
+#[path = "support/inbox.rs"]
+mod support;
+use support::*;
 
 #[tokio::test]
-async fn paired_device_lists_and_approves_with_one_passkey_ceremony() {
-    let mut hub = start_hub().await;
+async fn pairing_burns_a_code_on_any_failure_and_pins_one_key() {
+    let mut hub = start_hub("").await;
     let home = hub.home.clone();
+    let phone = SigningKey::from_bytes(&[1; 32]);
 
-    // A wrong code fails the confirmation and burns the slot: no second try.
+    // A wrong code: the page sees the Hub's confirmation fail and gives up, which burns the
+    // code, so the right code no longer works either.
     let code = open_pairing(&home);
     let wrong = format!("{:06}", (code.parse::<u32>().unwrap() + 1) % 1_000_000);
-    let phone = SigningKey::from_bytes(&[1; 32]);
-    assert_eq!(
-        pair(&mut hub, &wrong, &phone, true).await.unwrap_err()["tag"],
-        "auth.bad_confirmation"
+    assert!(
+        pair(&mut hub, &wrong, &phone, Finish::Honest)
+            .await
+            .is_err()
     );
-    assert_eq!(
-        pair(&mut hub, &code, &phone, false).await.unwrap_err()["tag"],
-        "meaning.unknown_operation"
+    let burned = pair(&mut hub, &code, &phone, Finish::Honest).await;
+    assert_eq!(burned.unwrap_err()["tag"], "meaning.unknown_operation");
+
+    // A forged confirmation, and a malformed frame, burn the code too.
+    let code = open_pairing(&home);
+    let forged = pair(&mut hub, &code, &phone, Finish::Forge).await;
+    assert_eq!(forged.unwrap_err()["tag"], "auth.bad_confirmation");
+    assert!(pair(&mut hub, &code, &phone, Finish::Honest).await.is_err());
+    let code = open_pairing(&home);
+    let (_, hello) = pair_step(&mut hub, json!({"start": true})).await;
+    let junk = json!({"type": "pair_share", "pairing_id": hello["pairing_id"], "extra": 1});
+    assert_eq!(pair_step(&mut hub, junk).await.1["tag"], "schema.invalid");
+    assert!(pair(&mut hub, &code, &phone, Finish::Honest).await.is_err());
+
+    // A new code replaces an open one, so the page never has to choose between two.
+    let stale = open_pairing(&home);
+    let code = open_pairing(&home);
+    assert!(
+        pair(&mut hub, &stale, &phone, Finish::Honest)
+            .await
+            .is_err()
     );
+    let code_again = open_pairing(&home);
+    assert_ne!(code, code_again);
 
     // The right code pairs, once.
-    let code = open_pairing(&home);
-    let kid = pair(&mut hub, &code, &phone, false).await.unwrap();
+    let kid = pair(&mut hub, &code_again, &phone, Finish::Honest)
+        .await
+        .unwrap();
     assert_eq!(
         kid,
         B64.encode(Sha256::digest(phone.verifying_key().to_bytes()))
     );
-    assert!(pair(&mut hub, &code, &phone, false).await.is_err());
-    let device = Device { key: phone, kid };
+    assert!(
+        pair(&mut hub, &code_again, &phone, Finish::Honest)
+            .await
+            .is_err()
+    );
     let (ok, text) = cli(&home, &["devices"]);
     assert!(ok && text.contains("test phone"), "{text}");
 
+    // A device ID may start with `-`; the CLI still unpairs it, and only that device learns
+    // it was unpaired.
+    let seed = (0u8..=255)
+        .map(|n| [n; 32])
+        .find(|s| {
+            let key = SigningKey::from_bytes(s).verifying_key().to_bytes();
+            B64.encode(Sha256::digest(key)).starts_with('-')
+        })
+        .unwrap();
+    let dash = paired(&mut hub, seed).await;
+    assert!(dash.kid.starts_with('-'));
+    let (ok, text) = cli(&home, &["unpair", &dash.kid]);
+    assert!(ok, "{text}");
+    assert_eq!(
+        api(&mut hub, &dash, json!({"type": "list"})).await.0,
+        StatusCode::GONE
+    );
+    let impostor = Device {
+        key: SigningKey::from_bytes(&[200; 32]),
+        kid: dash.kid.clone(),
+    };
+    assert_eq!(
+        api(&mut hub, &impostor, json!({"type": "list"})).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn paired_device_lists_and_approves_with_one_passkey_ceremony() {
+    let mut hub = start_hub("").await;
+    let home = hub.home.clone();
+    let device = paired(&mut hub, [1; 32]).await;
+
     // Every request is signed, fresh, same-origin and from a paired key.
     let nonce = B64.encode([5u8; 16]);
-    let (body, headers) = signed(
-        &hub,
-        &device,
-        json!({"type": "list"}),
-        &nonce,
-        now_unix_ms(),
-    );
-    assert_eq!(
-        post(&mut hub, "/v1/inbox/api", &body, headers.clone())
-            .await
-            .0,
-        StatusCode::OK
-    );
-    assert_eq!(
-        post(&mut hub, "/v1/inbox/api", &body, headers.clone())
-            .await
-            .0,
-        StatusCode::UNAUTHORIZED
-    );
-    let (stale, stale_headers) = signed(
-        &hub,
-        &device,
-        json!({"type": "list"}),
-        &B64.encode([6u8; 16]),
-        now_unix_ms() - 600_000,
-    );
-    assert_eq!(
-        post(&mut hub, "/v1/inbox/api", &stale, stale_headers)
-            .await
-            .0,
-        StatusCode::UNAUTHORIZED
-    );
+    let list_op = json!({"type": "list"});
+    let (body, headers) = signed(&hub, &device, list_op.clone(), &nonce, now_unix_ms());
+    let sent = post(&mut hub, "/v1/inbox/api", &body, headers.clone()).await;
+    assert_eq!(sent.0, StatusCode::OK);
+    let replayed = post(&mut hub, "/v1/inbox/api", &body, headers).await;
+    assert_eq!(replayed.0, StatusCode::UNAUTHORIZED);
+    let old = now_unix_ms() - 600_000;
+    let (stale, stale_headers) =
+        signed(&hub, &device, list_op.clone(), &B64.encode([6u8; 16]), old);
+    let sent = post(&mut hub, "/v1/inbox/api", &stale, stale_headers).await;
+    assert_eq!(sent.0, StatusCode::UNAUTHORIZED);
     let stranger = Device {
         key: SigningKey::from_bytes(&[2; 32]),
         kid: device.kid.clone(),
     };
     assert_eq!(
-        api(&mut hub, &stranger, json!({"type": "list"})).await.0,
+        api(&mut hub, &stranger, list_op.clone()).await.0,
         StatusCode::UNAUTHORIZED
     );
-    let mut tampered = body.clone();
+    // A changed body under a fresh nonce: only the signature can refuse it.
+    let fresh = B64.encode([7u8; 16]);
+    let (mut tampered, headers) = signed(&hub, &device, list_op.clone(), &fresh, now_unix_ms());
     tampered.extend_from_slice(b" ");
-    assert_eq!(
-        post(&mut hub, "/v1/inbox/api", &tampered, headers).await.0,
-        StatusCode::UNAUTHORIZED
-    );
+    let sent = post(&mut hub, "/v1/inbox/api", &tampered, headers).await;
+    assert_eq!(sent.0, StatusCode::UNAUTHORIZED);
     let mut cross = HeaderMap::new();
     cross.insert("origin", "https://evil.test".parse().unwrap());
     cross.insert("content-type", "application/json".parse().unwrap());
@@ -376,167 +132,134 @@ async fn paired_device_lists_and_approves_with_one_passkey_ceremony() {
         .unwrap();
     assert_eq!(status, StatusCode::FORBIDDEN);
 
-    // No passkey yet: the paired device enrolls the operator's passkey.
-    let (status, list) = api(&mut hub, &device, json!({"type": "list"})).await;
+    // No passkey yet: the paired device enrolls the operator's passkey, once.
+    let (status, list) = api(&mut hub, &device, list_op.clone()).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(list["passkey"], false);
     assert!(list["items"].as_array().unwrap().is_empty());
-    let (_, start) = api(&mut hub, &device, json!({"type": "enroll_start"})).await;
-    let created = authenticator(&hub.origin, &start["create"]["challenge"], true);
-    let (status, _) = api(
-        &mut hub,
-        &device,
-        json!({"type": "enroll_finish", "ticket": start["ticket"], "response": created}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        api(&mut hub, &device, json!({"type": "enroll_start"}))
-            .await
-            .0,
-        StatusCode::CONFLICT
-    );
+    enroll(&mut hub, &device).await;
+    let again = api(&mut hub, &device, json!({"type": "enroll_start"})).await;
+    assert_eq!(again.0, StatusCode::CONFLICT);
 
-    // Two permission requests wait in one list; one offers a standing grant.
+    // Two permission requests wait in one list; one offers a standing grant, fixed once made.
     let store = Store::open(&home.join("state.db")).unwrap();
     let order = pending(&store, 1, 60_000);
     let other = pending(&store, 2, 60_000);
-    let scope = GrantScope {
-        agent: "jobs".into(),
-        identity: "mac-chrome".into(),
-        origin: "https://shop.example".into(),
-        class: "submit".into(),
-    };
-    latch::hub::inbox::offer_standing_grant(&store, order.id, &scope).unwrap();
-    let (_, list) = api(&mut hub, &device, json!({"type": "list"})).await;
+    let scope = shop_scope("https://shop.example");
+    let offer = latch::hub::inbox::offer_standing_grant;
+    assert!(offer(&store, order.id, &scope).unwrap());
+    assert!(offer(&store, order.id, &scope).unwrap());
+    assert!(!offer(&store, order.id, &shop_scope("https://work.example")).unwrap());
+    let (_, list) = api(&mut hub, &device, list_op.clone()).await;
     let items = list["items"].as_array().unwrap();
     assert_eq!(items.len(), 2);
     let shown = items.iter().find(|i| i["id"] == gate_id(&order)).unwrap();
     assert_eq!(shown["kind"], "permission");
     assert_eq!(shown["headline"], "Place order");
     assert_eq!(shown["digest"], "01".repeat(32));
-    assert_eq!(shown["offer"]["class"], "submit");
+    assert_eq!(shown["offer"]["origin"], "https://shop.example");
 
-    // An assertion binds the request it was started for: another gate's ceremony refuses it.
-    let (_, a) = api(
-        &mut hub,
-        &device,
-        json!({"type": "approve_start", "gate": gate_id(&order)}),
-    )
-    .await;
-    let (_, b) = api(
-        &mut hub,
-        &device,
-        json!({"type": "approve_start", "gate": gate_id(&other)}),
-    )
-    .await;
-    let for_b = authenticator(&hub.origin, &b["get"]["challenge"], false);
-    let (status, _) = api(
-        &mut hub,
-        &device,
-        json!({"type": "approve_finish", "ticket": a["ticket"], "response": for_b}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    // The failed ticket is spent.
-    let for_a = authenticator(&hub.origin, &a["get"]["challenge"], false);
-    let (status, _) = api(
-        &mut hub,
-        &device,
-        json!({"type": "approve_finish", "ticket": a["ticket"], "response": for_a}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::GONE);
-    assert!(
-        store
-            .consume_approved_gate(order.lease_id, order.request_digest, now_unix_ms())
-            .unwrap()
-            .is_none()
-    );
+    // Remembering a scope other than the one offered is refused before any ceremony.
+    let other_scope = shop_scope("https://work.example");
+    let refused = approve_start(&mut hub, &device, &order, Some(&other_scope)).await;
+    assert_eq!(refused.0, StatusCode::CONFLICT);
 
-    // One ceremony approves exactly one use, and "remember" creates exactly the offered grant.
-    let (_, a) = api(
-        &mut hub,
-        &device,
-        json!({"type": "approve_start", "gate": gate_id(&order)}),
-    )
-    .await;
-    let for_a = authenticator(&hub.origin, &a["get"]["challenge"], false);
-    let (status, done) = api(&mut hub, &device, json!({"type": "approve_finish", "ticket": a["ticket"], "response": for_a, "remember": true})).await;
+    // An assertion binds the request it was started for: another gate's ceremony refuses it,
+    // and the failed ticket is spent.
+    let (_, a) = approve_start(&mut hub, &device, &order, Some(&scope)).await;
+    let (_, b) = approve_start(&mut hub, &device, &other, None).await;
+    let crossed = approve_finish(&mut hub, &device, &a, &b).await;
+    assert_eq!(crossed.0, StatusCode::FORBIDDEN);
+    let spent = approve_finish(&mut hub, &device, &a, &a).await;
+    assert_eq!(spent.0, StatusCode::GONE);
+    assert!(!consume(&store, &order));
+
+    // A ceremony belongs to the device that started it.
+    let laptop = paired(&mut hub, [9; 32]).await;
+    let (_, a) = approve_start(&mut hub, &device, &order, Some(&scope)).await;
+    let theirs = approve_finish(&mut hub, &laptop, &a, &a).await;
+    assert_eq!(theirs.0, StatusCode::GONE);
+
+    // One ceremony approves exactly one use and creates exactly the offered grant; its
+    // ticket cannot be used again.
+    let (status, done) = approve_finish(&mut hub, &device, &a, &a).await;
     assert_eq!(status, StatusCode::OK, "{done}");
-    assert_eq!(
-        store
-            .consume_approved_gate(order.lease_id, order.request_digest, now_unix_ms())
-            .unwrap(),
-        Some(order.id)
-    );
-    assert!(
-        store
-            .consume_approved_gate(order.lease_id, order.request_digest, now_unix_ms())
-            .unwrap()
-            .is_none()
-    );
+    assert!(consume(&store, &order));
+    assert!(!consume(&store, &order));
     let grant = store
         .find_standing_grant(&scope, now_unix_ms())
         .unwrap()
         .unwrap();
     assert_eq!(grant.source_gate, Some(order.id));
+    assert_eq!(done["grant"], Uuid::from_bytes(grant.id).to_string());
+    let reused = approve_finish(&mut hub, &device, &a, &a).await;
+    assert_eq!(reused.0, StatusCode::GONE);
 
     // Deny needs no passkey, and a denied request is never approved afterwards.
-    assert_eq!(
-        api(
-            &mut hub,
-            &device,
-            json!({"type": "deny", "gate": gate_id(&other)})
-        )
-        .await
-        .0,
-        StatusCode::OK
-    );
-    let for_b = authenticator(&hub.origin, &b["get"]["challenge"], false);
-    let (status, _) = api(
-        &mut hub,
-        &device,
-        json!({"type": "approve_finish", "ticket": b["ticket"], "response": for_b}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert!(
-        store
-            .consume_approved_gate(other.lease_id, other.request_digest, now_unix_ms())
-            .unwrap()
-            .is_none()
-    );
+    let deny = json!({"type": "deny", "gate": gate_id(&other)});
+    assert_eq!(api(&mut hub, &device, deny).await.0, StatusCode::OK);
+    let late = approve_finish(&mut hub, &device, &b, &b).await;
+    assert_eq!(late.0, StatusCode::CONFLICT);
+    assert!(!consume(&store, &other));
 
-    // An expired request cannot be approved.
-    let late = pending(&store, 3, 300);
+    // Approving without ticking the offer creates no grant.
+    let plain = pending(&store, 4, 60_000);
+    let plain_scope = shop_scope("https://plain.example");
+    assert!(offer(&store, plain.id, &plain_scope).unwrap());
+    let (_, p) = approve_start(&mut hub, &device, &plain, None).await;
+    let (status, done) = approve_finish(&mut hub, &device, &p, &p).await;
+    assert_eq!(
+        (status, done["grant"].clone()),
+        (StatusCode::OK, Value::Null)
+    );
+    let none = store.find_standing_grant(&plain_scope, now_unix_ms());
+    assert!(none.unwrap().is_none());
+
+    // An expired request cannot be approved, before or during the ceremony; no grant is left.
+    let gone = pending(&store, 3, 300);
     tokio::time::sleep(Duration::from_millis(400)).await;
-    assert_eq!(
-        api(
-            &mut hub,
-            &device,
-            json!({"type": "approve_start", "gate": gate_id(&late)})
-        )
-        .await
-        .0,
-        StatusCode::CONFLICT
-    );
+    let before = approve_start(&mut hub, &device, &gone, None).await;
+    assert_eq!(before.0, StatusCode::CONFLICT);
+    let expiring = pending(&store, 5, 1_500);
+    let expiring_scope = shop_scope("https://expiring.example");
+    assert!(offer(&store, expiring.id, &expiring_scope).unwrap());
+    let (_, e) = approve_start(&mut hub, &device, &expiring, Some(&expiring_scope)).await;
+    tokio::time::sleep(Duration::from_millis(1_700)).await;
+    let during = approve_finish(&mut hub, &device, &e, &e).await;
+    assert_ne!(during.0, StatusCode::OK);
+    assert!(!consume(&store, &expiring));
+    let left = store.find_standing_grant(&expiring_scope, now_unix_ms());
+    assert!(left.unwrap().is_none());
 
-    // Standing grants are listed and revoked from the inbox, at once.
-    let (_, list) = api(&mut hub, &device, json!({"type": "list"})).await;
-    let grants = list["grants"].as_array().unwrap();
-    assert_eq!(grants.len(), 1);
-    assert_eq!(grants[0]["origin"], "https://shop.example");
+    // Standing grants are listed, every one of them, and revoked at once.
+    for n in 0..120 {
+        let s = shop_scope(&format!("https://site{n}.example"));
+        store
+            .insert_standing_grant(&s, now_unix_ms(), now_unix_ms() + 86_400_000, None)
+            .unwrap();
+    }
+    let (_, list) = api(&mut hub, &device, list_op.clone()).await;
+    let mut grants = list["grants"].as_array().unwrap().clone();
+    let mut next = list["next"]["grants"].clone();
+    while let Some(after) = next.as_str() {
+        let op = json!({"type": "more", "of": "grants", "after": after});
+        let (_, page) = api(&mut hub, &device, op).await;
+        grants.extend(page["entries"].as_array().unwrap().iter().cloned());
+        next = page["next"].clone();
+    }
+    assert_eq!(grants.len(), 121);
+    let ids: std::collections::HashSet<_> = grants.iter().map(|g| g["id"].clone()).collect();
+    assert_eq!(ids.len(), 121);
     let (ok, text) = cli(&home, &["grants"]);
-    assert!(
-        ok && text.contains("jobs on mac-chrome at https://shop.example: submit"),
-        "{text}"
-    );
-    let id = grants[0]["id"].clone();
+    assert!(ok && text.lines().count() == 121, "{text}");
+    assert!(text.contains("jobs on mac-chrome at https://shop.example: submit"));
+    let shop = grants
+        .iter()
+        .find(|g| g["origin"] == "https://shop.example")
+        .unwrap();
+    let revoke = json!({"type": "revoke_grant", "id": shop["id"]});
     assert_eq!(
-        api(&mut hub, &device, json!({"type": "revoke_grant", "id": id}))
-            .await
-            .0,
+        api(&mut hub, &device, revoke.clone()).await.0,
         StatusCode::OK
     );
     assert!(
@@ -545,18 +268,10 @@ async fn paired_device_lists_and_approves_with_one_passkey_ceremony() {
             .unwrap()
             .is_none()
     );
-    assert_eq!(
-        api(&mut hub, &device, json!({"type": "revoke_grant", "id": id}))
-            .await
-            .0,
-        StatusCode::CONFLICT
-    );
+    assert_eq!(api(&mut hub, &device, revoke).await.0, StatusCode::CONFLICT);
 
     // Unpairing from the CLI cuts the device off at once.
     let (ok, text) = cli(&home, &["unpair", &device.kid]);
     assert!(ok, "{text}");
-    assert_eq!(
-        api(&mut hub, &device, json!({"type": "list"})).await.0,
-        StatusCode::UNAUTHORIZED
-    );
+    assert_eq!(api(&mut hub, &device, list_op).await.0, StatusCode::GONE);
 }
