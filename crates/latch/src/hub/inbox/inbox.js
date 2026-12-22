@@ -41,13 +41,23 @@ async function stored(value) {
 }
 
 async function post(path, body, headers = {}) {
-  const reply = await fetch(path, {
-    method: 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store',
-    headers: { 'Content-Type': 'application/json', ...headers }, body,
-  })
-  let data = {}
-  try { data = await reply.json() } catch { /* empty */ }
-  return { ok: reply.ok, status: reply.status, data }
+  // A Hub that never answers must not hold up the page for ever.
+  const signal = AbortSignal.timeout(30000)
+  try {
+    const reply = await fetch(path, {
+      method: 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store',
+      headers: { 'Content-Type': 'application/json', ...headers }, body, signal,
+    })
+    let data = {}
+    try {
+      data = await reply.json()
+    } catch (error) {
+      if (signal.aborted) throw error
+    }
+    return { ok: reply.ok, status: reply.status, data }
+  } catch (error) {
+    throw signal.aborted ? new Error('The Hub did not answer. Check the connection, then try again.') : error
+  }
 }
 
 // The Hub says this device's key was unpaired.
@@ -378,39 +388,76 @@ async function sendSubscription(sub) {
   await api({ type: 'subscribe', endpoint: json.endpoint, p256dh: json.keys.p256dh, auth: json.keys.auth })
 }
 
-// Whether this browser holds a live subscription for the key last checked.
+// The browser's push calls can wait for ever, for example on a network that blocks its push
+// service. Nothing else on the page waits for them, and each attempt gives up after this. A
+// subscription that arrives later is not used; the next tap or page load finds it.
+const PUSH_LIMIT = 20000
+function limited(work) {
+  let timer
+  const limit = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error('The browser\'s notification service did not answer. Check the network, then try again.')), PUSH_LIMIT)
+  })
+  return Promise.race([work, limit]).finally(() => clearTimeout(timer))
+}
+
+// Whether this browser holds a live subscription for the key last checked. Only the newest
+// attempt may say so.
 let pushChecked = null
 let pushLocal = false
+let pushAttempt = 0
 async function syncPush(data) {
   const can = Boolean(data.vapid) && pushable()
   const granted = can && Notification.permission === 'granted'
   // Once per page load and key: browsers rotate subscriptions, and the Hub
   // may have forgotten this one, so check it locally and send it again.
   if (granted && pushChecked !== data.vapid) {
+    const asked = device
+    const attempt = ++pushAttempt
     pushChecked = data.vapid
+    let found = false
     try {
-      const sub = await subscription(data.vapid, false)
-      pushLocal = Boolean(sub)
+      const sub = await limited(subscription(data.vapid, false))
+      if (device !== asked || attempt !== pushAttempt) return
       if (sub) await sendSubscription(sub)
-    } catch {
-      pushLocal = false
-    }
+      found = Boolean(sub)
+    } catch { /* the button stays available */ }
+    if (device !== asked || attempt !== pushAttempt) return
+    pushLocal = found
   }
   // The button stays until both the Hub and this browser have a subscription.
   el('notify').hidden = !can || (granted && data.push && pushLocal)
 }
 
+// Not an `act`: requests can be approved, denied and refreshed while this waits.
 async function turnOnNotifications() {
-  if (!pushable()) throw new Error('This browser cannot show notifications. On an iPhone, open the inbox from the Home Screen.')
-  const vapid = lastVapid
-  if (await Notification.requestPermission() !== 'granted') {
-    throw new Error('Notifications are blocked. Allow them in the browser settings, then try again.')
+  const button = el('notify-button')
+  if (button.disabled) return
+  button.disabled = true
+  const asked = device
+  try {
+    if (!pushable()) throw new Error('This browser cannot show notifications. On an iPhone, open the inbox from the Home Screen.')
+    const vapid = lastVapid
+    if (await Notification.requestPermission() !== 'granted') {
+      throw new Error('Notifications are blocked. Allow them in the browser settings, then try again.')
+    }
+    if (device !== asked) return
+    pushAttempt += 1
+    pushChecked = vapid
+    pushLocal = false
+    const sub = await limited(subscription(vapid, true))
+    // Unpaired, or paired again, while the browser was asked.
+    if (device !== asked) return
+    await sendSubscription(sub)
+    if (device !== asked) return
+    pushLocal = true
+    el('notify').hidden = true
+    status('Notifications are on.')
+  } catch (error) {
+    if (device === asked) status(error.message, true)
+  } finally {
+    button.disabled = false
+    if (!busy) refresh()
   }
-  await sendSubscription(await subscription(vapid, true))
-  pushChecked = vapid
-  pushLocal = true
-  el('notify').hidden = true
-  status('Notifications are on.')
 }
 
 function showPairing() {
@@ -442,7 +489,7 @@ el('enroll-button').onclick = () => act(el('enroll-button'), async () => {
   await api({ type: 'enroll_finish', ticket: start.ticket, response: credentialJson(credential) })
   status('Passkey created.')
 })
-el('notify-button').onclick = () => act(el('notify-button'), turnOnNotifications)
+el('notify-button').onclick = turnOnNotifications
 document.addEventListener('visibilitychange', () => { if (!document.hidden && !busy) refresh() })
 setInterval(() => { if (!document.hidden && !busy) refresh() }, 15000)
 

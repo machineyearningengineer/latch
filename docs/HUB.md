@@ -252,7 +252,7 @@ The inbox is one page on the Hub, `https://<hub>/v1/inbox/`, where a paired phon
 2. On an iPhone, open the address in Safari, add it to the Home Screen (Share, then Add to Home Screen), and open it from there; the Home Screen app keeps its own storage, so pair it there. Elsewhere, open the address in the browser.
 3. Enter the code. The device and the Hub run SEAM's SPAKE2+ pairing ([seam/README.md](../seam/README.md#pairing)); a wrong code, or any other failure, uses it up. The device keeps a non-extractable Ed25519 key and the Hub pins it.
 4. If the Hub has no passkey yet, tap **Create passkey** on the paired device. Otherwise approvals use the one already enrolled, so choose a synced passkey that reaches the phone.
-5. Tap **Turn on notifications** and allow them. On an iPhone this works only from the Home Screen app (iOS 16.4 or later).
+5. Tap **Turn on notifications** and allow them. On an iPhone this works only from the Home Screen app (iOS 16.4 or later). If the browser's push service does not answer within 20 seconds, the page says so and you can try again; approving and denying work meanwhile.
 
 Each request names its action, target and caller; **Details** shows the raw request and its digest. **Allow with passkey** runs one passkey ceremony whose challenge binds that gate, its request digest and expiry, the same proof as `latch hub gate --passkey`; the approval is used once. **Deny** needs no passkey.
 
