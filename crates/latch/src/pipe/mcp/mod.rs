@@ -10,6 +10,7 @@ mod eval_host;
 pub mod extensions;
 pub mod http;
 pub mod protocol;
+pub mod session;
 pub mod stdio;
 pub mod tasks;
 mod ungated;
@@ -147,6 +148,11 @@ pub(crate) fn reply_error(msg: &Value) -> ReplyError<'_> {
 /// withdrawing the call must assume it ran. A script that has stopped, whose batch failed or
 /// whose earlier call has an unknown outcome sends nothing more.
 pub(crate) fn mark_dispatch() -> Result<(), McpError> {
+    // A session revoked or expired while the call waited (for its process, a session or a
+    // gate) sends nothing.
+    if let Ok(Some(Err(e))) = SESSION.try_with(|check| check.as_ref().map(|c| c.verify())) {
+        return Err(e);
+    }
     eval::note_dispatch().map_err(|reason| McpError::Upstream(format!("not sent: {reason}")))?;
     let _ = SENT.try_with(|sent| sent.store(true, std::sync::atomic::Ordering::SeqCst));
     Ok(())
@@ -156,6 +162,8 @@ tokio::task_local! {
     /// Set once the call the router is running has been written to its upstream, so a call
     /// dropped before its reply is audited as an unknown outcome.
     static SENT: std::sync::Arc<std::sync::atomic::AtomicBool>;
+    /// The agent session the running call belongs to, checked again by [`mark_dispatch`].
+    static SESSION: Option<session::SessionCheck>;
 }
 
 impl McpRouter {
