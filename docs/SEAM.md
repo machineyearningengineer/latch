@@ -717,7 +717,7 @@ decides:
 - the host takes a jar, select or delete only while it could admit an agent
   operation (provider channel up, revocation log synced, a fresh
   heartbeat), so a removed device's jar gets in at most the heartbeat
-  timeout after the removal (P1's bound). Until then a stolen device is a
+  timeout after the removal (P1's bound). Until then a lost device is a
   member: its consent to replace a session counts like any member's, and it
   can put back any session it holds, even one its person logged out of;
   removal does not delete what it put there in time;

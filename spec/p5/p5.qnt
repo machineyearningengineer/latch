@@ -45,19 +45,19 @@
  *   - Time is one counter (`now`) for every process. QMAX stands for the 24
  *     hour offline queue limit and TIMEOUT for C5's 15 seconds of silence.
  *   - Extension-to-host transport is a lossy, reordering set of signed
- *     frames, which an attacker may replay (`replay`). The host's reply to a
+ *     frames, which may be delivered again (`replay`). The host's reply to a
  *     frame reaches the extension with the decision if it is online, or is
  *     lost (`decide(m, false)`); a lost reply means no retry. A contact (the
  *     extension reading the host's signed sync state) is atomic: the reply
  *     carries a state counter and an extension ignores one older than the
  *     last it applied (F1's obligation).
- *   - A device whose key the provider revoked is treated as stolen: it keeps
- *     its key and may send a jar with the fields the attacker chooses
- *     (`rogue`): any session the site ever issued, any logout count, and the
+ *   - A device whose key the provider revoked is treated as lost: a copy of
+ *     its key may send a jar with the fields its holder chooses
+ *     (`fromCopy`): any session the site ever issued, any logout count, and the
  *     person's consent to replace. Until the host hears of the removal it is
  *     a member like any other, so such a jar can be imported within P1's
  *     bound (removalBound), and never after. The logout property speaks of
- *     honest frames only: a stolen device may put back a session its person
+ *     honest frames only: a lost device may put back a session its person
  *     logged out of. Removal does not delete what it put there in time; the
  *     person signs out on the host.
  *   - Member devices are honest: they follow the extension rules below.
@@ -144,7 +144,7 @@ module p5 {
   pure val LONG_AGO = -100
   // A browser session the person made by signing in on the host.
   pure val LIVE = 9
-  // The highest session token a stolen device may replay.
+  // The highest session token a lost device may replay.
   pure val MAX_TOK = 6
 
   // A device's key ID: re-pairing device d makes generation gen + 1.
@@ -156,10 +156,10 @@ module p5 {
   // logout count. For a jar: hk the sealing key generation, recipe whether
   // the host has its recipe version, t its export time, tok the session
   // inside it and replace whether the person asked to replace a valid
-  // session. dels and rogue (sent by the attacker) are ghost fields.
+  // session. dels and fromCopy (sent by a copy of a removed key) are ghost fields.
   type Msg = {
     kind: str, d: int, gen: int, seq: int, epoch: int, hk: int, recipe: bool,
-    t: int, tok: int, replace: bool, dels: int, lo: int, rogue: bool,
+    t: int, tok: int, replace: bool, dels: int, lo: int, fromCopy: bool,
   }
 
   // A frame from the provider: grant(k), revoke(n, k) or heartbeat(n, t).
@@ -167,10 +167,10 @@ module p5 {
 
   // A session: in the host's browser, or the stored jar. src is the device
   // whose jar it came from, LIVE, or 0 for none; gen the generation of the
-  // key that sent it; lo the logout count its jar carried. del, rogue and id
+  // key that sent it; lo the logout count its jar carried. del, fromCopy and id
   // (one per import) are ghost fields.
-  type Slot = { tok: int, src: int, gen: int, del: int, lo: int, rogue: bool, id: int }
-  pure val EMPTY: Slot = { tok: 0, src: 0, gen: 0, del: 0, lo: 0, rogue: false, id: 0 }
+  type Slot = { tok: int, src: int, gen: int, del: int, lo: int, fromCopy: bool, id: int }
+  pure val EMPTY: Slot = { tok: 0, src: 0, gen: 0, del: 0, lo: 0, fromCopy: false, id: 0 }
 
   type Device = {
     gen: int,
@@ -290,7 +290,7 @@ module p5 {
 
   pure val NOMSG: Msg = {
     kind: "", d: 0, gen: 0, seq: 0, epoch: 0, hk: 0, recipe: false,
-    t: 0, tok: 0, replace: false, dels: 0, lo: 0, rogue: false,
+    t: 0, tok: 0, replace: false, dels: 0, lo: 0, fromCopy: false,
   }
   pure val NOPMSG: PMsg = { kind: "", n: 0, k: 0, t: 0 }
   pure def mk(kind: str, d: int, arg: str): Act = { kind: kind, d: d, arg: arg, m: NOMSG, p: NOPMSG }
@@ -601,7 +601,7 @@ module p5 {
         max(s.delHeard, m.epoch + 1) else s.delHeard,
       kept: s.kept or outcome == "kept" }
     val h0 = st0.host
-    val slot = { tok: m.tok, src: m.d, gen: m.gen, del: m.dels, lo: m.lo, rogue: m.rogue, id: s.nImp + 1 }
+    val slot = { tok: m.tok, src: m.d, gen: m.gen, del: m.dels, lo: m.lo, fromCopy: m.fromCopy, id: s.nImp + 1 }
     val adm = { k: k, at: s.now, granted: s.provider.granted.contains(k), behind: behind,
       revokedHere: h.revoked.contains(k) }
     val st1 =
@@ -625,10 +625,10 @@ module p5 {
       else st0
     // Extension: the host's signed reply carries its sync state, which the
     // extension applies as at a state read (a sync_off reply turns its
-    // switch off at once). A frame the attacker sent replies to the attacker.
+    // switch off at once). A reply to a frame from a copy of the key goes to that copy.
     val dv1 = st1.dev.get(m.d)
     val st2 =
-      if (replied and pairedHere and not(m.rogue) and dv1.online and dv1.paired and dv1.gen == m.gen)
+      if (replied and pairedHere and not(m.fromCopy) and dv1.online and dv1.paired and dv1.gen == m.gen)
         { ...st1, dev: st1.dev.set(m.d, learn(dv1, st1.host, k)) }
       else st1
     all {
@@ -808,13 +808,13 @@ module p5 {
     act' = mk("heartbeat", 0, ""),
   }
 
-  // A stolen device sends, with a key of generation g that latch has
+  // A lost device sends, with a key of generation g that latch has
   // removed (its current key or an earlier one), a frame with the fields
-  // the attacker chooses: a jar with a session it holds (any the site ever
+  // its holder chooses: a jar with a session it holds (any the site ever
   // issued, tok > 0) or a new one for its own account (tok 0), any logout
   // count and the consent to replace; or a logout with any count. Its
   // sequence number is the next the host would take.
-  action rogue(d: int, g: int, isLogout: bool, tok: int, lo: int, replace: bool): bool =
+  action lostKey(d: int, g: int, isLogout: bool, tok: int, lo: int, replace: bool): bool =
     val dv = s.dev.get(d)
     val k = kid(d, g)
     val cur = g == dv.gen
@@ -822,7 +822,7 @@ module p5 {
     val r = if (tok == 0 and not(isLogout)) signIn(s) else (s, tok)
     val m = { ...NOMSG, kind: if (isLogout) "logout" else "jar", d: d, gen: g, seq: seq, epoch: h.epoch,
       hk: h.hk, recipe: true, t: s.now, tok: if (isLogout) 0 else r._2, replace: replace, dels: s.dels,
-      lo: lo, rogue: true }
+      lo: lo, fromCopy: true }
     all {
       1 <= g, g <= dv.gen,
       s.provider.revokedSeq.get(k) != NONE,
@@ -830,10 +830,10 @@ module p5 {
       canFault,
       s' = faulted({ ...r._1, dev: if (cur) setDev(d, { ...dv, seq: seq }) else s.dev,
         toHost: s.toHost.union(Set(m)) }),
-      act' = mkm(if (isLogout) "rogueLogout" else "rogueJar", m, ""),
+      act' = mkm(if (isLogout) "lostKeyLogout" else "lostKeyJar", m, ""),
     }
 
-  action rogueJar(d: int): bool = rogue(d, s.dev.get(d).gen, false, 0, s.dev.get(d).logouts, true)
+  action lostKeyJar(d: int): bool = lostKey(d, s.dev.get(d).gen, false, 0, s.dev.get(d).logouts, true)
 
   // Environment.
 
@@ -938,7 +938,7 @@ module p5 {
       all { s.toHost != Set(), nondet m = s.toHost.oneOf() drop(m) },
       all { s.toHostP != Set(), nondet p = s.toHostP.oneOf() dropProvider(p) },
       all { s.wire != Set(), nondet m = s.wire.oneOf() replay(m) },
-      // Person, provider and attacker steps that end things count against
+      // Person, provider and lost-key steps that end things count against
       // the budget too, or random traces spend themselves on them.
       removeDevice(d),
       deleteSite,
@@ -947,7 +947,7 @@ module p5 {
       setSync(yes),
       lock,
       { nondet g = 1.to(MAX_GEN).oneOf() nondet lg = Set(true, false).oneOf()
-        nondet tok = 0.to(MAX_TOK).oneOf() nondet lo = 0.to(MAX_GEN).oneOf() rogue(d, g, lg, tok, lo, yes) },
+        nondet tok = 0.to(MAX_TOK).oneOf() nondet lo = 0.to(MAX_GEN).oneOf() lostKey(d, g, lg, tok, lo, yes) },
       all { s.toHost != Set(), nondet m = s.toHost.oneOf() decide(m, false) },
     }
   }
@@ -1016,7 +1016,7 @@ module p5 {
   // holds no session made before it that the device sent with that key or
   // an earlier one, in any copy, however the logout was ordered against the
   // device's other frames ...
-  def afterLogouts(x: Slot): bool = (DEVICES.contains(x.src) and not(x.rogue)) implies
+  def afterLogouts(x: Slot): bool = (DEVICES.contains(x.src) and not(x.fromCopy)) implies
     KIDS.forall(k => (k / 10 == x.src and k % 10 >= x.gen) implies x.lo >= s.loSeen.get(k))
   val noLoggedOutSession = and {
     afterLogouts(h.jar), afterLogouts(h.brw), afterLogouts(h.prevJar), afterLogouts(h.prevBrw),
@@ -1026,7 +1026,7 @@ module p5 {
   val logoutOwnKeys = not(s.overreach)
 
   // Concurrent session rotation and atomic replace: an import never replaces
-  // a valid session unless a member's frame says the person asked (a stolen
+  // a valid session unless a member's frame says the person asked (a lost
   // device is a member until the host hears of its removal: removalBound),
   // outside an import the stored jar is one that passed the logged-in check
   // when it was committed (or none), and no previous copy outlives its
@@ -1051,10 +1051,25 @@ module p5 {
     val dv = s.dev.get(d)
     dv.removed implies (dv.queue == Set() and not(dv.selected)))
 
+  // Each decision took effect in the state the step left, whether or not its
+  // reply arrived: the outcome the host reports (the step's label, which a
+  // driver compares with the reply) and the host's state agree.
+  val decided = act.kind == "receive" or act.kind == "receiveNoReply"
+  val effectsApplied = decided implies (
+    if (act.arg == "logout")
+      s.loSeen.get(kid(act.m.d, act.m.gen)) >= act.m.lo
+        and Set(h.jar, h.brw, h.prevJar, h.prevBrw).forall(x =>
+          not(x.src == act.m.d and x.gen <= act.m.gen and x.lo < act.m.lo))
+    else if (act.arg == "delete") h.epoch > act.m.epoch and not(h.selected)
+    else if (act.arg == "select") h.selected
+    else if (act.arg == "import") h.checking and h.jar.id == s.nImp and h.jar.tok == act.m.tok
+    else true)
+
   val SAFETY = and {
     grantedOnly, removalBound, removalHeard, noReplay, currentKey, importFresh,
     recipeOnly, noDeletedSession, deletionHolds, selectedOnly, memberFrames, deleteHeard, noLoggedOutSession,
     logoutOwnKeys, validKept, storedChecked, backupsCleared, offNoLoad, lockHolds, offQueueEmpty, removedWiped,
+    effectsApplied,
   }
 
   // Observations. Each is a state SAFETY constrains; CI fails unless some
@@ -1102,7 +1117,7 @@ module p5 {
   // Window 1 (removal, past the timeout): at time 1 latch removed device 1
   // and the revoke was dropped. Two heartbeats are still on the wire: one
   // issued at time 0, before the removal, and one issued at time 1 that names
-  // it. At time 3 the stolen device's jar for the attacker's session is on
+  // it. At time 3 the lost device's jar for its holder's session is on
   // the wire; the host's newest counted heartbeat is from time 0.
   pure val REVOKE1: PMsg = { kind: "revoke", n: 1, k: 11, t: 1 }
   pure val REMOVAL: State = { ...SYNCED, now: 3, faults: 3,
@@ -1110,7 +1125,7 @@ module p5 {
     dev: SYNCED.dev.set(1, { ...SYNCED.dev.get(1), seq: 2 }),
     provider: { ...SYNCED.provider, rev: 1, log: Map(1 -> 11),
       revokedSeq: SYNCED.provider.revokedSeq.set(11, 1), revokedAt: SYNCED.provider.revokedAt.set(11, 1) },
-    toHost: Set({ ...jarOf(1, 1, 2, 0, 1, 3, 2, true, 0, 0), rogue: true }),
+    toHost: Set({ ...jarOf(1, 1, 2, 0, 1, 3, 2, true, 0, 0), fromCopy: true }),
     toHostP: Set({ kind: "heartbeat", n: 0, k: 0, t: 0 }, { kind: "heartbeat", n: 1, k: 0, t: 1 }) }
   action initRemoval = all { s' = REMOVAL, act' = mk("init", 0, "removal") }
 
@@ -1250,7 +1265,7 @@ module p5 {
   run removalTest =
     begin.then(syncOne).then(removeDevice(1)).then(hostProvider(inflightP))
       .expect(h.revoked.contains(11) and h.known == 1)
-      .then(rogueJar(1)).then(receive(inflight))
+      .then(lostKeyJar(1)).then(receive(inflight))
       .expect(act.arg == "unknown_key" and h.brw.tok == 1)
       .then(exportJar(1, true, true)).then(contact(1))
       .expect(s.dev.get(1).removed and s.dev.get(1).queue == Set() and SAFETY)
@@ -1261,20 +1276,20 @@ module p5 {
     begin.then(syncOne).then(removeDevice(1)).then(dropProvider(inflightP))
       .then(heartbeat).then(hostProvider(inflightP))
       .expect(h.head == 1 and not(synced))
-      .then(rogueJar(1)).then(receive(inflight))
+      .then(lostKeyJar(1)).then(receive(inflight))
       .expect(act.arg == "unavailable")
       .then(pull)
       .expect(h.revoked.contains(11) and SAFETY)
 
-  // With the revoke and every heartbeat lost, the stolen device's jar gets
+  // With the revoke and every heartbeat lost, the lost device's jar gets
   // in only within the heartbeat timeout of the removal.
   run removalBoundTest =
     begin.then(syncOne).then(removeDevice(1)).then(dropProvider(inflightP))
       .then(tick).then(tick)
-      .then(rogueJar(1)).then(receive(inflight))
+      .then(lostKeyJar(1)).then(receive(inflight))
       .expect(act.arg == "import" and importAfterRemoval and SAFETY)
       .then(tick)
-      .then(rogueJar(1)).then(receive(inflight))
+      .then(lostKeyJar(1)).then(receive(inflight))
       .expect(act.arg == "unavailable" and SAFETY)
 
   // A heartbeat issued before the removal and delivered late counts from its
@@ -1283,7 +1298,7 @@ module p5 {
     begin.then(syncOne).then(heartbeat).then(tick).then(removeDevice(1)).then(dropProvider(REVOKE1))
       .then(tick).then(tick).then(hostProvider({ kind: "heartbeat", n: 0, k: 0, t: 0 }))
       .expect(h.lastHb == 0 and not(fresh))
-      .then(rogueJar(1)).then(receive(inflight))
+      .then(lostKeyJar(1)).then(receive(inflight))
       .expect(act.arg == "unavailable" and SAFETY)
 
   // Device key rotation: removal, then pairing again with a new key, which
@@ -1432,7 +1447,7 @@ module p5 {
   // Each bounded window's state is reached, with the random runs' budget.
   run removalWindowReachedTest =
     init.then(syncOne).then(heartbeat).then(tick).then(removeDevice(1)).then(dropProvider(REVOKE1))
-      .then(heartbeat).then(tick).then(tick).then(rogueJar(1))
+      .then(heartbeat).then(tick).then(tick).then(lostKeyJar(1))
       .expect(s == REMOVAL and SAFETY)
 
   run importingWindowReachedTest =
@@ -1530,9 +1545,9 @@ module p5 {
   run reconnectTest =
     begin.then(syncOne).then(disconnect).then(removeDevice(1)).then(connect)
       .expect(h.head == 1 and not(synced))
-      .then(rogueJar(1)).then(receive(inflight))
+      .then(lostKeyJar(1)).then(receive(inflight))
       .expect(act.arg == "unavailable" and SAFETY)
-      .then(pull).then(rogueJar(1)).then(receive(s.toHost.filter(q => q.seq == 3).fold(NOMSG, (a, q) => q)))
+      .then(pull).then(lostKeyJar(1)).then(receive(s.toHost.filter(q => q.seq == 3).fold(NOMSG, (a, q) => q)))
       .expect(act.arg == "unknown_key" and SAFETY)
 
   // A heartbeat that names a position behind the head is old: it does not
@@ -1552,14 +1567,14 @@ module p5 {
       .then(exportJar(1, true, true)).then(deliver(1))
       .expect(act.arg == "unavailable" and SAFETY)
 
-  // A stolen device's replace counts until the host hears of its removal,
+  // A lost device's replace counts until the host hears of its removal,
   // within P1's bound, and never after.
-  run stolenConsentTest =
+  run lostDeviceConsentTest =
     begin.then(liveSignIn).then(removeDevice(1)).then(dropProvider(inflightP))
-      .then(rogueJar(1)).then(receive(inflight))
+      .then(lostKeyJar(1)).then(receive(inflight))
       .expect(act.arg == "import" and importAfterRemoval and SAFETY)
       .then(tick).then(tick).then(tick).then(check)
-      .then(rogueJar(1)).then(receive(inflight))
+      .then(lostKeyJar(1)).then(receive(inflight))
       .expect(act.arg == "unavailable" and SAFETY)
 
   // A lost grant frame only delays admission: pull fetches the grants.
@@ -1594,16 +1609,16 @@ module p5 {
       .then(receive(s.toHost.filter(q => q.kind == "jar").fold(NOMSG, (a, q) => q)))
       .expect(act.arg == "replay" and h.jar == EMPTY and SAFETY)
 
-  // A stolen device can put back a session it holds, even one its person
+  // A lost device can put back a session it holds, even one its person
   // logged out of locally, but only within P1's bound.
-  run rogueOldTokenTest =
+  run lostDeviceOldTokenTest =
     begin.then(syncOne).then(deviceLogout(1, false)).then(deliver(1))
       .expect(h.brw == EMPTY and isValid(1))
       .then(removeDevice(1)).then(dropProvider(inflightP))
-      .then(rogue(1, 1, false, 1, 0, true)).then(receive(inflight))
-      .expect(act.arg == "import" and h.brw.tok == 1 and h.brw.rogue and SAFETY)
+      .then(lostKey(1, 1, false, 1, 0, true)).then(receive(inflight))
+      .expect(act.arg == "import" and h.brw.tok == 1 and h.brw.fromCopy and SAFETY)
       .then(tick).then(tick).then(tick).then(check)
-      .then(rogue(1, 1, false, 1, 0, true)).then(receive(inflight))
+      .then(lostKey(1, 1, false, 1, 0, true)).then(receive(inflight))
       .expect(act.arg == "unavailable" and SAFETY)
 
   // Once the host has applied a key's removal, that key's jar is refused,
@@ -1733,7 +1748,7 @@ module p5 {
       .then(selectSite(1)).then(deliver(1))
       .then(exportJar(1, true, true)).then(deliver(1)).then(check)
       .expect(h.jar.gen == 2 and h.brw.gen == 2)
-      .then(rogue(1, 1, true, 0, 2, false)).then(receive(inflight))
+      .then(lostKey(1, 1, true, 0, 2, false)).then(receive(inflight))
       .expect(act.arg == "logout" and h.jar.gen == 2 and h.brw.gen == 2 and SAFETY)
 
   // The new key's logout also deletes what the device's removed key sent.
