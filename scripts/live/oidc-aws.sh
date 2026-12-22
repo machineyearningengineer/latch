@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Live checks for OIDC upstream (lane A) against real AWS. Run by hand; CI
 # never runs this. It uses its own latch home ($OIDC_LIVE_HOME, default
-# ~/.latch-oidc-live; LATCH_HOME is ignored), so your everyday latch state
+# ~/.latch-oidc-live; LATCH_HOME only names the home to keep apart from),
+# so your everyday latch state
 # is untouched. latch itself never calls IAM: the `iam` step runs the aws
 # CLI with your own admin credentials.
 #
@@ -12,11 +13,21 @@
 #   4. smoke    <role-arn> <bucket> <region> <key>  read via latch run, revoke, read again
 #   5. cleanup  <role-name>                       delete the role iam created (provider kept)
 #
-# On a Mac the issuer key is created in the Secure Enclave; allow it once if
-# macOS asks. Results are appended to <home>/oidc-live.log.
+# <site-dir> is empty or holds only what `latch oidc publish` wrote. On a
+# Mac the issuer key is created in the Secure Enclave; allow it once if
+# macOS asks. Results are appended to <home>/oidc-live.log. Needs python3.
 set -euo pipefail
 
+die() { echo "error: $*" >&2; exit 1; }
+# shellcheck source=scripts/live/common.sh
+. "$(dirname "$0")/common.sh"
+
+everyday_home="${LATCH_HOME:-$HOME/.latch}"
 LATCH_HOME="${OIDC_LIVE_HOME:-$HOME/.latch-oidc-live}"
+for everyday in "$HOME/.latch" "$everyday_home"; do
+  ! overlaps "$LATCH_HOME" "$everyday" \
+    || die "$LATCH_HOME overlaps your everyday latch home $everyday; use another OIDC_LIVE_HOME"
+done
 export LATCH_HOME
 LATCH="${LATCH:-latch}"
 GRANT="${GRANT:-s3-smoke}"
@@ -27,8 +38,7 @@ LOG="$LATCH_HOME/oidc-live.log"
 CREATED="$LATCH_HOME/iam-role"
 
 log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$LOG"; }
-die() { echo "error: $*" >&2; exit 1; }
-usage() { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { awk 'NR > 1 && !/^#/ { exit } NR > 1 { sub(/^# ?/, ""); print }' "$0"; exit 2; }
 issuer_url() { "$LATCH" oidc status | awk '$1 == "issuer" { print $2 }'; }
 
 cmd="${1:-}"
@@ -42,10 +52,14 @@ esac
 case "$cmd" in
   issuer)
     [ $# -eq 2 ] || usage
-    if ! "$LATCH" oidc status >/dev/null 2>&1; then
+    check_site "$2" "$LATCH_HOME" "$HOME/.latch" "$everyday_home"
+    if current="$(issuer_url 2>/dev/null)" && [ -n "$current" ]; then
+      [ "$current" = "$1" ] || die "this home's issuer is $current, not $1"
+    else
       "$LATCH" oidc init --issuer "$1" --key "$KEY"
     fi
     "$LATCH" oidc publish --out "$2"
+    check_site "$2" "$LATCH_HOME" "$HOME/.latch" "$everyday_home"
     "$LATCH" oidc status | tee -a "$LOG"
     echo "upload $2 so that $1/.well-known/openid-configuration is served, then: $0 activate"
     ;;
@@ -141,8 +155,8 @@ get after'
     [ "$account" = "$c_account" ] || die "these credentials are for account $account; the role is in $c_account"
     role_id="$(aws iam get-role --role-name "$1" --query Role.RoleId --output text)"
     [ "$role_id" = "$c_id" ] || die "role $1 is $role_id now, not the $c_id this script created"
-    if aws iam list-role-policies --role-name "$1" --query PolicyNames --output text \
-      | tr '\t' '\n' | grep -qx latch-oidc-smoke-read; then
+    policies="$(aws iam list-role-policies --role-name "$1" --query PolicyNames --output text)"
+    if grep -qx latch-oidc-smoke-read <<<"${policies//$'\t'/$'\n'}"; then
       aws iam delete-role-policy --role-name "$1" --policy-name latch-oidc-smoke-read
     fi
     aws iam delete-role --role-name "$1"
