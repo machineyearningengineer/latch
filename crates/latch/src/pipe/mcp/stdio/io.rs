@@ -83,7 +83,11 @@ impl Stdin {
         tokio::spawn(async move {
             while let Some(mut frame) = rx.recv().await {
                 // A cancel for a line that never went out cancels nothing.
-                if frame.after.as_ref().is_some_and(|a| !a.load(Ordering::SeqCst)) {
+                if frame
+                    .after
+                    .as_ref()
+                    .is_some_and(|a| !a.load(Ordering::SeqCst))
+                {
                     continue;
                 }
                 let first = match frame.written.as_mut() {
@@ -565,7 +569,10 @@ mod tests {
         let (pipe, far) = tokio::io::duplex(64);
         let stdin = Stdin::spawn(pipe);
         let (sent, unsent) = (Arc::default(), Arc::default());
-        stdin.write(b"call 1\n".to_vec(), None, Some(Arc::clone(&sent))).await.unwrap();
+        stdin
+            .write(b"call 1\n".to_vec(), None, Some(Arc::clone(&sent)))
+            .await
+            .unwrap();
         stdin.queue_cancel(b"cancel 1\n".to_vec(), sent);
         stdin.queue_cancel(b"cancel 2\n".to_vec(), unsent);
         drop(stdin);

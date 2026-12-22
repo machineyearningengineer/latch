@@ -16,7 +16,39 @@ use crate::pipe::mcp::session::SessionCheck;
 use crate::store::Store;
 
 /// How long the cancel itself may take.
-const CANCEL_WAIT: Duration = Duration::from_secs(10);
+pub(crate) const CANCEL_WAIT: Duration = Duration::from_secs(10);
+
+/// Cancels spawned in this process and not yet done.
+static PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Counts a cancel as pending until its task ends, however it ends.
+struct Pending;
+
+impl Pending {
+    fn start() -> Self {
+        PENDING.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        PENDING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Waits, up to `wait`, for every cancel this process spawned, so one an agent sent just before
+/// it left still goes out. True if none is left.
+pub(crate) async fn drain_cancels(wait: Duration) -> bool {
+    let end = tokio::time::Instant::now() + wait;
+    while PENDING.load(Ordering::SeqCst) > 0 {
+        if tokio::time::Instant::now() >= end {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    true
+}
 
 /// Armed while a `tools/call` waits for its answer. Dropped armed once the call was sent, as
 /// when the agent cancels it, it sends the server `notifications/cancelled` for the request,
@@ -51,7 +83,8 @@ pub(super) struct Abandoned {
 /// route was revoked, whatever the route kept in the store.
 static ROUTE_REVOKES: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
-fn route_revokes(route: &str) -> u64 {
+/// How many times `route` was revoked in this process.
+pub(super) fn route_revokes(route: &str) -> u64 {
     lock(&ROUTE_REVOKES)
         .as_ref()
         .and_then(|revokes| revokes.get(route).copied())
@@ -78,37 +111,13 @@ pub(super) struct Standing {
     pub route: String,
     pub client: String,
     pub allow_loopback: bool,
-    /// The route's revokes in this process when the call was sent.
-    revokes: u64,
-    /// The route's stored credential, sealed, when the call was sent.
-    secret: Option<Vec<u8>>,
+    /// The route's revokes in this process before the call's credential was read.
+    pub revokes: u64,
+    /// The stored secret, sealed, the call's bearer came from.
+    pub secret: Option<Vec<u8>>,
 }
 
 impl Standing {
-    /// What a call about to go out on `route` is sent under.
-    pub fn now(
-        db: PathBuf,
-        owner: [u8; 16],
-        route: &str,
-        client: &str,
-        allow_loopback: bool,
-    ) -> Self {
-        let revokes = route_revokes(route);
-        let secret = Store::open(&db).ok().and_then(|store| {
-            let account = store.get_account(owner, route).ok()??;
-            Some(store.get_secret(account.id).ok()??.ciphertext)
-        });
-        Self {
-            db,
-            owner,
-            route: route.to_owned(),
-            client: client.to_owned(),
-            allow_loopback,
-            revokes,
-            secret,
-        }
-    }
-
     /// Whether the route still holds what the call was sent under: no revoke since; the same
     /// stored credential if it carried a bearer, not one refreshed or logged in again; the same
     /// upstream session if it named one.
@@ -124,12 +133,7 @@ impl Standing {
                 return false;
             };
             let now = store.get_secret(account.id).ok().flatten();
-            let same = match (&self.secret, now) {
-                (Some(then), Some(now)) => *then == now.ciphertext,
-                (None, None) => account.kind != "oauth2",
-                _ => false,
-            };
-            if !same {
+            if !matches!((&self.secret, now), (Some(then), Some(now)) if *then == now.ciphertext) {
                 return false;
             }
         }
@@ -165,7 +169,9 @@ impl Drop for Abandoned {
         let (standing, bearer, session) = (self.standing.clone(), self.bearer, self.session.take());
         let url = self.url.clone();
         let hold = self.hold.take();
+        let pending = Pending::start();
         runtime.spawn(async move {
+            let _pending = pending;
             let _hold = hold;
             let _ = tokio::time::timeout(CANCEL_WAIT, async move {
                 // The URL first: the standing is checked last, just before the cancel goes.
@@ -201,6 +207,13 @@ impl Holds {
     pub fn hold(&self, client: &str, db: &std::path::Path) -> Hold {
         lock(&self.0).entry(client.to_owned()).or_default().0 += 1;
         Hold(Some((self.clone(), client.to_owned(), db.to_owned())))
+    }
+
+    /// The client is back: its upstream sessions stay once its pending cancels are done.
+    pub fn resume(&self, client: &str) {
+        if let Some((_, ended)) = lock(&self.0).get_mut(client) {
+            *ended = false;
+        }
     }
 
     /// Whether an ended client's upstream sessions may go now. If not, they go once its last
@@ -294,7 +307,16 @@ mod tests {
         else {
             return assert!(matches!(first, CasOutcome::Updated { .. }));
         };
-        let standing = Standing::now(db.clone(), owner, &route, "default", true);
+        let carried = |secret: &[u8]| Standing {
+            db: db.clone(),
+            owner,
+            route: route.clone(),
+            client: "default".to_owned(),
+            allow_loopback: true,
+            revokes: route_revokes(&route),
+            secret: Some(secret.to_vec()),
+        };
+        let standing = carried(b"sealed-1");
         assert!(standing.holds(true, None));
 
         // Revoked, then logged in again: the cancel's credential is gone.
@@ -303,13 +325,38 @@ mod tests {
             .unwrap();
         assert!(!standing.holds(true, None));
 
-        let standing = Standing::now(db.clone(), owner, &route, "default", true);
-        assert!(standing.holds(false, None));
+        let standing = carried(b"sealed-2");
+        assert!(standing.holds(true, None));
         note_route_revoked(&route);
         assert!(
             !standing.holds(false, None),
             "a cancel went out past a route revoke"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A session that ends with a cancel pending keeps its upstream sessions until the cancel
+    /// is done, then forgets them; one that attached again meanwhile keeps them.
+    #[test]
+    fn a_pending_cancel_keeps_pins_and_forgets_them_only_for_an_ended_session() {
+        let dir = std::env::temp_dir().join(format!("latch-holds-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("state.db");
+        let store = Store::open(&db).unwrap();
+        let pinned = |store: &Store| store.get_upstream_session("web", "c").unwrap().is_some();
+        let holds = Holds::default();
+        for resumed in [true, false] {
+            store
+                .upsert_upstream_session("web", "c", "s-1", "2025-11-25", now_unix_ms())
+                .unwrap();
+            let hold = holds.hold("c", &db);
+            assert!(!holds.may_forget("c"));
+            if resumed {
+                holds.resume("c");
+            }
+            drop(hold);
+            assert_eq!(pinned(&store), resumed, "resumed={resumed}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

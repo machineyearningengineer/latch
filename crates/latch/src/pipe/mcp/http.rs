@@ -28,7 +28,7 @@ use crate::store::Store;
 
 mod body;
 mod cancel;
-pub(crate) use cancel::note_route_revoked;
+pub(crate) use cancel::{CANCEL_WAIT, drain_cancels, note_route_revoked};
 mod reply;
 mod secrets;
 use reply::{answer_to_call, build_mcp_headers, names_dead_session};
@@ -199,15 +199,16 @@ impl HttpMcpClient {
         let url = Url::parse(raw_url)
             .map_err(|e| McpError::Config(format!("invalid URL for '{route_key}': {e}")))?;
         let allow_loopback = cfg.allows_loopback();
-        let mut auth_header = self
-            .resolve_auth_header(
+        // Before anything waits: a revoke from here on stops the call's cancel.
+        let revokes = cancel::route_revokes(route_key);
+        let (mut auth_header, source) = self
+            .resolve_auth_source(
                 db_path,
                 master_key,
                 owner_id,
                 route_key,
                 cfg,
                 allow_loopback,
-                false,
             )
             .await?;
         validate_outbound_url(&url, allow_loopback).await?;
@@ -215,13 +216,15 @@ impl HttpMcpClient {
         let to = Target {
             url: url.clone(),
             silence: cfg.silence(),
-            standing: cancel::Standing::now(
-                db_path.to_owned(),
-                owner_id,
-                route_key,
-                client,
+            standing: cancel::Standing {
+                db: db_path.to_owned(),
+                owner: owner_id,
+                route: route_key.to_owned(),
+                client: client.to_owned(),
                 allow_loopback,
-            ),
+                revokes,
+                secret: source,
+            },
         };
 
         // Attempt once, retrying with forced single-flight OAuth refresh if server returns HTTP 401
@@ -388,8 +391,36 @@ impl HttpMcpClient {
         allow_loopback: bool,
         force_refresh: bool,
     ) -> Result<Option<HeaderValue>, McpError> {
+        let route = (owner_id, route_key, cfg, allow_loopback);
+        let (header, _) = self
+            .resolve_bearer(db_path, master_key, route, force_refresh)
+            .await?;
+        Ok(header)
+    }
+
+    /// The route's bearer, if it has one, with the stored secret, sealed, it came from.
+    async fn resolve_auth_source(
+        &self,
+        db_path: &Path,
+        master_key: &MasterKey,
+        owner_id: [u8; 16],
+        route_key: &str,
+        cfg: &RouteConfig,
+        allow_loopback: bool,
+    ) -> Result<(Option<HeaderValue>, Option<Vec<u8>>), McpError> {
+        let route = (owner_id, route_key, cfg, allow_loopback);
+        self.resolve_bearer(db_path, master_key, route, false).await
+    }
+
+    async fn resolve_bearer(
+        &self,
+        db_path: &Path,
+        master_key: &MasterKey,
+        (owner_id, route_key, cfg, allow_loopback): ([u8; 16], &str, &RouteConfig, bool),
+        force_refresh: bool,
+    ) -> Result<(Option<HeaderValue>, Option<Vec<u8>>), McpError> {
         if cfg.kind != "oauth2" {
-            return Ok(None);
+            return Ok((None, None));
         }
         let account = {
             let store = Store::open(db_path)?;
@@ -400,9 +431,9 @@ impl HttpMcpClient {
                 route_key: route_key.to_owned(),
             }));
         };
-        let token = self
+        let (token, source) = self
             .refresh
-            .get_or_refresh_bearer(
+            .bearer_and_source(
                 db_path,
                 master_key,
                 acct.id,
@@ -412,7 +443,7 @@ impl HttpMcpClient {
             )
             .await?;
         let hv = sensitive_bearer_header(&token)?;
-        Ok(Some(hv))
+        Ok((Some(hv), Some(source)))
     }
 
     /// The client's pinned upstream session, or a new one. Concurrent first calls wait for one
@@ -458,6 +489,11 @@ impl HttpMcpClient {
             .await?;
         *opening = opened.0.is_none();
         Ok(opened)
+    }
+
+    /// An agent session attached again: its upstream sessions stay.
+    pub(crate) fn resume_session(&self, session: [u8; 16]) {
+        self.holds.resume(&client_key(Some(session)));
     }
 
     /// Forgets an ended agent session's upstream sessions on every route.

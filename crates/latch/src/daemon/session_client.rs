@@ -371,6 +371,13 @@ fn spawn_writer(mut write: OwnedWriteHalf, pending: Pending) -> mpsc::UnboundedS
             if lock(&pending).is_none() {
                 break;
             }
+            // An empty frame is a flush: every line before it is out.
+            if line.is_empty() {
+                if let Some(written) = written {
+                    let _ = written.send(Ok(()));
+                }
+                continue;
+            }
             let always = || Ok::<(), std::convert::Infallible>(());
             let first = match written.as_mut() {
                 // Its request was dropped before a byte of it went out: it is never sent.
@@ -381,11 +388,13 @@ fn spawn_writer(mut write: OwnedWriteHalf, pending: Pending) -> mpsc::UnboundedS
                         Err(Unsent::Refused(never)) => match never {},
                     }
                 }
-                None => match start_write(&mut write, &line, std::future::pending(), always).await {
-                    Ok(first) => first,
-                    Err(Unsent::Left) => continue,
-                    Err(Unsent::Refused(never)) => match never {},
-                },
+                None => {
+                    match start_write(&mut write, &line, std::future::pending(), always).await {
+                        Ok(first) => first,
+                        Err(Unsent::Left) => continue,
+                        Err(Unsent::Refused(never)) => match never {},
+                    }
+                }
             };
             // A byte is in: the rest of the line follows, whoever still waits for it.
             let res = async {
@@ -498,5 +507,24 @@ mod tests {
         far.read_to_end(&mut got).await.unwrap();
         assert_eq!(got.len(), filled + 7, "the dropped line went out");
         assert!(got.ends_with(b"fcancel\n"));
+    }
+
+    /// A flush answers once the lines before it are out, and leaves the connection open.
+    #[tokio::test]
+    async fn a_flush_leaves_the_connection_open() {
+        let (near, mut far) = UnixStream::pair().unwrap();
+        let (_, write) = near.into_split();
+        let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
+        let writer = spawn_writer(write, Arc::clone(&pending));
+        writer.send((b"before\n".to_vec(), None)).unwrap();
+        let (written, done) = oneshot::channel();
+        writer.send((Vec::new(), Some(written))).unwrap();
+        assert!(done.await.unwrap().is_ok());
+        writer.send((b"after\n".to_vec(), None)).unwrap();
+        drop(writer);
+        let mut got = Vec::new();
+        far.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"before\nafter\n");
+        assert!(lock(&pending).is_some(), "the flush ended the connection");
     }
 }

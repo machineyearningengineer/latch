@@ -524,6 +524,7 @@ impl McpRouter {
     /// Reaps all pooled child processes cleanly, once every credential refresh running in this
     /// process has stored its result.
     pub async fn shutdown(&self) {
+        http::drain_cancels(http::CANCEL_WAIT).await;
         if !crate::custody::refresh::drain_refreshes(crate::custody::refresh::REFRESH_DRAIN).await {
             eprintln!("warning: a token refresh was still running when latch stopped");
         }

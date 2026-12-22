@@ -325,33 +325,39 @@ fn spawn_http(seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>, stateless: bo
 /// the server got.
 #[test]
 fn a_sent_http_call_is_cancelled_upstream() {
-    a_sent_http_call_is_cancelled(None, false, false);
+    a_sent_http_call_is_cancelled(None, false, false, true);
 }
 
 /// A cancel the agent sends just before it leaves still reaches the server: the session's end
 /// keeps the upstream session the cancel goes out in until it has.
 #[test]
 fn a_cancel_sent_as_the_agent_leaves_still_reaches_the_server() {
-    a_sent_http_call_is_cancelled(None, false, true);
+    a_sent_http_call_is_cancelled(None, false, true, true);
+}
+
+/// Without the daemon too: `mcp serve` sends it before it exits.
+#[test]
+fn a_cancel_sent_as_the_agent_leaves_still_reaches_the_server_without_the_daemon() {
+    a_sent_http_call_is_cancelled(None, false, true, false);
 }
 
 /// A call whose agent session was revoked after the call was sent sends nothing more: its
 /// cancel never reaches the server.
 #[test]
 fn a_revoked_sessions_cancel_is_never_sent() {
-    a_sent_http_call_is_cancelled(Some(Revoke::Sessions), false, false);
+    a_sent_http_call_is_cancelled(Some(Revoke::Sessions), false, false, true);
 }
 
 /// A call whose route was revoked after the call was sent sends nothing more either.
 #[test]
 fn a_revoked_routes_cancel_is_never_sent() {
-    a_sent_http_call_is_cancelled(Some(Revoke::Route), false, false);
+    a_sent_http_call_is_cancelled(Some(Revoke::Route), false, false, true);
 }
 
 /// Even on a route that keeps no credential and pins no upstream session.
 #[test]
 fn a_revoked_stateless_routes_cancel_is_never_sent() {
-    a_sent_http_call_is_cancelled(Some(Revoke::Route), true, false);
+    a_sent_http_call_is_cancelled(Some(Revoke::Route), true, false, true);
 }
 
 #[derive(Clone, Copy)]
@@ -378,7 +384,12 @@ fn revoke_sessions(env: &Env) {
     }
 }
 
-fn a_sent_http_call_is_cancelled(revoked: Option<Revoke>, stateless: bool, leave: bool) {
+fn a_sent_http_call_is_cancelled(
+    revoked: Option<Revoke>,
+    stateless: bool,
+    leave: bool,
+    daemon: bool,
+) {
     let env = Env::new();
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let port = spawn_http(std::sync::Arc::clone(&seen), stateless);
@@ -392,6 +403,9 @@ fn a_sent_http_call_is_cancelled(revoked: Option<Revoke>, stateless: bool, leave
     )
     .unwrap();
     assert!(env.run(&["up"]).status.success());
+    if !daemon {
+        assert!(env.run(&["up", "--stop"]).status.success());
+    }
     let mut one = serve(&env, "one.pid");
     assert!(wait_for(|| {
         one.0

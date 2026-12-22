@@ -78,7 +78,14 @@ impl RefreshCoordinator {
         force: bool,
     ) -> Result<SecretBytes, CustodyError> {
         let (token, _) = self
-            .bearer_and_source(db_path, master_key, account_id, route_key, allow_loopback, force)
+            .bearer_and_source(
+                db_path,
+                master_key,
+                account_id,
+                route_key,
+                allow_loopback,
+                force,
+            )
             .await?;
         Ok(token)
     }
@@ -173,20 +180,20 @@ impl RefreshCoordinator {
         // `_sent` holds a stopping process until the new token is stored.
         let (refreshed, _sent) =
             match execute_refresh(&current_tokens, refresh_token, allow_loopback).await {
-            Ok(t) => t,
-            Err(CustodyError::OAuth(msg))
-                if msg.contains("HTTP 400") || msg.contains("HTTP 401") =>
-            {
-                drop(lock_file);
-                return Err(CustodyError::AuthRequired {
-                    route_key: route_key.to_owned(),
-                });
-            }
-            Err(err) => {
-                drop(lock_file);
-                return Err(err);
-            }
-        };
+                Ok(t) => t,
+                Err(CustodyError::OAuth(msg))
+                    if msg.contains("HTTP 400") || msg.contains("HTTP 401") =>
+                {
+                    drop(lock_file);
+                    return Err(CustodyError::AuthRequired {
+                        route_key: route_key.to_owned(),
+                    });
+                }
+                Err(err) => {
+                    drop(lock_file);
+                    return Err(err);
+                }
+            };
         let access_bytes = refreshed.access_token.as_bytes().to_vec();
 
         let serialized = Zeroizing::new(

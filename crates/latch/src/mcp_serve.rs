@@ -248,6 +248,8 @@ pub(crate) async fn serve(
         // A hung server must not keep the session alive after its client has gone.
         // A credential refresh the client's cancel left running still stores its result.
         use crate::custody::refresh::{REFRESH_DRAIN, close_refreshes};
+        // A cancel the client sent just before it left still goes out.
+        crate::pipe::mcp::http::drain_cancels(crate::pipe::mcp::http::CANCEL_WAIT).await;
         if !close_refreshes(REFRESH_DRAIN).await {
             eprintln!("warning: a token refresh was still running when latch stopped");
         }

@@ -99,16 +99,26 @@ async fn a_call_that_went_silent_before_it_was_written_never_leaves() {
     }))
     .unwrap();
     let ring = Arc::new(Mutex::new(VecDeque::new()));
-    let mut proc = StdioProcess::spawn_and_init("late", &cfg, ring).await.unwrap();
+    let mut proc = StdioProcess::spawn_and_init("late", &cfg, ring)
+        .await
+        .unwrap();
     // A line of latch's own fills the pipe, so the call waits behind it.
-    let filler = format!("{{\"method\":\"filler\",\"pad\":\"{}\"}}\n", "z".repeat(512 << 10));
+    let filler = format!(
+        "{{\"method\":\"filler\",\"pad\":\"{}\"}}\n",
+        "z".repeat(512 << 10)
+    );
     proc.stdin.queue(filler.into_bytes());
-    let (id, line) = proc.frame("tools/call", Some(json!({"name": "t"}))).unwrap();
+    let (id, line) = proc
+        .frame("tools/call", Some(json!({"name": "t"})))
+        .unwrap();
     let res = proc.exchange(id, line, "tools/call", None, None).await;
     assert!(matches!(res, Err(McpError::OutcomeUnknown(_))), "{res:?}");
     tokio::time::sleep(Duration::from_millis(2500)).await;
     let read = std::fs::read_to_string(&log).unwrap_or_default();
-    assert!(!read.contains("tools/call"), "the call left after its read failed: {read}");
+    assert!(
+        !read.contains("tools/call"),
+        "the call left after its read failed: {read}"
+    );
     assert!(read.contains("filler"), "{read}");
     let _ = proc.child.kill().await;
     let _ = std::fs::remove_dir_all(dir);
