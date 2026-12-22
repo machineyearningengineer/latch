@@ -141,8 +141,8 @@ get after'
     [ "$account" = "$c_account" ] || die "these credentials are for account $account; the role is in $c_account"
     role_id="$(aws iam get-role --role-name "$1" --query Role.RoleId --output text)"
     [ "$role_id" = "$c_id" ] || die "role $1 is $role_id now, not the $c_id this script created"
-    if aws iam list-role-policies --role-name "$1" --query PolicyNames --output text \
-      | tr '\t' '\n' | grep -qx latch-oidc-smoke-read; then
+    policies="$(aws iam list-role-policies --role-name "$1" --query PolicyNames --output text)"
+    if grep -qx latch-oidc-smoke-read <<<"${policies//$'\t'/$'\n'}"; then
       aws iam delete-role-policy --role-name "$1" --policy-name latch-oidc-smoke-read
     fi
     aws iam delete-role --role-name "$1"
