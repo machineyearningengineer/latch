@@ -17,6 +17,7 @@ sys.dont_write_bytecode = True
 spec.loader.exec_module(updates)
 HEAD = "a" * 40
 NEXT = "b" * 40
+OLD = "c" * 40
 
 
 def executable(path, version="1.0.0", schema=3, ipc=1):
@@ -158,12 +159,38 @@ class Schedule(unittest.TestCase):
             with self.subTest(change=change), patch.object(updates, "urlopen", return_value=io.BytesIO(response)):
                 self.assertEqual(updates.green(HEAD), not change)
 
-    def attempt(self, heads=(HEAD, HEAD), checks=(True, True), build=None):
+    def newest(self, installed, *runs):
+        """`runs` as (commit, status, conclusion), newest first."""
+        listed = [dict(head_repository=dict(full_name=updates.REPO), head_sha=sha, head_branch="main",
+                       event="push", path=".github/workflows/ci.yml", status=status,
+                       conclusion=conclusion, run_number=len(runs) - at)
+                  for at, (sha, status, conclusion) in enumerate(runs)]
+        # The order GitHub lists them in does not matter.
+        response = io.BytesIO(json.dumps({"workflow_runs": listed[::-1]}).encode())
+        with patch.object(updates, "urlopen", return_value=response):
+            return updates.newest_green(installed)
+
+    def test_newest_green_commit(self):
+        good, waiting = ("completed", "success"), ("queued", None)
+        failed, cancelled = ("completed", "failure"), ("completed", "cancelled")
+        # A newer commit still waiting, failed or cancelled does not hold back one that passed.
+        for state in [waiting, failed, cancelled]:
+            self.assertEqual(self.newest(OLD, (NEXT, *state), (HEAD, *good), (OLD, *good)), HEAD)
+        self.assertEqual(self.newest(OLD, (NEXT, *good), (HEAD, *good), (OLD, *good)), NEXT)
+        # Never back to one older than the installed commit, whatever its own run says now.
+        self.assertIsNone(self.newest(HEAD, (NEXT, *waiting), (HEAD, *good), (OLD, *good)))
+        self.assertIsNone(self.newest(HEAD, (HEAD, *waiting), (OLD, *good)))
+        self.assertIsNone(self.newest(HEAD, (NEXT, *failed)))
+        self.assertIsNone(self.newest(HEAD))
+        self.assertEqual(self.newest("initial", (NEXT, *waiting), (HEAD, *good)), HEAD)
+        self.assertIsNone(self.newest(OLD, ("--upload-pack=x", *good)))
+
+    def attempt(self, head=HEAD, checks=(True,), build=None):
         def fake_build(cache, head, previous, stage):
             executable(stage)
             with stage.open("a") as f:
                 f.write(f"# {head}\n")
-        with patch.object(updates, "main_head", side_effect=heads), \
+        with patch.object(updates, "newest_green", return_value=head) as self.asked, \
                 patch.object(updates, "green", side_effect=checks), \
                 patch.object(updates, "build", side_effect=build or fake_build) as builder:
             updates.edge(self.binary, self.home / "cache")
@@ -172,25 +199,26 @@ class Schedule(unittest.TestCase):
     def test_same_version_and_recovery(self):
         self.enable()
         old = updates.digest(self.binary)
-        self.assertFalse(self.attempt(checks=[False]).called)
+        self.assertFalse(self.attempt(head=None).called)
+        self.asked.assert_called_with("initial")
         self.assertEqual(updates.digest(self.binary), old)
         self.receipt.write_text(f"edge:{HEAD} interrupted {old}\n")
         self.assertTrue(self.attempt().called)
+        self.asked.assert_called_with(None)
         self.assertNotEqual(updates.digest(self.binary), old)
-        self.assertFalse(self.attempt(checks=[]).called)
         self.enable()
-        self.assertFalse(self.attempt(checks=[]).called)
-        builder = self.attempt(heads=[NEXT, NEXT])
+        self.assertFalse(self.attempt(head=None).called)
+        self.asked.assert_called_with(HEAD)
+        builder = self.attempt(head=NEXT)
         self.assertEqual(builder.call_args[0][2], HEAD)
         self.assertEqual(updates.inspect(self.binary)[0], "edge:" + NEXT)
 
-    def test_changed_main_ci_or_install(self):
+    def test_changed_ci_or_install(self):
         self.enable()
         old = self.binary.read_bytes()
-        for kwargs in [dict(heads=[HEAD, NEXT]), dict(checks=[True, False])]:
-            with self.assertRaises(SystemExit):
-                self.attempt(**kwargs)
-            self.assertEqual(self.binary.read_bytes(), old)
+        with self.assertRaises(SystemExit):
+            self.attempt(checks=[False])
+        self.assertEqual(self.binary.read_bytes(), old)
 
         def changed(cache, head, previous, stage):
             executable(stage)
@@ -209,10 +237,12 @@ class Schedule(unittest.TestCase):
         self.assertEqual(updates.inspect(self.binary)[0], "edge:initial")
 
     def test_non_descendant(self):
-        with patch.object(updates, "git", side_effect=["", NEXT, subprocess.CalledProcessError(1, "git")]) as git:
-            with self.assertRaises(subprocess.CalledProcessError):
-                updates.build(self.home / "cache", NEXT, HEAD, self.home / "stage")
-            self.assertEqual(git.call_args[0], ("merge-base", "--is-ancestor", HEAD, NEXT))
+        refused = subprocess.CalledProcessError(1, "git")
+        for before, pair in [([""], (NEXT, "refs/remotes/origin/main")), (["", ""], (HEAD, NEXT))]:
+            with patch.object(updates, "git", side_effect=[*before, refused]) as git:
+                with self.assertRaises(subprocess.CalledProcessError):
+                    updates.build(self.home / "cache", NEXT, HEAD, self.home / "stage")
+                self.assertEqual(git.call_args[0], ("merge-base", "--is-ancestor", *pair))
 
 
 if __name__ == "__main__":
