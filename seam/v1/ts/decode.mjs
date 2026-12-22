@@ -659,3 +659,56 @@ export function checkLeaseReply(reply, openRequestId, offered) {
     fail('meaning.no_common_capability')
   }
 }
+
+/** The offline queue limit for a login jar: 24 hours (SEAM C2, P5's QMAX). */
+export const SYNC_QUEUE_LIMIT_MS = 24 * 60 * 60 * 1000
+
+/**
+ * The relay host's decision on a sync frame from a paired key, in the order
+ * SyncOutcome lists (P5's receive); null for a state read. A logout needs
+ * only a paired key; a delete applies by its epoch, whatever its sequence
+ * number and the switch. `host` mirrors the Rust SyncHost: member,
+ * last_seq, logouts, sync_on, current, checking, sealing_key, recipe_versions,
+ * epoch, selected, valid_session, now_ms.
+ */
+export function decideSync(frame, host) {
+  if (frame.type === 'state') return null
+  if (frame.type === 'logout') return 'logout'
+  const del = frame.type === 'delete'
+  const select = frame.type === 'select'
+  const jar = frame.type === 'jar'
+  const recipeKnown = jar
+    ? host.recipe_versions.includes(frame.recipe_version)
+    : host.recipe_versions.length > 0
+  if (!host.member) return 'not_member'
+  if ((!del && frame.seq <= host.last_seq) || (jar && frame.logouts < host.logouts)) return 'replay'
+  if (!del && !host.sync_on) return 'sync_off'
+  if (!host.current) return 'unavailable'
+  if (host.checking && !select) return 'busy'
+  if (jar && frame.sealing_key !== host.sealing_key) return 'stale_host_key'
+  if (!recipeKnown) return 'unknown_recipe'
+  if (frame.epoch !== host.epoch) return 'stale_epoch'
+  if (select) return 'select'
+  if (del) return 'delete'
+  if (!host.selected) return 'not_selected'
+  if (host.now_ms - frame.exported_at_ms > SYNC_QUEUE_LIMIT_MS) return 'expired'
+  if (host.valid_session && !frame.replace) return 'kept'
+  return 'import'
+}
+
+/**
+ * The extension's check of a host's sync reply: it must answer one of this
+ * key's open frames or reads (meaning.unknown_operation), and its state must
+ * not be older than the newest applied (meaning.stale_sequence). `open` is
+ * { key_id, seqs, nonces, state_seq }.
+ */
+export function checkSyncReply(reply, open) {
+  const answers = reply.type === 'outcome' ? open.seqs.includes(reply.seq) : open.nonces.includes(reply.nonce)
+  if (reply.key_id !== open.key_id || !answers) fail('meaning.unknown_operation')
+  if (reply.state.state_seq < open.state_seq) fail('meaning.stale_sequence')
+}
+
+/** The relay host's check of a member grant: it names a key it asked about. */
+export function checkMember(member, requested) {
+  if (!requested.includes(member.key_id)) fail('meaning.unknown_operation')
+}

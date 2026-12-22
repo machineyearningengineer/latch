@@ -99,7 +99,7 @@ export type AriaRole = string;
  */
 export type CallerTag = string;
 /**
- * A capability name. Unknown names are ignored; only the intersection of both lists is used. seam/v1 defines seam.core (agent connections, descriptors, decisions, approvals, receipts), seam.money (adapter evidence and spend), seam.provider (the provider channel), seam.pairing (SPAKE2+ pairing), seam.caller_meta (the caller field) and seam.lease (the lease request).
+ * A capability name. Unknown names are ignored; only the intersection of both lists is used. seam/v1 defines seam.core (agent connections, descriptors, decisions, approvals, receipts), seam.money (adapter evidence and spend), seam.provider (the provider channel), seam.pairing (SPAKE2+ pairing), seam.caller_meta (the caller field), seam.lease (the lease request) and seam.sync (login sync: the extension's frames to the relay host and the provider's member grants).
  *
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "Capability".
@@ -342,7 +342,16 @@ export type RefusalReason =
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "PayloadType".
  */
-export type PayloadType = "session_lease" | "decision" | "approval" | "dispatch_ack" | "revoke" | "heartbeat";
+export type PayloadType =
+  | "session_lease"
+  | "decision"
+  | "approval"
+  | "dispatch_ack"
+  | "revoke"
+  | "heartbeat"
+  | "sync"
+  | "sync_reply"
+  | "member";
 /**
  * base64url(SHA-256(raw 32-byte Ed25519 public key)), unpadded.
  *
@@ -656,6 +665,12 @@ export type HostToProvider =
       after_seq: Uint53;
     }
   | {
+      type: "member_request";
+      request_id: Id;
+      key: PublicKey;
+      label: DeviceLabel;
+    }
+  | {
       type: "error";
       tag: ErrorTag;
       message?: ErrorText;
@@ -687,6 +702,13 @@ export type ReceiptOutcome =
  * via the `definition` "Receipts".
  */
 export type Receipts = Receipt[];
+/**
+ * What the person called a paired device, shown when they approve or remove it.
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "DeviceLabel".
+ */
+export type DeviceLabel = string;
 /**
  * Every frame the provider sends on the provider channel after the handshake (SEAM C1, C5, Action lifecycle). Needs seam.provider. Decisions, approvals, dispatch acks, revokes and heartbeats are signed envelopes, because the relay host keeps them as evidence.
  *
@@ -728,6 +750,10 @@ export type ProviderToHost =
       type: "receipt_query";
       query_id: Id;
       operation_ids: Ids;
+    }
+  | {
+      type: "member";
+      member: Envelope;
     }
   | {
       type: "error";
@@ -778,6 +804,188 @@ export type LeaseReply =
  * via the `definition` "LeaseRefusal".
  */
 export type LeaseRefusal = "unavailable" | "wrong_agent" | "revoked" | "not_granted";
+/**
+ * A browser extension to its relay host, on the paired device connection (seam.sync).
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "SyncToHost".
+ */
+export type SyncToHost =
+  | {
+      type: "frame";
+      frame: Envelope;
+    }
+  | {
+      type: "error";
+      tag: ErrorTag;
+      message?: ErrorText;
+    };
+/**
+ * A relay host to a paired browser extension (seam.sync).
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "SyncToExtension".
+ */
+export type SyncToExtension =
+  | {
+      type: "reply";
+      reply: Envelope;
+    }
+  | {
+      type: "error";
+      tag: ErrorTag;
+      message?: ErrorText;
+    };
+/**
+ * A browser extension's sync frame for one site, the payload of a sync envelope signed by its device key (SEAM C2, P5). Every frame but state carries the device key's next sequence number and the device's logout count.
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "SyncFrame".
+ */
+export type SyncFrame =
+  | {
+      type: "jar";
+      seq: SyncSeq;
+      logouts: Uint53;
+      site: SiteId;
+      epoch: Uint53;
+      recipe_version: RecipeVersion;
+      sealing_key: X25519Key;
+      exported_at_ms: Uint53;
+      replace: Flag;
+      sealed: SealedJar;
+    }
+  | {
+      type: "logout";
+      seq: SyncSeq;
+      logouts: Uint53;
+      site: SiteId;
+    }
+  | {
+      type: "select";
+      seq: SyncSeq;
+      logouts: Uint53;
+      site: SiteId;
+      epoch: Uint53;
+    }
+  | {
+      type: "delete";
+      seq: SyncSeq;
+      logouts: Uint53;
+      site: SiteId;
+      epoch: Uint53;
+    }
+  | {
+      type: "state";
+      nonce: Nonce;
+    };
+/**
+ * A sync frame's sequence number, per device key: one more than the device key's previous frame. Starts at 1.
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "SyncSeq".
+ */
+export type SyncSeq = number;
+/**
+ * The site a checked-in recipe covers, as the recipe names it (SEAM C2).
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "SiteId".
+ */
+export type SiteId = string;
+/**
+ * A recipe's version. Versions start at 1 and only grow.
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "RecipeVersion".
+ */
+export type RecipeVersion = number;
+/**
+ * A raw 32-byte X25519 public key, canonical unpadded base64url.
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "X25519Key".
+ */
+export type X25519Key = string;
+/**
+ * A yes or no.
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "Flag".
+ */
+export type Flag = boolean;
+/**
+ * AEAD ciphertext with its 16-byte tag, at most 512 KiB, canonical unpadded base64url.
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "Ciphertext".
+ */
+export type Ciphertext = string;
+/**
+ * The relay host's answer to one sync frame, the payload of a sync_reply envelope signed by the host's key.
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "SyncReply".
+ */
+export type SyncReply =
+  | {
+      type: "outcome";
+      key_id: KeyId;
+      seq: SyncSeq;
+      outcome: SyncOutcome;
+      state: SyncState;
+    }
+  | {
+      type: "state";
+      key_id: KeyId;
+      nonce: Nonce;
+      state: SyncState;
+    };
+/**
+ * The relay host's decision on a sync frame, in the order it checks (SEAM C2, P5): not_member (the key is paired but not granted, or removed; never for logout), logout, replay (the sequence number is not above the key's last, not for delete; or a jar's logout count is below the highest the key has sent in a logout), sync_off (not for delete), unavailable (the host could not admit an agent operation now), busy (an import of the site is being checked; not for select), stale_host_key, unknown_recipe, stale_epoch, select, delete, not_selected, expired (exported more than 24 hours ago), kept (a valid session stays; the person did not ask to replace it), import.
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "SyncOutcome".
+ */
+export type SyncOutcome =
+  | "not_member"
+  | "logout"
+  | "replay"
+  | "sync_off"
+  | "unavailable"
+  | "busy"
+  | "stale_host_key"
+  | "unknown_recipe"
+  | "stale_epoch"
+  | "select"
+  | "delete"
+  | "not_selected"
+  | "expired"
+  | "kept"
+  | "import";
+/**
+ * The relay host's sync switch for the Identity.
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "SyncSwitch".
+ */
+export type SyncSwitch = "on" | "off";
+/**
+ * The device key as the relay host sees it: member (paired and granted), pending (paired, no grant yet) or removed (a device revoke applied).
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "Membership".
+ */
+export type Membership = "member" | "pending" | "removed";
+/**
+ * Every site with a recipe on the relay host, at most 256.
+ *
+ * @maxItems 256
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "SiteStates".
+ */
+export type SiteStates = SiteState[];
 /**
  * What a revoke cuts (SEAM C5).
  *
@@ -965,6 +1173,55 @@ export interface LeaseRequest {
   agent?: AgentName;
   identities?: IdentityNames;
   scopes: Scopes;
+}
+/**
+ * A login jar sealed to the relay host's current sealing key with HPKE (RFC 9180) in base mode: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305. enc is the encapsulated key; ct is the sealed JarContents. The info string and the associated data are in SEAM Wire.
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "SealedJar".
+ */
+export interface SealedJar {
+  enc: X25519Key;
+  ct: Ciphertext;
+}
+/**
+ * The relay host's sync state, as one device key may read it. state_seq grows with every change; an extension ignores a state older than the last it applied. locked means a strict install keeps sync off. last_seq is the highest sequence number the host has seen from this key, and logouts the highest logout count it has seen in a logout from it.
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "SyncState".
+ */
+export interface SyncState {
+  state_seq: Uint53;
+  sync: SyncSwitch;
+  locked: Flag;
+  sealing_key: X25519Key;
+  membership: Membership;
+  last_seq: Uint53;
+  logouts: Uint53;
+  sites: SiteStates;
+}
+/**
+ * One site as the relay host holds it.
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "SiteState".
+ */
+export interface SiteState {
+  site: SiteId;
+  epoch: Uint53;
+  selected: Flag;
+  recipe_version: RecipeVersion;
+}
+/**
+ * The provider's grant of membership to a device key the relay host asked about (SEAM C2, P5), the payload of a member envelope. Removal is a device revoke in the revocation log, and a grant never undoes it.
+ *
+ * This interface was referenced by `Seam`'s JSON-Schema
+ * via the `definition` "Member".
+ */
+export interface Member {
+  type: "member";
+  key_id: KeyId;
+  granted_at_ms: Uint53;
 }
 /**
  * One entry in the provider's revocation log. Carried as a signed envelope payload. The relay host applies entries in sequence order: seq must be one more than the last it applied.

@@ -221,6 +221,18 @@ scenario that reaches it from `init` gives the harness its setup.
 | `lostKey(d, g, isLogout, tok, lo, replace)`, `lostKeyJar(d)` | A frame signed with device d's removed key of generation `g`, from a copy of that key outside the person's control: a jar carrying a session it chose (`tok` 0: a new one for its own account) or a logout, with the logout count it chose |
 | `goOnline(d)`, `goOffline(d)`, `connect`, `disconnect`, `drop`, `dropProvider`, `replay`, `hostRestart`, `tick` | Fault injection in the test harness; `connect` includes the welcome |
 
+On the wire (SEAM C2, sync channel; `fixtures/*/sync-*`):
+
+| Model | seam/v1 |
+|---|---|
+| A frame of kind `jar`, `logout`, `select` or `delete` | `SyncToHost.frame`: a `sync` envelope signed by the device key, whose `SyncFrame` has that `type`. `m.d` and `m.gen` name the signing device key; `m.seq`, `m.lo`, `m.hk`, `m.epoch`, `m.t` and `m.replace` are `seq`, `logouts`, `sealing_key`, `epoch`, `exported_at_ms` and `replace`; `m.recipe` false is a `recipe_version` the host lacks |
+| `receive(m)` with `act.arg` `unknown_key` from a key not paired with the host | `SyncToExtension.error` with `auth.unknown_key`; no outcome |
+| `act.arg` `unknown_key` from a paired key (not granted, or removed) | outcome `not_member` |
+| Every other `act.arg` | the `SyncOutcome` of the same name; `decide_sync` (Rust) and `decideSync` (TypeScript) compute it from the host's state |
+| `contact(d)` | a `state` read; the extension applies the reply's `SyncState` only if its `state_seq` is not older than the last it applied |
+| `pair(d)`, `grant(k)` | pairing, then `HostToProvider.member_request`; `ProviderToHost.member` |
+| `removeDevice(d)` | a `revoke` with target `device` |
+
 | Variable | Observed field |
 |---|---|
 | `s.host.up` | The provider channel's state |

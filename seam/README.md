@@ -91,6 +91,16 @@ adapter checks that a reply names its open request
 `seam.lease` and only capabilities it offered. Every reject closes the
 channel.
 
+The sync channel (SEAM C2) splits the same way: the relay host decodes
+`SyncToHost` and the extension decodes `SyncToExtension`. The host opens a
+`sync` envelope with its paired device keys and decides the `SyncFrame` in
+the order `SyncOutcome` lists (`decide_sync`, `decideSync`). The extension
+opens a `sync_reply` envelope with the host key and checks it answers an
+open frame or read (`meaning.unknown_operation`) with a state no older
+than the last it applied (`meaning.stale_sequence`). On the provider
+channel, a `member` grant must name a key the host asked about
+(`meaning.unknown_operation`). Rejects on both refuse the message alone.
+
 ## Signatures
 
 Ed25519. A key ID is the unpadded base64url of SHA-256 over the 32-byte
@@ -171,7 +181,11 @@ A `revocations` accept fixture's context holds the relay host's position
 in the revocation log before the page (`revocation`: `applied` and
 `head`) and the position the page must leave it at (`after`); both
 runners check it. A `receipt_answer` fixture's context holds the open
-query (`query`) and the provider's approvals.
+query (`query`) and the provider's approvals. A sync frame fixture's context
+holds the relay host's state (`sync_host`) and the `outcome` both runners
+must decide (`null` for a state read); a sync reply fixture's holds what
+the extension has open (`open`); a `member` fixture's holds the keys the
+host asked about (`requested`).
 
 Each builder states the state it expects; each runner works it out from
 the fixture (the message, the error, and whether `context` holds an

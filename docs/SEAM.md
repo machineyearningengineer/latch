@@ -242,6 +242,52 @@ transcript.
   together, sees the provider's retention terms, and gets a deletion step.
   Off by default.
 
+**Sync channel.** A paired browser extension and its relay host speak
+`SyncToHost` and `SyncToExtension` (capability `seam.sync`); P5 settles
+what they mean (Formal models).
+- Framing: one JSON object per line on the connection the extension paired
+  over (C1, pairing; F1 picks the transport), each line at most 1 MiB and
+  decoded in the four stages (Wire).
+- The extension sends `frame`: an envelope of payload type `sync`, signed
+  by its device key, whose payload is a `SyncFrame`: `jar`, `logout`,
+  `select`, `delete` or a `state` read. Every frame but `state` carries the
+  key's next sequence number (from 1) and the device's logout count. The
+  host replies `reply`: an envelope of payload type `sync_reply`, signed by
+  the host key, whose payload is a `SyncReply`: the `outcome` for that
+  frame's sequence number, or the answer to a `state` read, each with the
+  host's `SyncState` as that key may read it. Nothing on this channel
+  carries a jar to the extension.
+- The host opens a frame with the keys paired with it
+  (`auth.unknown_key`, `auth.bad_signature`, `auth.wrong_payload_type`)
+  and decides it in the order `SyncOutcome` lists. A reject before the
+  decision is an `error` reply; the connection stays open.
+- The extension checks a reply's envelope with the host key, then that it
+  answers one of this key's open frames or reads
+  (`meaning.unknown_operation`) and carries a state no older than the last
+  it applied (`meaning.stale_sequence`).
+- A jar's values travel only in `sealed`: HPKE (RFC 9180) base mode,
+  DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305, to the host's
+  current sealing key, which the jar names. `info` is
+  `latch-seam/v1/sync-jar`. The associated data is `latch-seam/v1/sync-jar\0`
+  then, as 4-byte length-prefixed fields: the device key's ID, `site`, and
+  `epoch`, `recipe_version`, `logouts` and `exported_at_ms` as decimal
+  strings. So a sealed jar opens only in the frame it was sealed for, from
+  the device that sealed it. The host opens it only when it decides
+  `import`; if it does not open, the host replies `error` with
+  `auth.bad_signature` and imports nothing. The plaintext's shape comes
+  with the site recipe schema.
+- Membership: after a device key pairs, the host sends the provider
+  `member_request` (`HostToProvider`) with the key and the device's label,
+  again after every `welcome` until the provider grants or revokes it. The
+  provider sends `member` (`ProviderToHost`), an envelope of payload type
+  `member` signed by the provider key, once the person grants it, and again
+  after every `welcome` for each granted key the host asked about that is
+  not revoked. The host accepts a grant only for a key it asked about
+  (`meaning.unknown_operation`). Removal is a `device` revoke (C5).
+- `fixtures/{accept,reject}/sync-*` pin each outcome and reject; both
+  runners decide each frame against the host state its context gives.
+  Every value in them is synthetic.
+
 ### C3. Authorizing browser actions
 
 - Policy is enforced on the relay host for **every** operation: clicks,
@@ -621,9 +667,10 @@ fallback from latch to built-in mode. Supported window: the current and
 previous release of each tool. A capability is retired only when no
 release in that window needs it. A capability's messages freeze when the
 first release offering it ships. Until then they may still change without
-a new capability, and Relay's pin bump carries the change. `seam.provider`
-and `seam.lease` have not shipped (latch's latest release, v0.2.1,
-predates them), which is how `receipt_answer` gained `pending`.
+a new capability, and Relay's pin bump carries the change. `seam.provider`,
+`seam.lease` and `seam.sync` have not shipped (latch's latest release,
+v0.2.1, predates them), which is how `receipt_answer` gained `pending` and
+the provider channel gained `member_request` and `member`.
 
 **Relay's pin.** `cargo xtask seam export` copies the `seam/` tree of
 `HEAD` from its committed blobs, regular files only, LF only, with a `SHA256SUMS` manifest of every file; the digest is
@@ -703,8 +750,9 @@ Where the prose was silent, P6 decides:
   its `latest_seq` still raises the head (the validators do the same);
 - the heartbeat timeout counts from a heartbeat's issue time.
 
-P5 is in [spec/p5](../spec/p5/README.md) with its CI job; it has no driver
-yet, so replay comes with lanes F1 and F2. Where the prose was silent, P5
+P5 is in [spec/p5](../spec/p5/README.md) with its CI job. It has no driver
+yet: replay comes with lanes F1 and F2, and its README maps each model
+action to the sync channel (C2). Where the prose was silent, P5
 decides:
 - sync frames go one way, extension to relay host; the host never sends a
   jar anywhere, and an extension learns the host's sync state (switch,
@@ -747,8 +795,8 @@ decides:
   count it has seen from each key and refuses, as a replay, a jar from that
   key with a lower count, so a jar made before a logout never lands after
   it. The extension drops queued jars at logout;
-- a jar names its sealing key generation, site epoch, recipe version and
-  export time; the host refuses a retired sealing key (destroyed at
+- a jar names the sealing key it was sealed to, its site epoch, recipe
+  version and export time; the host refuses a retired sealing key (destroyed at
   rotation, with no grace period: the extension re-exports), another site
   epoch, an unknown recipe version and an export older than the 24 hour
   queue limit;
