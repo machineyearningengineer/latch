@@ -257,3 +257,58 @@ export function randomScalar() {
     if (v > 0n && v < n) return bytes
   }
 }
+
+// SEAM's shapes for the two frames the verifier sends (seam.schema.json, Pairing).
+const ID = /^[A-Za-z0-9_-]{1,64}$/
+const KEY = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/
+const POINT = /^B[A-P][A-Za-z0-9_-]{84}[AEIMQUYcgkosw048]$/
+const GEN = /^seam\/v[1-9][0-9]{0,3}$/
+const text = (v, re) => typeof v === 'string' && re.test(v)
+const exactly = (v, keys) =>
+  v !== null && typeof v === 'object' && !Array.isArray(v) &&
+  Object.keys(v).sort().join() === [...keys].sort().join()
+
+/** Checks pair_hello, or throws SEAM's tag: schema, then version, then capability. */
+export function checkHello(h) {
+  const ok = exactly(h, ['type', 'generation', 'tool', 'capabilities', 'pairing_id']) &&
+    h.type === 'pair_hello' && text(h.generation, GEN) && text(h.pairing_id, ID) &&
+    exactly(h.tool, ['name', 'version']) && typeof h.tool.name === 'string' &&
+    typeof h.tool.version === 'string' && Array.isArray(h.capabilities) && h.capabilities.length <= 64 &&
+    h.capabilities.every((c) => typeof c === 'string') && new Set(h.capabilities).size === h.capabilities.length
+  if (!ok) throw new Error('schema.invalid')
+  if (h.generation !== GENERATION) throw new Error('meaning.version_mismatch')
+  if (!h.capabilities.includes(CAPABILITY)) throw new Error('meaning.no_common_capability')
+}
+
+/**
+ * The prover's handling of pair_reply after sending `sent` (its pair_share) in answer to
+ * `hello`. Rejects in SEAM's order (schema, meaning, auth) by throwing the tag; otherwise
+ * returns the verifier's key and confirmP.
+ */
+export async function proverReply({ hello, sent, x, secrets }, reply) {
+  const ok = exactly(reply, ['type', 'pairing_id', 'key', 'share', 'confirm']) &&
+    reply.type === 'pair_reply' && text(reply.pairing_id, ID) && text(reply.key, KEY) &&
+    text(reply.share, POINT) && text(reply.confirm, KEY)
+  if (!ok) throw new Error('schema.invalid')
+  if (reply.pairing_id !== sent.pairing_id) throw new Error('meaning.wrong_operation')
+  let hubKey, shareV, confirmV
+  try {
+    hubKey = unb64url(reply.key)
+    shareV = unb64url(reply.share)
+    confirmV = unb64url(reply.confirm)
+  } catch {
+    throw new Error('schema.invalid')
+  }
+  let out
+  try {
+    decodePoint(shareV)
+    out = await proverFinish(x, secrets, {
+      context: context(hello.generation, hello.pairing_id, hello.capabilities, sent.capabilities),
+      proverKey: unb64url(sent.key), verifierKey: hubKey, shareP: unb64url(sent.share), shareV,
+    })
+  } catch {
+    throw new Error('auth.bad_share')
+  }
+  if (!same(confirmV, out.confirmV)) throw new Error('auth.bad_confirmation')
+  return { hubKey, confirmP: out.confirmP }
+}

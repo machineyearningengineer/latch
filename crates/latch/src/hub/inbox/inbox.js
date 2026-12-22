@@ -2,8 +2,8 @@
 // pinned by the Hub at pairing, and signs every request with it. Loading the
 // page approves nothing: an approval needs a tap and the passkey ceremony.
 import {
-  CAPABILITY, GENERATION, b64url, concat, context, decodePoint, derive, proverFinish,
-  proverShare, randomScalar, same, unb64url,
+  CAPABILITY, GENERATION, b64url, checkHello, concat, derive, proverReply, proverShare,
+  randomScalar, unb64url,
 } from './pair.mjs'
 
 const enc = new TextEncoder()
@@ -83,53 +83,44 @@ async function api(op) {
 async function pair(code) {
   const pairStep = async (frame) => {
     const reply = await post('/v1/inbox/pair', JSON.stringify(frame))
-    if (!reply.ok || reply.data.type === 'error') throw new Error(reply.data.tag || 'refused')
+    if (!reply.ok || (reply.data && reply.data.type === 'error')) {
+      throw Object.assign(new Error((reply.data && reply.data.tag) || 'refused'), { hub: true })
+    }
     return reply.data
   }
-  const hello = await pairStep({ start: true })
-  if (hello.type !== 'pair_hello' || hello.generation !== GENERATION || !hello.capabilities.includes(CAPABILITY)) {
-    throw new Error('meaning.version_mismatch')
-  }
-  const keys = await crypto.subtle.generateKey({ name: 'Ed25519' }, false, ['sign', 'verify'])
-  const publicKey = new Uint8Array(await crypto.subtle.exportKey('raw', keys.publicKey))
-  const secrets = await derive(code, hello.pairing_id)
-  const x = randomScalar()
-  const shareP = proverShare(x, secrets.w0)
-  const capabilities = [CAPABILITY]
-  const reply = await pairStep({
-    type: 'pair_share', generation: GENERATION, tool: { name: 'latch-inbox', version: '1' },
-    capabilities, pairing_id: hello.pairing_id, key: b64url(publicKey), share: b64url(shareP),
-  })
-  // Any reject aborts the pairing: tell the Hub with SEAM's error frame, which burns the code.
-  const abort = async (tag) => {
-    await post('/v1/inbox/pair', JSON.stringify({ type: 'error', tag }))
-    throw new Error(tag)
-  }
-  if (reply.type !== 'pair_reply') await abort('meaning.wrong_operation')
-  if (reply.pairing_id !== hello.pairing_id) await abort('meaning.wrong_operation')
-  let hubKey, shareV, confirmV
+  let found
   try {
-    hubKey = unb64url(reply.key)
-    shareV = unb64url(reply.share)
-    confirmV = unb64url(reply.confirm)
-    if (hubKey.length !== 32 || confirmV.length !== 32) throw new Error('length')
-  } catch {
-    await abort('schema.invalid')
+    const hello = await pairStep({ start: true })
+    checkHello(hello)
+    const keys = await crypto.subtle.generateKey({ name: 'Ed25519' }, false, ['sign', 'verify'])
+    const publicKey = new Uint8Array(await crypto.subtle.exportKey('raw', keys.publicKey))
+    const secrets = await derive(code, hello.pairing_id)
+    const x = randomScalar()
+    const sent = {
+      type: 'pair_share', generation: GENERATION, tool: { name: 'latch-inbox', version: '1' },
+      capabilities: [CAPABILITY], pairing_id: hello.pairing_id, key: b64url(publicKey),
+      share: b64url(proverShare(x, secrets.w0)),
+    }
+    const reply = await pairStep(sent)
+    const { hubKey, confirmP } = await proverReply({ hello, sent, x, secrets }, reply)
+    const done = await pairStep({ type: 'pair_confirm', pairing_id: hello.pairing_id, confirm: b64url(confirmP) })
+    found = { key: keys.privateKey, kid: done.paired, hub: hubKey }
+  } catch (e) {
+    // Any reject aborts the pairing: tell the Hub with SEAM's error frame, which burns the code.
+    if (!e.hub) {
+      const tag = ERROR_TAGS.has(e.message) ? e.message : 'schema.invalid'
+      await post('/v1/inbox/pair', JSON.stringify({ type: 'error', tag })).catch(() => {})
+    }
+    throw e
   }
-  try {
-    decodePoint(shareV)
-  } catch {
-    await abort('auth.bad_share')
-  }
-  const out = await proverFinish(x, secrets, {
-    context: context(GENERATION, hello.pairing_id, hello.capabilities, capabilities),
-    proverKey: publicKey, verifierKey: hubKey, shareP, shareV,
-  })
-  if (!same(confirmV, out.confirmV)) await abort('auth.bad_confirmation')
-  const done = await pairStep({ type: 'pair_confirm', pairing_id: hello.pairing_id, confirm: b64url(out.confirmP) })
-  device = { key: keys.privateKey, kid: done.paired, hub: hubKey }
+  device = found
   await stored(device)
 }
+
+const ERROR_TAGS = new Set([
+  'schema.invalid', 'meaning.version_mismatch', 'meaning.no_common_capability',
+  'meaning.wrong_operation', 'auth.bad_share', 'auth.bad_confirmation',
+])
 
 const binary = (text) => unb64url(text.replace(/=+$/, ''))
 

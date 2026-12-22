@@ -61,13 +61,15 @@ async fn pairing_burns_a_code_on_any_failure_and_pins_one_key() {
     assert!(pair(&mut hub, &code, &phone, Finish::Honest).await.is_err());
 
     // Frames SEAM refuses burn the code too: an unknown tag, a null message, a body too
-    // large to read.
+    // large to read, and a refused start.
     let oversized =
         json!({"type": "error", "tag": "auth.bad_confirmation", "message": "x".repeat(70_000)});
     for frame in [
         json!({"type": "error", "tag": "made.up"}),
         json!({"type": "error", "tag": "auth.bad_confirmation", "message": null}),
         oversized,
+        json!({"start": false}),
+        json!({"start": true, "pairing_id": "another"}),
     ] {
         let code = open_pairing(&home);
         pair_step(&mut hub, json!({"start": true})).await;

@@ -111,6 +111,26 @@ impl Store {
             == 1)
     }
 
+    /// Runs `f` only if the gate still waits, holding the database's writer lock from the
+    /// check until `f` returns, so no decision can land in between. `None` when it does not
+    /// wait (decided, expired out or gone).
+    pub fn while_gate_pending<T>(
+        &self,
+        gate_id: [u8; 16],
+        f: impl FnOnce() -> T,
+    ) -> Result<Option<T>, StoreError> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let waiting = self
+            .get_gate_by_id(gate_id)?
+            .is_some_and(|g| g.status == super::m2::GateStatus::Pending as i64);
+        let out = waiting.then(f);
+        tx.commit()?;
+        Ok(out)
+    }
+
     /// Up to `limit` waiting gates, soonest expiry first, after `after`.
     pub fn list_inbox_gates(
         &self,

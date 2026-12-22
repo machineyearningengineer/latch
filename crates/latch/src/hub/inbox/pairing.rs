@@ -177,7 +177,12 @@ fn error(tag: &str) -> (StatusCode, Value) {
 /// One pairing step.
 pub(super) fn step(state: &HubState, body: &[u8]) -> Reply {
     if let Ok(start) = serde_json::from_slice::<Start>(body) {
-        return hello(state, &start);
+        // A refused start is a reject like any other: it ends the open pairing.
+        let reply = hello(state, &start);
+        if reply.is_err() {
+            abort(state);
+        }
+        return reply;
     }
     let mut slots = lock(state);
     slots.retain(|_, s| s.opened.elapsed() < TTL);
