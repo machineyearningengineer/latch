@@ -3,6 +3,7 @@
 pub(crate) mod helpers;
 mod leases;
 mod oidc;
+pub(crate) mod stalled;
 
 pub use helpers::{ProxyBody, RevokeCheck};
 pub use leases::{HttpProxyState, MintLeaseRequest, MintedLease};
@@ -20,7 +21,7 @@ use http::{Request, Response, StatusCode};
 use http_body_util::BodyExt;
 use hyper::body::{Frame, Incoming};
 use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::TokioIo;
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
 use latch_kernel::{
     AllowedHeaders, AuthorizeError, AuthorizedHop, CanonicalPath, EvalContext, HttpMethod,
@@ -42,6 +43,7 @@ use crate::pipe::http_proxy::helpers::{
     send_last, unless_revoked, wait_revoked,
 };
 use crate::pipe::http_proxy::leases::ActiveLease;
+use crate::pipe::http_proxy::stalled::{StreamExecutor, until_stalled};
 use crate::presets::{TokenUsage, extract_usage};
 use crate::store::m2::BudgetScopeKind;
 
@@ -99,10 +101,10 @@ pub async fn bind_http_proxy(
                                 Ok(response)
                             }
                         });
-                        let builder = AutoServerBuilder::new(TokioExecutor::new());
+                        let builder = AutoServerBuilder::new(StreamExecutor);
                         tokio::select! {
                             _ = stop.changed() => {}
-                            _ = builder.serve_connection(io, svc) => {}
+                            _ = until_stalled(builder.serve_connection(io, svc)) => {}
                         }
                     });
                 }
@@ -707,10 +709,9 @@ async fn dispatch_authorized_http<'frame>(
         );
     });
 
-    let body_revoke = active_lease.revoke_rx.clone();
-    let revoked = Box::new(move || *body_revoke.borrow());
+    let revoke = active_lease.revoke_rx.clone();
     resp_builder
-        .body(ProxyBody::stream_until_revoked(rx, revoked))
+        .body(ProxyBody::stream_until_signalled(rx, revoke))
         .unwrap_or_else(|_| {
             error_response(StatusCode::INTERNAL_SERVER_ERROR, "response build error")
         })

@@ -1,5 +1,6 @@
 //! Pure ingress parsers, streaming body adapter, auth header loader, and audit helpers.
 
+use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Instant;
@@ -38,6 +39,8 @@ enum ProxyBodyInner {
         rx: mpsc::Receiver<Result<Frame<Bytes>, std::io::Error>>,
         revoked: RevokeCheck,
         cut: bool,
+        /// Tells the future writing this response that it is still open.
+        _open: std::sync::Arc<()>,
     },
 }
 
@@ -64,9 +67,13 @@ impl ProxyBody {
     /// frame is written, not even one queued before the revoke (P1
     /// `noBytesAfterRevoke`). The body then ends with an error, so the
     /// connection closes without the response's end.
+    ///
+    /// `wait` resolves at the same revoke. It ends the response of a client
+    /// that never lets hyper ask for the next frame (`stalled`, #104).
     pub fn stream_until_revoked(
         rx: mpsc::Receiver<Result<Frame<Bytes>, std::io::Error>>,
         revoked: RevokeCheck,
+        wait: impl Future<Output = ()> + Send + 'static,
     ) -> Self {
         Self {
             activity: None,
@@ -74,8 +81,19 @@ impl ProxyBody {
                 rx,
                 revoked,
                 cut: false,
+                _open: super::stalled::register(wait),
             },
         }
+    }
+
+    /// [`Self::stream_until_revoked`] for a laptop lease's revoke signal.
+    pub(crate) fn stream_until_signalled(
+        rx: mpsc::Receiver<Result<Frame<Bytes>, std::io::Error>>,
+        revoke: watch::Receiver<bool>,
+    ) -> Self {
+        let mut signal = revoke.clone();
+        let wait = async move { wait_revoked(&mut signal).await };
+        Self::stream_until_revoked(rx, Box::new(move || *revoke.borrow()), wait)
     }
 }
 
@@ -97,7 +115,9 @@ impl Body for ProxyBody {
         match &mut self.get_mut().inner {
             ProxyBodyInner::Full(f) => Pin::new(f).poll_frame(cx).map_err(|never| match never {}),
             ProxyBodyInner::Stream(rx) => rx.poll_recv(cx),
-            ProxyBodyInner::Guarded { rx, revoked, cut } => {
+            ProxyBodyInner::Guarded {
+                rx, revoked, cut, ..
+            } => {
                 if *cut {
                     return Poll::Ready(None);
                 }
@@ -264,7 +284,7 @@ pub(crate) fn hub_headers(
     Some(out)
 }
 
-pub(super) async fn wait_revoked(rx: &mut watch::Receiver<bool>) {
+pub(crate) async fn wait_revoked(rx: &mut watch::Receiver<bool>) {
     while !*rx.borrow() {
         if rx.changed().await.is_err() {
             std::future::pending::<()>().await;
@@ -274,7 +294,7 @@ pub(super) async fn wait_revoked(rx: &mut watch::Receiver<bool>) {
 
 /// `next`'s output, or `None` once the lease is revoked. A revoke ready at
 /// the same moment as `next` wins, so nothing is taken after it (#73).
-pub(super) async fn unless_revoked<F: std::future::Future>(
+pub(crate) async fn unless_revoked<F: std::future::Future>(
     rx: &mut watch::Receiver<bool>,
     next: F,
 ) -> Option<F::Output> {
@@ -376,7 +396,7 @@ mod tests {
                 .unwrap();
         }
         let (revoke, seen) = watch::channel(false);
-        let mut body = ProxyBody::stream_until_revoked(queue, Box::new(move || *seen.borrow()));
+        let mut body = ProxyBody::stream_until_signalled(queue, seen);
 
         let first = next(&mut body).await.unwrap().unwrap();
         assert_eq!(first.into_data().unwrap(), Bytes::from("c0"));
@@ -402,7 +422,8 @@ mod tests {
             .await
             .unwrap();
         drop(frames);
-        let mut body = ProxyBody::stream_until_revoked(queue, Box::new(|| false));
+        let mut body =
+            ProxyBody::stream_until_revoked(queue, Box::new(|| false), std::future::pending());
         assert_eq!(
             next(&mut body).await.unwrap().unwrap().into_data().unwrap(),
             "c0"

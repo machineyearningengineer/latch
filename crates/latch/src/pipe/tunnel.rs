@@ -30,6 +30,7 @@ use crate::hub::dpop::create_dpop_proof;
 use crate::hub::spake2::{SpakeClient, pairing_context, pairing_slot_id, parse_pair_target};
 use crate::hub::state::RevocationNotice;
 use crate::hub::tls::build_hub_client_config;
+use crate::pipe::http_proxy::helpers::unless_revoked;
 use crate::store::Store;
 
 /// Errors returned by the Edge <-> Hub tunnel client.
@@ -730,43 +731,25 @@ pub async fn forward_via_hub_session(
         builder = builder.header(k, v);
     }
     let (tx, rx) = tokio::sync::mpsc::channel(16);
+    let body = ProxyBody::stream_until_signalled(rx, revoke_rx.clone());
     let mut incoming = resp.into_body();
     tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = async {
-                    while !*revoke_rx.borrow() {
-                        if revoke_rx.changed().await.is_err() {
-                            std::future::pending::<()>().await;
-                        }
-                    }
-                } => {
-                    let _ = tx.send(Err(std::io::Error::new(
-                        std::io::ErrorKind::ConnectionAborted,
-                        "remote hub lease revoked",
-                    ))).await;
-                    break;
-                }
-                next = incoming.frame() => {
-                    match next {
-                        Some(Ok(frame)) => {
-                            if tx.send(Ok(frame)).await.is_err() {
-                                break;
-                            }
-                        }
-                        Some(Err(e)) => {
-                            let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
-                            break;
-                        }
-                        None => break,
-                    }
-                }
+        // The body ends with the cut by itself; dropping `tx` wakes it.
+        while let Some(Some(next)) = unless_revoked(&mut revoke_rx, incoming.frame()).await {
+            let (frame, ended) = match next {
+                Ok(frame) => (Ok(frame), false),
+                Err(e) => (Err(std::io::Error::other(e.to_string())), true),
+            };
+            // A client not reading leaves this waiting; a revoke ends it.
+            let sent = unless_revoked(&mut revoke_rx, tx.send(frame)).await;
+            if ended || !matches!(sent, Some(Ok(()))) {
+                break;
             }
         }
     });
 
     builder
-        .body(ProxyBody::stream(rx))
+        .body(body)
         .unwrap_or_else(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "stream build failed"))
 }
 

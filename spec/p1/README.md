@@ -56,7 +56,7 @@ the provider's answer, if it comes, reaches no one.
 |---|---|
 | `noAdmitAfterRevoke` | No request on the lease reaches the upstream after the revoke. |
 | `noBytesAfterRevoke` | Latch writes no byte after the revoke, not even part of a chunk, and the client reads nothing latch did not write. |
-| `cutAtRevoke` | Bounded closure: at the revoke latch cuts every stream that was open and closes its connection, whatever the upstream does; it closes no other stream that way. Latch does not meet this yet for a client that never reads (HTTP/1.1) or grants no window (HTTP/2): its stream stays open until it reads, though no byte is written (#104). |
+| `cutAtRevoke` | Bounded closure: at the revoke latch cuts every stream that was open and closes its connection, whatever the upstream or the client does; it closes no other stream that way. A client that is not reading is cut a second after the revoke (#104). |
 | `cutNotDone` | A stream open at the revoke ends cut, never done. |
 | `noExchangeAfterRevoke` | After the revoke: no provider call, no credentialed request upstream and no cached credentials, whether the exchange was asked after the revoke, waiting on the provider at the revoke, or cached before. The model takes the revoke check and the provider call as one step; in latch the call races the revoke's purge, which wins (#78). The driver compares the cache with latch's (#74). |
 | `appliedCuts` | A relay host that applied the revoke entry has cut the lease. |
@@ -198,10 +198,16 @@ the fix. The Hub's proxy has the same fixes.
   body asks whether the lease is revoked before it yields each queued
   frame, and ends with an error instead (`ProxyBody::stream_until_revoked`).
   Bytes hyper took from the body before the revoke may still reach the
-  socket; nothing queued inside latch's channel does. A client that grants
-  no window (HTTP/2) or never reads (HTTP/1.1) is not polled, so its
-  stream is not reset until it reads: `cutAtRevoke` does not hold for it
-  yet (#104), though no byte is written.
+  socket; nothing queued inside latch's channel does. The laptop's Hub
+  tunnel follows the same rule.
+- **#104:** a client that grants no window (HTTP/2) or never reads
+  (HTTP/1.1), whose body hyper therefore never polls. One second after the
+  revoke latch drops the future writing that response
+  (`pipe/http_proxy/stalled.rs`): over HTTP/2 that resets the one stream,
+  over HTTP/1.1 it closes the connection. An HTTP/1.1 response whose last
+  chunk hyper already took counts as ended, and its connection stays open
+  until the client reads. `crates/latch/tests/stalled_client_e2e.rs` covers
+  the laptop and the Hub.
 - **#78:** a revoke between the exchange's last check and the provider
   call. The laptop races the exchange against the lease's own revoke
   signal; the Hub wakes exchanges in flight under the lock that marks the
