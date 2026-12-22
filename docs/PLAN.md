@@ -253,8 +253,13 @@ Implements SEAM.md C3.
 
 ### L5. One approval inbox (lane N)
 
-Implements SEAM.md C4. Today a Hub passkey approval needs a fresh private link
-per request, and Touch ID enrollment needs the Xcode Command Line Tools.
+Implements SEAM.md C4. Built: a device pairs to the Hub's inbox page with
+SEAM's SPAKE2+ code, signs every request with its own key, lists waiting
+permission requests and standing grants, approves with one passkey
+ceremony bound to the gate's digest, and revokes grants
+([HUB.md](HUB.md#approval-inbox)). Still to come: web push, human steps,
+missing-login and agent-passkey items. Touch ID enrollment still needs the
+Xcode Command Line Tools.
 Target: a paired phone gets a notification and approves with a passkey in one
 tap, no app install; permission requests and human steps in one list;
 standing grants visible and revocable there. A missing login follows one

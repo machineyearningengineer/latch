@@ -1,0 +1,275 @@
+// The inbox page. It holds one non-extractable Ed25519 key in IndexedDB,
+// pinned by the Hub at pairing, and signs every request with it. Loading the
+// page approves nothing: an approval needs a tap and the passkey ceremony.
+import {
+  CAPABILITY, GENERATION, b64url, concat, context, decodePoint, derive, proverFinish,
+  proverShare, randomScalar, same, unb64url,
+} from './pair.mjs'
+
+const enc = new TextEncoder()
+const el = (id) => document.getElementById(id)
+const CONTEXT = enc.encode('latch-inbox/v1/request\0')
+let device = null
+let busy = false
+let loaded = false
+
+function status(text, error = false) {
+  el('status').textContent = text
+  el('status').classList.toggle('error', error)
+}
+
+function db() {
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open('latch-inbox', 1)
+    open.onupgradeneeded = () => open.result.createObjectStore('device')
+    open.onsuccess = () => resolve(open.result)
+    open.onerror = () => reject(open.error)
+  })
+}
+
+async function stored(value) {
+  const conn = await db()
+  return new Promise((resolve, reject) => {
+    const tx = conn.transaction('device', value === undefined ? 'readonly' : 'readwrite')
+    const store = tx.objectStore('device')
+    const req = value === undefined ? store.get('self') : value === null ? store.delete('self') : store.put(value, 'self')
+    tx.oncomplete = () => resolve(req.result)
+    tx.onerror = () => reject(tx.error)
+  })
+}
+
+async function post(path, body, headers = {}) {
+  const reply = await fetch(path, {
+    method: 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store',
+    headers: { 'Content-Type': 'application/json', ...headers }, body,
+  })
+  let data = {}
+  try { data = await reply.json() } catch { /* empty */ }
+  return { ok: reply.ok, status: reply.status, data }
+}
+
+async function api(op) {
+  const nonce = b64url(crypto.getRandomValues(new Uint8Array(16)))
+  const body = JSON.stringify({ kid: device.kid, at: Date.now(), nonce, op })
+  const message = concat(CONTEXT, enc.encode(location.origin), Uint8Array.of(0), enc.encode(body))
+  const signature = new Uint8Array(await crypto.subtle.sign('Ed25519', device.key, message))
+  const reply = await post('/v1/inbox/api', body, { 'X-Latch-Signature': b64url(signature) })
+  if (reply.status === 401) {
+    // Unpaired, or this device's clock is off by minutes.
+    throw new Error('This device is not paired with the Hub, or its clock is wrong.')
+  }
+  if (!reply.ok) throw new Error(reply.data.error || 'The Hub refused this request.')
+  return reply.data
+}
+
+async function pair(code) {
+  const pairStep = async (frame) => {
+    const reply = await post('/v1/inbox/pair', JSON.stringify(frame))
+    if (!reply.ok || reply.data.type === 'error') throw new Error(reply.data.tag || 'refused')
+    return reply.data
+  }
+  const hello = await pairStep({ start: true })
+  if (hello.type !== 'pair_hello' || hello.generation !== GENERATION || !hello.capabilities.includes(CAPABILITY)) {
+    throw new Error('meaning.version_mismatch')
+  }
+  const keys = await crypto.subtle.generateKey({ name: 'Ed25519' }, false, ['sign', 'verify'])
+  const publicKey = new Uint8Array(await crypto.subtle.exportKey('raw', keys.publicKey))
+  const secrets = await derive(code, hello.pairing_id)
+  const x = randomScalar()
+  const shareP = proverShare(x, secrets.w0)
+  const capabilities = [CAPABILITY]
+  const reply = await pairStep({
+    type: 'pair_share', generation: GENERATION, tool: { name: 'latch-inbox', version: '1' },
+    capabilities, pairing_id: hello.pairing_id, key: b64url(publicKey), share: b64url(shareP),
+  })
+  if (reply.type !== 'pair_reply' || reply.pairing_id !== hello.pairing_id) throw new Error('meaning.unknown_operation')
+  const hubKey = unb64url(reply.key)
+  const shareV = unb64url(reply.share)
+  decodePoint(shareV)
+  const out = await proverFinish(x, secrets, {
+    context: context(GENERATION, hello.pairing_id, hello.capabilities, capabilities),
+    proverKey: publicKey, verifierKey: hubKey, shareP, shareV,
+  })
+  if (!same(unb64url(reply.confirm), out.confirmV)) {
+    await post('/v1/inbox/pair', JSON.stringify({ type: 'error', tag: 'auth.bad_confirmation' }))
+    throw new Error('auth.bad_confirmation')
+  }
+  const done = await pairStep({ type: 'pair_confirm', pairing_id: hello.pairing_id, confirm: b64url(out.confirmP) })
+  device = { key: keys.privateKey, kid: done.paired, hub: hubKey }
+  await stored(device)
+}
+
+const binary = (text) => unb64url(text.replace(/=+$/, ''))
+
+function publicKeyOptions(options) {
+  const out = structuredClone(options)
+  out.challenge = binary(out.challenge)
+  if (out.user) out.user.id = binary(out.user.id)
+  for (const c of out.allowCredentials || []) c.id = binary(c.id)
+  for (const c of out.excludeCredentials || []) c.id = binary(c.id)
+  return out
+}
+
+function credentialJson(credential) {
+  const response = { id: b64url(new Uint8Array(credential.rawId)) }
+  for (const key of ['clientDataJSON', 'attestationObject', 'authenticatorData', 'signature', 'userHandle']) {
+    if (credential.response[key]) response[key] = b64url(new Uint8Array(credential.response[key]))
+  }
+  return response
+}
+
+function node(tag, props = {}, ...children) {
+  const out = document.createElement(tag)
+  Object.assign(out, props)
+  out.append(...children.filter((c) => c !== null && c !== undefined))
+  return out
+}
+
+const minutes = (ms) => Math.max(0, Math.round(ms / 60000))
+
+async function act(button, work) {
+  if (busy) return
+  busy = true
+  button.disabled = true
+  try {
+    await work()
+  } catch (error) {
+    status(error.name === 'NotAllowedError' ? 'Cancelled.' : error.message, error.name !== 'NotAllowedError')
+  } finally {
+    busy = false
+    button.disabled = false
+    await refresh()
+  }
+}
+
+function permission(item, now) {
+  const card = node('article', { className: 'item waiting', id: `item-${item.id}` })
+  card.append(node('h3', { textContent: item.headline }))
+  for (const [label, value] of item.fields || []) card.append(node('div', { className: 'meta', textContent: `${label.padEnd(9)} ${value}` }))
+  card.append(node('div', { className: 'meta', textContent: `Expires in ${minutes(item.expires_at_ms - now)} min` }))
+  const details = node('details', {}, node('summary', { textContent: 'Details' }), node('pre', { textContent: item.details }))
+  card.append(details)
+  let remember = null
+  if (item.offer) {
+    remember = node('input', { type: 'checkbox' })
+    const o = item.offer
+    card.append(node('label', {}, remember, `Also allow ${o.class} by ${o.agent} on ${o.identity} at ${o.origin} for 30 days`))
+  }
+  const approve = node('button', { className: 'primary', textContent: `${item.verb || 'Allow'} with passkey` })
+  const deny = node('button', { className: 'deny', textContent: 'Deny' })
+  approve.onclick = () => act(approve, async () => {
+    const start = await api({ type: 'approve_start', gate: item.id })
+    const credential = await navigator.credentials.get({ publicKey: publicKeyOptions(start.get) })
+    await api({ type: 'approve_finish', ticket: start.ticket, response: credentialJson(credential), remember: Boolean(remember?.checked) })
+    status('Approved. It can be used once.')
+  })
+  deny.onclick = () => act(deny, async () => {
+    await api({ type: 'deny', gate: item.id })
+    status('Denied.')
+  })
+  card.append(node('div', { className: 'row' }, approve, deny))
+  return card
+}
+
+function grant(g, now) {
+  const revoke = node('button', { className: 'deny', textContent: 'Revoke' })
+  revoke.onclick = () => act(revoke, async () => {
+    await api({ type: 'revoke_grant', id: g.id })
+    status('Revoked.')
+  })
+  return node('div', { className: 'item' },
+    node('h3', { textContent: `${g.agent} may ${g.class}` }),
+    node('div', { className: 'meta', textContent: `${g.origin}\non ${g.identity}\n${Math.ceil((g.expires_at_ms - now) / 86400000)} days left` }),
+    node('div', { className: 'row' }, revoke))
+}
+
+function pairedDevice(d) {
+  const unpair = node('button', { className: 'deny', textContent: d.this ? 'Unpair this device' : 'Unpair' })
+  let armed = false
+  unpair.onclick = () => {
+    if (!armed) {
+      armed = true
+      unpair.textContent = 'Tap again to unpair'
+      return
+    }
+    act(unpair, async () => {
+      await api({ type: 'unpair', kid: d.kid })
+      if (d.this) {
+        await stored(null)
+        device = null
+      }
+      status('Unpaired.')
+    })
+  }
+  return node('div', { className: 'item' }, node('h3', { textContent: d.label }),
+    node('div', { className: 'meta', textContent: d.this ? 'This device' : `Paired ${new Date(d.paired_at_ms).toLocaleDateString()}` }),
+    node('div', { className: 'row' }, unpair))
+}
+
+function list(target, nodes, empty) {
+  el(target).replaceChildren(...(nodes.length ? nodes : [node('p', { className: 'empty', textContent: empty })]))
+}
+
+async function refresh() {
+  if (!device) return showPairing()
+  let data
+  try {
+    data = await api({ type: 'list' })
+  } catch (error) {
+    status(error.message, true)
+    return
+  }
+  el('pairing').hidden = true
+  el('inbox').hidden = false
+  el('enroll').hidden = data.passkey
+  if (!loaded) {
+    loaded = true
+    status('')
+  }
+  const now = data.now_ms
+  list('items', data.items.map((i) => permission(i, now)), 'Nothing is waiting.')
+  list('grants', data.grants.map((g) => grant(g, now)), 'No standing grants.')
+  list('devices', data.devices.map(pairedDevice), 'No paired devices.')
+  const wanted = location.hash.startsWith('#item=') && el(`item-${location.hash.slice(6)}`)
+  if (wanted) wanted.scrollIntoView()
+}
+
+function showPairing() {
+  el('inbox').hidden = true
+  el('pairing').hidden = false
+  const ios = /iP(hone|ad|od)/.test(navigator.userAgent)
+  el('homescreen').hidden = !(ios && !navigator.standalone)
+  status('')
+}
+
+el('host').textContent = location.host
+el('pair').onclick = () => {
+  const code = el('code').value.replace(/[^0-9]/g, '')
+  if (code.length !== 6) return status('The code has six digits.', true)
+  act(el('pair'), async () => {
+    status('Pairing… this takes a few seconds.')
+    try {
+      await pair(code)
+    } catch (error) {
+      throw new Error(error.message === 'meaning.unknown_operation'
+        ? 'No pairing is open. Run latch hub inbox pair again.'
+        : 'Pairing failed. The code is used up; run latch hub inbox pair again.')
+    }
+    status('Paired.')
+  })
+}
+el('enroll-button').onclick = () => act(el('enroll-button'), async () => {
+  const start = await api({ type: 'enroll_start' })
+  const credential = await navigator.credentials.create({ publicKey: publicKeyOptions(start.create) })
+  await api({ type: 'enroll_finish', ticket: start.ticket, response: credentialJson(credential) })
+  status('Passkey created.')
+})
+document.addEventListener('visibilitychange', () => { if (!document.hidden && !busy) refresh() })
+setInterval(() => { if (!document.hidden && !busy) refresh() }, 15000)
+
+if (!window.PublicKeyCredential || !crypto.subtle || !window.indexedDB) {
+  status('This browser cannot hold a passkey or a device key. Open the inbox in Safari, Chrome or Firefox.', true)
+} else {
+  stored().then((saved) => { device = saved || null; return refresh() })
+    .catch(() => status('This browser blocked local storage, which the inbox needs.', true))
+}

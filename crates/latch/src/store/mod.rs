@@ -1,9 +1,12 @@
 //! Local SQLite persistence layer backed by STRICT tables and centralized queries.
 
+pub mod grants;
+pub mod inbox;
 pub mod ledger;
 pub mod m2;
 pub mod m4;
 pub mod queries;
+pub mod queries_inbox;
 pub mod schema;
 pub mod tasks;
 mod upstream_sessions;
@@ -28,6 +31,10 @@ pub enum StoreError {
     ChildLimit,
     #[error("stop the running daemon or Hub before upgrading the database: {0}")]
     MigrationBusy(String),
+    #[error(
+        "a standing grant covers one agent, Identity, origin and class, never pay, send, delete or unknown"
+    )]
+    InvalidGrant,
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("filesystem error: {0}")]

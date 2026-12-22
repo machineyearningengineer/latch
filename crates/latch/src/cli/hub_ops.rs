@@ -1,4 +1,4 @@
-//! Hub operator helpers: `latch hub init`, `install-service`, and `gate`.
+//! Hub operator helpers: `latch hub init`, `install-service`, `gate` and `inbox`.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -234,7 +234,7 @@ fn first_positional_arg(args: &[String]) -> Option<String> {
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
-        if matches!(a, "--state-dir" | "--config") {
+        if matches!(a, "--state-dir" | "--config" | "--label") {
             i += 2;
             continue;
         }
@@ -244,6 +244,45 @@ fn first_positional_arg(args: &[String]) -> Option<String> {
         i += 1;
     }
     None
+}
+
+/// Handles `latch hub inbox pair|devices|unpair|grants|revoke-grant`.
+pub async fn cmd_hub_inbox(args: &[String]) -> ExitCode {
+    use crate::hub::inbox::InboxCtl;
+    let usage = || {
+        eprintln!(
+            "usage: {app} hub inbox pair [--label <name>] | devices | unpair <kid> | grants | revoke-grant <id>",
+            app = brand::APP_NAME
+        );
+        ExitCode::from(2)
+    };
+    let Some(action) = args.first() else {
+        return usage();
+    };
+    let rest = &args[1..];
+    let arg = first_positional_arg(rest);
+    let request = match (action.as_str(), arg) {
+        ("pair", None) => InboxCtl::Pair {
+            label: flag_value(rest, "--label").unwrap_or_else(|| "phone".to_owned()),
+        },
+        ("devices", None) => InboxCtl::Devices,
+        ("unpair", Some(kid)) => InboxCtl::Unpair { kid },
+        ("grants", None) => InboxCtl::Grants,
+        ("revoke-grant", Some(id)) => InboxCtl::RevokeGrant { id },
+        _ => return usage(),
+    };
+    let ctl_sock = resolve_hub_state_dir(rest).join("hub-ctl.sock");
+    match send_hub_ctl(&ctl_sock, &HubCtlRequest::Inbox { request }).await {
+        Ok(HubCtlResponse::Ok { message }) => {
+            println!("{message}");
+            ExitCode::SUCCESS
+        }
+        Ok(HubCtlResponse::Error { message }) | Err(message) => {
+            eprintln!("error: {message}");
+            ExitCode::FAILURE
+        }
+        Ok(_) => ExitCode::FAILURE,
+    }
 }
 
 pub fn cmd_hub_init(args: &[String]) -> ExitCode {
@@ -364,6 +403,7 @@ pub fn print_hub_usage() {
          {app} hub push <alias> [routes...] [--dry-run|--diff] [--keep-oauth] [--json]\n  \
          {app} hub gate --enroll-passkey | <gate-id> --passkey\n  \
          {app} hub gate [gate-id] [--deny] [--yes] [-v] [--json] [--state-dir <dir>]\n  \
+         {app} hub inbox pair [--label <name>] | devices | unpair <kid> | grants | revoke-grant <id> [--state-dir <dir>]\n  \
          {app} hub spend [--by agent] [--tree | --pending | --settle <operation> <amount>] [--json] [--state-dir <dir>]\n  \
          {app} hub status [--state-dir <dir>]\n  \
          {app} hub reload [--state-dir <dir>]\n  \
