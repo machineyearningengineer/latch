@@ -26,9 +26,10 @@ pub(crate) async fn wait_hub_revoked(
     }
 }
 
-/// A body's revoke check for a Hub lease: the full check once, then again
-/// each time the revoke epoch moves (a revoke marks the lease before it
-/// moves the epoch), so a frame costs one watch read.
+/// A body's revoke check for a Hub lease. Each frame reads the in-memory
+/// revoked set, where `broadcast_revocations` marks a lease before anything
+/// else; the store is read once, then again each time the revoke epoch
+/// moves, so a frame never opens SQLite.
 pub(super) fn hub_revoke_check(
     state: &Arc<HubState>,
     root_id: [u8; 16],
@@ -41,7 +42,16 @@ pub(super) fn hub_revoke_check(
         if revoked == Some(true) {
             return true;
         }
-        if revoked.is_none() || epoch.has_changed().unwrap_or(false) {
+        let marked = {
+            let set = state
+                .revoked_roots
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            set.contains(&root_id) || lineage.iter().any(|id| set.contains(id))
+        };
+        if marked {
+            revoked = Some(true);
+        } else if revoked.is_none() || epoch.has_changed().unwrap_or(false) {
             epoch.borrow_and_update();
             revoked = Some(
                 lineage
@@ -76,6 +86,12 @@ mod tests {
         let mut other = hub_revoke_check(&state, [0xCC; 16], vec![[0xCC; 16]]);
         assert!(!revoked());
         assert!(!revoked());
+        // Marked but the epoch not yet moved: the body already stops.
+        let mut early = hub_revoke_check(&state, root, vec![root, child]);
+        assert!(!early());
+        state.revoked_roots.write().unwrap().insert(child);
+        assert!(early());
+        state.revoked_roots.write().unwrap().remove(&child);
         state.broadcast_revocations(&[root], now_unix_ms());
         assert!(revoked());
         assert!(revoked());

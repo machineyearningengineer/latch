@@ -199,10 +199,15 @@ the fix. The Hub's proxy has the same fixes.
   body asks whether the lease is revoked before it yields each queued
   frame, and ends with an error instead (`ProxyBody::stream_until_revoked`).
   Bytes hyper took from the body before the revoke may still reach the
-  socket; nothing queued inside latch's channel does.
+  socket; nothing queued inside latch's channel does. A client that grants
+  no window (HTTP/2) or never reads (HTTP/1.1) is not polled, so its
+  stream is not reset until it reads: `cutAtRevoke` does not hold for it
+  yet (#104), though no byte is written.
 - **#78:** a revoke between the exchange's last check and the provider
-  call. Each purge wakes exchanges in flight, which ask again; the call
-  loses to a revoke seen first (`oidc/exchange.rs`). A request already
+  call. The laptop races the exchange against the lease's own revoke
+  signal; the Hub wakes exchanges in flight under the lock that marks the
+  lease, and each purge wakes them before it waits on the cache lock. The
+  call loses to a revoke seen first (`oidc/exchange.rs`). A request already
   handed to the HTTP connection cannot be recalled; latch drops the call
   and never uses its answer. A lease revoked through the store alone, by
   another process, is not purged here, so its exchange is refused by the

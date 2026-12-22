@@ -432,10 +432,18 @@ impl Exchanger {
     /// Drops every cached credential of a lease in `revoked` or below one,
     /// and wakes any exchange in flight to check its lease again.
     pub fn purge(&self, revoked: &[[u8; 16]]) {
+        // First: waiting on the cache lock must not delay the wake-up.
+        self.notify_revoke();
         self.cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|_, c| !c.lineage.iter().any(|id| revoked.contains(id)));
+    }
+
+    /// Wakes every exchange in flight to ask `revoked` again. A caller that
+    /// marks a lease under a lock calls this under the same lock, so an
+    /// exchange that wakes sees the mark.
+    pub fn notify_revoke(&self) {
         self.purged.send_modify(|n| *n = n.wrapping_add(1));
     }
 
@@ -675,3 +683,7 @@ mod tests;
 #[cfg(test)]
 #[path = "exchange_timing_tests.rs"]
 mod timing_tests;
+
+#[cfg(test)]
+#[path = "exchange_revoke_tests.rs"]
+mod revoke_tests;

@@ -361,6 +361,9 @@ impl HubState {
             for &id in root_ids {
                 set.insert(id);
             }
+            // Under the lock that marks them: an exchange in flight wakes
+            // and its check sees the mark (#78).
+            self.oidc.notify_revoke();
         }
         self.oidc.purge(root_ids);
         let next = self.revoke_epoch_tx.borrow().wrapping_add(1);
