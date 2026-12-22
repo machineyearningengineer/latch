@@ -97,7 +97,7 @@ pub(crate) fn encrypt(p256dh: &[u8], auth: &[u8], plaintext: &[u8]) -> Result<Ve
     let as_public = ephemeral.compute_public_key().map_err(|_| "ecdh")?;
     let as_public = as_public.as_ref().to_vec();
     let peer = UnparsedPublicKey::new(&ECDH_P256, p256dh);
-    let ikm = agree_ephemeral(ephemeral, &peer, "bad subscription key", |shared| {
+    let ikm = agree_ephemeral(ephemeral, peer, "bad subscription key", |shared| {
         let mut info = b"WebPush: info\0".to_vec();
         info.extend_from_slice(p256dh);
         info.extend_from_slice(&as_public);
