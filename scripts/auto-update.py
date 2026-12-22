@@ -60,9 +60,14 @@ def inspect(binary, adopt=False):
             return "unmanaged", current, None
         sys.exit("Missing native receipt. Use --adopt only for your own source build")
     fields = receipt.read_text().split()
-    if (len(fields) not in (2, 3) or current not in fields[1:]
-            or not re.fullmatch(f"latest|edge:(initial|{SHA})", fields[0])):
-        sys.exit("Pinned or externally modified installation")
+    if len(fields) not in (2, 3) or not re.fullmatch(f"latest|edge:(initial|{SHA})", fields[0]):
+        sys.exit("Pinned or unrecognized installation")
+    if current not in fields[1:]:
+        if adopt:
+            metadata(binary)
+            return "unmanaged", current, None
+        sys.exit("Another install replaced this Latch binary, so updates have stopped. "
+                 "To keep it and resume updates, run enable again with --adopt")
     # During a swap the receipt covers both files. Only the new digest
     # represents the new commit. Retry if the binary rename never happened.
     return fields[0], current, fields[1]
