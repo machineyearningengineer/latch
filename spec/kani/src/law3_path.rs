@@ -17,7 +17,9 @@
 //! 5. `law3_child_is_unchanged_*`, `law3_sibling_is_unchanged_*`: those
 //!    longer paths parse to themselves (up to 5 bytes, 2 covers them);
 //! 6. `law3_prefix_match`: the first matches the path as a prefix, the second
-//!    does not.
+//!    does not;
+//! 7. `law3_escaped_*_matches_alike`: writing a byte of a path or of a prefix
+//!    as `%XX` changes no answer, so an escape cannot dodge a rule (#137).
 //!
 //! 1 and 2 give idempotence: a parsed path is canonical, so it parses to
 //! itself. 1, 4, 5 and 6 give the prefix rule for every parsed path. Each
@@ -188,12 +190,104 @@ fn prefix_match<const N: usize, const M: usize>() {
     assert!(!holding(&join::<M>(&bytes, SIBLING)).matches_prefix(&path));
 }
 
-#[kani::proof]
-#[kani::unwind(8)]
-fn law3_prefix_match() {
+path_proof! { 9, fn law3_prefix_match() {
     prefix_match::<2, 4>();
     prefix_match::<3, 5>();
     prefix_match::<4, 6>();
     prefix_match::<5, 7>();
     kani::cover!(true, "a non-root path is checked");
+} }
+
+/// The kernel's prefix rule written out for paths without escapes: the same
+/// text, or the prefix followed by `/`.
+fn prefix_rule<const P: usize, const Q: usize>(path: &[u8; P], prefix: &[u8; Q]) -> bool {
+    let mut good = P >= Q;
+    let mut i = 0;
+    while i < Q {
+        good &= i < P && path[i] == prefix[i];
+        i += 1;
+    }
+    good & (P == Q || (P > Q && path[Q] == b'/'))
 }
+
+const fn hex(nibble: u8) -> u8 {
+    if nibble < 10 {
+        b'0' + nibble
+    } else {
+        b'A' + nibble - 10
+    }
+}
+
+/// `path` with byte `at` written as `%XX`; `E` is `N + 2`.
+fn escaped<const N: usize, const E: usize>(path: &[u8; N], at: usize) -> [u8; E] {
+    let mut out = [0u8; E];
+    let mut i = 0;
+    while i < N {
+        if i < at {
+            out[i] = path[i];
+        } else if i == at {
+            out[i] = b'%';
+            out[i + 1] = hex(path[i] >> 4);
+            out[i + 2] = hex(path[i] & 0x0f);
+        } else {
+            out[i + 2] = path[i];
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Any canonical path of `N` bytes that holds no escape.
+fn plain<const N: usize>() -> [u8; N] {
+    let path = slash_then_any::<N>();
+    kani::assume(canonical(&path));
+    let mut i = 0;
+    while i < N {
+        kani::assume(path[i] != b'%');
+        i += 1;
+    }
+    path
+}
+
+/// Whether a path matches a prefix, asserting that the path still gives that
+/// answer with byte `AT` escaped, wherever `parse` allows the escape. `E` is
+/// `P + 2`.
+fn escaped_path<const P: usize, const Q: usize, const AT: usize, const E: usize>() -> bool {
+    let (path, prefix) = (plain::<P>(), plain::<Q>());
+    let written: [u8; E] = escaped(&path, AT);
+    kani::assume(canonical(&written));
+    let expected = prefix_rule(&path, &prefix);
+    assert!(holding(&written).matches_prefix(&holding(&prefix)) == expected);
+    expected
+}
+
+/// The same with byte `AT` of the prefix escaped; `E` is `Q + 2`.
+fn escaped_prefix<const P: usize, const Q: usize, const AT: usize, const E: usize>() -> bool {
+    let (path, prefix) = (plain::<P>(), plain::<Q>());
+    let written: [u8; E] = escaped(&prefix, AT);
+    kani::assume(canonical(&written));
+    let expected = prefix_rule(&path, &prefix);
+    assert!(holding(&path).matches_prefix(&holding(&written)) == expected);
+    expected
+}
+
+path_proof! { 9, fn law3_escaped_path_matches_alike() {
+    let same = escaped_path::<3, 3, 1, 5>();
+    kani::cover!(same, "an escaped path that is the prefix");
+    kani::cover!(!same, "an escaped path that is not the prefix");
+    escaped_path::<3, 3, 2, 5>();
+    let below = escaped_path::<4, 2, 1, 6>();
+    kani::cover!(below, "an escaped path below the prefix");
+    kani::cover!(!below, "an escaped path beside the prefix");
+    escaped_path::<4, 2, 3, 6>();
+} }
+
+path_proof! { 9, fn law3_escaped_prefix_matches_alike() {
+    let same = escaped_prefix::<3, 3, 1, 5>();
+    kani::cover!(same, "an escaped prefix that is the path");
+    kani::cover!(!same, "an escaped prefix that is not the path");
+    escaped_prefix::<3, 3, 2, 5>();
+    let below = escaped_prefix::<4, 2, 1, 4>();
+    kani::cover!(below, "a path below the escaped prefix");
+    kani::cover!(!below, "a path beside the escaped prefix");
+} }

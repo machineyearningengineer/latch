@@ -45,6 +45,79 @@ fn law3_canonical_rule_matches_the_kernel_up_to_5_bytes() {
     rule_matches_kernel::<5>();
 }
 
+/// An escape cannot dodge a rule: over every pair of paths of 1 to 3 bytes
+/// without escapes, writing one byte of either as `%XX`, or every byte `parse`
+/// lets be escaped, changes no answer of `matches_prefix`.
+#[test]
+#[ignore = "exhaustive: minutes in release"]
+fn law3_escapes_match_alike_up_to_3_bytes() {
+    let mut paths = Vec::new();
+    for len in 1..=3 {
+        let found = std::sync::Mutex::new(Vec::new());
+        every_ascii(len, |raw| {
+            if !raw.contains('%') && CanonicalPath::parse(raw).is_ok_and(|p| p.as_str() == raw) {
+                found.lock().unwrap().push(raw.to_owned());
+            }
+        });
+        paths.extend(found.into_inner().unwrap());
+    }
+    let written: Vec<_> = paths.iter().map(|raw| (raw, spellings(raw))).collect();
+    let (matched, refused) = (AtomicU64::new(0), AtomicU64::new(0));
+    let threads = thread::available_parallelism().map_or(4, std::num::NonZero::get);
+    thread::scope(|scope| {
+        for part in written.chunks(written.len().div_ceil(threads)) {
+            let (written, matched, refused) = (&written, &matched, &refused);
+            scope.spawn(move || {
+                let (mut yes, mut no) = (0, 0);
+                for (path, path_spellings) in part {
+                    for (prefix, prefix_spellings) in written {
+                        let expected = *prefix == "/"
+                            || path
+                                .strip_prefix(prefix.as_str())
+                                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+                        for a in path_spellings {
+                            for b in prefix_spellings {
+                                assert_eq!(a.matches_prefix(b), expected, "{a} under {b}");
+                            }
+                        }
+                        if expected { yes += 1 } else { no += 1 }
+                    }
+                }
+                matched.fetch_add(yes, Ordering::Relaxed);
+                refused.fetch_add(no, Ordering::Relaxed);
+            });
+        }
+    });
+    assert!(matched.into_inner() > 0, "a pair that matches");
+    assert!(refused.into_inner() > 0, "a pair that does not match");
+}
+
+/// `raw` as it is, with each byte escaped in turn, and with all of them
+/// escaped, less the spellings `parse` refuses. The leading `/` stays.
+fn spellings(raw: &str) -> Vec<CanonicalPath> {
+    let escape = |escaped: &dyn Fn(usize) -> bool| {
+        raw.bytes()
+            .enumerate()
+            .map(|(i, b)| {
+                if escaped(i) {
+                    format!("%{b:02X}")
+                } else {
+                    char::from(b).to_string()
+                }
+            })
+            .collect::<String>()
+    };
+    let mut texts = vec![raw.to_owned()];
+    texts.extend((1..raw.len()).map(|at| escape(&|i| i == at)));
+    if raw.len() > 2 {
+        texts.push(escape(&|i| i > 0));
+    }
+    texts
+        .iter()
+        .filter_map(|text| CanonicalPath::parse(text).ok())
+        .collect()
+}
+
 /// Calls `check` on every ASCII string of exactly `len` bytes, split by first
 /// byte across threads.
 /// Asserts it checked all `128^len` of them.

@@ -52,6 +52,8 @@ const REQUIRED: &[&str] = &[
     "law3_path::law3_canonical_is_unchanged_5",
     "law3_path::law3_child_is_unchanged_4",
     "law3_path::law3_child_is_unchanged_5",
+    "law3_path::law3_escaped_path_matches_alike",
+    "law3_path::law3_escaped_prefix_matches_alike",
     "law3_path::law3_leading_slash_required_1_to_4",
     "law3_path::law3_leading_slash_required_5",
     "law3_path::law3_prefix_match",
