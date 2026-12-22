@@ -35,10 +35,16 @@
  * sends afterwards is never written. The client reads what was written,
  * then the cut.
  *
- * Latch's stream loop waits on the upstream and the revoke signal with an
- * unbiased `select!`, so a chunk already waiting at the proxy when the
- * revoke lands may still be written (issue #73; spec/p1/README.md). The
- * model states the intended rule; the driver cannot schedule that race.
+ * At the revoke latch also closes each open stream's connection
+ * (`closed`), so the client is not left waiting on a stream the upstream
+ * never ends; the driver requires that within its wait of the revoke.
+ *
+ * Two known races break the rule in latch, and the driver cannot schedule
+ * either, because it waits for each chunk to reach the client before the
+ * next step (spec/p1/README.md): the stream loop's unbiased `select!` can
+ * pick a chunk ready at the revoke (#73), and chunks queued for a client
+ * that was not reading are written after the revoke (#77). The model
+ * states the intended rule.
  *
  * The time bound (C5). Latch cuts its own streams at once. A relay host cuts
  * when it applies the revoke entry, which needs the provider channel. While
@@ -50,7 +56,10 @@
  * relay host's (SEAM.md C5).
  *
  * Token exchange after revoke is refused at every point it can race:
- *   - asked after the revoke: refused before the provider is called;
+ *   - asked after the revoke: refused before the provider is called. The
+ *     check and the provider call are one step here; in latch a check that
+ *     passed just before the revoke can still call the provider (#78),
+ *     whose answer the next case refuses;
  *   - asked before, answered after: the answer is dropped, nothing is
  *     cached and no request goes upstream with it;
  *   - cached before: the revoke purges it, so a later request is refused.
@@ -97,6 +106,11 @@ module p1 {
     fwd: int -> int,
     // Chunks the client has read on each stream.
     got: int -> int,
+    // Latch closed the stream's connection without writing the end.
+    closed: int -> bool,
+    // Latch wrote some byte, even part of a chunk, on a stream's connection
+    // after the revoke.
+    wroteAfterRevoke: bool,
     // Stream requests that reached the upstream.
     streamHits: int,
     // The latest exchange request: idle, waiting (the provider has it),
@@ -140,11 +154,16 @@ module p1 {
     // after the revoke.
     revokedAt: int,
     fwdAtRevoke: int -> int,
+    gotAtRevoke: int -> int,
     openAtRevoke: Set[int],
     hitsAtRevoke: int,
     callsAtRevoke: int,
     cloudAtRevoke: int,
-    late: int -> bool,
+    // What the upstream sent on a cut stream: a chunk, and its end.
+    lateChunk: int -> bool,
+    lateEnd: int -> bool,
+    // The client read the cut after the upstream's late end.
+    endThenCut: int -> bool,
     lateAdmit: int,
     raced: bool,
   }
@@ -158,6 +177,8 @@ module p1 {
       stream: STREAMS.mapBy(_ => "idle"),
       fwd: STREAMS.mapBy(_ => 0),
       got: STREAMS.mapBy(_ => 0),
+      closed: STREAMS.mapBy(_ => false),
+      wroteAfterRevoke: false,
       streamHits: 0,
       exchange: "idle",
       stsCalls: 0,
@@ -173,11 +194,14 @@ module p1 {
     faults: 0,
     revokedAt: NONE,
     fwdAtRevoke: STREAMS.mapBy(_ => 0),
+    gotAtRevoke: STREAMS.mapBy(_ => 0),
     openAtRevoke: Set(),
     hitsAtRevoke: 0,
     callsAtRevoke: 0,
     cloudAtRevoke: 0,
-    late: STREAMS.mapBy(_ => false),
+    lateChunk: STREAMS.mapBy(_ => false),
+    lateEnd: STREAMS.mapBy(_ => false),
+    endThenCut: STREAMS.mapBy(_ => false),
     lateAdmit: NONE,
     raced: false,
   }
@@ -235,11 +259,16 @@ module p1 {
   // latch cut: latch writes neither.
   action lateChunkR(r: int): bool = all {
     s.phase.get(r) == "cut",
-    not(s.late.get(r)),
-    s' = { ...s, late: s.late.set(r, true) },
+    not(s.lateChunk.get(r)),
+    not(s.lateEnd.get(r)),
+    s' = { ...s, lateChunk: s.lateChunk.set(r, true) },
   }
   action lateChunk = { nondet r = STREAMS.oneOf() lateChunkR(r) }
-  action lateFinishR(r: int): bool = lateChunkR(r)
+  action lateFinishR(r: int): bool = all {
+    s.phase.get(r) == "cut",
+    not(s.lateEnd.get(r)),
+    s' = { ...s, lateEnd: s.lateEnd.set(r, true) },
+  }
   action lateFinish = { nondet r = STREAMS.oneOf() lateFinishR(r) }
 
   // The client reads the next thing on its connection: a chunk latch wrote,
@@ -256,7 +285,8 @@ module p1 {
         s' = withLatch(s, { ...l, stream: l.stream.set(r, "done") })
       else all {
         s.phase.get(r) == "cut",
-        s' = withLatch(s, { ...l, stream: l.stream.set(r, "cut") }),
+        s' = { ...withLatch(s, { ...l, stream: l.stream.set(r, "cut") }),
+               endThenCut: s.endThenCut.set(r, s.lateEnd.get(r)) },
       },
     }
   action read = { nondet r = STREAMS.oneOf() readR(r) }
@@ -293,13 +323,15 @@ module p1 {
   action revoke = all {
     not(revoked),
     s' = { ...s,
-      latch: { ...s.latch, revoked: true },
+      latch: { ...s.latch, revoked: true,
+        closed: STREAMS.mapBy(r => s.latch.closed.get(r) or s.phase.get(r) == "open") },
       phase: STREAMS.mapBy(r => if (s.phase.get(r) == "open") "cut" else s.phase.get(r)),
       cached: false,
       rev: 1,
       revokeMsg: s.relay.up,
       revokedAt: s.now,
       fwdAtRevoke: s.latch.fwd,
+      gotAtRevoke: s.latch.got,
       openAtRevoke: STREAMS.filter(r => s.phase.get(r) == "open"),
       hitsAtRevoke: s.latch.streamHits,
       callsAtRevoke: s.latch.stsCalls,
@@ -390,15 +422,20 @@ module p1 {
 
   // Latch writes no chunk after the revoke. What it wrote before is sent
   // and may still be read; the client reads nothing latch did not write.
-  val noBytesAfterRevoke = STREAMS.forall(r => and {
+  val noBytesAfterRevoke = not(s.latch.wroteAfterRevoke) and STREAMS.forall(r => and {
     revoked implies s.latch.fwd.get(r) == s.fwdAtRevoke.get(r),
     s.latch.got.get(r) <= s.latch.fwd.get(r),
   })
 
-  // Bounded closure: latch has cut every stream once the revoke takes
-  // effect, without waiting for the upstream; the client sees the cut once
-  // it has read what was written before.
-  val cutAtRevoke = revoked implies STREAMS.forall(r => s.phase.get(r) != "open")
+  // Bounded closure: at the revoke latch cuts every stream that was open and
+  // closes its connection, without waiting for the upstream or the client;
+  // the client sees the cut once it has read what was written before. No
+  // other stream is closed that way.
+  val cutAtRevoke = STREAMS.forall(r => and {
+    s.latch.closed.get(r) iff s.openAtRevoke.contains(r),
+    s.openAtRevoke.contains(r) implies s.phase.get(r) == "cut",
+    revoked implies s.phase.get(r) != "open",
+  })
 
   // A stream open at the revoke ends cut, never done: the client never sees
   // a clean end it could take for a complete response.
@@ -428,10 +465,11 @@ module p1 {
   // Observations: states SAFETY constrains, each of which CI requires some
   // trace to reach.
   val streamCut = STREAMS.exists(r => s.latch.stream.get(r) == "cut" and s.latch.got.get(r) > 0)
-  // A chunk written before the revoke and read after it.
-  val readAfterRevoke = STREAMS.exists(r => revoked and s.latch.got.get(r) > 0
-    and s.fwdAtRevoke.get(r) > 0 and s.latch.stream.get(r) == "cut")
-  val lateEndCut = STREAMS.exists(r => s.late.get(r) and s.latch.stream.get(r) == "cut")
+  // A chunk written before the revoke and read after it, then the cut.
+  val readAfterRevoke = STREAMS.exists(r => revoked and s.latch.got.get(r) > s.gotAtRevoke.get(r)
+    and s.latch.stream.get(r) == "cut")
+  // The upstream ended after the revoke, and the client then read the cut.
+  val lateEndCut = STREAMS.exists(r => s.endThenCut.get(r))
   val refusedOpen = STREAMS.exists(r => s.latch.stream.get(r) == "refused")
   val racedExchange = s.raced
   val refusedFromCache = revoked and s.latch.exchange == "refused" and s.cloudAtRevoke > 0
@@ -457,7 +495,7 @@ module p1 {
   // A silent upstream: the revoke alone cuts the stream.
   run silentCutTest =
     init
-      .then(openR(1)).then(revoke)
+      .then(openR(1)).then(revoke).expect(s.latch.closed.get(1) and not(s.latch.closed.get(2)))
       .then(readR(1)).expect(s.latch.stream.get(1) == "cut" and SAFETY)
 
   // The upstream ends after the revoke: the client still sees the cut.
@@ -465,14 +503,14 @@ module p1 {
     init
       .then(openR(1)).then(chunkR(1)).then(readR(1))
       .then(revoke).then(lateFinishR(1))
-      .then(readR(1)).expect(all { s.latch.stream.get(1) == "cut", lateEndCut, SAFETY })
+      .then(readR(1)).expect(all { s.latch.stream.get(1) == "cut", s.latch.closed.get(1), lateEndCut, SAFETY })
       .then(finishR(1).fail())
 
   // An end written before the revoke is read after it as a clean end.
   run endBeforeRevokeTest =
     init
       .then(openR(1)).then(chunkR(1)).then(finishR(1))
-      .then(revoke)
+      .then(revoke).expect(not(s.latch.closed.get(1)))
       .then(readR(1)).then(readR(1)).expect(all { s.latch.stream.get(1) == "done", SAFETY })
 
   // Exchange answered after the revoke: refused, nothing cached, no upstream.

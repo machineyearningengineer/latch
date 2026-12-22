@@ -27,11 +27,17 @@ const MUTANTS = [
     'phase: STREAMS.mapBy(r => if (s.phase.get(r) == "open") "cut" else s.phase.get(r)),',
     'phase: s.phase,', 'init'],
   ['late-chunk-written', 'the proxy writes a chunk the upstream sent after the revoke',
-    '    s\' = { ...s, late: s.late.set(r, true) },',
-    '    s\' = { ...s, late: s.late.set(r, true), latch: { ...s.latch, fwd: s.latch.fwd.set(r, s.latch.fwd.get(r) + 1) } },', 'init'],
+    '    s\' = { ...s, lateChunk: s.lateChunk.set(r, true) },',
+    '    s\' = { ...s, lateChunk: s.lateChunk.set(r, true), latch: { ...s.latch, fwd: s.latch.fwd.set(r, s.latch.fwd.get(r) + 1) } },', 'init'],
+  ['late-end-written', 'the proxy writes an end the upstream sent after the revoke',
+    '    s\' = { ...s, lateEnd: s.lateEnd.set(r, true) },',
+    '    s\' = { ...s, lateEnd: s.lateEnd.set(r, true), phase: s.phase.set(r, "ended") },', 'init'],
+  ['revoke-no-close', 'the revoke cuts a stream but leaves its connection open',
+    'closed: STREAMS.mapBy(r => s.latch.closed.get(r) or s.phase.get(r) == "open") },',
+    'closed: s.latch.closed },', 'init'],
   ['cut-read-as-done', 'a stream cut by the revoke ends cleanly',
-    '        s\' = withLatch(s, { ...l, stream: l.stream.set(r, "cut") }),',
-    '        s\' = withLatch(s, { ...l, stream: l.stream.set(r, "done") }),', 'init'],
+    's\' = { ...withLatch(s, { ...l, stream: l.stream.set(r, "cut") }),',
+    's\' = { ...withLatch(s, { ...l, stream: l.stream.set(r, "done") }),', 'init'],
   ['read-unwritten', 'the client reads a chunk latch never wrote',
     '      if (l.got.get(r) < l.fwd.get(r))',
     '      if (l.got.get(r) <= l.fwd.get(r))', 'init'],
@@ -149,7 +155,11 @@ function assertions(file, failed) {
 
 // True if Apalache finds a SAFETY violation within WINDOW_STEPS of `init`.
 function verify(file, init) {
-  const r = quint(['verify', file, '--init', init, '--invariant', 'SAFETY', '--max-steps', WINDOW_STEPS], 'verifying')
+  // QUINT_SERVER names an Apalache endpoint of this run's own, as in
+  // spec/tools/mutants.mjs: verify otherwise reuses any server on the
+  // default port, another checkout's included.
+  const server = process.env.QUINT_SERVER ? ['--server-endpoint', process.env.QUINT_SERVER] : []
+  const r = quint(['verify', file, '--init', init, '--invariant', 'SAFETY', '--max-steps', WINDOW_STEPS, ...server], 'verifying')
   if (r.status === 'violation') return true
   if (r.status !== 'ok') throw new Error(`quint verify: unexpected status ${JSON.stringify(r.status)}`)
   return false

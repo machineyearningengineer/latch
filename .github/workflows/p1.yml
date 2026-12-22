@@ -102,6 +102,13 @@ jobs:
       - name: Replay 100 traces
         run: |
           eval "$(sh scripts/formal-tools.sh env)"
-          set -o pipefail
-          QUINT_VERBOSE=1 cargo test -p latch-connect --test p1 -- --ignored --exact p1_random_traces --nocapture 2>&1 | tee "$RUNNER_TEMP/replay.log" | grep -E "Generating|Reproduce|test result|panicked" || true
+          status=0
+          QUINT_VERBOSE=1 cargo test -p latch-connect --test p1 -- --ignored --exact p1_random_traces --nocapture > "$RUNNER_TEMP/replay.log" 2>&1 || status=$?
+          # A summary for the job log; the full log is checked below.
+          grep -E "Generating|Reproduce|test result|panicked" "$RUNNER_TEMP/replay.log" || true
+          if [ "$status" != 0 ]; then
+            tail -200 "$RUNNER_TEMP/replay.log"
+            echo "::error::the P1 replay exited with $status"
+            exit 1
+          fi
           node spec/p1/replay-check.mjs "$RUNNER_TEMP/replay.log" 100

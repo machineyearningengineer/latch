@@ -64,6 +64,8 @@ struct Latch {
     stream: BTreeMap<i64, String>,
     fwd: BTreeMap<i64, i64>,
     got: BTreeMap<i64, i64>,
+    closed: BTreeMap<i64, bool>,
+    wrote_after_revoke: bool,
     stream_hits: i64,
     exchange: String,
     sts_calls: i64,
@@ -94,6 +96,13 @@ struct ClientStream {
     buf: Vec<u8>,
     arrived: VecDeque<Frame>,
     eof: bool,
+    /// Every byte latch has written after the response head, complete
+    /// frames or not.
+    wire: usize,
+    /// `wire` when the lease was revoked.
+    wire_at_revoke: Option<usize>,
+    /// Latch wrote the end of the response.
+    ended: bool,
 }
 
 impl ClientStream {
@@ -106,6 +115,9 @@ impl ClientStream {
             buf: Vec::new(),
             arrived: VecDeque::new(),
             eof: false,
+            wire: 0,
+            wire_at_revoke: None,
+            ended: false,
         }
     }
 
@@ -121,6 +133,7 @@ impl ClientStream {
                 Err(_) => return,
                 Ok(Ok(0) | Err(_)) => self.eof = true,
                 Ok(Ok(n)) => {
+                    self.wire += n;
                     self.buf.extend_from_slice(&chunk[..n]);
                     self.parse();
                 }
@@ -144,6 +157,7 @@ impl ClientStream {
                 }
                 self.buf.drain(..line + 4);
                 self.arrived.push_back(Frame::End);
+                self.ended = true;
             } else {
                 if self.buf.len() < line + 2 + size + 2 {
                     return;
@@ -175,23 +189,12 @@ struct World {
     hits: Arc<AtomicUsize>,
 }
 
+/// Each trace gets its own runtime, so the mocks and the proxy of one trace
+/// stop with it.
+#[derive(Default)]
 struct P1Driver {
-    rt: tokio::runtime::Runtime,
+    rt: Option<tokio::runtime::Runtime>,
     world: Option<World>,
-}
-
-impl Default for P1Driver {
-    fn default() -> Self {
-        Self {
-            // The mock STS blocks one worker while it holds an answer back.
-            rt: tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(4)
-                .enable_all()
-                .build()
-                .unwrap(),
-            world: None,
-        }
-    }
 }
 
 impl State<P1Driver> for Latch {
@@ -206,6 +209,16 @@ impl State<P1Driver> for Latch {
                 .collect(),
             fwd: w.streams.iter().map(|(r, s)| (*r, s.fwd)).collect(),
             got: w.streams.iter().map(|(r, s)| (*r, s.got)).collect(),
+            // The connection ended without the response's end.
+            closed: w
+                .streams
+                .iter()
+                .map(|(r, s)| (*r, s.eof && !s.ended))
+                .collect(),
+            wrote_after_revoke: w
+                .streams
+                .values()
+                .any(|s| s.wire_at_revoke.is_some_and(|at| s.wire > at)),
             stream_hits: i64::try_from(w.hits.load(Ordering::SeqCst)).unwrap(),
             exchange: w.exchange.clone(),
             sts_calls: i64::try_from(w.sts.calls()).unwrap(),
@@ -255,18 +268,31 @@ impl P1Driver {
         self.world.as_mut().expect("init ran")
     }
 
+    fn rt(&self) -> &tokio::runtime::Runtime {
+        self.rt.as_ref().expect("init ran")
+    }
+
     fn init(&mut self) {
         if let Some(old) = self.world.take() {
             let _ = old.shutdown.send(true);
         }
-        let world = self.rt.block_on(World::start());
-        self.world = Some(world);
+        if let Some(old) = self.rt.take() {
+            old.shutdown_timeout(Duration::from_secs(2));
+        }
+        // The mock STS blocks one worker while it holds an answer back.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        self.world = Some(rt.block_on(World::start()));
+        self.rt = Some(rt);
     }
 
     /// A request on stream `r`: open once the response head arrives,
     /// refused if latch turns it away as revoked.
     fn open(&mut self, r: i64) {
-        let rt = self.rt.handle().clone();
+        let rt = self.rt().handle().clone();
         let w = self.world();
         let request = format!(
             "GET /l/{}/up/local/stream/s{r} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
@@ -310,6 +336,7 @@ impl P1Driver {
         if status == 200 {
             stream.status = "open".to_owned();
             stream.sock = Some(sock);
+            stream.wire = rest.len();
             stream.buf = rest;
             stream.parse();
         } else {
@@ -320,7 +347,7 @@ impl P1Driver {
     /// The upstream sends `feed` on stream `r`, before the revoke. The driver
     /// waits until latch has written it to the client's connection.
     fn feed(&mut self, r: i64, feed: Feed) {
-        let rt = self.rt.handle().clone();
+        let rt = self.rt().handle().clone();
         let w = self.world();
         let end = matches!(feed, Feed::End);
         w.send(r, feed);
@@ -338,7 +365,7 @@ impl P1Driver {
     /// The upstream sends `feed` after the revoke. Latch must write nothing:
     /// the driver collects whatever arrives within `GRACE`.
     fn late(&mut self, r: i64, feed: Feed) {
-        let rt = self.rt.handle().clone();
+        let rt = self.rt().handle().clone();
         let w = self.world();
         w.send(r, feed);
         let stream = w.streams.get_mut(&r).expect("stream opened");
@@ -349,7 +376,7 @@ impl P1Driver {
     /// (the connection closed without the end). Waiting longer than `WAIT`
     /// leaves the stream open, which the model never expects of a read.
     fn read(&mut self, r: i64) {
-        let rt = self.rt.handle().clone();
+        let rt = self.rt().handle().clone();
         let w = self.world();
         let stream = w.streams.get_mut(&r).expect("stream opened");
         rt.block_on(stream.pump(WAIT, |c| !c.arrived.is_empty()));
@@ -364,7 +391,7 @@ impl P1Driver {
     /// A request on the OIDC route. It ends at once (cached credentials, or a
     /// refusal) or stops at the provider, which holds its answer.
     fn ask(&mut self) {
-        let rt = self.rt.handle().clone();
+        let rt = self.rt().handle().clone();
         let w = self.world();
         let calls = w.sts.calls();
         let url = format!(
@@ -402,7 +429,7 @@ impl P1Driver {
 
     /// The provider answers the held exchange.
     fn answer(&mut self) {
-        let rt = self.rt.handle().clone();
+        let rt = self.rt().handle().clone();
         let w = self.world();
         w.sts_gate.send(()).unwrap();
         let task = w.pending.take().expect("an exchange is waiting");
@@ -415,9 +442,23 @@ impl P1Driver {
         w.exchange = outcome(status, &body);
     }
 
+    /// Revokes the lease, then waits up to `WAIT` for latch to close every
+    /// stream whose end it had not written. Any byte that arrives after the
+    /// revoke, even part of a frame, counts as written after it.
     fn revoke(&mut self) {
+        let rt = self.rt().handle().clone();
         let w = self.world();
+        for stream in w.streams.values_mut() {
+            if stream.sock.is_some() {
+                stream.wire_at_revoke = Some(stream.wire);
+            }
+        }
         w.state.revoke_lease(w.lease_id);
+        for stream in w.streams.values_mut() {
+            if stream.status == "open" && !stream.ended {
+                rt.block_on(stream.pump(WAIT, |_| false));
+            }
+        }
     }
 }
 
