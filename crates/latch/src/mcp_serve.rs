@@ -274,9 +274,7 @@ fn progress_to(
 ) -> Option<Arc<progress::Reporter>> {
     let token = progress::token(params)?;
     let notes = notes.downgrade();
-    let live = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let queued = Arc::clone(&live);
-    Some(progress::Reporter::with_live(live, move |mut report| {
+    Some(progress::Reporter::new(move |mut report, alive| {
         let Some(permit) = notes
             .upgrade()
             .and_then(|notes| notes.try_reserve_owned().ok())
@@ -285,7 +283,7 @@ fn progress_to(
         };
         report["progressToken"] = token.clone();
         let note = json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": report});
-        permit.send((note, Arc::clone(&queued)));
+        permit.send((note, alive));
     }))
 }
 

@@ -20,7 +20,7 @@ use tokio::sync::{Semaphore, mpsc};
 
 use super::ipc::{DataRequest, DataResponse};
 use crate::pipe::mcp::McpRouter;
-use crate::pipe::mcp::progress::{self, Reporter};
+use crate::pipe::mcp::progress::{self, Alive, Reporter};
 use crate::pipe::mcp::session::{SessionGrant, parse_presenter, proof_holds};
 
 /// Most requests one session runs at once, as `latch mcp serve` admits.
@@ -192,6 +192,9 @@ pub(super) async fn serve<F, Fut>(
     drop(held);
 
     let (tx, mut rx) = mpsc::channel::<(Outgoing, Guard)>(MAX_IN_FLIGHT);
+    // Progress waits in a queue of its own and is written only once no reply waits, and only
+    // while what it reports on is still under way.
+    let (notes_tx, mut notes_rx) = mpsc::channel::<(SessionProgress, Alive)>(MAX_IN_FLIGHT);
     // A request that panicked has no reply, and the call may have run: the connection ends,
     // so every request still waiting on it learns its reply is lost.
     let broken = Arc::new(tokio::sync::Notify::new());
@@ -200,8 +203,15 @@ pub(super) async fn serve<F, Fut>(
         tokio::spawn(async move {
             loop {
                 let next = tokio::select! {
-                    next = rx.recv() => next,
+                    biased;
                     () = broken.notified() => None,
+                    next = rx.recv() => next,
+                    Some((note, alive)) = notes_rx.recv() => {
+                        if !alive.holds() {
+                            continue;
+                        }
+                        Some((Outgoing::Progress(note), None))
+                    }
                 };
                 let Some((reply, _active)) = next else { break };
                 if write_line(&mut write, &reply).await.is_err() {
@@ -292,15 +302,14 @@ pub(super) async fn serve<F, Fut>(
         let broken = Arc::clone(&broken);
         // A report the writer has no room for is dropped; it holds no sender either.
         let reporter = (progress && call.progress).then(|| {
-            let (tx, id) = (tx.downgrade(), call.id);
-            Reporter::new(move |params| {
-                // Half the writer stays for replies, which a noisy upstream never holds up.
-                if let Some(tx) = tx.upgrade().filter(|tx| tx.capacity() > MAX_IN_FLIGHT / 2) {
+            let (notes, id) = (notes_tx.downgrade(), call.id);
+            Reporter::new(move |params, alive| {
+                if let Some(notes) = notes.upgrade() {
                     let report = SessionProgress {
                         progress: id,
                         params,
                     };
-                    let _ = tx.try_send((Outgoing::Progress(report), None));
+                    let _ = notes.try_send((report, alive));
                 }
             })
         });

@@ -102,7 +102,9 @@ fn a_waiting_call_reports_its_gate(daemon: bool) {
     assert!(again["params"]["progress"].as_f64() > note["params"]["progress"].as_f64());
     // Denied, which needs no person at the keyboard without the daemon; the wait ends.
     deny(&env, &gate);
-    let (_, reply) = until_reply(&serve, 1, Duration::from_secs(20));
+    let (late, reply) = until_reply(&serve, 1, Duration::from_secs(20));
+    // The next note was ten seconds off: none comes once the gate is decided.
+    assert!(late.is_empty(), "daemon={daemon}: {late:?}");
     assert!(
         reply["error"].is_object() || reply["result"]["isError"] == true,
         "daemon={daemon}: {reply}"
@@ -170,9 +172,16 @@ fn upstream_progress_reaches_the_agent_through_the_daemon() {
 }
 
 /// Calls a compact `eval` script makes report to the request running it, each counted on from
-/// the last: two calls reporting 0 to 3 reach the agent as eight increasing notes.
+/// the last: two calls reporting 0 to 3 reach the agent as eight increasing notes. Calls to a
+/// route started for each call, under the same wire id each time, too.
 fn a_scripts_calls_report_to_its_request(daemon: bool) {
-    let env = setup(daemon, UNGATED);
+    for lifecycle in ["keep-alive", "on-demand"] {
+        a_scripts_calls_report(daemon, lifecycle);
+    }
+}
+
+fn a_scripts_calls_report(daemon: bool, lifecycle: &str) {
+    let env = setup(daemon, &format!("{UNGATED}lifecycle = \"{lifecycle}\"\n"));
     let mut serve = Serve::spawn_as(&env, r#""$BIN" mcp serve --compact"#, "");
     let one = r#"latch.call("mock__write_thing", {operation = "list", input = {progress = 2}})"#;
     let script = format!("{one}\nreturn {one}");
@@ -183,7 +192,7 @@ fn a_scripts_calls_report_to_its_request(daemon: bool) {
     writeln!(serve.stdin, "{msg}").unwrap();
     let (notes, reply) = until_reply(&serve, 1, Duration::from_secs(30));
     assert!(reply["result"].is_object(), "daemon={daemon}: {reply}");
-    assert_eq!(notes.len(), 8, "daemon={daemon}: {notes:?}");
+    assert_eq!(notes.len(), 8, "daemon={daemon} {lifecycle}: {notes:?}");
     assert!(
         notes.iter().all(|n| n["progressToken"] == "s-1"),
         "{notes:?}"

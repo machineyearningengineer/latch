@@ -122,10 +122,16 @@ for line in sys.stdin:
         )
         .unwrap();
         std::fs::create_dir_all(&self.state).unwrap();
+        // `extra` may set its own lifecycle.
+        let lifecycle = if extra.contains("lifecycle =") {
+            ""
+        } else {
+            "lifecycle = \"keep-alive\"\n"
+        };
         std::fs::write(
             self.state.join(brand::CONFIG_FILE),
             format!(
-                "[routes.mock]\nkind = \"stdio\"\ncommand = \"/usr/bin/python3\"\nargs = [\"{}\", \"{}\"]\nlifecycle = \"keep-alive\"\ngate_tools = [\"write_thing\"]\n{extra}",
+                "[routes.mock]\nkind = \"stdio\"\ncommand = \"/usr/bin/python3\"\nargs = [\"{}\", \"{}\"]\n{lifecycle}gate_tools = [\"write_thing\"]\n{extra}",
                 server.display(),
                 self.upstream_calls().display()
             ),

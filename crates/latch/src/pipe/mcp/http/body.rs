@@ -33,6 +33,7 @@ pub(super) async fn read_body(
 ) -> Result<String, BodyError> {
     let mut bytes = Vec::new();
     let mut heard = tokio::time::Instant::now();
+    let source = progress::source();
     // Where the events not yet looked at start.
     let mut seen = 0;
     while let Some(chunk) = tokio::time::timeout_at(heard + silence, resp.chunk())
@@ -65,7 +66,7 @@ pub(super) async fn read_body(
                         .scrub_value("notifications/progress", params)
                         .is_ok()
                 {
-                    progress::upstream(&msg, id);
+                    progress::upstream(&msg, source);
                 }
             }
             // Nothing after the answer is the call's.
@@ -108,7 +109,7 @@ mod tests {
         let mut resp = reqwest::Response::from(http::Response::new(body));
         let sent = Arc::new(Mutex::new(Vec::new()));
         let into = Arc::clone(&sent);
-        let reporter = progress::Reporter::new(move |v| into.lock().unwrap().push(v));
+        let reporter = progress::Reporter::new(move |v, _| into.lock().unwrap().push(v));
         let read = read_body(&mut resp, true, 1, Duration::from_secs(5), forward);
         assert!(progress::scope(Some(reporter), read).await.is_ok());
         sent.lock().unwrap().clone()

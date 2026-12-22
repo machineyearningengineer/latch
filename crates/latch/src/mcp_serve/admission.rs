@@ -169,20 +169,26 @@ fn request_key(id: &Value) -> String {
     id.to_string()
 }
 
-/// Writes replies as they come. The ticket a reply carries is dropped only once the reply is
-/// written, so a repeat under its id never runs while the reply is unwritten, and a cancel
-/// finds it until then. While it is written, a repeat waits ([`Refusal::Writing`]). Ends when
-/// stdout fails.
-/// A progress report, written only while its request is still live.
-pub(super) type Note = (Value, Arc<std::sync::atomic::AtomicBool>);
+/// A progress report, written only while what it reports on is still under way.
+pub(super) type Note = (Value, crate::pipe::mcp::progress::Alive);
 
-/// Writes replies, ahead of any progress waiting, and progress while its request is live.
+/// Writes replies as they come, ahead of any progress waiting, and progress while it is still
+/// alive. The ticket a reply carries is dropped only once the reply is written, so a repeat
+/// under its id never runs while the reply is unwritten, and a cancel finds it until then.
+/// While it is written, a repeat waits ([`Refusal::Writing`]). Ends when stdout fails.
 pub(super) fn spawn_writer(
+    out_rx: mpsc::Receiver<(Value, Option<Ticket>)>,
+    notes_rx: mpsc::Receiver<Note>,
+) -> JoinHandle<()> {
+    spawn_writer_to(tokio::io::stdout(), out_rx, notes_rx)
+}
+
+fn spawn_writer_to<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
+    mut stdout: W,
     mut out_rx: mpsc::Receiver<(Value, Option<Ticket>)>,
     mut notes_rx: mpsc::Receiver<Note>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut stdout = tokio::io::stdout();
         loop {
             let (reply, mut ticket) = tokio::select! {
                 biased;
@@ -190,8 +196,8 @@ pub(super) fn spawn_writer(
                     Some(out) => out,
                     None => return,
                 },
-                Some((note, live)) = notes_rx.recv() => {
-                    if !live.load(std::sync::atomic::Ordering::SeqCst) {
+                Some((note, alive)) = notes_rx.recv() => {
+                    if !alive.holds() {
                         continue;
                     }
                     (note, None)
@@ -301,5 +307,35 @@ mod tests {
         .join();
         assert!(joined.is_err());
         assert!(admission.admit(&json!(3)).is_ok());
+    }
+
+    /// A note queued while its request was live, and still queued once it ended, is never
+    /// written; replies around it are.
+    #[tokio::test]
+    async fn a_note_whose_request_ended_is_never_written() {
+        use crate::pipe::mcp::progress::Reporter;
+        let (out_tx, out_rx) = mpsc::channel(4);
+        let (notes_tx, notes_rx) = mpsc::channel(4);
+        let queued = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let into = Arc::clone(&queued);
+        let reporter =
+            Reporter::new(move |report, alive| into.lock().unwrap().push((report, alive)));
+        let ending = reporter.ending();
+        reporter.relay(&json!({"progress": 1}));
+        let note = queued.lock().unwrap().pop().unwrap();
+        let (pipe, mut far) = tokio::io::duplex(4096);
+        let writer = spawn_writer_to(pipe, out_rx, notes_rx);
+        out_tx.send((json!({"reply": 1}), None)).await.unwrap();
+        notes_tx.send(note).await.unwrap();
+        drop(ending);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        out_tx.send((json!({"reply": 2}), None)).await.unwrap();
+        drop((out_tx, notes_tx));
+        writer.await.unwrap();
+        let mut got = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut far, &mut got)
+            .await
+            .unwrap();
+        assert_eq!(got, "{\"reply\":1}\n{\"reply\":2}\n");
     }
 }
