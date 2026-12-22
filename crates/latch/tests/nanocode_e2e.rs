@@ -84,10 +84,12 @@ lifecycle="keep-alive"
     let out = proc.wait_with_output().unwrap();
     assert!(out.status.success());
     let text = String::from_utf8(out.stdout).unwrap();
-    let replies: Vec<Value> = text
+    // Serve answers concurrently, so replies are matched by id, not by order.
+    let mut replies: Vec<Value> = text
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
+    replies.sort_by_key(|reply| reply["id"].as_u64());
     assert_eq!(replies.len(), 5, "{text}");
     let legacy: Value =
         serde_json::from_str(replies[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
