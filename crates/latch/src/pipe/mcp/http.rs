@@ -202,13 +202,11 @@ impl HttpMcpClient {
         // Before anything waits: a revoke from here on stops the call's cancel.
         let revokes = cancel::route_revokes(route_key);
         let (mut auth_header, source) = self
-            .resolve_auth_source(
+            .resolve_bearer(
                 db_path,
                 master_key,
-                owner_id,
-                route_key,
-                cfg,
-                allow_loopback,
+                (owner_id, route_key, cfg, allow_loopback),
+                false,
             )
             .await?;
         validate_outbound_url(&url, allow_loopback).await?;
@@ -399,19 +397,6 @@ impl HttpMcpClient {
     }
 
     /// The route's bearer, if it has one, with the stored secret, sealed, it came from.
-    async fn resolve_auth_source(
-        &self,
-        db_path: &Path,
-        master_key: &MasterKey,
-        owner_id: [u8; 16],
-        route_key: &str,
-        cfg: &RouteConfig,
-        allow_loopback: bool,
-    ) -> Result<(Option<HeaderValue>, Option<Vec<u8>>), McpError> {
-        let route = (owner_id, route_key, cfg, allow_loopback);
-        self.resolve_bearer(db_path, master_key, route, false).await
-    }
-
     async fn resolve_bearer(
         &self,
         db_path: &Path,
