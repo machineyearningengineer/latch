@@ -443,7 +443,7 @@ impl McpRouter {
 
     /// Once no connection holds `session`, lets go of its upstream processes and sessions. A
     /// connection attaching meanwhile waits, so it never loses the ones it would use.
-    async fn detach_session(&self, session: [u8; 16]) {
+    pub(crate) async fn detach_session(&self, session: [u8; 16]) {
         let mut attached = self.attached.0.lock().await;
         let Some(count) = attached.get_mut(&session) else {
             return;
@@ -453,7 +453,8 @@ impl McpRouter {
             return;
         }
         attached.remove(&session);
-        self.stdio_pool.end_session(session).await;
+        // First, and at once: a process slow to end must not keep them.
         self.http_client.end_session(&self.paths.db_file, session);
+        self.stdio_pool.end_session(session).await;
     }
 }

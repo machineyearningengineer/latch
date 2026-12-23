@@ -41,6 +41,18 @@ fn stop((mut serve, pid): (Serve, std::path::PathBuf)) {
     let _ = serve.child.wait();
 }
 
+/// Closes the agent's stdin and waits for the `latch mcp serve` this test started to exit.
+fn close((serve, pid): (Serve, std::path::PathBuf)) {
+    let pid = std::fs::read_to_string(pid).unwrap();
+    let Serve { stdin, .. } = serve;
+    drop(stdin);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !exited(pid.trim().parse().unwrap()) {
+        assert!(std::time::Instant::now() < deadline, "serve never exited");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Sends an ungated `tools/call` to `tool` and returns its reply.
 fn call(serve: &mut Serve, id: u64, tool: &str) -> Value {
     let msg = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
@@ -278,8 +290,8 @@ fn two_sessions_never_share_an_http_session(daemon: bool) {
     assert_ne!(a, b, "daemon={daemon}");
     assert_eq!(block(&call(&mut one.0, 103, "web__send"), "session "), a);
     assert_eq!(block(&call(&mut two.0, 102, "web__send"), "session "), b);
-    // Through the daemon, the sessions' pins outlive no session: a session that ends clears
-    // its own, and leaves the other's.
+    // The sessions' pins outlive no session: a session that ends clears its own, and leaves
+    // the other's.
     let pinned = || -> Vec<String> {
         let db = rusqlite::Connection::open(env.state.join("state.db")).unwrap();
         let mut rows = db
@@ -293,14 +305,15 @@ fn two_sessions_never_share_an_http_session(daemon: bool) {
         ids.sort();
         ids
     };
-    if daemon {
+    {
         let mut both = vec![a.trim_start_matches("session ").to_owned()];
         both.push(b.trim_start_matches("session ").to_owned());
         both.sort();
         assert_eq!(pinned(), both);
     }
-    stop(one);
+    // Through the daemon the pin goes however the session ended. Without it, as it exits.
     if daemon {
+        stop(one);
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while pinned().len() > 1 && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(100));
@@ -309,8 +322,13 @@ fn two_sessions_never_share_an_http_session(daemon: bool) {
         // Revoking the route clears every session's pin on it.
         assert!(env.run(&["revoke", "web"]).status.success());
         assert!(pinned().is_empty());
+        stop(two);
+    } else {
+        close(one);
+        assert_eq!(pinned(), [b.trim_start_matches("session ").to_owned()]);
+        close(two);
+        assert!(pinned().is_empty());
     }
-    stop(two);
 }
 
 #[test]
