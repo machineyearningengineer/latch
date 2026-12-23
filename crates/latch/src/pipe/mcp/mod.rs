@@ -507,7 +507,7 @@ impl McpRouter {
                         route.as_str(),
                         session,
                         route_cfg,
-                        tool.as_str(),
+                        &hop,
                         arguments,
                         meta,
                     )

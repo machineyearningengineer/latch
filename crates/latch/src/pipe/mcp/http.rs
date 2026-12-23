@@ -8,24 +8,24 @@ use std::time::Duration;
 
 use http::header::CONTENT_TYPE;
 use http::{HeaderValue, StatusCode};
+use latch_kernel::{AuthorizedHop, RequestTarget};
 use serde_json::{Value, json};
 use url::Url;
 
 use crate::config::RouteConfig;
 use crate::custody::CustodyError;
 use crate::custody::crypto::MasterKey;
-use crate::custody::http::{
-    build_safe_client_without_deadline, sensitive_bearer_header, validate_outbound_url,
-};
+use crate::custody::http::{sensitive_bearer_header, validate_outbound_url};
 use crate::custody::oauth::now_unix_ms;
 use crate::custody::refresh::RefreshCoordinator;
 use crate::pipe::mcp::McpError;
 use crate::pipe::mcp::listing::ToolPages;
 use crate::pipe::mcp::protocol::{
-    DEFAULT_INIT_PROTOCOL_VERSION, JsonRpcNotification, JsonRpcRequest, McpCallResult, McpToolDef,
-    extract_jsonrpc_response, initialize_params,
+    DEFAULT_INIT_PROTOCOL_VERSION, McpCallResult, McpToolDef, extract_jsonrpc_response,
+    initialize_params,
 };
 use crate::store::Store;
+use crate::upstream::{AuthorizedHttpClient, McpControl};
 
 mod body;
 mod cancel;
@@ -42,6 +42,29 @@ struct Target {
     /// What a call's cancel checks before it is sent on the call's behalf.
     standing: cancel::Standing,
 }
+
+/// What a request asks of the upstream: the tool call its hop authorizes, or a message that runs
+/// no tool.
+#[derive(Clone, Copy)]
+enum Ask<'a> {
+    Call(&'a AuthorizedHop<'a>),
+    Control(McpControl),
+}
+
+impl Ask<'_> {
+    /// A `tools/call`, which may act and so is never resent.
+    fn acts(self) -> bool {
+        matches!(self, Self::Call(_))
+    }
+
+    fn method(self) -> &'static str {
+        match self {
+            Self::Call(_) => "tools/call",
+            Self::Control(message) => message.method(),
+        }
+    }
+}
+
 /// The upstream session shared by callers outside an agent session, and by listing.
 const DEFAULT_CLIENT_KEY: &str = "default";
 
@@ -61,7 +84,7 @@ type OpeningLock = Arc<tokio::sync::Mutex<bool>>;
 /// Multi-version HTTP MCP client supporting Streamable HTTP + persistent `Mcp-Session-Id`.
 /// Each agent session pins its own upstream session, never shared with another.
 pub struct HttpMcpClient {
-    client: reqwest::Client,
+    client: AuthorizedHttpClient,
     refresh: RefreshCoordinator,
     next_id: AtomicU64,
     /// One `initialize` at a time per route and client, so concurrent first calls share it.
@@ -73,7 +96,7 @@ pub struct HttpMcpClient {
 impl HttpMcpClient {
     pub fn new(refresh: RefreshCoordinator) -> Result<Self, McpError> {
         // No deadline on a whole call: each request times out on silence instead.
-        let client = build_safe_client_without_deadline()?;
+        let client = AuthorizedHttpClient::without_deadline()?;
         Ok(Self {
             client,
             refresh,
@@ -102,7 +125,7 @@ impl HttpMcpClient {
                     route_key,
                     DEFAULT_CLIENT_KEY,
                     cfg,
-                    "tools/list",
+                    Ask::Control(McpControl::ListTools),
                     Some(params),
                 )
                 .await?;
@@ -111,25 +134,8 @@ impl HttpMcpClient {
         Ok(pages.into_tools())
     }
 
-    /// Invokes `tools/call` on a remote HTTP or OAuth2 MCP server.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn call_tool(
-        &self,
-        db_path: &Path,
-        master_key: &MasterKey,
-        owner_id: [u8; 16],
-        route_key: &str,
-        cfg: &RouteConfig,
-        tool_name: &str,
-        arguments: Value,
-    ) -> Result<McpCallResult, McpError> {
-        self.call_tool_with_meta(
-            db_path, master_key, owner_id, route_key, None, cfg, tool_name, arguments, None,
-        )
-        .await
-    }
-
-    /// [`Self::call_tool`] for an agent session, if any, with the caller's allowlisted `_meta`.
+    /// Invokes the `tools/call` that `hop` authorizes, for an agent session, if any, with the
+    /// caller's allowlisted `_meta`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn call_tool_with_meta(
         &self,
@@ -139,11 +145,14 @@ impl HttpMcpClient {
         route_key: &str,
         session: Option<[u8; 16]>,
         cfg: &RouteConfig,
-        tool_name: &str,
+        hop: &AuthorizedHop<'_>,
         arguments: Value,
         meta: Option<&super::caller_meta::UpstreamMeta>,
     ) -> Result<McpCallResult, McpError> {
-        let mut params = json!({ "name": tool_name, "arguments": arguments });
+        let RequestTarget::McpTool { tool, .. } = &hop.frame().target else {
+            return Err(McpError::Protocol("expected MCP tool target".to_owned()));
+        };
+        let mut params = json!({ "name": tool.as_str(), "arguments": arguments });
         super::caller_meta::UpstreamMeta::attach(meta, &mut params);
         let raw = self
             .rpc_with_session(
@@ -153,7 +162,7 @@ impl HttpMcpClient {
                 route_key,
                 &client_key(session),
                 cfg,
-                "tools/call",
+                Ask::Call(hop),
                 Some(params),
             )
             .await?;
@@ -172,7 +181,7 @@ impl HttpMcpClient {
         route_key: &str,
         client: &str,
         cfg: &RouteConfig,
-        method: &str,
+        ask: Ask<'_>,
         params: Option<Value>,
     ) -> Result<Value, McpError> {
         let raw_url = cfg
@@ -193,7 +202,7 @@ impl HttpMcpClient {
             )
             .await?;
         validate_outbound_url(&url, allow_loopback).await?;
-        let acts = method == "tools/call";
+        let acts = ask.acts();
         let to = Target {
             url: url.clone(),
             silence: cfg.silence(),
@@ -219,7 +228,7 @@ impl HttpMcpClient {
                     client,
                     &to,
                     auth_header.as_ref(),
-                    method,
+                    ask,
                     params.clone(),
                 )
                 .await
@@ -233,7 +242,7 @@ impl HttpMcpClient {
                             "unusable tools/call result".to_owned(),
                         ));
                     }
-                    Secrets::of(&url, auth_header.as_ref()).scrub_value(method, &mut val)?;
+                    Secrets::of(&url, auth_header.as_ref()).scrub_value(ask.method(), &mut val)?;
                     return Ok(val);
                 }
                 Err(McpError::Unauthorized) if acts => {
@@ -285,7 +294,7 @@ impl HttpMcpClient {
         client: &str,
         to: &Target,
         auth_header: Option<&HeaderValue>,
-        method: &str,
+        ask: Ask<'_>,
         params: Option<Value>,
     ) -> Result<Value, McpError> {
         // The client's pinned upstream session (e.g., executor-google sticky approval session).
@@ -299,7 +308,7 @@ impl HttpMcpClient {
                 auth_header,
                 session_id.as_deref(),
                 &protocol_ver,
-                method,
+                ask,
                 params.clone(),
             )
             .await
@@ -335,7 +344,7 @@ impl HttpMcpClient {
                 }
                 // A `tools/call` is never resent, even after a refusal: a reply that names no
                 // request may still follow a call that acted. The next call starts a fresh session.
-                if method == "tools/call" {
+                if ask.acts() {
                     return Err(McpError::OutcomeUnknown(
                         "the upstream MCP session ended during the call; it was not resent"
                             .to_owned(),
@@ -351,7 +360,7 @@ impl HttpMcpClient {
                         auth_header,
                         fresh_sid.as_deref(),
                         &fresh_ver,
-                        method,
+                        ask,
                         params,
                     )
                     .await?;
@@ -496,7 +505,7 @@ impl HttpMcpClient {
                 auth_header,
                 None,
                 DEFAULT_INIT_PROTOCOL_VERSION,
-                "initialize",
+                Ask::Control(McpControl::Initialize),
                 Some(initialize_params(DEFAULT_INIT_PROTOCOL_VERSION)),
             )
             .await?;
@@ -514,7 +523,7 @@ impl HttpMcpClient {
                 auth_header,
                 session_id.as_deref(),
                 &protocol_ver,
-                "notifications/initialized",
+                McpControl::Initialized,
                 Some(json!({})),
             )
             .await;
@@ -533,17 +542,15 @@ impl HttpMcpClient {
         auth_header: Option<&HeaderValue>,
         session_id: Option<&str>,
         protocol_ver: &str,
-        method: &str,
+        message: McpControl,
         params: Option<Value>,
     ) -> Result<(), McpError> {
         let (url, silence) = (&to.url, to.silence);
         let headers = build_mcp_headers(auth_header, session_id, protocol_ver)?;
-        let notif = JsonRpcNotification::new(method, params);
         let sent = self
             .client
-            .post(url.clone())
+            .mcp_control(message, url.clone(), None, params)
             .headers(headers)
-            .json(&notif)
             .send();
         let _ = tokio::time::timeout(silence, sent).await;
         Ok(())
@@ -555,14 +562,14 @@ impl HttpMcpClient {
         auth_header: Option<&HeaderValue>,
         session_id: Option<&str>,
         protocol_ver: &str,
-        method: &str,
+        ask: Ask<'_>,
         params: Option<Value>,
     ) -> Result<(Value, Option<String>), McpError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let headers = build_mcp_headers(auth_header, session_id, protocol_ver)?;
         // Dropped before its answer once it was sent, a call is cancelled upstream.
         let dispatched = Arc::new(AtomicBool::new(false));
-        let mut abandoned = (method == "tools/call").then(|| cancel::Abandoned {
+        let mut abandoned = ask.acts().then(|| cancel::Abandoned {
             client: self.client.clone(),
             url: to.url.clone(),
             headers,
@@ -579,7 +586,7 @@ impl HttpMcpClient {
             .post_request(
                 to,
                 (auth_header, session_id, protocol_ver),
-                method,
+                ask,
                 params,
                 id,
                 &dispatched,
@@ -596,18 +603,30 @@ impl HttpMcpClient {
         &self,
         to: &Target,
         (auth_header, session_id, protocol_ver): (Option<&HeaderValue>, Option<&str>, &str),
-        method: &str,
+        ask: Ask<'_>,
         params: Option<Value>,
         id: u64,
         dispatched: &AtomicBool,
     ) -> Result<(Value, Option<String>), McpError> {
         let (url, silence) = (&to.url, to.silence);
-        let req = JsonRpcRequest::new(id, method, super::ask_progress(method, params, id));
+        let params = super::ask_progress(ask.method(), params, id);
+        let request = match ask {
+            Ask::Control(message) => {
+                self.client
+                    .mcp_control(message, url.clone(), Some(id), params)
+            }
+            Ask::Call(hop) => self
+                .client
+                .mcp_call(hop, url.clone(), id, params)
+                .ok_or_else(|| {
+                    McpError::Protocol("the call is not the one authorized".to_owned())
+                })?,
+        };
         let headers = build_mcp_headers(auth_header, session_id, protocol_ver)?;
         // A `tools/call` may act before its reply is lost. Past the connect, report that as
         // `OutcomeUnknown` so nothing sends it again. Errors never name the URL: it may hold
         // credentials.
-        let acts = method == "tools/call";
+        let acts = ask.acts();
         let lost = |what: String| {
             if acts {
                 McpError::OutcomeUnknown(what)
@@ -626,12 +645,7 @@ impl HttpMcpClient {
                 silence.as_secs()
             ))
         };
-        let sent = self
-            .client
-            .post(url.clone())
-            .headers(headers)
-            .json(&req)
-            .send();
+        let sent = request.headers(headers).send();
         let mut resp = tokio::time::timeout(silence, sent)
             .await
             .map_err(|_| silent())?
@@ -721,6 +735,10 @@ fn first_request_id() -> u64 {
     let _ = getrandom::fill(&mut seed);
     (u64::from_le_bytes(seed) >> 24).max(1)
 }
+
+#[cfg(test)]
+#[path = "http/pin_tests.rs"]
+mod pin_tests;
 
 #[cfg(test)]
 mod tests {
