@@ -39,7 +39,8 @@ wording about order disagrees with this file, this file wins.
   spends.
 - Relay's #15 approval flake is fixed (Relay #40). Every CI failure blocks. A
   macOS job that GitHub cancels before it gets a runner has not passed: rerun
-  it.
+  it. latch pull requests run on an Intel Mac and main on Apple Silicon, so a
+  lane whose merge fails on main fixes it before anything else.
 - Work outside the lanes that touches a running lane's files is agreed with
   that lane first. latch #56 landed in E1's files while #47 was open and left
   it in conflict; Relay #59 renamed tools that Job Harness calls by name.
