@@ -1154,6 +1154,11 @@ and expiry, the browser's request ID and the browser run.
   `browser_request` is the ID Chrome gave the request, `browser_run` a new
   ID Relay makes each time it starts the browser, and `origin` the one
   Chrome filled in. An origin outside the RP ID is `schema.invalid`.
+- The ceremony names the one passkey Relay will sign with (`credential`) and
+  its account. If several match the page's request, a person says which before
+  the request is sent, or Relay refuses the page. The approval names the one
+  that will be used, and the signer refuses any other; it never picks one
+  itself.
 - The provider takes the agent from its own record of the lease. If that
   lease is unknown, expired, revoked or does not cover the Identity, it
   answers `error` with `auth.scope` and the `operation_id`. Otherwise it asks
@@ -1163,6 +1168,8 @@ and expiry, the browser's request ID and the browser run.
   whole ceremony the person was shown, `approved` or `denied`, an expiry, and
   `user_verified`, whether that person passed Touch ID, a passkey or an equal
   check. Relay sets the assertion's user-verified flag only if it is true.
+  When the site requires verification (`verification_required`), an approval
+  without it is refused before it is used, and nothing is signed.
 - Immediately before signing, Relay compares the approval with the request
   the browser holds open now (`check_passkey_approval`). Then, in one durable
   write, it marks the approval used and reserves the next signature counter
@@ -1189,8 +1196,9 @@ assertion, and it signed a challenge other than the approved one. With the
 signer, no approval gave more than one in any adversarial test: racing
 ceremonies, cancellation, a crash mid-ceremony and revoke. A finite suite
 cannot prove that for every page; the argument is that only Relay can sign,
-and it signs once. The prototype did not bind or test the account, so lane
-I2 must. P5's [passkey model](../spec/p5/README.md#agent-passkey) states
+and it signs once. The prototype neither bound the account nor tried several
+accounts on one site. Binding the account and the passkey is a requirement
+lane I2 must test, not something I1 proved. P5's [passkey model](../spec/p5/README.md#agent-passkey) states
 what the mechanism must achieve and shows, by its mutants, what fails
 without a permit bound to the approved challenge and consumed by the
 assertion.

@@ -26,6 +26,7 @@ fn ceremony() -> Value {
         "origin": "https://login.shop.example",
         "account": "agent@shop.example",
         "credential": "pk-1",
+        "verification_required": true,
     })
 }
 
@@ -172,9 +173,14 @@ fn accept() -> Vec<Case> {
         ),
         answer(
             "passkey-approval-not-verified",
-            "The person approved without a check of who they are: the assertion must not say user verified.",
-            with(approval(), |a| a["user_verified"] = json!(false)),
-            context(),
+            "Approved without a check of who the person is, and the site does not require one: the assertion must not say user verified.",
+            with(approval(), |a| {
+                a["user_verified"] = json!(false);
+                a["ceremony"]["verification_required"] = json!(false);
+            }),
+            with(context(), |c| {
+                c["held"]["ceremony"]["verification_required"] = json!(false);
+            }),
             None,
         ),
         answer(
@@ -258,6 +264,19 @@ fn bindings() -> Vec<Case> {
             "The lease belongs to another agent.",
             approval(),
             with(context(), |c| c["held"]["agent"] = json!("codex")),
+            Some(E::MeaningWrongOperation),
+        ),
+        other(
+            "passkey-approval-other-verification",
+            "The person was shown a request that requires verification; the open one does not.",
+            "verification_required",
+            json!(false),
+        ),
+        answer(
+            "passkey-approval-verification-missing",
+            "The site requires verification and the person's check gave none: refused before the approval is used.",
+            with(approval(), |a| a["user_verified"] = json!(false)),
+            context(),
             Some(E::MeaningWrongOperation),
         ),
         answer(

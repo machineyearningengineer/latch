@@ -1,8 +1,8 @@
 // Generated from seam/v1/seam.schema.json by scripts/seam/gen-ts.mjs. Do not edit.
 "use strict";
-export const validate = validate359;
-export default validate359;
-const schema97 = {"type":"object","additionalProperties":false,"required":["type","generation","tool","capabilities","request_id","session_key","scopes"],"properties":{"type":{"const":"lease_request"},"generation":{"$ref":"#/$defs/Generation"},"tool":{"$ref":"#/$defs/Tool"},"capabilities":{"$ref":"#/$defs/Capabilities"},"request_id":{"$ref":"#/$defs/Id"},"session_key":{"$ref":"#/$defs/PublicKey"},"agent":{"$ref":"#/$defs/AgentName"},"identities":{"$ref":"#/$defs/IdentityNames"},"scopes":{"$ref":"#/$defs/Scopes"}}};
+export const validate = validate361;
+export default validate361;
+const schema98 = {"type":"object","additionalProperties":false,"required":["type","generation","tool","capabilities","request_id","session_key","scopes"],"properties":{"type":{"const":"lease_request"},"generation":{"$ref":"#/$defs/Generation"},"tool":{"$ref":"#/$defs/Tool"},"capabilities":{"$ref":"#/$defs/Capabilities"},"request_id":{"$ref":"#/$defs/Id"},"session_key":{"$ref":"#/$defs/PublicKey"},"agent":{"$ref":"#/$defs/AgentName"},"identities":{"$ref":"#/$defs/IdentityNames"},"scopes":{"$ref":"#/$defs/Scopes"}}};
 const func17 = Object.prototype.hasOwnProperty;
 const schema21 = {"type":"string","maxLength":12,"pattern":"^seam/v[1-9][0-9]{0,3}$"};
 const func1 = (s) => { let n = 0; for (const _c of s) n++; return n; };
@@ -587,10 +587,10 @@ return errors === 0;
 validate115.evaluated = {"items":true,"dynamicProps":false,"dynamicItems":false};
 
 
-function validate359(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
+function validate361(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
 let errors = 0;
-const evaluated0 = validate359.evaluated;
+const evaluated0 = validate361.evaluated;
 if(evaluated0.dynamicProps){
 evaluated0.props = undefined;
 }
@@ -601,14 +601,14 @@ if(errors === 0){
 if(data && typeof data == "object" && !Array.isArray(data)){
 let missing0;
 if((((((((data.type === undefined) && (missing0 = "type")) || ((data.generation === undefined) && (missing0 = "generation"))) || ((data.tool === undefined) && (missing0 = "tool"))) || ((data.capabilities === undefined) && (missing0 = "capabilities"))) || ((data.request_id === undefined) && (missing0 = "request_id"))) || ((data.session_key === undefined) && (missing0 = "session_key"))) || ((data.scopes === undefined) && (missing0 = "scopes"))){
-validate359.errors = [{}];
+validate361.errors = [{}];
 return false;
 }
 else {
 const _errs1 = errors;
 for(const key0 in data){
-if(!(func17.call(schema97.properties, key0))){
-validate359.errors = [{}];
+if(!(func17.call(schema98.properties, key0))){
+validate361.errors = [{}];
 return false;
 break;
 }
@@ -617,7 +617,7 @@ if(_errs1 === errors){
 if(data.type !== undefined){
 const _errs2 = errors;
 if("lease_request" !== data.type){
-validate359.errors = [{}];
+validate361.errors = [{}];
 return false;
 }
 var valid0 = _errs2 === errors;
@@ -733,12 +733,12 @@ var valid0 = true;
 }
 }
 else {
-validate359.errors = [{}];
+validate361.errors = [{}];
 return false;
 }
 }
-validate359.errors = vErrors;
+validate361.errors = vErrors;
 return errors === 0;
 }
-validate359.evaluated = {"props":true,"dynamicProps":false,"dynamicItems":false};
+validate361.evaluated = {"props":true,"dynamicProps":false,"dynamicItems":false};
 

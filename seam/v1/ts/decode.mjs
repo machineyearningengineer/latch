@@ -848,7 +848,8 @@ export function checkSyncReply(reply, open) {
 export function checkPasskeyApproval(a, held, clock) {
   if (clock.nowMs >= a.expires_at_ms) fail('meaning.expired')
   const sameButEpoch = { ...a.ceremony, epoch: held.ceremony.epoch }
-  if (a.agent !== held.agent || !jsonEqual(sameButEpoch, held.ceremony)) fail('meaning.wrong_operation')
+  const unverified = a.outcome === 'approved' && held.ceremony.verification_required && !a.user_verified
+  if (a.agent !== held.agent || !jsonEqual(sameButEpoch, held.ceremony) || unverified) fail('meaning.wrong_operation')
   if (a.ceremony.epoch !== held.ceremony.epoch) fail('meaning.stale_epoch')
   if (clock.consumed.includes(a.approval_id)) fail('meaning.replay')
 }

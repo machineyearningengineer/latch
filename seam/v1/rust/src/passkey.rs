@@ -7,7 +7,7 @@
 use serde_json::Value;
 
 use crate::meaning::Clock;
-use crate::types::{ErrorTag, PasskeyApproval, PasskeyCeremony};
+use crate::types::{ApprovalOutcome, ErrorTag, PasskeyApproval, PasskeyCeremony};
 
 /// The ceremony the relay host would sign now.
 #[derive(Clone, Copy, Debug)]
@@ -20,7 +20,8 @@ pub struct HeldCeremony<'a> {
 
 /// Checks a verified approval against the ceremony the relay host holds.
 /// Order: expired, wrong operation (the agent or any part of the ceremony
-/// but its epoch), stale epoch, replay.
+/// but its epoch, or a yes without the verification the site requires), stale
+/// epoch, replay.
 ///
 /// The host runs it immediately before it signs. If it passes and the outcome
 /// is `approved`, the host durably adds `approval_id` to `clock.consumed` and
@@ -38,7 +39,10 @@ pub fn check_passkey_approval(
         epoch: held.ceremony.epoch,
         ..a.ceremony.clone()
     };
-    if a.agent.as_str() != held.agent || same_but_epoch != *held.ceremony {
+    let unverified = a.outcome == ApprovalOutcome::Approved
+        && *held.ceremony.verification_required
+        && !*a.user_verified;
+    if a.agent.as_str() != held.agent || same_but_epoch != *held.ceremony || unverified {
         return Err(ErrorTag::MeaningWrongOperation);
     }
     if a.ceremony.epoch != held.ceremony.epoch {

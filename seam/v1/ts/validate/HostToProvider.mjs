@@ -2421,7 +2421,7 @@ return errors === 0;
 }
 validate275.evaluated = {"dynamicProps":false,"dynamicItems":false};
 
-const schema84 = {"type":"object","additionalProperties":false,"required":["operation_id","identity","lease_id","epoch","browser_run","browser_request","challenge","rp_id","origin","account","credential"],"properties":{"operation_id":{"$ref":"#/$defs/Id"},"identity":{"$ref":"#/$defs/IdentityName"},"lease_id":{"$ref":"#/$defs/Id"},"epoch":{"$ref":"#/$defs/Uint53"},"browser_run":{"$ref":"#/$defs/Id"},"browser_request":{"$ref":"#/$defs/Uint53"},"challenge":{"$ref":"#/$defs/PasskeyChallenge"},"rp_id":{"$ref":"#/$defs/RpId"},"origin":{"$ref":"#/$defs/Origin"},"account":{"$ref":"#/$defs/Party"},"credential":{"$ref":"#/$defs/Id"}}};
+const schema84 = {"type":"object","additionalProperties":false,"required":["operation_id","identity","lease_id","epoch","browser_run","browser_request","challenge","rp_id","origin","account","credential","verification_required"],"properties":{"operation_id":{"$ref":"#/$defs/Id"},"identity":{"$ref":"#/$defs/IdentityName"},"lease_id":{"$ref":"#/$defs/Id"},"epoch":{"$ref":"#/$defs/Uint53"},"browser_run":{"$ref":"#/$defs/Id"},"browser_request":{"$ref":"#/$defs/Uint53"},"challenge":{"$ref":"#/$defs/PasskeyChallenge"},"rp_id":{"$ref":"#/$defs/RpId"},"origin":{"$ref":"#/$defs/Origin"},"account":{"$ref":"#/$defs/Party"},"credential":{"$ref":"#/$defs/Id"},"verification_required":{"$ref":"#/$defs/Flag"}}};
 const schema85 = {"type":"string","minLength":22,"maxLength":1366,"pattern":"^([A-Za-z0-9_-]{4})*([A-Za-z0-9_-]{2}[AEIMQUYcgkosw048]|[A-Za-z0-9_-][AQgw])?$"};
 const pattern9 = new RegExp("^([A-Za-z0-9_-]{4})*([A-Za-z0-9_-]{2}[AEIMQUYcgkosw048]|[A-Za-z0-9_-][AQgw])?$", "u");
 
@@ -2500,6 +2500,27 @@ return errors === 0;
 }
 validate286.evaluated = {"dynamicProps":false,"dynamicItems":false};
 
+const schema87 = {"type":"boolean"};
+
+function validate291(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
+let vErrors = null;
+let errors = 0;
+const evaluated0 = validate291.evaluated;
+if(evaluated0.dynamicProps){
+evaluated0.props = undefined;
+}
+if(evaluated0.dynamicItems){
+evaluated0.items = undefined;
+}
+if(typeof data !== "boolean"){
+validate291.errors = [{}];
+return false;
+}
+validate291.errors = vErrors;
+return errors === 0;
+}
+validate291.evaluated = {"dynamicProps":false,"dynamicItems":false};
+
 
 function validate277(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -2514,7 +2535,7 @@ evaluated0.items = undefined;
 if(errors === 0){
 if(data && typeof data == "object" && !Array.isArray(data)){
 let missing0;
-if((((((((((((data.operation_id === undefined) && (missing0 = "operation_id")) || ((data.identity === undefined) && (missing0 = "identity"))) || ((data.lease_id === undefined) && (missing0 = "lease_id"))) || ((data.epoch === undefined) && (missing0 = "epoch"))) || ((data.browser_run === undefined) && (missing0 = "browser_run"))) || ((data.browser_request === undefined) && (missing0 = "browser_request"))) || ((data.challenge === undefined) && (missing0 = "challenge"))) || ((data.rp_id === undefined) && (missing0 = "rp_id"))) || ((data.origin === undefined) && (missing0 = "origin"))) || ((data.account === undefined) && (missing0 = "account"))) || ((data.credential === undefined) && (missing0 = "credential"))){
+if(((((((((((((data.operation_id === undefined) && (missing0 = "operation_id")) || ((data.identity === undefined) && (missing0 = "identity"))) || ((data.lease_id === undefined) && (missing0 = "lease_id"))) || ((data.epoch === undefined) && (missing0 = "epoch"))) || ((data.browser_run === undefined) && (missing0 = "browser_run"))) || ((data.browser_request === undefined) && (missing0 = "browser_request"))) || ((data.challenge === undefined) && (missing0 = "challenge"))) || ((data.rp_id === undefined) && (missing0 = "rp_id"))) || ((data.origin === undefined) && (missing0 = "origin"))) || ((data.account === undefined) && (missing0 = "account"))) || ((data.credential === undefined) && (missing0 = "credential"))) || ((data.verification_required === undefined) && (missing0 = "verification_required"))){
 validate277.errors = [{}];
 return false;
 }
@@ -2658,6 +2679,19 @@ var valid0 = _errs12 === errors;
 }
 else {
 var valid0 = true;
+}
+if(valid0){
+if(data.verification_required !== undefined){
+const _errs13 = errors;
+if(!(validate291(data.verification_required, {instancePath:instancePath+"/verification_required",parentData:data,parentDataProperty:"verification_required",rootData,dynamicAnchors}))){
+vErrors = vErrors === null ? validate291.errors : vErrors.concat(validate291.errors);
+errors = vErrors.length;
+}
+var valid0 = _errs13 === errors;
+}
+else {
+var valid0 = true;
+}
 }
 }
 }

@@ -3213,7 +3213,8 @@
         "rp_id",
         "origin",
         "account",
-        "credential"
+        "credential",
+        "verification_required"
       ],
       "properties": {
         "operation_id": {
@@ -3249,7 +3250,11 @@
         },
         "credential": {
           "$ref": "#/$defs/Id",
-          "description": "The relay host's opaque name for the passkey. Never the WebAuthn credential ID or key."
+          "description": "The relay host's opaque name for the one passkey it will sign with. Never the WebAuthn credential ID or key."
+        },
+        "verification_required": {
+          "$ref": "#/$defs/Flag",
+          "description": "The site's request sets userVerification to required."
         }
       }
     },

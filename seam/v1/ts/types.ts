@@ -1401,6 +1401,10 @@ export interface PasskeyCeremony {
    * An opaque identifier assigned by the side that creates the object.
    */
   credential: string;
+  /**
+   * The site's request sets userVerification to required.
+   */
+  verification_required: boolean;
 }
 /**
  * Relay's adapter to latch: asks for a session lease delegated to the adapter's own session key (SEAM C1, lease channel). Fronted: on fd 3, which latch names with --lease-fd 3; agent is absent, because the channel is bound to one agent session. Direct: on the latch daemon's lease socket; agent names the agent from the adapter's launch config. At most one request is outstanding on a channel. Needs seam.lease.

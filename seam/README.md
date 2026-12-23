@@ -133,8 +133,8 @@ refuse. A `Descriptor` fixture for it has `page_host` (the host's state),
 
 A `passkey_approval` (SEAM Passkeys and WebAuthn) is checked against the
 ceremony the relay host would sign now: expiry (`meaning.expired`), the agent
-and every field of the ceremony but its epoch (`meaning.wrong_operation`), the
-epoch (`meaning.stale_epoch`), then `approval_id` (`meaning.replay`). The host
+and every field of the ceremony but its epoch, and that an approval has the
+verification the site requires (`meaning.wrong_operation`), the epoch (`meaning.stale_epoch`), then `approval_id` (`meaning.replay`). The host
 runs `check_passkey_approval` (`checkPasskeyApproval`) immediately before it
 signs.
 

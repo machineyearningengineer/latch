@@ -16,7 +16,8 @@
         "lease_id": "lease-1",
         "operation_id": "op-pk-1",
         "origin": "https://login.shop.example",
-        "rp_id": "shop.example"
+        "rp_id": "shop.example",
+        "verification_required": true
       }
     },
     "keys": [
@@ -28,6 +29,6 @@
   "expect": {
     "accept": true
   },
-  "input": "{\"approval\":{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJhZ2VudCI6ImNsYXVkZS1jb2RlIiwiYXBwcm92YWxfaWQiOiJhcHItcGstMSIsImNlcmVtb255Ijp7ImFjY291bnQiOiJhZ2VudEBzaG9wLmV4YW1wbGUiLCJicm93c2VyX3JlcXVlc3QiOjEyLCJicm93c2VyX3J1biI6InJ1bi0zIiwiY2hhbGxlbmdlIjoieEV1ZzBGeGdqTVBDbVFUejc1ekxCZjVKR0ZZbEtSOWVTWWtyT0g5SEFQSSIsImNyZWRlbnRpYWwiOiJway0xIiwiZXBvY2giOjQsImlkZW50aXR5Ijoid29yayIsImxlYXNlX2lkIjoibGVhc2UtMSIsIm9wZXJhdGlvbl9pZCI6Im9wLXBrLTEiLCJvcmlnaW4iOiJodHRwczovL2xvZ2luLnNob3AuZXhhbXBsZSIsInJwX2lkIjoic2hvcC5leGFtcGxlIn0sImV4cGlyZXNfYXRfbXMiOjE4MDAwMDAwNjAwMDAsImlzc3VlZF9hdF9tcyI6MTc5OTk5OTk5OTAwMCwib3V0Y29tZSI6ImRlbmllZCIsInR5cGUiOiJwYXNza2V5X2FwcHJvdmFsIiwidXNlcl92ZXJpZmllZCI6ZmFsc2V9\",\"payload_type\":\"passkey_approval\",\"sig\":\"N3PzWXfzikraQ8igt2jPAxlg3ZNBV9bC7nAY2WdWlj2kVbiY4UtZcJTEqcSgiij7JNcbsaPTrIPqC6TOhK-BAg\"},\"type\":\"passkey_approval\"}",
+  "input": "{\"approval\":{\"kid\":\"B9WbFw-YmItTNTJeFKzt7RFhK9CQKwcqCGBcgWPB-eo\",\"payload\":\"eyJhZ2VudCI6ImNsYXVkZS1jb2RlIiwiYXBwcm92YWxfaWQiOiJhcHItcGstMSIsImNlcmVtb255Ijp7ImFjY291bnQiOiJhZ2VudEBzaG9wLmV4YW1wbGUiLCJicm93c2VyX3JlcXVlc3QiOjEyLCJicm93c2VyX3J1biI6InJ1bi0zIiwiY2hhbGxlbmdlIjoieEV1ZzBGeGdqTVBDbVFUejc1ekxCZjVKR0ZZbEtSOWVTWWtyT0g5SEFQSSIsImNyZWRlbnRpYWwiOiJway0xIiwiZXBvY2giOjQsImlkZW50aXR5Ijoid29yayIsImxlYXNlX2lkIjoibGVhc2UtMSIsIm9wZXJhdGlvbl9pZCI6Im9wLXBrLTEiLCJvcmlnaW4iOiJodHRwczovL2xvZ2luLnNob3AuZXhhbXBsZSIsInJwX2lkIjoic2hvcC5leGFtcGxlIiwidmVyaWZpY2F0aW9uX3JlcXVpcmVkIjp0cnVlfSwiZXhwaXJlc19hdF9tcyI6MTgwMDAwMDA2MDAwMCwiaXNzdWVkX2F0X21zIjoxNzk5OTk5OTk5MDAwLCJvdXRjb21lIjoiZGVuaWVkIiwidHlwZSI6InBhc3NrZXlfYXBwcm92YWwiLCJ1c2VyX3ZlcmlmaWVkIjpmYWxzZX0\",\"payload_type\":\"passkey_approval\",\"sig\":\"9CRXCJZyVbKhJAqS2RszvN9IJtRAan8Oi3rco-x-K8S2T18wbedHWQuLWK7nU4WqZQPyRy4BxdOKf_fLld1jBg\"},\"type\":\"passkey_approval\"}",
   "message": "ProviderToHost"
 }

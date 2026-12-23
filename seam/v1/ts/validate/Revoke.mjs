@@ -1,8 +1,8 @@
 // Generated from seam/v1/seam.schema.json by scripts/seam/gen-ts.mjs. Do not edit.
 "use strict";
-export const validate = validate324;
-export default validate324;
-const schema91 = {"type":"object","additionalProperties":false,"required":["type","seq","target","issued_at_ms"],"properties":{"type":{"const":"revoke"},"seq":{"$ref":"#/$defs/Uint53"},"target":{"$ref":"#/$defs/RevokeTarget"},"issued_at_ms":{"$ref":"#/$defs/Uint53"}}};
+export const validate = validate326;
+export default validate326;
+const schema92 = {"type":"object","additionalProperties":false,"required":["type","seq","target","issued_at_ms"],"properties":{"type":{"const":"revoke"},"seq":{"$ref":"#/$defs/Uint53"},"target":{"$ref":"#/$defs/RevokeTarget"},"issued_at_ms":{"$ref":"#/$defs/Uint53"}}};
 const schema37 = {"type":"integer","minimum":0,"maximum":9007199254740991,"format":"uint64"};
 
 function validate93(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
@@ -38,7 +38,7 @@ return errors === 0;
 }
 validate93.evaluated = {"dynamicProps":false,"dynamicItems":false};
 
-const schema92 = {"oneOf":[{"type":"object","additionalProperties":false,"required":["type","lease_id"],"properties":{"type":{"const":"lease"},"lease_id":{"$ref":"#/$defs/Id"}}},{"type":"object","additionalProperties":false,"required":["type","agent"],"properties":{"type":{"const":"agent"},"agent":{"$ref":"#/$defs/AgentName"}}},{"type":"object","additionalProperties":false,"required":["type","identity"],"properties":{"type":{"const":"identity"},"identity":{"$ref":"#/$defs/IdentityName"}}},{"type":"object","additionalProperties":false,"required":["type","kid"],"properties":{"type":{"const":"device"},"kid":{"$ref":"#/$defs/KeyId"}}}]};
+const schema93 = {"oneOf":[{"type":"object","additionalProperties":false,"required":["type","lease_id"],"properties":{"type":{"const":"lease"},"lease_id":{"$ref":"#/$defs/Id"}}},{"type":"object","additionalProperties":false,"required":["type","agent"],"properties":{"type":{"const":"agent"},"agent":{"$ref":"#/$defs/AgentName"}}},{"type":"object","additionalProperties":false,"required":["type","identity"],"properties":{"type":{"const":"identity"},"identity":{"$ref":"#/$defs/IdentityName"}}},{"type":"object","additionalProperties":false,"required":["type","kid"],"properties":{"type":{"const":"device"},"kid":{"$ref":"#/$defs/KeyId"}}}]};
 const schema35 = {"type":"string","maxLength":64,"pattern":"^[A-Za-z0-9_-]{1,64}$"};
 const func1 = (s) => { let n = 0; for (const _c of s) n++; return n; };
 const pattern11 = new RegExp("^[A-Za-z0-9_-]{1,64}$", "u");
@@ -191,10 +191,10 @@ return errors === 0;
 validate78.evaluated = {"dynamicProps":false,"dynamicItems":false};
 
 
-function validate326(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
+function validate328(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
 let errors = 0;
-const evaluated0 = validate326.evaluated;
+const evaluated0 = validate328.evaluated;
 if(evaluated0.dynamicProps){
 evaluated0.props = undefined;
 }
@@ -557,7 +557,7 @@ else {
 vErrors.push(err16);
 }
 errors++;
-validate326.errors = vErrors;
+validate328.errors = vErrors;
 return false;
 }
 else {
@@ -571,17 +571,17 @@ vErrors = null;
 }
 }
 }
-validate326.errors = vErrors;
+validate328.errors = vErrors;
 evaluated0.props = props0;
 return errors === 0;
 }
-validate326.evaluated = {"dynamicProps":true,"dynamicItems":false};
+validate328.evaluated = {"dynamicProps":true,"dynamicItems":false};
 
 
-function validate324(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
+function validate326(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
 let errors = 0;
-const evaluated0 = validate324.evaluated;
+const evaluated0 = validate326.evaluated;
 if(evaluated0.dynamicProps){
 evaluated0.props = undefined;
 }
@@ -592,14 +592,14 @@ if(errors === 0){
 if(data && typeof data == "object" && !Array.isArray(data)){
 let missing0;
 if(((((data.type === undefined) && (missing0 = "type")) || ((data.seq === undefined) && (missing0 = "seq"))) || ((data.target === undefined) && (missing0 = "target"))) || ((data.issued_at_ms === undefined) && (missing0 = "issued_at_ms"))){
-validate324.errors = [{}];
+validate326.errors = [{}];
 return false;
 }
 else {
 const _errs1 = errors;
 for(const key0 in data){
 if(!((((key0 === "type") || (key0 === "seq")) || (key0 === "target")) || (key0 === "issued_at_ms"))){
-validate324.errors = [{}];
+validate326.errors = [{}];
 return false;
 break;
 }
@@ -608,7 +608,7 @@ if(_errs1 === errors){
 if(data.type !== undefined){
 const _errs2 = errors;
 if("revoke" !== data.type){
-validate324.errors = [{}];
+validate326.errors = [{}];
 return false;
 }
 var valid0 = _errs2 === errors;
@@ -631,8 +631,8 @@ var valid0 = true;
 if(valid0){
 if(data.target !== undefined){
 const _errs4 = errors;
-if(!(validate326(data.target, {instancePath:instancePath+"/target",parentData:data,parentDataProperty:"target",rootData,dynamicAnchors}))){
-vErrors = vErrors === null ? validate326.errors : vErrors.concat(validate326.errors);
+if(!(validate328(data.target, {instancePath:instancePath+"/target",parentData:data,parentDataProperty:"target",rootData,dynamicAnchors}))){
+vErrors = vErrors === null ? validate328.errors : vErrors.concat(validate328.errors);
 errors = vErrors.length;
 }
 var valid0 = _errs4 === errors;
@@ -659,12 +659,12 @@ var valid0 = true;
 }
 }
 else {
-validate324.errors = [{}];
+validate326.errors = [{}];
 return false;
 }
 }
-validate324.errors = vErrors;
+validate326.errors = vErrors;
 return errors === 0;
 }
-validate324.evaluated = {"props":true,"dynamicProps":false,"dynamicItems":false};
+validate326.evaluated = {"props":true,"dynamicProps":false,"dynamicItems":false};
 
