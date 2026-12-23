@@ -1,25 +1,26 @@
 name: Assurance
 
 # Kani proofs of the kernel laws (spec/kani) and of latch-kernel's own
-# harnesses; this replaces the unpinned Kani job that nightly.yml ran. Runs
-# when the kernel, the harnesses or the task that runs them change, and
-# nightly, which catches a dependency change in the lockfile.
+# harnesses; this replaces the unpinned Kani job that nightly.yml ran.
+#
+# - Pull requests: only when something the proofs depend on changes. The job
+#   `changes` decides for a dependency change.
+# - main: every night. Not on a push, because the updater installs a commit
+#   once its push checks pass, and must not wait for these.
 on:
-  push:
-    branches: [main]
-    paths:
-      - crates/latch-kernel/**
-      - spec/kani/**
-      - xtask/src/kani.rs
-      - xtask/src/kani/**
-      - .github/workflows/assurance.yml
   pull_request:
     paths:
       - crates/latch-kernel/**
+      - "!crates/latch-kernel/tests/**"
       - spec/kani/**
+      # The Kani version is pinned here, and Kani pins its Rust toolchain.
       - xtask/src/kani.rs
       - xtask/src/kani/**
       - .github/workflows/assurance.yml
+      - rust-toolchain*
+      - .cargo/config.toml
+      - Cargo.toml
+      - Cargo.lock
   schedule:
     - cron: "0 3 * * *"
   workflow_dispatch:
@@ -36,9 +37,55 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Whether to prove: always, except on a pull request that changes only
+  # Cargo.toml or Cargo.lock and leaves the packages, versions and features
+  # that the kernel and its harnesses build with as they were.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      prove: ${{ steps.prove.outputs.prove }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # A pull request's merge commit, and its base as the first parent.
+          fetch-depth: 2
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Decide whether to prove
+        id: prove
+        run: |
+          builds_with() {
+            tree=$(cd "$1" && cargo tree --locked -p latch-kernel -p latch-kani \
+              -e normal,build --target all --prefix none --no-dedupe -f '{p} {f}') || return 1
+            # This repository's own crates carry a path, and a version that a
+            # release changes.
+            printf '%s\n' "$tree" | grep -v '(/' | sort -u
+            grep '^edition' "$1/Cargo.toml"
+          }
+          prove=true
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            files=$(git diff --name-only HEAD^1 HEAD -- crates/latch-kernel ':!crates/latch-kernel/tests' \
+              spec/kani xtask/src/kani.rs xtask/src/kani .github/workflows/assurance.yml \
+              'rust-toolchain*' .cargo/config.toml)
+            if [ -z "$files" ]; then
+              git worktree add -q --detach "$RUNNER_TEMP/base" HEAD^1
+              before=$(builds_with "$RUNNER_TEMP/base")
+              after=$(builds_with .)
+              if [ "$before" = "$after" ]; then
+                prove=false
+              fi
+            fi
+          fi
+          echo "prove=$prove"
+          echo "prove=$prove" >> "$GITHUB_OUTPUT"
+
   # The harnesses to prove, from `cargo kani list`, so a harness the compiler
   # sees always gets a job. It also checks every law 1 to 8 has a harness.
   harnesses:
+    needs: changes
+    if: needs.changes.outputs.prove == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:
@@ -133,6 +180,8 @@ jobs:
   # Every input at the laws' stated bounds, run natively: tests, not proofs.
   exhaustive:
     name: exhaustive tests
+    needs: changes
+    if: needs.changes.outputs.prove == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -147,6 +196,8 @@ jobs:
 
   kernel:
     name: kani (kernel)
+    needs: changes
+    if: needs.changes.outputs.prove == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -186,8 +237,10 @@ jobs:
 
   kani-all:
     name: kani
-    needs: [harnesses, kani, kernel, exhaustive]
-    if: always()
+    needs: [changes, harnesses, kani, kernel, exhaustive]
+    # Runs after a failure too, and is skipped only when `changes` succeeded
+    # and found nothing to prove.
+    if: always() && !(needs.changes.result == 'success' && needs.changes.outputs.prove == 'false')
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -217,7 +270,7 @@ jobs:
           cargo xtask kani jobs "$RUNNER_TEMP/jobs.json" "$HARNESSES"
 
   report:
-    needs: [harnesses, kani, kernel, exhaustive, kani-all]
+    needs: [changes, harnesses, kani, kernel, exhaustive, kani-all]
     if: failure() && github.event_name == 'schedule'
     runs-on: ubuntu-latest
     permissions:

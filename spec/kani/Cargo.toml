@@ -6,7 +6,7 @@ license = "Apache-2.0"
 rust-version.workspace = true
 repository.workspace = true
 publish = false
-description = "Kani proofs of latch-kernel's eight laws (run with cargo xtask kani)"
+description = "Kani proofs of latch-kernel's laws (run with cargo xtask kani)"
 
 # Not the workspace lints: the ideal-crypto stubs need `unsafe` to build key
 # objects without curve arithmetic. Nothing here compiles outside `cargo kani`.

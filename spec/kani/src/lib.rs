@@ -1,4 +1,5 @@
-//! Kani proofs of the eight laws `latch-kernel/tests/proptest_laws.rs` samples.
+//! Kani proofs of the laws `latch-kernel/tests/proptest_laws.rs` samples: five
+//! of the eight whole, and parts of laws 1, 6 and 8.
 //!
 //! Run them with `cargo xtask kani`. Each harness is named after its law and
 //! states its bounds; `spec/kani/README.md` lists them all with what each

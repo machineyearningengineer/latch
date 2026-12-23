@@ -40,10 +40,16 @@ The `kani` check passes only if every listed harness's own job succeeded,
 in its latest attempt.
 CI runs `--kernel` and every harness in `.github/workflows/assurance.yml`,
 one job per harness with a whole runner and up to an hour each, at most 4 at
-once. It runs when `crates/latch-kernel`, `spec/kani`, `xtask/src/kani.rs` or
-the workflow change, and every night, which catches a dependency change in the
-lockfile; a failed nightly run opens or comments on the `Scheduled assurance
-failed` issue. `nightly.yml` no longer runs Kani.
+once. A full run takes about two hours, so it runs:
+
+- on a pull request that changes the kernel (its `tests/` aside), these
+  harnesses, the pinned Kani, the workflow, or the packages, versions or
+  features the kernel builds with. Any other `Cargo.toml` or `Cargo.lock`
+  change skips the proofs. A run proves every law: no check tells reliably
+  which laws a change can touch;
+- on `main` every night. A failure opens or comments on the `Scheduled
+  assurance failed` issue. It does not run on a push to `main`, so nothing
+  that waits for push checks waits for it.
 
 ## What the proofs assume
 
