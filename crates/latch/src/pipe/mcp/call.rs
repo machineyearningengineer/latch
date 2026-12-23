@@ -54,12 +54,14 @@ impl McpRouter {
         acp_session: Option<&str>,
         selection: Option<&str>,
     ) -> Result<McpCallResult, McpError> {
-        self.call_as(route, tool, arguments, acp_session, selection, None)
+        self.call_as(route, tool, arguments, acp_session, selection, None, None)
             .await
     }
 
     /// [`Self::call_with_context`] under an agent session's lease, if it has one; otherwise
-    /// under a lease minted for this call alone.
+    /// under a lease minted for this call alone. `listed_as` is the virtual tool the agent
+    /// called, if `tool` is what it stands for: only the audit log uses it.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn call_as(
         &self,
         route: &str,
@@ -67,6 +69,7 @@ impl McpRouter {
         arguments: Value,
         acp_session: Option<&str>,
         selection: Option<&str>,
+        listed_as: Option<&str>,
         session: Option<&SessionGrant>,
     ) -> Result<McpCallResult, McpError> {
         self.call_gated(
@@ -75,6 +78,7 @@ impl McpRouter {
             arguments,
             acp_session,
             selection,
+            listed_as,
             session,
             OnGate::Wait,
         )
@@ -84,7 +88,7 @@ impl McpRouter {
 
     /// Authorizes and runs a call. `None` means the gate is open and the call has not run.
     ///
-    /// A call from an agent `session` is refused once its lease is revoked or expired, checked
+    /// A call from an agent `session` is refused once its lease is revoked, checked
     /// on arrival, after any gate and again just before the call is written. Waiting there, it
     /// runs under the session's lease; a task keeps its own lease.
     #[allow(clippy::too_many_arguments)]
@@ -95,6 +99,7 @@ impl McpRouter {
         arguments: Value,
         acp_session: Option<&str>,
         selection: Option<&str>,
+        listed_as: Option<&str>,
         session: Option<&SessionGrant>,
         on_gate: OnGate,
     ) -> Result<Option<McpCallResult>, McpError> {
@@ -116,6 +121,11 @@ impl McpRouter {
         let now_ms = u64::try_from(now_unix_ms()).unwrap_or(0);
         let pk = PublicKeyBytes(self.local_root_key.verifying_key().to_bytes());
         let check = session.map(|s| self.session_check(s));
+        // Checked first: it may renew the session's lease, which bounds the call's own.
+        let arrived = check
+            .as_ref()
+            .map(super::session::SessionCheck::verify)
+            .transpose();
         // Each waiting call in a session has its own lease row, under the session's lease, so
         // its gate is its own and `latch revoke <session lease>` reaches it.
         let session = session.filter(|_| matches!(on_gate, OnGate::Wait));
@@ -130,16 +140,24 @@ impl McpRouter {
             ),
             (OnGate::Open(t) | OnGate::Resume(t), _) => (LeaseId(t.id), t.expires_at_ms),
         };
+        // A resumed task's names were recorded when it began.
+        if resumed_task.is_none()
+            && let Ok(store) = Store::open(&self.paths.db_file)
+        {
+            let listed_as = listed_as.filter(|name| ToolName::parse(name).is_ok());
+            let _ = store.record_call(lease_id.0, tool, listed_as);
+        }
         // A refused session call is audited under its own lease row, beneath the session's.
         if let Some(s) = session {
             self.store_call_lease(lease_id.0, s, lease_expires_ms);
         }
-        if let Some(check) = &check
-            && let Err(e) = check.verify()
-        {
-            self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start);
-            return Err(e);
-        }
+        let arrived = match arrived {
+            Ok(lease) => lease,
+            Err(e) => {
+                self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start);
+                return Err(e);
+            }
+        };
         let root = RootGrant::mint(
             &self.local_root_key,
             RootGrantSpec {
@@ -154,41 +172,41 @@ impl McpRouter {
             },
         );
         let chain = LeaseChain::from_root(root);
-        let verified_lease = match (session, &check) {
-            (Some(_), Some(check)) => match check.verify() {
-                Ok(lease) => lease,
-                Err(e) => {
-                    self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start);
-                    return Err(e);
-                }
-            },
+        let verified_lease = match (session, arrived) {
+            (Some(_), Some(lease)) => lease,
             _ => chain
                 .verify(&pk, &pk, now_ms, |_, _| false)
                 .map_err(|e| McpError::Config(format!("local lease verify failed: {e}")))?,
         };
 
         // Ensure upstream tool annotations (e.g. `destructiveHint`) are cached before authorizing.
-        let catalog = self.catalog_tools(route, &route_cfg, &slot).await?;
-        if let Some(expected) = selection {
-            let mut found = catalog.iter().filter(|t| t.name == tool);
-            if !found
-                .next()
-                .is_some_and(|def| crate::mcp_serve::catalog::matches_selection(def, expected))
-                || found.next().is_some()
-            {
-                return Err(McpError::Config(crate::mcp_serve::catalog::CHANGED.into()));
-            }
-        }
+        let refused = |why: McpError| {
+            self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start);
+            Err(why)
+        };
+        let catalog = match self.catalog_tools(route, &route_cfg, &slot).await {
+            Ok(catalog) => catalog,
+            Err(why @ McpError::CatalogRefused(_)) => return refused(why),
+            Err(e) => return Err(e),
+        };
         // Approval reads the listed annotations. A tool the catalog lacks (never listed, or
         // withheld because its list echoed a credential) has none to read, and one listed twice
         // has two: neither runs.
+        let changed = || McpError::Config(crate::mcp_serve::catalog::CHANGED.into());
         let mut listed = catalog.iter().filter(|t| t.name == tool);
-        let (Some(def), None) = (listed.next(), listed.next()) else {
-            self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start);
-            return Err(McpError::Config(format!(
-                "tool '{tool}' is not listed exactly once by route '{route}'"
-            )));
+        let def = match (listed.next(), listed.next()) {
+            (Some(def), None) => def,
+            // The agent chose it from an earlier list.
+            (None, _) if selection.is_some() => return refused(changed()),
+            _ => {
+                return refused(McpError::Config(format!(
+                    "tool '{tool}' is not listed exactly once by route '{route}'"
+                )));
+            }
         };
+        if selection.is_some_and(|s| !crate::mcp_serve::catalog::matches_selection(def, s)) {
+            return refused(changed());
+        }
         let cached_annotations = def.kernel_annotations();
 
         let payload_bytes = serde_json::to_vec(&arguments).unwrap_or_default();
@@ -399,7 +417,7 @@ impl McpRouter {
             .scope(sent, super::SESSION.scope(check.clone(), dispatch))
             .await;
         unanswered.settled = true;
-        // The session was revoked or expired while the call waited: nothing was sent.
+        // The session was revoked while the call waited: nothing was sent.
         if check
             .as_ref()
             .is_some_and(|c| c.refused.load(std::sync::atomic::Ordering::SeqCst))

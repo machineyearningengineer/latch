@@ -553,8 +553,10 @@ async fn cmd_logs(args: &[String]) -> ExitCode {
     {
         for ev in events {
             let model_str = ev.model.as_deref().unwrap_or("-");
+            let called = store.called_tool(ev.lease_id).ok().flatten();
+            let called = called.map_or_else(String::new, |c| c.to_string());
             println!(
-                "{}\tstatus={}\tlatency={}us\tmodel={}\tcost_micros={}",
+                "{}\tstatus={}\tlatency={}us\tmodel={}\tcost_micros={}{called}",
                 ev.route, ev.status, ev.latency_us, model_str, ev.cost_micros
             );
         }

@@ -9,6 +9,7 @@ fn gate_sql_all_registered_queries_indexed() {
     let conn = Connection::open_in_memory().unwrap();
     schema::initialize(&conn).unwrap();
     conn.execute_batch(schema::TASKS_DDL).unwrap();
+    conn.execute_batch(schema::CALLS_DDL).unwrap();
     conn.execute_batch(crate::store::queries_inbox::INBOX_DDL)
         .unwrap();
     conn.execute_batch(super::super::browser::BROWSER_DDL)
@@ -159,5 +160,5 @@ fn gate_sql_all_registered_queries_indexed() {
         .iter()
         .filter(|q| q.explainable)
         .count();
-    assert_eq!(plans.len(), 60 + inbox + 13);
+    assert_eq!(plans.len(), 61 + inbox + 13);
 }

@@ -30,5 +30,5 @@ Run `latch --help` for concise usage from the terminal.
 | `latch login <server> [--hub <alias>] [--url <url>]` | Run interactive OAuth sign-in locally or hand the resulting token straight to a Hub (`--hub`, zero local token kept). |
 | `latch trust [--revoke] [path]` | Interactively pin or revoke a repository's optional `.config/latch.toml` (or `latch.toml`). |
 | `latch doctor [--hubs] [--tools]` | Print local daemon, version skew, custody backend, route and Hub lease diagnostics (never prints secrets). Flags an expired Hub lease, and notes one that runs over a week or reaches every route with no budget. `--hubs` probes each Hub live; `--tools` lists each route's upstream tools and flags names in `gate_tools`, `ungated_operations`, `ungated_listing`, `ungated_limits`, `argument_rules` or `[actions]` that are missing. |
-| `latch log <route> [--limit N] [--stderr]` | View recent audit events and stdio stderr logs for a route. |
+| `latch log <route> [--limit N] [--stderr]` | View recent audit events and stdio stderr logs for a route. An MCP call shows its tool, and the [virtual tool](AGENT-SETUP.md#expose-only-the-tools-a-job-needs) it was called as. |
 | `latch top [--json]` | View live leases, spend counters, and pending gates. |

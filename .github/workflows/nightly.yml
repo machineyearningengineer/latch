@@ -41,7 +41,29 @@ jobs:
         env:
           PROPTEST_CASES: "256"
           PROPTEST_RNG_SEED: "1"
-        run: cargo mutants -p latch-kernel --timeout 60
+        run: |
+          # Equivalent: with this `&&`, an empty port still fails to parse as a
+          # number. The checks on the next lines read the same to cargo-mutants,
+          # so find this one by its text; if it moves out of reach, it is missed.
+          line=$(grep -nF '|| digits.len() > 5' crates/latch-kernel/src/request.rs | cut -d: -f1)
+          status=0
+          cargo mutants -p latch-kernel --timeout 60 \
+            --exclude-re "request\.rs:$line:9: replace \|\| with && in split_port" || status=$?
+          # 3 means some mutants timed out, whether or not others were missed. A
+          # parser loop whose `i +=` is changed never ends, so its timeout is a
+          # detection. Any other timeout may be a real hang.
+          if [ "$status" = 3 ]; then
+            if [ -s mutants.out/missed.txt ]; then
+              echo "::error::Some mutants were missed."
+              exit 2
+            fi
+            if grep -vE 'request\.rs:[0-9:]+ replace \+= with (-=|\*=) in (RawPath::parse|RawQuery::parse|decode)$' mutants.out/timeout.txt; then
+              echo "::error::The mutants above timed out and are not on the list."
+              exit 3
+            fi
+            status=0
+          fi
+          exit "$status"
 
       - uses: actions/upload-artifact@v4
         if: always()

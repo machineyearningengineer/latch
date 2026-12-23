@@ -104,6 +104,7 @@ impl McpRouter {
                             arguments,
                             self.caller.acp_session.as_deref(),
                             Some(&selection),
+                            None,
                             self.caller.session.as_ref(),
                         )
                         .await

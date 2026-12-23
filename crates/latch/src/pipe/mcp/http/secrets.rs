@@ -259,7 +259,7 @@ impl Secrets {
             && tools.iter().any(|tool| self.kept_fields_leak(tool))
         {
             tracing::warn!("refused an upstream tool list whose definitions echo a credential");
-            return Err(McpError::Protocol(
+            return Err(McpError::CatalogRefused(
                 "the upstream's tool list echoes a route credential; its tools are withheld"
                     .to_owned(),
             ));

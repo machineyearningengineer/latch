@@ -7,6 +7,7 @@ use latch_kernel::{CanonicalPath, CurrencyCode, HttpMethod, RouteKey, brand, par
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::mcp_serve::surface::{self, VirtualTool};
 use crate::store::{Store, StoreError};
 
 /// Errors raised when parsing or verifying a repository `latch.toml`.
@@ -70,6 +71,12 @@ pub struct RepoManifest {
     pub blocked_tools: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gate_paths: Vec<String>,
+    /// Of the tools listed under their own names, only the read-only ones. Profiles only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only_tools: bool,
+    /// Profiles only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub virtual_tools: Vec<VirtualTool>,
 }
 
 /// Alias emphasizing reuse for `[scopes]` and `[profiles]` in `~/.latch/config.toml`.
@@ -219,7 +226,24 @@ impl RepoManifest {
         let parsed: Self =
             toml::from_str(raw).map_err(|e| TrustError::UnsafeManifest(e.to_string()))?;
         parsed.validate()?;
+        parsed.refuse_tool_surface()?;
         Ok(parsed)
+    }
+
+    /// Whether it limits which MCP tools are listed, which only `mcp serve` does.
+    #[must_use]
+    pub fn has_tool_surface(&self) -> bool {
+        self.read_only_tools || !self.virtual_tools.is_empty()
+    }
+
+    /// Only a `[profiles.<name>]` may choose the tools it exposes.
+    pub fn refuse_tool_surface(&self) -> Result<(), TrustError> {
+        if self.has_tool_surface() {
+            return Err(TrustError::UnsafeManifest(
+                "read_only_tools and virtual_tools belong in a [profiles.<name>]".to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     /// Validates all field invariants (reused for repo manifests, `[scopes]`, and `[profiles]`).
@@ -268,8 +292,7 @@ impl RepoManifest {
                 "budget_usd must be a non-negative finite number".to_owned(),
             ));
         }
-
-        Ok(())
+        surface::validate(&self.virtual_tools, &self.routes).map_err(TrustError::UnsafeManifest)
     }
 
     /// Returns the effective repo budget cap in exact integer micro-units (`1.00 = 1_000_000`).

@@ -7,14 +7,21 @@
 //! MCP requires: latch's own reports each add one, and each upstream request's add what that
 //! request's own progress rose by (its first report, one). A request's reports stop once it is
 //! answered or cancelled, and a status report once what it reports on is over, even those
-//! already queued.
+//! already queued. A gate's waiting note is also checked against the gate itself as it is
+//! written: another process may have decided it.
 
 use std::collections::VecDeque;
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
+
+use crate::custody::oauth::now_unix_ms;
+use crate::gate::{format_gate_id, parse_gate_id};
+use crate::store::Store;
+use crate::store::m2::GateStatus;
 
 /// Longest progress message forwarded, in characters.
 const MAX_MESSAGE: usize = 512;
@@ -60,6 +67,7 @@ tokio::task_local! {
 pub struct Alive {
     request: Arc<AtomicBool>,
     topic: Option<Arc<AtomicBool>>,
+    gate: Option<WaitingGate>,
 }
 
 impl Alive {
@@ -69,6 +77,36 @@ impl Alive {
                 .topic
                 .as_ref()
                 .is_none_or(|topic| topic.load(Ordering::SeqCst))
+            && self.gate.as_ref().is_none_or(WaitingGate::waits)
+    }
+
+    /// The gate a waiting note is about, for the process that relays the note to check too.
+    pub(crate) fn gate(&self) -> Option<[u8; 16]> {
+        self.gate.as_ref().map(|gate| gate.id)
+    }
+}
+
+/// The gate a waiting note is about, and the store that says whether it still waits.
+#[derive(Clone)]
+pub(crate) struct WaitingGate {
+    db: PathBuf,
+    id: [u8; 16],
+}
+
+impl WaitingGate {
+    /// The gate `id`, as another latch process names it, in the store `db` both use.
+    pub(crate) fn parse(db: &Path, id: &str) -> Option<Self> {
+        let id = parse_gate_id(id).ok()?;
+        Some(Self {
+            db: db.to_path_buf(),
+            id,
+        })
+    }
+
+    fn waits(&self) -> bool {
+        let row = Store::open(&self.db).and_then(|s| s.get_gate_by_id(self.id));
+        matches!(row, Ok(Some(gate))
+            if gate.status == GateStatus::Pending as i64 && gate.expires_at_ms > now_unix_ms())
     }
 }
 
@@ -84,7 +122,40 @@ struct State {
     /// The last progress sent.
     last: f64,
     /// Each upstream request's last progress, the latest first.
-    sources: VecDeque<(u64, f64)>,
+    sources: VecDeque<(u64, Amount)>,
+}
+
+/// A number an upstream reported, kept as it came: a step between large integers would be lost
+/// in floating point.
+#[derive(Clone, Copy)]
+enum Amount {
+    Whole(i128),
+    Real(f64),
+}
+
+impl Amount {
+    fn of(value: &Value) -> Option<Self> {
+        let whole = value.as_i64().map(i128::from);
+        whole
+            .or_else(|| value.as_u64().map(i128::from))
+            .map(Self::Whole)
+            .or_else(|| value.as_f64().filter(|n| n.is_finite()).map(Self::Real))
+    }
+
+    /// How much larger it is than `before`.
+    fn since(self, before: Self) -> f64 {
+        match (self, before) {
+            (Self::Whole(now), Self::Whole(before)) => (now - before) as f64,
+            _ => self.real() - before.real(),
+        }
+    }
+
+    fn real(self) -> f64 {
+        match self {
+            Self::Whole(n) => n as f64,
+            Self::Real(n) => n,
+        }
+    }
 }
 
 /// `last` raised by `by`, or by the least step that still raises it where `by` is too small to
@@ -116,12 +187,14 @@ impl Reporter {
         Ending(Arc::clone(self))
     }
 
-    fn send(&self, report: Value, topic: Option<Arc<AtomicBool>>) {
+    fn send(&self, report: Value, topic: Option<Arc<AtomicBool>>, gate: Option<WaitingGate>) {
         let alive = Alive {
             request: Arc::clone(&self.live),
             topic,
+            gate,
         };
-        if alive.holds() {
+        // The gate is read once, as the report is written.
+        if self.live.load(Ordering::SeqCst) {
             (self.send)(report, alive);
         }
     }
@@ -132,31 +205,27 @@ impl Reporter {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Latch's own status on `topic`, such as a gate's wait.
-    fn status(&self, message: &str, topic: Arc<AtomicBool>) {
+    /// Latch's own status on `topic`, such as `gate`'s wait.
+    fn status(&self, message: &str, topic: Arc<AtomicBool>, gate: Option<WaitingGate>) {
         let mut state = self.state();
         let Some(next) = advance(state.last, 1.0) else {
             return;
         };
         state.last = next;
         let report = json!({ "progress": next, "message": bounded(message) });
-        self.send(report, Some(topic));
+        self.send(report, Some(topic), gate);
     }
 
     /// The upstream's `notifications/progress` params for its request `source`, sent on this
     /// request's behalf. A report that does not raise its own request's progress is dropped.
     pub fn upstream(&self, params: &Value, source: u64) {
-        let Some(raw) = params
-            .get("progress")
-            .and_then(Value::as_f64)
-            .filter(|p| p.is_finite())
-        else {
+        let Some(raw) = params.get("progress").and_then(Amount::of) else {
             return;
         };
         let mut state = self.state();
         let seen = state.sources.iter().position(|(s, _)| *s == source);
         let by = match seen.and_then(|at| state.sources.get(at)) {
-            Some((_, before)) => raw - before,
+            Some((_, before)) => raw.since(*before),
             None => 1.0,
         };
         // Both finite: `by` is a number.
@@ -171,26 +240,36 @@ impl Reporter {
         let Some(next) = advance(state.last, by) else {
             return;
         };
-        // What is left keeps its size.
+        // What is left keeps its size. A total too close to show at this one is left out: equal
+        // to the progress, it would say the work is done.
         let total = params
             .get("total")
-            .and_then(Value::as_f64)
-            .filter(|t| *t >= raw)
-            .map(|t| next + (t - raw));
-        self.forward(&mut state, next, total, params);
+            .and_then(Amount::of)
+            .map(|total| total.since(raw))
+            .filter(|left| *left == 0.0 || (*left > 0.0 && next + left > next))
+            .map(|left| next + left);
+        self.forward(&mut state, next, total, params, None);
     }
 
-    /// Params another latch process already numbered, as the daemon's for a session.
-    pub fn relay(&self, params: &Value) {
+    /// Params another latch process already numbered, as the daemon's for a session, and the
+    /// gate they are about.
+    pub(crate) fn relay(&self, params: &Value, gate: Option<WaitingGate>) {
         let Some(progress) = params.get("progress").and_then(Value::as_f64) else {
             return;
         };
         let total = params.get("total").and_then(Value::as_f64);
         let mut state = self.state();
-        self.forward(&mut state, progress, total, params);
+        self.forward(&mut state, progress, total, params, gate);
     }
 
-    fn forward(&self, state: &mut State, progress: f64, total: Option<f64>, params: &Value) {
+    fn forward(
+        &self,
+        state: &mut State,
+        progress: f64,
+        total: Option<f64>,
+        params: &Value,
+        gate: Option<WaitingGate>,
+    ) {
         if !(progress.is_finite() && progress > state.last) {
             return;
         }
@@ -202,7 +281,7 @@ impl Reporter {
         if let Some(message) = params.get("message").and_then(Value::as_str) {
             out["message"] = json!(bounded(message));
         }
-        self.send(out, None);
+        self.send(out, None, gate);
     }
 }
 
@@ -227,7 +306,19 @@ impl Topic {
     /// Reports `message` to the request being answered, if it asked for progress.
     pub fn status(&self, message: &str) {
         if let Some(reporter) = current() {
-            reporter.status(message, Arc::clone(&self.0));
+            reporter.status(message, Arc::clone(&self.0), None);
+        }
+    }
+
+    /// Reports that the request being answered waits for approval of the gate `id` in `db`.
+    pub(crate) fn waiting(&self, db: &Path, id: [u8; 16]) {
+        if let Some(reporter) = current() {
+            let gate = WaitingGate {
+                db: db.to_path_buf(),
+                id,
+            };
+            let message = format!("waiting for approval of gate {}", format_gate_id(id));
+            reporter.status(&message, Arc::clone(&self.0), Some(gate));
         }
     }
 }
@@ -313,9 +404,9 @@ mod tests {
     #[test]
     fn a_relayed_report_keeps_its_numbers_and_never_goes_back() {
         let (reporter, sent) = collect();
-        reporter.relay(&json!({"progress": 2, "total": 4, "message": "m"}));
-        reporter.relay(&json!({"progress": 1}));
-        reporter.relay(&json!({"progress": 3, "total": 1}));
+        reporter.relay(&json!({"progress": 2, "total": 4, "message": "m"}), None);
+        reporter.relay(&json!({"progress": 1}), None);
+        reporter.relay(&json!({"progress": 3, "total": 1}), None);
         let sent = sent.lock().unwrap();
         assert_eq!(sent.len(), 2);
         assert_eq!(
@@ -429,7 +520,7 @@ mod tests {
         let (relayed, got) = collect();
         for report in sent.lock().unwrap().iter() {
             let wire: Value = serde_json::from_str(&report.to_string()).unwrap();
-            relayed.relay(&wire);
+            relayed.relay(&wire, None);
         }
         assert_eq!(got.lock().unwrap().len(), 3);
     }
@@ -454,6 +545,64 @@ mod tests {
             .collect();
         assert_eq!(progress.len(), 4);
         assert!(progress.windows(2).all(|w| w[1] > w[0]), "{progress:?}");
+    }
+
+    /// Steps of one between integers that floating point cannot tell apart are each reported.
+    #[test]
+    fn large_integer_steps_are_all_reported() {
+        let (reporter, sent) = collect();
+        for step in 0..4u64 {
+            reporter.upstream(&json!({"progress": (1u64 << 60) + step}), 1);
+        }
+        // The same again is no step.
+        reporter.upstream(&json!({"progress": (1u64 << 60) + 3}), 1);
+        let sent = sent.lock().unwrap();
+        let progress: Vec<_> = sent.iter().map(|v| v["progress"].as_f64()).collect();
+        assert_eq!(progress, [Some(1.0), Some(2.0), Some(3.0), Some(4.0)]);
+    }
+
+    /// After a very large report, a new call that has just started never looks finished.
+    #[test]
+    fn a_total_that_cannot_be_told_from_the_progress_is_left_out() {
+        let (reporter, sent) = collect();
+        reporter.upstream(&json!({"progress": 0}), 1);
+        reporter.upstream(&json!({"progress": 1u64 << 60}), 1);
+        reporter.upstream(&json!({"progress": 0, "total": 1}), 2);
+        reporter.upstream(&json!({"progress": 1, "total": 1}), 2);
+        let sent = sent.lock().unwrap();
+        assert!(sent[2].get("total").is_none(), "{:?}", sent[2]);
+        assert_eq!(sent[3]["total"], sent[3]["progress"]);
+    }
+
+    /// A waiting note still queued when another process decides the gate is never written, even
+    /// before the wait has seen the decision.
+    #[tokio::test]
+    async fn a_waiting_note_is_stale_once_its_gate_is_decided_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        let store = Store::open(&db).unwrap();
+        store.test_lease([1; 16]).unwrap();
+        let owner = store.ensure_local_owner(1).unwrap();
+        let expires = now_unix_ms() + 60_000;
+        let gate = |digest: u8| {
+            let new = store.create_or_get_gate([1; 16], "r", [digest; 32], "x", expires, 0, 8);
+            new.unwrap().unwrap().id
+        };
+        let (denied, open) = (gate(1), gate(2));
+        let queued = Arc::new(Mutex::new(Vec::new()));
+        let into = Arc::clone(&queued);
+        let reporter = Reporter::new(move |_, alive: Alive| into.lock().unwrap().push(alive));
+        let wait = Topic::new();
+        scope(Some(reporter), async {
+            wait.waiting(&db, denied);
+            wait.waiting(&db, open);
+        })
+        .await;
+        let queued = queued.lock().unwrap();
+        assert!(queued.iter().all(Alive::holds));
+        assert!(store.decide_gate(denied, false, owner, 1).unwrap());
+        assert!(!queued[0].holds(), "a decided gate still said it waits");
+        assert!(queued[1].holds());
     }
 
     #[test]

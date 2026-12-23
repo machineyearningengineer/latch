@@ -359,12 +359,12 @@ mod tests {
         };
         let (ended, live) = (reporter(), reporter());
         let ending = ended.ending();
-        ended.relay(&json!({"progress": 1, "message": "request ended"}));
+        ended.relay(&json!({"progress": 1, "message": "request ended"}), None);
         drop(ending);
         let gate = Topic::new();
         scope(Some(Arc::clone(&live)), async { gate.status("wait ended") }).await;
         drop(gate);
-        live.relay(&json!({"progress": 9, "message": "live"}));
+        live.relay(&json!({"progress": 9, "message": "live"}), None);
         let (out_tx, out_rx) = mpsc::channel(4);
         let (notes_tx, notes_rx) = mpsc::channel(4);
         let notes = std::mem::take(&mut *queued.lock().unwrap());
