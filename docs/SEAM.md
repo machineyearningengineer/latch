@@ -317,7 +317,9 @@ transcript.
 - Third-party browsers (Relay R6) are an exception to D1's recipients and
   need their own grant: a person approves provider, site and Identity
   together, sees the provider's retention terms, and gets a deletion step.
-  Off by default.
+  Off by default. Without that grant no synced login is loaded into a remote
+  browser. No grant covers the rest: a saved or generated password is never
+  filled into one, and an agent passkey is never used in one.
 
 **Sync channel.** A paired browser extension and its relay host speak
 `SyncToHost` and `SyncToExtension` (capability `seam.sync`); P5 settles
@@ -633,6 +635,11 @@ What this does not catch:
   even that.
 - A request planted on a page earlier can use an action's window too. It only
   reaches the site that action was allowed on.
+- With a remote browser (one Relay did not start), pages keep running while
+  Relay is disconnected from it, so their requests are not checked until it
+  reconnects. At `strict` the browser drops Relay's context when the
+  connection goes, so nothing keeps running. At the other levels the tabs
+  stay, and after reconnecting the relay host reports the gap and its length.
 - Untouched does not mean uninfluenced: tabs on one origin share storage and
   service workers.
 
