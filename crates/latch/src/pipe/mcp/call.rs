@@ -303,6 +303,17 @@ impl McpRouter {
                 match waited {
                     Ok(proof) => {
                         approved = true;
+                        // The approval may have taken long: it stands only for the tool as it
+                        // was when it was asked for.
+                        let now = match self.catalog_tools(route, &route_cfg, &slot).await {
+                            Ok(now) => now,
+                            Err(why) => return refused(why),
+                        };
+                        let mut listed = now.iter().filter(|t| t.name == tool);
+                        let same = listed.next().is_some_and(|d| d.defines_as(def));
+                        if !same || listed.next().is_some() {
+                            return refused(changed());
+                        }
                         let fresh = match (session, &check) {
                             (Some(_), Some(check)) => match check.verify() {
                                 Ok(lease) => lease,
