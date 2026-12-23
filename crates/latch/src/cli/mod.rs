@@ -7,6 +7,7 @@ mod hub_ops;
 mod m2;
 mod mcp;
 mod oidc;
+mod revoke;
 mod spend;
 mod sync;
 
@@ -59,7 +60,7 @@ pub async fn dispatch(args: Vec<String>) -> ExitCode {
         "browser" => browser::command(&args[1..], false),
         "spend" => spend::command(&args[1..], false).await,
         "top" => cmd_top(&args[1..]).await,
-        "revoke" => cmd_revoke(&args[1..]).await,
+        "revoke" => revoke::cmd_revoke(&args[1..]).await,
         "trust" => cmd_trust(&args[1..]).await,
         "add" => cmd_add(&args[1..]).await,
         "gate" => cmd_gate(&args[1..]).await,
@@ -671,93 +672,6 @@ async fn cmd_top(args: &[String]) -> ExitCode {
             } else {
                 println!("daemon stopped  routes={}", routes.len());
                 print_route_table(&routes);
-            }
-            ExitCode::SUCCESS
-        }
-        Err(e) => {
-            eprintln!("error: {e}");
-            ExitCode::from(1)
-        }
-    }
-}
-
-async fn cmd_revoke(args: &[String]) -> ExitCode {
-    if let Err(err) = ensure_not_inside_lease() {
-        eprintln!("error: {err}");
-        return ExitCode::from(2);
-    }
-    let Some(target) = args.first() else {
-        eprintln!("usage: {} revoke <route|lease-id>", brand::APP_NAME);
-        return ExitCode::from(2);
-    };
-    let paths = match StatePaths::resolve() {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return ExitCode::from(1);
-        }
-    };
-
-    if is_daemon_alive(&paths.data_sock).await {
-        return match send_ctl(
-            &paths.ctl_sock,
-            &CtlRequest::Revoke {
-                target: target.clone(),
-            },
-        )
-        .await
-        {
-            Ok(CtlResponse::Ok { message }) => {
-                println!("{message}");
-                ExitCode::SUCCESS
-            }
-            Ok(CtlResponse::Error { message, .. }) => {
-                eprintln!("error: {message}");
-                ExitCode::from(1)
-            }
-            Ok(CtlResponse::Pong { .. } | CtlResponse::LeaseMinted { .. }) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("error: {e}");
-                ExitCode::from(1)
-            }
-        };
-    }
-
-    match Store::open(&paths.db_file) {
-        Ok(store) => {
-            if let Ok(lease_uuid) = uuid::Uuid::parse_str(target.trim()) {
-                let n = store
-                    .revoke_lease_by_root(*lease_uuid.as_bytes(), now_unix_ms())
-                    .unwrap_or(0);
-                if n > 0 {
-                    println!("revoked lease '{target}'");
-                } else {
-                    println!("lease '{target}' not active");
-                }
-                return ExitCode::SUCCESS;
-            }
-            let owner = store.ensure_local_owner(now_unix_ms()).ok();
-            let s = store
-                .delete_route_upstream_sessions(target)
-                .is_ok_and(|n| n > 0);
-            let k = owner
-                .and_then(|o| store.get_account(o, target).ok().flatten())
-                .filter(|a| a.kind == "oauth2")
-                .and_then(|a| store.delete_secret(a.id).ok())
-                .unwrap_or(false);
-            // With no daemon the store cannot tell which routes a lease
-            // reaches, so every local lease stops.
-            let l = owner.map_or(0, |o| {
-                store
-                    .revoke_leases_by_principal(o, now_unix_ms())
-                    .unwrap_or(0)
-            });
-            if l > 0 {
-                println!("revoked '{target}' and every local lease ({l}); no daemon is running");
-            } else if s || k {
-                println!("revoked '{target}'");
-            } else {
-                println!("no active session or token for '{target}'");
             }
             ExitCode::SUCCESS
         }

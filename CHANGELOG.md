@@ -15,6 +15,7 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 ### Changed
 - The daemon switches to a newly installed build while agents keep calling tools. Before, it needed a moment with no request running.
 - An agent session stays open for as long as it is used. Its lease still lasts 24 hours, but using the session renews it under the same ID, even after the machine slept past its end. A revoked session is never renewed. Before, an agent left open for a day was refused.
+- `latch revoke` reports an error when the state database refuses the change. Before, it said the lease was not active.
 - `latch mcp serve` switches to a newly installed build between requests, so agents no longer reconnect after an update.
 - An older GCP `oidc_exchange` route (`subject_token_env`) must point at `https://<service>.googleapis.com`, like the `grant` form, and its `token_endpoint` must be omitted, empty, or name `https://sts.googleapis.com/v1/token`; a regional STS endpoint is refused (a loopback test route may still name a local mock).
 - An AWS `oidc_exchange` route needs a `grant` and a `role_arn`; `subject_token_env` is GCP only.
