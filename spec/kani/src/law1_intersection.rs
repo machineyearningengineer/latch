@@ -30,7 +30,7 @@ use std::collections::BTreeSet;
 use std::mem::ManuallyDrop;
 
 use latch_kernel::{
-    ArgumentCheck, ArgumentRule, ArgumentValue, CanonicalPath, EvalContext, HttpMethod,
+    ArgumentCheck, ArgumentPattern, ArgumentValue, CanonicalPath, EvalContext, HttpMethod,
     MethodMatcher, Policy, PolicyLayer, PolicyRule, RequestTarget, RouteKey, RouteMatcher,
     RuleMatcher, ToolId, ToolMatcher, Verdict, narrow_by_arguments,
 };
@@ -71,14 +71,38 @@ impl Known {
     }
 }
 
+/// A target for the stubs of `PolicyLayer::evaluate`, which do not read it.
+fn unread() -> ManuallyDrop<RequestTarget> {
+    ManuallyDrop::new(RequestTarget::Http {
+        route: RouteKey::parse("a").unwrap(),
+        method: HttpMethod::Get,
+        path: CanonicalPath::parse("/").unwrap(),
+    })
+}
+
+/// Asserts that a policy's layers are exactly `expected`, in order.
+fn holds<const N: usize>(policy: &Known, expected: [&Known; N]) {
+    let target = unread();
+    let (layers, count) = layer::layers_of(&policy.policy, &target);
+    assert!(count == N, "how many layers");
+    let mut i = 0;
+    while i < N {
+        let (cap, unpriced) = layers[i];
+        assert!(cap == expected[i].ranks.lowest());
+        assert!(unpriced == expected[i].policy.allow_unpriced());
+        i += 1;
+    }
+    kani::cover!(true, "checked");
+}
+
 macro_rules! union_proof {
     ($($name:ident($($layer:ident),+) $body:block)+) => {$(
         allocating! {
             #[kani::unwind(5)]
+            #[kani::stub(latch_kernel::PolicyLayer::evaluate, crate::layer::noted)]
             fn $name() {
                 let ($($layer,)+) = ($(Known::ranked(union_proof!(@rank $layer)),)+);
                 $body;
-                kani::cover!(true, "checked");
             }
         }
     )+};
@@ -88,42 +112,37 @@ macro_rules! union_proof {
 }
 
 union_proof! {
-    law1_union_is_commutative(low, high) {
-        assert!(*low.and(&high).policy == *high.and(&low).policy);
-    }
-    law1_union_is_idempotent(low) {
-        assert!(*low.and(&low).policy == *low.policy);
-    }
-    law1_union_absorbs_higher(low, high) {
-        let both = low.and(&high);
-        assert!(*both.and(&high).policy == *both.policy);
-    }
-    law1_union_absorbs_lower(low, high) {
-        let both = high.and(&low);
-        assert!(*both.and(&low).policy == *both.policy);
-    }
+    law1_union_is_idempotent(low) { holds(&low.and(&low), [&low]); }
+    law1_union_of_12(low, high) { holds(&low.and(&high), [&low, &high]); }
+    law1_union_of_21(low, high) { holds(&high.and(&low), [&low, &high]); }
 }
 
-fn associative(a: &Known, b: &Known, c: &Known) {
-    assert!(*a.and(b).and(c).policy == *a.and(&b.and(c)).policy);
+/// `left`: `(a ∩ b) ∩ c` holds `$all`. `right`: so does `a ∩ (b ∩ c)`.
+macro_rules! associative {
+    ($($left:ident, $right:ident($a:ident, $b:ident, $c:ident) = [$($all:ident),+];)+) => {
+        union_proof! {$(
+            $left($($all),+) { holds(&$a.and(&$b).and(&$c), [$(&$all),+]); }
+            $right($($all),+) { holds(&$a.and(&$b.and(&$c)), [$(&$all),+]); }
+        )+}
+    };
 }
 
 // Every order of three different layers, then every order with a layer met
 // twice or three times. 1 is the lowest.
-union_proof! {
-    law1_union_is_associative_123(low,mid,high) { associative(&low, &mid, &high); }
-    law1_union_is_associative_132(low,mid,high) { associative(&low, &high, &mid); }
-    law1_union_is_associative_213(low,mid,high) { associative(&mid, &low, &high); }
-    law1_union_is_associative_231(low,mid,high) { associative(&mid, &high, &low); }
-    law1_union_is_associative_312(low,mid,high) { associative(&high, &low, &mid); }
-    law1_union_is_associative_321(low,mid,high) { associative(&high, &mid, &low); }
-    law1_union_is_associative_113(low,high) { associative(&low, &low, &high); }
-    law1_union_is_associative_131(low,high) { associative(&low, &high, &low); }
-    law1_union_is_associative_311(low,high) { associative(&high, &low, &low); }
-    law1_union_is_associative_331(low,high) { associative(&high, &high, &low); }
-    law1_union_is_associative_313(low,high) { associative(&high, &low, &high); }
-    law1_union_is_associative_133(low,high) { associative(&low, &high, &high); }
-    law1_union_is_associative_111(low) { associative(&low, &low, &low); }
+associative! {
+    law1_union_left_123, law1_union_right_123(low, mid, high) = [low, mid, high];
+    law1_union_left_132, law1_union_right_132(low, high, mid) = [low, mid, high];
+    law1_union_left_213, law1_union_right_213(mid, low, high) = [low, mid, high];
+    law1_union_left_231, law1_union_right_231(mid, high, low) = [low, mid, high];
+    law1_union_left_312, law1_union_right_312(high, low, mid) = [low, mid, high];
+    law1_union_left_321, law1_union_right_321(high, mid, low) = [low, mid, high];
+    law1_union_left_113, law1_union_right_113(low, low, high) = [low, high];
+    law1_union_left_131, law1_union_right_131(low, high, low) = [low, high];
+    law1_union_left_311, law1_union_right_311(high, low, low) = [low, high];
+    law1_union_left_331, law1_union_right_331(high, high, low) = [low, high];
+    law1_union_left_313, law1_union_right_313(high, low, high) = [low, high];
+    law1_union_left_133, law1_union_right_133(low, high, high) = [low, high];
+    law1_union_left_111, law1_union_right_111(low, low, low) = [low];
 }
 
 /// Three values compare the same way from both sides, as equal exactly when
@@ -198,6 +217,12 @@ order_proof! {
         1 => ToolMatcher::Exact(any_tool()),
         _ => ToolMatcher::Prefix(name()),
     });
+    law1_order_of_tool_ids: any_three(|| ToolId::new(any_route(), any_tool()));
+    law1_order_of_argument_values: any_three(|| match kani::any::<u8>() % 3 {
+        0 => ArgumentValue::Text(name()),
+        1 => ArgumentValue::Integer(kani::any()),
+        _ => ArgumentValue::Boolean(kani::any()),
+    });
     law1_order_of_paths: any_three(sym::path);
     law1_order_of_http_rules: any_three(|| PolicyRule {
         matcher: RuleMatcher::Http {
@@ -231,28 +256,21 @@ fn method_set(one: bool) -> BTreeSet<HttpMethod> {
     at_most_one(one, sym::method)
 }
 
-fn blocked(one: bool) -> BTreeSet<ToolId> {
-    at_most_one(one, || ToolId::new(any_route(), any_tool()))
-}
-
 fn needs(one: bool) -> BTreeSet<String> {
     at_most_one(one, name)
 }
 
-fn argument_rules(one: bool) -> BTreeSet<ArgumentRule> {
-    at_most_one(one, || ArgumentRule {
-        name: name(),
-        matcher: RuleMatcher::McpTool {
-            route: RouteMatcher::Any,
-            tool: ToolMatcher::Any,
-            require_read_only: kani::any(),
-            reject_destructive: false,
-            require_destructive: false,
-        },
-        argument: vec![name()],
-        check: ArgumentCheck::OneOf(set([ArgumentValue::Integer(kani::any())])),
-        optional: kani::any(),
-    })
+/// One value, or one pattern.
+fn check(values: bool) -> ArgumentCheck {
+    if values {
+        ArgumentCheck::OneOf(set([ArgumentValue::Integer(kani::any())]))
+    } else {
+        ArgumentCheck::Matches(set([ArgumentPattern::parse(&name()).unwrap()]))
+    }
+}
+
+fn argument(one: bool) -> Vec<String> {
+    if one { vec![name()] } else { Vec::new() }
 }
 
 shapes_proof! {
@@ -280,18 +298,6 @@ shapes_proof! {
 }
 
 shapes_proof! {
-    blocked, BTreeSet<ToolId>:
-        law1_order_of_blocked_tools_000(false, false, false);
-        law1_order_of_blocked_tools_001(false, false, true);
-        law1_order_of_blocked_tools_010(false, true, false);
-        law1_order_of_blocked_tools_011(false, true, true);
-        law1_order_of_blocked_tools_100(true, false, false);
-        law1_order_of_blocked_tools_101(true, false, true);
-        law1_order_of_blocked_tools_110(true, true, false);
-        law1_order_of_blocked_tools_111(true, true, true);
-}
-
-shapes_proof! {
     needs, BTreeSet<String>:
         law1_order_of_needs_000(false, false, false);
         law1_order_of_needs_001(false, false, true);
@@ -304,43 +310,51 @@ shapes_proof! {
 }
 
 shapes_proof! {
-    argument_rules, BTreeSet<ArgumentRule>:
-        law1_order_of_argument_rules_000(false, false, false);
-        law1_order_of_argument_rules_001(false, false, true);
-        law1_order_of_argument_rules_010(false, true, false);
-        law1_order_of_argument_rules_011(false, true, true);
-        law1_order_of_argument_rules_100(true, false, false);
-        law1_order_of_argument_rules_101(true, false, true);
-        law1_order_of_argument_rules_110(true, true, false);
-        law1_order_of_argument_rules_111(true, true, true);
+    argument, Vec<String>:
+        law1_order_of_arguments_000(false, false, false);
+        law1_order_of_arguments_001(false, false, true);
+        law1_order_of_arguments_010(false, true, false);
+        law1_order_of_arguments_011(false, true, true);
+        law1_order_of_arguments_100(true, false, false);
+        law1_order_of_arguments_101(true, false, true);
+        law1_order_of_arguments_110(true, true, false);
+        law1_order_of_arguments_111(true, true, true);
+}
+
+shapes_proof! {
+    check, ArgumentCheck:
+        law1_order_of_argument_checks_000(false, false, false);
+        law1_order_of_argument_checks_001(false, false, true);
+        law1_order_of_argument_checks_010(false, true, false);
+        law1_order_of_argument_checks_011(false, true, true);
+        law1_order_of_argument_checks_100(true, false, false);
+        law1_order_of_argument_checks_101(true, false, true);
+        law1_order_of_argument_checks_110(true, true, false);
+        law1_order_of_argument_checks_111(true, true, true);
 }
 
 macro_rules! narrowing_proof {
-    ($($name:ident: $a:ident, $b:ident;)+) => {$(
+    ($($name:ident: $body:block)+) => {$(
         allocating! {
             #[kani::unwind(5)]
             #[kani::stub(latch_kernel::PolicyLayer::evaluate, crate::layer::decided)]
-            fn $name() {
-                narrowing(&Known::ranked($a), &Known::ranked($b));
-            }
+            fn $name() $body
         }
     )+};
 }
 
 narrowing_proof! {
-    law1_narrowing_lower: LOW, HIGH;
-    law1_narrowing_higher: HIGH, LOW;
-    law1_narrowing_same: LOW, LOW;
+    law1_narrowing_lower: { narrowing(&Known::ranked(LOW), &Known::ranked(HIGH)); }
+    law1_narrowing_higher: { narrowing(&Known::ranked(HIGH), &Known::ranked(LOW)); }
+    law1_narrowing_same: {
+        let policy = Known::ranked(LOW);
+        narrowing(&policy, &policy);
+    }
 }
 
 fn narrowing(a: &Known, b: &Known) {
     layer::decide(sym::evaluation(), sym::evaluation());
-    // The stub reads neither.
-    let target = ManuallyDrop::new(RequestTarget::Http {
-        route: RouteKey::parse("a").unwrap(),
-        method: HttpMethod::Get,
-        path: CanonicalPath::parse("/").unwrap(),
-    });
+    let target = unread();
     let ctx = EvalContext::default();
     let verdict = a.and(b).policy.evaluate(&target, &ctx).verdict;
     assert!(verdict >= a.policy.evaluate(&target, &ctx).verdict);

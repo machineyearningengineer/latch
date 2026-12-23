@@ -12,7 +12,9 @@
 
 use std::cmp::Ordering;
 
-use latch_kernel::{EvalContext, Evaluation, PolicyLayer, RequestTarget};
+use latch_kernel::{
+    DecisionReason, EvalContext, Evaluation, Policy, PolicyLayer, RequestTarget, Verdict,
+};
 
 /// `PolicyLayer::clone`, as the same bytes. A derived clone equals its
 /// original field by field, so only the sharing of memory differs, and that
@@ -46,31 +48,18 @@ const MOST: usize = 9;
 /// The results claimed for the next comparisons, and how many are used.
 static mut CLAIMS: [Option<Ordering>; MOST] = [None; MOST];
 static mut USED: usize = 0;
-/// The result claimed for every comparison, if they are all alike.
-static mut ALWAYS: Option<Ordering> = None;
-
-/// Claims that every comparison from now on gives `result`.
-pub fn always(result: Ordering) {
-    // SAFETY: Kani harnesses are single-threaded.
-    unsafe { ALWAYS = Some(result) }
-}
 
 /// `PolicyLayer::cmp`: the result claimed for this comparison, which must be
 /// what [`compare`] gives.
 pub fn cmp(a: &PolicyLayer, b: &PolicyLayer) -> Ordering {
     // SAFETY: Kani harnesses are single-threaded.
     let claim = unsafe {
-        match ALWAYS {
-            Some(claim) => claim,
-            None => {
-                let claim = CLAIMS[USED];
-                USED += 1;
-                match claim {
-                    Some(claim) => claim,
-                    None => panic!("a comparison the harness did not expect"),
-                }
-            }
-        }
+        let claim = CLAIMS[USED];
+        USED += 1;
+        claim
+    };
+    let Some(claim) = claim else {
+        panic!("a comparison the harness did not expect")
     };
     assert!(claim == compare(a, b), "the harness knows the order");
     claim
@@ -89,6 +78,10 @@ impl Ranks {
             ranks: [rank, 0, 0],
             len: 1,
         }
+    }
+
+    pub const fn lowest(&self) -> u64 {
+        self.ranks[0]
     }
 
     /// The ranks after `BTreeSet::insert` puts each of `others` in a set of
@@ -159,4 +152,36 @@ pub fn decided(layer: &PolicyLayer, _: &RequestTarget, _: &EvalContext) -> Evalu
     } else {
         others
     }
+}
+
+/// The caps and `allow_unpriced` of the layers [`noted`] was asked about, in
+/// order, and how many.
+static mut NOTED: [(u64, bool); 3] = [(0, false); 3];
+static mut NOTES: usize = 0;
+
+/// `PolicyLayer::evaluate`, noting which layer it was asked about.
+pub fn noted(layer: &PolicyLayer, _: &RequestTarget, _: &EvalContext) -> Evaluation {
+    let Some(cap) = layer.max_budget_micros else {
+        panic!("a layer of `sym::ranked` has a cap")
+    };
+    // SAFETY: Kani harnesses are single-threaded.
+    unsafe {
+        NOTED[NOTES] = (cap, layer.allow_unpriced);
+        NOTES += 1;
+    }
+    Evaluation {
+        verdict: Verdict::Allow,
+        reason: DecisionReason::RuleMatch,
+    }
+}
+
+/// The caps and `allow_unpriced` of a policy's layers in order, and how many
+/// there are, for a harness that replaces `PolicyLayer::evaluate` by
+/// [`noted`]: `Policy::evaluate` asks each layer once, in order.
+pub fn layers_of(policy: &Policy, target: &RequestTarget) -> ([(u64, bool); 3], usize) {
+    // SAFETY: Kani harnesses are single-threaded.
+    unsafe { NOTES = 0 };
+    let _ = policy.evaluate(target, &EvalContext::default());
+    // SAFETY: as above.
+    unsafe { (NOTED, NOTES) }
 }

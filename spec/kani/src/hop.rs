@@ -2,8 +2,13 @@
 //!
 //! `authorize_hop` reads the effective policy through `Policy::evaluate`, its
 //! cap and `allow_unpriced`, and `Policy::argument_violation`, and the frame
-//! through its route and `RequestFrame::canonical_digest`. [`hop_proof`]
-//! replaces the three calls:
+//! through its route and `RequestFrame::canonical_digest`. With a user's
+//! policy the effective one is `Policy::intersect` of the two. [`hop_proof`]
+//! replaces the four calls:
+//!
+//! - `Policy::intersect` returns [`intersection`], a policy that is neither
+//!   of the two. It asserts it was asked for the policy's intersection with
+//!   the user's. Law 1 covers what the real one returns.
 //!
 //! - `Policy::evaluate` returns the evaluation the harness chose, which can
 //!   be any. It asserts it was asked about the effective policy (the policy,
@@ -23,12 +28,15 @@ use std::ptr;
 
 use latch_kernel::{
     ApprovalProof, ArgumentViolation, AuthorizeError, AuthorizedHop, EvalContext, Evaluation,
-    LeaseId, Policy, RequestFrame, RequestTarget, Verdict, VerifiedLease, authorize_hop,
+    LeaseId, Policy, PolicyLayer, RequestFrame, RequestTarget, Verdict, VerifiedLease,
+    authorize_hop,
 };
 
 use crate::grant::verified;
 
 struct Expected {
+    policy: *const Policy,
+    user: Option<*const Policy>,
     effective: Policy,
     target: *const RequestTarget,
     ctx: *const EvalContext,
@@ -48,6 +56,27 @@ fn expected() -> &'static Expected {
         Some(expected) => expected,
         None => unreachable!("`authorize` sets this first"),
     }
+}
+
+/// The cap that marks [`intersection`]. No policy a harness makes has it.
+pub const INTERSECTION: u64 = 3;
+
+/// Stands for the intersection of the policy and the user's.
+fn intersection() -> Policy {
+    Policy::from_layer(PolicyLayer {
+        max_budget_micros: Some(INTERSECTION),
+        ..PolicyLayer::default()
+    })
+}
+
+pub fn stub_intersect(policy: &Policy, user: &Policy) -> Policy {
+    let expected = expected();
+    assert!(ptr::eq(policy, expected.policy), "the policy");
+    assert!(
+        expected.user.is_some_and(|u| ptr::eq(user, u)),
+        "the user's policy"
+    );
+    intersection()
 }
 
 pub fn stub_evaluate(policy: &Policy, target: &RequestTarget, ctx: &EvalContext) -> Evaluation {
@@ -143,12 +172,14 @@ pub fn authorize<R>(
     let ctx = EvalContext::default();
     let digest = kani::any();
     let effective = match obo {
-        Some(user) => policy.intersect(user),
+        Some(_) => intersection(),
         None => policy.clone(),
     };
     // SAFETY: Kani harnesses are single-threaded.
     unsafe {
         EXPECTED = Some(Expected {
+            policy: ptr::from_ref(policy),
+            user: obo.map(ptr::from_ref),
             effective,
             target: ptr::from_ref(&frame.target),
             ctx: ptr::from_ref(&ctx),
@@ -168,11 +199,12 @@ pub fn authorize<R>(
     })
 }
 
-/// A harness over [`authorize`], with ideal crypto and the two stubs above.
+/// A harness over [`authorize`], with ideal crypto and the stubs above.
 macro_rules! hop_proof {
     (fn $name:ident() $body:block) => {
         crate::ideal::ideal_crypto! {
             #[kani::unwind(5)]
+            #[kani::stub(latch_kernel::Policy::intersect, crate::hop::stub_intersect)]
             #[kani::stub(latch_kernel::Policy::evaluate, crate::hop::stub_evaluate)]
             #[kani::stub(latch_kernel::Policy::argument_violation, crate::hop::stub_violation)]
             #[kani::stub(latch_kernel::RequestFrame::canonical_digest, crate::hop::stub_digest)]

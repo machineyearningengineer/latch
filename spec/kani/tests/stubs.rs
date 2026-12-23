@@ -171,3 +171,29 @@ fn compare_refuses_layers_it_does_not_read_in_full() {
         assert!(std::panic::catch_unwind(|| layer::compare(a, b)).is_err());
     }
 }
+
+#[test]
+fn copy_from_slice_matches_core() {
+    for from in every(b"/_a", 8) {
+        let mut ours = vec![0; from.len()];
+        stubs::copy_from_slice(&mut ours, &from);
+        assert_eq!(ours, from);
+    }
+    for (to, from) in [(0, 1), (1, 0), (2, 3), (3, 2)] {
+        let copied = std::panic::catch_unwind(|| {
+            stubs::copy_from_slice(&mut vec![0u8; to], &vec![0; from]);
+        });
+        assert!(copied.is_err(), "{from} bytes into {to}");
+    }
+}
+
+#[test]
+fn as_two_bytes_matches_core() {
+    for bytes in every(b"/_a", 3) {
+        let text = std::str::from_utf8(&bytes).unwrap();
+        match std::panic::catch_unwind(|| stubs::as_two_bytes(text)) {
+            Ok(ours) => assert_eq!(ours, text.as_bytes()),
+            Err(_) => assert_ne!(text.len(), 2),
+        }
+    }
+}

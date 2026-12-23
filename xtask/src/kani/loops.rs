@@ -128,6 +128,7 @@ const LOOP_BOUNDS: &[Entry] = &[
         }]
     ),
     entry!("law7_witness::law7_every_", 8, &[]),
+    entry!("law7_witness::law7_unmet_", 8, &[]),
     entry!("law7_witness::law7_", 146, &[], NO_RULES),
     entry!("law3_path::law3_accepted_", 4, path_loops!(6, 4)),
     entry!("law3_path::law3_canonical_", 4, path_loops!(6, 4)),

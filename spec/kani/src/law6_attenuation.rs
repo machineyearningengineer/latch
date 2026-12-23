@@ -245,9 +245,11 @@ fn verifies(terms: &Terms) {
     };
     kani::cover!(true, "a chain that verifies");
     assert!(lease.expires_at_ms() <= terms.root_exp);
-    if let Some(root) = terms.root_budget {
-        assert!(lease.budget_micros().is_some_and(|b| b <= root));
-    }
+    assert!(
+        terms
+            .root_budget
+            .is_none_or(|root| lease.budget_micros().is_some_and(|b| b <= root))
+    );
     assert!(!terms.root_ro || lease.read_only_only());
     // Within the root's: `is_subset_of` said so.
     assert!(*lease.routes() == *ManuallyDrop::new((terms.scopes.child)()));

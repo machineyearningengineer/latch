@@ -15,7 +15,6 @@
 //! produce, and `law2_policy_decides_as_its_layer` carries them to a policy. The lease
 //! is the fixed root grant in `grant.rs`, under ideal signatures.
 
-use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::mem::ManuallyDrop;
 
@@ -27,7 +26,6 @@ use latch_kernel::{
 
 use crate::alloc::allocating;
 use crate::hop::{self, Hop, hop_proof};
-use crate::layer;
 use crate::sym;
 
 const LOW: u64 = 1;
@@ -46,41 +44,33 @@ fn decision(verdict: Verdict) -> Evaluation {
     }
 }
 
-/// Runs `$check` on a hop whose policy evaluates to `$verdict`: without a
-/// user's policy, and with one that is lower, higher or the same.
-/// Intersecting the two compares the user's layer with the policy's, once.
+/// Runs `$check` on a hop whose effective policy evaluates to `$verdict`:
+/// one policy alone, and one intersected with a user's.
 macro_rules! witness_proof {
-    ($($check:ident, $verdict:ident:
-        $alone:ident, $lower:ident, $higher:ident, $same:ident;)+) => {$(
+    ($($check:ident, $verdict:ident: $alone:ident, $obo:ident;)+) => {$(
         hop_proof! { fn $alone() {
             let evaluation = decision(Verdict::$verdict);
             hop::authorize(&policy(LOW), None, sym::tool_target(), evaluation, false, |hop| {
                 $check(hop, evaluation);
             });
         } }
-        witness_proof!(@obo $check, $verdict, $lower, LOW, HIGH, Greater);
-        witness_proof!(@obo $check, $verdict, $higher, HIGH, LOW, Less);
-        witness_proof!(@obo $check, $verdict, $same, LOW, LOW, Equal);
-    )+};
-    (@obo $check:ident, $verdict:ident, $name:ident, $policy:ident, $user:ident, $order:ident) => {
-        hop_proof! { fn $name() {
-            layer::always(Ordering::$order);
+        hop_proof! { fn $obo() {
             let evaluation = decision(Verdict::$verdict);
-            let (policy, user) = (policy($policy), policy($user));
+            let (policy, user) = (policy(LOW), policy(HIGH));
             hop::authorize(&policy, Some(&user), sym::http_target(), evaluation, false, |hop| {
                 $check(hop, evaluation);
             });
         } }
-    };
+    )+};
 }
 
 witness_proof! {
-    allow_yields_a_hop, Allow: law7_allow_yields_a_hop, law7_allow_yields_a_hop_obo_lower, law7_allow_yields_a_hop_obo_higher, law7_allow_yields_a_hop_obo_same;
-    gate_requires_approval, Gate: law7_gate_requires_approval, law7_gate_requires_approval_obo_lower, law7_gate_requires_approval_obo_higher, law7_gate_requires_approval_obo_same;
-    gate_refuses_wrong_approval, Gate: law7_gate_refuses_wrong_approval, law7_gate_refuses_wrong_approval_obo_lower, law7_gate_refuses_wrong_approval_obo_higher, law7_gate_refuses_wrong_approval_obo_same;
-    gate_takes_its_approval, Gate: law7_gate_takes_its_approval, law7_gate_takes_its_approval_obo_lower, law7_gate_takes_its_approval_obo_higher, law7_gate_takes_its_approval_obo_same;
-    deny_refuses, Deny: law7_deny_refuses, law7_deny_refuses_obo_lower, law7_deny_refuses_obo_higher, law7_deny_refuses_obo_same;
-    hide_refuses, Hide: law7_hide_refuses, law7_hide_refuses_obo_lower, law7_hide_refuses_obo_higher, law7_hide_refuses_obo_same;
+    allow_yields_a_hop, Allow: law7_allow_yields_a_hop, law7_allow_yields_a_hop_obo;
+    gate_requires_approval, Gate: law7_gate_requires_approval, law7_gate_requires_approval_obo;
+    gate_refuses_wrong_approval, Gate: law7_gate_refuses_wrong_approval, law7_gate_refuses_wrong_approval_obo;
+    gate_takes_its_approval, Gate: law7_gate_takes_its_approval, law7_gate_takes_its_approval_obo;
+    deny_refuses, Deny: law7_deny_refuses, law7_deny_refuses_obo;
+    hide_refuses, Hide: law7_hide_refuses, law7_hide_refuses_obo;
 }
 
 fn allow_yields_a_hop(hop: &Hop<'_>, _: Evaluation) {
@@ -206,29 +196,37 @@ fn verdict_of(matcher: RuleMatcher, target: &RequestTarget, needs: BTreeSet<Stri
 }
 
 macro_rules! every_verdict {
-    ($($name:ident: $target:ident, $matcher:expr;)+) => {$(
+    ($($met:ident, $unmet:ident: $target:ident, $matcher:expr;)+) => {$(
         allocating! {
             #[kani::unwind(5)]
-            fn $name() {
+            fn $met() {
                 let target = ManuallyDrop::new(sym::$target());
                 let verdict = verdict_of($matcher, &target, BTreeSet::new());
                 kani::cover!(verdict == Verdict::Allow, "Allow, empty context");
                 kani::cover!(verdict == Verdict::Gate, "Gate, empty context");
                 kani::cover!(verdict == Verdict::Deny, "Deny");
                 kani::cover!(verdict == Verdict::Hide, "Hide");
-                verdict_of($matcher, &target, sym::set(["x".to_owned()]));
+            }
+        }
+        allocating! {
+            #[kani::unwind(5)]
+            fn $unmet() {
+                let target = ManuallyDrop::new(sym::$target());
+                let verdict = verdict_of($matcher, &target, sym::set(["x".to_owned()]));
+                kani::cover!(verdict == Verdict::Deny, "Deny");
+                kani::cover!(verdict == Verdict::Hide, "Hide");
             }
         }
     )+};
 }
 
 every_verdict! {
-    law7_every_verdict_is_reached_http: http_target, RuleMatcher::Http {
+    law7_every_verdict_is_reached_http, law7_unmet_need_refuses_http: http_target, RuleMatcher::Http {
         route: RouteMatcher::Exact(sym::any_route()),
         methods: MethodMatcher::Any,
         path_prefix: sym::path(),
     };
-    law7_every_verdict_is_reached_tool: tool_target, RuleMatcher::McpTool {
+    law7_every_verdict_is_reached_tool, law7_unmet_need_refuses_tool: tool_target, RuleMatcher::McpTool {
         route: RouteMatcher::Exact(sym::any_route()),
         tool: ToolMatcher::Exact(sym::any_tool()),
         require_read_only: kani::any(),
