@@ -507,7 +507,8 @@ what they mean (Formal models).
   otherwise an agent at `strict` would be asked about for ever. The host
   captures afresh and uses the approval up when it returns that content
   (`read_approved` / `readApproved`). It may show something else than when
-  the person was asked.
+  the person was asked. While the gate is open, the host refuses the same
+  read without another question.
 - **What must be allowed.** The tab's top-level origin always. A snapshot
   may leave out a cross-site frame that is not allowed, and must say that it
   did. A screenshot needs every origin in it; a host that cannot tell which
@@ -580,21 +581,58 @@ approval client.
   still decides a `page` descriptor, never an `action`. It cannot see
   whether a handoff is unresolved, so it relies on the relay host to ask
   past expiry only then.
+- **An action covers the requests it causes.** Otherwise approving a click on
+  Submit would still leave the form's POST stopped as `unknown`. From an
+  action's dispatch until the agent's next action, for at most 10 seconds,
+  requests from the tab it acted on to that action's origin go through
+  without a question. A read or an `inspect` is not an action: it neither
+  opens nor ends this window. A redirect of a covered request belongs to that
+  request, even after the window; a redirect to another origin gets its own
+  decision, as does any other request to one. A worker the host cannot give a
+  tab is not covered. Losing the lease or the provider ends the window (C5).
 - **A gate cannot hold a request.** The browser gives an answer seconds, a
   person takes minutes. So the host fails a gated request at once and never
-  sends it later. Approving it helps the page's retry only where that leaves
-  a standing grant; for anything else, the person takes over.
+  sends it later. Approval helps the page's retry:
+  - Where the [Policy matrix](#policy-matrix) leaves a standing grant, a
+    retry passes on that.
+  - Any other approval covers one later request, not the failed request's
+    operation. It must match the lease, Identity, `op`, class, origin,
+    method and reported `url`. The approval is used up when that request is
+    let through, and is void once it expires or once another agent or a
+    person takes control.
+  - A human step is never approved for the agent. The person takes over and
+    does it, and has then driven last.
+- **An `allow` can be reused.** A page can make hundreds of requests a
+  second. Until a decision that allowed one expires, the host may let later
+  ones through on it if they match its lease, Identity, `op`, class, origin
+  and initiator. A revoke, or anyone else taking control, ends that at once. A person's
+  change that sends no revoke, such as removing a standing grant, reaches
+  these requests only when the decision expires, so the provider keeps that
+  time short. Its decision log shows the first request, not the reuses.
+- **One question at a time.** While a gate is open for an agent, Identity,
+  origin and class, the host refuses that agent's further page requests that
+  match all four and asks nothing, so a page that polls cannot flood the
+  inbox.
+- `page_outcome` / `pageOutcome` is the host's whole decision as one
+  function, and the `page-*` fixtures pin each rule.
 
 What this does not catch:
-- **WebSockets.** The host reports a page's WebSocket when it sees it, and
-  by then it may already be connected and have carried messages. The host
-  acts on the verdict as soon as it can, but a refusal cannot be promised,
-  and nothing may claim one.
+- **WebSockets.** The host refuses a WebSocket until its origin is allowed,
+  so a page's first attempt can fail while the host asks, and its retry
+  connects on that `allow`. This needs a browser that can block them before
+  they connect (`Network.emulateNetworkConditionsByRule`, an experimental CDP
+  call). It is tested for `ws` in headless Chromium on Linux, from pages,
+  frames, dedicated and shared workers. `wss`, service workers and macOS are
+  not tested, nor is whether a later refusal cuts an open socket. Where the
+  host cannot block one, it reports the WebSocket when it sees it, perhaps
+  already connected, and nothing may claim it was refused.
 - Once a person takes over, a request an agent planted earlier (a timer, a
   service worker, a script it ran) cannot be told apart from the person's own
   browsing, and goes through. A person who does not trust what the agent left
   should close the tab and open the site again; a service worker can outlast
   even that.
+- A request planted on a page earlier can use an action's window too. It only
+  reaches the site that action was allowed on.
 - Untouched does not mean uninfluenced: tabs on one origin share storage and
   service workers.
 
