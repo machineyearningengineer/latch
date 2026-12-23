@@ -520,15 +520,23 @@ impl StdioMcpPool {
             .retain(|(_, owner), _| *owner != Some(session));
     }
 
-    /// Lists all tools exposed by a `stdio` MCP server (follows `nextCursor` pagination).
+    /// Lists all tools exposed by a `stdio` MCP server (follows `nextCursor` pagination), by the
+    /// process of `session` if one is given.
     pub async fn list_tools(
         &self,
         route_key: &str,
+        session: Option<[u8; 16]>,
         cfg: &RouteConfig,
     ) -> Result<Vec<McpToolDef>, McpError> {
         let ring = self.ring_for(route_key).await;
         if cfg.is_keep_alive() {
-            let slot = self.slot_for(route_key, None, cfg).await;
+            let slot = self.slot_for(route_key, session, cfg).await;
+            // A session's process may be in a call that lasts minutes, as a wait for a person.
+            if session.is_some()
+                && let Some(listed) = slot.list_beside(cfg.silence()).await
+            {
+                return listed;
+            }
             let mut guard = slot.lock().await;
             for attempt in 0..2 {
                 let need_spawn = match guard.as_mut() {
