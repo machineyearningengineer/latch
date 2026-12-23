@@ -1,4 +1,5 @@
-//! A verified root lease for the harnesses that need one.
+//! A verified root lease for the harnesses that need one, and law 6's stub
+//! for `RouteScope::is_subset_of`.
 
 use std::collections::BTreeSet;
 
@@ -34,4 +35,23 @@ pub fn verified() -> VerifiedLease {
     LeaseChain::from_root(root)
         .verify(&pk([7; 32]), &holder_pk, 1_000, |_, _| false)
         .unwrap()
+}
+
+/// What [`within`] answers.
+static mut WITHIN: bool = true;
+
+/// Sets what [`within`] answers from now on.
+pub fn answer_within(answer: bool) {
+    // SAFETY: Kani harnesses are single-threaded.
+    unsafe { WITHIN = answer }
+}
+
+/// `RouteScope::is_subset_of` with a chosen answer, asked only whether a
+/// caveat's scope that names routes is within a root's that grants all.
+#[allow(dead_code)] // Reached only through `#[kani::stub]`.
+pub fn within(child: &RouteScope, parent: &RouteScope) -> bool {
+    assert!(matches!(child, RouteScope::Only(_)), "the caveat's scope");
+    assert!(matches!(parent, RouteScope::All), "the root's scope");
+    // SAFETY: Kani harnesses are single-threaded.
+    unsafe { WITHIN }
 }

@@ -248,7 +248,8 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
         }
         ["--harness", name] => {
             check_version(root)?;
-            if !law_harnesses(root)?.iter().any(|h| h == name) {
+            // Listing compiles every harness, so only for one not known here.
+            if !REQUIRED.contains(name) && !law_harnesses(root)?.iter().any(|h| h == name) {
                 return Err(format!("`{name}` is not a harness in {HARNESS_CRATE}"));
             }
             prove(root, &[name])

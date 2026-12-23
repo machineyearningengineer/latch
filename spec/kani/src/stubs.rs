@@ -43,6 +43,27 @@ where
     false
 }
 
+/// `<[T]>::copy_from_slice`, one value at a time. CBMC forgets which bytes are
+/// constants when `memcpy` moves more than one.
+pub fn copy_from_slice<T: Copy>(to: &mut [T], from: &[T]) {
+    assert!(to.len() == from.len(), "copy_from_slice: different lengths");
+    let mut i = 0;
+    while i < from.len() {
+        to[i] = from[i];
+        i += 1;
+    }
+}
+
+/// `str::as_bytes` for a string of two bytes, which it asserts. CBMC does not
+/// see the length of a string that a `BTreeSet` holds.
+pub fn as_two_bytes(s: &str) -> &[u8] {
+    // `str::len` calls `as_bytes`.
+    let bytes = std::ptr::from_ref(s) as *const [u8];
+    assert!(bytes.len() == 2, "stubbed as_bytes: not two bytes");
+    // SAFETY: `s` has two bytes.
+    unsafe { std::slice::from_raw_parts(bytes.cast(), 2) }
+}
+
 /// `String::push` for a string that has room for an ASCII `c`. Both
 /// conditions are asserted, so a proof fails if the code under proof ever
 /// pushes past its reserved capacity or pushes a non-ASCII character. With no

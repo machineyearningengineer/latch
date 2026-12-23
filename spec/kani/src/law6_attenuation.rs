@@ -15,7 +15,7 @@
 //! 2. `law6_widening_refused_*`: a caveat that widens is refused, whatever
 //!    `is_subset_of` answers and whenever it answers no;
 //! 3. `law6_attenuates_as_written_*`: any other caveat gives exactly the
-//!    chain written out field by field ([`Terms::chain`]), with the two
+//!    chain written out field by field ([`Terms::written`]), with the two
 //!    signatures the signer made;
 //! 4. `law6_verifies_*`, `law6_stripped_*`, `law6_tampered_*` and
 //!    `law6_revoked_*`: what that chain does;
@@ -48,7 +48,7 @@ use latch_kernel::{
 };
 
 use crate::alloc::allocating;
-use crate::grant::pk;
+use crate::grant::{self, pk};
 use crate::ideal::{ideal_crypto, key};
 use crate::sym::{letter, text};
 
@@ -66,17 +66,14 @@ struct Scopes {
     child: fn() -> RouteScope,
 }
 
-/// What the stubbed `is_subset_of` answers.
-static mut WITHIN: bool = true;
-
-/// `RouteScope::is_subset_of` with a chosen answer, asked only whether
-/// [`ALL_TO_NONE`]'s caveat is within its root.
-#[allow(dead_code)] // Reached only through `#[kani::stub]`.
-fn within(child: &RouteScope, parent: &RouteScope) -> bool {
-    assert!(matches!(child, RouteScope::Only(_)), "the caveat's scope");
-    assert!(matches!(parent, RouteScope::All), "the root's scope");
-    // SAFETY: Kani harnesses are single-threaded.
-    unsafe { WITHIN }
+/// The chain of `root` and `caveat`. The `Vec` holds the caller's `caveat`
+/// itself: CBMC sees which fields of a local are constants, but not of a heap
+/// copy. Neither may be dropped, and no harness here frees or grows it.
+fn chain_of(root: RootGrant, caveat: &mut ManuallyDrop<CaveatBlock>) -> ManuallyDrop<LeaseChain> {
+    // SAFETY: one valid value at that address. The stubbed allocator frees
+    // nothing, and the chain is not dropped.
+    let caveats = unsafe { Vec::from_raw_parts(std::ptr::from_mut(&mut **caveat), 1, 1) };
+    ManuallyDrop::new(LeaseChain { root, caveats })
 }
 
 /// What a root grant and a caveat on it say, apart from the fixed fields.
@@ -184,16 +181,14 @@ impl Terms {
         }
     }
 
-    /// The chain these terms give, written out, with the signatures that
-    /// `attenuate` made. Harness 2 proves `attenuate` returns this chain.
-    fn chain(&self) -> ManuallyDrop<LeaseChain> {
+    /// The two blocks of the chain these terms give, written out, with the
+    /// signatures that `attenuate` made. `law6_attenuates_as_written_*`
+    /// proves `attenuate` returns this chain.
+    fn written(&self) -> (RootGrant, ManuallyDrop<CaveatBlock>) {
         kani::assume(!self.widens_beyond_routes());
         let (root, outcome) = self.attenuate();
         let caveat = signature(&outcome);
-        ManuallyDrop::new(LeaseChain {
-            root: self.root(root),
-            caveats: vec![self.caveat(caveat)],
-        })
+        (self.root(root), ManuallyDrop::new(self.caveat(caveat)))
     }
 }
 
@@ -216,8 +211,7 @@ fn verify(chain: &LeaseChain, presenter: PublicKeyBytes) -> Result<(), LeaseErro
 fn widening_refused(terms: &Terms) {
     let beyond = terms.widens_beyond_routes();
     let narrows: bool = kani::any();
-    // SAFETY: Kani harnesses are single-threaded.
-    unsafe { WITHIN = narrows };
+    grant::answer_within(narrows);
     kani::assume(beyond || !narrows);
     kani::cover!(beyond && narrows, "widening beyond routes alone");
     let (_, outcome) = terms.attenuate();
@@ -238,7 +232,8 @@ fn attenuates_as_written(terms: &Terms) {
 }
 
 fn verifies(terms: &Terms) {
-    let chain = terms.chain();
+    let (root, mut caveat) = terms.written();
+    let chain = chain_of(root, &mut caveat);
     let lease = ManuallyDrop::new(chain.verify(&pk(ISSUER), &pk(CHILD), 1_000, |_, _| false));
     let Ok(lease) = &*lease else {
         panic!("a narrowed chain verifies");
@@ -254,23 +249,28 @@ fn verifies(terms: &Terms) {
 }
 
 fn stripped_refused(terms: &Terms) {
-    let mut chain = terms.chain();
-    chain.caveats = Vec::new();
+    let (root, _) = terms.written();
+    let chain = ManuallyDrop::new(LeaseChain {
+        root,
+        caveats: Vec::new(),
+    });
     kani::cover!(true, "a stripped chain");
     assert!(verify(&chain, pk(CHILD)) == Err(LeaseError::PresenterMismatch));
 }
 
 fn tampered_refused(terms: &Terms) {
-    let mut chain = terms.chain();
+    let (root, mut caveat) = terms.written();
     let tampered = SignatureBytes(kani::any());
-    kani::assume(tampered != chain.caveats[0].signature);
-    chain.caveats[0].signature = tampered;
+    kani::assume(tampered != caveat.signature);
+    caveat.signature = tampered;
+    let chain = chain_of(root, &mut caveat);
     kani::cover!(true, "a tampered signature");
     assert!(verify(&chain, pk(CHILD)) == Err(LeaseError::InvalidSignature));
 }
 
 fn revoked_refused(terms: &Terms) {
-    let chain = terms.chain();
+    let (root, mut caveat) = terms.written();
+    let chain = chain_of(root, &mut caveat);
     kani::cover!(true, "a chain to revoke");
     let refused =
         ManuallyDrop::new(chain.verify(&pk(ISSUER), &pk(CHILD), 1_000, |root, _| root == ROOT_ID));
@@ -381,62 +381,118 @@ subset_proof! {
     }
 }
 
-/// A chain's wire bytes written out from the codec's format, `len` so far.
-struct Wire {
-    bytes: [u8; 400],
-    len: usize,
+/// A budget that is there or not, and its wire bytes: a tag, then the micros.
+trait AnyBudget {
+    type Wire;
+    fn any() -> (Option<u64>, Self::Wire);
 }
 
-impl Wire {
-    fn put<const N: usize>(&mut self, bytes: [u8; N]) {
-        self.bytes[self.len..self.len + N].copy_from_slice(&bytes);
-        self.len += N;
-    }
+struct NoBudget;
+struct Budget;
 
-    fn budget(&mut self, budget: Option<u64>) {
-        match budget {
-            None => self.put([0]),
-            Some(micros) => {
-                self.put([1]);
-                self.put(micros.to_le_bytes());
-            }
-        }
-    }
-
-    /// The tag; for named routes, how many, then each one's length and name.
-    fn scope(&mut self, scope: Shape) {
-        match scope {
-            Shape::All => self.put([0]),
-            Shape::NoRoute => self.put([1, 0, 0]),
-            Shape::Route(name) => self.put([1, 1, 0, 2, 0, name[0], name[1]]),
-        }
+impl AnyBudget for NoBudget {
+    type Wire = [u8; 1];
+    fn any() -> (Option<u64>, Self::Wire) {
+        (None, [0])
     }
 }
 
-/// What a route scope holds, for writing it out.
-#[derive(Clone, Copy)]
-enum Shape {
-    All,
-    NoRoute,
-    Route([u8; 2]),
-}
-
-fn scope(shape: Shape) -> RouteScope {
-    match shape {
-        Shape::All => RouteScope::All,
-        Shape::NoRoute => RouteScope::Only(BTreeSet::new()),
-        Shape::Route(name) => only([name]),
+impl AnyBudget for Budget {
+    type Wire = [u8; 9];
+    fn any() -> (Option<u64>, Self::Wire) {
+        let micros: u64 = kani::any();
+        let [a, b, c, d, e, f, g, h] = micros.to_le_bytes();
+        (Some(micros), [1, a, b, c, d, e, f, g, h])
     }
 }
 
-/// Any chain of one caveat with these scopes and budgets present, and its
-/// wire bytes.
-fn any_chain(
-    root_scope: Shape,
-    child_scope: Shape,
-    root_budget: bool,
-    child_budget: bool,
-) -> (ManuallyDrop<LeaseChain>, Wire) {
+/// A route scope and its wire bytes: a tag; for named routes, how many, then
+/// each one's length and name.
+trait AnyScope {
+    type Wire;
+    fn any() -> (RouteScope, Self::Wire);
+}
+
+struct All;
+struct NoRoute;
+struct OneRoute;
+
+impl AnyScope for All {
+    type Wire = [u8; 1];
+    fn any() -> (RouteScope, Self::Wire) {
+        (RouteScope::All, [0])
+    }
+}
+
+impl AnyScope for NoRoute {
+    type Wire = [u8; 3];
+    fn any() -> (RouteScope, Self::Wire) {
+        (RouteScope::Only(BTreeSet::new()), [1, 0, 0])
+    }
+}
+
+impl AnyScope for OneRoute {
+    type Wire = [u8; 7];
+    fn any() -> (RouteScope, Self::Wire) {
+        let name = a();
+        (only([name]), [1, 1, 0, 2, 0, name[0], name[1]])
+    }
+}
+
+/// A chain's wire bytes, laid out from the codec's format. Every field is
+/// bytes, so there is no padding. A struct, not one buffer, so that CBMC
+/// still sees the constant ones as constants.
+#[repr(C)]
+struct Wire<RootBudget, RootScope, Budget, Scope> {
+    magic: [u8; 4],
+    root_alg: u8,
+    root_lease_id: [u8; 16],
+    root_jti: [u8; 16],
+    issuer: [u8; 32],
+    holder: [u8; 32],
+    root_expiry: [u8; 8],
+    root_budget: RootBudget,
+    root_scope: RootScope,
+    root_read_only: u8,
+    needs: [u8; 2],
+    root_signature: [u8; 64],
+    caveats: u8,
+    alg: u8,
+    parent_jti: [u8; 16],
+    jti: [u8; 16],
+    next_holder: [u8; 32],
+    expiry: [u8; 8],
+    budget: Budget,
+    scope: Scope,
+    read_only: u8,
+    extra_needs: [u8; 2],
+    signature: [u8; 64],
+}
+
+impl<B, R, C, S> Wire<B, R, C, S> {
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: every field is one or more bytes, all initialised.
+        unsafe { std::slice::from_raw_parts(std::ptr::from_ref(self).cast(), size_of::<Self>()) }
+    }
+}
+
+type ChainWire<RB, RS, CB, CS> = Wire<
+    <RB as AnyBudget>::Wire,
+    <RS as AnyScope>::Wire,
+    <CB as AnyBudget>::Wire,
+    <CS as AnyScope>::Wire,
+>;
+
+/// Any chain of one caveat with these budgets and scopes, and its wire bytes.
+fn any_chain<RB: AnyBudget, RS: AnyScope, CB: AnyBudget, CS: AnyScope>() -> (
+    RootGrant,
+    ManuallyDrop<CaveatBlock>,
+    ChainWire<RB, RS, CB, CS>,
+) {
+    let (root_budget, root_budget_wire) = RB::any();
+    let (root_scope, root_scope_wire) = RS::any();
+    let (budget, budget_wire) = CB::any();
+    let (scope, scope_wire) = CS::any();
     let root = RootGrant {
         alg_id: kani::any(),
         root_lease_id: LeaseId(kani::any()),
@@ -444,8 +500,8 @@ fn any_chain(
         issuer_pk: PublicKeyBytes(kani::any()),
         holder_pk: PublicKeyBytes(kani::any()),
         expires_at_ms: kani::any(),
-        budget_micros: budget(root_budget),
-        routes: scope(root_scope),
+        budget_micros: root_budget,
+        routes: root_scope,
         read_only_only: kani::any(),
         needs: BTreeSet::new(),
         signature: SignatureBytes(kani::any()),
@@ -456,88 +512,89 @@ fn any_chain(
         jti: LeaseId(kani::any()),
         next_holder_pk: PublicKeyBytes(kani::any()),
         expires_at_ms: kani::any(),
-        budget_micros: budget(child_budget),
-        routes: scope(child_scope),
+        budget_micros: budget,
+        routes: scope,
         read_only_only: kani::any(),
         extra_needs: BTreeSet::new(),
         signature: SignatureBytes(kani::any()),
     };
-
-    let mut wire = Wire {
-        bytes: [0; 400],
-        len: 0,
+    let wire = Wire {
+        magic: *b"LCH1",
+        root_alg: root.alg_id,
+        root_lease_id: root.root_lease_id.0,
+        root_jti: root.jti.0,
+        issuer: root.issuer_pk.0,
+        holder: root.holder_pk.0,
+        root_expiry: root.expires_at_ms.to_le_bytes(),
+        root_budget: root_budget_wire,
+        root_scope: root_scope_wire,
+        root_read_only: u8::from(root.read_only_only),
+        needs: [0, 0],
+        root_signature: root.signature.0,
+        caveats: 1,
+        alg: caveat.alg_id,
+        parent_jti: caveat.parent_jti.0,
+        jti: caveat.jti.0,
+        next_holder: caveat.next_holder_pk.0,
+        expiry: caveat.expires_at_ms.to_le_bytes(),
+        budget: budget_wire,
+        scope: scope_wire,
+        read_only: u8::from(caveat.read_only_only),
+        extra_needs: [0, 0],
+        signature: caveat.signature.0,
     };
-    wire.put(*b"LCH1");
-    wire.put([root.alg_id]);
-    wire.put(root.root_lease_id.0);
-    wire.put(root.jti.0);
-    wire.put(root.issuer_pk.0);
-    wire.put(root.holder_pk.0);
-    wire.put(root.expires_at_ms.to_le_bytes());
-    wire.budget(root.budget_micros);
-    wire.scope(root_scope);
-    wire.put([u8::from(root.read_only_only)]);
-    wire.put([0, 0]);
-    wire.put(root.signature.0);
-    wire.put([1]);
-    wire.put([caveat.alg_id]);
-    wire.put(caveat.parent_jti.0);
-    wire.put(caveat.jti.0);
-    wire.put(caveat.next_holder_pk.0);
-    wire.put(caveat.expires_at_ms.to_le_bytes());
-    wire.budget(caveat.budget_micros);
-    wire.scope(child_scope);
-    wire.put([u8::from(caveat.read_only_only)]);
-    wire.put([0, 0]);
-    wire.put(caveat.signature.0);
-    let chain = ManuallyDrop::new(LeaseChain {
-        root,
-        caveats: vec![caveat],
-    });
-    (chain, wire)
+    (root, ManuallyDrop::new(caveat), wire)
 }
 
-fn encodes_as_written(chain: &LeaseChain, wire: &Wire) {
+fn encodes_as_written(chain: &LeaseChain, wire: &[u8]) {
     let encoded = ManuallyDrop::new(encode_lease_chain(chain));
-    assert!(encoded.as_slice() == &wire.bytes[..wire.len]);
+    assert!(encoded.as_slice() == wire);
 }
 
-fn written_decodes(chain: &LeaseChain, wire: &Wire) {
-    let decoded = ManuallyDrop::new(decode_lease_chain(&wire.bytes[..wire.len]));
-    assert!(matches!(&*decoded, Ok(decoded) if *decoded == *chain));
+fn written_decodes(chain: &LeaseChain, wire: &[u8]) {
+    let decoded = ManuallyDrop::new(decode_lease_chain(wire));
+    let Ok(decoded) = &*decoded else {
+        panic!("the written bytes decode");
+    };
+    assert!(decoded.root == chain.root);
+    assert!(decoded.caveats.len() == 1);
+    assert!(decoded.caveats[0] == chain.caveats[0]);
 }
 
 macro_rules! codec_proof {
-    ($($name:ident: $check:ident($root:expr, $child:expr, $root_budget:literal, $child_budget:literal);)+) => {$(
+    ($($name:ident: $(#[$stub:meta])? $check:ident($rb:ty, $rs:ty, $cb:ty, $cs:ty);)+) => {$(
         allocating! {
+            $(#[$stub])?
             #[kani::unwind(5)]
+            #[kani::stub(<[u8]>::copy_from_slice, crate::stubs::copy_from_slice)]
             #[kani::stub(core::slice::memchr::memchr, crate::stubs::memchr)]
             #[kani::stub(
                 <&str as core::str::pattern::Pattern>::is_contained_in,
                 crate::stubs::str_contains
             )]
             fn $name() {
-                let (chain, wire) = any_chain($root, $child, $root_budget, $child_budget);
-                $check(&chain, &wire);
+                let (root, mut caveat, wire) = any_chain::<$rb, $rs, $cb, $cs>();
+                let chain = chain_of(root, &mut caveat);
+                $check(&chain, wire.bytes());
                 kani::cover!(true, "a chain is checked");
             }
         }
     )+};
 }
 
+// The root's budget and scope, then the caveat's.
 codec_proof! {
-    law6_encodes_as_written_0_0: encodes_as_written(Shape::All, Shape::NoRoute, false, false);
-    law6_encodes_as_written_0_1: encodes_as_written(Shape::NoRoute, Shape::All, false, true);
-    law6_encodes_as_written_1_0: encodes_as_written(Shape::All, Shape::NoRoute, true, false);
-    law6_encodes_as_written_1_1: encodes_as_written(Shape::NoRoute, Shape::All, true, true);
+    law6_encodes_as_written_0_0: encodes_as_written(NoBudget, All, NoBudget, NoRoute);
+    law6_encodes_as_written_0_1: encodes_as_written(NoBudget, NoRoute, Budget, All);
+    law6_encodes_as_written_1_0: encodes_as_written(Budget, All, NoBudget, NoRoute);
+    law6_encodes_as_written_1_1: encodes_as_written(Budget, NoRoute, Budget, All);
     law6_encodes_as_written_a_route:
-        encodes_as_written(Shape::Route(a()), Shape::Route(a()), true, true);
-    law6_written_decodes_0_0: written_decodes(Shape::All, Shape::NoRoute, false, false);
-    law6_written_decodes_0_1: written_decodes(Shape::NoRoute, Shape::All, false, true);
-    law6_written_decodes_1_0: written_decodes(Shape::All, Shape::NoRoute, true, false);
-    law6_written_decodes_1_1: written_decodes(Shape::NoRoute, Shape::All, true, true);
-    law6_written_decodes_a_route:
-        written_decodes(Shape::Route(a()), Shape::Route(a()), true, true);
+        #[kani::stub(<str>::as_bytes, crate::stubs::as_two_bytes)] encodes_as_written(Budget, OneRoute, Budget, OneRoute);
+    law6_written_decodes_0_0: written_decodes(NoBudget, All, NoBudget, NoRoute);
+    law6_written_decodes_0_1: written_decodes(NoBudget, NoRoute, Budget, All);
+    law6_written_decodes_1_0: written_decodes(Budget, All, NoBudget, NoRoute);
+    law6_written_decodes_1_1: written_decodes(Budget, NoRoute, Budget, All);
+    law6_written_decodes_a_route: written_decodes(Budget, OneRoute, Budget, OneRoute);
 }
 
 /// For the harnesses that replace `is_subset_of`.
@@ -556,7 +613,7 @@ macro_rules! terms {
         ideal_crypto! {
             #[kani::unwind(4)]
             #[kani::stub(std::string::String::push_str, crate::stubs::push_str)]
-            #[kani::stub(latch_kernel::RouteScope::is_subset_of, within)]
+            #[kani::stub(latch_kernel::RouteScope::is_subset_of, crate::grant::within)]
             fn $name() {
                 $check(&Terms::any(ALL_TO_NONE, $root, $child));
             }

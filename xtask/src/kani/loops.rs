@@ -101,6 +101,9 @@ const NO_RULES: &[&str] = &[
     "std::string::String",
 ];
 
+/// What a lease that names no route and has no need has none of.
+const NO_NAMES: &[&str] = &["latch_kernel::RouteKey", "std::string::String"];
+
 /// The first entry that matches a harness applies.
 const LOOP_BOUNDS: &[Entry] = &[
     entry!("law1_intersection::law1_union_", 8, &[], NO_RULES),
@@ -111,8 +114,18 @@ const LOOP_BOUNDS: &[Entry] = &[
     entry!("law2_fail_closed::law2_missing_", 8, &[]),
     entry!("law2_fail_closed::law2_hop_", 146, &[], NO_RULES),
     entry!("law6_attenuation::law6_subset_", 8, &[]),
-    entry!("law6_attenuation::law6_encodes_", 360, &[]),
-    entry!("law6_attenuation::law6_written_", 66, &[]),
+    entry!("law6_attenuation::law6_encodes_as_written_a_", 370, &[]),
+    entry!("law6_attenuation::law6_encodes_", 370, &[], NO_NAMES),
+    entry!(
+        "law6_attenuation::law6_written_",
+        66,
+        // The longest field is a signature.
+        &[LoopBound {
+            function: "core::slice::<impl [u8]>::copy_from_slice",
+            number: 0,
+            bound: 65,
+        }]
+    ),
     entry!("law7_witness::law7_every_", 8, &[]),
     entry!("law7_witness::law7_witness_", 146, &[], NO_RULES),
     entry!("law7_witness::law7_broken_", 146, &[], NO_RULES),
