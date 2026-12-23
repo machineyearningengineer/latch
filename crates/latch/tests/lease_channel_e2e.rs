@@ -41,7 +41,7 @@ fn the_adapter_hears_latch_on_fd_3(daemon: bool) {
         (&browser[1], &browser[2]),
         (&json!("--lease-fd"), &json!("3"))
     );
-    let refused = json!({"type": "refused", "request_id": "a", "reason": "unavailable"});
+    let refused = json!({"type": "refused", "request_id": "a", "reason": "not_granted"});
     assert_eq!(browser[3], refused, "daemon={daemon}: {browser}");
     assert_eq!(browser[7], false, "named in the environment: {browser}");
     assert_eq!(heard("other"), json!(["closed", false]), "daemon={daemon}");

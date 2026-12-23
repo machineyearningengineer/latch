@@ -87,7 +87,11 @@ fn a_person_grants_and_revokes_an_agents_browsers() {
         parent_expires_at_ms: grant.expires_at_ms,
         revoked_at_ms: None,
     };
-    assert!(store.issue_browser_lease(&lease).unwrap());
+    assert!(
+        store
+            .issue_browser_lease(&lease, lease.issued_at_ms)
+            .unwrap()
+    );
     let said = home.ok(&["browser", "revoke", "agent", "claude-code"]);
     assert!(said.contains("2 live grants and leases"), "{said}");
     let cut = store.browser_lease("lease-1").unwrap().unwrap();

@@ -6,10 +6,10 @@
 //! whatever is asked here is asked by that session. No other child is given it: every
 //! descriptor latch opens closes on exec, this one included until it is mapped to fd 3.
 //!
-//! latch reads and negotiates each request and answers `unavailable`: it holds no provider key
-//! and no browser grants yet. Lane D1 issues leases from here.
+//! latch reads and negotiates each request here; [`LeaseIssuer`] decides it.
 
 use std::os::fd::OwnedFd;
+use std::sync::Arc;
 
 use command_fds::{CommandFdExt as _, FdMapping};
 use serde::Deserialize;
@@ -18,15 +18,23 @@ use tokio::io::{AsyncWriteExt as _, BufReader};
 use tokio::net::UnixStream;
 
 use super::io::{Line, read_line};
+use crate::custody::oauth::now_unix_ms;
 use crate::pipe::mcp::McpError;
 use crate::pipe::mcp::session::valid_agent;
+use crate::provider::leases::{LeaseIssuer, Wanted};
 
 const LEASE_FD: i32 = 3;
 const GENERATION: &str = "seam/v1";
 const CAPABILITY: &str = "seam.lease";
 
+/// What latch speaks here, in its order.
+const CAPABILITIES: [&str; 2] = ["seam.core", CAPABILITY];
+
 /// Longest request line, without its newline (SEAM, Wire).
 const MAX_LINE: usize = 1024 * 1024;
+
+/// Who asks on a channel: the agent session its process serves, or no session.
+pub(super) struct Asker(pub(super) Arc<LeaseIssuer>, pub(super) Option<[u8; 16]>);
 
 /// latch's end of the channel, answered until this is dropped.
 pub(super) struct LeaseChannel(tokio::task::JoinHandle<()>);
@@ -39,7 +47,7 @@ impl Drop for LeaseChannel {
 
 impl LeaseChannel {
     /// Gives `cmd` the adapter's end as fd 3, says so in its arguments, and answers the other.
-    pub(super) fn give(cmd: &mut std::process::Command) -> Result<Self, McpError> {
+    pub(super) fn give(cmd: &mut std::process::Command, asker: Asker) -> Result<Self, McpError> {
         let failed = |e: String| McpError::Process(format!("lease channel: {e}"));
         let (ours, theirs) =
             std::os::unix::net::UnixStream::pair().map_err(|e| failed(e.to_string()))?;
@@ -52,12 +60,12 @@ impl LeaseChannel {
             child_fd: LEASE_FD,
         }])
         .map_err(|e| failed(e.to_string()))?;
-        Ok(Self(tokio::spawn(answer(ours))))
+        Ok(Self(tokio::spawn(answer(ours, Arc::new(asker)))))
     }
 }
 
 /// Answers requests in turn. The first that cannot be read or negotiated closes the channel.
-async fn answer(channel: UnixStream) {
+async fn answer(channel: UnixStream, asker: Arc<Asker>) {
     let (read, mut write) = channel.into_split();
     let (mut read, mut partial) = (BufReader::new(read), Vec::new());
     loop {
@@ -66,7 +74,12 @@ async fn answer(channel: UnixStream) {
             Ok(Line::TooLong) => Err("parse.too_large"),
             Ok(Line::Closed) | Err(_) => return,
         };
-        let (reply, open) = reply(request);
+        // The store is on disk.
+        let asker = Arc::clone(&asker);
+        let answered = tokio::task::spawn_blocking(move || reply(request, &asker, now_unix_ms()));
+        let Ok((reply, open)) = answered.await else {
+            return;
+        };
         let mut line = reply.to_string();
         line.push('\n');
         if write.write_all(line.as_bytes()).await.is_err() || !open {
@@ -76,7 +89,11 @@ async fn answer(channel: UnixStream) {
 }
 
 /// The reply, and whether the channel stays open for another request.
-fn reply(request: Result<LeaseRequest, &'static str>) -> (Value, bool) {
+fn reply(
+    request: Result<LeaseRequest, &'static str>,
+    Asker(issuer, session): &Asker,
+    now_ms: i64,
+) -> (Value, bool) {
     let negotiated = request.and_then(|request| {
         if request.generation != GENERATION {
             return Err("meaning.version_mismatch");
@@ -87,11 +104,32 @@ fn reply(request: Result<LeaseRequest, &'static str>) -> (Value, bool) {
         Ok(request)
     });
     match negotiated {
-        // The first refusal of all, before any about who asks (`LeaseRefusal`).
-        Ok(LeaseRequest { request_id, .. }) => (
-            json!({"type": "refused", "request_id": request_id, "reason": "unavailable"}),
-            true,
-        ),
+        Ok(request) => {
+            let id = request.request_id;
+            let wanted = Wanted {
+                session_key: request.session_key,
+                agent: request.agent,
+                identities: request.identities,
+                scopes: request.scopes,
+            };
+            let reply = match issuer.issue_fronted(*session, &wanted, now_ms) {
+                Ok(issued) => json!({
+                    "type": "lease",
+                    "request_id": id,
+                    "capabilities": CAPABILITIES
+                        .iter()
+                        .filter(|c| request.capabilities.iter().any(|asked| asked == *c))
+                        .collect::<Vec<_>>(),
+                    "lease_id": issued.lease_id,
+                    "expires_at_ms": issued.expires_at_ms,
+                    "lease": issued.envelope,
+                }),
+                Err(refused) => {
+                    json!({"type": "refused", "request_id": id, "reason": refused.as_str()})
+                }
+            };
+            (reply, true)
+        }
         Err(tag) => (
             json!({"type": "error", "tag": tag, "supported": [GENERATION]}),
             false,

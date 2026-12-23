@@ -213,8 +213,13 @@ impl Store {
     }
 
     /// Records a lease before it is signed. Returns false, recording nothing, unless its grant
-    /// is live and at least as wide and as long, and the agent session it is for is unrevoked.
-    pub fn issue_browser_lease(&self, lease: &BrowserLease) -> Result<bool, StoreError> {
+    /// is live and at least as wide, as long and as old, and the agent session it is for is
+    /// unrevoked.
+    pub fn issue_browser_lease(
+        &self,
+        lease: &BrowserLease,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
         let tx = self.browser_write()?;
         let grant = tx
             .query_row(
@@ -224,7 +229,8 @@ impl Store {
             )
             .optional()?;
         let within = grant.is_some_and(|g| {
-            g.live(lease.issued_at_ms)
+            g.live(now_ms)
+                && g.created_at_ms <= lease.issued_at_ms
                 && g.agent == lease.agent
                 && covers(&g.identities, &lease.identities)
                 && covers(&g.scopes, &lease.scopes)
@@ -344,7 +350,7 @@ impl Store {
 
     /// Whether both of a session's stored links are there and unrevoked. An expired one still
     /// counts: it is renewed only when the session uses it.
-    fn session_live(&self, session: Option<SessionLinks>) -> Result<bool, StoreError> {
+    pub(crate) fn session_live(&self, session: Option<SessionLinks>) -> Result<bool, StoreError> {
         let Some(SessionLinks { root, link }) = session else {
             return Ok(true);
         };

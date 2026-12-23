@@ -85,8 +85,11 @@ browser, which reaches the many sites that have no API.
   also lists the route's tools and events from its own adapter, and the route
   must be `keep-alive`. A caller outside a session (`latch mcp list`, `latch
   mcp call`, a gated task resumed after the daemon restarted) has no agent to
-  be granted a browser, so it gets none. latch reads and negotiates requests and refuses each as `unavailable`
-  until lane D1 can sign leases.
+  be granted a browser, so it gets none. A request gets a
+  signed lease of up to an hour if a person granted the session's agent a
+  browser (`latch browser grant`). The signing key comes from the master key.
+  Revoking the session, or the grant, cuts the leases already issued. Relay
+  cannot use one until it is paired with latch.
 - The README comparison with Cloudflare `federated_credentials` is in #36.
 - Each agent session has its own upstream connections: a keep-alive stdio
   process of its own, and an HTTP `Mcp-Session-Id` pinned under its lease,

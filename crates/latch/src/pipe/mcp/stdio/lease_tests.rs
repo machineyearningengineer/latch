@@ -7,6 +7,16 @@ use latch_seam::validate::Target;
 
 use super::super::*;
 use super::*;
+use crate::custody::crypto::MasterKey;
+use crate::provider::ProviderKey;
+
+impl Asker {
+    /// A caller outside any agent session, which is refused before the store is read.
+    pub(in crate::pipe::mcp::stdio) fn nobody() -> Self {
+        let key = ProviderKey::from_master(&MasterKey::generate().unwrap());
+        Self(Arc::new(LeaseIssuer::new("/dev/null".into(), key)), None)
+    }
+}
 
 fn contract(line: &[u8]) -> Result<Value, String> {
     latch_seam::decode::decode_value(Target::LeaseRequest, line).map_err(|tag| tag.to_string())
@@ -16,6 +26,7 @@ fn contract(line: &[u8]) -> Result<Value, String> {
 #[test]
 fn every_lease_request_fixture_gets_its_reply() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../seam/v1/fixtures");
+    let nobody = Asker::nobody();
     let mut seen = (0, 0);
     for entry in ["accept", "reject"]
         .iter()
@@ -29,12 +40,12 @@ fn every_lease_request_fixture_gets_its_reply() {
         let Some(input) = case["input"].as_str() else {
             panic!("{}: no input", path.display());
         };
-        let (reply, open) = reply(decode(input.as_bytes()));
+        let (reply, open) = reply(decode(input.as_bytes()), &nobody, 0);
         let text = reply.to_string();
         let checked = latch_seam::decode::decode_value(Target::LeaseReply, text.as_bytes());
         assert!(checked.is_ok(), "{}: {text}", path.display());
         if case["expect"]["accept"] == true {
-            assert_eq!(reply["reason"], "unavailable", "{}", path.display());
+            assert_eq!(reply["reason"], "not_granted", "{}", path.display());
             assert!(open);
             seen.0 += 1;
         } else {
@@ -138,7 +149,7 @@ const ADAPTER: &str = include_str!("../../../../tests/fixtures/lease_adapter.py"
 
 async fn heard(cfg: &RouteConfig) -> (StdioProcess, Value) {
     let ring = Arc::new(Mutex::new(VecDeque::new()));
-    let start = StdioProcess::spawn_and_init("adapter", cfg, ring);
+    let start = StdioProcess::spawn_and_init("adapter", cfg, Asker::nobody(), ring);
     let mut proc = tokio::time::timeout(Duration::from_secs(15), start)
         .await
         .unwrap()
@@ -164,7 +175,7 @@ async fn only_the_adapter_is_given_the_channel() {
         .unwrap()
     };
     let (_adapter, fronted) = heard(&cfg(true)).await;
-    let refused = |id: &str| json!({"type": "refused", "request_id": id, "reason": "unavailable"});
+    let refused = |id: &str| json!({"type": "refused", "request_id": id, "reason": "not_granted"});
     let mismatch =
         json!({"type": "error", "tag": "meaning.version_mismatch", "supported": ["seam/v1"]});
     assert_eq!(
@@ -188,7 +199,7 @@ async fn only_the_adapter_is_given_the_channel() {
 #[tokio::test]
 async fn the_channel_closes_when_its_process_is_let_go() {
     let (ours, theirs) = UnixStream::pair().unwrap();
-    let channel = LeaseChannel(tokio::spawn(answer(ours)));
+    let channel = LeaseChannel(tokio::spawn(answer(ours, Arc::new(Asker::nobody()))));
     let mut lines = BufReader::new(theirs).lines();
     drop(channel);
     let end = tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await;
