@@ -14,6 +14,7 @@ use tokio::sync::Mutex;
 
 use crate::config::{RouteConfig, UserConfig};
 use crate::pipe::mcp::McpError;
+use crate::pipe::mcp::listing::ToolPages;
 use crate::pipe::mcp::protocol::{
     DEFAULT_INIT_PROTOCOL_VERSION, JsonRpcNotification, JsonRpcRequest, McpCallResult, McpToolDef,
     fail_closed_server_request_reply, initialize_params,
@@ -767,29 +768,9 @@ impl StdioMcpPool {
 }
 
 async fn fetch_all_tools(proc: &mut StdioProcess) -> Result<Vec<McpToolDef>, McpError> {
-    let mut all = Vec::new();
-    let mut cursor: Option<String> = None;
-
-    for _ in 0..32 {
-        let params = match &cursor {
-            Some(c) => Some(json!({ "cursor": c })),
-            None => Some(json!({})),
-        };
-        let result = proc.rpc("tools/list", params).await?;
-        let tools_val = result.get("tools").cloned().unwrap_or_else(|| json!([]));
-        let page: Vec<McpToolDef> = serde_json::from_value(tools_val)
-            .map_err(|e| McpError::Protocol(format!("invalid tools/list response: {e}")))?;
-        all.extend(page);
-
-        cursor = result
-            .get("nextCursor")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        if cursor.is_none() {
-            break;
-        }
+    let mut pages = ToolPages::default();
+    while let Some(params) = pages.next()? {
+        pages.add(&proc.rpc("tools/list", Some(params)).await?)?;
     }
-
-    Ok(all)
+    Ok(pages.into_tools())
 }
