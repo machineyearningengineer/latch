@@ -12,7 +12,7 @@
 //! is an error.
 //!
 //! The kernel keeps its sets in `BTreeSet`s, and no harness puts more than
-//! three members in one, so each tree is a single node of up to eleven. CBMC
+//! two members in one, so each tree is a single node of up to eleven. CBMC
 //! does not see that, and explores levels that do not exist. [`TREE_LOOPS`]
 //! holds every loop and recursion over a tree's levels to one. A tree with a
 //! second level fails the proof with an unwinding assertion.
@@ -115,7 +115,6 @@ const LOOP_BOUNDS: &[Entry] = &[
     entry!("law2_fail_closed::law2_policy_", 8, &[], NO_RULES),
     entry!("law2_fail_closed::law2_hop_", 146, &[], NO_RULES),
     entry!("law6_attenuation::law6_subset_", 8, &[]),
-    entry!("law6_attenuation::law6_encodes_as_written_a_", 370, &[]),
     entry!("law6_attenuation::law6_encodes_", 370, &[], NO_NAMES),
     entry!(
         "law6_attenuation::law6_written_",

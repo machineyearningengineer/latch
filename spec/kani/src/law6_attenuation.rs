@@ -25,13 +25,18 @@
 //! 5. `law6_encodes_as_written_*` and `law6_written_decodes_*`: every chain of
 //!    one caveat encodes as its wire bytes written out, and those decode to
 //!    the chain. Every field is any value here, IDs, keys and signatures
-//!    included, whether or not the caveat narrows.
+//!    included, whether or not the caveat narrows. A scope is all routes or
+//!    none; `law6_written_decodes_a_route` also decodes one named route.
+//!
+//! Not proven: encoding a chain that names a route, and verifying one through
+//! the real `is_subset_of`. CBMC runs out of memory on both.
+//! `tests/exhaustive_lease.rs` tests them on every pair of scopes on two
+//! routes, with real signatures.
 //!
 //! In 2 to 4 `is_subset_of` is replaced by one answer, any in 2 and yes in 3
 //! and 4, which also asserts it was asked whether the caveat's scope is
 //! within the root's. The root there grants all routes and the caveat none,
-//! so the two cannot be mistaken for each other. `law6_verifies_a_route`
-//! carries a named route through the real `is_subset_of`.
+//! so the two cannot be mistaken for each other.
 //!
 //! Bounds: root and caveat expiries are any `u64` after the 1000 ms check
 //! time; budgets are any `Option<u64>`; read-only flags are either value.
@@ -437,8 +442,11 @@ type ChainWire<RB, RS, CB, CS> = Wire<
     <CS as AnyScope>::Wire,
 >;
 
-/// Any chain of one caveat with these budgets and scopes, and its wire bytes.
-fn any_chain<RB: AnyBudget, RS: AnyScope, CB: AnyBudget, CS: AnyScope>() -> (
+/// Any chain of one caveat with these budgets, scopes and read-only flags,
+/// and its wire bytes.
+fn any_chain<RB: AnyBudget, RS: AnyScope, CB: AnyBudget, CS: AnyScope>(
+    read_only: (bool, bool),
+) -> (
     RootGrant,
     ManuallyDrop<CaveatBlock>,
     ChainWire<RB, RS, CB, CS>,
@@ -456,7 +464,7 @@ fn any_chain<RB: AnyBudget, RS: AnyScope, CB: AnyBudget, CS: AnyScope>() -> (
         expires_at_ms: kani::any(),
         budget_micros: root_budget,
         routes: root_scope,
-        read_only_only: kani::any(),
+        read_only_only: read_only.0,
         needs: BTreeSet::new(),
         signature: SignatureBytes(kani::any()),
     };
@@ -468,7 +476,7 @@ fn any_chain<RB: AnyBudget, RS: AnyScope, CB: AnyBudget, CS: AnyScope>() -> (
         expires_at_ms: kani::any(),
         budget_micros: budget,
         routes: scope,
-        read_only_only: kani::any(),
+        read_only_only: read_only.1,
         extra_needs: BTreeSet::new(),
         signature: SignatureBytes(kani::any()),
     };
@@ -516,24 +524,35 @@ fn written_decodes(chain: &LeaseChain, wire: &[u8]) {
 }
 
 macro_rules! codec_proof {
-    ($($name:ident: $(#[$stub:meta])? $check:ident($rb:ty, $rs:ty, $cb:ty, $cs:ty);)+) => {$(
+    ($($name:ident: $(#[$stub:meta])* $check:ident($rb:ty, $rs:ty, $cb:ty, $cs:ty);)+) => {$(
         allocating! {
-            $(#[$stub])?
-            #[kani::unwind(5)]
+            $(#[$stub])*
+            #[kani::unwind(3)]
             #[kani::stub(<[u8]>::copy_from_slice, crate::stubs::copy_from_slice)]
             #[kani::stub(core::slice::memchr::memchr, crate::stubs::memchr)]
             #[kani::stub(
                 <&str as core::str::pattern::Pattern>::is_contained_in,
-                crate::stubs::str_contains
+                crate::stubs::str_lacks
             )]
+            #[kani::stub(u8::is_ascii_alphanumeric, crate::stubs::is_alphanumeric)]
+            #[kani::stub(core::str::from_utf8, crate::stubs::ascii_from_utf8)]
             fn $name() {
-                let (root, mut caveat, wire) = any_chain::<$rb, $rs, $cb, $cs>();
-                let chain = chain_of(root, &mut caveat);
-                $check(&chain, wire.bytes());
+                // One pair of flags at a time. The decoder refuses a flag that
+                // is neither 0 nor 1, so with any flag CBMC follows that
+                // refusal too, and loses its place in the bytes.
+                codec_proof!(@flags (false, false), $check, $rb, $rs, $cb, $cs);
+                codec_proof!(@flags (false, true), $check, $rb, $rs, $cb, $cs);
+                codec_proof!(@flags (true, false), $check, $rb, $rs, $cb, $cs);
+                codec_proof!(@flags (true, true), $check, $rb, $rs, $cb, $cs);
                 kani::cover!(true, "a chain is checked");
             }
         }
     )+};
+    (@flags $flags:expr, $check:ident, $rb:ty, $rs:ty, $cb:ty, $cs:ty) => {
+        let (root, mut caveat, wire) = any_chain::<$rb, $rs, $cb, $cs>($flags);
+        let chain = chain_of(root, &mut caveat);
+        $check(&chain, wire.bytes());
+    };
 }
 
 // The root's budget and scope, then the caveat's.
@@ -542,8 +561,6 @@ codec_proof! {
     law6_encodes_as_written_0_1: encodes_as_written(NoBudget, NoRoute, Budget, All);
     law6_encodes_as_written_1_0: encodes_as_written(Budget, All, NoBudget, NoRoute);
     law6_encodes_as_written_1_1: encodes_as_written(Budget, NoRoute, Budget, All);
-    law6_encodes_as_written_a_route:
-        #[kani::stub(<str>::as_bytes, crate::stubs::as_two_bytes)] encodes_as_written(Budget, OneRoute, Budget, OneRoute);
     law6_written_decodes_0_0: written_decodes(NoBudget, All, NoBudget, NoRoute);
     law6_written_decodes_0_1: written_decodes(NoBudget, NoRoute, Budget, All);
     law6_written_decodes_1_0: written_decodes(Budget, All, NoBudget, NoRoute);
@@ -556,12 +573,6 @@ const ALL_TO_NONE: Scopes = Scopes {
     root: || RouteScope::All,
     child: || RouteScope::Only(BTreeSet::new()),
 };
-/// One fixed route, so the terms can build the scope again to compare.
-const A_TO_A: Scopes = Scopes {
-    root: || only([*b"ab"]),
-    child: || only([*b"ab"]),
-};
-
 macro_rules! terms {
     ($($name:ident: $check:ident($root:literal, $child:literal);)+) => {$(
         ideal_crypto! {
@@ -597,12 +608,4 @@ terms! {
     law6_revoked_0_0: revoked_refused(false, false);
     law6_revoked_0_1: revoked_refused(false, true);
     law6_revoked_1_1: revoked_refused(true, true);
-}
-
-ideal_crypto! {
-    #[kani::unwind(4)]
-    #[kani::stub(std::string::String::push_str, crate::stubs::push_str)]
-    fn law6_verifies_a_route() {
-        verifies(&Terms::any(A_TO_A, true, true));
-    }
 }

@@ -43,7 +43,7 @@ pub fn compare(a: &PolicyLayer, b: &PolicyLayer) -> Ordering {
 }
 
 /// The most comparisons one `Policy::intersect` makes in any harness.
-const MOST: usize = 9;
+const MOST: usize = 2;
 
 /// The results claimed for the next comparisons, and how many are used.
 static mut CLAIMS: [Option<Ordering>; MOST] = [None; MOST];
@@ -68,14 +68,14 @@ pub fn cmp(a: &PolicyLayer, b: &PolicyLayer) -> Ordering {
 /// The ranks of the layers in a policy, lowest first.
 #[derive(Clone, Copy)]
 pub struct Ranks {
-    ranks: [u64; 3],
+    ranks: [u64; 2],
     len: usize,
 }
 
 impl Ranks {
     pub const fn one(rank: u64) -> Self {
         Self {
-            ranks: [rank, 0, 0],
+            ranks: [rank, 0],
             len: 1,
         }
     }
@@ -156,7 +156,7 @@ pub fn decided(layer: &PolicyLayer, _: &RequestTarget, _: &EvalContext) -> Evalu
 
 /// The caps and `allow_unpriced` of the layers [`noted`] was asked about, in
 /// order, and how many.
-static mut NOTED: [(u64, bool); 3] = [(0, false); 3];
+static mut NOTED: [(u64, bool); 2] = [(0, false); 2];
 static mut NOTES: usize = 0;
 
 /// `PolicyLayer::evaluate`, noting which layer it was asked about.
@@ -178,7 +178,7 @@ pub fn noted(layer: &PolicyLayer, _: &RequestTarget, _: &EvalContext) -> Evaluat
 /// The caps and `allow_unpriced` of a policy's layers in order, and how many
 /// there are, for a harness that replaces `PolicyLayer::evaluate` by
 /// [`noted`]: `Policy::evaluate` asks each layer once, in order.
-pub fn layers_of(policy: &Policy, target: &RequestTarget) -> ([(u64, bool); 3], usize) {
+pub fn layers_of(policy: &Policy, target: &RequestTarget) -> ([(u64, bool); 2], usize) {
     // SAFETY: Kani harnesses are single-threaded.
     unsafe { NOTES = 0 };
     let _ = policy.evaluate(target, &EvalContext::default());

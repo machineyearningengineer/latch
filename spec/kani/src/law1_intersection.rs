@@ -1,29 +1,32 @@
-//! Law 1, OBO intersection algebra: `Policy::intersect` is commutative,
-//! associative and idempotent, and never more permissive than either input in
-//! verdict or budget cap.
+//! Law 1, OBO intersection algebra, for two policies of one layer each:
+//! `Policy::intersect` is commutative and idempotent, and never more
+//! permissive than either input in verdict or budget cap.
 //!
 //! A policy is a `BTreeSet` of layers, and `intersect` is their union. It
 //! reads a layer only through `Ord` and `Clone`, and `Policy::evaluate` only
 //! through `PolicyLayer::evaluate`. That splits the law in three:
 //!
-//! 1. `law1_union_*`: the algebra for every order two or three layers can
-//!    stand in, some equal or none, each with either `allow_unpriced`
-//!    (`sym::ranked`). It is stated as equality of the composed `Policy`;
-//!    verdicts, caps and `content_hash` are functions of that value, so they
-//!    agree too.
+//! 1. `law1_union_*`: the union holds exactly the two layers, lowest first,
+//!    whichever side each is on, or the one layer when both are the same,
+//!    each with either `allow_unpriced` (`sym::ranked`). Verdicts, caps and
+//!    `content_hash` are functions of the layers in order, so they agree too.
 //! 2. `law1_order_*`: the one thing the union needs from a layer is a total
 //!    order that agrees with equality. Each field a layer or a rule holds has
-//!    one, over every variant with one-letter names and sets of at most one
-//!    member, and so do whole rules of one shape. `Ord` is derived, so it
-//!    compares field by field, which carries it to whole layers.
-//! 3. `law1_narrowing`: the composed verdict is at least as strict as each
+//!    one, over every variant with one-letter names, and so do sets and
+//!    vectors of at most one member, for the members listed there. `Ord` is
+//!    derived, so it compares field by field and member by member, which
+//!    carries it to whole layers.
+//! 3. `law1_narrowing_*`: the composed verdict is at least as strict as each
 //!    side's whatever each layer decides. `PolicyLayer::evaluate` is replaced
 //!    by any function from layers to evaluations, so this holds for any
 //!    rules, tools, needs, target and context. `law1_caps_narrow_*` is the
-//!    same for any `Option<u64>` caps and `allow_unpriced`, and `law1_arguments_narrow` for
-//!    argument rules.
+//!    same for any `Option<u64>` caps and `allow_unpriced`, and
+//!    `law1_arguments_narrow` for argument rules.
 //!
-//! `tests/proptest_laws.rs` in the kernel samples the law whole.
+//! Associativity is not proven: it needs policies of two and three layers,
+//! and CBMC runs out of memory on those. `tests/exhaustive_policy.rs` tests
+//! it on every three policies over four layers, and the kernel's
+//! `tests/proptest_laws.rs` samples the law whole.
 
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
@@ -40,8 +43,7 @@ use crate::layer::{self, Ranks};
 use crate::sym::{self, any_route, any_tool, letter, ranked, set, text};
 
 const LOW: u64 = 1;
-const MID: u64 = 2;
-const HIGH: u64 = 3;
+const HIGH: u64 = 2;
 
 /// A policy, and the ranks of its layers.
 struct Known {
@@ -107,42 +109,13 @@ macro_rules! union_proof {
         }
     )+};
     (@rank low) => { LOW };
-    (@rank mid) => { MID };
     (@rank high) => { HIGH };
 }
 
 union_proof! {
     law1_union_is_idempotent(low) { holds(&low.and(&low), [&low]); }
-    law1_union_of_12(low, high) { holds(&low.and(&high), [&low, &high]); }
-    law1_union_of_21(low, high) { holds(&high.and(&low), [&low, &high]); }
-}
-
-/// `left`: `(a ∩ b) ∩ c` holds `$all`. `right`: so does `a ∩ (b ∩ c)`.
-macro_rules! associative {
-    ($($left:ident, $right:ident($a:ident, $b:ident, $c:ident) = [$($all:ident),+];)+) => {
-        union_proof! {$(
-            $left($($all),+) { holds(&$a.and(&$b).and(&$c), [$(&$all),+]); }
-            $right($($all),+) { holds(&$a.and(&$b.and(&$c)), [$(&$all),+]); }
-        )+}
-    };
-}
-
-// Every order of three different layers, then every order with a layer met
-// twice or three times. 1 is the lowest.
-associative! {
-    law1_union_left_123, law1_union_right_123(low, mid, high) = [low, mid, high];
-    law1_union_left_132, law1_union_right_132(low, high, mid) = [low, mid, high];
-    law1_union_left_213, law1_union_right_213(mid, low, high) = [low, mid, high];
-    law1_union_left_231, law1_union_right_231(mid, high, low) = [low, mid, high];
-    law1_union_left_312, law1_union_right_312(high, low, mid) = [low, mid, high];
-    law1_union_left_321, law1_union_right_321(high, mid, low) = [low, mid, high];
-    law1_union_left_113, law1_union_right_113(low, low, high) = [low, high];
-    law1_union_left_131, law1_union_right_131(low, high, low) = [low, high];
-    law1_union_left_311, law1_union_right_311(high, low, low) = [low, high];
-    law1_union_left_331, law1_union_right_331(high, high, low) = [low, high];
-    law1_union_left_313, law1_union_right_313(high, low, high) = [low, high];
-    law1_union_left_133, law1_union_right_133(low, high, high) = [low, high];
-    law1_union_left_111, law1_union_right_111(low, low, low) = [low];
+    law1_union_with_a_higher_layer(low, high) { holds(&low.and(&high), [&low, &high]); }
+    law1_union_with_a_lower_layer(low, high) { holds(&high.and(&low), [&low, &high]); }
 }
 
 /// Three values compare the same way from both sides, as equal exactly when
