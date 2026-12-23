@@ -43,8 +43,8 @@ browser, which reaches the many sites that have no API.
   cargo-mutants, one Kani proof (`policy.rs`, verdict combination). The
   nightly workflow runs the fuzzers and mutants (run 50610151237). Kani,
   pinned, runs in `assurance.yml`: the kernel's proof and lane M's bounded
-  harnesses for all eight laws (`spec/kani`, `cargo xtask kani`); which laws
-  have verified is in `spec/kani/README.md`, Status.
+  harnesses (`spec/kani`, `cargo xtask kani`). They prove laws 2 to 5 and 7,
+  and parts of 1, 6 and 8; the rest is tested exhaustively (#172).
 - Hub: 6-digit SPAKE2+ pairing, inbound CI OIDC (`hub/oidc.rs`), Ed25519
   leases with DPoP, PQC TLS 1.3, org spend caps, Touch ID and passkey gate
   approvals, revocation in under 100 ms.

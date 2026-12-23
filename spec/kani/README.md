@@ -3,13 +3,14 @@
 `latch-kani` states as Kani harnesses the eight laws that
 `crates/latch-kernel/tests/proptest_laws.rs` samples. Proptest checks
 10,000 random cases per law; Kani checks every case within the bounds below.
-Most laws are proven in parts: each harness proves one step for symbolic
+Laws 2, 3, 4, 5 and 7 are proven at those bounds. Laws 1, 6 and 8 are proven
+in part, and the rest of them is only tested; [Laws and bounds](#laws-and-bounds)
+says which part is which.
+
+Most laws are proven in steps: each harness proves one step for symbolic
 inputs, and the module comment in `src/law*.rs` says how the steps give the
-law.
-The harnesses call only the kernel's public API, so a harness that verifies
-proves the shipped code within its bounds. A law is proven only once every
-one of its harnesses has verified in CI; [Status](#status) records which
-have, with the run.
+law. The harnesses call only the kernel's public API, so a harness that
+verifies proves the shipped code within its bounds.
 
 ```sh
 cargo xtask kani setup                 # once: installs the pinned Kani
@@ -28,8 +29,8 @@ least one. Kani also reports success when every assertion is unreachable,
 so `cargo xtask kani` reads the per-check results Kani exports
 (`--export-json`) and requires every `assert!` and cover in the harness's
 own law module to have been reached and to have held; division and overflow
-checks Kani adds there may be unreachable but may not fail. Each law harness has a cover after its assumptions, so
-assumptions that rule out every input fail the proof instead of passing it
+checks Kani adds there may be unreachable but may not fail. Each law harness
+has a cover after its assumptions, so assumptions that rule out every input fail the proof instead of passing it
 vacuously, and covers for the cases worth reaching: a path accepted in another
 form (law 3), a route key ending in `_` (law 5), a caveat that widens (law 6),
 every verdict (law 7). Every harness in `REQUIRED` (`xtask/src/kani.rs`) must
@@ -38,11 +39,11 @@ exist, so deleting or renaming one fails too.
 The `kani` check passes only if every listed harness's own job succeeded,
 in its latest attempt.
 CI runs `--kernel` and every harness in `.github/workflows/assurance.yml`,
-one job per harness with a whole runner and up to 5.5 hours each, at most 6
-at once. It runs when `crates/latch-kernel`, `spec/kani`,
-`xtask/src/kani.rs` or the workflow change, and every night, which catches
-a dependency change in the lockfile; a failed nightly run opens or comments
-on the `Scheduled assurance failed` issue. `nightly.yml` no longer runs Kani.
+one job per harness with a whole runner and up to an hour each, at most 4 at
+once. It runs when `crates/latch-kernel`, `spec/kani`, `xtask/src/kani.rs` or
+the workflow change, and every night, which catches a dependency change in the
+lockfile; a failed nightly run opens or comments on the `Scheduled assurance
+failed` issue. `nightly.yml` no longer runs Kani.
 
 ## What the proofs assume
 
@@ -63,57 +64,74 @@ arithmetic, the hash function, or a chain of real signatures; the tests in
 `tests/exhaustive_lease.rs`, the proptests and the `ed25519-dalek` and `blake3`
 test suites cover those.
 
-Three kinds of function are also replaced, each for the harnesses whose
-wrapper macro names it:
+Other functions are replaced too, each for the harnesses whose wrapper macro
+or attributes name it. CBMC loses track of constants in a tree node, in a heap
+vector and across a branch that cannot happen, and then explores lengths and
+positions that do not exist; most of these stubs only keep it from doing so.
 
 - **Allocation** (`src/alloc.rs`): `Vec::with_capacity_in`, `reserve` and
   `push`, `Box::new_uninit_in` and deallocation. Allocation always succeeds,
   which Kani assumes anyway, and memory is never freed. Contents and lengths
   are the standard library's.
-- **Text** (`src/stubs.rs`): `memchr`, `str::contains(&str)`, `String::push`
-  and `push_str`, written as plain loops. `tests/stubs.rs` compares each with
-  the standard library.
+- **Text and bytes** (`src/stubs.rs`): `memchr`, `str::contains(&str)`,
+  `String::push` and `push_str`, and `<[u8]>::copy_from_slice`, written as
+  plain loops. Law 6's codec harnesses also replace `str::from_utf8`,
+  `u8::is_ascii_alphanumeric` and `str::contains` by versions that assert the
+  name is valid and then say so. `tests/stubs.rs` compares each with the
+  standard library.
+- **Layers** (`src/layer.rs`): `PolicyLayer`'s derived `Clone` and `Eq`, and
+  its derived `Ord`, whose result the harness claims in advance and the stub
+  asserts against the layers' own fields. They take only layers without tools,
+  needs or argument rules. `tests/stubs.rs` compares them with the derived
+  ones.
 - **Kernel calls a law does not depend on**: `PolicyLayer::evaluate` (law 1),
-  `Policy::evaluate` and `RequestFrame::canonical_digest` (laws 2 and 7), and
-  `RouteScope::is_subset_of` (law 6). Each stub returns any value the function
-  could, and the last three assert which arguments they were given. So these
-  proofs hold for every policy, request and digest; the real functions have
-  their own harnesses, listed below.
+  `RuleMatcher::matches` (law 2), `Policy::evaluate`,
+  `Policy::argument_violation`, `Policy::intersect` and
+  `RequestFrame::canonical_digest` (laws 2 and 7), and
+  `RouteScope::is_subset_of` (law 6). Each stub returns a value the harness
+  chose, any where the law is about it, and those of laws 6 and 7 assert which
+  arguments they were given. `Policy::intersect` returns one marked policy, and
+  the proof fails if `authorize_hop` evaluates any other. So these proofs hold
+  for every policy, request and digest; law 1 is what covers the real
+  intersection, and only as far as the table below says.
+- **`BTreeSet::is_subset`** (`law6_subset_is_set_inclusion`): that the
+  standard library's answer is set inclusion is assumed.
+  `tests/exhaustive_lease.rs` checks it on every pair of sets of up to four
+  routes.
 
 Loops are bounded per harness (`#[kani::unwind]`), `memcmp` per law (`LAWS` in
-`xtask/src/kani.rs`), and the path parser's nested loops per loop
-(`xtask/src/kani/loops.rs`). A bound that is too small fails the proof; it
-never passes it. Laws 1, 2 and 6 to 8 also let CBMC track arrays of up to
-1,024 elements one by one, which changes how long a proof takes, not what it
-proves.
+`xtask/src/kani.rs`), and some loops one by one (`xtask/src/kani/loops.rs`):
+the path parser's nested loops, those over the levels of a `BTreeSet`, which
+here always has one, and those over types a harness has none of. A bound that
+is too small fails the proof; it never passes it. Laws 1, 2, 6, 7 and 8 also
+let CBMC track arrays of 1,024 or 2,048 elements one by one, which changes how
+long a proof takes, not what it proves.
 
 ## Laws and bounds
 
-"Proven" is what the Kani harnesses show, for symbolic inputs. "Tested" is
-every input at a stated bound, run natively by the `exhaustive tests` job;
-those are tests, not proofs.
-
-| Law | Proven in Kani | Exhaustively tested |
+| Law | Proven in Kani | Only tested |
 | --- | --- | --- |
-| 1 OBO intersection | `law1_union_*`: union of one-layer policies is commutative, associative and idempotent, for layers told apart by any `Option<u64>` cap and either `allow_unpriced`. `law1_order_*`: the order those sets rely on is total and agrees with equality, for every field of a layer or rule with one-letter names and at most one set member, and for whole rules of one shape. `law1_narrowing`: verdicts narrow whatever each layer decides. `law1_caps_narrow`: so do the cap and `allow_unpriced` | no |
-| 2 Fail-closed need | `law2_missing_need_denies`: a missing need of 1 to 3 ASCII bytes, with no other need or one of 1 to 3 bytes satisfied, for any request over the alphabets. `law2_hop_refuses_missing_need`: `authorize_hop` then refuses, for any policy, approved or not | no |
-| 3 Canonical path | `law3_*`: any ASCII input of 1 to 5 bytes; a path of 2 to 5 bytes with `/c` or `_x` appended; escaping one byte of a path or prefix of 2 to 4 bytes changes no answer of `matches_prefix` | every ASCII string of 1 to 5 bytes; every pair of paths of 1 to 3 bytes, with each byte and all bytes escaped |
-| 4 Traversal | `law4_*`, one or two per attack: the attack alone, and after any `/` and 1 or 2 ASCII bytes | each of the 16 attacks after every prefix of 1 to 3 bytes that parses |
-| 5 Tool ID wire | `law5_*`: route key and tool name of 1 to 3 ASCII bytes; any wire name of 1 to 8 ASCII bytes that parses | no |
-| 6 Attenuation | `law6_subset_*`: `is_subset_of` is set inclusion for up to two one-letter routes. The rest: any `u64` expiries after the check time, any `Option<u64>` budgets, either read-only flag, any non-zero change to any one signature byte, any answer from `is_subset_of`; fixed distinct keys, one caveat, no needs | every pair of scopes on `{a, b}` with edge expiries and budgets, with real signatures; every bit of one caveat signature flipped |
-| 7 Hop witness | `law7_witness_soundness_*`: any evaluation, digest and approval, for any policy, with or without a user's policy. `law7_every_verdict_is_reached`: the evaluator on a one-rule layer over the alphabets, with no need satisfied | no |
-| 8 Money | `law8_*`: amounts below 1,000 units (`10^9` micros); currencies of 3 or 4 upper-case letters | every such amount; every such currency with 6 amounts |
+| 1 OBO intersection, **in part** | For two policies of one layer each: `law1_union_*`, the intersection holds exactly their layers in order, so it is commutative and idempotent, for layers told apart by their cap with either `allow_unpriced`. `law1_narrowing_*`, verdicts narrow whatever each layer decides. `law1_caps_narrow_*`, so do any `Option<u64>` caps and `allow_unpriced`. `law1_order_*`, the order those sets rely on is total and agrees with equality, for every field of a layer or rule with one-letter names, and for sets and vectors of at most one member. `law1_arguments_narrow`, a broken argument rule only narrows | **Associativity**, and any policy of more than one layer: every three policies over four layers, and 10,000 random cases |
+| 2 Fail-closed need | `law2_missing_need_denies_*`: a missing need of 1 to 3 ASCII bytes, with no other need or one of 1 to 3 bytes satisfied, whatever the layer's one rule matches. `law2_policy_decides_as_its_layer` carries that to a policy of that one layer. `law2_hop_refuses_missing_need`: `authorize_hop` then refuses, for any policy, approved or not | nothing |
+| 3 Canonical path | `law3_*`: any ASCII input of 1 to 5 bytes; a path of 2 to 5 bytes with `/c` or `_x` appended; escaping one byte of a path or prefix of 2 to 4 bytes changes no answer of `matches_prefix` | past the proof's bounds: every pair of paths of 1 to 3 bytes with all bytes escaped |
+| 4 Traversal | `law4_*`, one or two per attack: the attack alone, and after any `/` and 1 or 2 ASCII bytes | past the proof's bounds: each of the 16 attacks after every prefix of 3 bytes that parses |
+| 5 Tool ID wire | `law5_*`: route key and tool name of 1 to 3 ASCII bytes; any wire name of 1 to 8 ASCII bytes that parses | nothing |
+| 6 Attenuation, **in part** | For a root that grants all routes and one caveat that grants none: any `u64` expiries after the check time, any `Option<u64>` budgets, either read-only flag, any other caveat signature, fixed distinct keys, no needs. Widening is refused whatever `is_subset_of` answers. `law6_encodes_as_written_*` and `law6_written_decodes_*`: the codec, for every value of every field, with scopes that are all routes or none. `law6_written_decodes_a_route`: decoding one named route of two letters | **Encoding a chain that names a route, and verifying one**: every pair of scopes on `{a, b}` with edge expiries and budgets, with real signatures; every bit of one caveat signature flipped |
+| 7 Hop witness | `law7_*`: any evaluation, digest and approval, for any policy, alone or intersected with a user's. `law7_every_verdict_is_reached_*` and `law7_unmet_need_refuses_*`: the evaluator on a one-rule layer over the alphabets, with no need satisfied | nothing |
+| 8 Money, **in part** | `law8_currency_must_match_*`: a currency of 3 or 4 upper-case letters matches itself and no other | **`parse(format(m, c)) = (m, c)`**: every amount below 1,000 units (`10^9` micros); every such currency with 6 amounts |
+
+"Proven" is what the Kani harnesses show, for symbolic inputs. "Only tested"
+is what they do not: the `exhaustive tests` job runs every input at the stated
+bound natively, and the proptests sample the laws whole. Those are tests, not
+proofs. The parts in bold ran CBMC out of a 16 GB runner's memory; #172
+says what was tried.
 
 ## Status
 
-A law counts as proven when each of its harnesses has verified in an
-`assurance.yml` run, through the checks above. A harness that cannot finish
-on a hosted runner is listed here as not proven, with its issue.
-
-| Law | Status |
-| --- | --- |
-| 1–8 | Not yet proven: no law harness has finished in CI. The per-harness jobs take hours each on hosted runners; this table is filled in from the first complete run. |
-| kernel `policy.rs` | Verified in every run (about one minute). |
+Every harness in `REQUIRED` has its own job in `assurance.yml`, and its `kani`
+check fails unless all of them verified, so a green run on a commit is the
+record for that commit. A part that has no harness is not proven, and the
+table above says so.
 
 ## Known failing
 
@@ -128,12 +146,12 @@ deletes its entry in the same PR.
   rules, more layers or a second caveat is outside these proofs.
 - Law 1's three parts are joined by hand: `intersect` reads a layer only
   through `Ord` and `Clone`, its derived `Ord` compares field by field, and
-  `Policy::evaluate` reads a layer only through `PolicyLayer::evaluate`. No proof checks that; the proptest samples the law
-  whole.
+  `Policy::evaluate` reads a layer only through `PolicyLayer::evaluate`. No
+  proof checks that; the proptest samples the law whole.
 - Law 6 is joined the same way: apart from `is_subset_of`, the kernel copies,
   signs, encodes and returns a route scope without reading it. The tests with
   real signatures run the law whole. Needs a caveat adds are not covered.
 - Laws 2 and 7 build frames with no query and no forwarded header, and do not
   show that different requests get different digests (#120).
-- Law 8 is bounded: Kani unrolls the formatter's digit loop. PLAN L7 puts the
-  unbounded money and attenuation laws in Verus.
+- PLAN L7 puts the unbounded money and attenuation laws in Verus. Nothing here
+  is unbounded.

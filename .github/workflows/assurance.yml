@@ -88,11 +88,11 @@ jobs:
     name: kani (${{ matrix.harness }})
     needs: harnesses
     runs-on: ubuntu-latest
-    timeout-minutes: 330
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       # Leave most of the account's 20 hosted runners to other workflows.
-      max-parallel: 6
+      max-parallel: 4
       matrix:
         harness: ${{ fromJSON(needs.harnesses.outputs.list) }}
     steps:
