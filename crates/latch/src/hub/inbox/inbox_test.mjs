@@ -1,0 +1,188 @@
+// Runs inbox.js against a stand-in page, browser and Hub, with a clock the test moves:
+// node inbox_test.mjs. Browser push calls that never settle must not hold up the inbox, and
+// a refresh must not undo the first of the two taps that unpair a device.
+import { readFileSync } from 'node:fs'
+import assert from 'node:assert/strict'
+
+const realTimeout = setTimeout
+const never = () => new Promise(() => {})
+const set = (name, value) => Object.defineProperty(globalThis, name, { value, configurable: true, writable: true })
+
+// Waits in real time for the page's promises; the page's own timers only move with `tick`.
+async function until(what, check) {
+  for (let i = 0; i < 1000; i += 1) {
+    if (check()) return
+    await new Promise((done) => { realTimeout(done, 2) })
+  }
+  assert.fail(`never happened: ${what}`)
+}
+const settle = () => new Promise((done) => { realTimeout(done, 50) })
+
+let clock = 0
+let timers = []
+function tick(ms) {
+  clock += ms
+  for (const t of timers.filter((x) => x.at <= clock)) {
+    if (t.every) t.at = clock + t.every
+    else timers = timers.filter((x) => x !== t)
+    t.run()
+  }
+}
+set('setTimeout', (run, ms) => { const t = { run, at: clock + ms }; timers.push(t); return t })
+Date.now = () => clock
+set('clearTimeout', (t) => { timers = timers.filter((x) => x !== t) })
+set('setInterval', (run, ms) => { const t = { run, at: clock + ms, every: ms }; timers.push(t); return t })
+
+function element() {
+  const classes = new Set()
+  return {
+    textContent: '', hidden: false, disabled: false, children: [],
+    classList: { toggle: (name, on) => (on ? classes.add(name) : classes.delete(name)), contains: (name) => classes.has(name) },
+    append(...nodes) { this.children.push(...nodes) },
+    replaceChildren(...nodes) { this.children = nodes },
+    scrollIntoView() {},
+  }
+}
+const all = (node) => [node, ...(node.children || []).flatMap(all)]
+
+const html = readFileSync(new URL('inbox.html', import.meta.url), 'utf8')
+const key = await crypto.subtle.generateKey({ name: 'Ed25519' }, false, ['sign', 'verify'])
+let loads = 0
+
+/** Loads a fresh page, paired, over a push manager and a Hub the test controls. */
+async function open({ permission, push, ready = Promise.resolve() }) {
+  clock = 0
+  timers = []
+  const ids = {}
+  for (const [tag, id] of html.matchAll(/<[^>]* id="([^"]+)"[^>]*>/g)) ids[id] = Object.assign(element(), { hidden: / hidden/.test(tag) })
+  const hub = { items: [], devices: [], push: false, ops: [], vapid: 'AQID' }
+  set('window', globalThis)
+  set('document', { getElementById: (id) => ids[id], createElement: element, addEventListener() {}, hidden: false })
+  set('location', { origin: 'https://hub.test', host: 'hub.test', hash: '' })
+  set('PublicKeyCredential', class {})
+  set('PushManager', class {})
+  set('Notification', { permission, async requestPermission() { this.permission = 'granted'; return 'granted' } })
+  set('navigator', { userAgent: '', serviceWorker: { register: async () => ({ pushManager: push }), ready } })
+  const saved = { kid: 'k', key: key.privateKey }
+  set('indexedDB', { open() {
+    const request = {}
+    queueMicrotask(() => {
+      request.result = { transaction() {
+        const tx = { objectStore: () => ({ get: () => ({ result: saved }) }) }
+        queueMicrotask(() => tx.oncomplete())
+        return tx
+      } }
+      request.onsuccess()
+    })
+    return request
+  } })
+  set('fetch', async (_path, { body }) => {
+    const { op } = JSON.parse(body)
+    hub.ops.push(op)
+    let data = {}
+    if (op.type === 'list') {
+      data = { items: hub.items, browser: [], grants: [], devices: hub.devices, next: {}, passkey: true, push: hub.push, vapid: hub.vapid, viewer: null, now_ms: 0 }
+    }
+    if (op.type === 'deny') hub.items = hub.items.filter((i) => i.id !== op.gate)
+    if (op.type === 'subscribe') hub.push = true
+    return { ok: true, status: 200, json: async () => data }
+  })
+  loads += 1
+  await import(`./inbox.js?${loads}`)
+  await until('the first list', () => ids.items.children.length > 0)
+  const page = {
+    ids, hub,
+    shows: (text) => all(ids.items).some((n) => n.textContent === text),
+    button: (text) => all(ids.items).find((n) => n.textContent === text),
+    sent: (type) => hub.ops.filter((o) => o.type === type).length,
+  }
+  return page
+}
+const request = { kind: 'permission', id: 'gate-1', headline: 'Place order', verb: 'Allow', fields: [], details: '', expires_at_ms: 600000 }
+
+/** A request that arrives now is shown by the 15 s poll and can be denied. */
+async function arrivesAndIsDenied(page) {
+  page.hub.items = [request]
+  tick(15000)
+  await until('the request is shown', () => page.shows('Place order'))
+  page.button('Deny').onclick()
+  await until('the request is denied', () => page.sent('deny') === 1 && page.shows('Nothing is waiting.'))
+}
+
+// Turning notifications on while subscribe() never settles.
+{
+  let answer
+  const sub = { options: {}, toJSON: () => ({ endpoint: 'https://push.test/1', keys: { p256dh: 'p', auth: 'a' } }) }
+  const push = { getSubscription: async () => null, subscribe: () => new Promise((done) => { answer = done }) }
+  const page = await open({ permission: 'default', push })
+  const button = page.ids['notify-button']
+  await until('the button is offered', () => !page.ids.notify.hidden)
+  button.onclick()
+  await until('the browser is asked', () => answer)
+  assert.equal(button.disabled, true)
+
+  await arrivesAndIsDenied(page)
+  assert.equal(button.disabled, true, 'still waiting for the browser')
+
+  tick(5000)
+  await until('the button works again', () => !button.disabled)
+  assert.match(page.ids.status.textContent, /did not answer/)
+  assert.equal(page.ids.status.classList.contains('error'), true)
+
+  // The late answer changes nothing.
+  answer(sub)
+  await settle()
+  assert.equal(page.sent('subscribe'), 0)
+  assert.equal(page.ids.notify.hidden, false)
+
+  // The next tap finds the subscription and finishes.
+  push.getSubscription = async () => sub
+  button.onclick()
+  await until('notifications are on', () => page.ids.status.textContent === 'Notifications are on.')
+  await settle()
+  assert.equal(page.sent('subscribe'), 1)
+  assert.equal(page.ids.notify.hidden, true)
+}
+
+// The check on page load, while the service worker or getSubscription() never settles.
+for (const stuck of [
+  { push: {}, ready: never() },
+  { push: { getSubscription: never } },
+]) {
+  const page = await open({ permission: 'granted', ...stuck })
+  await arrivesAndIsDenied(page)
+  tick(5000)
+  await until('the button is offered', () => !page.ids.notify.hidden)
+  assert.equal(page.ids['notify-button'].disabled, false)
+}
+
+// Unpairing takes two taps within 20 s, however often the list is drawn again.
+{
+  const page = await open({ permission: 'default', push: {} })
+  const { hub, ids } = page
+  const poll = async () => {
+    const before = page.sent('list')
+    const drawn = ids.devices.children[0]
+    tick(15000)
+    await until('the list is drawn again', () => page.sent('list') > before && ids.devices.children[0] !== drawn)
+  }
+  const buttons = () => all(ids.devices).filter((n) => n.onclick)
+  hub.devices = [{ kid: 'a', label: 'Phone', paired_at_ms: 0 }, { kid: 'b', label: 'Laptop', paired_at_ms: 0 }]
+  await poll()
+
+  buttons()[0].onclick()
+  await poll()
+  assert.deepEqual(buttons().map((b) => b.textContent), ['Tap again to unpair', 'Unpair'])
+  await poll()
+  assert.deepEqual(buttons().map((b) => b.textContent), ['Unpair', 'Unpair'], 'the first tap expired')
+  buttons()[0].onclick()
+  await settle()
+  assert.equal(page.sent('unpair'), 0, 'a tap after the expiry only arms it again')
+
+  await poll()
+  buttons()[0].onclick()
+  await until('the device is unpaired', () => page.sent('unpair') === 1)
+  assert.equal(hub.ops.find((o) => o.type === 'unpair').kid, 'a')
+}
+
+console.log('the inbox page keeps working while a push service hangs, and unpairs on two taps')
