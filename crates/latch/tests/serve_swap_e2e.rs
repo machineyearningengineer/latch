@@ -13,6 +13,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+#[path = "support/copy.rs"]
+mod copy;
+
 struct Proc(Child);
 impl Drop for Proc {
     fn drop(&mut self) {
@@ -47,7 +50,7 @@ impl Home {
     fn new() -> Self {
         let root = Path::new("/tmp").join(format!("ls-{}", uuid::Uuid::now_v7()));
         fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
-        fs::copy(env!("CARGO_BIN_EXE_latch"), root.join("latch")).unwrap();
+        copy::binary(env!("CARGO_BIN_EXE_latch"), root.join("latch"));
         fs::write(root.join("counter.py"), COUNTER).unwrap();
         fs::write(root.join("about"), "sleep").unwrap();
         fs::write(
@@ -88,7 +91,7 @@ impl Home {
     }
 
     fn install(&self) {
-        fs::copy(self.0.join("latch"), self.0.join("new")).unwrap();
+        copy::binary(self.0.join("latch"), self.0.join("new"));
         fs::rename(self.0.join("new"), self.0.join("latch")).unwrap();
     }
 
@@ -295,6 +298,37 @@ fn a_switch_forgets_neither_the_lease_nor_what_the_client_read() {
     assert!(refused.contains("no longer valid"), "{refused}");
 }
 
+/// A profile's limits outlast the build that read them, and are not read again.
+#[test]
+fn a_switch_keeps_what_the_profile_exposes() {
+    let home = Home::new();
+    let config = home.0.join("config.toml");
+    let routes = fs::read_to_string(&config).unwrap();
+    let profile = "[profiles.job]\nread_only_tools = true\n[[profiles.job.virtual_tools]]\nname = \"tally\"\nroute = \"mock\"\ntool = \"count\"\ndescription = \"Count once.\"\nfixed = { sleep = 0 }\n";
+    fs::write(&config, format!("{routes}{profile}")).unwrap();
+    let _daemon = home.daemon(false);
+    let mut client = Client::attach(home.latch(&["mcp", "serve", "--profile", "job"]));
+    client.send(1, "initialize", json!({"protocolVersion": "2025-11-25"}));
+    client.reply(1);
+    client.send(2, "tools/list", json!({}));
+    client.reply(2);
+    fs::write(&config, routes).unwrap();
+    home.install();
+    let start = Instant::now();
+    while client.relisted == 0 {
+        assert!(start.elapsed() < Duration::from_secs(45), "never switched");
+        client.read(Duration::from_millis(50));
+    }
+    client.send(3, "tools/list", json!({}));
+    let tools = client.reply(3)["result"]["tools"].clone();
+    assert_eq!(tools.as_array().unwrap().len(), 1, "{tools}");
+    assert_eq!(tools[0]["name"], "tally_mock");
+    client.call(4, 0);
+    assert!(client.reply(4).to_string().contains("Unknown tool"));
+    client.send(5, "tools/call", json!({"name": "tally_mock"}));
+    assert!(client.text(5).ends_with("call 1"));
+}
+
 /// Without a daemon the client's upstream servers are this process's own. It keeps its build
 /// rather than stop them.
 #[test]
@@ -320,7 +354,7 @@ fn a_build_that_lists_tools_differently_takes_the_old_names_first() {
     let home = Home::new();
     let _daemon = home.daemon(false);
     let state = home.0.join("state");
-    let last = json!({"session": null, "legacy_session": true, "servers": null, "blocked": [], "compact": false, "seen": {}});
+    let last = json!({"session": null, "legacy_session": true, "servers": null, "blocked": [], "surface": {}, "compact": false, "seen": {}});
     fs::write(&state, last.to_string()).unwrap();
     let serve = home.latch(&["mcp", "serve", "--compact"]);
     let mut shell = Command::new("/bin/sh");

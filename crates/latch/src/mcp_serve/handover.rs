@@ -16,11 +16,12 @@ use zeroize::Zeroizing;
 
 use super::admission::Admission;
 use super::catalog::Seen;
+use super::surface::Surface;
 use crate::daemon::session_client::HeldSession;
 use crate::daemon::update::{Approved, Watch};
 
 /// The form of [`State`]. A build only takes over from one that writes the form it reads.
-pub(crate) const STATE_FORM: u16 = 1;
+pub(crate) const STATE_FORM: u16 = 2;
 
 /// Longest state a new build reads.
 const MAX_STATE: u64 = 1 << 20;
@@ -36,6 +37,7 @@ pub(super) struct State {
     /// changed config or repo manifest applies to new sessions only.
     pub(super) servers: Option<Vec<String>>,
     pub(super) blocked: Vec<String>,
+    pub(super) surface: Surface,
     /// Whether the catalog the client was shown is the compact one. `None` if it saw none.
     pub(super) compact: Option<bool>,
     /// The tool definitions the client has read.

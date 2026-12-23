@@ -217,6 +217,16 @@ CREATE INDEX IF NOT EXISTS idx_mcp_tasks_status ON mcp_tasks(status);
 CREATE INDEX IF NOT EXISTS idx_mcp_tasks_created ON mcp_tasks(created_at_ms);
 "#;
 
+/// The tool behind each MCP call's audit events, by the call's own lease. Made when first
+/// written, and kept out of [`SCHEMA_DDL`] so adding it needs no version bump.
+pub(crate) const CALLS_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS mcp_calls (
+  lease_id  BLOB PRIMARY KEY,
+  tool      TEXT NOT NULL,
+  listed_as TEXT
+) STRICT, WITHOUT ROWID;
+"#;
+
 /// Initializes a connection without granting daemon migration rights.
 pub fn initialize(conn: &Connection) -> Result<(), StoreError> {
     initialize_file(

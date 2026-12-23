@@ -73,6 +73,11 @@ for crash-safe file locking. If an installer-managed executable can no longer
 run, use `sh scripts/install.sh --repair` after checking the target release.
 Repair cannot check the version of a broken executable.
 
+If you put an older binary in place by hand after latch was stopped for a day
+or more, start the newer daemon once first. Version 0.2.1 and earlier delete
+every stored MCP task older than 24 hours, including one a crash cut off
+before its unknown outcome reached the audit log.
+
 ### Automatic updates on macOS and Linux
 
 Choose one channel per user. The scheduler uses launchd on macOS or the

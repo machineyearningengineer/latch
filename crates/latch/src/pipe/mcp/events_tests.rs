@@ -69,7 +69,7 @@ impl Fixture {
     async fn call(&self, session: &SessionGrant, arguments: Value) -> Result<String, McpError> {
         let reply = self
             .router
-            .call_as("browser", "act", arguments, None, None, Some(session))
+            .call_as("browser", "act", arguments, None, None, None, Some(session))
             .await?;
         Ok(reply.content[0]["text"].as_str().unwrap().to_owned())
     }
@@ -263,6 +263,29 @@ async fn revoking_the_session_ends_its_stream() {
     assert_eq!(kept.word().await, "private");
     let refused = fix.stream(&session, Value::Null).ended().await;
     assert_eq!(refused.unwrap_err().code, FORBIDDEN);
+}
+
+/// A lease that lapsed, as over a day's idling, stops neither the session's calls nor its
+/// stream, whose lease lapses while it is open.
+#[tokio::test]
+async fn a_session_goes_on_past_its_first_lease() {
+    let fix = Fixture::new("");
+    let key = SessionKey::generate().unwrap();
+    let open = |ttl| {
+        fix.router
+            .open_session_for(key.public(), RouteScope::All, ttl)
+            .unwrap()
+    };
+    let idle = open(1);
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    assert!(fix.call(&idle, json!({})).await.is_ok());
+
+    let session = open(50);
+    let mut stream = fix.stream(&session, Value::Null);
+    stream.next("active").await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    fix.happens("later");
+    assert_eq!(stream.word().await, "later");
 }
 
 /// An event policy blocks is neither listed nor heard, and one the server lacks is its error.
