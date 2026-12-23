@@ -12,7 +12,7 @@
 
 use std::cmp::Ordering;
 
-use latch_kernel::PolicyLayer;
+use latch_kernel::{EvalContext, Evaluation, PolicyLayer, RequestTarget};
 
 /// `PolicyLayer::clone`, as the same bytes. A derived clone equals its
 /// original field by field, so only the sharing of memory differs, and that
@@ -135,4 +135,28 @@ impl Ranks {
 /// `PolicyLayer::eq`, for the layers [`compare`] takes.
 pub fn eq(a: &PolicyLayer, b: &PolicyLayer) -> bool {
     compare(a, b) == Ordering::Equal
+}
+
+/// What [`decided`] answers: the layer capped at 1 the first, any other the
+/// second.
+static mut DECIDED: Option<(Evaluation, Evaluation)> = None;
+
+/// Sets what [`decided`] answers from now on.
+pub fn decide(lowest: Evaluation, others: Evaluation) {
+    // SAFETY: Kani harnesses are single-threaded.
+    unsafe { DECIDED = Some((lowest, others)) }
+}
+
+/// `PolicyLayer::evaluate` as any function of the layer. A proof with two
+/// layers meets at most two values of it.
+pub fn decided(layer: &PolicyLayer, _: &RequestTarget, _: &EvalContext) -> Evaluation {
+    // SAFETY: Kani harnesses are single-threaded.
+    let Some((lowest, others)) = (unsafe { DECIDED }) else {
+        unreachable!("the harness sets what the layers decide")
+    };
+    if layer.max_budget_micros == Some(1) {
+        lowest
+    } else {
+        others
+    }
 }

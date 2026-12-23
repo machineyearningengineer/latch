@@ -112,6 +112,7 @@ const LOOP_BOUNDS: &[Entry] = &[
     // These reach no signature or digest, so they compare only short names,
     // or for the codec a chain's 64-byte fields or its whole encoding.
     entry!("law2_fail_closed::law2_missing_", 8, &[]),
+    entry!("law2_fail_closed::law2_policy_", 8, &[], NO_RULES),
     entry!("law2_fail_closed::law2_hop_", 146, &[], NO_RULES),
     entry!("law6_attenuation::law6_subset_", 8, &[]),
     entry!("law6_attenuation::law6_encodes_as_written_a_", 370, &[]),
@@ -127,8 +128,7 @@ const LOOP_BOUNDS: &[Entry] = &[
         }]
     ),
     entry!("law7_witness::law7_every_", 8, &[]),
-    entry!("law7_witness::law7_witness_", 146, &[], NO_RULES),
-    entry!("law7_witness::law7_broken_", 146, &[], NO_RULES),
+    entry!("law7_witness::law7_", 146, &[], NO_RULES),
     entry!("law3_path::law3_accepted_", 4, path_loops!(6, 4)),
     entry!("law3_path::law3_canonical_", 4, path_loops!(6, 4)),
     entry!("law3_path::law3_leading_", 4, path_loops!(6, 4)),

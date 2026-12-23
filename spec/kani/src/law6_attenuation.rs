@@ -9,9 +9,12 @@
 //! The kernel reads route scopes only through `RouteScope::is_subset_of`, and
 //! copies, signs, encodes and returns them. That splits the law:
 //!
-//! 1. `law6_subset_*`: `is_subset_of` is set inclusion, for scopes of up to
-//!    two routes with two-letter names. The first letter is fixed, so the
-//!    order of a set is a constant; the second is any;
+//! 1. `law6_subset_is_set_inclusion`: `is_subset_of` answers what
+//!    `BTreeSet::is_subset` does for two scopes that name routes, whatever
+//!    that is; every scope is within all routes, and all routes are within no
+//!    scope that names some. That the standard library's `is_subset` is set
+//!    inclusion is assumed; `tests/exhaustive_lease.rs` checks it on every
+//!    pair of sets of up to four routes;
 //! 2. `law6_widening_refused_*`: a caveat that widens is refused, whatever
 //!    `is_subset_of` answers and whenever it answers no;
 //! 3. `law6_attenuates_as_written_*`: any other caveat gives exactly the
@@ -38,8 +41,10 @@
 //! Signatures are ideal: these proofs assume Ed25519 is unforgeable and do
 //! not cover the curve arithmetic.
 
+use std::alloc::Allocator;
 use std::collections::BTreeSet;
 use std::mem::ManuallyDrop;
+use std::ptr;
 
 use latch_kernel::{
     ALG_ED25519_V1, CaveatBlock, CaveatSpec, LeaseChain, LeaseError, LeaseId, PublicKeyBytes,
@@ -286,98 +291,45 @@ fn only<const N: usize>(names: [[u8; 2]; N]) -> RouteScope {
     RouteScope::Only(set)
 }
 
-/// `is_subset_of` for `child` within `parent`, each a list of different
-/// names.
-fn subset<const C: usize, const P: usize>(child: [[u8; 2]; C], parent: [[u8; 2]; P]) -> bool {
-    let mut expected = true;
-    for c in child {
-        let mut found = false;
-        for p in parent {
-            found |= c[0] == p[0] && c[1] == p[1];
-        }
-        expected &= found;
-    }
-    let (child, parent) = (
-        ManuallyDrop::new(only(child)),
-        ManuallyDrop::new(only(parent)),
-    );
-    assert!(child.is_subset_of(&parent) == expected);
-    expected
-}
-
 fn a() -> [u8; 2] {
     [b'a', letter()]
 }
 
-fn b() -> [u8; 2] {
-    [b'b', letter()]
+/// The sets `BTreeSet::is_subset` was asked about, and its answer.
+static mut ASKED: Option<(*const u8, *const u8)> = None;
+static mut SUBSET: bool = false;
+
+/// `BTreeSet::is_subset` with a chosen answer.
+#[allow(dead_code)] // Reached only through `#[kani::stub]`.
+fn is_subset<T: Ord, A: Allocator + Clone>(this: &BTreeSet<T, A>, other: &BTreeSet<T, A>) -> bool {
+    // SAFETY: Kani harnesses are single-threaded.
+    unsafe {
+        ASKED = Some((ptr::from_ref(this).cast(), ptr::from_ref(other).cast()));
+        SUBSET
+    }
 }
 
-fn c() -> [u8; 2] {
-    [b'c', letter()]
-}
-
-macro_rules! subset_proof {
-    ($($name:ident $body:block)+) => {$(
-        allocating! {
-            #[kani::unwind(5)]
-            #[kani::stub(core::slice::memchr::memchr, crate::stubs::memchr)]
-            #[kani::stub(
-                <&str as core::str::pattern::Pattern>::is_contained_in,
-                crate::stubs::str_contains
-            )]
-            fn $name() $body
-        }
-    )+};
-}
-
-subset_proof! {
-    law6_subset_of_all_and_none {
-        let one = ManuallyDrop::new(only([a()]));
-        let two = ManuallyDrop::new(only([a(), b()]));
-        let none = ManuallyDrop::new(RouteScope::Only(BTreeSet::new()));
+allocating! {
+    #[kani::unwind(5)]
+    #[kani::stub(std::collections::BTreeSet::is_subset, is_subset)]
+    fn law6_subset_is_set_inclusion() {
+        let scopes = [(); 2].map(|()| ManuallyDrop::new(RouteScope::Only(BTreeSet::new())));
+        let [child, parent] = &scopes;
+        let (RouteScope::Only(asked), RouteScope::Only(within)) = (&**child, &**parent) else {
+            panic!("both name routes");
+        };
+        let answer = kani::any();
+        // SAFETY: Kani harnesses are single-threaded.
+        unsafe { SUBSET = answer };
+        assert!(child.is_subset_of(parent) == answer);
+        // SAFETY: as above.
+        let sets = unsafe { ASKED };
+        assert!(sets == Some((ptr::from_ref(asked).cast(), ptr::from_ref(within).cast())));
         assert!(RouteScope::All.is_subset_of(&RouteScope::All));
-        assert!(one.is_subset_of(&RouteScope::All) && two.is_subset_of(&RouteScope::All));
-        assert!(none.is_subset_of(&RouteScope::All) && none.is_subset_of(&none));
-        assert!(none.is_subset_of(&one) && none.is_subset_of(&two));
-        assert!(!RouteScope::All.is_subset_of(&one) && !RouteScope::All.is_subset_of(&two));
-        assert!(!RouteScope::All.is_subset_of(&none));
-        assert!(!one.is_subset_of(&none) && !two.is_subset_of(&none));
-        kani::cover!(true, "every pair is checked");
-    }
-    law6_subset_of_one_route {
-        let within = subset([a()], [a()]);
-        kani::cover!(within, "the same route");
-        kani::cover!(!within, "another route");
-        subset([a()], [b()]);
-        subset([b()], [a()]);
-        subset([a(), b()], [a()]);
-        subset([a(), b()], [b()]);
-        kani::cover!(true, "every order is checked");
-    }
-    law6_subset_one_of_two_routes {
-        // Below both, the first, between, the second, above both.
-        subset([a()], [b(), c()]);
-        let first = subset([a()], [a(), b()]);
-        kani::cover!(first, "the first of the two");
-        subset([b()], [a(), c()]);
-        let second = subset([b()], [a(), b()]);
-        kani::cover!(second, "the second of the two");
-        kani::cover!(!second, "neither");
-        subset([c()], [a(), b()]);
-        kani::cover!(true, "every order is checked");
-    }
-    law6_subset_two_of_two_routes {
-        let within = subset([a(), b()], [a(), b()]);
-        kani::cover!(within, "the same two");
-        kani::cover!(!within, "at least one other");
-        subset([a(), b()], [a(), c()]);
-        subset([a(), b()], [b(), c()]);
-        subset([a(), c()], [a(), b()]);
-        subset([b(), c()], [a(), b()]);
-        subset([a(), c()], [b(), c()]);
-        subset([b(), c()], [a(), c()]);
-        kani::cover!(true, "every order of three names is checked");
+        assert!(child.is_subset_of(&RouteScope::All));
+        assert!(!RouteScope::All.is_subset_of(parent));
+        kani::cover!(answer, "within");
+        kani::cover!(!answer, "not within");
     }
 }
 

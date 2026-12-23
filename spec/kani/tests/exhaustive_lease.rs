@@ -196,3 +196,31 @@ fn law6_every_flipped_signature_bit_is_refused() {
         );
     }
 }
+
+/// The Kani proof takes `BTreeSet::is_subset` as set inclusion; this checks
+/// it, through `is_subset_of`, on every pair of sets of up to four routes.
+/// Two of the names are a prefix of another.
+#[test]
+fn law6_is_subset_of_is_set_inclusion() {
+    const ROUTES: [&str; 4] = ["a", "ab", "b", "bc"];
+    let scope = |bits: u8| {
+        RouteScope::Only(
+            (0..4)
+                .filter(|i| bits & (1 << i) != 0)
+                .map(|i| RouteKey::parse(ROUTES[i]).unwrap())
+                .collect(),
+        )
+    };
+    assert!(RouteScope::All.is_subset_of(&RouteScope::All));
+    for child in 0..16 {
+        assert!(scope(child).is_subset_of(&RouteScope::All));
+        assert!(!RouteScope::All.is_subset_of(&scope(child)));
+        for parent in 0..16 {
+            assert_eq!(
+                scope(child).is_subset_of(&scope(parent)),
+                child & !parent == 0,
+                "{child:04b} within {parent:04b}"
+            );
+        }
+    }
+}

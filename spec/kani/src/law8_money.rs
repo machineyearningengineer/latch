@@ -8,7 +8,7 @@
 //! 1. `law8_formats_as_written_*`: every amount formats as its digits;
 //! 2. `law8_written_parses_exactly_*`: those digits parse to the amount and
 //!    the currency;
-//! 3. `law8_currency_must_match`: a currency matches itself and no other.
+//! 3. `law8_currency_must_match_*`: a currency matches itself and no other.
 //!
 //! Bounds: amounts below 1,000 units (`10^9` micros), so 1 to 3 whole digits
 //! and 2 to 6 fraction digits; currencies of 3 or 4 upper-case letters. Every
@@ -84,7 +84,7 @@ fn written_parses_exactly<const W: usize, const F: usize, const C: usize, const 
 
 macro_rules! amounts {
     ($formats:ident, $parses:ident, $whole:literal, $fraction:literal) => {
-        money_proof! { 9, fn $formats() {
+        money_proof! { 10, fn $formats() {
             formats_as_written::<$whole, $fraction, 3, { $whole + $fraction + 5 }>();
             formats_as_written::<$whole, $fraction, 4, { $whole + $fraction + 6 }>();
             kani::cover!(true, "an amount of this shape");
@@ -209,11 +209,21 @@ fn currency_must_match<const A: usize, const B: usize>() -> bool {
     equal
 }
 
-money_proof! { 9, fn law8_currency_must_match() {
-    let three = currency_must_match::<3, 3>();
-    kani::cover!(three, "the same currency");
-    kani::cover!(!three, "another currency of the same length");
-    currency_must_match::<4, 4>();
+money_proof! { 9, fn law8_currency_must_match_3_3() {
+    let equal = currency_must_match::<3, 3>();
+    kani::cover!(equal, "the same currency");
+    kani::cover!(!equal, "another currency of the same length");
+} }
+money_proof! { 9, fn law8_currency_must_match_4_4() {
+    let equal = currency_must_match::<4, 4>();
+    kani::cover!(equal, "the same currency");
+    kani::cover!(!equal, "another currency of the same length");
+} }
+money_proof! { 9, fn law8_currency_must_match_3_4() {
     currency_must_match::<3, 4>();
+    kani::cover!(true, "a longer currency");
+} }
+money_proof! { 9, fn law8_currency_must_match_4_3() {
     currency_must_match::<4, 3>();
+    kani::cover!(true, "a shorter currency");
 } }
