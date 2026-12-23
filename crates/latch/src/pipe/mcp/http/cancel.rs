@@ -522,4 +522,14 @@ mod tests {
             .await
             .expect("the return waited for a forget that never ran");
     }
+
+    /// One-off CLI calls without the daemon share a route's upstream session, so their processes
+    /// must not share request ids: one's cancel would stop the other's call.
+    #[test]
+    fn processes_start_their_request_ids_apart() {
+        let first = super::super::first_request_id;
+        let starts: std::collections::BTreeSet<_> = (0..64).map(|_| first()).collect();
+        assert_eq!(starts.len(), 64);
+        assert!(starts.iter().all(|id| (1..1 << 40).contains(id)));
+    }
 }

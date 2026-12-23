@@ -2,12 +2,12 @@
 
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::time::Duration;
+use std::process::{Child, Stdio};
+use std::time::{Duration, Instant};
 
 use latch_kernel::brand;
 
-use crate::daemon::ipc::{DataRequest, DataResponse, send_data};
+use crate::daemon::ipc::{DataRequest, DataResponse, is_daemon_alive, send_data};
 use crate::process::scrubbed_command;
 
 /// A service manager that `latch up --install-agent` set up for the daemon.
@@ -126,6 +126,22 @@ pub async fn restart_via_manager(data_sock: &Path) -> Option<Result<String, Stri
     Some(Err(format!(
         "daemon did not become ready after {program} restart"
     )))
+}
+
+/// Whether a daemon answers, after `latch up` started one as `child`. A busy machine gets 15 s
+/// while `child` runs. Once it has ended, only another `latch up` that was first can answer.
+pub(crate) async fn comes_up(child: &mut Child, data_sock: &Path) -> bool {
+    let start = Instant::now();
+    loop {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if is_daemon_alive(data_sock).await {
+            return true;
+        }
+        let runs = child.try_wait().is_ok_and(|ended| ended.is_none());
+        if start.elapsed() >= Duration::from_secs(if runs { 15 } else { 2 }) {
+            return false;
+        }
+    }
 }
 
 #[cfg(test)]
