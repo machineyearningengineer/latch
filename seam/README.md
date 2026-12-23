@@ -52,11 +52,12 @@ names the stage that produced it.
 1. **parse**: at most 1 MiB of UTF-8 with no byte order mark; no duplicate
    keys, lone surrogates, unescaped control characters, fractions,
    exponents, `-0` or integers above 2^53 - 1; at most 32 levels deep.
-2. **schema**: the validator for the message, then two rules a schema
+2. **schema**: the validator for the message, then the rules a schema
    cannot state: every origin (`origin`, `initiator`) is in its WHATWG
    serialization, so one origin has one spelling; and a descriptor's `url`
    has exactly its `origin` as scheme and authority, or is `about:blank`
-   (never for a WebSocket).
+   (never for a WebSocket). A session lease's `parent_expires_at_ms` is
+   never before its `expires_at_ms`, and never without `parent_lease_id`.
 3. **auth**: envelopes and the handshake proof (below).
 4. **meaning**: checks against the receiver's state: generation and
    capabilities, then for decisions and approvals expiry, operation,
@@ -112,6 +113,12 @@ schema-stage rules, plus browser cookie rules and a 524272-byte limit
 (`parse.too_large`). The relay host then checks an opened jar against the
 recipe for its site with `check_jar_contents`: an item the recipe does not
 name is `meaning.not_in_recipe`.
+
+Before any policy, the provider checks the lease a descriptor names
+against its own records (`lease_denies`, `leaseDenies`): `revoked`, then
+`not_granted`. A `Descriptor` fixture's context may hold those records
+(`issued_leases`) and the `deny` reason both runners must compute (absent
+when policy decides).
 
 ## Signatures
 

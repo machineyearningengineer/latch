@@ -206,12 +206,17 @@ export function decodeBytes(message, bytes) {
   if (checked && !([checked.origin, checked.initiator].every((o) => typeof o !== 'string' || canonicalOrigin(o)) && urlAtOrigin(checked))) {
     fail('schema.invalid')
   }
+  if (message === 'SessionLease' && !parentOutlives(value)) fail('schema.invalid')
   if (message === 'SyncReply' && !syncStateConsistent(value.state)) fail('schema.invalid')
   if ((message === 'SiteRecipe' || message === 'JarContents') && !(recipeOriginsCanonical(value) && recipeWellFormed(message, value))) {
     fail('schema.invalid')
   }
   return value
 }
+
+/** A session lease that gives its parent's expiry names that parent and does not outlive it. */
+const parentOutlives = (lease) =>
+  lease.parent_expires_at_ms === undefined || (lease.parent_lease_id !== undefined && lease.expires_at_ms <= lease.parent_expires_at_ms)
 
 /** A sync state a relay host can hold: a locked switch is off, and each site appears once. */
 function syncStateConsistent(state) {
@@ -670,6 +675,22 @@ export function leaseRefusal(request, state) {
   const scopesCovered = request.scopes.every((sc) => grant.scopes.includes(sc))
   if (grant.expired || !identitiesCovered || !scopesCovered) return 'not_granted'
   return null
+}
+
+/**
+ * Why the provider denies a descriptor before any policy, or null. `lease`
+ * is its record of the lease the descriptor names ({identities, revoked,
+ * expires_at_ms, parent_expires_at_ms}) or undefined. No lease or a revoked
+ * one is `revoked`; an expired one, or an Identity it does not cover, is
+ * `not_granted`. For a page descriptor alone the lease counts until its
+ * parent expires: the relay host asks past expiry only while the agent's
+ * handoff waits, which the provider cannot see.
+ */
+export function leaseDenies(descriptor, lease, nowMs) {
+  if (descriptor.type !== 'action' && descriptor.type !== 'page') return null
+  if (!lease || lease.revoked) return 'revoked'
+  const ends = (descriptor.type === 'page' ? lease.parent_expires_at_ms : undefined) ?? lease.expires_at_ms
+  return nowMs >= ends || !lease.identities.includes(descriptor.identity) ? 'not_granted' : null
 }
 
 /**

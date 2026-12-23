@@ -8,12 +8,12 @@
  */
 export type AccessibleName = string;
 /**
- * Input the driver dispatches.
+ * What the agent asks the driver to do: input it dispatches, or a read that returns page content (read, snapshot, screenshot; class read).
  *
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "ActionOp".
  */
-export type ActionOp = "click" | "key" | "type" | "fill" | "upload" | "navigate";
+export type ActionOp = "click" | "key" | "type" | "fill" | "upload" | "navigate" | "read" | "snapshot" | "screenshot";
 /**
  * The site adapter that read the evidence.
  *
@@ -276,12 +276,12 @@ export type FieldName = string;
  */
 export type FieldNames = FieldName[];
 /**
- * A read that changes nothing.
+ * What an observe connection may ask for: control status and its events. Neither returns page content; a read that does is an action.
  *
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "ObserveOp".
  */
-export type ObserveOp = "status" | "screenshot" | "snapshot" | "read" | "events";
+export type ObserveOp = "status" | "events";
 /**
  * Something the page does by itself, seen through CDP's Fetch domain or target auto-attach.
  *
@@ -501,7 +501,7 @@ export type ToolVersion = string;
  */
 export type Nonce = string;
 /**
- * What a connection may do: act (any operation, each authorized under C3) or observe (status and events only).
+ * What a connection may do: act (any operation, page reads included, each authorized under C3) or observe (status and events only, never page content).
  *
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "Scope".
@@ -1588,4 +1588,8 @@ export interface SessionLease {
   session_key: PublicKey;
   issued_at_ms: Uint53;
   expires_at_ms: Uint53;
+  /**
+   * A non-negative integer that JavaScript represents exactly (at most 2^53 - 1). Larger values, such as money, are decimal strings.
+   */
+  parent_expires_at_ms?: number;
 }

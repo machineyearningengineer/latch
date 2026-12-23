@@ -9,7 +9,7 @@ use latch_seam::decode::b64url_encode;
 
 use super::build::{self, Auth};
 use super::reject::{auth, auth_msg, env, value, with, without};
-use super::{CLOSED, Case, Input, bytes32};
+use super::{CLOSED, Case, Input, NOW_MS, bytes32};
 
 pub fn cases() -> Vec<Case> {
     let action = build::action();
@@ -25,6 +25,8 @@ pub fn cases() -> Vec<Case> {
     stripped["hello"]["capabilities"] = json!(["seam.core"]);
     let mut malformed = Auth::new("unix");
     malformed.lease = with(base.lease.clone(), &["identities"], json!([]));
+    let mut outlives = Auth::new("unix");
+    outlives.lease = build::lease_with_parent_expiry(NOW_MS + 3_600_000 - 1);
     let driver_changed = with(build::page_held(), &["ticket"], json!("t-4-20"));
     let sd = |d: &serde_json::Value| build::signed("provider", PayloadType::Decision, d);
     let sa = |a: &serde_json::Value| build::signed("provider", PayloadType::Approval, a);
@@ -217,6 +219,15 @@ pub fn cases() -> Vec<Case> {
             "A page-initiated request carries the current driver's ticket.",
             without(page, "ticket"),
         ),
+        value(
+            "descriptor-observe-snapshot",
+            Descriptor,
+            E::SchemaInvalid,
+            "Page content is never an observe descriptor, which gets no decision.",
+            json!({
+                "type": "observe", "identity": "work", "lease_id": "lease-1", "op": "snapshot", "connection_id": "conn-3", "at_ms": NOW_MS,
+            }),
+        ),
         auth_msg(
             "auth-capabilities-changed",
             E::AuthBadSignature,
@@ -249,6 +260,29 @@ pub fn cases() -> Vec<Case> {
             E::SchemaInvalid,
             "A correctly signed lease that names no identity still fails the schema.",
             &malformed,
+        ),
+        auth(
+            "auth-lease-outlives-parent",
+            E::SchemaInvalid,
+            "A correctly signed lease that expires after its parent.",
+            &outlives,
+        ),
+        value(
+            "session-lease-outlives-parent",
+            SessionLease,
+            E::SchemaInvalid,
+            "A lease never outlives its parent, here by the smallest step.",
+            build::lease_with_parent_expiry(NOW_MS + 3_600_000 - 1),
+        ),
+        value(
+            "session-lease-parent-expiry-without-parent",
+            SessionLease,
+            E::SchemaInvalid,
+            "A parent's expiry means nothing without the parent it belongs to.",
+            without(
+                build::lease_with_parent_expiry(NOW_MS + 3_600_000),
+                "parent_lease_id",
+            ),
         ),
         value(
             "session-lease-no-identities",

@@ -6,9 +6,9 @@
 //! returns the same tag for the same input.
 
 use crate::types::{
-    AdapterEvidence, Approval, Capability, ConsequenceClass, Decision, DispatchAck, ErrorTag,
-    Heartbeat, LeaseRefusal, LeaseReply, LeaseRequest, Member, Receipt, Revoke, Scope, SyncFrame,
-    SyncOutcome, SyncReply,
+    AdapterEvidence, Approval, Capability, ConsequenceClass, Decision, DenyReason, Descriptor,
+    DispatchAck, ErrorTag, Heartbeat, LeaseRefusal, LeaseReply, LeaseRequest, Member, Receipt,
+    Revoke, Scope, SyncFrame, SyncOutcome, SyncReply,
 };
 
 /// Version and capability negotiation for an `auth` frame against the
@@ -483,6 +483,52 @@ pub fn lease_refusal(request: &LeaseRequest, state: &LeaseState<'_>) -> Option<L
     let scopes_covered = request.scopes.0.iter().all(|s| grant.scopes.contains(s));
     if grant.expired || !identities_covered || !scopes_covered {
         return Some(LeaseRefusal::NotGranted);
+    }
+    None
+}
+
+/// A session lease the provider issued, as it stands when a descriptor
+/// naming it arrives.
+#[derive(Clone, Copy, Debug)]
+pub struct IssuedLease<'a> {
+    pub identities: &'a [&'a str],
+    /// A revoke covers the lease or a parent of it.
+    pub revoked: bool,
+    pub expires_at_ms: u64,
+    /// The signed lease's `parent_expires_at_ms`.
+    pub parent_expires_at_ms: Option<u64>,
+}
+
+/// Why the provider denies a descriptor before any policy: `lease` is its
+/// own record of the lease the descriptor names, if it names one and there
+/// is one. `None` means policy decides (or, for `observe` and `human`, that
+/// nothing does).
+///
+/// - no such lease, or a revoked one: `revoked`;
+/// - an Identity the lease does not cover: `not_granted`;
+/// - an expired lease: `not_granted`. For a `page` descriptor alone, the
+///   lease counts until its parent expires, so a sign-in page keeps working
+///   while the agent's handoff waits. The provider cannot see that wait and
+///   relies on the relay host to ask past expiry only during one.
+pub fn lease_denies(
+    descriptor: &Descriptor,
+    lease: Option<&IssuedLease<'_>>,
+    now_ms: u64,
+) -> Option<DenyReason> {
+    let (identity, page) = match descriptor {
+        Descriptor::Action { identity, .. } => (identity, false),
+        Descriptor::Page { identity, .. } => (identity, true),
+        Descriptor::Observe { .. } | Descriptor::Human { .. } => return None,
+    };
+    let Some(lease) = lease.filter(|l| !l.revoked) else {
+        return Some(DenyReason::Revoked);
+    };
+    let ends = match lease.parent_expires_at_ms {
+        Some(parent) if page => parent,
+        _ => lease.expires_at_ms,
+    };
+    if now_ms >= ends || !lease.identities.contains(&identity.as_str()) {
+        return Some(DenyReason::NotGranted);
     }
     None
 }

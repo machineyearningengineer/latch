@@ -93,7 +93,9 @@ never sees, so latch cannot sign each one. Instead:
    C3. A reconnect repeats the handshake. A copied lease without the key is
    useless.
 4. Status and event subscriptions use the same handshake with an `observe`
-   scope.
+   scope. That scope is status and events only: the relay host refuses
+   anything else on such a connection. Page reads and screenshots need
+   `act` and a decision (C3).
 
 **Two topologies**, both supported and tested:
 
@@ -175,10 +177,18 @@ never sees, so latch cannot sign each one. Instead:
   until that wait ends, and one with an `observe` scope. They get control
   status and events (and the handoff its answer), never page content or an
   operation. This saves a sign-in longer than a lease, and a watcher that
-  would drop every hour. The built-in provider reads its grants, so it can
-  tell. A latch session lease carries its parent's ID but not its expiry,
-  so with latch the relay host closes both until the contract says how it
-  learns that. A revoke or an expired parent ends both (C5).
+  would drop every hour.
+- The relay host knows the parent is live in one of two ways. The built-in
+  provider reads its own grants. With latch, the signed lease carries
+  `parent_expires_at_ms`, when its parent expires, and both connections
+  close at that time at the latest. Latch always sets it. A lease without
+  it gets neither exception. It is never earlier than the lease's own
+  `expires_at_ms` and never present without `parent_lease_id`
+  (`schema.invalid`).
+- A revoke that covers the lease or its parent ends both connections as
+  soon as the relay host applies it (C5), whatever `parent_expires_at_ms`
+  says. An expired parent sends no revoke, which is why the lease says when
+  that is.
 - A revoke (C5) applies to every lease issued for its target, whenever it
   was issued. Latch logs the revoke before it refuses further requests,
   so a lease issued after the revoke is logged never exists, and one
@@ -386,22 +396,30 @@ what they mean (Formal models).
 - Relay sends a **descriptor** for everything that happens, in four
   variants, each attributed differently:
   - `action`: input the driver dispatches (click, key, type, fill, upload,
-    navigate). Carries op, Identity, the `lease_id` the connection was
+    navigate), or a read that returns page content (read, snapshot,
+    screenshot). A read has class `read` and needs its verdict before any
+    content is returned, so the matrix can ask about one on a site without a
+    grant. It names the ticket the relay host issued last and does not use
+    it up. Carries op, Identity, the `lease_id` the connection was
     bound to at the handshake, origin, URL (see below), target role and
     accessible name, field names (never values), consequence class, epoch,
     ticket and `operation_id`. An input to a password field carries
     `password_field: true`; a login carries `login: restore` when it loads
     a login the relay host already holds (C2), and `credentials` (the default)
     when it enters them. Sent before dispatch.
-  - `observe`: reads, screenshots, snapshots and status. No ticket;
-    attributed to the connection and its `lease_id`.
+  - `observe`: control status and events, the same two things the `observe`
+    scope covers (C1). No page content and no ticket; attributed to the
+    connection and its `lease_id`, and answered with no decision. After a
+    lease expires these are all that is left, on the connections C1 keeps
+    open.
   - `page`: requests, navigations and WebSockets the page makes by itself,
     seen through Fetch. Its origin is the destination's; `initiator` is
     the origin that made it. A WebSocket is reported by its handshake URL,
     `wss` as `https` and `ws` as `http`, so standing grants by origin apply
-    unchanged. Attributed to the epoch's current driver and carries that
-    driver's ticket and `lease_id` (none while a person drives), so a
-    decision or approval for it is void once the driver changes.
+    unchanged. It carries the epoch's ticket and the `lease_id` of the agent
+    it is attributed to, so a decision or approval for it is void once the
+    driver changes. Who that is, and when the relay host asks at all, is
+    under [Requests a page makes by itself](#requests-a-page-makes-by-itself).
   - `human`: what a person does in the viewer. Attributed to the person and
     never sent for agent policy.
   Every origin (a descriptor's, its initiator's, a decision's or an
@@ -469,6 +487,37 @@ what they mean (Formal models).
   Those steps are human steps ("you do this"), never guaranteed transaction
   approval.
 
+#### Requests a page makes by itself
+
+Only the relay host knows who drives, from its own state. For a request a
+page makes by itself it goes by who drove last, never by a missing lease:
+
+| Who drove last | What the relay host does |
+|---|---|
+| An agent, still connected or not | Asks the provider with that agent's lease and the epoch's ticket. Once the lease has expired or been revoked, or cannot be checked, it refuses the request and asks no one |
+| An agent whose `handoff` waits for a person | The same, but until the lease's `parent_expires_at_ms`: a sign-in page polls while the person approves on a phone, and that can outlast a lease |
+| A person, their viewer still connected or not | Lets it through and asks no one, until an agent takes control again |
+
+- An agent that clicks and then disconnects still gets the page load it
+  caused. That gives it nothing new: with the same lease it could reconnect
+  and act.
+- **What a provider answers** before any policy (`lease_denies` /
+  `leaseDenies`): a descriptor with no `lease_id`, an unknown lease or a
+  revoked one is denied as `revoked`; an Identity the lease does not cover,
+  or an expired lease, as `not_granted`. A missing lease does not prove that
+  a person drives: a timer, worker or socket an agent left behind can fire
+  after its lease ends.
+- **One exception.** On an expired lease whose parent is live, a provider
+  still decides a `page` descriptor, never an `action`. It cannot see
+  whether a handoff waits, so it relies on the relay host to ask past expiry
+  only then.
+- A refused request is not kept and sent later.
+- **Limit.** Once a person takes over, a request an agent planted earlier (a
+  timer, a service worker, a script it ran) cannot be told apart from the
+  person's own browsing, and goes through. A person who does not trust what
+  the agent left should close the tab and open the site again; a service
+  worker can outlast even that.
+
 #### Policy matrix
 
 One table for both providers. Precedence when rules overlap: deny, then
@@ -507,6 +556,15 @@ operation the person's relaxation does not name is decided as at
   the person can see and revoke.
 - Missing login: load a synced jar if one exists; otherwise send one private
   notification that opens live sign-in. Never ask twice for the same thing.
+- The inbox links a human step to the step itself without the relay host
+  sending an address. A gate decision's `request_id` is the handle, and both
+  sides hold it. The person sets the relay viewer's address in latch; the
+  inbox opens it with the fragment `#step=<request_id>`, and the viewer
+  shows the Identity and page of the operation that gate belongs to, or
+  just opens if it no longer waits. With no address set there is no link.
+  The handle only points at a step and grants nothing: the viewer
+  authenticates the person as always. An address from the relay host would
+  let a compromised one send a person anywhere, so latch accepts none.
 - Built-in mode uses relay's viewer and approval socket.
 
 ### C5. Revocation and events
@@ -516,8 +574,8 @@ operation the person's relaxation does not name is decided as at
   share route.
 - The time bound holds only while the provider channel is connected. The
   relay host expects a heartbeat every 5 seconds. After 15 seconds of
-  silence it stops admitting anything that needs a provider decision
-  (everything except `observe`, and a person in the viewer) until the
+  silence it stops admitting everything but status, events and a person in
+  the viewer, so page reads and screenshots stop too, until the
   channel is back and it has synced the provider's revocation log to the
   latest sequence number. A heartbeat, revoke or revocation log answer
   that shows a missed entry (`meaning.sequence_gap`) has the same effect:

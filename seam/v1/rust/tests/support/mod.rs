@@ -16,6 +16,7 @@
 #![allow(dead_code)]
 
 pub mod accept;
+pub mod attribution;
 pub mod build;
 pub mod ed25519;
 pub mod lease;
@@ -289,6 +290,7 @@ pub fn run(fixture: &Value, keys: &BTreeMap<String, VerifyingKey>) -> Result<(),
                 lease::check_refusal(&request, st, ctx.get("refusal"));
             }
         }
+        Target::Descriptor => attribution::check(&from(&value), ctx, now_ms),
         Target::SyncToHost => {
             if let SyncToHost::Frame { frame } = from(&value) {
                 sync::run_frame(&frame, ctx, &trusted, now_ms)?;

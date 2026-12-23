@@ -10,14 +10,17 @@
       "description": "The target element's accessible name, truncated by the relay host after it redacts any URL in it as it redacts a descriptor's url. Never a field value."
     },
     "ActionOp": {
-      "description": "Input the driver dispatches.",
+      "description": "What the agent asks the driver to do: input it dispatches, or a read that returns page content (read, snapshot, screenshot; class read).",
       "enum": [
         "click",
         "key",
         "type",
         "fill",
         "upload",
-        "navigate"
+        "navigate",
+        "read",
+        "snapshot",
+        "screenshot"
       ]
     },
     "AdapterEvidence": {
@@ -256,7 +259,7 @@
       "description": "What the relay host reports for everything that happens in a browser (SEAM C3), in four variants with different attribution.",
       "oneOf": [
         {
-          "description": "Input the driver dispatches. Sent before dispatch.",
+          "description": "Something the agent asks the driver to do: input, or a read that returns page content (class read). Sent before dispatch, and decided before any content is returned.",
           "type": "object",
           "additionalProperties": false,
           "required": [
@@ -329,7 +332,7 @@
           }
         },
         {
-          "description": "A read, screenshot, snapshot or status. No ticket; attributed to the connection.",
+          "description": "Control status or its events, never page content. No ticket; attributed to the connection. The provider sends no decision for it.",
           "type": "object",
           "additionalProperties": false,
           "required": [
@@ -372,7 +375,7 @@
           }
         },
         {
-          "description": "A request or navigation the page makes by itself. Attributed to the epoch's current driver and carries that driver's ticket, so a decision or approval for it is void once the driver changes.",
+          "description": "A request or navigation the page makes by itself after an agent drove. Carries that agent's lease and the epoch's ticket, so a decision or approval for it is void once the driver changes.",
           "type": "object",
           "additionalProperties": false,
           "required": [
@@ -399,7 +402,7 @@
             },
             "lease_id": {
               "$ref": "#/$defs/Id",
-              "description": "The session lease of the epoch's current driver. Absent when a person drives."
+              "description": "The session lease of the agent that drove last. A provider denies a page descriptor without one (reason revoked): a missing lease does not prove that a person drives."
             },
             "op": {
               "$ref": "#/$defs/PageOp"
@@ -890,12 +893,9 @@
       "description": "32 random bytes, canonical unpadded base64url."
     },
     "ObserveOp": {
-      "description": "A read that changes nothing.",
+      "description": "What an observe connection may ask for: control status and its events. Neither returns page content; a read that does is an action.",
       "enum": [
         "status",
-        "screenshot",
-        "snapshot",
-        "read",
         "events"
       ]
     },
@@ -2883,7 +2883,7 @@
       ]
     },
     "Scope": {
-      "description": "What a connection may do: act (any operation, each authorized under C3) or observe (status and events only).",
+      "description": "What a connection may do: act (any operation, page reads included, each authorized under C3) or observe (status and events only, never page content).",
       "enum": [
         "act",
         "observe"
@@ -2940,6 +2940,10 @@
         },
         "expires_at_ms": {
           "$ref": "#/$defs/Uint53"
+        },
+        "parent_expires_at_ms": {
+          "$ref": "#/$defs/Uint53",
+          "description": "When the parent lease or grant expires: never earlier than expires_at_ms, and present only with parent_lease_id (schema.invalid otherwise). After the lease itself expires, the relay host keeps two kinds of connection open until this time, for status and events only (SEAM C1). Absent, it closes them when the lease expires."
         }
       }
     },

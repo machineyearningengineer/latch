@@ -4,6 +4,8 @@ import type {
   Capability,
   ChannelBinding,
   Decision,
+  DenyReason,
+  Descriptor,
   Envelope,
   ErrorTag,
   Generation,
@@ -188,6 +190,15 @@ export function checkLeaseRequest(
   generation: string,
   capabilities: string[],
 ): string[]
+/** A session lease the provider issued; `revoked` if a revoke covers it or a parent. */
+export interface IssuedLease {
+  identities: string[]
+  revoked: boolean
+  expires_at_ms: number
+  parent_expires_at_ms?: number
+}
+/** Why the provider denies a descriptor before any policy, or null. */
+export function leaseDenies(descriptor: Descriptor, lease: IssuedLease | undefined, nowMs: number): DenyReason | null
 export interface LeaseGrant {
   agent: string
   identities: string[]
