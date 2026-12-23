@@ -173,6 +173,7 @@ fn held<'a>(
         origin: op.origin,
         class: seam_class(op.class),
         epoch: op.epoch,
+        driver_since: None,
         ticket: Some(op.ticket),
         request_id: gate.map(|g| g.request_id.as_str()),
         decision_id: gate.map(|g| g.decision_id.as_str()),

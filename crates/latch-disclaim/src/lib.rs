@@ -210,10 +210,16 @@ mod tests {
     use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
     use std::process::Command;
+    use std::sync::{Mutex, PoisonError};
+
+    /// Held while a test starts a child or needs a pipe closed: a child being started has a copy
+    /// of every descriptor open here, until its own `exec`.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
     /// Without `ignore_sigpipe` the write would end this process.
     #[test]
     fn a_failed_exec_leaves_writes_to_a_closed_pipe_an_error() {
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
         let _ = Command::new("/nonexistent/latch").exec();
         super::ignore_sigpipe();
         let (read, mut write) = std::io::pipe().unwrap_or_else(|_| unreachable!());
@@ -235,6 +241,7 @@ mod tests {
             assert_eq!(text, "state");
             return Ok(());
         }
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
         let (read, mut write) = std::io::pipe()?;
         write.write_all(b"state")?;
         drop(write);
