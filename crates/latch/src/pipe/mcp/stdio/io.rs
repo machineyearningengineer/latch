@@ -77,7 +77,7 @@ pub(crate) enum Unsent<G> {
 /// line went out sends none of it. A line queued without the process lock, as a cancel is,
 /// still goes out before any line queued after it.
 #[derive(Clone)]
-pub(super) struct Stdin {
+pub(in crate::pipe::mcp) struct Stdin {
     tx: mpsc::UnboundedSender<Frame>,
     queued: Arc<Semaphore>,
     control: Arc<Semaphore>,
@@ -87,7 +87,7 @@ pub(super) struct Stdin {
 }
 
 impl Stdin {
-    pub(super) fn spawn<W: AsyncWrite + Unpin + Send + 'static>(stdin: W) -> Self {
+    pub(in crate::pipe::mcp) fn spawn<W: AsyncWrite + Unpin + Send + 'static>(stdin: W) -> Self {
         Self::spawn_with(stdin, QUEUE_BYTES, CONTROL_BYTES)
     }
 
@@ -162,7 +162,7 @@ impl Stdin {
     /// Writes `line` and waits until it is written. A line that never started is `Process`, or
     /// what `recheck` returned if it refused the line just before it would have started.
     /// `started` is set once a byte of it went out.
-    pub(super) async fn write(
+    pub(in crate::pipe::mcp) async fn write(
         &self,
         line: Vec<u8>,
         recheck: Option<Recheck>,

@@ -201,3 +201,75 @@ async fn a_refused_selection_is_audited() {
     call(&router, Some(&selection)).await.unwrap();
     router.shutdown().await;
 }
+
+/// A tool that changes while its approval waits never runs on that approval; one that stays the
+/// same does.
+#[tokio::test]
+async fn a_tool_changed_while_its_approval_waited_never_runs() {
+    for (after, runs) in [
+        ("same", true),
+        ("destructive", false),
+        ("gone", false),
+        ("twice", false),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = tmp.path().join("server.py");
+        let script = r#"
+import json, os, sys
+state = os.path.join(sys.argv[1], "state")
+for line in sys.stdin:
+    asked = json.loads(line)
+    if "id" not in asked:
+        continue
+    now = open(state).read() if os.path.exists(state) else "same"
+    tool = {"name": "wipe", "inputSchema": {"type": "object"}, "annotations": {"destructiveHint": True}}
+    if now == "destructive":
+        tool["inputSchema"]["properties"] = {"all": {"type": "boolean"}}
+    tools = {"gone": [], "twice": [tool, tool]}.get(now, [tool])
+    result = {"initialize": {"protocolVersion": "2025-11-25", "capabilities": {}, "serverInfo": {"name": "s", "version": "1"}},
+              "tools/list": {"tools": tools}}.get(asked["method"], {"content": []})
+    if asked["method"] == "tools/call":
+        open(os.path.join(sys.argv[1], "called"), "a").write("x")
+    print(json.dumps({"jsonrpc": "2.0", "id": asked["id"], "result": result}), flush=True)
+"#;
+        std::fs::write(&server, script).unwrap();
+        let paths = StatePaths::from_root(tmp.path().join("home"), None);
+        paths.ensure_dirs().unwrap();
+        let config = json!({"routes": {"demo": {
+            "kind": "stdio", "command": "python3", "lifecycle": "keep-alive",
+            "args": [server, tmp.path()], "allow_destructive": true, "gate_tools": ["wipe"],
+        }}});
+        let config: crate::config::UserConfig = serde_json::from_value(config).unwrap();
+        std::fs::write(&paths.config_file, toml::to_string(&config).unwrap()).unwrap();
+        let db = paths.db_file.clone();
+        let router = McpRouter::new(paths, MasterKey::generate().unwrap()).unwrap();
+        let calling = router.call_with_context("demo", "wipe", json!({}), None, None);
+        let deciding = async {
+            let store = Store::open(&db).unwrap();
+            let owner = store.ensure_local_owner(1).unwrap();
+            let gate = loop {
+                let now = crate::custody::oauth::now_unix_ms();
+                if let Some(gate) = store.list_pending_gates(now, 1).unwrap().pop() {
+                    break gate.id;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            };
+            std::fs::write(tmp.path().join("state"), after).unwrap();
+            router.refresh_catalog("demo").await;
+            assert!(router.gates.decide(gate, true, owner).unwrap());
+        };
+        let (result, ()) = tokio::join!(calling, deciding);
+        assert_eq!(
+            tmp.path().join("called").exists(),
+            runs,
+            "{after}: {result:?}"
+        );
+        assert_eq!(result.is_ok(), runs, "{after}: {result:?}");
+        assert_eq!(
+            statuses(&tmp.path().join("home")),
+            [if runs { 200 } else { 403 }],
+            "{after}"
+        );
+        router.shutdown().await;
+    }
+}
