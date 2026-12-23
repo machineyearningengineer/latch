@@ -13,6 +13,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+#[path = "support/copy.rs"]
+mod copy;
+
 struct Proc(Child);
 impl Drop for Proc {
     fn drop(&mut self) {
@@ -47,7 +50,7 @@ impl Home {
     fn new() -> Self {
         let root = Path::new("/tmp").join(format!("ls-{}", uuid::Uuid::now_v7()));
         fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
-        fs::copy(env!("CARGO_BIN_EXE_latch"), root.join("latch")).unwrap();
+        copy::binary(env!("CARGO_BIN_EXE_latch"), root.join("latch"));
         fs::write(root.join("counter.py"), COUNTER).unwrap();
         fs::write(root.join("about"), "sleep").unwrap();
         fs::write(
@@ -88,7 +91,7 @@ impl Home {
     }
 
     fn install(&self) {
-        fs::copy(self.0.join("latch"), self.0.join("new")).unwrap();
+        copy::binary(self.0.join("latch"), self.0.join("new"));
         fs::rename(self.0.join("new"), self.0.join("latch")).unwrap();
     }
 

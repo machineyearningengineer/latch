@@ -723,6 +723,10 @@ fn first_request_id() -> u64 {
 }
 
 #[cfg(test)]
+#[path = "http/pin_tests.rs"]
+mod pin_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
