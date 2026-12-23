@@ -21,6 +21,8 @@ import type {
   SyncOutcome,
   SyncReply,
   Member,
+  PasskeyApproval,
+  PasskeyCeremony,
   SiteRecipe,
   JarContents,
 } from './types.js'
@@ -53,6 +55,7 @@ export type Message =
   | 'SyncFrame'
   | 'SyncReply'
   | 'Member'
+  | 'PasskeyApproval'
   | 'SiteRecipe'
   | 'JarContents'
 
@@ -311,6 +314,11 @@ export function decideSync(frame: SyncFrame, host: SyncHost): SyncOutcome | null
 export function checkSyncReply(
   reply: SyncReply,
   open: { key_id: string; seqs: number[]; nonces: string[]; state_seq: number },
+): void
+export function checkPasskeyApproval(
+  a: PasskeyApproval,
+  held: { agent: string; ceremony: PasskeyCeremony },
+  clock: Clock,
 ): void
 export function checkMember(member: Member, requested: string[]): void
 /** The largest JarContents plaintext, in bytes (512 KiB less the 16-byte tag). */

@@ -206,12 +206,26 @@ export function decodeBytes(message, bytes) {
   if (checked && !([checked.origin, checked.initiator].every((o) => typeof o !== 'string' || canonicalOrigin(o)) && urlAtOrigin(checked))) {
     fail('schema.invalid')
   }
+  const ceremony = message === 'PasskeyApproval' || (message === 'HostToProvider' && value.type === 'passkey_request') ? value.ceremony : null
+  if (ceremony && !originInRp(ceremony)) fail('schema.invalid')
   if (message === 'SessionLease' && !parentOutlives(value)) fail('schema.invalid')
   if (message === 'SyncReply' && !syncStateConsistent(value.state)) fail('schema.invalid')
   if ((message === 'SiteRecipe' || message === 'JarContents') && !(recipeOriginsCanonical(value) && recipeWellFormed(message, value))) {
     fail('schema.invalid')
   }
   return value
+}
+
+/**
+ * Whether a schema-valid ceremony's origin may use its RP ID: canonical, its
+ * host is the RP ID or below it, and its scheme is https, or http on
+ * localhost. The browser applies the whole WebAuthn rule first.
+ */
+function originInRp({ origin, rp_id: rpId }) {
+  const [scheme, authority] = origin.split('://')
+  const host = authority.split(':')[0]
+  const below = (parent) => host === parent || host.endsWith(`.${parent}`)
+  return canonicalOrigin(origin) && below(rpId) && (scheme === 'https' || below('localhost'))
 }
 
 /** A session lease that gives its parent's expiry names that parent and does not outlive it. */
@@ -823,6 +837,20 @@ export function checkSyncReply(reply, open) {
   const answers = reply.type === 'outcome' ? open.seqs.includes(reply.seq) : open.nonces.includes(reply.nonce)
   if (reply.key_id !== open.key_id || !answers) fail('meaning.unknown_operation')
   if (reply.state.state_seq < open.state_seq) fail('meaning.stale_sequence')
+}
+
+/**
+ * The relay host's check of a verified passkey_approval against the ceremony
+ * it would sign now ({agent, ceremony}), immediately before it signs. If it
+ * passes and the outcome is approved, the host durably marks approval_id used
+ * and reserves the next counter value in one write, then signs once.
+ */
+export function checkPasskeyApproval(a, held, clock) {
+  if (clock.nowMs >= a.expires_at_ms) fail('meaning.expired')
+  const sameButEpoch = { ...a.ceremony, epoch: held.ceremony.epoch }
+  if (a.agent !== held.agent || !jsonEqual(sameButEpoch, held.ceremony)) fail('meaning.wrong_operation')
+  if (a.ceremony.epoch !== held.ceremony.epoch) fail('meaning.stale_epoch')
+  if (clock.consumed.includes(a.approval_id)) fail('meaning.replay')
 }
 
 /** The relay host's check of a member grant: it names a key it asked about. */

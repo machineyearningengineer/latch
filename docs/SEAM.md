@@ -937,7 +937,7 @@ previous release of each tool. A capability is retired only when no
 release in that window needs it. A capability's messages freeze when the
 first release offering it ships. Until then they may still change without
 a new capability, and Relay's pin bump carries the change. `seam.provider`,
-`seam.lease` and `seam.sync` have not shipped (latch's latest release,
+`seam.lease`, `seam.sync` and `seam.passkey` have not shipped (latch's latest release,
 v0.2.1, predates them), which is how `receipt_answer` gained `pending` and
 the provider channel gained `member_request` and `member`.
 
@@ -1127,38 +1127,73 @@ each choice explicit (Relay R10).
   for that Identity. The vault signs; no key is exported. Relay profiles
   start with no extensions (`HANDOFF.md:83`), so this is a deliberate step.
 - **Agent passkey (experimental, opt-in):** a separate passkey per Identity
-  and site, created by Relay through CDP's virtual authenticator and added to
-  the person's account once. Its private key is custody like a password
+  and site, added to the person's account once. Relay creates the key, holds
+  it and signs with it outside Chrome, which never has it: a Relay extension
+  hands each WebAuthn request to Relay through `webAuthenticationProxy` and
+  returns one finished assertion. The key is custody like a password
   (C2): encrypted on the relay host, never sent to the agent, the Hub or a
   third-party browser. Each use is a C4 inbox item naming agent, Identity,
-  origin and action. Receipts record only an opaque credential reference,
-  RP ID, approval ID and outcome: CDP's `credentialAsserted` event carries
-  the private key, so raw CDP traffic never reaches receipts, diagnostics or
-  recordings. Off until it passes the feasibility gate below.
+  origin and action. Receipts record only the approval ID and outcome; the
+  request they answer names an opaque credential reference and the RP ID.
+  Raw CDP traffic never reaches receipts, diagnostics or recordings. While
+  attached, the extension takes every WebAuthn request in that browser, so
+  Relay answers or refuses each, and it is never attached where the person's
+  own passkeys are used. Off until lane I2 builds it and the
+  [passkey model](../spec/p5/README.md#agent-passkey) is replayed against it
+  (#97).
 - **Export** (Bitwarden JSON or CLI, FIDO CXF files) discloses the private
   key. It is a one-off migration a person runs, never a routine signing path.
 - **Forwarding** to the person's own Chrome through `webAuthenticationProxy`
   and `remoteDesktopClientOverride`: a separate spike, its own switch.
 
-Approval for any agent assertion binds the challenge, RP ID, origin,
-account, agent, epoch and expiry. Ceremonies are serialized and the
-signature counter persisted.
+**Approving an agent passkey** (capability `seam.passkey`). Approval for any
+agent assertion binds the challenge, RP ID, origin, account, agent, epoch
+and expiry, the browser's request ID and the browser run.
+- Relay sends `passkey_request` with a `PasskeyCeremony`: those fields, the
+  Identity, the lease, an `operation_id` and an opaque name for the passkey.
+  `browser_request` is the ID Chrome gave the request, `browser_run` a new
+  ID Relay makes each time it starts the browser, and `origin` the one
+  Chrome filled in. An origin outside the RP ID is `schema.invalid`.
+- The provider takes the agent from its own record of the lease. If that
+  lease is unknown, expired, revoked or does not cover the Identity, it
+  answers `error` with `auth.scope` and the `operation_id`. Otherwise it asks
+  a person, every time: no level, standing grant or earlier approval answers
+  instead. Until it can ask, it does not offer `seam.passkey`.
+- It answers with a signed `passkey_approval`: an approval ID, the agent, the
+  whole ceremony the person was shown, `approved` or `denied`, an expiry, and
+  `user_verified`, whether that person passed Touch ID, a passkey or an equal
+  check. Relay sets the assertion's user-verified flag only if it is true.
+- Immediately before signing, Relay compares the approval with the request
+  the browser holds open now (`check_passkey_approval`). Then, in one durable
+  write, it marks the approval used and reserves the next signature counter
+  value, and signs once. One approval gives at most one assertion. A crash
+  after that write leaves the approval used and nothing more is signed.
+- An approval that does not match signs nothing and is not used up. A denial,
+  an error, an expiry, a revoke, a takeover or a lost provider channel
+  refuses the page's request.
+- Relay resends an unanswered request after every `welcome`; the provider
+  keeps one item per `operation_id` and never changes what it shows. Relay
+  sends one receipt for the operation: `done` once the assertion is returned,
+  `refused` if nothing was signed, `unknown` if it cannot tell. A receipt
+  closes an item still waiting, such as when the page cancels.
+- Built-in mode asks in the viewer and applies the same check.
 
-**Agent-passkey feasibility gate (lane I1).** CDP's virtual authenticator
-has presence controls and reports an assertion only after it happened. It
-has no single-use transaction bound to an approved challenge, and
-serializing Relay's own requests does not stop a page starting another
-ceremony in the same window. So before any production custody, I1 must show
-a mechanism that makes one assertion per approval hold by construction (for
-example: the credential is added to the authenticator only for the approved
-ceremony and removed on its first assertion, with presence simulation off),
-then pass adversarial tests: a page racing a second ceremony, concurrent
-requests, cancellation, a crash mid-ceremony and revoke. A finite suite
-cannot prove the property for every page; it checks the mechanism. If no
-mechanism works, the agent passkey stays off, and that is a valid finish.
-P5's [passkey model](../spec/p5/README.md#agent-passkey) states what the
-mechanism must achieve and shows, by its mutants, what fails without a
-permit bound to the approved challenge and consumed by the assertion.
+Ceremonies are serialized and the signature counter persisted.
+
+**Agent-passkey feasibility gate (lane I1): passed, 2026-12-23**, with the
+signer outside Chrome. The write-up is browser-relay's
+`docs/spikes/agent-passkey.md`. CDP's virtual authenticator fails it: a page
+got more than one assertion from 87 to 99 of every 100 approvals even when
+the credential was loaded for one ceremony and removed on its first
+assertion, and it signed a challenge other than the approved one. With the
+signer, no approval gave more than one in any adversarial test: racing
+ceremonies, cancellation, a crash mid-ceremony and revoke. A finite suite
+cannot prove that for every page; the argument is that only Relay can sign,
+and it signs once. The prototype did not bind or test the account, so lane
+I2 must. P5's [passkey model](../spec/p5/README.md#agent-passkey) states
+what the mechanism must achieve and shows, by its mutants, what fails
+without a permit bound to the approved challenge and consumed by the
+assertion.
 We do not fork Chromium for WebAuthn, as Executor Browse does.
 
 ## Decisions (Owen, 2026-12-20)

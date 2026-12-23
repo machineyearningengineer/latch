@@ -116,6 +116,7 @@ const MESSAGE_OF = {
   sync: 'SyncFrame',
   sync_reply: 'SyncReply',
   member: 'Member',
+  passkey_approval: 'PasskeyApproval',
 }
 
 function runEnvelope(envelope, want, ctx, trusted, nowMs) {
@@ -123,6 +124,7 @@ function runEnvelope(envelope, want, ctx, trusted, nowMs) {
   const clock = { nowMs, consumed: ctx.consumed }
   if (want === 'decision') seam.checkDecision(payload, ctx.held, clock)
   else if (want === 'approval') seam.checkApproval(payload, ctx.held, clock)
+  else if (want === 'passkey_approval') seam.checkPasskeyApproval(payload, ctx.held, clock)
   else if (want === 'dispatch_ack') seam.checkDispatchAck(payload, ctx.intent, nowMs)
   else if (want === 'heartbeat') gapPosition(() => seam.checkHeartbeat(payload, ctx.channel, ctx.revocation), payload.revocation_seq, ctx)
   else if (want === 'revoke') gapPosition(() => seam.checkRevoke(payload, ctx.revocation.applied), payload.seq, ctx)
@@ -167,7 +169,7 @@ function runProviderHandshake(value, ctx, trusted) {
 
 /** A provider-to-host frame checked against the host's state. */
 function runProviderToHost(value, ctx, trusted, nowMs) {
-  const signed = { decision: 'decision', approval: 'approval', dispatch_ack: 'ack', heartbeat: 'heartbeat', revoke: 'revoke' }
+  const signed = { decision: 'decision', approval: 'approval', passkey_approval: 'approval', dispatch_ack: 'ack', heartbeat: 'heartbeat', revoke: 'revoke' }
   if (Object.hasOwn(signed, value.type)) {
     runEnvelope(value[signed[value.type]], value.type, ctx, trusted, nowMs)
   } else if (value.type === 'revocations') {
