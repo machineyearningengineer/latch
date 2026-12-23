@@ -187,6 +187,9 @@ pub enum DataRequest {
     CallTool {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         selection: Option<String>,
+        /// The virtual tool the agent called, for the audit log.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        listed_as: Option<String>,
         /// Untrusted display context. Never part of the request sent upstream.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         acp_session: Option<String>,
@@ -198,6 +201,9 @@ pub enum DataRequest {
     StartTask {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         selection: Option<String>,
+        /// The virtual tool the agent called, for the audit log.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        listed_as: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         acp_session: Option<String>,
         route: String,
@@ -684,6 +690,7 @@ mod tests {
                 .unwrap();
         });
         let call = DataRequest::CallTool {
+            listed_as: None,
             route: "demo".into(),
             tool: "write".into(),
             arguments: serde_json::json!({}),
@@ -717,6 +724,7 @@ mod tests {
                 reader.get_mut().write_all(reply.as_bytes()).await.unwrap();
             });
             let call = DataRequest::CallTool {
+                listed_as: None,
                 route: "demo".into(),
                 tool: "write".into(),
                 arguments: serde_json::json!({}),

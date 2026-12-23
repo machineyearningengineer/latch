@@ -137,6 +137,21 @@ impl Store {
             .transpose()
     }
 
+    /// Extends an agent session's lease, its `root` and the `link` under it, to `expires_at_ms`.
+    /// False if either is revoked.
+    pub fn renew_session_lease(
+        &self,
+        root: [u8; 16],
+        link: [u8; 16],
+        expires_at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let count = self.conn.execute(
+            queries::RENEW_SESSION_LEASE,
+            params![expires_at_ms, root.as_slice(), link.as_slice()],
+        )?;
+        Ok(count == 2)
+    }
+
     /// Revokes a lease tree by `root_lease_id`, returning the number of revoked rows.
     pub fn revoke_lease_by_root(
         &self,
@@ -454,6 +469,24 @@ pub(super) fn map_gate_row(
 
 fn decode_hash32(bytes: &[u8], col: &'static str) -> Result<[u8; 32], StoreError> {
     bytes.try_into().map_err(|_| StoreError::InvalidUuid(col))
+}
+
+#[cfg(test)]
+impl Store {
+    /// A lease with the ID `id`, for a test's gates.
+    pub(crate) fn test_lease(&self, id: [u8; 16]) -> Result<(), StoreError> {
+        let policy_hash = [5; 32];
+        self.put_policy(policy_hash, b"snap")?;
+        self.insert_lease(&NewLease {
+            id,
+            root_lease_id: id,
+            parent_id: None,
+            principal_id: self.ensure_local_owner(1)?,
+            policy_hash,
+            budget_micros: None,
+            expires_at_ms: i64::MAX,
+        })
+    }
 }
 
 #[cfg(test)]

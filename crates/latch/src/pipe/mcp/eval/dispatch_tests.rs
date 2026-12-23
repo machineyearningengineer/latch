@@ -63,15 +63,38 @@ impl EvalHost for Gated {
                 return Err("stdin write failed".to_owned());
             }
             if wire_tool == "demo__queued" {
-                // Marked, then queued behind another call's write until the sibling has failed:
-                // its writer, outside the script, asks again when the line could go.
+                // Marked, then queued in a real writer behind another call's line, which fills
+                // the pipe until the sibling has failed.
+                use tokio::io::{AsyncBufReadExt as _, BufReader};
+                let (pipe, server) = tokio::io::duplex(8);
+                let stdin = crate::pipe::mcp::stdio::io::Stdin::spawn(pipe);
+                let first = tokio::spawn({
+                    let stdin = stdin.clone();
+                    async move {
+                        stdin
+                            .write(b"another call's line\n".to_vec(), None, None)
+                            .await
+                    }
+                });
+                tokio::time::sleep(Duration::from_millis(5)).await;
                 assert!(super::note_dispatch().is_ok());
-                let recheck = crate::pipe::mcp::dispatch_recheck().unwrap();
-                self.failed.notified().await;
-                if recheck().is_ok() {
-                    self.dispatched.fetch_add(1, Ordering::SeqCst);
-                }
-                return Err("not sent".to_owned());
+                let recheck = crate::pipe::mcp::dispatch_recheck();
+                let write = stdin.write(b"queued\n".to_vec(), recheck, None);
+                let read = async {
+                    self.failed.notified().await;
+                    let mut lines = BufReader::new(server).lines();
+                    assert_eq!(
+                        lines.next_line().await.unwrap().unwrap(),
+                        "another call's line"
+                    );
+                    let next = tokio::time::timeout(Duration::from_millis(200), lines.next_line());
+                    if next.await.is_ok() {
+                        self.dispatched.fetch_add(1, Ordering::SeqCst);
+                    }
+                };
+                let (written, ()) = tokio::join!(write, read);
+                assert!(first.await.unwrap().is_ok());
+                return written.map(|()| json!({})).map_err(|e| e.to_string());
             }
             if wire_tool == "demo__late" {
                 // Decided on its gate only once a sibling's outcome is unknown.

@@ -19,7 +19,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # GitHub is often out of Apple Silicon machines, which left pull requests
+        # waiting for hours. They use an Intel Mac; main still runs on Apple Silicon,
+        # and the edge updater installs only commits that passed there.
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest", "macos-26-intel"]' || '["ubuntu-latest", "macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -48,6 +51,9 @@ jobs:
 
       - name: Test the inbox page's SPAKE2+ prover against the seam fixture
         run: node crates/latch/src/hub/inbox/pair_test.mjs
+
+      - name: Test that a push service that never answers cannot freeze the inbox page
+        run: node crates/latch/src/hub/inbox/inbox_test.mjs
 
       - name: Run cargo xtask gate (locked)
         run: cargo xtask gate --locked
