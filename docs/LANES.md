@@ -33,9 +33,8 @@ wording about order disagrees with this file, this file wins.
 - "Starts after X" means X's PRs are merged to `origin/main`, not just
   open. A lane branches from `origin/main` after that merge.
 - H2 and I1 may start before G is finished (2026-12-23), on the parts that need
-  nothing of G's: H2 on `backends/`, proxy settings and the detection suite, I1
-  on `doctor`, the docs and the feasibility tests. Anything in G's files waits
-  for G's host wiring.
+  nothing of G's: H2 on `backends/` (R6), I1 on `doctor`, the docs and the
+  feasibility tests. Anything in G's files waits for G's host wiring.
 - CI machines are shared by every lane and both repositories. A batch of
   experiments runs at most four jobs at once (`max-parallel`), so pull requests
   don't queue behind it.
