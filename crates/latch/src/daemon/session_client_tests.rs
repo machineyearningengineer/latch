@@ -16,6 +16,7 @@ async fn answer_one(sock: &std::path::Path, reply: DataResponse) -> String {
         lease: "lease".into(),
         lease_id: "id".into(),
         expires_at_ms: 0,
+        agent: None,
         heartbeats: true,
         cancels: true,
         progress: false,
@@ -54,7 +55,7 @@ async fn a_request_refused_by_a_restarting_daemon_goes_to_the_next() {
     while !sock.exists() {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
-    let session = DaemonSession::open(sock, None).await.unwrap();
+    let session = DaemonSession::open(sock, None, None).await.unwrap();
     let reply = session.request(DataRequest::Ping).await.unwrap();
     assert!(matches!(reply, DataResponse::Error { code, .. } if code == "ran"));
     let (first, second) = daemon.await.unwrap();
@@ -84,7 +85,7 @@ async fn a_session_opens_on_the_daemon_that_comes_back() {
         std::fs::remove_file(&at).unwrap();
         answer_one(&at, super::super::ipc::restarting()).await
     });
-    let session = DaemonSession::open(sock, None).await.unwrap();
+    let session = DaemonSession::open(sock, None, None).await.unwrap();
     assert!(!session.was_told());
     daemon.abort();
 }

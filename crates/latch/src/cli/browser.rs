@@ -7,6 +7,7 @@ use uuid::Uuid;
 use super::hub::resolve_hub_state_dir;
 use crate::config::StatePaths;
 use crate::custody::oauth::now_unix_ms;
+use crate::pipe::mcp::session::valid_agent;
 use crate::process::ensure_not_inside_lease;
 use crate::store::{AgentGrant, BrowserRevoke, Store};
 
@@ -158,11 +159,7 @@ fn parse_grant(agent: &str, options: &[&str], now: i64) -> Result<AgentGrant> {
     })
 }
 
-/// `AgentName`, `IdentityName` and `Id` of `seam/v1`.
-fn valid_agent(name: &str) -> bool {
-    matches(name, 64, |c| c.is_ascii_alphanumeric(), b"._-")
-}
-
+/// `IdentityName` and `Id` of `seam/v1`.
 fn valid_identity(name: &str) -> bool {
     matches(
         name,

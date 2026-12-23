@@ -30,6 +30,11 @@ CREATE TABLE IF NOT EXISTS browser_leases (
   revoked_at_ms INTEGER
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_browser_leases_live ON browser_leases(parent_expires_at_ms) WHERE revoked_at_ms IS NULL;
+CREATE TABLE IF NOT EXISTS session_agents (
+  root_lease_id BLOB PRIMARY KEY REFERENCES leases(id),
+  link_lease_id BLOB NOT NULL REFERENCES leases(id),
+  agent         TEXT NOT NULL
+) STRICT;
 CREATE TABLE IF NOT EXISTS browser_revocations (
   seq    INTEGER PRIMARY KEY AUTOINCREMENT,
   kind   TEXT NOT NULL CHECK (kind IN ('lease', 'agent', 'identity', 'device')),
@@ -53,6 +58,10 @@ pub const SELECT_BROWSER_LEASE: &str = "SELECT id, grant_id, session, agent, ide
 pub const LIST_BROWSER_LEASES: &str = "SELECT id, grant_id, session, agent, identities, scopes, issued_at_ms, expires_at_ms, parent_expires_at_ms, revoked_at_ms FROM browser_leases WHERE revoked_at_ms IS NULL AND parent_expires_at_ms > ?1 ORDER BY parent_expires_at_ms";
 pub const REVOKE_BROWSER_LEASE: &str =
     "UPDATE browser_leases SET revoked_at_ms = ?2 WHERE id = ?1 AND revoked_at_ms IS NULL";
+pub const INSERT_SESSION_AGENT: &str =
+    "INSERT INTO session_agents (root_lease_id, link_lease_id, agent) VALUES (?1, ?2, ?3)";
+pub const SELECT_SESSION_AGENT: &str =
+    "SELECT link_lease_id, agent FROM session_agents WHERE root_lease_id = ?1";
 pub const INSERT_BROWSER_REVOCATION: &str =
     "INSERT INTO browser_revocations (kind, target, at_ms) VALUES (?1, ?2, ?3)";
 pub const LIST_BROWSER_REVOCATIONS: &str =
@@ -81,6 +90,8 @@ pub const BROWSER_LEASE_QUERIES: &[RegisteredQuery] = &[
     q("SELECT_BROWSER_LEASE", SELECT_BROWSER_LEASE, true),
     q("LIST_BROWSER_LEASES", LIST_BROWSER_LEASES, true),
     q("REVOKE_BROWSER_LEASE", REVOKE_BROWSER_LEASE, true),
+    q("INSERT_SESSION_AGENT", INSERT_SESSION_AGENT, false),
+    q("SELECT_SESSION_AGENT", SELECT_SESSION_AGENT, true),
     q(
         "INSERT_BROWSER_REVOCATION",
         INSERT_BROWSER_REVOCATION,

@@ -21,8 +21,12 @@ async fn a_session_lease_is_its_own() {
         SessionKey::generate().unwrap(),
         SessionKey::generate().unwrap(),
     );
-    let lease_a = first.open_session(a.public(), RouteScope::All).unwrap();
-    let lease_b = first.open_session(b.public(), RouteScope::All).unwrap();
+    let lease_a = first
+        .open_session(a.public(), RouteScope::All, None)
+        .unwrap();
+    let lease_b = first
+        .open_session(b.public(), RouteScope::All, None)
+        .unwrap();
     assert_ne!(lease_a.lease_id(), lease_b.lease_id());
     let verified = first.verify_session(&lease_a).unwrap();
     assert_eq!(verified.holder_pk(), a.public());
@@ -64,7 +68,9 @@ async fn a_session_lease_is_its_own() {
 
 /// A lease that has already lapsed, and the token its session holds.
 async fn lapsed(router: &McpRouter, key: &SessionKey, routes: RouteScope) -> SessionGrant {
-    let lease = router.open_session_for(key.public(), routes, 1).unwrap();
+    let lease = router
+        .open_session_for(key.public(), routes, None, 1)
+        .unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     lease
 }
@@ -207,8 +213,14 @@ async fn a_lease_too_large_to_present_again_is_refused() {
                 .collect(),
         )
     };
-    let fits = router.open_session(key.public(), routes(256)).unwrap();
+    let fits = router
+        .open_session(key.public(), routes(256), None)
+        .unwrap();
     assert!(router.resume_session(&fits.token(), key.public()).is_ok());
-    assert!(router.open_session(key.public(), routes(257)).is_err());
+    assert!(
+        router
+            .open_session(key.public(), routes(257), None)
+            .is_err()
+    );
     let _ = std::fs::remove_dir_all(&root);
 }

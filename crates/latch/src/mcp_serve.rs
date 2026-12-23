@@ -55,7 +55,7 @@ pub async fn run_mcp_stdio_server(
     servers: Option<Vec<String>>,
     profile: Option<String>,
 ) -> Result<(), String> {
-    serve(paths, compact, servers, profile, false).await
+    serve(paths, compact, servers, profile, false, None).await
 }
 
 pub(crate) async fn serve(
@@ -64,6 +64,7 @@ pub(crate) async fn serve(
     servers: Option<Vec<String>>,
     profile: Option<String>,
     read_only: bool,
+    agent: Option<String>,
 ) -> Result<(), String> {
     // Set when this process ran an older build until now, for the same client.
     let resumed = State::take()?;
@@ -109,13 +110,14 @@ pub(crate) async fn serve(
         None => (None, false, None, Seen::new()),
     };
     let link = match held {
-        Some(held) => SessionLink::resume(&paths, effective_servers.as_ref(), held).await?,
+        Some(held) => SessionLink::resume(&paths, effective_servers.as_ref(), agent, held).await?,
         None => {
             SessionLink::open(
                 &paths,
                 local_router.as_ref(),
                 effective_servers.as_ref(),
                 &lease_scope,
+                agent,
             )
             .await?
         }

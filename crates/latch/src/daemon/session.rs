@@ -142,15 +142,34 @@ pub struct SessionReply {
     pub response: DataResponse,
 }
 
-/// What a session asked for when it opened.
-pub(super) struct Opening {
+/// What a session asks for when it opens.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Opening {
     pub presenter: String,
+    /// The lease the session already holds, after a reconnect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease: Option<String>,
+    /// Limits a new session's lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routes: Option<Vec<String>>,
+    /// The agent the session's host named (`latch mcp serve --agent`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// The session reads `{"working": n}` heartbeats while its requests run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub heartbeats: bool,
+    /// The session may send `{"cancel": id}` to stop a request it gave up on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cancels: bool,
+    /// The session reads `{"progress": id, "params": ...}` for requests that ask for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub progress: bool,
+    /// The session may say that it is about to reconnect.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub returns: bool,
+    /// The session reads `{"event": id, ...}` for streams it opens, and sends the
+    /// `*_events` requests only to a daemon that says it answers them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub events: bool,
 }
 
@@ -598,12 +617,19 @@ async fn open(
         let _ = write_line(write, &refused("session proof is not valid")).await;
         return None;
     }
+    let asked = opening.agent.as_deref();
     let grant = match &opening.lease {
         Some(token) => router.resume_session(token, presenter),
-        None => router.open_session(presenter, scope(opening.routes)),
+        None => router.open_session(presenter, scope(opening.routes), asked),
     };
-    let grant = match grant {
-        Ok(grant) => grant,
+    let named = grant.and_then(|grant| Ok((router.session_agent(&grant)?, grant)));
+    let (agent, grant) = match named {
+        // A session keeps the agent it was opened for: another's would bring another's browsers.
+        Ok((Some(agent), _)) if asked.is_some_and(|asked| asked != agent) => {
+            let _ = write_line(write, &refused("the session is another agent's")).await;
+            return None;
+        }
+        Ok(named) => named,
         Err(e) => {
             let _ = write_line(write, &refused(&e.to_string())).await;
             return None;
@@ -613,6 +639,7 @@ async fn open(
         lease: grant.token(),
         lease_id: uuid::Uuid::from_bytes(grant.lease_id()).to_string(),
         expires_at_ms: grant.expires_at_ms(),
+        agent,
         heartbeats: opening.heartbeats,
         cancels: opening.cancels,
         returns: opening.returns,

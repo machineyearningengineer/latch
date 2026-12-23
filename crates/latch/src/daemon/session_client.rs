@@ -25,7 +25,7 @@ use super::ipc::{
     send_data,
 };
 use super::session::{
-    HEARTBEAT, SessionCancel, SessionEvent, SessionProgress, SessionProof, SessionReply,
+    HEARTBEAT, Opening, SessionCancel, SessionEvent, SessionProgress, SessionProof, SessionReply,
     SessionReturning, Working,
 };
 use super::session_writer::Writer;
@@ -159,6 +159,10 @@ pub struct DaemonSession {
     sock: PathBuf,
     key: SessionKey,
     routes: Option<Vec<String>>,
+    /// The agent this session is for.
+    agent: Option<String>,
+    /// It has said that the daemon does not know the agent.
+    told_unnamed: AtomicBool,
     lease: Mutex<Option<HeldLease>>,
     /// The daemon predates sessions: each request opens its own connection, as before.
     legacy: AtomicBool,
@@ -169,10 +173,14 @@ pub struct DaemonSession {
 }
 
 impl DaemonSession {
-    /// Opens a session limited to `routes` (all if `None`) on the daemon at `sock`.
-    pub async fn open(sock: PathBuf, routes: Option<Vec<String>>) -> Result<Self, IpcError> {
+    /// Opens a session for `agent`, limited to `routes` (all if `None`), on the daemon at `sock`.
+    pub async fn open(
+        sock: PathBuf,
+        routes: Option<Vec<String>>,
+        agent: Option<String>,
+    ) -> Result<Self, IpcError> {
         let key = SessionKey::generate().map_err(|e| IpcError::Io(std::io::Error::other(e)))?;
-        let session = Self::with(sock, routes, key, None);
+        let session = Self::with(sock, routes, agent, key, None);
         let mut returning = Returning::new();
         loop {
             match session.live().await {
@@ -187,6 +195,7 @@ impl DaemonSession {
     fn with(
         sock: PathBuf,
         routes: Option<Vec<String>>,
+        agent: Option<String>,
         key: SessionKey,
         lease: Option<HeldLease>,
     ) -> Self {
@@ -194,6 +203,8 @@ impl DaemonSession {
             sock,
             key,
             routes,
+            agent,
+            told_unnamed: AtomicBool::new(false),
             lease: Mutex::new(lease),
             legacy: AtomicBool::new(false),
             conn: tokio::sync::Mutex::default(),
@@ -238,10 +249,11 @@ impl DaemonSession {
     pub(crate) async fn resume(
         sock: PathBuf,
         routes: Option<Vec<String>>,
+        agent: Option<String>,
         held: HeldSession,
     ) -> Result<Self, String> {
         let key = SessionKey::from_base64(&held.key).ok_or("its key is not valid")?;
-        let session = Self::with(sock, routes, key, Some(held.lease));
+        let session = Self::with(sock, routes, agent, key, Some(held.lease));
         // At once, while the daemon keeps what the session has open upstream. If it is away,
         // the first request looks for it again.
         let _ = session.live().await;
@@ -448,6 +460,17 @@ impl DaemonSession {
         Ok(Some(conn))
     }
 
+    /// Says once if the daemon opened the session without its agent, as one from before agent
+    /// names does: tools work, but it is given no browser.
+    fn check_named(&self, agent: Option<&str>) {
+        let Some(name) = &self.agent else { return };
+        if agent != Some(name) && !self.told_unnamed.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "latch: the running daemon does not know this session as agent '{name}', so it gets no browser. Update the daemon, then reconnect."
+            );
+        }
+    }
+
     async fn connect(&self) -> Result<Option<Conn>, IpcError> {
         let stream = UnixStream::connect(&self.sock)
             .await
@@ -456,16 +479,17 @@ impl DaemonSession {
         let mut read = BufReader::new(read);
         let held = self.lease();
         let token = held.as_ref().map(|h| h.token.clone());
-        let open = DataRequest::OpenSession {
+        let open = DataRequest::OpenSession(Opening {
             presenter: encode_presenter(&self.key.public()),
             lease: token.clone(),
             routes: self.routes.clone(),
+            agent: self.agent.clone(),
             heartbeats: true,
             cancels: true,
             progress: true,
             returns: true,
             events: true,
-        };
+        });
         write_line(&mut write, &open).await?;
         let nonce = match read_reply(&mut read).await? {
             DataResponse::SessionChallenge { nonce } => URL_SAFE_NO_PAD
@@ -475,6 +499,7 @@ impl DaemonSession {
                 .ok_or_else(|| refused("the daemon's session challenge is not valid"))?,
             // A daemon that predates sessions cannot read the request.
             DataResponse::Error { code, .. } if code == "bad_request" && held.is_none() => {
+                self.check_named(None);
                 return Ok(None);
             }
             reply if is_restarting(&reply) => {
@@ -492,23 +517,27 @@ impl DaemonSession {
                     lease,
                     lease_id,
                     expires_at_ms,
+                    agent,
                     heartbeats,
                     cancels,
                     progress,
                     returns,
                     events,
-                } => (
-                    HeldLease {
-                        token: lease,
-                        lease_id,
-                        expires_at_ms,
-                    },
-                    heartbeats,
-                    cancels,
-                    progress,
-                    returns,
-                    events,
-                ),
+                } => {
+                    self.check_named(agent.as_deref());
+                    (
+                        HeldLease {
+                            token: lease,
+                            lease_id,
+                            expires_at_ms,
+                        },
+                        heartbeats,
+                        cancels,
+                        progress,
+                        returns,
+                        events,
+                    )
+                }
                 DataResponse::Error { message, .. } => return Err(refused(&message)),
                 _ => return Err(refused("unexpected daemon response")),
             };
