@@ -1,11 +1,13 @@
-//! Law 1's algebra on every three policies over four layers. A test, not a
-//! proof: the Kani harnesses prove it for two policies of one layer each, and
-//! cannot reach associativity.
+//! Law 1's algebra on every three policies over four layers, and what one HTTP
+//! rule decides for every small request. Tests, not proofs: the Kani harnesses
+//! prove the algebra for two policies of one layer each, and what one tool
+//! rule decides, and run out of memory on these.
 
 use std::collections::BTreeSet;
 
 use latch_kernel::{
-    Policy, PolicyLayer, PolicyRule, RouteMatcher, RuleMatcher, ToolMatcher, Verdict,
+    CanonicalPath, EvalContext, HttpMethod, MethodMatcher, Policy, PolicyLayer, PolicyRule,
+    RequestTarget, RouteKey, RouteMatcher, RuleMatcher, ToolMatcher, Verdict,
 };
 
 /// Four different layers: two that differ in their cap, one in its rules and
@@ -69,4 +71,80 @@ fn law1_union_of_every_three_policies_over_four_layers() {
             }
         }
     }
+}
+
+/// What one HTTP rule and one need or none decide in a context that satisfies
+/// no need, as `src/law7_witness.rs` proves for a tool rule.
+#[test]
+fn law7_one_http_rule_decides_every_small_request() {
+    let methods = [
+        HttpMethod::Get,
+        HttpMethod::Head,
+        HttpMethod::Post,
+        HttpMethod::Put,
+        HttpMethod::Patch,
+        HttpMethod::Delete,
+        HttpMethod::Options,
+    ];
+    let routes = ["a", "b"].map(|r| RouteKey::parse(r).unwrap());
+    let paths = ["/", "/p", "/p/q", "/q"];
+    // Whether a rule for `prefix` covers `path`.
+    let covers = |prefix: &str, path: &str| {
+        prefix == "/" || path == prefix || path.starts_with(&format!("{prefix}/"))
+    };
+    let allowed = [
+        MethodMatcher::Any,
+        MethodMatcher::OneOf(BTreeSet::from([HttpMethod::Get])),
+    ];
+    let mut requests = Vec::new();
+    for route in &routes {
+        for method in methods {
+            for path in paths {
+                requests.push((route.clone(), method, path));
+            }
+        }
+    }
+    let mut seen = BTreeSet::new();
+    for (prefix, rule_methods) in paths
+        .iter()
+        .flat_map(|p| allowed.iter().map(move |m| (p, m)))
+    {
+        for verdict in [Verdict::Allow, Verdict::Gate, Verdict::Deny, Verdict::Hide] {
+            for needs in [BTreeSet::new(), BTreeSet::from(["x".to_owned()])] {
+                let layer = PolicyLayer {
+                    rules: vec![PolicyRule {
+                        matcher: RuleMatcher::Http {
+                            route: RouteMatcher::Exact(routes[0].clone()),
+                            methods: rule_methods.clone(),
+                            path_prefix: CanonicalPath::parse(prefix).unwrap(),
+                        },
+                        verdict,
+                    }],
+                    needs: needs.clone(),
+                    ..PolicyLayer::default()
+                };
+                for (route, method, path) in &requests {
+                    let matched = *route == routes[0]
+                        && (*rule_methods == MethodMatcher::Any || *method == HttpMethod::Get)
+                        && covers(prefix, path);
+                    let expected = if matched && verdict == Verdict::Hide {
+                        Verdict::Hide
+                    } else if !needs.is_empty() || !matched {
+                        Verdict::Deny
+                    } else {
+                        verdict
+                    };
+                    let target = RequestTarget::Http {
+                        route: route.clone(),
+                        method: *method,
+                        path: CanonicalPath::parse(path).unwrap(),
+                    };
+                    let decided = layer.evaluate(&target, &EvalContext::default()).verdict;
+                    assert_eq!(decided, expected, "{layer:?} {target:?}");
+                    seen.insert(decided);
+                }
+            }
+        }
+    }
+    assert_eq!(seen.len(), 4, "every verdict");
 }

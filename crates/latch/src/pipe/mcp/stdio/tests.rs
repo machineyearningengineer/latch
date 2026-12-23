@@ -68,7 +68,7 @@ async fn a_long_reply_left_unread_never_blocks_the_next_call() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// A child that answers `initialize`, then reads nothing for a second and a half, then logs
+/// A child that answers `initialize`, then reads nothing for three seconds, then logs
 /// every line it reads to the file named by its first argument.
 const LATE_READER: &str = r#"
 import json, sys, time
@@ -76,7 +76,7 @@ msg = json.loads(sys.stdin.readline())
 res = {"protocolVersion": "2025-11-25", "capabilities": {}, "serverInfo": {"name": "s", "version": "1"}}
 sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": res}) + "\n")
 sys.stdout.flush()
-time.sleep(1.5)
+time.sleep(3)
 with open(sys.argv[1], "a") as log:
     for line in sys.stdin:
         log.write(json.loads(line).get("method", "?") + "\n")
@@ -95,13 +95,15 @@ async fn a_call_that_went_silent_before_it_was_written_never_leaves() {
         "kind": "stdio",
         "command": "python3",
         "args": [script.display().to_string(), log.display().to_string()],
-        "silence_secs": 1,
+        "silence_secs": 20,
     }))
     .unwrap();
     let ring = Arc::new(Mutex::new(VecDeque::new()));
     let mut proc = StdioProcess::spawn_and_init("late", &cfg, ring)
         .await
         .unwrap();
+    // Short only now: a slow machine may need longer to start the child.
+    proc.silence = Duration::from_secs(1);
     // A line of latch's own fills the pipe, so the call waits behind it.
     let filler = format!(
         "{{\"method\":\"filler\",\"pad\":\"{}\"}}\n",
@@ -113,8 +115,16 @@ async fn a_call_that_went_silent_before_it_was_written_never_leaves() {
         .unwrap();
     let res = proc.exchange(id, line, "tools/call", None, None).await;
     assert!(matches!(res, Err(McpError::OutcomeUnknown(_))), "{res:?}");
-    tokio::time::sleep(Duration::from_millis(2500)).await;
-    let read = std::fs::read_to_string(&log).unwrap_or_default();
+    let logged = || std::fs::read_to_string(&log).unwrap_or_default();
+    for _ in 0..200 {
+        if logged().contains("filler") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Time for the call to follow the line it waited behind.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let read = logged();
     assert!(
         !read.contains("tools/call"),
         "the call left after its read failed: {read}"
@@ -171,13 +181,14 @@ async fn an_unsent_request_goes_silent(kind: &str, partial: bool) {
         "kind": "stdio",
         "command": "python3",
         "args": [script.display().to_string(), kind],
-        "silence_secs": 1,
+        "silence_secs": 20,
     }))
     .unwrap();
     let ring = Arc::new(Mutex::new(VecDeque::new()));
     let mut proc = StdioProcess::spawn_and_init("early", &cfg, ring)
         .await
         .unwrap();
+    proc.silence = Duration::from_secs(1);
     // The child reads nothing more: a line of latch's own fills the pipe, so the call waits;
     // or, partial, the call's own long line goes in only in part.
     let pad = "z".repeat(2 << 20);
@@ -227,12 +238,13 @@ async fn a_child_that_stops_reading_fails_its_start() {
         "kind": "stdio",
         "command": "python3",
         "args": [script.display().to_string()],
-        "silence_secs": 1,
+        // The start has this long too: a slow machine may need seconds to run the child.
+        "silence_secs": 5,
     }))
     .unwrap();
     let ring = Arc::new(Mutex::new(VecDeque::new()));
     let start = StdioProcess::spawn_and_init("stops", &cfg, ring);
-    let res = tokio::time::timeout(Duration::from_secs(5), start)
+    let res = tokio::time::timeout(Duration::from_secs(20), start)
         .await
         .expect("the start waited past its silence window");
     assert!(

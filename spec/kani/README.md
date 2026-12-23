@@ -81,10 +81,7 @@ positions that do not exist; most of these stubs only keep it from doing so.
   are the standard library's.
 - **Text and bytes** (`src/stubs.rs`): `memchr`, `str::contains(&str)`,
   `String::push` and `push_str`, and `<[u8]>::copy_from_slice`, written as
-  plain loops. Law 6's codec harnesses also replace `str::from_utf8`,
-  `u8::is_ascii_alphanumeric` and `str::contains` by versions that assert the
-  name is valid and then say so. `tests/stubs.rs` compares each with the
-  standard library.
+  plain loops. `tests/stubs.rs` compares each with the standard library.
 - **Layers** (`src/layer.rs`): `PolicyLayer`'s derived `Clone` and `Eq`, and
   its derived `Ord`, whose result the harness claims in advance and the stub
   asserts against the layers' own fields. They take only layers without tools,
@@ -122,8 +119,8 @@ long a proof takes, not what it proves.
 | 3 Canonical path | `law3_*`: any ASCII input of 1 to 5 bytes; a path of 2 to 5 bytes with `/c` or `_x` appended; escaping one byte of a path or prefix of 2 to 4 bytes changes no answer of `matches_prefix` | past the proof's bounds: every pair of paths of 1 to 3 bytes with all bytes escaped |
 | 4 Traversal | `law4_*`, one or two per attack: the attack alone, and after any `/` and 1 or 2 ASCII bytes | past the proof's bounds: each of the 16 attacks after every prefix of 3 bytes that parses |
 | 5 Tool ID wire | `law5_*`: route key and tool name of 1 to 3 ASCII bytes; any wire name of 1 to 8 ASCII bytes that parses | nothing |
-| 6 Attenuation, **in part** | For a root that grants all routes and one caveat that grants none: any `u64` expiries after the check time, any `Option<u64>` budgets, either read-only flag, any other caveat signature, fixed distinct keys, no needs. Widening is refused whatever `is_subset_of` answers. `law6_encodes_as_written_*` and `law6_written_decodes_*`: the codec, for every value of every field, with scopes that are all routes or none. `law6_written_decodes_a_route`: decoding one named route of two letters | **Encoding a chain that names a route, and verifying one**: every pair of scopes on `{a, b}` with edge expiries and budgets, with real signatures; every bit of one caveat signature flipped |
-| 7 Hop witness | `law7_*`: any evaluation, digest and approval, for any policy, alone or intersected with a user's. `law7_every_verdict_is_reached_*` and `law7_unmet_need_refuses_*`: the evaluator on a one-rule layer over the alphabets, with no need satisfied | nothing |
+| 6 Attenuation, **in part** | For a root that grants all routes and one caveat that grants none: any `u64` expiries after the check time, any `Option<u64>` budgets, either read-only flag, any other caveat signature, fixed distinct keys, no needs. Widening is refused whatever `is_subset_of` answers. `law6_encodes_as_written_*` and `law6_written_decodes_*`: the codec, for every value of every field, with scopes that are all routes or none. | **Encoding, decoding or verifying a chain that names a route**: every pair of scopes on `{a, b}` with edge expiries and budgets, with real signatures; every bit of one caveat signature flipped |
+| 7 Hop witness | `law7_*`: any evaluation, digest and approval, for any policy, alone or intersected with a user's. `law7_every_verdict_is_reached` and `law7_unmet_need_refuses`: what the evaluator decides on one tool rule with one-letter names, with no need satisfied | What the evaluator decides on one **HTTP** rule: every request with two routes, seven methods and four paths |
 | 8 Money, **in part** | `law8_currency_must_match_*`: a currency of 3 or 4 upper-case letters matches itself and no other | **`parse(format(m, c)) = (m, c)`**: every amount below 1,000 units (`10^9` micros); every such currency with 6 amounts |
 
 "Proven" is what the Kani harnesses show, for symbolic inputs. "Only tested"

@@ -10,17 +10,18 @@
 //! it already was, approved or not (`law7_broken_rule_refuses_*`).
 //!
 //! The evaluation, the digest and the approval are any, for any policy and
-//! request (`crate::hop` says how). `law7_every_verdict_is_reached_*` run the
-//! real `PolicyLayer::evaluate`, so the four cases are ones a layer can
-//! produce, and `law2_policy_decides_as_its_layer` carries them to a policy. The lease
-//! is the fixed root grant in `grant.rs`, under ideal signatures.
+//! request (`crate::hop` says how). `law7_every_verdict_is_reached` runs the
+//! real `PolicyLayer::evaluate` on a tool call, so the four cases are ones a
+//! layer can produce, and `law2_policy_decides_as_its_layer` carries them to a policy. The lease
+//! is the fixed root grant in `grant.rs`, under ideal signatures. The evaluator
+//! on an HTTP rule does not fit; `tests/exhaustive_policy.rs` tests it.
 
 use std::collections::BTreeSet;
 use std::mem::ManuallyDrop;
 
 use latch_kernel::{
-    ApprovalProof, AuthorizeError, DecisionReason, EvalContext, Evaluation, LeaseId, MethodMatcher,
-    Policy, PolicyLayer, PolicyRule, RequestTarget, RouteMatcher, RuleMatcher, ToolId, ToolMatcher,
+    ApprovalProof, AuthorizeError, DecisionReason, EvalContext, Evaluation, LeaseId, Policy,
+    PolicyLayer, PolicyRule, RequestTarget, RouteMatcher, RuleMatcher, ToolId, ToolMatcher,
     Verdict,
 };
 
@@ -195,42 +196,35 @@ fn verdict_of(matcher: RuleMatcher, target: &RequestTarget, needs: BTreeSet<Stri
     verdict
 }
 
-macro_rules! every_verdict {
-    ($($met:ident, $unmet:ident: $target:ident, $matcher:expr;)+) => {$(
-        allocating! {
-            #[kani::unwind(5)]
-            fn $met() {
-                let target = ManuallyDrop::new(sym::$target());
-                let verdict = verdict_of($matcher, &target, BTreeSet::new());
-                kani::cover!(verdict == Verdict::Allow, "Allow, empty context");
-                kani::cover!(verdict == Verdict::Gate, "Gate, empty context");
-                kani::cover!(verdict == Verdict::Deny, "Deny");
-                kani::cover!(verdict == Verdict::Hide, "Hide");
-            }
-        }
-        allocating! {
-            #[kani::unwind(5)]
-            fn $unmet() {
-                let target = ManuallyDrop::new(sym::$target());
-                let verdict = verdict_of($matcher, &target, sym::set(["x".to_owned()]));
-                kani::cover!(verdict == Verdict::Deny, "Deny");
-                kani::cover!(verdict == Verdict::Hide, "Hide");
-            }
-        }
-    )+};
-}
-
-every_verdict! {
-    law7_every_verdict_is_reached_http, law7_unmet_need_refuses_http: http_target, RuleMatcher::Http {
-        route: RouteMatcher::Exact(sym::any_route()),
-        methods: MethodMatcher::Any,
-        path_prefix: sym::path(),
-    };
-    law7_every_verdict_is_reached_tool, law7_unmet_need_refuses_tool: tool_target, RuleMatcher::McpTool {
+/// Any rule for one tool on one route.
+fn any_tool_rule() -> RuleMatcher {
+    RuleMatcher::McpTool {
         route: RouteMatcher::Exact(sym::any_route()),
         tool: ToolMatcher::Exact(sym::any_tool()),
         require_read_only: kani::any(),
         reject_destructive: kani::any(),
         require_destructive: kani::any(),
-    };
+    }
+}
+
+allocating! {
+    #[kani::unwind(5)]
+    fn law7_every_verdict_is_reached() {
+        let target = ManuallyDrop::new(sym::tool_target());
+        let verdict = verdict_of(any_tool_rule(), &target, BTreeSet::new());
+        kani::cover!(verdict == Verdict::Allow, "Allow, empty context");
+        kani::cover!(verdict == Verdict::Gate, "Gate, empty context");
+        kani::cover!(verdict == Verdict::Deny, "Deny");
+        kani::cover!(verdict == Verdict::Hide, "Hide");
+    }
+}
+
+allocating! {
+    #[kani::unwind(5)]
+    fn law7_unmet_need_refuses() {
+        let target = ManuallyDrop::new(sym::tool_target());
+        let verdict = verdict_of(any_tool_rule(), &target, sym::set(["x".to_owned()]));
+        kani::cover!(verdict == Verdict::Deny, "Deny");
+        kani::cover!(verdict == Verdict::Hide, "Hide");
+    }
 }

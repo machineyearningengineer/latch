@@ -54,40 +54,6 @@ pub fn copy_from_slice<T: Copy>(to: &mut [T], from: &[T]) {
     }
 }
 
-/// `core::str::from_utf8` for ASCII, which it asserts. A proof that decodes
-/// a valid name needs no path on which the name is refused; CBMC would follow
-/// one for any letter it does not know.
-pub fn ascii_from_utf8(bytes: &[u8]) -> Result<&str, std::str::Utf8Error> {
-    let mut i = 0;
-    while i < bytes.len() {
-        assert!(bytes[i] < 128, "stubbed from_utf8: not ASCII");
-        i += 1;
-    }
-    // SAFETY: ASCII bytes are UTF-8.
-    Ok(unsafe { std::str::from_utf8_unchecked(bytes) })
-}
-
-/// `u8::is_ascii_alphanumeric` where the answer must be yes, which it asserts.
-pub fn is_alphanumeric(byte: &u8) -> bool {
-    assert!(
-        matches!(byte, b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'),
-        "stubbed is_ascii_alphanumeric: it is not"
-    );
-    true
-}
-
-/// [`str_contains`] where the answer must be no, which it asserts.
-pub fn str_lacks<'b>(needle: &'b str, haystack: &str) -> bool
-where
-    'b: 'b,
-{
-    assert!(
-        !str_contains(needle, haystack),
-        "stubbed is_contained_in: it is contained"
-    );
-    false
-}
-
 /// `String::push` for a string that has room for an ASCII `c`. Both
 /// conditions are asserted, so a proof fails if the code under proof ever
 /// pushes past its reserved capacity or pushes a non-ASCII character. With no

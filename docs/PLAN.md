@@ -380,11 +380,11 @@ ever needed.
     commutative and idempotent and never more permissive in verdict or cap.
     Attenuation (6): for one caveat and no needs, with a root that grants all
     routes and a caveat that grants none; and the wire codec for chains that
-    name no route, plus decoding one named route. Money (8): a currency matches
+    name no route. Money (8): a currency matches
     itself and no other.
   - Only tested: that intersection is associative, and policies of more than
-    one layer; encoding or verifying a chain that names a route; that a
-    formatted amount parses back to itself. #172 tracks these.
+    one layer; encoding, decoding or verifying a chain that names a route; that
+    a formatted amount parses back to itself; what one HTTP rule decides. #172 tracks these.
 - Keep fuzzing, mutants and nightly.
 
 ### L8. Docs

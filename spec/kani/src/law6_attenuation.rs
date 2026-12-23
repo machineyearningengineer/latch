@@ -26,10 +26,10 @@
 //!    one caveat encodes as its wire bytes written out, and those decode to
 //!    the chain. Every field is any value here, IDs, keys and signatures
 //!    included, whether or not the caveat narrows. A scope is all routes or
-//!    none; `law6_written_decodes_a_route` also decodes one named route.
+//!    none.
 //!
-//! Not proven: encoding a chain that names a route, and verifying one through
-//! the real `is_subset_of`. CBMC runs out of memory on both.
+//! Not proven: encoding or decoding a chain that names a route, and verifying
+//! one through the real `is_subset_of`. CBMC runs out of memory on them.
 //! `tests/exhaustive_lease.rs` tests them on every pair of scopes on two
 //! routes, with real signatures.
 //!
@@ -53,14 +53,12 @@ use std::ptr;
 
 use latch_kernel::{
     ALG_ED25519_V1, CaveatBlock, CaveatSpec, LeaseChain, LeaseError, LeaseId, PublicKeyBytes,
-    RootGrant, RootGrantSpec, RouteKey, RouteScope, SignatureBytes, decode_lease_chain,
-    encode_lease_chain,
+    RootGrant, RootGrantSpec, RouteScope, SignatureBytes, decode_lease_chain, encode_lease_chain,
 };
 
 use crate::alloc::allocating;
 use crate::grant::{self, pk};
 use crate::ideal::{ideal_crypto, key};
-use crate::sym::{letter, text};
 
 const ISSUER: [u8; 32] = [10; 32];
 const PARENT: [u8; 32] = [11; 32];
@@ -289,19 +287,6 @@ fn revoked_refused(terms: &Terms) {
     assert!(matches!(*refused, Err(LeaseError::Revoked)));
 }
 
-/// `Only` the routes with these names.
-fn only<const N: usize>(names: [[u8; 2]; N]) -> RouteScope {
-    let mut set = BTreeSet::new();
-    for name in names {
-        set.insert(RouteKey::parse(text(&name)).unwrap());
-    }
-    RouteScope::Only(set)
-}
-
-fn a() -> [u8; 2] {
-    [b'a', letter()]
-}
-
 /// The sets `BTreeSet::is_subset` was asked about, and its answer.
 static mut ASKED: Option<(*const u8, *const u8)> = None;
 static mut SUBSET: bool = false;
@@ -374,7 +359,6 @@ trait AnyScope {
 
 struct All;
 struct NoRoute;
-struct OneRoute;
 
 impl AnyScope for All {
     type Wire = [u8; 1];
@@ -387,14 +371,6 @@ impl AnyScope for NoRoute {
     type Wire = [u8; 3];
     fn any() -> (RouteScope, Self::Wire) {
         (RouteScope::Only(BTreeSet::new()), [1, 0, 0])
-    }
-}
-
-impl AnyScope for OneRoute {
-    type Wire = [u8; 7];
-    fn any() -> (RouteScope, Self::Wire) {
-        let name = a();
-        (only([name]), [1, 1, 0, 2, 0, name[0], name[1]])
     }
 }
 
@@ -524,18 +500,15 @@ fn written_decodes(chain: &LeaseChain, wire: &[u8]) {
 }
 
 macro_rules! codec_proof {
-    ($($name:ident: $(#[$stub:meta])* $check:ident($rb:ty, $rs:ty, $cb:ty, $cs:ty);)+) => {$(
+    ($($name:ident: $check:ident($rb:ty, $rs:ty, $cb:ty, $cs:ty);)+) => {$(
         allocating! {
-            $(#[$stub])*
             #[kani::unwind(3)]
             #[kani::stub(<[u8]>::copy_from_slice, crate::stubs::copy_from_slice)]
             #[kani::stub(core::slice::memchr::memchr, crate::stubs::memchr)]
             #[kani::stub(
                 <&str as core::str::pattern::Pattern>::is_contained_in,
-                crate::stubs::str_lacks
+                crate::stubs::str_contains
             )]
-            #[kani::stub(u8::is_ascii_alphanumeric, crate::stubs::is_alphanumeric)]
-            #[kani::stub(core::str::from_utf8, crate::stubs::ascii_from_utf8)]
             fn $name() {
                 // One pair of flags at a time. The decoder refuses a flag that
                 // is neither 0 nor 1, so with any flag CBMC follows that
@@ -565,7 +538,6 @@ codec_proof! {
     law6_written_decodes_0_1: written_decodes(NoBudget, NoRoute, Budget, All);
     law6_written_decodes_1_0: written_decodes(Budget, All, NoBudget, NoRoute);
     law6_written_decodes_1_1: written_decodes(Budget, NoRoute, Budget, All);
-    law6_written_decodes_a_route: written_decodes(Budget, OneRoute, Budget, OneRoute);
 }
 
 /// For the harnesses that replace `is_subset_of`.

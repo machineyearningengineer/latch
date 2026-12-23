@@ -186,20 +186,3 @@ fn copy_from_slice_matches_core() {
         assert!(copied.is_err(), "{from} bytes into {to}");
     }
 }
-
-#[test]
-fn stubs_for_valid_names_match_core() {
-    for bytes in every(b"_a\x80", 5) {
-        let ours = std::panic::catch_unwind(|| stubs::ascii_from_utf8(&bytes).unwrap());
-        assert_eq!(ours.ok(), std::str::from_utf8(&bytes).ok());
-    }
-    for byte in 0..=u8::MAX {
-        let ours = std::panic::catch_unwind(|| stubs::is_alphanumeric(&byte));
-        assert_eq!(ours.unwrap_or(false), byte.is_ascii_alphanumeric());
-    }
-    for text in every(b"_a", 5) {
-        let text = std::str::from_utf8(&text).unwrap();
-        let ours = std::panic::catch_unwind(|| stubs::str_lacks("__", text));
-        assert_eq!(ours.unwrap_or(true), text.contains("__"));
-    }
-}

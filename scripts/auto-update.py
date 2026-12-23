@@ -96,25 +96,40 @@ def git(*args, cwd=None, timeout=120):
     return subprocess.check_output(["git", *args], text=True, cwd=cwd, timeout=timeout).strip()
 
 
-def main_head():
-    head, ref = git("ls-remote", "--exit-code", URL, "refs/heads/main").split()
-    if ref != "refs/heads/main" or not re.fullmatch(SHA, head):
-        sys.exit("Invalid main reference")
-    return head
+def push_runs(query):
+    url = (f"https://api.github.com/repos/{REPO}/actions/workflows/ci.yml/runs"
+           f"?branch=main&event=push&{query}")
+    with urlopen(Request(url, headers={"User-Agent": "latch-edge"}), timeout=30) as response:
+        runs = json.load(response)["workflow_runs"]
+    return [run for run in runs if run["head_repository"]["full_name"] == REPO
+            and run["path"] == ".github/workflows/ci.yml" and run["event"] == "push"
+            and run["head_branch"] == "main" and re.fullmatch(SHA, run["head_sha"])]
+
+
+def passed(run):
+    return run["status"] == "completed" and run["conclusion"] == "success"
 
 
 def green(head):
-    url = (f"https://api.github.com/repos/{REPO}/actions/workflows/ci.yml/runs"
-           f"?branch=main&event=push&head_sha={head}&per_page=1")
-    with urlopen(Request(url, headers={"User-Agent": "latch-edge"}), timeout=30) as response:
-        runs = json.load(response)["workflow_runs"]
-    if not runs:
-        return False
-    run = runs[0]
-    return (run["head_repository"]["full_name"] == REPO and run["head_sha"] == head
-            and run["path"] == ".github/workflows/ci.yml" and run["event"] == "push"
-            and run["head_branch"] == "main" and run["status"] == "completed"
-            and run["conclusion"] == "success")
+    return any(run["head_sha"] == head and passed(run)
+               for run in push_runs(f"head_sha={head}&per_page=1"))
+
+
+def newest_green(installed, interrupted=False):
+    """The newest commit on main that passed push CI, or None if it is not newer than
+    `installed`. An interrupted update may install the same commit again."""
+    runs = sorted(push_runs("per_page=30"), key=lambda run: run["run_number"], reverse=True)
+    # Where an adopted build stands on main is unknown. Only the latest commit is surely no older.
+    for run in runs[:1] if installed == "initial" else runs:
+        if run["head_sha"] == installed and not interrupted:
+            break
+        if passed(run):
+            return run["head_sha"]
+        if run["head_sha"] == installed:
+            break
+    if not runs or runs[0]["head_sha"] != installed or interrupted:
+        print("Waiting for a newer commit on main to pass push CI")
+    return None
 
 
 def build(cache, head, previous, stage):
@@ -122,13 +137,16 @@ def build(cache, head, previous, stage):
     target = cache / "target"
     with tempfile.TemporaryDirectory(dir=cache) as src:
         git("clone", "--quiet", "--no-checkout", "--single-branch", "--branch", "main", URL, src)
-        if git("rev-parse", "refs/remotes/origin/main", cwd=src) != head:
-            sys.exit("main changed before build. Retry on the next check")
+        on_main = ("merge-base", "--is-ancestor", head, "refs/remotes/origin/main")
+        git(*on_main, cwd=src)
         if previous != "initial":
             git("merge-base", "--is-ancestor", previous, head, cwd=src)
         git("checkout", "--quiet", "--detach", head, cwd=src)
         subprocess.run(["cargo", "build", "--quiet", "--locked", "--release", "--bin", "latch",
                         "-j", "4", "--target-dir", target], cwd=src, check=True, timeout=3600)
+        # Still, after a long build.
+        git("fetch", "--quiet", "origin", "+refs/heads/main:refs/remotes/origin/main", cwd=src)
+        git(*on_main, cwd=src)
         shutil.copyfile(target / "release/latch", stage)
         stage.chmod(0o755)
 
@@ -139,11 +157,8 @@ def edge(binary, cache):
     if not channel.startswith("edge:"):
         sys.exit("Installation is no longer on Edge")
     previous = channel.split(":")[1]
-    head = main_head()
-    if previous == head and original == expected:
-        return
-    if not green(head):
-        print(f"Waiting for push CI on main at {head}")
+    head = newest_green(previous, interrupted=original != expected)
+    if head is None:
         return
     old = metadata(binary)
     with tempfile.TemporaryDirectory(dir=binary.parent, prefix=".latch-stage.") as tmp:
@@ -151,8 +166,8 @@ def edge(binary, cache):
         build(cache, head, previous, stage)
         compatible(old, metadata(stage))
         updated = digest(stage)
-        if main_head() != head or not green(head):
-            sys.exit("main or CI changed while building. Kept current install")
+        if not green(head):
+            sys.exit("CI changed while building. Kept current install")
         with locked(binary.parent):
             if inspect(binary) != state:
                 sys.exit("Installation changed during build")
