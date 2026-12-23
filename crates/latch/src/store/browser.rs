@@ -240,6 +240,8 @@ impl Store {
     /// Creates the browser policy tables if they are missing.
     pub fn ensure_browser_tables(&self) -> Result<(), StoreError> {
         self.conn.execute_batch(BROWSER_DDL)?;
+        self.conn
+            .execute_batch(super::queries_browser::BROWSER_LEASE_DDL)?;
         Ok(())
     }
 
