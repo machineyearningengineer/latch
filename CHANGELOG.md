@@ -17,6 +17,7 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - An agent session stays open for as long as it is used. Its lease still lasts 24 hours, but using the session renews it under the same ID, even after the machine slept past its end. A revoked session is never renewed. Before, an agent left open for a day was refused.
 - `latch mcp serve` switches to a newly installed build between requests, so agents no longer reconnect after an update.
 - An older GCP `oidc_exchange` route (`subject_token_env`) must point at `https://<service>.googleapis.com`, like the `grant` form, and its `token_endpoint` must be omitted, empty, or name `https://sts.googleapis.com/v1/token`; a regional STS endpoint is refused (a loopback test route may still name a local mock).
+- `latch mcp call` waits through the daemon for as long as the tool keeps working. Before, it gave up after 630 seconds, approval included, and reported the outcome as unknown.
 - An AWS `oidc_exchange` route needs a `grant` and a `role_arn`; `subject_token_env` is GCP only.
 - `latch oidc retire-grant` also stops credentials already exchanged for the grant.
 - An MCP tool list of more than 32 pages is refused, not cut off: a tool listed again on a later page looked unique. A call refused because of its tool list, or because its tool changed, is in the audit log as a 403.

@@ -647,8 +647,15 @@ async fn handle_data_conn(
         .await;
         return;
     }
-    let resp = data::answer(request, &ctx, None).await;
-    let _ = write_json_line(reader.into_inner(), &resp).await;
+    let answer = data::answer(request, &ctx, None);
+    let (resp, stream) = if ipc::asked_for_beats(&line) {
+        session::beating(reader.into_inner(), answer).await
+    } else {
+        (answer.await, Some(reader.into_inner()))
+    };
+    if let Some(stream) = stream {
+        let _ = write_json_line(stream, &resp).await;
+    }
     drop((activity, replying));
 }
 
