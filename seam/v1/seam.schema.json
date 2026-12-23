@@ -259,7 +259,7 @@
       "description": "What the relay host reports for everything that happens in a browser (SEAM C3), in four variants with different attribution.",
       "oneOf": [
         {
-          "description": "Something the agent asks the driver to do: input, or a read that returns page content (class read). Sent before dispatch, and decided before any content is returned.",
+          "description": "Something the agent asks the driver to do: input, or a read that returns page content (class read). Input is sent before dispatch. A read is sent once per origin it captured, before any content is returned.",
           "type": "object",
           "additionalProperties": false,
           "required": [
@@ -375,7 +375,7 @@
           }
         },
         {
-          "description": "A request or navigation the page makes by itself after an agent drove. Carries that agent's lease and the epoch's ticket, so a decision or approval for it is void once the driver changes.",
+          "description": "A request or navigation the page makes by itself after an agent drove. Carries that agent's lease and the epoch's ticket, so a decision or approval for it is void once the epoch changes.",
           "type": "object",
           "additionalProperties": false,
           "required": [

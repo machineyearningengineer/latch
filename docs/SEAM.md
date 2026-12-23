@@ -390,35 +390,34 @@ what they mean (Formal models).
   triggered POST to a new origin is checked like a click. Today relay
   enforces at the input layer only (`pipe.ts:142-169`). Fetch does not see
   everything: service and shared workers, new targets before they are
-  attached, and WebSocket frames need their own handling (auto-attach every
-  target; WebSockets limited by origin), and the docs list what stays
-  uncovered.
+  attached, and WebSockets need their own handling (auto-attach every
+  target; WebSockets as below), and the docs list what stays uncovered.
 - Relay sends a **descriptor** for everything that happens, in four
   variants, each attributed differently:
   - `action`: input the driver dispatches (click, key, type, fill, upload,
     navigate), or a read that returns page content (read, snapshot,
     screenshot). A read has class `read` and needs its verdict before any
-    content is returned, so the matrix can ask about one on a site without a
-    grant. It names the ticket the relay host issued last and does not use
-    it up. Carries op, Identity, the `lease_id` the connection was
+    content is returned ([Reads](#reads)), so the matrix can ask about one
+    on a site without a grant. It names the ticket the relay host issued
+    last and does not use it up. Carries op, Identity, the `lease_id` the connection was
     bound to at the handshake, origin, URL (see below), target role and
     accessible name, field names (never values), consequence class, epoch,
     ticket and `operation_id`. An input to a password field carries
     `password_field: true`; a login carries `login: restore` when it loads
     a login the relay host already holds (C2), and `credentials` (the default)
-    when it enters them. Sent before dispatch.
+    when it enters them. Input is sent before dispatch.
   - `observe`: control status and events, the same two things the `observe`
     scope covers (C1). No page content and no ticket; attributed to the
     connection and its `lease_id`, and answered with no decision. After a
     lease expires these are all that is left, on the connections C1 keeps
     open.
   - `page`: requests, navigations and WebSockets the page makes by itself,
-    seen through Fetch. Its origin is the destination's; `initiator` is
+    seen through Fetch (WebSockets through the Network domain). Its origin is the destination's; `initiator` is
     the origin that made it. A WebSocket is reported by its handshake URL,
     `wss` as `https` and `ws` as `http`, so standing grants by origin apply
     unchanged. It carries the epoch's ticket and the `lease_id` of the agent
     it is attributed to, so a decision or approval for it is void once the
-    driver changes. Who that is, and when the relay host asks at all, is
+    epoch changes. Who that is, and when the relay host asks at all, is
     under [Requests a page makes by itself](#requests-a-page-makes-by-itself).
   - `human`: what a person does in the viewer. Attributed to the person and
     never sent for agent policy.
@@ -487,20 +486,58 @@ what they mean (Formal models).
   Those steps are human steps ("you do this"), never guaranteed transaction
   approval.
 
+#### Reads
+
+- **One verdict per origin.** A read can return several sites at once: a
+  snapshot includes cross-site frames, and a screenshot shows them. The
+  relay host sends one `action` of class `read`, with its own
+  `operation_id`, for each origin whose content it would return. It returns
+  only what was allowed: a snapshot leaves out the other frames and says so;
+  a screenshot, which cannot, is refused whole.
+- **Capture, ask, then return.** A page can navigate between a question and
+  a read. So the host captures first, asks about the origins it captured,
+  and returns or discards that capture. It never captures again on the same
+  verdict.
+- A frame with no web origin of its own (`about:blank`, `srcdoc`, `data:`)
+  counts as the frame that holds it. A blank tab holds no site's content and
+  needs no verdict. Any other page a descriptor cannot name, such as
+  `file:`, is not read.
+- Page text in anything else an agent gets back, such as an error that lists
+  a menu's options, is a read of that origin: it needs a `read` verdict or is
+  left out. The host names of open tabs are not page content; an `act`
+  connection may list them.
+- A read changes nothing, so it does not go through the
+  [Action lifecycle](#action-lifecycle): no operation log entry, no ticket
+  used and no receipt. The provider's decision log records it.
+
 #### Requests a page makes by itself
 
 Only the relay host knows who drives, from its own state. For a request a
-page makes by itself it goes by who drove last, never by a missing lease:
+page makes by itself it goes by who drove last, never by a missing lease.
+"Drove" means held control: an agent from its first admitted operation, a
+person from taking over in the viewer or an approval client.
 
-| Who drove last | What the relay host does |
+| Who drove last | What the relay host does with a request from a touched tab |
 |---|---|
-| An agent, still connected or not | Asks the provider with that agent's lease and the epoch's ticket. Once the lease has expired or been revoked, or cannot be checked, it refuses the request and asks no one |
-| An agent whose `handoff` waits for a person | The same, but until the lease's `parent_expires_at_ms`: a sign-in page polls while the person approves on a phone, and that can outlast a lease |
-| A person, their viewer still connected or not | Lets it through and asks no one, until an agent takes control again |
+| An agent, still connected or not | Asks the provider with that agent's lease and the current epoch and ticket. Once the lease has expired or been revoked, or cannot be checked, it refuses the request and asks no one |
+| An agent whose `handoff` waits for a person | The same, but until the lease's `parent_expires_at_ms`: a sign-in page polls while the person approves on a phone, and that can outlast a lease. This is the wait C1 keeps a connection open for; after a `handoff` that does not wait, or once the waiting agent disconnects, the row above applies |
+| A person, their viewer still connected or not | Lets it through and asks no one, until an agent drives again. A handback alone does not change that |
 
+- **Touched tabs.** A tab is touched once it is the active tab while an
+  agent holds control, or once a touched tab opens it. It stays touched
+  until it closes. The host records a tab's opener when the tab is created,
+  because the browser forgets it. Requests from an untouched tab are never
+  asked about or refused, so a person's own tabs in a headed window keep
+  working. A tab the host did not see open, a service worker, a shared
+  worker, and any other target the host cannot trace to an untouched tab
+  count as touched.
+- **After a restart** the host uses its saved record of who drove last.
+  Without one, it treats the driver as an agent whose lease cannot be
+  checked.
 - An agent that clicks and then disconnects still gets the page load it
   caused. That gives it nothing new: with the same lease it could reconnect
-  and act.
+  and act. A disconnect starts a new epoch, so a decision still on its way is
+  void and the host asks again under the new one.
 - **What a provider answers** before any policy (`lease_denies` /
   `leaseDenies`): a descriptor with no `lease_id`, an unknown lease or a
   revoked one is denied as `revoked`; an Identity the lease does not cover,
@@ -511,12 +548,32 @@ page makes by itself it goes by who drove last, never by a missing lease:
   still decides a `page` descriptor, never an `action`. It cannot see
   whether a handoff waits, so it relies on the relay host to ask past expiry
   only then.
-- A refused request is not kept and sent later.
-- **Limit.** Once a person takes over, a request an agent planted earlier (a
-  timer, a service worker, a script it ran) cannot be told apart from the
-  person's own browsing, and goes through. A person who does not trust what
-  the agent left should close the tab and open the site again; a service
-  worker can outlast even that.
+- **A gate cannot hold a request.** The browser gives an answer seconds, a
+  person takes minutes, so the host fails the request at once and keeps its
+  operation `awaiting`. If the person approves, the next request that matches
+  takes that operation over, with its `operation_id`, and goes through. That
+  happens once, before the approval expires, in the same epoch and under the
+  same lease. A match has the same `op`, class, origin, `url`, method and
+  initiator, which is what the person was asked about; its body may differ.
+  The failed request itself is never sent later. While the operation waits,
+  another matching request fails without a second question.
+- **WebSockets.** Fetch does not see them, and Relay learns of one only as
+  it opens. The host asks about each and acts on the verdict as soon as it
+  can, but a WebSocket may connect and carry messages first. Until Relay has
+  a way to stop one before it connects, its docs must say so, and nothing
+  may claim a WebSocket was refused before it connected.
+
+What this does not catch:
+- Once a person takes over, a request an agent planted earlier (a timer, a
+  service worker, a script it ran) cannot be told apart from the person's own
+  browsing, and goes through. A person who does not trust what the agent left
+  should close the tab and open the site again; a service worker can outlast
+  even that.
+- An untouched tab is not an uninfluenced one: it shares storage and service
+  workers with touched tabs on the same origin.
+- The host cannot see a person using a headed window directly. If an agent
+  drove last, what they do in a touched tab there counts as the agent's, and
+  is refused once its lease is unusable. Taking over in the viewer fixes it.
 
 #### Policy matrix
 
@@ -667,7 +724,8 @@ Lane D3 adds a test with a real `jh browser mcp` and watch.
 
 ## Action lifecycle
 
-One state table for every `action`, built-in or with latch. P6 models it;
+One state table for every `action` but a [read](#reads), built-in or with
+latch. P6 models it;
 lane G builds the relay side and lane D1 the latch side.
 
 | State | Entered when | Recorded in | Next |
