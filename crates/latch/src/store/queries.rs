@@ -108,6 +108,9 @@ pub const SELECT_LEASE_BY_ID: &str = "SELECT id, root_lease_id, parent_id, princ
 pub const LIST_ACTIVE_LEASES_BY_PRINCIPAL: &str = "SELECT id, root_lease_id, parent_id, principal_id, on_behalf_of_id, dpop_jkt, policy_hash, budget_micros, expires_at_ms, revoked_at_ms \
      FROM leases WHERE principal_id = ?1 AND expires_at_ms > ?2 AND revoked_at_ms IS NULL";
 
+/// Extends an agent session's two links, and never one that is revoked.
+pub const RENEW_SESSION_LEASE: &str = "UPDATE leases SET expires_at_ms = MAX(expires_at_ms, ?1) WHERE id IN (?2, ?3) AND revoked_at_ms IS NULL";
+
 pub const REVOKE_LEASE_BY_ROOT: &str =
     "UPDATE leases SET revoked_at_ms = ?1 WHERE root_lease_id = ?2 AND revoked_at_ms IS NULL";
 
@@ -251,6 +254,11 @@ pub const DELETE_OAUTH_PENDING: &str = "DELETE FROM oauth_pending WHERE state = 
 pub const INSERT_EVENT: &str = "INSERT INTO events (id, lease_id, principal_id, on_behalf_of_id, route, model, decision, status, latency_us, \
       input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_micros, pricing_ver) \
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)";
+
+pub const INSERT_CALL: &str =
+    "INSERT INTO mcp_calls (lease_id, tool, listed_as) VALUES (?1, ?2, ?3)";
+
+pub const SELECT_CALL: &str = "SELECT tool, listed_as FROM mcp_calls WHERE lease_id = ?1";
 
 pub const LIST_RECENT_EVENTS: &str = "SELECT id, lease_id, principal_id, route, model, decision, status, latency_us, cost_micros \
      FROM events WHERE id < ?1 ORDER BY id DESC LIMIT ?2";
@@ -606,6 +614,16 @@ pub const REGISTERED_QUERIES: &[RegisteredQuery] = &[
         name: "INSERT_EVENT",
         sql: INSERT_EVENT,
         explainable: false,
+    },
+    RegisteredQuery {
+        name: "INSERT_CALL",
+        sql: INSERT_CALL,
+        explainable: false,
+    },
+    RegisteredQuery {
+        name: "SELECT_CALL",
+        sql: SELECT_CALL,
+        explainable: true,
     },
     RegisteredQuery {
         name: "LIST_RECENT_EVENTS",

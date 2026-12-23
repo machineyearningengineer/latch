@@ -35,6 +35,30 @@ secret_env = "OPENAI_API_KEY"
 budget_micros = 5_000_000 # $5.00 route cap
 ```
 
+### Argument rules
+
+A rule limits what one query parameter of a route may be:
+
+```toml
+[[routes]]
+key = "ci"
+kind = "http"
+url = "https://ci.example.com"
+
+[[routes.argument_rules]]
+name = "deploy-env"
+path = "/deploy"             # and everything below it; default: every path
+methods = ["POST"]           # default: every method
+argument = "env"
+allow = ["test", "staging"]  # or match = ["feature/*"]
+```
+
+A request that breaks a rule gets a 403 naming the rule. It is refused before any approval, so nobody can approve it. A request the rule covers must send the parameter exactly once, unless the rule has `optional = true`.
+
+In `match`, `**` stands for any text, and `*` for any text without spaces or `/ \ ? # @ : %`. A value with a `..` path segment never matches.
+
+Rules read the query only, not request bodies, so they don't cover the tools of an MCP server behind the Hub. A Hub older than this feature ignores them with at most a warning: set `min_version` if you rely on one.
+
 ## 2. Deploy the Hub
 
 Pick whichever fits your host: all three run the exact same binary and persist state in `/var/lib/latch`.
@@ -228,7 +252,7 @@ The inbox is one page on the Hub, `https://<hub>/v1/inbox/`, where a paired phon
 2. On an iPhone, open the address in Safari, add it to the Home Screen (Share, then Add to Home Screen), and open it from there; the Home Screen app keeps its own storage, so pair it there. Elsewhere, open the address in the browser.
 3. Enter the code. The device and the Hub run SEAM's SPAKE2+ pairing ([seam/README.md](../seam/README.md#pairing)); a wrong code, or any other failure, uses it up. The device keeps a non-extractable Ed25519 key and the Hub pins it.
 4. If the Hub has no passkey yet, tap **Create passkey** on the paired device. Otherwise approvals use the one already enrolled, so choose a synced passkey that reaches the phone.
-5. Tap **Turn on notifications** and allow them. On an iPhone this works only from the Home Screen app (iOS 16.4 or later).
+5. Tap **Turn on notifications** and allow them. On an iPhone this works only from the Home Screen app (iOS 16.4 or later). If the browser's push service does not answer within 20 seconds, the page says so and you can try again; approving and denying work meanwhile.
 
 Each request names its action, target and caller; **Details** shows the raw request and its digest. **Allow with passkey** runs one passkey ceremony whose challenge binds that gate, its request digest and expiry, the same proof as `latch hub gate --passkey`; the approval is used once. **Deny** needs no passkey.
 
@@ -240,12 +264,12 @@ Every inbox request is signed by the device key over the Hub's origin and the ex
 
 A new waiting request sends one Web Push to each subscribed device. The push is encrypted to the device (`aes128gcm`, RFC 8291) and carries only the request's ID; the notification always reads "Something is waiting for you." Tapping it opens the inbox at that request, which approves nothing by itself. A push that is lost, late or repeated changes nothing: the inbox is the source of truth, each request is announced once, and a push service that fails is not retried. The Hub signs pushes with its own VAPID key, kept `0600` in `inbox-vapid.p8` in the state directory, and accepts subscriptions only on the browsers' push services (Apple, Google, Mozilla, Microsoft). A push service that reports a subscription gone deletes it; unpairing a device deletes its subscription.
 
-To check a real phone end to end, run [scripts/live/inbox-phone.sh](../scripts/live/inbox-phone.sh); it runs its own Hub apart from your everyday one and lists what to check.
+To check a real phone end to end, run [scripts/live/inbox-phone.sh](../scripts/live/inbox-phone.sh); it runs its own Hub apart from your everyday one and lists what to check. An iPhone simulator covers everything except push delivery, which needs a real phone.
 
 [Inbox on a phone](approvals/inbox-mobile.png), [browser requests and standing grants](approvals/inbox-browser.png) and [pairing](approvals/inbox-pair.png)
 
 ### What the check protects
 
-The request digest binds what is sent: for HTTP, the route, method, path, query, forwarded headers and body. The signed challenge includes the gate ID, lease ID, request digest and expiry. The Hub adds a fresh nonce and issuance time. Latch checks the proof before recording approval and again inside the transaction that consumes it. A change to the approval status in SQLite alone cannot authorize a request.
+The request digest binds what is sent: for HTTP, the route, method, path, query, forwarded headers, body and any user the request acts for. The signed challenge includes the gate ID, lease ID, request digest and expiry. The Hub adds a fresh nonce and issuance time. Latch checks the proof before recording approval and again inside the transaction that consumes it. A change to the approval status in SQLite alone cannot authorize a request.
 
 Protect the private `state.db.presence` directory beside the database. Removing the directory makes a host appear unenrolled. An attacker with full access to the operator account can replace files or the executable. Run untrusted agents under a separate account or sandbox. If the only Hub passkey is lost, stop the Hub, secure its state and back it up, retire outstanding leases and pending approvals, then have a trusted host administrator move the enrollment directory aside and re-enroll before allowing traffic.

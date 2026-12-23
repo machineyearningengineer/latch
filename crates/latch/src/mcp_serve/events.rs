@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use super::admission::{Carried, Out, Ticket};
 use super::backend::SessionLink;
@@ -48,7 +48,8 @@ impl Drop for Closing {
 }
 
 /// Answers `events/stream`: its events as notifications under the request's id, then the reply
-/// that ends it. Dropped, as when the client cancels, it writes nothing more.
+/// that ends it. Dropped, as when the client cancels, it writes nothing more. Once `end` is set,
+/// it ends as if its server had closed it.
 pub(super) async fn answer_stream(
     serve: Arc<Serve>,
     id: Value,
@@ -56,6 +57,7 @@ pub(super) async fn answer_stream(
     negotiated: Result<Option<modern::Modern>, Value>,
     out: mpsc::Sender<Out>,
     ticket: Ticket,
+    mut end: watch::Receiver<bool>,
 ) {
     let mut closing = Closing {
         live: Arc::new(AtomicBool::new(true)),
@@ -64,7 +66,10 @@ pub(super) async fn answer_stream(
     let reply = match negotiated {
         Err(reply) => reply,
         Ok(era) => {
-            let ended = serve.stream_events(&id, &params, &out, &closing.live).await;
+            let ended = tokio::select! {
+                ended = serve.stream_events(&id, &params, &out, &closing.live) => ended,
+                _ = end.wait_for(|end| *end) => Ok(()),
+            };
             let result = json!({"resultType": "complete", "_meta": {SUBSCRIPTION_KEY: id}});
             let reply = answered(&id, ended.map(|()| result));
             if era.is_some() {

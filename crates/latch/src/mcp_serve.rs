@@ -19,8 +19,6 @@ use crate::pipe::mcp::progress;
 use crate::pipe::mcp::protocol::{
     DEFAULT_INIT_PROTOCOL_VERSION, McpCallResult, SUPPORTED_PROTOCOL_VERSIONS,
 };
-use crate::store::Store;
-use crate::trust::{RepoManifest, compose_narrowing_scopes, verify_repo_if_present};
 
 mod admission;
 mod backend;
@@ -28,14 +26,22 @@ use backend::{EvalFailed, SessionLink};
 pub(crate) mod catalog;
 mod discovery;
 mod events;
+pub(crate) mod handover;
+mod input;
 mod limit;
 mod modern;
+mod output;
 pub(crate) mod schema;
 mod skills;
+pub mod surface;
 use catalog::{Catalog, Dispatch, Seen};
 
 use admission::{Admission, Carried, Out, Refusal};
 use discovery::{Published, Shown, list_changed, stale};
+use handover::{Handover, State};
+use input::Input;
+use output::{Output, progress_to};
+use surface::Surface;
 
 /// Serves an aggregated MCP JSON-RPC 2.0 server over stdio.
 ///
@@ -59,35 +65,20 @@ pub(crate) async fn serve(
     profile: Option<String>,
     read_only: bool,
 ) -> Result<(), String> {
-    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-    let trusted_repo = {
-        paths.ensure_dirs().map_err(|e| e.to_string())?;
-        let store = Store::open(&paths.db_file).map_err(|e| e.to_string())?;
-        verify_repo_if_present(&store, &cwd).map_err(|e| e.to_string())?
+    // Set when this process ran an older build until now, for the same client.
+    let resumed = State::take()?;
+    let (effective_servers, repo_blocked, mut surface) = match &resumed {
+        Some(state) => (
+            state.servers.clone(),
+            state.blocked.iter().cloned().collect(),
+            state.surface.clone(),
+        ),
+        None => surface::compose(&paths, servers, profile)?,
     };
-
-    let user_cfg = UserConfig::load(&paths.config_file).map_err(|e| e.to_string())?;
-    let mut scope_layers: Vec<&RepoManifest> = user_cfg.matching_scopes(&cwd);
-    if let Some(profile_name) = profile.as_deref() {
-        scope_layers.push(user_cfg.require_profile(profile_name)?);
-    }
-    if let Some(repo) = &trusted_repo {
-        scope_layers.push(&repo.manifest);
-    }
-    let composed = compose_narrowing_scopes(&scope_layers, None)?;
-
-    let repo_blocked: BTreeSet<String> = composed.blocked_tools;
+    surface.read_only |= read_only;
     let repo_blocked_vec: Vec<String> = repo_blocked.iter().cloned().collect();
-
-    // Intersect `--servers` with composed `[scopes]` ∩ `--profile` ∩ repo manifest routes.
-    let effective_servers: Option<Vec<String>> = match (servers, composed.routes) {
-        (Some(cli), Some(scoped)) => Some(cli.into_iter().filter(|r| scoped.contains(r)).collect()),
-        (Some(cli), None) => Some(cli),
-        (None, Some(scoped)) => Some(scoped),
-        (None, None) => None,
-    };
-
-    let use_daemon = is_daemon_alive(&paths.data_sock).await;
+    // Resumed, this session is the daemon's, even if the daemon is itself switching builds.
+    let use_daemon = resumed.is_some() || is_daemon_alive(&paths.data_sock).await;
     let local_router: Option<Arc<McpRouter>> = if use_daemon {
         None
     } else {
@@ -108,56 +99,97 @@ pub(crate) async fn serve(
         None => RouteScope::All,
     };
 
-    let link = SessionLink::open(
-        &paths,
-        local_router.as_ref(),
-        effective_servers.as_ref(),
-        &lease_scope,
-    )
-    .await?;
+    let (held, mut legacy_session, shown_compact, seen) = match resumed {
+        Some(state) => (
+            state.session,
+            state.legacy_session,
+            state.compact,
+            state.seen,
+        ),
+        None => (None, false, None, Seen::new()),
+    };
+    let link = match held {
+        Some(held) => SessionLink::resume(&paths, effective_servers.as_ref(), held).await?,
+        None => {
+            SessionLink::open(
+                &paths,
+                local_router.as_ref(),
+                effective_servers.as_ref(),
+                &lease_scope,
+            )
+            .await?
+        }
+    };
+    // The new build may list the tools this client was shown differently.
+    let relist = legacy_session && shown_compact.is_some();
     let serve = Arc::new(Serve {
         paths,
-        read_only,
+        surface,
         link,
-        published: std::sync::Mutex::default(),
+        published: std::sync::Mutex::new(Published::resumed(seen)),
         refresh: tokio::sync::Mutex::default(),
         waiting: Notify::default(),
         local_router,
         local_ext,
         compact,
+        shown_compact,
         allowed_set,
         effective_servers,
         repo_blocked,
         repo_blocked_vec,
         lease_scope,
     });
-    // Replies leave in the order they finish. Each carries its ticket, so its id stays taken
-    // until the reply is written: a repeated request under it is refused, and a cancel still
-    // finds it. A reply whose request was cancelled while it waited is dropped.
-    let (out_tx, out_rx) = mpsc::channel::<Out>(MAX_IN_FLIGHT);
-    // Progress waits in a queue of its own, so it never holds up a reply.
-    let (notes_tx, notes_rx) = mpsc::channel::<admission::Note>(MAX_IN_FLIGHT);
-    let mut writer = admission::spawn_writer(out_rx, notes_rx);
-
-    let late = tokio::spawn(Arc::clone(&serve).announce_late_routes(out_tx.clone()));
-
+    let mut output = Output::start(&serve);
+    if relist {
+        let _ = output.replies.send((list_changed(), None)).await;
+    }
     let admission = Admission::new(MAX_IN_FLIGHT);
     let mut handlers = JoinSet::new();
     let mut streams = JoinSet::new();
-    let mut stdin = admission::stdin_lines();
-    let mut legacy_session = false;
-    let mut writer_done = false;
+    // Set while this process switches builds, to end the open streams.
+    let end_streams = tokio::sync::watch::Sender::new(false);
+    let mut stdin = Input::start().map_err(|e| e.to_string())?;
+    let mut handover = Handover::watch(serve.local_router.is_none() && stdin.pausable());
 
     loop {
         // Nobody can read a reply once stdout fails: take on no more work. Checked first, so a
         // line already waiting never wins over a failed writer.
         let line = tokio::select! {
             biased;
-            _ = &mut writer => {
-                writer_done = true;
-                break;
+            _ = &mut output.writer => break,
+            build = handover.ready(&admission) => {
+                handover.postpone(Duration::from_secs(1));
+                if let Err(why) = serve.link.may_hand_over().await {
+                    handover.failed(&why);
+                    continue;
+                }
+                // Anything the client has just sent is handled first.
+                if !stdin.pause().await.map_err(|e| e.to_string())? {
+                    continue;
+                }
+                while handlers.join_next().await.is_some() {}
+                // Each ends as if its server had closed it. The client opens it again, on the
+                // new build, from its last cursor.
+                end_streams.send_replace(true);
+                let written = tokio::time::timeout(STREAMS_END, admission.quiet(false)).await;
+                end_streams.send_replace(false);
+                // A client that has stopped reading may be waiting to be read itself.
+                if written.is_err() {
+                    handover.failed("the client is not reading its messages");
+                    stdin.resume().map_err(|e| e.to_string())?;
+                    continue;
+                }
+                while streams.join_next().await.is_some() {}
+                if !output.finish().await {
+                    return Ok(());
+                }
+                let Err(why) = serve.switch(&build, legacy_session).await;
+                handover.failed(&why);
+                output = Output::start(&serve);
+                stdin.resume().map_err(|e| e.to_string())?;
+                continue;
             }
-            line = stdin.recv() => line,
+            line = stdin.next() => line,
         };
         let Some(line) = line else {
             break;
@@ -187,7 +219,7 @@ pub(crate) async fn serve(
         // included, past the reply bound, so nothing runs under it.
         if serde_json::to_string(&id).map_or(true, |text| text.len() > MAX_ID_BYTES) {
             let refusal = rpc_error(&Value::Null, -32600, "Request id too long.");
-            if out_tx.send((refusal, None)).await.is_err() {
+            if output.replies.send((refusal, None)).await.is_err() {
                 break;
             }
             continue;
@@ -203,7 +235,7 @@ pub(crate) async fn serve(
                     }
                     _ => rpc_error(&id, -32600, "request id already in flight"),
                 };
-                if out_tx.send((refused, None)).await.is_err() {
+                if output.replies.send((refused, None)).await.is_err() {
                     break;
                 }
                 continue;
@@ -211,8 +243,7 @@ pub(crate) async fn serve(
         };
         // Negotiation depends on the order of admitted messages, so it stays in this loop.
         // The writer may have failed while this line was read.
-        if writer.is_finished() {
-            writer_done = true;
+        if output.writer.is_finished() {
             break;
         }
         let negotiated = modern::negotiate(&id, &method, &params, legacy_session);
@@ -220,17 +251,23 @@ pub(crate) async fn serve(
         let shown = serve.published();
 
         let serve = Arc::clone(&serve);
-        let out = out_tx.clone();
+        let out = output.replies.clone();
         let tracked = id.clone();
         if stream {
             let work = streams.spawn(events::answer_stream(
-                serve, id, params, negotiated, out, ticket,
+                serve,
+                id,
+                params,
+                negotiated,
+                out,
+                ticket,
+                end_streams.subscribe(),
             ));
             admission.track(&tracked, work);
             while streams.try_join_next().is_some() {}
             continue;
         }
-        let reporter = progress_to(&params, &notes_tx);
+        let reporter = progress_to(&params, &output.notes);
         let work = handlers.spawn(async move {
             // Answered or cancelled, the request reports nothing more, queued reports included.
             let ending = reporter.as_ref().map(progress::Reporter::ending);
@@ -256,14 +293,7 @@ pub(crate) async fn serve(
     streams.shutdown().await;
     while handlers.join_next().await.is_some() {}
     serve.link.flush().await;
-    // It holds a sender, and the writer ends once every sender is gone.
-    late.abort();
-    let _ = late.await;
-    drop(out_tx);
-    drop(notes_tx);
-    if !writer_done {
-        let _ = writer.await;
-    }
+    output.finish().await;
     if let Some(router) = &serve.local_router {
         // A hung server must not keep the session alive after its client has gone.
         // A credential refresh the client's cancel left running still stores its result.
@@ -273,41 +303,26 @@ pub(crate) async fn serve(
         if !close_refreshes(REFRESH_DRAIN).await {
             eprintln!("warning: a token refresh was still running when latch stopped");
         }
-        let _ = tokio::time::timeout(Duration::from_secs(5), router.shutdown()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            serve.link.end(router).await;
+            router.shutdown().await;
+        })
+        .await;
     }
     Ok(())
-}
-
-/// Where a request that asked for progress (`_meta.progressToken`) hears it: ahead of its
-/// reply, on the same writer. A report the writer has no room for is dropped, before it is
-/// built.
-fn progress_to(
-    params: &Value,
-    notes: &mpsc::Sender<admission::Note>,
-) -> Option<Arc<progress::Reporter>> {
-    let token = progress::token(params)?;
-    let notes = notes.downgrade();
-    Some(progress::Reporter::new(move |mut report, alive| {
-        let Some(permit) = notes
-            .upgrade()
-            .and_then(|notes| notes.try_reserve_owned().ok())
-        else {
-            return;
-        };
-        report["progressToken"] = token.clone();
-        let note = json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": report});
-        permit.send((note, alive));
-    }))
 }
 
 /// Most requests one client may have in flight; past it, a request is refused at once so the
 /// loop keeps reading cancellations.
 const MAX_IN_FLIGHT: usize = 64;
 
+/// How long the client has to take what its event streams still send before a switch.
+const STREAMS_END: Duration = Duration::from_secs(5);
+
 /// One client's view: its routes, its blocked tools, and where calls run.
 struct Serve {
     paths: StatePaths,
-    read_only: bool,
+    surface: Surface,
     /// The tools this client was last shown. A request takes it when admitted, so a call is
     /// checked against the catalog as it stood when the call arrived.
     published: std::sync::Mutex<Published>,
@@ -321,6 +336,8 @@ struct Serve {
     link: SessionLink,
     local_ext: McpExtensions,
     compact: bool,
+    /// How the last build of this process showed its catalog, if it did.
+    shown_compact: Option<bool>,
     allowed_set: Option<BTreeSet<String>>,
     effective_servers: Option<Vec<String>>,
     repo_blocked: BTreeSet<String>,
@@ -329,6 +346,29 @@ struct Serve {
 }
 
 impl Serve {
+    /// Runs the installed build in this process, for the same client and session. Returns only
+    /// if it could not. Nothing may be in flight, and every reply written.
+    async fn switch(
+        &self,
+        build: &crate::daemon::update::Approved,
+        legacy_session: bool,
+    ) -> Result<std::convert::Infallible, String> {
+        let session = self.link.hand_over().await?;
+        let state = State {
+            session,
+            legacy_session,
+            servers: self.effective_servers.clone(),
+            blocked: self.repo_blocked_vec.clone(),
+            surface: self.surface.clone(),
+            compact: self
+                .published()
+                .map(|shown| shown.catalog.compact)
+                .or(self.shown_compact),
+            seen: self.state().seen(),
+        };
+        state.exec(build)
+    }
+
     /// The reply, whether the client should be told that the tool list changed, and the tool
     /// definitions the client has once it reads the reply.
     /// `admitted` is the catalog published when the request was admitted.
@@ -344,7 +384,7 @@ impl Serve {
         let paths = &self.paths;
         let local_router = &self.local_router;
         let compact = self.compact;
-        let read_only = self.read_only;
+        let no_eval = self.surface.limits();
         let allowed_set = &self.allowed_set;
         let effective_servers = &self.effective_servers;
         let repo_blocked = &self.repo_blocked;
@@ -370,11 +410,16 @@ impl Serve {
         // One catalog per connection: fetched once, renewed by `tools/list`. A call uses the
         // catalog as it stood when the call was admitted, whatever a later `tools/list` renews.
         let mut view = admitted;
+        // The first call to a new build names tools as the last one listed them.
+        let shown_compact = self
+            .shown_compact
+            .filter(|_| method == "tools/call" && view.is_none());
         if compact
+            && shown_compact != Some(false)
             && method == "tools/call"
             && view.is_none()
             && early.is_none()
-            && let Err(why) = catalog::check_wrapper(&params, read_only)
+            && let Err(why) = catalog::check_wrapper(&params, no_eval)
         {
             early = Some(rpc_error(&id, -32602, &why));
         }
@@ -394,10 +439,12 @@ impl Serve {
             let mut warned_old_daemon = self.refresh.lock().await;
             // Another request may have fetched it while this one waited.
             if self.published().is_none() || method == "tools/list" || outdated() {
-                match self
-                    .renew(compact || searching, &mut warned_old_daemon)
-                    .await
-                {
+                let layout = match shown_compact {
+                    Some(true) => catalog::Layout::Compact,
+                    Some(false) => catalog::Layout::Direct,
+                    None => (compact || searching).into(),
+                };
+                match self.renew(layout, &mut warned_old_daemon).await {
                     Ok(relisted) => announce = searching && relisted,
                     Err(e) => early = Some(rpc_error(&id, -32000, &e)),
                 }
@@ -451,7 +498,7 @@ impl Serve {
                         local_router.as_ref(),
                         &self.link,
                         compact,
-                        read_only,
+                        no_eval,
                         view,
                         seen,
                         &mut received,
@@ -561,7 +608,7 @@ async fn handle_tools_call(
     local_router: Option<&Arc<McpRouter>>,
     link: &SessionLink,
     compact: bool,
-    read_only: bool,
+    no_eval: bool,
     catalog: &Catalog,
     seen: &Seen,
     received: &mut Seen,
@@ -582,10 +629,7 @@ async fn handle_tools_call(
         .cloned()
         .unwrap_or_else(|| json!({}));
 
-    if compact
-        && !read_only
-        && tool_name == "eval"
-        && args.as_object().is_some_and(|o| o.len() == 1)
+    if compact && !no_eval && tool_name == "eval" && args.as_object().is_some_and(|o| o.len() == 1)
     {
         let Some(script) = args.get("script").and_then(Value::as_str) else {
             return rpc_error(id, -32602, "eval requires string argument 'script'");
@@ -626,15 +670,15 @@ async fn handle_tools_call(
         };
     }
 
-    let (wire_target, call_args, selection) = match catalog.resolve(tool_name, args, compact, seen)
-    {
-        Ok(Dispatch::Call(target, args, selection)) => (target, args, selection),
-        Err(why) => return rpc_error(id, -32602, &why),
-        Ok(Dispatch::Search(result, shown)) => {
-            *received = shown;
-            return json!({"jsonrpc":"2.0","id":id,"result":result});
-        }
-    };
+    let (wire_target, call_args, selection, listed_as) =
+        match catalog.resolve(tool_name, args, compact, seen) {
+            Ok(Dispatch::Call(target, args, selection, name)) => (target, args, selection, name),
+            Err(why) => return rpc_error(id, -32602, &why),
+            Ok(Dispatch::Search(result, shown)) => {
+                *received = shown;
+                return json!({"jsonrpc":"2.0","id":id,"result":result});
+            }
+        };
     let Ok(tool_id) = ToolId::parse_wire(&wire_target) else {
         return rpc_error(
             id,
@@ -674,6 +718,7 @@ async fn handle_tools_call(
         &tool_id,
         call_args,
         selection,
+        listed_as,
         crate::pipe::mcp::caller_meta::acp_session(params),
         tasks,
     )

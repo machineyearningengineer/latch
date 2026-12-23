@@ -78,6 +78,9 @@ pub struct SessionCall {
 pub struct SessionProgress {
     pub progress: u64,
     pub params: serde_json::Value,
+    /// The gate a waiting note is about: once it is decided, the note is stale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate: Option<String>,
 }
 
 /// A notification for the open stream `event`, in order and ahead of the reply that ends it.
@@ -123,6 +126,7 @@ pub(super) struct Opening {
     pub heartbeats: bool,
     pub cancels: bool,
     pub progress: bool,
+    pub returns: bool,
     pub events: bool,
 }
 
@@ -133,12 +137,29 @@ pub struct SessionCancel {
     pub cancel: u64,
 }
 
+/// The session is about to reconnect, as when its process switches to a new build: what it uses
+/// upstream is kept for [`RETURN_WAIT`].
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SessionReturning {
+    pub returning: bool,
+}
+
+/// How long a full session has to read a reply before the daemon closes it.
+const OVERLOAD_WAIT: Duration = Duration::from_secs(1);
+
+/// How long the daemon looks for lines a session sent before it hung up.
+const HANG_UP_READ: Duration = Duration::from_secs(1);
+
+/// How long a session that said it is coming back has to do so.
+const RETURN_WAIT: Duration = Duration::from_secs(15);
+
 /// A line a session writes once open.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Incoming {
     Call(SessionCall),
     Cancel(SessionCancel),
+    Returning(SessionReturning),
 }
 
 /// The requests running on a connection, by id, so a cancel can stop one.
@@ -268,27 +289,49 @@ pub(super) async fn serve<F, Fut>(
     let stream_slots = Arc::new(Semaphore::new(MAX_STREAMS));
     // Stopped, and so cancelled upstream, once the session hangs up.
     let mut streams = tokio::task::JoinSet::new();
+    // Holds the session for one that said it is coming back.
+    let mut keeping: Option<tokio::task::AbortHandle> = None;
     let mut line = String::new();
+    let mut overloaded = false;
     loop {
         line.clear();
         // Only a whole line, no longer than a message may be, is a request: one cut off by a
         // hang-up never runs.
         let mut limited = (&mut read).take(MAX_LINE as u64 + 1);
-        // A line already sent, as a cancel written just before a hang-up, is read first.
+        let mut reading = std::pin::pin!(limited.read_line(&mut line));
+        // A session that hung up gets no more replies, but what it sent just before, as a
+        // cancel, is still read.
         let read_one = tokio::select! {
             biased;
-            n = limited.read_line(&mut line) => Some(n),
-            _ = tx.closed() => None,
+            n = &mut reading => Some(n),
+            () = tx.closed() => tokio::time::timeout(HANG_UP_READ, reading).await.ok(),
         };
         let ended = !matches!(read_one, Some(Ok(n)) if n > 0 && line.ends_with('\n'));
         if ended {
             break;
         }
         let call = match serde_json::from_str::<Incoming>(line.trim()) {
+            // Nothing could take its reply, so it never runs.
+            Ok(Incoming::Call(_)) if tx.is_closed() => continue,
             Ok(Incoming::Call(call)) => call,
             Ok(Incoming::Cancel(SessionCancel { cancel })) => {
                 if let Some(work) = lock_work(&work).remove(&cancel) {
                     work.abort();
+                }
+                continue;
+            }
+            Ok(Incoming::Returning(SessionReturning { returning })) => {
+                // The last line counts, so a connection never has more than one of these.
+                if let Some(earlier) = keeping.take() {
+                    earlier.abort();
+                }
+                if returning {
+                    let kept = Arc::clone(&attached);
+                    let wait = tokio::spawn(async move {
+                        tokio::time::sleep(RETURN_WAIT).await;
+                        drop(kept);
+                    });
+                    keeping = Some(wait.abort_handle());
                 }
                 continue;
             }
@@ -350,9 +393,11 @@ pub(super) async fn serve<F, Fut>(
             };
             // A session that has stopped reading its replies is closed, not queued for.
             if tx
-                .try_send((Outgoing::Reply(refused), (None, None)))
+                .send_timeout((Outgoing::Reply(refused), (None, None)), OVERLOAD_WAIT)
+                .await
                 .is_err()
             {
+                overloaded = true;
                 break;
             }
             continue;
@@ -370,6 +415,7 @@ pub(super) async fn serve<F, Fut>(
                     let report = SessionProgress {
                         progress: id,
                         params,
+                        gate: alive.gate().map(crate::gate::format_gate_id),
                     };
                     let _ = notes.try_send((report, alive));
                 }
@@ -414,6 +460,16 @@ pub(super) async fn serve<F, Fut>(
         });
     }
     drop(streams);
+    if overloaded {
+        // Its requests are stopped as if it had cancelled each: a gate is withdrawn, and a call
+        // already sent is cancelled upstream, its outcome unknown. The connection closes now,
+        // whatever the writer waits on, so the session learns that their replies are lost.
+        for (_, request) in lock_work(&work).drain() {
+            request.abort();
+        }
+        writer.abort();
+        return;
+    }
     // Calls already running finish; their replies go out while the session still reads.
     drop(tx);
     let _ = writer.await;
@@ -535,6 +591,7 @@ async fn open(
         expires_at_ms: grant.expires_at_ms(),
         heartbeats: opening.heartbeats,
         cancels: opening.cancels,
+        returns: opening.returns,
         progress: opening.progress,
         events: opening.events,
     };

@@ -3,15 +3,23 @@
 //! Each `latch mcp serve` session generates its own Ed25519 key, which never leaves that
 //! process. The router mints a root lease and delegates it to the session key; every call in
 //! the session is authorized under that lease and, if it opens a gate, stores its own lease
-//! under it. The lease expires, survives a daemon restart (the session presents it again and
-//! proves it holds the key), and is revoked on its own with `latch revoke <lease-id>`.
+//! under it. The lease survives a daemon restart (the session presents it again and proves it
+//! holds the key) and is revoked on its own with `latch revoke <lease-id>`.
+//!
+//! The lease is renewed as the session uses it, so a session may stay open for days. A renewal
+//! signs the same lease again with a later expiry and only while both stored links are
+//! unrevoked: the lease keeps its ID, so one revoke ends every version of it, for good. A lease
+//! that lapsed while its session was idle, or the machine asleep, is renewed too, since only
+//! the holder of its key can use it.
+
+use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::{Signature, SigningKey, Verifier, VerifyingKey};
 use latch_kernel::{
-    CaveatSpec, LeaseChain, LeaseId, Policy, PublicKeyBytes, RootGrant, RootGrantSpec, RouteScope,
-    VerifiedLease, decode_lease_chain, encode_lease_chain,
+    CaveatSpec, LeaseChain, LeaseError, LeaseId, Policy, PublicKeyBytes, RootGrant, RootGrantSpec,
+    RouteScope, VerifiedLease, decode_lease_chain, encode_lease_chain,
 };
 
 use super::{McpError, McpRouter};
@@ -19,8 +27,11 @@ use crate::custody::oauth::now_unix_ms;
 use crate::store::Store;
 use crate::store::m2::NewLease;
 
-/// How long a session lease lives. A session that outlives it must be restarted.
+/// How long a session lease lives after it is issued or renewed.
 pub(crate) const SESSION_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// A lease with less than this left is renewed when it is next used.
+const RENEW_WITHIN_MS: u64 = SESSION_TTL_MS / 2;
 
 /// Derives the key that issues session leases from the master key, so a restarted daemon
 /// still trusts the leases it issued before.
@@ -29,7 +40,7 @@ const ISSUER_CONTEXT: &str = "latch mcp session issuer v1";
 /// What a session signs to prove it holds its key on a connection.
 const PROOF_CONTEXT: &[u8] = b"latch-mcp-session-v1\0";
 
-/// A session's key. Generated in the process that serves the agent; never sent anywhere.
+/// A session's key. Generated in the process that serves the agent; never sent to another.
 pub struct SessionKey(SigningKey);
 
 impl SessionKey {
@@ -38,6 +49,18 @@ impl SessionKey {
         let mut seed = [0u8; 32];
         getrandom::fill(&mut seed).map_err(|e| McpError::Config(format!("session key: {e}")))?;
         Ok(Self(SigningKey::from_bytes(&seed)))
+    }
+
+    /// The key for the next build that this process runs, never for another process.
+    pub(crate) fn to_base64(&self) -> zeroize::Zeroizing<String> {
+        zeroize::Zeroizing::new(URL_SAFE_NO_PAD.encode(self.0.as_bytes()))
+    }
+
+    pub(crate) fn from_base64(raw: &str) -> Option<Self> {
+        let seed = zeroize::Zeroizing::new(URL_SAFE_NO_PAD.decode(raw).ok()?);
+        Some(Self(SigningKey::from_bytes(
+            seed.as_slice().try_into().ok()?,
+        )))
     }
 
     /// The public half, which the session's lease is delegated to.
@@ -104,24 +127,47 @@ pub struct Caller {
     pub session: Option<SessionGrant>,
 }
 
-/// A session's lease: a root grant from the router's key, delegated to the session key.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A session's lease: a root grant from the router's key, delegated to the session key. Only
+/// made for a session that proved it holds that key.
+#[derive(Debug, Clone)]
 pub struct SessionGrant {
-    chain: LeaseChain,
+    /// The lease as last renewed, shared by every clone: a call or stream that began before a
+    /// renewal goes on under it.
+    chain: Arc<Mutex<LeaseChain>>,
     presenter: PublicKeyBytes,
+    root: LeaseId,
+    /// The link delegated to the session key. Neither ID ever changes.
+    link: LeaseId,
 }
 
 impl SessionGrant {
+    fn new(chain: LeaseChain, presenter: PublicKeyBytes) -> Self {
+        let root = chain.root.root_lease_id;
+        let link = chain.caveats.last().map_or(root, |c| c.jti);
+        Self {
+            chain: Arc::new(Mutex::new(chain)),
+            presenter,
+            root,
+            link,
+        }
+    }
+
+    fn chain(&self) -> std::sync::MutexGuard<'_, LeaseChain> {
+        self.chain
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// The lease ID that `latch revoke` takes and that audit events and gates carry.
     #[must_use]
     pub fn lease_id(&self) -> [u8; 16] {
-        self.chain.root.root_lease_id.0
+        self.root.0
     }
 
-    /// When the lease ends, in Unix milliseconds.
+    /// When the lease ends unless it is renewed, in Unix milliseconds.
     #[must_use]
     pub fn expires_at_ms(&self) -> u64 {
-        self.chain
+        self.chain()
             .effective_bounds()
             .map_or(0, |(expires, ..)| expires)
     }
@@ -129,26 +175,24 @@ impl SessionGrant {
     /// The lease in the form a session keeps and presents again after a reconnect.
     #[must_use]
     pub fn token(&self) -> String {
-        URL_SAFE_NO_PAD.encode(encode_lease_chain(&self.chain))
+        URL_SAFE_NO_PAD.encode(encode_lease_chain(&self.chain()))
     }
 
     /// The link delegated to the session key: the parent of each call's lease.
     pub(crate) fn jti(&self) -> [u8; 16] {
-        self.chain
-            .caveats
-            .last()
-            .map_or(self.lease_id(), |c| c.jti.0)
+        self.link.0
     }
 }
 
-/// Checks a session's lease: signatures, its key, expiry, and both stored links unrevoked.
+/// Checks a session's lease: signatures, its key, and both stored links unrevoked. Renews it
+/// if it is due.
 #[derive(Clone)]
 pub(crate) struct SessionCheck {
     db: std::path::PathBuf,
-    issuer: PublicKeyBytes,
+    issuer: SigningKey,
     grant: SessionGrant,
     /// Set once a check fails, so the call is audited as refused, not as an upstream error.
-    pub(crate) refused: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) refused: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl SessionCheck {
@@ -176,12 +220,75 @@ impl SessionCheck {
                 .is_some_and(|row| row.revoked_at_ms.is_none())
         };
         let revoked = !(live(self.grant.lease_id()) && live(self.grant.jti()));
+        let issuer = PublicKeyBytes(self.issuer.verifying_key().to_bytes());
+        let invalid = |e| McpError::Config(format!("session lease no longer valid: {e}"));
+        let verify = |chain: &LeaseChain, at: u64| {
+            chain
+                .verify(&issuer, &self.grant.presenter, at, |_, _| revoked)
+                .map_err(invalid)
+        };
         let now = u64::try_from(now_unix_ms()).unwrap_or(u64::MAX);
-        self.grant
-            .chain
-            .verify(&self.issuer, &self.grant.presenter, now, |_, _| revoked)
-            .map_err(|e| McpError::Config(format!("session lease no longer valid: {e}")))
+        let chain = self.grant.chain().clone();
+        let expires = self.grant.expires_at_ms();
+        // One that has lapsed is checked as it stood at its end, then renewed.
+        let lease = verify(&chain, now.min(expires.saturating_sub(1)))?;
+        if expires.saturating_sub(now) >= RENEW_WITHIN_MS {
+            return Ok(lease);
+        }
+        let until = now.saturating_add(SESSION_TTL_MS);
+        let renewed = sign(
+            &self.issuer,
+            (self.grant.root, self.grant.link),
+            self.grant.presenter,
+            lease.routes(),
+            until,
+        )?;
+        let renewed_lease = verify(&renewed, now)?;
+        // The store decides between a renewal and a revoke: it extends no revoked link.
+        let stored = i64::try_from(until).unwrap_or(i64::MAX);
+        if !store.renew_session_lease(self.grant.lease_id(), self.grant.jti(), stored)? {
+            return Err(invalid(LeaseError::Revoked));
+        }
+        *self.grant.chain() = renewed;
+        Ok(renewed_lease)
     }
+}
+
+/// Signs a session lease: a root grant, and the link that delegates it to `presenter`.
+fn sign(
+    issuer: &SigningKey,
+    (root_lease_id, link): (LeaseId, LeaseId),
+    presenter: PublicKeyBytes,
+    routes: &RouteScope,
+    expires_at_ms: u64,
+) -> Result<LeaseChain, McpError> {
+    let root = RootGrant::mint(
+        issuer,
+        RootGrantSpec {
+            root_lease_id,
+            jti: root_lease_id,
+            holder_pk: PublicKeyBytes(issuer.verifying_key().to_bytes()),
+            expires_at_ms,
+            budget_micros: None,
+            routes: routes.clone(),
+            read_only_only: false,
+            needs: std::collections::BTreeSet::new(),
+        },
+    );
+    LeaseChain::from_root(root)
+        .attenuate(
+            issuer,
+            CaveatSpec {
+                jti: link,
+                next_holder_pk: presenter,
+                expires_at_ms,
+                budget_micros: None,
+                routes: routes.clone(),
+                read_only_only: false,
+                extra_needs: std::collections::BTreeSet::new(),
+            },
+        )
+        .map_err(|e| McpError::Config(format!("session lease: {e}")))
 }
 
 impl McpRouter {
@@ -205,33 +312,7 @@ impl McpRouter {
         let root_id = LeaseId(*uuid::Uuid::now_v7().as_bytes());
         let jti = LeaseId(*uuid::Uuid::now_v7().as_bytes());
         let issuer = self.session_issuer();
-        let root = RootGrant::mint(
-            &issuer,
-            RootGrantSpec {
-                root_lease_id: root_id,
-                jti: root_id,
-                holder_pk: self.issuer_pk(),
-                expires_at_ms,
-                budget_micros: None,
-                routes: routes.clone(),
-                read_only_only: false,
-                needs: std::collections::BTreeSet::new(),
-            },
-        );
-        let chain = LeaseChain::from_root(root)
-            .attenuate(
-                &issuer,
-                CaveatSpec {
-                    jti,
-                    next_holder_pk: presenter,
-                    expires_at_ms,
-                    budget_micros: None,
-                    routes,
-                    read_only_only: false,
-                    extra_needs: std::collections::BTreeSet::new(),
-                },
-            )
-            .map_err(|e| McpError::Config(format!("session lease: {e}")))?;
+        let chain = sign(&issuer, (root_id, jti), presenter, &routes, expires_at_ms)?;
         // A lease is only good if the session can present it again after a reconnect.
         if decode_lease_chain(&encode_lease_chain(&chain)).is_err() {
             return Err(McpError::Config(
@@ -257,10 +338,11 @@ impl McpRouter {
                 expires_at_ms: expires,
             })?;
         }
-        Ok(SessionGrant { chain, presenter })
+        Ok(SessionGrant::new(chain, presenter))
     }
 
-    /// The session lease `token` again, for a session that proved it holds `presenter`'s key.
+    /// The session lease `token` again, renewed if due, for a session that proved it holds
+    /// `presenter`'s key.
     pub fn resume_session(
         &self,
         token: &str,
@@ -271,12 +353,13 @@ impl McpRouter {
             .map_err(|_| McpError::Config("session lease is not valid".into()))?;
         let chain = decode_lease_chain(&bytes)
             .map_err(|_| McpError::Config("session lease is not valid".into()))?;
-        let grant = SessionGrant { chain, presenter };
+        let grant = SessionGrant::new(chain, presenter);
         self.verify_session(&grant)?;
         Ok(grant)
     }
 
-    /// Checks `grant` now: signatures, its key, expiry, and both stored links unrevoked.
+    /// Checks `grant` now: signatures, its key, and both stored links unrevoked. Renews it if
+    /// it is due.
     pub(crate) fn verify_session(&self, grant: &SessionGrant) -> Result<VerifiedLease, McpError> {
         self.session_check(grant).verify()
     }
@@ -285,9 +368,9 @@ impl McpRouter {
     pub(crate) fn session_check(&self, grant: &SessionGrant) -> SessionCheck {
         SessionCheck {
             db: self.paths.db_file.clone(),
-            issuer: self.issuer_pk(),
+            issuer: self.session_issuer(),
             grant: grant.clone(),
-            refused: std::sync::Arc::default(),
+            refused: Arc::default(),
         }
     }
 
@@ -313,10 +396,6 @@ impl McpRouter {
             ISSUER_CONTEXT,
             self.master_key.as_bytes(),
         ))
-    }
-
-    fn issuer_pk(&self) -> PublicKeyBytes {
-        PublicKeyBytes(self.session_issuer().verifying_key().to_bytes())
     }
 }
 
@@ -364,7 +443,7 @@ impl McpRouter {
 
     /// Once no connection holds `session`, lets go of its upstream processes and sessions. A
     /// connection attaching meanwhile waits, so it never loses the ones it would use.
-    async fn detach_session(&self, session: [u8; 16]) {
+    pub(crate) async fn detach_session(&self, session: [u8; 16]) {
         let mut attached = self.attached.0.lock().await;
         let Some(count) = attached.get_mut(&session) else {
             return;
@@ -374,7 +453,8 @@ impl McpRouter {
             return;
         }
         attached.remove(&session);
-        self.stdio_pool.end_session(session).await;
+        // First, and at once: a process slow to end must not keep them.
         self.http_client.end_session(&self.paths.db_file, session);
+        self.stdio_pool.end_session(session).await;
     }
 }

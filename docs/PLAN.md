@@ -216,8 +216,10 @@ relay host (decision D2); the Hub never exports secrets.
 
 Prerequisite for putting latch in front of Relay or any stateful MCP server.
 - Session principal (SEAM C0): each `latch mcp serve` session gets its own
-  key and a lease delegated to that key, with expiry, reconnect within the
-  lease, and revoke. Replaces the per-call lease minted with the router key.
+  key and a lease delegated to that key, with expiry, reconnect and revoke.
+  A lease lasts 24 hours and is renewed under the same ID when the session
+  uses it, even after it lapsed; a revoked one never is. Replaces the
+  per-call lease minted with the router key.
 - A persistent connection per authorized agent session, never shared across
   sessions or agents.
 - Never retry a call that may have changed something. A lost reply is
@@ -407,8 +409,11 @@ lacks. Two gaps:
 - **Built in the kernel** (`argument.rs`): `PolicyLayer::argument_rules`,
   applied by `authorize_hop` before a gate opens, for MCP arguments and HTTP
   query parameters. The law is `law_argument_rules_never_widen`. HTTP bodies
-  are not read. Still to come: writing the rules in config, and virtual
-  tools.
+  are not read. A Hub route sets them in `hub.toml` (query parameters
+  only), a laptop route in `config.toml`.
+- **Virtual tools are built** (`mcp_serve/surface.rs`): a profile's
+  `read_only_tools` and `virtual_tools`, expanded by `mcp serve` before the
+  call is authorized. `virtual_tools_e2e.rs` is the `cve-patching` test below.
 
 Done when a `cve-patching` profile exposes only read tools plus `open_pr`,
 cannot reach `merge_pull_request`, and a call with a forbidden argument value

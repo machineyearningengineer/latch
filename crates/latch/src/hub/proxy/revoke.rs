@@ -2,10 +2,12 @@
 
 use std::sync::Arc;
 
-use tokio::sync::watch;
+use bytes::Bytes;
+use hyper::body::Frame;
+use tokio::sync::{mpsc, watch};
 
 use crate::hub::state::HubState;
-use crate::pipe::http_proxy::RevokeCheck;
+use crate::pipe::http_proxy::{ProxyBody, RevokeCheck};
 
 pub(crate) async fn wait_hub_revoked(
     state: &HubState,
@@ -26,11 +28,25 @@ pub(crate) async fn wait_hub_revoked(
     }
 }
 
+/// A stream body for a Hub lease, cut at its revoke whether or not the
+/// client is reading.
+pub(super) fn hub_body(
+    state: &Arc<HubState>,
+    root_id: [u8; 16],
+    lineage: Vec<[u8; 16]>,
+    rx: mpsc::Receiver<Result<Frame<Bytes>, std::io::Error>>,
+) -> ProxyBody {
+    let check = hub_revoke_check(state, root_id, lineage.clone());
+    let (state, mut epoch) = (Arc::clone(state), state.revoke_epoch_tx.subscribe());
+    let wait = async move { wait_hub_revoked(&state, &mut epoch, root_id, &lineage).await };
+    ProxyBody::stream_until_revoked(rx, check, wait)
+}
+
 /// A body's revoke check for a Hub lease. Each frame reads the in-memory
 /// revoked set, where `broadcast_revocations` marks a lease before anything
 /// else; the store is read once, then again each time the revoke epoch
 /// moves, so a frame never opens SQLite.
-pub(super) fn hub_revoke_check(
+fn hub_revoke_check(
     state: &Arc<HubState>,
     root_id: [u8; 16],
     lineage: Vec<[u8; 16]>,

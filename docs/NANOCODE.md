@@ -22,7 +22,7 @@ Without `--compact`, Latch lists up to 24 tools directly with the route last (`p
 
 Latch hides a tool that has a credential field or whose input is a union at the root. It prints the name and reason to stderr, along with any route that did not list its tools. Nested unions, local `$ref`s and free-form objects work as the upstream defines them. If a tool declares its input fields, Latch refuses any others, even where the upstream would accept them. Rejected arguments name the field to fix. The credential check goes by field name, so treat it as a guard against mistakes.
 
-After updating Latch, run `latch up --restart` when idle. An older daemon does not pass on read-only and destructive hints, and `mcp serve` says so on stderr.
+After an update, the daemon and `mcp serve` [switch by themselves](INSTALL.md#updating-a-running-daemon). An older daemon does not pass on read-only and destructive hints, and `mcp serve` says so on stderr.
 
 For stateful stdio servers, `lifecycle = "keep-alive"` keeps the process running between calls. Use `lifecycle = "idle"` for stateless servers that can restart after five idle minutes. The default `on-demand` launches a separate process per call and caches tool listings.
 

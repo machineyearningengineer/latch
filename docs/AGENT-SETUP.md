@@ -105,6 +105,61 @@ a tool out if `{}` could run a default operation.
 day. Past a cap, calls wait at the gate again rather than fail, until the
 window frees up. Counts are kept in memory, so restarting the daemon resets them.
 
+To limit what an argument may be, add a rule to the route:
+
+```toml
+[[routes.example.argument_rules]]
+name = "deploy-env"
+tool = "deploy"
+argument = "env"             # nested: ["input", "env"]
+allow = ["test", "staging"]  # or match = ["feature/*"]
+```
+
+A call that breaks the rule is refused with the rule's name, before any
+approval. So is a call that leaves the argument out, unless the rule has
+`optional = true`. A list, a repeated name or a name in another case never
+passes. Patterns work as in [HUB.md](HUB.md#argument-rules).
+
+Without `tool`, a rule covers a query parameter of requests sent through
+`latch run`, optionally only for a `path` and `methods`. Each run uses the rules
+in place when it starts. A rule on a `tool` covers `latch mcp` calls only: a
+program that speaks MCP to the same server through `latch run` is not checked by
+it. Routes on a Hub use the Hub's own rules. An older latch ignores rules with at
+most a warning; set `min_version` if you rely on one.
+
+### Expose only the tools a job needs
+
+A profile can list only read-only tools, and add virtual tools: another tool
+under a new name, with some of its arguments fixed.
+
+```toml
+[profiles.cve-patching]
+routes = ["github"]
+read_only_tools = true       # tools the server marks read-only
+
+[[profiles.cve-patching.virtual_tools]]
+name = "open_pr"
+route = "github"
+tool = "create_pull_request"
+description = "Open a draft pull request with the patch."
+fixed = { owner = "acme", repo = "app", draft = true }
+```
+
+`latch mcp serve --profile cve-patching` then offers the read-only tools and
+`open_pr`. The agent does not see the fixed arguments, and a call that supplies
+one is refused. `create_pull_request` cannot be called under its own name. Its
+gates, blocks and argument rules still apply, an approval card shows the real
+tool with every argument, and `latch log` shows both names.
+
+- A virtual tool that no longer fits its server's tool is hidden, and
+  `mcp serve` says why on stderr.
+- Such a session has no `eval`. `latch run` refuses the profile, because it
+  passes HTTP on and cannot tell tools apart.
+- A profile limits its own session only. An agent that can run commands can
+  still use `latch mcp call`. To deny a tool to everyone, put it in the route's
+  `blocked_tools`.
+- Changes to a profile apply to new sessions.
+
 ### Pair with a Remote Hub (multi-machine, CI, or teams)
 
 Ask the user for their 6-digit pairing code and Hub host, then run:

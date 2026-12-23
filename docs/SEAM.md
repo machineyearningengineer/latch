@@ -168,6 +168,17 @@ never sees, so latch cannot sign each one. Instead:
   adapter's next agent connection: an open connection stays bound to the
   lease it was opened with until that lease expires or is revoked. Direct:
   the adapter opens a new connection and asks again.
+- When a lease expires on an open connection, the relay host refuses its
+  next operation and closes it once nothing of its is in flight. Two
+  connections stay open after expiry, while the relay host can tell that
+  the lease's parent is still live: one whose `handoff` waits for a person,
+  until that wait ends, and one with an `observe` scope. They get control
+  status and events (and the handoff its answer), never page content or an
+  operation. This saves a sign-in longer than a lease, and a watcher that
+  would drop every hour. The built-in provider reads its grants, so it can
+  tell. A latch session lease carries its parent's ID but not its expiry,
+  so with latch the relay host closes both until the contract says how it
+  learns that. A revoke or an expired parent ends both (C5).
 - A revoke (C5) applies to every lease issued for its target, whenever it
   was issued. Latch logs the revoke before it refuses further requests,
   so a lease issued after the revoke is logged never exists, and one

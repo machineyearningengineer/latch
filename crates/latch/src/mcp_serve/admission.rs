@@ -18,6 +18,8 @@ type Ids = Arc<Mutex<HashMap<String, Entry>>>;
 struct Entry {
     /// The client gave up on it: its reply is dropped.
     cancelled: bool,
+    /// An event stream, open until its client closes it.
+    stream: bool,
     /// Its reply is being written: the client may reuse the id as soon as it reads it.
     writing: bool,
     /// The work answering it, stopped if the client cancels first.
@@ -95,7 +97,14 @@ impl Admission {
         let slot = Arc::clone(slots)
             .try_acquire_owned()
             .map_err(|_| Refusal::Full)?;
-        ids.insert(key.clone(), Entry::default());
+        let stream = Arc::ptr_eq(slots, &self.streams);
+        ids.insert(
+            key.clone(),
+            Entry {
+                stream,
+                ..Entry::default()
+            },
+        );
         Ok(Ticket {
             ids: Arc::clone(&self.ids),
             freed: Arc::clone(&self.freed),
@@ -120,6 +129,18 @@ impl Admission {
             if let Some(work) = entry.work.take() {
                 work.abort();
             }
+        }
+    }
+
+    /// Waits until no request is in flight, but for event streams if `streams`, and every reply
+    /// is written.
+    pub(super) async fn quiet(&self, streams: bool) {
+        loop {
+            let freed = self.freed.notified();
+            if lock(&self.ids).values().all(|e| streams && e.stream) {
+                return;
+            }
+            freed.await;
         }
     }
 
@@ -256,22 +277,6 @@ fn spawn_writer_to<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
     })
 }
 
-/// Lines from stdin, read on a plain thread: a read still blocked when `serve` stops must not keep
-/// the process alive, as one on tokio's blocking pool would.
-pub(super) fn stdin_lines() -> mpsc::Receiver<String> {
-    let (tx, rx) = mpsc::channel(1);
-    std::thread::spawn(move || {
-        use std::io::BufRead;
-        for line in std::io::stdin().lock().lines() {
-            let Ok(line) = line else { break };
-            if tx.blocking_send(line).is_err() {
-                break;
-            }
-        }
-    });
-    rx
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
@@ -354,12 +359,12 @@ mod tests {
         };
         let (ended, live) = (reporter(), reporter());
         let ending = ended.ending();
-        ended.relay(&json!({"progress": 1, "message": "request ended"}));
+        ended.relay(&json!({"progress": 1, "message": "request ended"}), None);
         drop(ending);
         let gate = Topic::new();
         scope(Some(Arc::clone(&live)), async { gate.status("wait ended") }).await;
         drop(gate);
-        live.relay(&json!({"progress": 9, "message": "live"}));
+        live.relay(&json!({"progress": 9, "message": "live"}), None);
         let (out_tx, out_rx) = mpsc::channel(4);
         let (notes_tx, notes_rx) = mpsc::channel(4);
         let notes = std::mem::take(&mut *queued.lock().unwrap());

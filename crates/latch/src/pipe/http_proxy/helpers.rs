@@ -1,5 +1,6 @@
 //! Pure ingress parsers, streaming body adapter, auth header loader, and audit helpers.
 
+use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Instant;
@@ -38,6 +39,8 @@ enum ProxyBodyInner {
         rx: mpsc::Receiver<Result<Frame<Bytes>, std::io::Error>>,
         revoked: RevokeCheck,
         cut: bool,
+        /// Tells the future writing this response that it is still open.
+        _open: std::sync::Arc<()>,
     },
 }
 
@@ -64,9 +67,13 @@ impl ProxyBody {
     /// frame is written, not even one queued before the revoke (P1
     /// `noBytesAfterRevoke`). The body then ends with an error, so the
     /// connection closes without the response's end.
+    ///
+    /// `wait` resolves at the same revoke. It ends the response of a client
+    /// that never lets hyper ask for the next frame (`stalled`, #104).
     pub fn stream_until_revoked(
         rx: mpsc::Receiver<Result<Frame<Bytes>, std::io::Error>>,
         revoked: RevokeCheck,
+        wait: impl Future<Output = ()> + Send + 'static,
     ) -> Self {
         Self {
             activity: None,
@@ -74,8 +81,19 @@ impl ProxyBody {
                 rx,
                 revoked,
                 cut: false,
+                _open: super::stalled::register(wait),
             },
         }
+    }
+
+    /// [`Self::stream_until_revoked`] for a laptop lease's revoke signal.
+    pub(crate) fn stream_until_signalled(
+        rx: mpsc::Receiver<Result<Frame<Bytes>, std::io::Error>>,
+        revoke: watch::Receiver<bool>,
+    ) -> Self {
+        let mut signal = revoke.clone();
+        let wait = async move { wait_revoked(&mut signal).await };
+        Self::stream_until_revoked(rx, Box::new(move || *revoke.borrow()), wait)
     }
 }
 
@@ -97,7 +115,9 @@ impl Body for ProxyBody {
         match &mut self.get_mut().inner {
             ProxyBodyInner::Full(f) => Pin::new(f).poll_frame(cx).map_err(|never| match never {}),
             ProxyBodyInner::Stream(rx) => rx.poll_recv(cx),
-            ProxyBodyInner::Guarded { rx, revoked, cut } => {
+            ProxyBodyInner::Guarded {
+                rx, revoked, cut, ..
+            } => {
                 if *cut {
                     return Poll::Ready(None);
                 }
@@ -239,25 +259,32 @@ pub(crate) fn header_pairs(map: &http::HeaderMap) -> impl Iterator<Item = (&str,
 /// never forwards it upstream.
 pub(crate) const OBO_USER_HEADER: &str = "x-latch-obo-user";
 
+/// The user a request asks its Hub to act for, read as the Hub reads it. A
+/// request that stays on this laptop acts for no one else.
+pub(super) fn acting_for(caller: &http::HeaderMap, to_hub: bool) -> Option<&str> {
+    let user = caller.get(OBO_USER_HEADER).filter(|_| to_hub)?;
+    user.to_str().ok().map(str::trim).filter(|u| !u.is_empty())
+}
+
 /// The headers a laptop sends its Hub: those authorization bound, repeats
-/// kept, and the user the request acts for. `None` if one is not a valid
+/// kept, and the user it bound the request to act for. `None` if one is not a valid
 /// HTTP header.
 pub(crate) fn hub_headers(
     bound: &latch_kernel::AllowedHeaders,
-    obo_user: Option<&http::HeaderValue>,
+    acting_for: Option<&str>,
 ) -> Option<http::HeaderMap> {
     let mut out = http::HeaderMap::new();
     for (name, value) in bound.iter() {
         let name = http::HeaderName::from_bytes(name.as_bytes()).ok()?;
         out.append(name, http::HeaderValue::from_bytes(value).ok()?);
     }
-    if let Some(user) = obo_user {
-        out.insert(OBO_USER_HEADER, user.clone());
+    if let Some(user) = acting_for {
+        out.insert(OBO_USER_HEADER, http::HeaderValue::from_str(user).ok()?);
     }
     Some(out)
 }
 
-pub(super) async fn wait_revoked(rx: &mut watch::Receiver<bool>) {
+pub(crate) async fn wait_revoked(rx: &mut watch::Receiver<bool>) {
     while !*rx.borrow() {
         if rx.changed().await.is_err() {
             std::future::pending::<()>().await;
@@ -267,7 +294,7 @@ pub(super) async fn wait_revoked(rx: &mut watch::Receiver<bool>) {
 
 /// `next`'s output, or `None` once the lease is revoked. A revoke ready at
 /// the same moment as `next` wins, so nothing is taken after it (#73).
-pub(super) async fn unless_revoked<F: std::future::Future>(
+pub(crate) async fn unless_revoked<F: std::future::Future>(
     rx: &mut watch::Receiver<bool>,
     next: F,
 ) -> Option<F::Output> {
@@ -381,7 +408,7 @@ mod tests {
                 .unwrap();
         }
         let (revoke, seen) = watch::channel(false);
-        let mut body = ProxyBody::stream_until_revoked(queue, Box::new(move || *seen.borrow()));
+        let mut body = ProxyBody::stream_until_signalled(queue, seen);
 
         let first = next(&mut body).await.unwrap().unwrap();
         assert_eq!(first.into_data().unwrap(), Bytes::from("c0"));
@@ -407,7 +434,8 @@ mod tests {
             .await
             .unwrap();
         drop(frames);
-        let mut body = ProxyBody::stream_until_revoked(queue, Box::new(|| false));
+        let mut body =
+            ProxyBody::stream_until_revoked(queue, Box::new(|| false), std::future::pending());
         assert_eq!(
             next(&mut body).await.unwrap().unwrap().into_data().unwrap(),
             "c0"
@@ -465,7 +493,7 @@ mod tests {
             caller.append(name, value.parse().unwrap());
         }
         let bound = latch_kernel::AllowedHeaders::from_caller(header_pairs(&caller)).unwrap();
-        let sent = hub_headers(&bound, caller.get(OBO_USER_HEADER)).unwrap();
+        let sent = hub_headers(&bound, acting_for(&caller, true)).unwrap();
         let sent: Vec<_> = header_pairs(&sent).collect();
         assert_eq!(
             sent,
@@ -475,5 +503,6 @@ mod tests {
                 (OBO_USER_HEADER, b"alice"),
             ]
         );
+        assert_eq!(acting_for(&caller, false), None);
     }
 }

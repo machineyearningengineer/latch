@@ -5,6 +5,7 @@ pub mod ipc;
 pub mod service;
 pub(crate) mod session;
 pub mod session_client;
+mod session_writer;
 pub mod update;
 
 use std::collections::BTreeSet;
@@ -622,6 +623,7 @@ async fn handle_data_conn(
         heartbeats,
         cancels,
         progress,
+        returns,
         events,
     }) = request
     {
@@ -632,6 +634,7 @@ async fn handle_data_conn(
             heartbeats,
             cancels,
             progress,
+            returns,
             events,
         };
         let router = Arc::clone(&ctx.router);

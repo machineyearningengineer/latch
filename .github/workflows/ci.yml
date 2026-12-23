@@ -49,6 +49,9 @@ jobs:
       - name: Test the inbox page's SPAKE2+ prover against the seam fixture
         run: node crates/latch/src/hub/inbox/pair_test.mjs
 
+      - name: Test that a push service that never answers cannot freeze the inbox page
+        run: node crates/latch/src/hub/inbox/inbox_test.mjs
+
       - name: Run cargo xtask gate (locked)
         run: cargo xtask gate --locked
 

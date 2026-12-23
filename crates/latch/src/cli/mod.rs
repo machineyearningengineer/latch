@@ -12,7 +12,6 @@ mod sync;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::{ExitCode, Stdio};
-use std::time::Duration;
 
 use latch_kernel::brand;
 
@@ -26,7 +25,7 @@ use crate::custody::{InteractiveBrowserPrompt, OAuthStaticConfig};
 use crate::daemon::ipc::{
     CtlRequest, CtlResponse, DataRequest, DataResponse, is_daemon_alive, send_ctl, send_data,
 };
-use crate::daemon::service::restart_via_manager;
+use crate::daemon::service::{comes_up, restart_via_manager};
 use crate::daemon::{
     render_launch_agent_plist, render_systemd_user_unit, run_daemon, wait_daemon_exit,
 };
@@ -280,17 +279,16 @@ async fn cmd_up(args: &[String]) -> ExitCode {
         .stdout(Stdio::null())
         .stderr(err_stdio);
 
-    if let Err(e) = cmd.spawn() {
-        eprintln!("error: failed starting daemon: {e}");
-        return ExitCode::from(1);
-    }
-
-    for _ in 0..40 {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        if is_daemon_alive(&paths.data_sock).await {
-            println!("daemon started");
-            return ExitCode::SUCCESS;
+    let mut daemon = match cmd.spawn() {
+        Ok(daemon) => daemon,
+        Err(e) => {
+            eprintln!("error: failed starting daemon: {e}");
+            return ExitCode::from(1);
         }
+    };
+    if comes_up(&mut daemon, &paths.data_sock).await {
+        println!("daemon started");
+        return ExitCode::SUCCESS;
     }
 
     if let Ok(detail) = std::fs::read_to_string(&err_log_path)
@@ -555,8 +553,10 @@ async fn cmd_logs(args: &[String]) -> ExitCode {
     {
         for ev in events {
             let model_str = ev.model.as_deref().unwrap_or("-");
+            let called = store.called_tool(ev.lease_id).ok().flatten();
+            let called = called.map_or_else(String::new, |c| c.to_string());
             println!(
-                "{}\tstatus={}\tlatency={}us\tmodel={}\tcost_micros={}",
+                "{}\tstatus={}\tlatency={}us\tmodel={}\tcost_micros={}{called}",
                 ev.route, ev.status, ev.latency_us, model_str, ev.cost_micros
             );
         }

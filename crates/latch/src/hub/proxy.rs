@@ -32,7 +32,6 @@ use crate::pipe::http_proxy::ProxyBody;
 use crate::presets::{TokenUsage, extract_usage};
 use crate::store::m2::BudgetScopeKind;
 use crate::store::{NewEvent, Store};
-use revoke::hub_revoke_check;
 pub(crate) use revoke::wait_hub_revoked;
 
 const MAX_HUB_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -244,7 +243,8 @@ pub async fn handle_hub_upstream_proxy(
         raw_query.as_deref(),
         &forwarded,
         &body_bytes,
-    );
+    )
+    .acting_for(resolved.obo_user.as_ref().map(|u| u.subject.as_str()));
     let ctx = EvalContext::default();
     let hop = match authorize_hop(
         &caller.lease,
@@ -271,6 +271,7 @@ pub async fn handle_hub_upstream_proxy(
                     method: method.as_str(),
                     path: canonical_path.as_str(),
                     query: frame.query,
+                    acting_for: frame.acting_for,
                     body: &body_bytes,
                     actor: &resolved.principal.subject,
                     route_actions: None,
@@ -739,9 +740,8 @@ pub async fn handle_hub_upstream_proxy(
     });
 
     // Frames already queued when the revoke lands are never written (P1 #77).
-    let body_revoked = hub_revoke_check(&state, root_id, lineage_body);
     resp_builder
-        .body(ProxyBody::stream_until_revoked(rx, body_revoked))
+        .body(revoke::hub_body(&state, root_id, lineage_body, rx))
         .unwrap_or_else(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "response build error"))
 }
 

@@ -7,16 +7,23 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 ### Added
 - Cloud routes with no stored key: latch is an OIDC issuer and exchanges its own token with AWS STS (S3 requests signed with SigV4) or Google STS, per lease, on a laptop or a Hub. See [OIDC.md](docs/OIDC.md).
 - `latch hub backup` includes the OIDC issuer and its retired grant names.
+- Argument rules limit an MCP tool's argument, or a query parameter, to allowed values or patterns: `[[routes.<route>.argument_rules]]` on a laptop, `[[routes.argument_rules]]` on a Hub (query parameters only). A call that breaks one is refused before any approval. See [agent setup](docs/AGENT-SETUP.md) and [HUB.md](docs/HUB.md#argument-rules).
+- A profile can expose only read-only tools (`read_only_tools`) and virtual tools: another tool under a new name with some arguments fixed (`[[profiles.<name>.virtual_tools]]`). See [agent setup](docs/AGENT-SETUP.md#expose-only-the-tools-a-job-needs).
+- `latch log` shows the tool behind each MCP call.
 - `latch doctor` shows the scheduled update channel, and reports when another install replaced the binary and stopped updates. `auto-update.py enable --adopt` resumes them.
 
 ### Changed
 - The daemon switches to a newly installed build while agents keep calling tools. Before, it needed a moment with no request running.
+- An agent session stays open for as long as it is used. Its lease still lasts 24 hours, but using the session renews it under the same ID, even after the machine slept past its end. A revoked session is never renewed. Before, an agent left open for a day was refused.
+- `latch mcp serve` switches to a newly installed build between requests, so agents no longer reconnect after an update.
 - An older GCP `oidc_exchange` route (`subject_token_env`) must point at `https://<service>.googleapis.com`, like the `grant` form, and its `token_endpoint` must be omitted, empty, or name `https://sts.googleapis.com/v1/token`; a regional STS endpoint is refused (a loopback test route may still name a local mock).
 - An AWS `oidc_exchange` route needs a `grant` and a `role_arn`; `subject_token_env` is GCP only.
 - `latch oidc retire-grant` also stops credentials already exchanged for the grant.
+- An MCP tool list of more than 32 pages is refused, not cut off: a tool listed again on a later page looked unique. A call refused because of its tool list, or because its tool changed, is in the audit log as a 403.
 - A Hub no longer forwards a caller's `proxy-authorization`, `x-api-key` or `x-goog-api-key` headers, as the laptop proxy already did.
-- Once a lease is revoked, latch writes no more of a response, including chunks queued for a client that had stopped reading, and makes no further OIDC provider call: an exchange in flight is abandoned. A request refused that way answers 403 `lease revoked`, not 502.
-- An approval of a gated HTTP request covers its query and forwarded headers as well as its route, method, path and body. Before, approving `GET /a?v=1` also approved `GET /a?v=2`. The approval card shows the query. Both proxies now forward only the caller headers the kernel allows (`AllowedHeaders`), and refuse a request whose headers it rejects with 400. The laptop sends its Hub only those headers and `x-latch-obo-user`, keeping repeated headers. HTTP approvals pending when you upgrade never match a request again: the request waits on a new gate. MCP approvals are unchanged.
+- Once a lease is revoked, latch writes no more of a response, including chunks queued for a client that had stopped reading or that came from a Hub, and makes no further OIDC provider call: an exchange in flight is abandoned. A request refused that way answers 403 `lease revoked`, not 502. A response whose client never reads is closed within about a second of the revoke, on the laptop and on a Hub; other streams on the same HTTP/2 connection stay open.
+- An approval of a gated HTTP request covers its query, its forwarded headers and the user a Hub request acts for (`x-latch-obo-user`), as well as its route, method, path and body. Before, approving `GET /a?v=1` also approved `GET /a?v=2`. The approval card shows the query and that user. Both proxies now forward only the caller headers the kernel allows (`AllowedHeaders`), and refuse a request whose headers it rejects with 400. The laptop sends its Hub only those headers and `x-latch-obo-user`, keeping repeated headers. HTTP approvals pending when you upgrade never match a request again: the request waits on a new gate. MCP approvals are unchanged.
+- `latch up` waits up to 15 s for a daemon that is still starting, as on a busy machine. Before, it reported an error after 2 s although the daemon then came up.
 
 ### Security
 - A gate on a path (`latch run --gate`, or `gate_paths` in a repo) also covers that path written with percent-escapes. Before, `DELETE /b/%61dmin` skipped a gate on `DELETE /b/admin`, although an upstream reads both as the same path.

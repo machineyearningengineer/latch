@@ -6,7 +6,7 @@ This file covers only the judgment boundaries no linter can decide.
 
 ## Architecture & License Boundary
 - **Dual-license split:** `crates/latch-kernel` is **Apache-2.0** (pure policy, canonicalization, Ed25519 leases, money — zero I/O, zero async, zero secret types). `crates/latch` is **AGPL-3.0-only** (CLI, daemon, proxies, custody, Remote Hub). Never pull AGPL code or I/O dependencies into `latch-kernel`.
-- **Single enforcement choke point:** Every outbound upstream request must pass through `latch_kernel::authorize_hop` and `crate::upstream::AuthorizedHttpClient`. Never bypass it with a raw `reqwest::Client`.
+- **Single enforcement choke point:** Every outbound upstream request must pass through `latch_kernel::authorize_hop` and `crate::upstream::AuthorizedHttpClient`. Never bypass it with a raw `reqwest::Client`. The MCP messages that run no tool (`McpControl` in `upstream.rs`) are its only requests without a hop.
 - **Why `panic = "unwind"`:** `mlua` Luau propagates runtime errors across C++ FFI via unwind; release builds must never set `panic = "abort"`.
 
 ## Security & Custody Invariants

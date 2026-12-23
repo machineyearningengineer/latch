@@ -10,7 +10,7 @@ use super::catalog::Seen;
 use super::modern;
 use crate::config::StatePaths;
 use crate::daemon::ipc::{DataRequest, DataResponse, IpcError, OUTCOME_UNKNOWN_CODE, send_data};
-use crate::daemon::session_client::DaemonSession;
+use crate::daemon::session_client::{DaemonSession, HeldSession};
 use crate::pipe::mcp::protocol::McpCallResult;
 use crate::pipe::mcp::session::{Attachment, Caller, SessionGrant, SessionKey};
 use crate::pipe::mcp::{McpError, McpRouter};
@@ -56,10 +56,46 @@ impl SessionLink {
         }
     }
 
+    /// Goes on with the session the last build of this process had.
+    pub(super) async fn resume(
+        paths: &StatePaths,
+        routes: Option<&Vec<String>>,
+        held: HeldSession,
+    ) -> Result<Self, String> {
+        DaemonSession::resume(paths.data_sock.clone(), routes.cloned(), held)
+            .await
+            .map(Self::Daemon)
+    }
+
+    /// Whether the session could be handed over now.
+    pub(super) async fn may_hand_over(&self) -> Result<(), String> {
+        match self {
+            Self::Daemon(session) => session.may_hand_over().await,
+            Self::Local { .. } => Err("no daemon".to_owned()),
+        }
+    }
+
+    /// The session for the next build. This process owns its upstream servers when there is no
+    /// daemon, so it does not switch.
+    pub(super) async fn hand_over(&self) -> Result<Option<HeldSession>, String> {
+        match self {
+            Self::Daemon(session) => session.hand_over(std::time::Duration::from_secs(2)).await,
+            Self::Local { .. } => Err("no daemon".to_owned()),
+        }
+    }
+
     /// Lets the daemon read the cancels of requests just dropped before this process exits.
     pub(super) async fn flush(&self) {
         if let Self::Daemon(session) = self {
             session.flush(std::time::Duration::from_secs(2)).await;
+        }
+    }
+
+    /// Lets go of what the session has open upstream, when this process holds it. Dropping the
+    /// link does so on a task the exit may not wait for.
+    pub(super) async fn end(&self, router: &McpRouter) {
+        if let Self::Local { grant, .. } = self {
+            router.detach_session(grant.lease_id()).await;
         }
     }
 
@@ -87,6 +123,7 @@ pub(super) async fn call_tool(
     target: &ToolId,
     arguments: Value,
     selection: String,
+    listed_as: Option<String>,
     acp_session: Option<String>,
     tasks: bool,
 ) -> Result<Value, String> {
@@ -100,6 +137,7 @@ pub(super) async fn call_tool(
                 arguments,
                 acp_session.as_deref(),
                 Some(&selection),
+                listed_as.as_deref(),
                 link.grant(),
             )
             .await
@@ -109,6 +147,7 @@ pub(super) async fn call_tool(
     if tasks {
         let request = DataRequest::StartTask {
             selection: Some(selection.clone()),
+            listed_as: listed_as.clone(),
             acp_session: acp_session.clone(),
             route: route.to_owned(),
             tool: tool.to_owned(),
@@ -124,6 +163,7 @@ pub(super) async fn call_tool(
             paths,
             DataRequest::CallTool {
                 selection: Some(selection),
+                listed_as,
                 acp_session,
                 route: route.to_owned(),
                 tool: tool.to_owned(),

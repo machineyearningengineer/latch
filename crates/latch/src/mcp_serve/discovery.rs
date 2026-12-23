@@ -23,6 +23,20 @@ pub(super) struct Shown {
     arriving: Option<Arriving>,
 }
 
+impl Published {
+    /// Nothing fetched yet, for a client that has read `seen` from the last build.
+    pub(super) fn resumed(seen: Seen) -> Self {
+        Self {
+            seen: Arc::new(seen),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn seen(&self) -> Seen {
+        Seen::clone(&self.seen)
+    }
+}
+
 impl Shown {
     pub(super) fn empty() -> Self {
         Self {
@@ -89,7 +103,7 @@ impl Serve {
     /// last one stays: a call checked against it is checked again where it runs.
     pub(super) async fn renew(
         &self,
-        compact: bool,
+        layout: catalog::Layout,
         warned_old_daemon: &mut bool,
     ) -> Result<bool, String> {
         let (tools, unavailable) = self.fetch().await.inspect_err(|_| {
@@ -104,7 +118,7 @@ impl Serve {
             Vec::new()
         });
         let old = self.published().map(|shown| shown.catalog);
-        let fresh = Catalog::renew(old.as_deref(), tools, unavailable, compact, self.read_only);
+        let fresh = Catalog::renew(old.as_deref(), tools, unavailable, layout, &self.surface);
         report(old.as_deref(), &fresh);
         let relisted = old.is_some_and(|old| old.listed != fresh.listed);
         let mut state = self.state();
@@ -132,7 +146,7 @@ impl Serve {
                 let Some(Shown { catalog: old, .. }) = self.published() else {
                     break;
                 };
-                let now = Catalog::renew(Some(&old), tools, missing, old.compact, self.read_only);
+                let now = Catalog::renew(Some(&old), tools, missing, old.compact, &self.surface);
                 if now.listed != old.listed {
                     if out.send((list_changed(), None)).await.is_err() {
                         return;

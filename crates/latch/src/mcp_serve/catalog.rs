@@ -1,5 +1,6 @@
 //! One session view drives discovery, compact search and dispatch.
 use super::schema;
+use super::surface::{Expand, Surface, VirtualTool};
 use crate::pipe::mcp::NamespacedTool;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,6 +18,8 @@ struct Entry {
     selection: String,
     name_words: Vec<String>,
     text_words: Vec<String>,
+    /// Set for a virtual tool.
+    expand: Option<Expand>,
 }
 
 impl Entry {
@@ -32,9 +35,26 @@ impl Entry {
                 text_words: stems(&full),
                 full,
                 tool,
+                expand: None,
             }),
             Err(why) => Err((tool.wire_name, why)),
         }
+    }
+
+    /// A virtual tool over its route's `tools`. Its selection is the upstream tool's: what it
+    /// fixes stays the same for a session, so only a change upstream can change it.
+    fn over(v: &VirtualTool, tools: &[NamespacedTool]) -> Result<Self, (String, &'static str)> {
+        let hidden = |why| (format!("{}__{}", v.route, v.name), why);
+        let target = tools
+            .iter()
+            .find(|t| t.route == v.route && t.tool == v.tool)
+            .ok_or_else(|| hidden("its route does not offer the tool it calls"))?;
+        let (shown, expand) = v.over(target, group(target) == DESTROY).map_err(hidden)?;
+        Ok(Self {
+            selection: fingerprint(&target.input_schema, &target.annotations),
+            expand: Some(expand),
+            ..Self::new(shown)?
+        })
     }
 
     fn seen(&self) -> (String, String) {
@@ -222,7 +242,9 @@ pub type Seen = BTreeMap<String, String>;
 pub enum Dispatch {
     /// A result, and the definitions the client has once it is delivered.
     Search(Value, Seen),
-    Call(String, Value, String),
+    /// The upstream tool's ID and arguments, the definition it was chosen from, and the name of
+    /// the virtual tool it was called as, if it was.
+    Call(String, Value, String, Option<String>),
 }
 
 #[derive(Default)]
@@ -239,10 +261,30 @@ pub struct Catalog {
     generation: u64,
     pub compact: bool,
 }
+/// How a catalog lists its tools.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    /// Directly while they are few and small, compact past that.
+    Fit,
+    Compact,
+    /// Directly however many there are, for a client that already has them listed so.
+    Direct,
+}
+
+impl From<bool> for Layout {
+    fn from(compact: bool) -> Self {
+        if compact { Self::Compact } else { Self::Fit }
+    }
+}
+
 impl Catalog {
     #[cfg(test)]
     pub fn new(tools: Vec<NamespacedTool>, compact: bool, read_only: bool) -> Self {
-        Self::renew(None, tools, Vec::new(), compact, read_only)
+        let surface = Surface {
+            read_only,
+            ..Surface::default()
+        };
+        Self::renew(None, tools, Vec::new(), compact, &surface)
     }
 
     /// A view over fresh listings that remembers what `old` already showed.
@@ -250,8 +292,8 @@ impl Catalog {
         old: Option<&Self>,
         mut tools: Vec<NamespacedTool>,
         unavailable: Vec<String>,
-        compact: bool,
-        read_only: bool,
+        layout: impl Into<Layout>,
+        surface: &Surface,
     ) -> Self {
         if let Some(old) = old {
             tools.extend(
@@ -262,7 +304,7 @@ impl Catalog {
             );
         }
         let source = tools.clone();
-        let mut fresh = Self::build(tools, unavailable, compact, read_only);
+        let mut fresh = Self::build(tools, unavailable, layout.into(), surface);
         fresh.source = source;
         if let Some(old) = old {
             let same = old.tools.len() == fresh.tools.len()
@@ -287,22 +329,30 @@ impl Catalog {
     fn build(
         mut tools: Vec<NamespacedTool>,
         unavailable: Vec<String>,
-        compact: bool,
-        read_only: bool,
+        layout: Layout,
+        surface: &Surface,
     ) -> Self {
         let mut seen = BTreeSet::new();
         let duplicates: BTreeSet<_> = tools
             .iter()
             .filter_map(|t| (!seen.insert(&t.wire_name)).then_some(t.wire_name.clone()))
             .collect();
-        tools.retain(|t| !duplicates.contains(&t.wire_name) && (!read_only || group(t) == READ));
+        tools.retain(|t| !duplicates.contains(&t.wire_name));
         let mut hidden: Vec<_> = duplicates
             .into_iter()
             .map(|name| (name, "its upstream lists it twice"))
             .collect();
+        // A route that did not answer is reported as such.
+        let virtual_tools = surface.virtual_tools.iter();
+        let virtual_tools = virtual_tools
+            .filter(|v| !unavailable.contains(&v.route) || tools.iter().any(|t| t.route == v.route))
+            .map(|v| Entry::over(v, &tools))
+            .filter(|e| !surface.read_only || e.as_ref().is_ok_and(|e| group(&e.tool) == READ))
+            .collect::<Vec<_>>();
+        tools.retain(|t| surface.plain(t, group(t) == READ));
         let mut entries = Vec::with_capacity(tools.len());
-        for tool in tools {
-            match Entry::new(tool) {
+        for entry in tools.into_iter().map(Entry::new).chain(virtual_tools) {
+            match entry {
                 Ok(entry) => entries.push(entry),
                 Err(left_out) => hidden.push(left_out),
             }
@@ -311,7 +361,8 @@ impl Catalog {
 
         // With nothing to list yet, search is how a model finds a route that is still starting.
         let waiting = tools.is_empty() && !unavailable.is_empty();
-        if !compact && !waiting && tools.len() < 25 {
+        let as_shown = layout == Layout::Direct;
+        if as_shown || (layout == Layout::Fit && !waiting && tools.len() < 25) {
             let listed: Vec<Value> = tools
                 .iter()
                 .map(|e| {
@@ -323,7 +374,7 @@ impl Catalog {
             let names: BTreeSet<_> = tools.iter().map(|e| alias(&e.tool)).collect();
             if names.len() == tools.len()
                 && names.iter().all(|n| n.len() <= 64 && !n.contains("__"))
-                && json!(listed).to_string().len() < 5500
+                && (as_shown || json!(listed).to_string().len() < 5500)
             {
                 return Self {
                     tools,
@@ -454,8 +505,19 @@ impl Catalog {
         if self.compact && name != caller && !(legacy && name == "call") {
             return Err(format!("Call this tool with {caller}."));
         }
+        if let Some(expand) = &entry.expand {
+            expand.refuse_fixed(&inner)?;
+        }
         schema::check(&entry.tool.input_schema, &inner)?;
-        Ok(Dispatch::Call(id, inner, entry.selection.clone()))
+        let selection = entry.selection.clone();
+        Ok(match &entry.expand {
+            Some(expand) => {
+                let args = expand.arguments(inner)?;
+                let name = entry.tool.tool.clone();
+                Dispatch::Call(expand.target.clone(), args, selection, Some(name))
+            }
+            None => Dispatch::Call(id, inner, selection, None),
+        })
     }
 
     fn search(&self, args: &Value, legacy: bool) -> Result<(Value, Seen), String> {
@@ -648,13 +710,13 @@ fn check_wrapper_args(name: &str, schema: &Value, args: &Value) -> Result<(), St
 }
 
 /// Refuses a malformed compact call before any server is started for it.
-pub fn check_wrapper(params: &Value, read_only: bool) -> Result<(), String> {
+pub fn check_wrapper(params: &Value, no_eval: bool) -> Result<(), String> {
     let args = params
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
     let name = match params["name"].as_str() {
-        Some("eval") if !read_only => {
+        Some("eval") if !no_eval => {
             return if args["script"].is_string() && args.as_object().is_some_and(|o| o.len() == 1) {
                 Ok(())
             } else {

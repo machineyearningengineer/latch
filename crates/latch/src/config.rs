@@ -4,14 +4,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use latch_kernel::{
-    Policy, PolicyLayer, PolicyRule, RouteKey, RouteMatcher, RuleMatcher, ToolId, ToolMatcher,
-    ToolName, Verdict, brand,
+    CanonicalPath, MethodMatcher, Policy, PolicyLayer, PolicyRule, RouteKey, RouteMatcher,
+    RouteScope, RuleMatcher, ToolId, ToolMatcher, ToolName, Verdict, brand,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
 use crate::action_card::ActionTemplate;
+use crate::argument_config::{ArgumentRuleConfig, compile_rules, rules_or_refusal};
 use crate::custody::OAuthStaticConfig;
 use crate::trust::{ScopeConfig, scope_pattern_matches};
 
@@ -34,6 +35,8 @@ pub enum ConfigError {
     InvalidScope(String, String),
     #[error("{0}")]
     UnsupportedVersion(String),
+    #[error("invalid argument_rules on route '{0}': {1}")]
+    InvalidArgumentRule(String, String),
     #[error("invalid oidc_exchange: {0}")]
     InvalidOidc(String),
 }
@@ -212,6 +215,10 @@ pub struct RouteConfig {
     /// `--lease-fd 3` and asks latch for its browser leases on that descriptor.
     #[serde(default, skip_serializing_if = "is_false")]
     pub lease_channel: bool,
+    /// What a tool's arguments, or an HTTP request's query parameters, may be
+    /// (`[[routes.<route>.argument_rules]]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub argument_rules: Vec<ArgumentRuleConfig>,
 }
 
 /// Most ungated calls one tool may make in a rolling minute and day.
@@ -370,12 +377,41 @@ impl RouteConfig {
             needs,
             max_budget_micros: None,
             allow_unpriced: true,
-            argument_rules: BTreeSet::new(),
+            argument_rules: rules_or_refusal(route_key, &self.argument_rules),
         })
     }
 }
 
 impl UserConfig {
+    /// The argument rules of the configured routes in `routes`, as a policy to
+    /// intersect with the one that lets their calls through. `None` without any.
+    #[must_use]
+    pub fn argument_rule_policy(&self, routes: &RouteScope) -> Option<Policy> {
+        let argument_rules: BTreeSet<_> = self
+            .routes
+            .iter()
+            .filter_map(|(key, cfg)| Some((RouteKey::parse(key).ok()?, cfg)))
+            .filter(|(key, _)| routes.contains(key))
+            .flat_map(|(key, cfg)| rules_or_refusal(&key, &cfg.argument_rules))
+            .collect();
+        if argument_rules.is_empty() {
+            return None;
+        }
+        Some(Policy::from_layer(PolicyLayer {
+            rules: vec![PolicyRule {
+                matcher: RuleMatcher::Http {
+                    route: RouteMatcher::Any,
+                    methods: MethodMatcher::Any,
+                    path_prefix: CanonicalPath::root(),
+                },
+                verdict: Verdict::Allow,
+            }],
+            allow_unpriced: true,
+            argument_rules,
+            ..PolicyLayer::default()
+        }))
+    }
+
     /// Returns all `[scopes."<pattern>"]` entries matching `cwd` (no `latch trust` needed).
     #[must_use]
     pub fn matching_scopes(&self, cwd: &Path) -> Vec<&ScopeConfig> {
@@ -417,8 +453,10 @@ impl UserConfig {
                 .map_err(ConfigError::UnsupportedVersion)?;
         }
         for (key, route) in &cfg.routes {
-            RouteKey::parse(key)
+            let route_key = RouteKey::parse(key)
                 .map_err(|e| ConfigError::InvalidRouteKey(key.clone(), e.to_string()))?;
+            compile_rules(&route_key, &route.argument_rules)
+                .map_err(|e| ConfigError::InvalidArgumentRule(key.clone(), e))?;
             if route.parsed_kind().is_none() {
                 return Err(ConfigError::InvalidRouteKind(
                     key.clone(),
@@ -430,6 +468,7 @@ impl UserConfig {
         for (pat, scope) in &cfg.scopes {
             scope
                 .validate()
+                .and_then(|()| scope.refuse_tool_surface())
                 .map_err(|e| ConfigError::InvalidScope(format!("scopes.{pat}"), e.to_string()))?;
         }
         for (name, profile) in &cfg.profiles {

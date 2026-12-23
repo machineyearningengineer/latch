@@ -334,7 +334,7 @@ impl GateBroker {
         // An agent that asked for progress hears that its call waits, and which gate it is.
         let mut tell = tokio::time::Instant::now();
         // Once the wait is over, a waiting note still queued is never written.
-        let waiting = crate::pipe::mcp::progress::Topic::new();
+        let status = crate::pipe::mcp::progress::Topic::new();
         loop {
             {
                 let store = Store::open(&self.db_path)?;
@@ -346,10 +346,7 @@ impl GateBroker {
                         .get_gate_by_lease_digest(lease_id, request_digest)?
                         .filter(|g| g.status == GateStatus::Pending as i64 && g.expires_at_ms > now)
                     {
-                        waiting.status(&format!(
-                            "waiting for approval of gate {}",
-                            uuid::Uuid::from_bytes(gate.id)
-                        ));
+                        status.waiting(&self.db_path, gate.id);
                     }
                 }
                 // A gate is approved once and keeps its decider: an approval seen here as

@@ -3,6 +3,7 @@
 pub(crate) mod helpers;
 mod leases;
 mod oidc;
+pub(crate) mod stalled;
 
 pub use helpers::{ProxyBody, RevokeCheck};
 pub(crate) use leases::Share;
@@ -20,7 +21,7 @@ use http::{Request, Response, StatusCode};
 use http_body_util::BodyExt;
 use hyper::body::{Frame, Incoming};
 use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::TokioIo;
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
 use latch_kernel::{
     AllowedHeaders, AuthorizeError, AuthorizedHop, CanonicalPath, HttpMethod, RequestFrame,
@@ -37,11 +38,12 @@ use crate::config::UserConfig;
 use crate::custody::http::validate_outbound_url;
 use crate::custody::oauth::now_unix_ms;
 use crate::pipe::http_proxy::helpers::{
-    OBO_USER_HEADER, current_eval_context, error_response, extract_sse_usage_incremental,
-    header_pairs, is_allowed_loopback_host, load_route_auth_header, parse_capability_route,
-    record_http_audit, send_last, unless_revoked, wait_revoked,
+    acting_for, current_eval_context, error_response, extract_sse_usage_incremental, header_pairs,
+    is_allowed_loopback_host, load_route_auth_header, parse_capability_route, record_http_audit,
+    send_last, unless_revoked, wait_revoked,
 };
 use crate::pipe::http_proxy::leases::ActiveLease;
+use crate::pipe::http_proxy::stalled::{StreamExecutor, until_stalled};
 use crate::presets::{TokenUsage, extract_usage};
 use crate::store::m2::BudgetScopeKind;
 
@@ -99,10 +101,10 @@ pub async fn bind_http_proxy(
                                 Ok(response)
                             }
                         });
-                        let builder = AutoServerBuilder::new(TokioExecutor::new());
+                        let builder = AutoServerBuilder::new(StreamExecutor);
                         tokio::select! {
                             _ = stop.changed() => {}
-                            _ = builder.serve_connection(io, svc) => {}
+                            _ = until_stalled(builder.serve_connection(io, svc)) => {}
                         }
                     });
                 }
@@ -185,6 +187,7 @@ async fn handle_request(
             "invalid or too many request headers",
         );
     };
+    let to_hub = active_lease.ephemeral_hub_session.is_some() || hub_alias != "local";
     let frame = RequestFrame::http(
         RequestTarget::Http {
             route: route_key.clone(),
@@ -194,7 +197,8 @@ async fn handle_request(
         raw_query.as_deref(),
         &forwarded,
         &body_bytes,
-    );
+    )
+    .acting_for(acting_for(&caller_headers, to_hub));
     let ctx = current_eval_context(&active_lease.verified);
 
     let hop = match authorize_hop(
@@ -219,6 +223,7 @@ async fn handle_request(
                 method: method.as_str(),
                 path: canonical_path.as_str(),
                 query: frame.query,
+                acting_for: frame.acting_for,
                 body: &body_bytes,
                 actor: "agent",
                 route_actions: route_actions.as_ref(),
@@ -318,7 +323,7 @@ async fn handle_request(
             hop.frame().query,
             method.as_str(),
             hop.frame().headers,
-            caller_headers.get(OBO_USER_HEADER),
+            hop.frame().acting_for,
             body_bytes.clone(),
             active_lease.verified.routes(),
             eff_budget,
@@ -342,7 +347,7 @@ async fn handle_request(
             hop.frame().query,
             method.as_str(),
             hop.frame().headers,
-            caller_headers.get(OBO_USER_HEADER),
+            hop.frame().acting_for,
             body_bytes.clone(),
             active_lease.verified.routes(),
             eff_budget,
@@ -709,10 +714,9 @@ async fn dispatch_authorized_http<'frame>(
         );
     });
 
-    let body_revoke = active_lease.revoke_rx.clone();
-    let revoked = Box::new(move || *body_revoke.borrow());
+    let revoke = active_lease.revoke_rx.clone();
     resp_builder
-        .body(ProxyBody::stream_until_revoked(rx, revoked))
+        .body(ProxyBody::stream_until_signalled(rx, revoke))
         .unwrap_or_else(|_| {
             error_response(StatusCode::INTERNAL_SERVER_ERROR, "response build error")
         })
