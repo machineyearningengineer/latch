@@ -231,8 +231,11 @@ export interface PageHost {
     | { type: 'unknown' }
   /** Channel up, heartbeat recent, revocation log synced. */
   provider_current: boolean
-  /** The last action dispatched for that agent. A read is not one. */
-  last_action?: { tab: string; origin: string; dispatched_at_ms: number }
+  /**
+   * The last action dispatched for that agent. A read is not one; a scroll or
+   * tab is, but its class is read, so it covers no request.
+   */
+  last_action?: { tab: string; class: string; origin: string; dispatched_at_ms: number }
   /** Decisions that allowed an earlier page request. */
   allows: {
     lease_id: string

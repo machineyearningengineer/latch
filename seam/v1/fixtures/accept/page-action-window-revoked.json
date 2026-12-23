@@ -14,6 +14,7 @@
         "type": "agent"
       },
       "last_action": {
+        "class": "submit",
         "dispatched_at_ms": 1800000000000,
         "origin": "https://api.shop.example",
         "tab": "tab-1"

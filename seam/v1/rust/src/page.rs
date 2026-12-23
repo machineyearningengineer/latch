@@ -35,12 +35,14 @@ pub enum Driver {
 }
 
 /// The last action the host dispatched for the agent that drove last. A read
-/// is not one.
+/// is not one; a scroll or tab is, and ends an earlier action's window, but
+/// its class is `read`, so it opens none.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LastAction {
     /// The tab it acted on.
     pub tab: String,
+    pub class: ConsequenceClass,
     /// The origin its verdict was for.
     pub origin: String,
     pub dispatched_at_ms: u64,
@@ -174,6 +176,7 @@ pub fn page_outcome(
     }
     let in_window = host.last_action.as_ref().is_some_and(|a| {
         source.tab.as_ref() == Some(&a.tab)
+            && a.class != ConsequenceClass::Read
             && a.origin == **origin
             && now_ms < a.dispatched_at_ms.saturating_add(ACTION_WINDOW_MS)
     });

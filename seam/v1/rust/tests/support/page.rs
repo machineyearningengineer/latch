@@ -40,7 +40,7 @@ fn host() -> Value {
 }
 
 fn acted(ago: u64) -> Value {
-    json!({ "tab": "tab-1", "origin": API, "dispatched_at_ms": NOW_MS - ago })
+    json!({ "tab": "tab-1", "class": "submit", "origin": API, "dispatched_at_ms": NOW_MS - ago })
 }
 
 fn gate() -> Value {
@@ -205,6 +205,17 @@ pub fn cases() -> Vec<Case> {
                 on("last_action", acted(0)),
                 &["last_action", "origin"],
                 json!(build::ORIGIN),
+            ),
+            tab.clone(),
+            "ask",
+        ),
+        case(
+            "page-action-window-scroll",
+            "The last action was a scroll, which the policy allows unasked: a planted request is asked about.",
+            with(
+                on("last_action", acted(0)),
+                &["last_action", "class"],
+                json!("read"),
             ),
             tab.clone(),
             "ask",

@@ -589,10 +589,13 @@ approval client.
   action's dispatch until the agent's next action, for at most 10 seconds,
   requests from the tab it acted on to that action's origin go through
   without a question. A read or an `inspect` is not an action: it neither
-  opens nor ends this window. A redirect of a covered request belongs to that
-  request, even after the window; a redirect to another origin gets its own
-  decision, as does any other request to one. A worker the host cannot give a
-  tab is not covered. Losing the lease or the provider ends the window (C5).
+  opens nor ends this window. A scroll or tab ends it but opens none: its
+  class is `read`, which `default` allows unasked, so an agent could otherwise
+  scroll to let a request it planted go through. A redirect of a covered
+  request belongs to that request, even after the window; a redirect to
+  another origin gets its own decision, as does any other request to one. A
+  worker the host cannot give a tab is not covered. Losing the lease or the
+  provider ends the window (C5).
 - **A gate cannot hold a request.** The browser gives an answer seconds, a
   person takes minutes. So the host fails a gated request at once and never
   sends it later. Approval helps the page's retry:

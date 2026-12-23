@@ -726,6 +726,7 @@ export function pageOutcome(descriptor, source, host, nowMs) {
   const inWindow =
     action !== undefined &&
     source.tab === action.tab &&
+    action.class !== 'read' &&
     action.origin === descriptor.origin &&
     nowMs < action.dispatched_at_ms + ACTION_WINDOW_MS
   if (inWindow || source.redirect_covered_by === descriptor.origin) return 'let_through'
