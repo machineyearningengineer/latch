@@ -32,6 +32,13 @@ wording about order disagrees with this file, this file wins.
 - A lane updates the docs its change makes stale, in the same PR.
 - "Starts after X" means X's PRs are merged to `origin/main`, not just
   open. A lane branches from `origin/main` after that merge.
+- H2 and I1 may start before G is finished (2026-12-23), on the parts that need
+  nothing of G's: H2 on `backends/`, proxy settings and the detection suite, I1
+  on `doctor`, the docs and the feasibility tests. Anything in G's files waits
+  for G's host wiring.
+- CI machines are shared by every lane and both repositories. A batch of
+  experiments runs at most four jobs at once (`max-parallel`), so pull requests
+  don't queue behind it.
 - A lane merges its own PR (merge commit, not squash) once CI is green and no
   reported P0 or P1 is open. The lane checks its own fixes; no outside review
   is required (Owen, 2026-12-22, replacing the review rule of 2026-12-21).
@@ -49,8 +56,10 @@ wording about order disagrees with this file, this file wins.
   or fake-HOME test; those run in Linux CI or a container. Any Chrome a test
   launches on macOS passes `--use-mock-keychain` (`--password-store=basic`
   on Linux).
-- Stop and ask Owen only for a live check or a decision listed under
-  "Still Owen's". Everything else is decided in the plans or by the lane.
+- Don't ask Owen (Owen, 2026-12-23). A lane decides what the plans leave open,
+  asks the coordinator thread when a choice crosses lanes, and uses the
+  default under "Still Owen's" for the rest. A lane that would need money, a
+  publication or a real account leaves that step ready and finishes without it.
 
 ## Order
 
@@ -130,9 +139,12 @@ not part of engineering done.
 
 ## Still Owen's
 
-- Which real sites get payment adapters, and when.
-- Which cloud browser providers to test live, and their spend limits.
-- When to publish releases and the Web Store extension.
+None of these holds up a lane. Until Owen says otherwise:
+
+- **Payment adapters on real sites:** none. `pay` stays a human step.
+- **Cloud browser providers:** mocks only, nothing spent.
+- **First public Relay release and the Web Store extension:** not published.
+  Both install from a checkout or an unpacked build.
 
 Decided in v6, so lanes do not wait: shared contract files (`seam/v1/`
 schemas, fixtures and generated code) are licensed MIT OR Apache-2.0, so
