@@ -6,9 +6,9 @@
 //! returns the same tag for the same input.
 
 use crate::types::{
-    AdapterEvidence, Approval, Capability, ConsequenceClass, Decision, DenyReason, Descriptor,
-    DispatchAck, ErrorTag, Heartbeat, LeaseRefusal, LeaseReply, LeaseRequest, Member, Receipt,
-    Revoke, Scope, SyncFrame, SyncOutcome, SyncReply,
+    ActionOp, AdapterEvidence, Approval, Capability, ConsequenceClass, Decision, DenyReason,
+    Descriptor, DispatchAck, ErrorTag, Heartbeat, LeaseRefusal, LeaseReply, LeaseRequest, Member,
+    Receipt, Revoke, Scope, SyncFrame, SyncOutcome, SyncReply,
 };
 
 /// Version and capability negotiation for an `auth` frame against the
@@ -546,6 +546,38 @@ pub fn lease_denies(
         return Some(DenyReason::NotGranted);
     }
     None
+}
+
+/// A person's approval of a read that is not used up yet. Everything but the
+/// expiry comes from the read they were asked about.
+#[derive(Clone, Debug)]
+pub struct ReadApproval<'a> {
+    pub lease_id: &'a str,
+    pub identity: &'a str,
+    pub op: ActionOp,
+    pub origin: &'a str,
+    pub expires_at_ms: u64,
+}
+
+/// Whether `approval` covers one origin of a read, so the relay host uses it
+/// up instead of asking the provider again. False for every other descriptor,
+/// scroll and tab included, whatever the approval says.
+pub fn read_approved(descriptor: &Descriptor, approval: &ReadApproval<'_>, now_ms: u64) -> bool {
+    let Descriptor::Action {
+        op: op @ (ActionOp::Read | ActionOp::Snapshot | ActionOp::Screenshot),
+        identity,
+        lease_id,
+        origin,
+        ..
+    } = descriptor
+    else {
+        return false;
+    };
+    now_ms < approval.expires_at_ms
+        && *op == approval.op
+        && **lease_id == *approval.lease_id
+        && **identity == *approval.identity
+        && **origin == *approval.origin
 }
 
 /// The adapter's check of a lease reply against the request it has open:

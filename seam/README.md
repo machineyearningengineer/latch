@@ -120,7 +120,9 @@ Before any policy, the provider checks the lease a descriptor names
 against its own records (`lease_denies`, `leaseDenies`): `revoked`, then
 `not_granted`. A `Descriptor` fixture's context may hold those records
 (`issued_leases`) and the `deny` reason both runners must compute (absent
-when policy decides).
+when policy decides). `read_approved` (`readApproved`) says whether an
+approval covers a read; its fixtures have a `read_approval` and whether it is
+`approved`.
 
 ## Signatures
 

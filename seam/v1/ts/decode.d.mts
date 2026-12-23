@@ -201,6 +201,16 @@ export interface IssuedLease {
 }
 /** Why the provider denies a descriptor before any policy, or null. */
 export function leaseDenies(descriptor: Descriptor, lease: IssuedLease | undefined, nowMs: number): DenyReason | null
+/** An approval of a read that is not used up yet. */
+export interface ReadApproval {
+  lease_id: string
+  identity: string
+  op: string
+  origin: string
+  expires_at_ms: number
+}
+/** Whether it covers one origin of this read, so the host uses it up instead of asking again. */
+export function readApproved(descriptor: Descriptor, approval: ReadApproval, nowMs: number): boolean
 export interface LeaseGrant {
   agent: string
   identities: string[]

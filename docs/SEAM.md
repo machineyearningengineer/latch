@@ -500,10 +500,18 @@ what they mean (Formal models).
   a read. So the host captures first, asks about the origins it captured,
   and returns or discards that capture. It never captures again on the same
   `allow`. A gate discards the capture and the read fails: no page content
-  is kept while a person decides.
+  is kept while a person decides. A capture whose frames changed while it
+  was taken, or with a frame that does not answer, is refused too.
+- **What approving a read covers.** One later read with the same `op` by the
+  same lease at the same Identity and origin, before the approval expires;
+  otherwise an agent at `strict` would be asked about for ever. The host
+  captures afresh and uses the approval up when it returns that content
+  (`read_approved` / `readApproved`). It may show something else than when
+  the person was asked.
 - **What must be allowed.** The tab's top-level origin always. A snapshot
   may leave out a cross-site frame that is not allowed, and must say that it
-  did. A screenshot needs every origin visible in it.
+  did. A screenshot needs every origin in it; a host that cannot tell which
+  frames are visible counts every frame in the page.
 - A frame with no web origin of its own (`about:blank`, `srcdoc`, `data:`)
   counts as the frame that holds it. A blank tab holds no site's content and
   needs no verdict. Any other page a descriptor cannot name, such as
@@ -511,7 +519,8 @@ what they mean (Formal models).
 - **Content outside a read.** Page text in an action's error, such as a
   menu's options, needs the same `read` verdict for its origin; without one
   the agent gets a generic error. A tab's host name counts as that tab's
-  content, so a list of tabs leaves out those not allowed.
+  content: a list of tabs keeps a tab that is not allowed, since agents pick
+  tabs by position, but hides its name.
 - A read changes nothing, so it does not go through the
   [Action lifecycle](#action-lifecycle): no operation log entry, no dispatch
   intent, no ticket used and no receipt. Its `operation_id` only matches the
@@ -573,7 +582,8 @@ approval client.
   past expiry only then.
 - **A gate cannot hold a request.** The browser gives an answer seconds, a
   person takes minutes. So the host fails a gated request at once and never
-  sends it later.
+  sends it later. Approving it helps the page's retry only where that leaves
+  a standing grant; for anything else, the person takes over.
 
 What this does not catch:
 - **WebSockets.** The host reports a page's WebSocket when it sees it, and

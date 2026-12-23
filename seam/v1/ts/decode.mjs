@@ -705,6 +705,20 @@ export function leaseDenies(descriptor, lease, nowMs) {
 }
 
 /**
+ * Whether an unused approval of a read covers one origin of this read, so the
+ * relay host uses it up instead of asking again: the same op, lease, Identity
+ * and origin. False for every other descriptor, scroll and tab included.
+ */
+export function readApproved(descriptor, approval, nowMs) {
+  return (
+    descriptor.type === 'action' &&
+    ['read', 'snapshot', 'screenshot'].includes(descriptor.op) &&
+    nowMs < approval.expires_at_ms &&
+    ['lease_id', 'identity', 'op', 'origin'].every((k) => approval[k] === descriptor[k])
+  )
+}
+
+/**
  * The adapter's check of a lease reply against its open request: lease and
  * refused must name it (meaning.unknown_operation); a lease's capabilities
  * must include seam.lease and name only capabilities the request offered

@@ -3,16 +3,112 @@
 
 use std::collections::BTreeMap;
 
-use latch_seam::meaning::{IssuedLease, lease_denies};
+use latch_seam::meaning::{IssuedLease, ReadApproval, lease_denies, read_approved};
 use latch_seam::types::{DenyReason, Descriptor};
 use latch_seam::validate::Target;
 use serde_json::{Value, json};
 
-use super::reject::without;
+use super::reject::{with, without};
 use super::{Case, Input, NOW_MS, build};
+
+/// Checks a read fixture's stated answer against `read_approved`.
+fn check_read(descriptor: &Descriptor, ctx: &Value, now_ms: u64) {
+    let a = &ctx["read_approval"];
+    let approval = ReadApproval {
+        lease_id: a["lease_id"].as_str().expect("lease_id"),
+        identity: a["identity"].as_str().expect("identity"),
+        op: serde_json::from_value(a["op"].clone()).expect("op"),
+        origin: a["origin"].as_str().expect("origin"),
+        expires_at_ms: a["expires_at_ms"].as_u64().expect("expires_at_ms"),
+    };
+    assert_eq!(
+        read_approved(descriptor, &approval, now_ms),
+        ctx["approved"].as_bool().expect("approved"),
+        "read approved"
+    );
+}
+
+/// Reads at [`build::ORIGIN`], each with an approval of an earlier one there.
+pub fn read_cases() -> Vec<Case> {
+    let approval = |op: &str| {
+        json!({
+            "lease_id": "lease-1", "identity": "work", "op": op, "origin": build::ORIGIN,
+            "expires_at_ms": NOW_MS + 1,
+        })
+    };
+    let read = |name, description, op: &str, approval: Value, approved: bool| Case {
+        name,
+        message: Target::Descriptor,
+        description,
+        input: Input::json(&without(
+            with(
+                with(build::action(), &["op"], json!(op)),
+                &["class"],
+                json!("read"),
+            ),
+            "evidence",
+        )),
+        context: Some(json!({ "read_approval": approval, "approved": approved })),
+        reject: None,
+    };
+    let mut cases = vec![read(
+        "read-approval-scroll",
+        "Scrolling has class read but is input, so no approval of a read covers it.",
+        "scroll",
+        approval("scroll"),
+        false,
+    )];
+    for (name, op) in [
+        ("read-approved-text", "read"),
+        ("read-approved-snapshot", "snapshot"),
+        ("read-approved-screenshot", "screenshot"),
+    ] {
+        let description = "An approval covers one later read like the one asked about.";
+        cases.push(read(name, description, op, approval(op), true));
+    }
+    for (name, description, key, value) in [
+        (
+            "read-approval-expired",
+            "The approval expires at this instant.",
+            "expires_at_ms",
+            json!(NOW_MS),
+        ),
+        (
+            "read-approval-other-lease",
+            "The approval was given under another lease.",
+            "lease_id",
+            json!("lease-0"),
+        ),
+        (
+            "read-approval-other-identity",
+            "The approval is for another Identity.",
+            "identity",
+            json!("home"),
+        ),
+        (
+            "read-approval-other-op",
+            "The person was asked about a screenshot.",
+            "op",
+            json!("screenshot"),
+        ),
+        (
+            "read-approval-other-origin",
+            "The approval is for another origin.",
+            "origin",
+            json!("https://api.shop.example"),
+        ),
+    ] {
+        let approval = with(approval("snapshot"), &[key], value);
+        cases.push(read(name, description, "snapshot", approval, false));
+    }
+    cases
+}
 
 /// Checks a descriptor fixture's stated denial against `lease_denies`.
 pub fn check(descriptor: &Descriptor, ctx: &Value, now_ms: u64) {
+    if ctx.get("read_approval").is_some() {
+        return check_read(descriptor, ctx, now_ms);
+    }
     let leases: BTreeMap<String, Value> =
         serde_json::from_value(ctx["issued_leases"].clone()).expect("issued_leases");
     let named = match descriptor {
