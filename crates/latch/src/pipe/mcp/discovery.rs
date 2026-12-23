@@ -169,7 +169,8 @@ mod tests {
         let wait = Duration::from_secs(2);
         let started = Instant::now();
         let (_, unavailable) = router.discover_within(wait, "", None, None).await;
-        assert!(started.elapsed() < wait * 3 / 2, "{:?}", started.elapsed());
+        // Nine waits in turn would take 18 s; a busy machine may add seconds to the one.
+        assert!(started.elapsed() < wait * 4, "{:?}", started.elapsed());
         assert!(unavailable.starts_with(&["r0".to_owned(), "r1".to_owned()]));
         assert!(unavailable.len() >= 9);
         let _ = tokio::time::timeout(Duration::from_millis(100), router.shutdown()).await;

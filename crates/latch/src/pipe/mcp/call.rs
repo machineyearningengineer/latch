@@ -88,7 +88,7 @@ impl McpRouter {
 
     /// Authorizes and runs a call. `None` means the gate is open and the call has not run.
     ///
-    /// A call from an agent `session` is refused once its lease is revoked or expired, checked
+    /// A call from an agent `session` is refused once its lease is revoked, checked
     /// on arrival, after any gate and again just before the call is written. Waiting there, it
     /// runs under the session's lease; a task keeps its own lease.
     #[allow(clippy::too_many_arguments)]
@@ -121,6 +121,11 @@ impl McpRouter {
         let now_ms = u64::try_from(now_unix_ms()).unwrap_or(0);
         let pk = PublicKeyBytes(self.local_root_key.verifying_key().to_bytes());
         let check = session.map(|s| self.session_check(s));
+        // Checked first: it may renew the session's lease, which bounds the call's own.
+        let arrived = check
+            .as_ref()
+            .map(super::session::SessionCheck::verify)
+            .transpose();
         // Each waiting call in a session has its own lease row, under the session's lease, so
         // its gate is its own and `latch revoke <session lease>` reaches it.
         let session = session.filter(|_| matches!(on_gate, OnGate::Wait));
@@ -146,12 +151,13 @@ impl McpRouter {
         if let Some(s) = session {
             self.store_call_lease(lease_id.0, s, lease_expires_ms);
         }
-        if let Some(check) = &check
-            && let Err(e) = check.verify()
-        {
-            self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start);
-            return Err(e);
-        }
+        let arrived = match arrived {
+            Ok(lease) => lease,
+            Err(e) => {
+                self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start);
+                return Err(e);
+            }
+        };
         let root = RootGrant::mint(
             &self.local_root_key,
             RootGrantSpec {
@@ -166,14 +172,8 @@ impl McpRouter {
             },
         );
         let chain = LeaseChain::from_root(root);
-        let verified_lease = match (session, &check) {
-            (Some(_), Some(check)) => match check.verify() {
-                Ok(lease) => lease,
-                Err(e) => {
-                    self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start);
-                    return Err(e);
-                }
-            },
+        let verified_lease = match (session, arrived) {
+            (Some(_), Some(lease)) => lease,
             _ => chain
                 .verify(&pk, &pk, now_ms, |_, _| false)
                 .map_err(|e| McpError::Config(format!("local lease verify failed: {e}")))?,
@@ -411,7 +411,7 @@ impl McpRouter {
             .scope(sent, super::SESSION.scope(check.clone(), dispatch))
             .await;
         unanswered.settled = true;
-        // The session was revoked or expired while the call waited: nothing was sent.
+        // The session was revoked while the call waited: nothing was sent.
         if check
             .as_ref()
             .is_some_and(|c| c.refused.load(std::sync::atomic::Ordering::SeqCst))

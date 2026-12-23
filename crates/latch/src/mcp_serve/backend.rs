@@ -91,6 +91,14 @@ impl SessionLink {
         }
     }
 
+    /// Lets go of what the session has open upstream, when this process holds it. Dropping the
+    /// link does so on a task the exit may not wait for.
+    pub(super) async fn end(&self, router: &McpRouter) {
+        if let Self::Local { grant, .. } = self {
+            router.detach_session(grant.lease_id()).await;
+        }
+    }
+
     /// The session's lease, when this process holds it.
     pub(super) fn grant(&self) -> Option<&SessionGrant> {
         match self {
