@@ -345,9 +345,11 @@ fn a_one_off_call_hears_that_the_daemon_is_working() {
     assert_eq!(older.len(), 1, "{older:?}");
     assert!(older[0].contains("call_result"), "{older:?}");
     let heard = send(r#""beats":true,"#);
-    assert_eq!(heard.len(), 3, "{heard:?}");
-    assert!(heard[..2].iter().all(|l| l == r#"{"working":1}"#));
-    assert!(heard[2].contains("call_result"), "{heard:?}");
+    // One each two seconds of a call that takes five, or more on a busy machine.
+    let (reply, beats) = heard.split_last().unwrap();
+    assert!(reply.contains("call_result"), "{heard:?}");
+    assert!(beats.len() >= 2, "{heard:?}");
+    assert!(beats.iter().all(|l| l == r#"{"working":1}"#), "{heard:?}");
 
     let args = r#"{"operation":"list","input":{"progress":14}}"#;
     let out = env.run(&["mcp", "call", "mock.write_thing", "--args", args, "--json"]);
