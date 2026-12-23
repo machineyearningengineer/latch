@@ -1,0 +1,349 @@
+//! What a person grants a browser agent, the session leases latch issues from it, and the
+//! revocation log the relay host follows (SEAM C1, C5).
+//!
+//! Issuing and revoking each run in one immediate transaction, so they are ordered: a lease is
+//! either issued before a revoke, which then cuts it, or never issued.
+
+use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
+
+use super::queries::BROWSER_CLOSE_LEASE_GATES;
+use super::queries_browser as q;
+use super::{Store, StoreError};
+
+/// How many log entries one `revocations` answer may carry (SEAM C5).
+pub const REVOCATION_PAGE: usize = 256;
+
+/// What a person lets one agent do in browsers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentGrant {
+    pub id: String,
+    pub agent: String,
+    pub identities: Vec<String>,
+    /// `act`, `observe` or both.
+    pub scopes: Vec<String>,
+    /// `lease.sock` may issue this grant's leases too, not only the agent's own session.
+    pub direct: bool,
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
+    pub revoked_at_ms: Option<i64>,
+}
+
+impl AgentGrant {
+    #[must_use]
+    pub fn live(&self, now_ms: i64) -> bool {
+        self.revoked_at_ms.is_none() && now_ms < self.expires_at_ms
+    }
+}
+
+/// A session lease as issued.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserLease {
+    pub id: String,
+    /// The grant it came from: the signed lease's `parent_lease_id`.
+    pub grant_id: String,
+    /// The agent session it was issued to, when latch fronts the agent.
+    pub session: Option<String>,
+    pub agent: String,
+    pub identities: Vec<String>,
+    pub scopes: Vec<String>,
+    pub issued_at_ms: i64,
+    pub expires_at_ms: i64,
+    pub parent_expires_at_ms: i64,
+    pub revoked_at_ms: Option<i64>,
+}
+
+/// What a revoke cuts, as the log names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserRevoke<'a> {
+    /// A lease, or a grant and every lease issued from it.
+    Lease(&'a str),
+    Agent(&'a str),
+    /// Every agent on one Identity. Grants keep their other Identities.
+    Identity(&'a str),
+    /// A paired device or relay host, by its key ID.
+    Device(&'a str),
+}
+
+impl BrowserRevoke<'_> {
+    const fn parts(&self) -> (&'static str, &str) {
+        match self {
+            Self::Lease(t) => ("lease", t),
+            Self::Agent(t) => ("agent", t),
+            Self::Identity(t) => ("identity", t),
+            Self::Device(t) => ("device", t),
+        }
+    }
+}
+
+/// One entry of the revocation log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Revocation {
+    pub seq: i64,
+    /// `lease`, `agent`, `identity` or `device`.
+    pub kind: String,
+    pub target: String,
+    pub at_ms: i64,
+}
+
+fn list(text: &str, column: usize) -> rusqlite::Result<Vec<String>> {
+    serde_json::from_str(text).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(column, rusqlite::types::Type::Text, Box::new(e))
+    })
+}
+
+fn text(items: &[String]) -> String {
+    serde_json::json!(items).to_string()
+}
+
+fn grant_row(r: &Row<'_>) -> rusqlite::Result<AgentGrant> {
+    Ok(AgentGrant {
+        id: r.get(0)?,
+        agent: r.get(1)?,
+        identities: list(&r.get::<_, String>(2)?, 2)?,
+        scopes: list(&r.get::<_, String>(3)?, 3)?,
+        direct: r.get(4)?,
+        created_at_ms: r.get(5)?,
+        expires_at_ms: r.get(6)?,
+        revoked_at_ms: r.get(7)?,
+    })
+}
+
+fn lease_row(r: &Row<'_>) -> rusqlite::Result<BrowserLease> {
+    Ok(BrowserLease {
+        id: r.get(0)?,
+        grant_id: r.get(1)?,
+        session: r.get(2)?,
+        agent: r.get(3)?,
+        identities: list(&r.get::<_, String>(4)?, 4)?,
+        scopes: list(&r.get::<_, String>(5)?, 5)?,
+        issued_at_ms: r.get(6)?,
+        expires_at_ms: r.get(7)?,
+        parent_expires_at_ms: r.get(8)?,
+        revoked_at_ms: r.get(9)?,
+    })
+}
+
+fn covers(have: &[String], want: &[String]) -> bool {
+    !want.is_empty() && want.iter().all(|w| have.contains(w))
+}
+
+impl Store {
+    /// Starts a transaction that holds the write lock from here, and is durable once committed.
+    fn browser_write(&self) -> Result<Transaction<'_>, StoreError> {
+        self.conn.pragma_update(None, "synchronous", "FULL")?;
+        Ok(Transaction::new_unchecked(
+            &self.conn,
+            TransactionBehavior::Immediate,
+        )?)
+    }
+
+    /// Records a person's grant. Returns false, changing nothing, while the agent has a live
+    /// one: which of two applies would otherwise be a guess.
+    pub fn insert_agent_grant(&self, grant: &AgentGrant) -> Result<bool, StoreError> {
+        let tx = self.browser_write()?;
+        if self
+            .agent_grant(&grant.agent)?
+            .is_some_and(|g| g.live(grant.created_at_ms))
+        {
+            return Ok(false);
+        }
+        tx.execute(
+            q::INSERT_AGENT_GRANT,
+            params![
+                grant.id,
+                grant.agent,
+                text(&grant.identities),
+                text(&grant.scopes),
+                grant.direct,
+                grant.created_at_ms,
+                grant.expires_at_ms
+            ],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// The agent's newest grant, live or not.
+    pub fn agent_grant(&self, agent: &str) -> Result<Option<AgentGrant>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(q::SELECT_AGENT_GRANT, params![agent], grant_row)
+            .optional()?)
+    }
+
+    /// Every live grant, soonest to expire first.
+    pub fn list_agent_grants(&self, now_ms: i64) -> Result<Vec<AgentGrant>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(q::LIST_AGENT_GRANTS)?;
+        let rows = stmt.query_map(params![now_ms], grant_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Records a lease before it is signed. Returns false, recording nothing, unless its grant
+    /// is live and at least as wide and as long.
+    pub fn issue_browser_lease(&self, lease: &BrowserLease) -> Result<bool, StoreError> {
+        let tx = self.browser_write()?;
+        let grant = tx
+            .query_row(
+                q::SELECT_AGENT_GRANT_BY_ID,
+                params![lease.grant_id],
+                grant_row,
+            )
+            .optional()?;
+        let within = grant.is_some_and(|g| {
+            g.live(lease.issued_at_ms)
+                && g.agent == lease.agent
+                && covers(&g.identities, &lease.identities)
+                && covers(&g.scopes, &lease.scopes)
+                && lease.expires_at_ms <= lease.parent_expires_at_ms
+                && lease.parent_expires_at_ms <= g.expires_at_ms
+        });
+        if !within {
+            return Ok(false);
+        }
+        tx.execute(
+            q::INSERT_BROWSER_LEASE,
+            params![
+                lease.id,
+                lease.grant_id,
+                lease.session,
+                lease.agent,
+                text(&lease.identities),
+                text(&lease.scopes),
+                lease.issued_at_ms,
+                lease.expires_at_ms,
+                lease.parent_expires_at_ms
+            ],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// A lease latch issued, revoked or not.
+    pub fn browser_lease(&self, id: &str) -> Result<Option<BrowserLease>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(q::SELECT_BROWSER_LEASE, params![id], lease_row)
+            .optional()?)
+    }
+
+    /// Logs a revoke and cuts what it covers: grants, issued leases and their open gates.
+    /// Returns the entry and how many grants and leases it cut. Logged even when that is none,
+    /// since a relay host may hold a lease this store no longer knows.
+    pub fn revoke_browser(
+        &self,
+        target: BrowserRevoke<'_>,
+        now_ms: i64,
+    ) -> Result<(Revocation, usize), StoreError> {
+        let tx = self.browser_write()?;
+        let (kind, name) = target.parts();
+        let entry = log(&tx, kind, name, now_ms)?;
+        let mut cut = 0;
+        for grant in self.list_agent_grants(now_ms)? {
+            let hit = match target {
+                BrowserRevoke::Lease(id) => grant.id == id,
+                BrowserRevoke::Agent(agent) => grant.agent == agent,
+                BrowserRevoke::Identity(id) => grant.identities.iter().any(|i| i == id),
+                BrowserRevoke::Device(_) => false,
+            };
+            if !hit {
+                continue;
+            }
+            cut += 1;
+            let mut left = grant.identities;
+            left.retain(|i| i != name);
+            if matches!(target, BrowserRevoke::Identity(_)) && !left.is_empty() {
+                tx.execute(q::NARROW_AGENT_GRANT, params![grant.id, text(&left)])?;
+            } else {
+                tx.execute(q::REVOKE_AGENT_GRANT, params![grant.id, now_ms])?;
+            }
+        }
+        for lease in self.live_browser_leases(now_ms)? {
+            let hit = match target {
+                BrowserRevoke::Lease(id) => lease.id == id || lease.grant_id == id,
+                BrowserRevoke::Agent(agent) => lease.agent == agent,
+                BrowserRevoke::Identity(id) => lease.identities.iter().any(|i| i == id),
+                BrowserRevoke::Device(_) => false,
+            };
+            if hit {
+                cut += 1;
+                self.cut_lease(&tx, &lease.id, now_ms)?;
+            }
+        }
+        tx.commit()?;
+        Ok((entry, cut))
+    }
+
+    /// Cuts every lease issued to one agent session, logging each, since the log cannot name a
+    /// session. The agent's grant stays.
+    pub fn revoke_browser_session(
+        &self,
+        session: &str,
+        now_ms: i64,
+    ) -> Result<Vec<Revocation>, StoreError> {
+        let tx = self.browser_write()?;
+        let mut entries = Vec::new();
+        for lease in self.live_browser_leases(now_ms)? {
+            if lease.session.as_deref() == Some(session) {
+                entries.push(log(&tx, "lease", &lease.id, now_ms)?);
+                self.cut_lease(&tx, &lease.id, now_ms)?;
+            }
+        }
+        tx.commit()?;
+        Ok(entries)
+    }
+
+    fn live_browser_leases(&self, now_ms: i64) -> Result<Vec<BrowserLease>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(q::LIST_BROWSER_LEASES)?;
+        let rows = stmt.query_map(params![now_ms], lease_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    fn cut_lease(&self, tx: &Transaction<'_>, id: &str, now_ms: i64) -> Result<(), StoreError> {
+        tx.execute(q::REVOKE_BROWSER_LEASE, params![id, now_ms])?;
+        tx.execute(BROWSER_CLOSE_LEASE_GATES, params![id, now_ms])?;
+        Ok(())
+    }
+
+    /// Log entries after `seq`, oldest first, at most [`REVOCATION_PAGE`].
+    pub fn browser_revocations_after(&self, seq: i64) -> Result<Vec<Revocation>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(q::LIST_BROWSER_REVOCATIONS)?;
+        let page = i64::try_from(REVOCATION_PAGE).unwrap_or(i64::MAX);
+        let rows = stmt.query_map(params![seq, page], |r| {
+            Ok(Revocation {
+                seq: r.get(0)?,
+                kind: r.get(1)?,
+                target: r.get(2)?,
+                at_ms: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The newest log entry's number, or 0 for an empty log.
+    pub fn latest_browser_revocation(&self) -> Result<i64, StoreError> {
+        Ok(self
+            .conn
+            .query_row(q::LATEST_BROWSER_REVOCATION, [], |r| r.get(0))
+            .optional()?
+            .unwrap_or(0))
+    }
+}
+
+fn log(
+    tx: &Transaction<'_>,
+    kind: &str,
+    target: &str,
+    at_ms: i64,
+) -> Result<Revocation, StoreError> {
+    tx.execute(q::INSERT_BROWSER_REVOCATION, params![kind, target, at_ms])?;
+    Ok(Revocation {
+        seq: tx.last_insert_rowid(),
+        kind: kind.to_owned(),
+        target: target.to_owned(),
+        at_ms,
+    })
+}
+
+#[cfg(test)]
+#[path = "browser_leases_tests.rs"]
+mod tests;

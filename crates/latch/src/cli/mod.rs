@@ -1,5 +1,6 @@
 //! Quiet, literal CLI command dispatch for `latch`.
 
+mod browser;
 mod doctor;
 mod hub;
 mod hub_ops;
@@ -55,6 +56,7 @@ pub async fn dispatch(args: Vec<String>) -> ExitCode {
         "login" => cmd_login(&args[1..]).await,
         "doctor" => doctor::cmd_doctor(&args[1..]).await,
         "logs" | "log" => cmd_logs(&args[1..]).await,
+        "browser" => browser::command(&args[1..], false),
         "spend" => spend::command(&args[1..], false).await,
         "top" => cmd_top(&args[1..]).await,
         "revoke" => cmd_revoke(&args[1..]).await,
@@ -779,7 +781,7 @@ fn print_usage() {
            {app} login <server> [--hub <alias>] [--url <url>]\n  \
            {app} gate --enroll | --unenroll\n  \
            {app} gate [gate-id] [--deny] [--yes] [-v] [--json]\n  \
-           {app} revoke <route|lease-id>\n  \
+           {app} revoke <route|lease-id>\n  {app} browser [grant <agent> --identity <a,b> [--observe] [--direct] [--days <n>] | revoke <lease|agent|identity> <name>]\n  \
            {app} trust [--revoke] [path]\n\n\
          Clone & Inspect:\n  \
            {app} backup <file> [--move-oauth] | restore <file> [--replace]\n  \
@@ -789,7 +791,7 @@ fn print_usage() {
            {app} up <code>@<host> | --oidc --hub <url> | --grant-stdin | --grant-file <path>\n  \
            {app} pull <alias> | push <alias> [routes...] [--dry-run] [--keep-oauth]\n  \
            {app} grant --hub <alias> [--route <r>] [--budget <amount>] [--read-only] [--holder-pk <pk> | --save-as <alias>]\n  \
-           {app} hub <init|serve|pair|pull|push|spend|gate|status|reload|revoke|sync-vault|backup|restore|install-service|stop>\n  \
+           {app} hub <init|serve|pair|pull|push|spend|browser|gate|status|reload|revoke|sync-vault|backup|restore|install-service|stop>\n  \
            {app} oidc <init|publish|rotate|status> [--hub]",
         env!("CARGO_PKG_VERSION")
     );

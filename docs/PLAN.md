@@ -234,9 +234,9 @@ Prerequisite for putting latch in front of Relay or any stateful MCP server.
   the adapter a provider channel on an inherited file descriptor, never
   argv or env.
   The setting SEAM C1 leaves to this lane, which makes a grant eligible for
-  the direct path, is the grant's `direct_agent`: the one agent name
-  `lease.sock` may issue it to. A grant without it is fronted only. Lane D1
-  builds it with the grants.
+  the direct path, is the grant's `direct` flag (`latch browser grant
+  --direct`): `lease.sock` may then issue it to that grant's agent. A grant
+  without it is fronted only.
 - The other paths that can lose or repeat a call: `mcp_serve.rs:88-99,
   180-194` serializes input and drops notifications without IDs;
   `daemon/ipc.rs` opens a connection per request with a fixed deadline;

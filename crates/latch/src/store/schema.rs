@@ -246,6 +246,7 @@ pub(super) fn initialize_file(
         conn.execute_batch(TASKS_DDL)?;
         add_task_selection(conn)?;
         conn.execute_batch(super::browser::BROWSER_DDL)?;
+        conn.execute_batch(super::queries_browser::BROWSER_LEASE_DDL)?;
     }
     Ok(())
 }
