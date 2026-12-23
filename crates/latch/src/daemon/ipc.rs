@@ -9,6 +9,8 @@ use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
+use super::session::Working;
+use super::session_client::SILENCE;
 use crate::custody::CustodyError;
 use crate::pipe::mcp::events::Refused;
 use crate::pipe::mcp::protocol::McpCallResult;
@@ -533,6 +535,51 @@ pub async fn is_daemon_alive(data_sock: &Path) -> bool {
     ping_daemon(data_sock).await.is_some()
 }
 
+/// A request on a connection of its own, asking to hear that the daemon is still working on it.
+/// A daemon that predates this ignores the field.
+#[derive(Serialize)]
+struct Asked<'a, Req> {
+    beats: bool,
+    #[serde(flatten)]
+    req: &'a Req,
+}
+
+/// Whether the request on `line` asked to hear that the daemon is still working on it.
+pub(super) fn asked_for_beats(line: &str) -> bool {
+    #[derive(Deserialize)]
+    struct Asks {
+        #[serde(default)]
+        beats: bool,
+    }
+    serde_json::from_str::<Asks>(line).is_ok_and(|asks| asks.beats)
+}
+
+/// The reply on `reader`. A daemon that says it is working is waited for until it is quiet for
+/// `silence`; one that never does, as an older one, only for `limit`.
+async fn reply_line(
+    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    limit: Duration,
+    silence: Duration,
+) -> Result<String, IpcError> {
+    let mut patience = limit;
+    loop {
+        let mut line = String::new();
+        let n = tokio::time::timeout(patience, reader.read_line(&mut line))
+            .await
+            .map_err(|_| IpcError::Timeout)?
+            .map_err(|e| IpcError::ReplyLost(e.to_string()))?;
+        if n == 0 {
+            return Err(IpcError::ReplyLost(
+                "daemon closed the connection".to_owned(),
+            ));
+        }
+        if serde_json::from_str::<Working>(&line).is_err() {
+            return Ok(line);
+        }
+        patience = silence;
+    }
+}
+
 async fn send_json_line<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
     sock_path: &Path,
     req: &Req,
@@ -540,22 +587,13 @@ async fn send_json_line<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
     let mut stream = UnixStream::connect(sock_path)
         .await
         .map_err(|_| IpcError::DaemonUnavailable)?;
-    let mut line = serde_json::to_string(req)?;
+    let mut line = serde_json::to_string(&Asked { beats: true, req })?;
     line.push('\n');
     stream.write_all(line.as_bytes()).await?;
     stream.flush().await?;
 
     let mut reader = BufReader::new(stream);
-    let mut resp_line = String::new();
-    let n = tokio::time::timeout(IPC_TIMEOUT, reader.read_line(&mut resp_line))
-        .await
-        .map_err(|_| IpcError::Timeout)?
-        .map_err(|e| IpcError::ReplyLost(e.to_string()))?;
-    if n == 0 {
-        return Err(IpcError::ReplyLost(
-            "daemon closed the connection".to_owned(),
-        ));
-    }
+    let resp_line = reply_line(&mut reader, IPC_TIMEOUT, SILENCE).await?;
     // A cut-short or unreadable reply came after the request was sent.
     serde_json::from_str(resp_line.trim())
         .map_err(|e| IpcError::ReplyLost(format!("unreadable daemon reply: {e}")))
@@ -589,6 +627,49 @@ mod tests {
         assert!(err.after_send());
         assert!(daemon.await.unwrap().contains("\"ping\""));
         assert!(!IpcError::DaemonUnavailable.after_send());
+    }
+
+    /// A daemon that keeps saying it is working is waited for past the fixed limit, until it is
+    /// quiet; one that never says so gets only the limit.
+    #[tokio::test]
+    async fn a_working_daemon_is_waited_for_past_the_fixed_limit() {
+        let ms = Duration::from_millis;
+        for (beats, replies) in [(true, true), (true, false), (false, true)] {
+            let (near, mut far) = tokio::io::duplex(1024);
+            let daemon = tokio::spawn(async move {
+                for _ in 0..12 {
+                    tokio::time::sleep(ms(50)).await;
+                    if beats {
+                        far.write_all(b"{\"working\":1}\n").await.unwrap();
+                    }
+                }
+                if replies {
+                    let _ = far.write_all(b"{\"status\":\"pong\"}\n").await;
+                }
+                std::future::pending::<()>().await;
+            });
+            let got = reply_line(&mut BufReader::new(near), ms(300), ms(400)).await;
+            if beats && replies {
+                assert_eq!(got.unwrap(), "{\"status\":\"pong\"}\n");
+            } else {
+                assert!(matches!(got, Err(IpcError::Timeout)), "{got:?}");
+            }
+            daemon.abort();
+        }
+    }
+
+    /// Requests ask for beats in a field an older daemon ignores.
+    #[test]
+    fn an_older_daemon_reads_a_request_that_asks_for_beats() {
+        let req = DataRequest::ListRoutes;
+        let line = serde_json::to_string(&Asked {
+            beats: true,
+            req: &req,
+        })
+        .unwrap();
+        assert!(asked_for_beats(&line), "{line}");
+        assert!(serde_json::from_str::<DataRequest>(&line).is_ok(), "{line}");
+        assert!(!asked_for_beats(&serde_json::to_string(&req).unwrap()));
     }
 
     /// A reply cut off mid-line is lost too, not a plain decode error.

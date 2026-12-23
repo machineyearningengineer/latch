@@ -73,7 +73,8 @@ browser, which reaches the many sites that have no API.
   `events/stream`, beside running calls. latch keeps no cursor: a stream that
   ends is opened again from the agent's last one. To policy an event is a
   read-only tool, so `blocked_tools = ["browser_control"]` hides
-  `browser.control`. Events of HTTP servers are not forwarded yet.
+  `browser.control`. Events of HTTP servers are not forwarded:
+  no route needs them (#128).
 - A route with `lease_channel = true` starts its command, Browser Relay's
   adapter, with the lease channel on fd 3 and `--lease-fd 3` (SEAM C1). Each
   agent session's adapter has a channel of its own, and no other child gets
