@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 use latch_kernel::brand;
 use serde_json::{Value, json};
 
+#[path = "support/copy.rs"]
+mod copy;
 #[path = "support/serve_env.rs"]
 mod serve_env;
 use serve_env::{Env, Serve};
@@ -269,13 +271,13 @@ fn streams_have_a_limit_of_their_own() {
 fn on_its_own_binary() -> Env {
     let mut env = Env::new();
     let bin = env.tmp.join("latch");
-    std::fs::copy(env.bin, &bin).unwrap();
+    copy::binary(env.bin, &bin);
     env.bin = Box::leak(bin.display().to_string().into_boxed_str());
     env
 }
 
 fn install(env: &Env) {
-    std::fs::copy(env.bin, env.tmp.join("new")).unwrap();
+    copy::binary(env.bin, env.tmp.join("new"));
     std::fs::rename(env.tmp.join("new"), env.bin).unwrap();
 }
 
