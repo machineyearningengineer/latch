@@ -40,6 +40,15 @@ fn at(origin: &str) -> serde_json::Value {
     action
 }
 
+/// An action with no target, fields or money.
+fn input_op(op: &str, class: &str) -> serde_json::Value {
+    json!({
+        "type": "action", "operation_id": "op-9", "identity": "work", "lease_id": "lease-1",
+        "op": op, "class": class, "origin": build::ORIGIN, "url": "https://shop.example/",
+        "epoch": build::EPOCH, "ticket": build::TICKET, "at_ms": NOW_MS,
+    })
+}
+
 pub fn cases() -> Vec<Case> {
     let unix = Auth::new("unix");
     let mut tls = Auth::new("tls-exporter");
@@ -291,9 +300,27 @@ pub fn cases() -> Vec<Case> {
             snapshot,
         ),
         ok(
+            "descriptor-action-scroll",
+            Target::Descriptor,
+            "Scrolling: input of class read, not a read.",
+            input_op("scroll", "read"),
+        ),
+        ok(
+            "descriptor-action-tab",
+            Target::Descriptor,
+            "Switching to a tab.",
+            input_op("tab", "read"),
+        ),
+        ok(
+            "descriptor-action-close",
+            Target::Descriptor,
+            "Closing a tab.",
+            input_op("close", "input"),
+        ),
+        ok(
             "descriptor-page",
             Target::Descriptor,
-            "A page-initiated request, carrying the ticket of the epoch's current driver.",
+            "A page-initiated request, carrying the ticket the relay host last issued or is now running.",
             build::page(),
         ),
         ok(

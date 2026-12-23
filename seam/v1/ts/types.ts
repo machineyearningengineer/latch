@@ -8,12 +8,24 @@
  */
 export type AccessibleName = string;
 /**
- * What the agent asks the driver to do: input it dispatches, or a read that returns page content (read, snapshot, screenshot; class read).
+ * What the agent asks the driver to do: input it dispatches, or a read that returns page content (read, snapshot, screenshot). tab switches to a tab and close closes one.
  *
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "ActionOp".
  */
-export type ActionOp = "click" | "key" | "type" | "fill" | "upload" | "navigate" | "read" | "snapshot" | "screenshot";
+export type ActionOp =
+  | "click"
+  | "key"
+  | "type"
+  | "fill"
+  | "upload"
+  | "navigate"
+  | "scroll"
+  | "tab"
+  | "close"
+  | "read"
+  | "snapshot"
+  | "screenshot";
 /**
  * The site adapter that read the evidence.
  *
@@ -71,7 +83,7 @@ export type Origin = string;
  */
 export type Uint53 = number;
 /**
- * The driver ticket the relay host issued for the current epoch.
+ * A driver ticket the relay host issued. On a read or a page descriptor it authorizes nothing: it only ties the answer to the question.
  *
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "Ticket".

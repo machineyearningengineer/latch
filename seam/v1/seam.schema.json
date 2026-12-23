@@ -10,7 +10,7 @@
       "description": "The target element's accessible name, truncated by the relay host after it redacts any URL in it as it redacts a descriptor's url. Never a field value."
     },
     "ActionOp": {
-      "description": "What the agent asks the driver to do: input it dispatches, or a read that returns page content (read, snapshot, screenshot; class read).",
+      "description": "What the agent asks the driver to do: input it dispatches, or a read that returns page content (read, snapshot, screenshot). tab switches to a tab and close closes one.",
       "enum": [
         "click",
         "key",
@@ -18,6 +18,9 @@
         "fill",
         "upload",
         "navigate",
+        "scroll",
+        "tab",
+        "close",
         "read",
         "snapshot",
         "screenshot"
@@ -2979,7 +2982,7 @@
       "type": "string",
       "maxLength": 128,
       "pattern": "^[A-Za-z0-9_-]{1,128}$",
-      "description": "The driver ticket the relay host issued for the current epoch."
+      "description": "A driver ticket the relay host issued. On a read or a page descriptor it authorizes nothing: it only ties the answer to the question."
     },
     "Tool": {
       "description": "Which program speaks for this side.",

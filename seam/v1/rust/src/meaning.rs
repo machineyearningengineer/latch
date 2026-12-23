@@ -77,7 +77,7 @@ pub struct Held<'a> {
     /// disconnects. `None` for an action, which is void in any other epoch.
     pub driver_since: Option<u64>,
     /// The driver's current ticket, for operations that carry one. For a page
-    /// request, the ticket its descriptor carried.
+    /// request or a read, the ticket its descriptor carried.
     pub ticket: Option<&'a str>,
     /// The gate request the operation waits on, if any.
     pub request_id: Option<&'a str>,

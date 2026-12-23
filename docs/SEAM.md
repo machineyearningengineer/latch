@@ -397,11 +397,12 @@ what they mean (Formal models).
 - Relay sends a **descriptor** for everything that happens, in four
   variants, each attributed differently:
   - `action`: input the driver dispatches (click, key, type, fill, upload,
-    navigate), or a read that returns page content (read, snapshot,
+    navigate, scroll, and tab and close, which switch to a tab and close
+    one), or a **read**, which returns page content (read, snapshot,
     screenshot). A read has class `read` and needs its verdict before any
     content is returned ([Reads](#reads)), so the matrix can ask about one
-    on a site without a grant. It names the ticket the relay host issued
-    last and does not use it up. Carries op, Identity, the `lease_id` the
+    on a site without a grant. Scroll and tab have class `read` too and
+    close has `input`, but they are input, not reads. Carries op, Identity, the `lease_id` the
     connection was bound to at the handshake, origin, URL (see below), target role and
     accessible name, field names (never values), consequence class, epoch,
     ticket and `operation_id`. An input to a password field carries
@@ -493,12 +494,13 @@ what they mean (Formal models).
 
 - **One verdict per origin.** A read can return several sites at once: a
   snapshot includes cross-site frames, and a screenshot shows them. The
-  relay host sends one `action` of class `read`, with its own
-  `operation_id`, for each origin it captured.
+  relay host sends one descriptor, with its own `operation_id`, for each
+  origin it captured.
 - **Capture, ask, then return.** A page can navigate between a question and
   a read. So the host captures first, asks about the origins it captured,
   and returns or discards that capture. It never captures again on the same
-  verdict.
+  `allow`. A gate discards the capture and the read fails: no page content
+  is kept while a person decides.
 - **What must be allowed.** The tab's top-level origin always. A snapshot
   may leave out a cross-site frame that is not allowed, and must say that it
   did. A screenshot needs every origin visible in it.
@@ -514,6 +516,11 @@ what they mean (Formal models).
   [Action lifecycle](#action-lifecycle): no operation log entry, no dispatch
   intent, no ticket used and no receipt. Its `operation_id` only matches the
   answer to the question. The provider's decision log records it.
+- **Tickets.** The ticket on a read or a `page` descriptor authorizes
+  nothing. It is the one the relay host last issued or is now running, or a
+  fresh one if there is none, as before an agent's first `inspect` or after
+  an uncertain action. The answer is checked against the descriptor's
+  ticket, not against one issued since.
 
 #### Requests a page makes by itself
 
@@ -525,9 +532,10 @@ approval client.
 
 | Who drove last | What the relay host does with a request from a touched tab |
 |---|---|
-| An agent, still connected or not | Asks the provider with that agent's lease and the current epoch and ticket. Once the lease has expired or been revoked, or cannot be checked, it refuses the request and asks no one |
+| An agent, still connected or not | Asks the provider with that agent's lease and the current epoch. Once the lease has expired or been revoked, or cannot be checked, it refuses the request and asks no one |
 | An agent with an unresolved `handoff` | The same, but until the lease's `parent_expires_at_ms`: a sign-in page polls while the person approves on a phone, and that can outlast a lease. A `handoff` is unresolved, with or without `wait: true`, until it is answered, is cancelled or times out. If a disconnect cancels it, the row above applies |
 | A person, their viewer still connected or not | Lets it through and asks no one, until an agent drives again. A handback alone does not change that |
+| Nobody: by the host's saved record no agent or person has driven this profile | Lets it through and asks no one |
 
 - **Only where the host can tell who drives.** Enforcing page requests needs
   a host that can tell. One that cannot must not switch it on for that
@@ -535,15 +543,18 @@ approval client.
   does not see it, and their requests would be judged as the agent's.
   Agents' own actions are authorized either way.
 - **Touched tabs.** A tab is touched once it is the active tab while an
-  agent holds control, or once a touched tab opens it. It stays touched
-  until it closes. The host records a tab's opener when the tab is created,
+  agent holds control, once an agent acts on it or reads it, or once a
+  touched tab opens it. It stays touched until it closes. A tab with no
+  opener starts untouched. The host records a tab's opener when the tab is created,
   because the browser forgets it. Requests from an untouched tab are never
   asked about or refused. A tab the host did not see open, a shared worker,
   a service worker it cannot attribute, and any other target it cannot
   trace to an untouched tab count as touched.
 - **After a restart** the host uses its saved record of who drove last: the
-  agent and its lease, or a person. If it cannot tell, it refuses requests
-  from touched tabs and unknown workers.
+  agent and its lease, a person, or nobody. The record belongs to the
+  profile, because a service worker an agent planted survives in it. If the
+  record is missing for a profile that has been used, or cannot be read, the
+  host refuses requests from touched tabs and unknown workers.
 - **A disconnect voids nothing.** It starts a new epoch, but an answer about
   a page request still counts under the epoch and ticket its descriptor
   carried. It is void once another agent or a person takes control, or the
