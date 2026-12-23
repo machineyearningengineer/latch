@@ -324,3 +324,36 @@ fn http_calls_time_out_on_silence_not_length() {
     }
     stop(one);
 }
+
+/// `latch mcp call` waits past the daemon's silence limit for a call that keeps working, and
+/// hears that it does; a client that does not ask, as an older one, gets the reply alone.
+#[test]
+fn a_one_off_call_hears_that_the_daemon_is_working() {
+    let env = Env::new();
+    env.write_gated_tool(QUIET_ROUTE);
+    let send = |beats: &str| {
+        let sock = env.state.join("data.sock");
+        let mut stream = std::os::unix::net::UnixStream::connect(sock).unwrap();
+        let call = format!(
+            r#"{{"op":"call_tool","route":"mock","tool":"write_thing",{beats}"arguments":{{"operation":"list","input":{{"progress":5}}}}}}"#
+        );
+        writeln!(stream, "{call}").unwrap();
+        let lines = BufReader::new(stream).lines().map(Result::unwrap);
+        lines.collect::<Vec<_>>()
+    };
+    let older = send("");
+    assert_eq!(older.len(), 1, "{older:?}");
+    assert!(older[0].contains("call_result"), "{older:?}");
+    let heard = send(r#""beats":true,"#);
+    // One each two seconds of a call that takes five, or more on a busy machine.
+    let (reply, beats) = heard.split_last().unwrap();
+    assert!(reply.contains("call_result"), "{heard:?}");
+    assert!(beats.len() >= 2, "{heard:?}");
+    assert!(beats.iter().all(|l| l == r#"{"working":1}"#), "{heard:?}");
+
+    let args = r#"{"operation":"list","input":{"progress":14}}"#;
+    let out = env.run(&["mcp", "call", "mock.write_thing", "--args", args, "--json"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    assert!(!text.contains("unknown"), "{text}");
+}
