@@ -417,7 +417,8 @@ what they mean (Formal models).
     lease expires these are all that is left, on the connections C1 keeps
     open.
   - `page`: requests and navigations the page makes by itself, and its
-    WebSockets, which are reported when seen and may already be connected.
+    WebSockets, which may already be connected if the browser cannot block
+    them first.
     Its origin is the destination's; `initiator` is the origin that made it.
     A WebSocket is reported by its handshake URL, `wss` as `https` and `ws`
     as `http`, so standing grants by origin apply unchanged. It carries the
@@ -607,10 +608,11 @@ approval client.
 - **An `allow` can be reused.** A page can make hundreds of requests a
   second. Until a decision that allowed one expires, the host may let later
   ones through on it if they match its lease, Identity, `op`, class, origin
-  and initiator. A revoke, or anyone else taking control, ends that at once. A person's
-  change that sends no revoke, such as removing a standing grant, reaches
-  these requests only when the decision expires, so the provider keeps that
-  time short. Its decision log shows the first request, not the reuses.
+  and initiator. A revoke, or anyone else taking control, ends that at once.
+  A person's change that sends no revoke, such as removing a standing grant,
+  reaches these requests only when the decision expires, so the provider
+  keeps that time short. Its decision log shows the first request, not the
+  reuses.
 - **One question at a time.** While a gate is open for an agent, Identity,
   origin and class, the host refuses that agent's further page requests that
   match all four and asks nothing, so a page that polls cannot flood the
