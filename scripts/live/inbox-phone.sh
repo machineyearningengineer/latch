@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Live check for the approval inbox (lane N) with a real phone. Run by hand;
-# CI never runs this. It runs its own Hub in $INBOX_LIVE_HOME (default
-# ~/.latch-inbox-live), apart from your everyday latch home.
+# Live check for the approval inbox (lane N) on an iPhone. Run by hand; CI
+# never runs this. An iPhone simulator covers everything below except push
+# delivery (c and d), which still needs a real phone. The script runs its own
+# Hub in $INBOX_LIVE_HOME (default ~/.latch-inbox-live), apart from your
+# everyday latch home.
 #
 # The phone must reach the Hub over HTTPS with a certificate it trusts. On a
 # tailnet, for example:
@@ -14,8 +16,8 @@
 #   5. cleanup              delete the live home (stop serve first)
 #
 # `serve` listens on every interface at that port (INBOX_LIVE_BIND, default
-# 0.0.0.0), so run it on a network you trust. Run `serve` in one terminal and the rest in another. What to check on an
-# iPhone:
+# 0.0.0.0), so run it on a network you trust. Run `serve` in one terminal and
+# the rest in another. What to check on an iPhone:
 #   a. After `pair`, open the address in Safari, tap Share, then Add to Home
 #      Screen, and open the new icon. Enter the code; the page says Paired.
 #   b. Tap Create passkey (first time only) and save it to iCloud Keychain.
