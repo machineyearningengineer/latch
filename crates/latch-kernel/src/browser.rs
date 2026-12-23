@@ -394,6 +394,24 @@ mod tests {
     }
 
     #[test]
+    fn a_cap_changes_only_pay_send_and_delete() {
+        for (level, class, facts) in
+            every_case().filter(|(_, c, _)| !matches!(c, Class::Pay | Class::Send | Class::Delete))
+        {
+            let under_cap = Facts {
+                over_cap: false,
+                cap_currency_differs: false,
+                ..facts
+            };
+            assert_eq!(
+                decide(level, class, &facts),
+                decide(level, class, &under_cap),
+                "{level:?} {class:?} {facts:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_class_grant_never_changes_a_strict_answer() {
         for (_, class, facts) in every_case().filter(|(l, _, _)| *l == Level::Strict) {
             assert_eq!(

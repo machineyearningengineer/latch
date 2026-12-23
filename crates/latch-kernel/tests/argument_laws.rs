@@ -164,6 +164,12 @@ fn a_refused_argument_names_its_rule_and_no_approval_carries_it() {
         authorize_hop(lease, &hidden, None, &bad, &ctx, None).unwrap_err(),
         AuthorizeError::Hidden
     );
+    // Nor does a call denied anyway learn which rule its arguments break.
+    let denied = policy(Verdict::Deny, [env(&["test"], false)]);
+    assert!(matches!(
+        authorize_hop(lease, &denied, None, &bad, &ctx, None),
+        Err(AuthorizeError::Denied(_))
+    ));
 }
 
 #[test]
