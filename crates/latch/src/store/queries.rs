@@ -108,6 +108,9 @@ pub const SELECT_LEASE_BY_ID: &str = "SELECT id, root_lease_id, parent_id, princ
 pub const LIST_ACTIVE_LEASES_BY_PRINCIPAL: &str = "SELECT id, root_lease_id, parent_id, principal_id, on_behalf_of_id, dpop_jkt, policy_hash, budget_micros, expires_at_ms, revoked_at_ms \
      FROM leases WHERE principal_id = ?1 AND expires_at_ms > ?2 AND revoked_at_ms IS NULL";
 
+/// Extends an agent session's two links, and never one that is revoked.
+pub const RENEW_SESSION_LEASE: &str = "UPDATE leases SET expires_at_ms = MAX(expires_at_ms, ?1) WHERE id IN (?2, ?3) AND revoked_at_ms IS NULL";
+
 pub const REVOKE_LEASE_BY_ROOT: &str =
     "UPDATE leases SET revoked_at_ms = ?1 WHERE root_lease_id = ?2 AND revoked_at_ms IS NULL";
 

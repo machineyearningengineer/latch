@@ -301,7 +301,11 @@ pub(crate) async fn serve(
         if !close_refreshes(REFRESH_DRAIN).await {
             eprintln!("warning: a token refresh was still running when latch stopped");
         }
-        let _ = tokio::time::timeout(Duration::from_secs(5), router.shutdown()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            serve.link.end(router).await;
+            router.shutdown().await;
+        })
+        .await;
     }
     Ok(())
 }
