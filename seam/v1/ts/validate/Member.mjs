@@ -1,7 +1,7 @@
 // Generated from seam/v1/seam.schema.json by scripts/seam/gen-ts.mjs. Do not edit.
 "use strict";
-export const validate = validate447;
-export default validate447;
+export const validate = validate448;
+export default validate448;
 const schema117 = {"type":"object","additionalProperties":false,"required":["type","key_id","granted_at_ms"],"properties":{"type":{"const":"member"},"key_id":{"$ref":"#/$defs/KeyId"},"granted_at_ms":{"$ref":"#/$defs/Uint53"}}};
 const schema32 = {"type":"string","maxLength":43,"minLength":43,"pattern":"^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$"};
 const func1 = (s) => { let n = 0; for (const _c of s) n++; return n; };
@@ -82,10 +82,10 @@ return errors === 0;
 validate93.evaluated = {"dynamicProps":false,"dynamicItems":false};
 
 
-function validate447(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
+function validate448(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
 let errors = 0;
-const evaluated0 = validate447.evaluated;
+const evaluated0 = validate448.evaluated;
 if(evaluated0.dynamicProps){
 evaluated0.props = undefined;
 }
@@ -96,14 +96,14 @@ if(errors === 0){
 if(data && typeof data == "object" && !Array.isArray(data)){
 let missing0;
 if((((data.type === undefined) && (missing0 = "type")) || ((data.key_id === undefined) && (missing0 = "key_id"))) || ((data.granted_at_ms === undefined) && (missing0 = "granted_at_ms"))){
-validate447.errors = [{}];
+validate448.errors = [{}];
 return false;
 }
 else {
 const _errs1 = errors;
 for(const key0 in data){
 if(!(((key0 === "type") || (key0 === "key_id")) || (key0 === "granted_at_ms"))){
-validate447.errors = [{}];
+validate448.errors = [{}];
 return false;
 break;
 }
@@ -112,7 +112,7 @@ if(_errs1 === errors){
 if(data.type !== undefined){
 const _errs2 = errors;
 if("member" !== data.type){
-validate447.errors = [{}];
+validate448.errors = [{}];
 return false;
 }
 var valid0 = _errs2 === errors;
@@ -150,12 +150,12 @@ var valid0 = true;
 }
 }
 else {
-validate447.errors = [{}];
+validate448.errors = [{}];
 return false;
 }
 }
-validate447.errors = vErrors;
+validate448.errors = vErrors;
 return errors === 0;
 }
-validate447.evaluated = {"props":true,"dynamicProps":false,"dynamicItems":false};
+validate448.evaluated = {"props":true,"dynamicProps":false,"dynamicItems":false};
 

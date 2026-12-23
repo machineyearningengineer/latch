@@ -203,7 +203,7 @@ export function decodeBytes(message, bytes) {
   if (!check(value)) fail('schema.invalid')
   // A describe message carries a descriptor, checked as one.
   const checked = ORIGIN_MESSAGES.has(message) ? value : message === 'HostToProvider' && value.type === 'describe' ? value.descriptor : null
-  if (checked && !([checked.origin, checked.initiator].every((o) => typeof o !== 'string' || canonicalOrigin(o)) && urlAtOrigin(checked))) {
+  if (checked && !([checked.origin, checked.initiator].every((o) => typeof o !== 'string' || canonicalOrigin(o)) && urlAtOrigin(checked) && reportedWell(checked))) {
     fail('schema.invalid')
   }
   const ceremony = message === 'PasskeyApproval' || (message === 'HostToProvider' && value.type === 'passkey_request') ? value.ceremony : null
@@ -238,6 +238,9 @@ function syncStateConsistent(state) {
   const sites = state.sites.map((s) => s.site)
   return new Set(sites).size === sites.length
 }
+
+/** Only a WebSocket is reported_only, and the field is absent or true. */
+const reportedWell = (d) => d.reported_only === undefined || (d.reported_only === true && d.op === 'websocket')
 
 const ORIGIN_MESSAGES = new Set(['Decision', 'Approval', 'Descriptor'])
 
@@ -733,6 +736,7 @@ export function pageOutcome(descriptor, source, host, nowMs) {
   if (!source.touched) return 'let_through'
   const { driver } = host
   if (driver.type === 'person' || driver.type === 'nobody') return 'let_through'
+  if (descriptor.reported_only) return 'report'
   if (driver.type !== 'agent' || driver.revoked) return 'refuse'
   const ends = (driver.handoff_unresolved ? driver.parent_expires_at_ms : undefined) ?? driver.expires_at_ms
   if (nowMs >= ends || !host.provider_current) return 'refuse'

@@ -417,8 +417,7 @@ what they mean (Formal models).
     lease expires these are all that is left, on the connections C1 keeps
     open.
   - `page`: requests and navigations the page makes by itself, and its
-    WebSockets, which may already be connected if the browser cannot block
-    them first.
+    WebSockets, with `reported_only` on one the host could not stop first.
     Its origin is the destination's; `initiator` is the origin that made it.
     A WebSocket is reported by its handshake URL, `wss` as `https` and `ws`
     as `http`, so standing grants by origin apply unchanged. It carries the
@@ -504,7 +503,8 @@ what they mean (Formal models).
   and returns or discards that capture. It never captures again on the same
   `allow`. A gate discards the capture and the read fails: no page content
   is kept while a person decides. A capture whose frames changed while it
-  was taken, or with a frame that does not answer, is refused too.
+  was taken is refused too, and so is one whose top-level page does not
+  answer.
 - **What approving a read covers.** One later read with the same `op` by the
   same lease at the same Identity and origin, before the approval expires;
   otherwise an agent at `strict` would be asked about for ever. The host
@@ -514,8 +514,11 @@ what they mean (Formal models).
   read without another question.
 - **What must be allowed.** The tab's top-level origin always. A snapshot
   may leave out a cross-site frame that is not allowed, and must say that it
-  did. A screenshot needs every origin in it; a host that cannot tell which
-  frames are visible counts every frame in the page.
+  did. It leaves out any frame that does not answer in the same way, since
+  none of that frame's content is returned. A screenshot shows such a frame's
+  pixels, so it needs every visible origin decided, whether the frame answers
+  or not; a host that cannot tell which frames are visible counts every frame
+  in the page.
 - A frame with no web origin of its own (`about:blank`, `srcdoc`, `data:`)
   counts as the frame that holds it. A blank tab holds no site's content and
   needs no verdict. Any other page a descriptor cannot name, such as
@@ -620,19 +623,28 @@ approval client.
   origin and class, the host refuses that agent's further page requests that
   match all four and asks nothing, so a page that polls cannot flood the
   inbox.
+- **WebSockets.** A host that can stop a new WebSocket before it connects
+  judges it like any other page request: it refuses the socket until its
+  origin is allowed, so a page's first attempt can fail while the host asks,
+  and its retry connects on that `allow`. On Linux Chromium's per-URL offline
+  rule does this (`Network.emulateNetworkConditionsByRule`, an experimental
+  CDP call).
+  - The host asks for the capability `seam.websocket` only if it does this for
+    every browser it runs. Without it in common, any WebSocket may already be
+    connected, and latch says so where it shows this protection.
+  - A socket the host did not stop, or found already open, carries
+    `reported_only: true`, with the capability or without it. The provider
+    records it and sends no decision, since none could stop it. Nothing may
+    say it was blocked or refused.
 - `page_outcome` / `pageOutcome` is the host's whole decision as one
   function, and the `page-*` fixtures pin each rule.
 
 What this does not catch:
-- **WebSockets.** The host refuses a WebSocket until its origin is allowed,
-  so a page's first attempt can fail while the host asks, and its retry
-  connects on that `allow`. This needs a browser that can block them before
-  they connect (`Network.emulateNetworkConditionsByRule`, an experimental CDP
-  call). It is tested for `ws` in headless Chromium on Linux, from pages,
-  frames, dedicated and shared workers. `wss`, service workers and macOS are
-  not tested, nor is whether a later refusal cuts an open socket. Where the
-  host cannot block one, it reports the WebSocket when it sees it, perhaps
-  already connected, and nothing may claim it was refused.
+- **WebSockets** in a browser that cannot stop them, and any that was open
+  before the host attached: see above. Blocking is tested for `ws` in
+  headless Chromium on Linux, from pages, frames, dedicated and shared
+  workers. `wss`, service workers and macOS are not tested, nor is whether a
+  later refusal cuts an open socket.
 - Once a person takes over, a request an agent planted earlier (a timer, a
   service worker, a script it ran) cannot be told apart from the person's own
   browsing, and goes through. A person who does not trust what the agent left
@@ -937,7 +949,7 @@ previous release of each tool. A capability is retired only when no
 release in that window needs it. A capability's messages freeze when the
 first release offering it ships. Until then they may still change without
 a new capability, and Relay's pin bump carries the change. `seam.provider`,
-`seam.lease`, `seam.sync` and `seam.passkey` have not shipped (latch's latest release,
+`seam.lease`, `seam.sync`, `seam.passkey` and `seam.websocket` have not shipped (latch's latest release,
 v0.2.1, predates them), which is how `receipt_answer` gained `pending` and
 the provider channel gained `member_request` and `member`.
 

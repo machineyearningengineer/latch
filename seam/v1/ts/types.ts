@@ -111,7 +111,7 @@ export type AriaRole = string;
  */
 export type CallerTag = string;
 /**
- * A capability name. Unknown names are ignored; only the intersection of both lists is used. seam/v1 defines seam.core (agent connections, descriptors, decisions, approvals, receipts), seam.money (adapter evidence and spend), seam.provider (the provider channel), seam.pairing (SPAKE2+ pairing), seam.caller_meta (the caller field), seam.lease (the lease request), seam.passkey (agent-passkey approvals) and seam.sync (login sync: the extension's frames to the relay host and the provider's member grants).
+ * A capability name. Unknown names are ignored; only the intersection of both lists is used. seam/v1 defines seam.core (agent connections, descriptors, decisions, approvals, receipts), seam.money (adapter evidence and spend), seam.provider (the provider channel), seam.pairing (SPAKE2+ pairing), seam.caller_meta (the caller field), seam.lease (the lease request), seam.passkey (agent-passkey approvals), seam.websocket (the relay host stops each new WebSocket until its origin is allowed) and seam.sync (login sync: the extension's frames to the relay host and the provider's member grants).
  *
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "Capability".
@@ -246,6 +246,10 @@ export type Descriptor =
       initiator?: Origin;
       epoch: Uint53;
       ticket: Ticket;
+      /**
+       * Present and true only on a WebSocket the relay host did not stop before it could connect. It may be open; the provider records it and sends no decision.
+       */
+      reported_only?: boolean;
       at_ms: Uint53;
     }
   | {
@@ -295,7 +299,7 @@ export type FieldNames = FieldName[];
  */
 export type ObserveOp = "status" | "events";
 /**
- * Something the page does by itself. A WebSocket may already be connected if the browser cannot block it first.
+ * Something the page does by itself. A WebSocket the relay host could not stop first carries reported_only.
  *
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "PageOp".

@@ -164,7 +164,7 @@
       "type": "string",
       "maxLength": 64,
       "pattern": "^[a-z][a-z0-9_.-]{0,63}$",
-      "description": "A capability name. Unknown names are ignored; only the intersection of both lists is used. seam/v1 defines seam.core (agent connections, descriptors, decisions, approvals, receipts), seam.money (adapter evidence and spend), seam.provider (the provider channel), seam.pairing (SPAKE2+ pairing), seam.caller_meta (the caller field), seam.lease (the lease request), seam.passkey (agent-passkey approvals) and seam.sync (login sync: the extension's frames to the relay host and the provider's member grants)."
+      "description": "A capability name. Unknown names are ignored; only the intersection of both lists is used. seam/v1 defines seam.core (agent connections, descriptors, decisions, approvals, receipts), seam.money (adapter evidence and spend), seam.provider (the provider channel), seam.pairing (SPAKE2+ pairing), seam.caller_meta (the caller field), seam.lease (the lease request), seam.passkey (agent-passkey approvals), seam.websocket (the relay host stops each new WebSocket until its origin is allowed) and seam.sync (login sync: the extension's frames to the relay host and the provider's member grants)."
     },
     "ChannelBinding": {
       "description": "What the handshake proof binds besides the nonce: unix (a local or SSH-forwarded Unix socket; nothing else) or tls-exporter (the pinned TLS connection's exporter value).",
@@ -430,6 +430,10 @@
             },
             "ticket": {
               "$ref": "#/$defs/Ticket"
+            },
+            "reported_only": {
+              "$ref": "#/$defs/Flag",
+              "description": "Present and true only on a WebSocket the relay host did not stop before it could connect. It may be open; the provider records it and sends no decision."
             },
             "at_ms": {
               "$ref": "#/$defs/Uint53"
@@ -916,7 +920,7 @@
       "description": "A P-256 point, SEC1 uncompressed (65 bytes, first byte 0x04), canonical unpadded base64url."
     },
     "PageOp": {
-      "description": "Something the page does by itself. A WebSocket may already be connected if the browser cannot block it first.",
+      "description": "Something the page does by itself. A WebSocket the relay host could not stop first carries reported_only.",
       "enum": [
         "navigation",
         "request",

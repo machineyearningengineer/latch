@@ -56,7 +56,8 @@ names the stage that produced it.
    cannot state: every origin (`origin`, `initiator`) is in its WHATWG
    serialization, so one origin has one spelling; and a descriptor's `url`
    has exactly its `origin` as scheme and authority, or is `about:blank`
-   (never for a WebSocket). A session lease's `parent_expires_at_ms` is
+   (never for a WebSocket). Only a WebSocket has `reported_only`, and only
+   as `true`. A session lease's `parent_expires_at_ms` is
    never before its `expires_at_ms`, and never without `parent_lease_id`. A
    passkey ceremony's `origin` is its `rp_id` or below it, and `https`
    (`http` only on `localhost`).
@@ -127,8 +128,8 @@ approval covers a read; its fixtures have a `read_approval` and whether it is
 `approved`.
 
 `page_outcome` (`pageOutcome`) is what the relay host does with a request a
-page makes by itself: let it through, use up an approval, ask the provider or
-refuse. A `Descriptor` fixture for it has `page_host` (the host's state),
+page makes by itself: let it through, use up an approval, ask the provider,
+refuse, or report a WebSocket it could not stop. A `Descriptor` fixture for it has `page_host` (the host's state),
 `page_source` (the tab) and the `outcome` in its context.
 
 A `passkey_approval` (SEAM Passkeys and WebAuthn) is checked against the

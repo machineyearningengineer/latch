@@ -57,7 +57,8 @@ impl Stage {
 /// [`JAR_PLAINTEXT_LIMIT`](crate::recipe::JAR_PLAINTEXT_LIMIT) bytes), a
 /// descriptor's `url` is at its
 /// `origin`, including a descriptor a provider-channel `describe` carries,
-/// a session lease's parent outlives it, a passkey ceremony's origin is at
+/// only a WebSocket is `reported_only`, a session lease's parent outlives it,
+/// a passkey ceremony's origin is at
 /// or below its RP ID, and a sync reply's state is one a
 /// host can hold.
 pub fn decode_value(target: Target, bytes: &[u8]) -> Result<Value, ErrorTag> {
@@ -78,7 +79,10 @@ pub fn decode_value(target: Target, bytes: &[u8]) -> Result<Value, ErrorTag> {
             .iter()
             .filter_map(|field| object[field].as_str())
             .all(canonical_origin);
-        if !origins_canonical || !url_at_origin(object) {
+        let reported = &object["reported_only"];
+        let reported_well =
+            reported.is_null() || (*reported == true && object["op"] == "websocket");
+        if !origins_canonical || !url_at_origin(object) || !reported_well {
             return Err(ErrorTag::SchemaInvalid);
         }
     }

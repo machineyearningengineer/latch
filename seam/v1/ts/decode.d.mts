@@ -270,7 +270,7 @@ export interface PageSource {
   /** For a redirect of a request an action covered: that action's origin. */
   redirect_covered_by?: string
 }
-export type PageOutcome = 'let_through' | 'use_approval' | 'ask' | 'refuse'
+export type PageOutcome = 'let_through' | 'use_approval' | 'ask' | 'refuse' | 'report'
 /** What the host does with the request, or null if the descriptor is not a page's. */
 export function pageOutcome(
   descriptor: Descriptor,
