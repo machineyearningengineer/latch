@@ -268,7 +268,8 @@ async fn a_revoke_does_not_wait_for_an_update() {
         let socket = socket.clone();
         async move { send_data(&socket, &slow_call("long", 25.0)).await }
     });
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // The updater first looks after ten seconds: a ping slower than one before that is not held.
+    tokio::time::sleep_until((start + Duration::from_secs(10)).into()).await;
     let mut held = false;
     while !held {
         assert!(!long.is_finished(), "new requests were never held back");
@@ -283,8 +284,10 @@ async fn a_revoke_does_not_wait_for_an_update() {
             let target = uuid::Uuid::now_v7().to_string();
             let revoked = send_ctl(&root.join("ctl.sock"), &CtlRequest::Revoke { target }).await;
             assert!(revoked.is_ok(), "{revoked:?}");
-            assert!(!ping.is_finished(), "the hold ended first");
+            // Were it held back too, it would wait out the rest of the five seconds.
             assert!(asked.elapsed() < Duration::from_secs(2));
+            // Answered by now, the ping was only slow: look again.
+            held = !ping.is_finished();
         }
         ping.await.unwrap().unwrap();
     }

@@ -87,13 +87,14 @@ fn main() -> ExitCode {
         "quick" => run_quick(&root, locked),
         "fmt" => run_fmt(&root),
         "clippy" => run_clippy(&root, locked),
+        "msrv" => run_msrv(&root, locked),
         "gate-repo" => run_gate_repo(&root),
         "gate-types" => run_gate_types(&root),
         "gate-sql" => run_gate_sql(&root, locked),
         "test" => run_tests(&root, locked),
         "seam" => seam::run(&root, &args, locked),
         other => Err(format!(
-            "unknown xtask '{other}' (expected: gate | quick | fmt | clippy | gate-repo | gate-types | gate-sql | test | seam)"
+            "unknown xtask '{other}' (expected: gate | quick | fmt | clippy | msrv | gate-repo | gate-types | gate-sql | test | seam)"
         )),
     };
 
@@ -112,6 +113,7 @@ fn main() -> ExitCode {
 fn run_all(root: &Path, locked: bool) -> Result<(), String> {
     run_fmt(root)?;
     run_clippy(root, locked)?;
+    run_msrv(root, locked)?;
     run_gate_repo(root)?;
     run_gate_types(root)?;
     run_gate_sql(root, locked)?;
@@ -198,6 +200,56 @@ fn run_clippy(root: &Path, locked: bool) -> Result<(), String> {
     }
     args.extend(["--", "-D", "warnings"]);
     run_cmd(root, "cargo", &args)
+}
+
+/// Checks the workspace on its oldest supported Rust, as CI's `msrv` job does. Says so when that
+/// toolchain is not installed.
+fn run_msrv(root: &Path, locked: bool) -> Result<(), String> {
+    let manifest = root.join("Cargo.toml");
+    let manifest =
+        fs::read_to_string(&manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
+    let toolchain = msrv_toolchain(&manifest).ok_or("Cargo.toml has no `rust-version`")?;
+    let rustc = Command::new("rustup")
+        .args(["which", "--toolchain", &toolchain, "rustc"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok());
+    let Some(rustc) = rustc else {
+        println!("xtask 'msrv': SKIPPED, `rustup toolchain install {toolchain}` to run it");
+        return Ok(());
+    };
+    let mut args = vec!["run", &toolchain, "cargo", "check", "--workspace"];
+    args.push("--all-targets");
+    if locked {
+        args.push("--locked");
+    }
+    // Named outright: another install's `rustc`, as Homebrew's, may come first on `PATH`, and
+    // `rustup run` would check with that one.
+    let status = Command::new("rustup")
+        .current_dir(root)
+        .env("RUSTC", rustc.trim())
+        .args(&args)
+        .status()
+        .map_err(|e| format!("failed executing `rustup {}`: {e}", args.join(" ")))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("the workspace does not build on Rust {toolchain}"))
+    }
+}
+
+/// The toolchain of the workspace's `rust-version`: a version of two parts is its first release.
+fn msrv_toolchain(manifest: &str) -> Option<String> {
+    let value = manifest
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("rust-version"))?;
+    let version = value.trim_start().strip_prefix('=')?.trim();
+    let version = version.strip_prefix('"')?.split('"').next()?;
+    Some(match version.split('.').count() {
+        2 => format!("{version}.0"),
+        _ => version.to_owned(),
+    })
 }
 
 fn run_tests(root: &Path, locked: bool) -> Result<(), String> {
@@ -497,4 +549,25 @@ fn workspace_root() -> Result<PathBuf, String> {
         .parent()
         .map(Path::to_path_buf)
         .ok_or_else(|| "cannot locate workspace root from xtask".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The gate checks the version the manifest promises, which is the one CI's `msrv` job uses.
+    #[test]
+    fn the_gate_checks_the_rust_version_ci_does() {
+        let root = workspace_root().unwrap_or_default();
+        let read = |path: &str| fs::read_to_string(root.join(path)).unwrap_or_default();
+        let toolchain = msrv_toolchain(&read("Cargo.toml")).unwrap_or_default();
+        assert!(toolchain.split('.').count() == 3, "{toolchain:?}");
+        let ci = read(".github/workflows/ci.yml");
+        assert!(ci.contains(&format!("dtolnay/rust-toolchain@{toolchain}\n")));
+        assert_eq!(
+            msrv_toolchain("rust-version = \"1.90.1\"").as_deref(),
+            Some("1.90.1")
+        );
+        assert_eq!(msrv_toolchain("[package]"), None);
+    }
 }
