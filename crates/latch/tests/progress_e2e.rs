@@ -174,6 +174,7 @@ fn upstream_progress_reaches_the_agent_through_the_daemon() {
 /// Calls a compact `eval` script makes report to the request running it, each counted on from
 /// the last: two calls reporting 0 to 3 reach the agent as eight increasing notes. Calls to a
 /// route started for each call, under the same wire id each time, too.
+/// The steps are short: both calls share the script's five seconds, on a slow machine too.
 fn a_scripts_calls_report_to_its_request(daemon: bool) {
     for lifecycle in ["keep-alive", "on-demand"] {
         a_scripts_calls_report(daemon, lifecycle);
@@ -183,7 +184,7 @@ fn a_scripts_calls_report_to_its_request(daemon: bool) {
 fn a_scripts_calls_report(daemon: bool, lifecycle: &str) {
     let env = setup(daemon, &format!("{UNGATED}lifecycle = \"{lifecycle}\"\n"));
     let mut serve = Serve::spawn_as(&env, r#""$BIN" mcp serve --compact"#, "");
-    let one = r#"latch.call("mock__write_thing", {operation = "list", input = {progress = 2}})"#;
+    let one = r#"latch.call("mock__write_thing", {operation = "list", input = {progress = 2, pause = 0.02}})"#;
     let script = format!("{one}\nreturn {one}");
     let msg = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
         "name": "eval", "arguments": {"script": script},
@@ -192,6 +193,10 @@ fn a_scripts_calls_report(daemon: bool, lifecycle: &str) {
     writeln!(serve.stdin, "{msg}").unwrap();
     let (notes, reply) = until_reply(&serve, 1, Duration::from_secs(30));
     assert!(reply["result"].is_object(), "daemon={daemon}: {reply}");
+    assert_ne!(
+        reply["result"]["isError"], true,
+        "daemon={daemon} {lifecycle}: {reply}"
+    );
     assert_eq!(notes.len(), 8, "daemon={daemon} {lifecycle}: {notes:?}");
     assert!(
         notes.iter().all(|n| n["progressToken"] == "s-1"),

@@ -108,7 +108,7 @@ for line in sys.stdin:
                     "params": {"progressToken": token, "progress": step, "total": steps,
                         "message": "step %d" % step}}) + "\n")
                 sys.stdout.flush()
-            time.sleep(0.5)
+            time.sleep(given.get("pause", 0.5) if step + 1 < steps else 0.5)
         open(sys.argv[1], "a").write("called " + json.dumps(msg["params"].get("_meta")) + "\n")
         calls += 1
         open(sys.argv[1] + ".pids", "a").write("%d\n" % os.getpid())
