@@ -11,7 +11,7 @@
       }
     }
   },
-  "description": "The lease ran out but its parent is live: a sign-in page may go on while the agent's handoff waits.",
+  "description": "The lease ran out but its parent is live: a sign-in page may go on while the agent's handoff is unresolved.",
   "expect": {
     "accept": true
   },

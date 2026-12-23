@@ -114,7 +114,7 @@ pub fn cases() -> Vec<Case> {
         ),
         case(
             "attribution-page-lease-expired-parent-live",
-            "The lease ran out but its parent is live: a sign-in page may go on while the agent's handoff waits.",
+            "The lease ran out but its parent is live: a sign-in page may go on while the agent's handoff is unresolved.",
             &page,
             waiting.clone(),
             None,

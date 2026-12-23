@@ -61,7 +61,9 @@ names the stage that produced it.
 3. **auth**: envelopes and the handshake proof (below).
 4. **meaning**: checks against the receiver's state: generation and
    capabilities, then for decisions and approvals expiry, operation,
-   epoch, ticket and replay, in that order.
+   epoch, ticket and replay, in that order. An action's epoch must be the
+   current one; an answer about a page request also counts in a later epoch,
+   until another agent or a person takes control or the lease is revoked.
 
 A signed envelope's payload is decoded by the parse and schema stages again
 after its signature verifies, so it keeps those tags.

@@ -283,7 +283,7 @@ export type FieldNames = FieldName[];
  */
 export type ObserveOp = "status" | "events";
 /**
- * Something the page does by itself, seen through CDP's Fetch domain or target auto-attach.
+ * Something the page does by itself. A WebSocket is reported when seen and may already be connected.
  *
  * This interface was referenced by `Seam`'s JSON-Schema
  * via the `definition` "PageOp".

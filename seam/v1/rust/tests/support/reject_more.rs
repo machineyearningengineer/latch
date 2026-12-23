@@ -27,7 +27,7 @@ pub fn cases() -> Vec<Case> {
     malformed.lease = with(base.lease.clone(), &["identities"], json!([]));
     let mut outlives = Auth::new("unix");
     outlives.lease = build::lease_with_parent_expiry(NOW_MS + 3_600_000 - 1);
-    let driver_changed = with(build::page_held(), &["ticket"], json!("t-4-20"));
+    let driver_changed = build::page_held_later(build::EPOCH + 1);
     let sd = |d: &serde_json::Value| build::signed("provider", PayloadType::Decision, d);
     let sa = |a: &serde_json::Value| build::signed("provider", PayloadType::Approval, a);
     let mut unix_valued = Auth::new("unix");
@@ -322,17 +322,35 @@ pub fn cases() -> Vec<Case> {
         ),
         env(
             "envelope-decision-page-driver-changed",
-            E::MeaningStaleTicket,
-            "A gate for a page-initiated request is void once the driver changes.",
+            E::MeaningStaleEpoch,
+            "A gate for a page-initiated request is void once another agent or a person takes control, or the lease is revoked.",
             sd(&build::page_decision()),
             build::envelope_context("decision", driver_changed.clone(), &[]),
         ),
         env(
             "envelope-approval-page-driver-changed",
-            E::MeaningStaleTicket,
-            "An approval for a page-initiated request is void once the driver changes.",
+            E::MeaningStaleEpoch,
+            "An approval for a page-initiated request is void once another agent or a person takes control, or the lease is revoked.",
             sa(&build::page_approval()),
             build::envelope_context("approval", driver_changed, &[]),
+        ),
+        env(
+            "envelope-decision-page-future-epoch",
+            E::MeaningStaleEpoch,
+            "A decision for a page-initiated request in an epoch that has not begun.",
+            sd(&with(
+                build::page_decision(),
+                &["epoch"],
+                json!(build::EPOCH + 1),
+            )),
+            build::envelope_context("decision", build::page_held(), &[]),
+        ),
+        env(
+            "envelope-decision-page-stale-ticket",
+            E::MeaningStaleTicket,
+            "A decision for a page-initiated request with another ticket than its descriptor's.",
+            sd(&with(build::page_decision(), &["ticket"], json!("t-4-20"))),
+            build::envelope_context("decision", build::page_held(), &[]),
         ),
     ]
 }

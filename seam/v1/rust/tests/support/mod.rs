@@ -344,6 +344,7 @@ fn run_envelope(
                 origin: held_json["origin"].as_str().expect("origin"),
                 class: from(&held_json["class"]),
                 epoch: held_json["epoch"].as_u64().expect("epoch"),
+                driver_since: held_json.get("driver_since").and_then(Value::as_u64),
                 ticket: held_json.get("ticket").and_then(Value::as_str),
                 request_id: held_json.get("request_id").and_then(Value::as_str),
                 decision_id: held_json.get("decision_id").and_then(Value::as_str),

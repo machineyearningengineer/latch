@@ -226,6 +226,38 @@ pub fn cases() -> Vec<Case> {
             context: Some(build::envelope_context("approval", build::page_held(), &[])),
             reject: None,
         },
+        Case {
+            name: "envelope-decision-page-after-disconnect",
+            message: Target::Envelope,
+            description: "The agent only disconnected since, so a decision for the page-initiated request still counts.",
+            input: Input::json(&build::signed(
+                "provider",
+                PayloadType::Decision,
+                &build::page_decision(),
+            )),
+            context: Some(build::envelope_context(
+                "decision",
+                build::page_held_later(build::EPOCH),
+                &[],
+            )),
+            reject: None,
+        },
+        Case {
+            name: "envelope-approval-page-after-disconnect",
+            message: Target::Envelope,
+            description: "The agent only disconnected since, so an approval for the page-initiated request still counts.",
+            input: Input::json(&build::signed(
+                "provider",
+                PayloadType::Approval,
+                &build::page_approval(),
+            )),
+            context: Some(build::envelope_context(
+                "approval",
+                build::page_held_later(build::EPOCH),
+                &[],
+            )),
+            reject: None,
+        },
         ok(
             "descriptor-action",
             Target::Descriptor,

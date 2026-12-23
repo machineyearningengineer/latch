@@ -503,15 +503,26 @@ export function jsonEqual(a, b) {
 }
 
 /**
+ * Whether an answer's epoch is stale. An action's must be the current one. A
+ * page request's may be older, back to driver_since: the first epoch since
+ * which no other agent or person took control and the lease was not revoked.
+ */
+function staleEpoch(epoch, held) {
+  if (held.driver_since === undefined) return epoch !== held.epoch
+  return epoch < held.driver_since || epoch > held.epoch
+}
+
+/**
  * Checks a verified decision against the held operation ({operation_id,
- * origin, class, epoch, ticket?}) and clock ({nowMs, consumed}).
+ * origin, class, epoch, driver_since?, ticket?}) and clock ({nowMs,
+ * consumed}).
  */
 export function checkDecision(d, held, clock) {
   if (clock.nowMs >= d.expires_at_ms) fail('meaning.expired')
   if (d.operation_id !== held.operation_id || d.origin !== held.origin || d.class !== held.class) {
     fail('meaning.wrong_operation')
   }
-  if (d.epoch !== held.epoch) fail('meaning.stale_epoch')
+  if (staleEpoch(d.epoch, held)) fail('meaning.stale_epoch')
   if ((d.ticket ?? null) !== (held.ticket ?? null)) fail('meaning.stale_ticket')
   if (clock.consumed.includes(d.decision_id)) fail('meaning.replay')
 }
@@ -531,7 +542,7 @@ export function checkApproval(a, held, clock) {
   ) {
     fail('meaning.wrong_operation')
   }
-  if (a.epoch !== held.epoch) fail('meaning.stale_epoch')
+  if (staleEpoch(a.epoch, held)) fail('meaning.stale_epoch')
   if (a.ticket !== (held.ticket ?? null)) fail('meaning.stale_ticket')
   if (clock.consumed.includes(a.approval_id)) fail('meaning.replay')
 }

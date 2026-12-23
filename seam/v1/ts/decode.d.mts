@@ -142,6 +142,8 @@ export interface Held {
   origin: string
   class: string
   epoch: number
+  /** Page requests only: the first epoch since which nothing voided answers. */
+  driver_since?: number
   ticket?: string
   request_id?: string
   decision_id?: string
