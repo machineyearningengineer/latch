@@ -255,6 +255,11 @@ pub const INSERT_EVENT: &str = "INSERT INTO events (id, lease_id, principal_id, 
       input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_micros, pricing_ver) \
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)";
 
+pub const INSERT_CALL: &str =
+    "INSERT INTO mcp_calls (lease_id, tool, listed_as) VALUES (?1, ?2, ?3)";
+
+pub const SELECT_CALL: &str = "SELECT tool, listed_as FROM mcp_calls WHERE lease_id = ?1";
+
 pub const LIST_RECENT_EVENTS: &str = "SELECT id, lease_id, principal_id, route, model, decision, status, latency_us, cost_micros \
      FROM events WHERE id < ?1 ORDER BY id DESC LIMIT ?2";
 
@@ -609,6 +614,16 @@ pub const REGISTERED_QUERIES: &[RegisteredQuery] = &[
         name: "INSERT_EVENT",
         sql: INSERT_EVENT,
         explainable: false,
+    },
+    RegisteredQuery {
+        name: "INSERT_CALL",
+        sql: INSERT_CALL,
+        explainable: false,
+    },
+    RegisteredQuery {
+        name: "SELECT_CALL",
+        sql: SELECT_CALL,
+        explainable: true,
     },
     RegisteredQuery {
         name: "LIST_RECENT_EVENTS",

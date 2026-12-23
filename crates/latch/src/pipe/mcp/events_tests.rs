@@ -69,7 +69,7 @@ impl Fixture {
     async fn call(&self, session: &SessionGrant, arguments: Value) -> Result<String, McpError> {
         let reply = self
             .router
-            .call_as("browser", "act", arguments, None, None, Some(session))
+            .call_as("browser", "act", arguments, None, None, None, Some(session))
             .await?;
         Ok(reply.content[0]["text"].as_str().unwrap().to_owned())
     }

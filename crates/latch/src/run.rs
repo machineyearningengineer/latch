@@ -80,7 +80,14 @@ pub async fn execute_run(paths: &StatePaths, opts: RunOptions) -> Result<ExitCod
     // 2. Monotonically compose `[scopes]` ∩ `--profile` ∩ trusted repo manifest ∩ CLI flags.
     let mut scope_layers: Vec<&RepoManifest> = user_cfg.matching_scopes(&cwd);
     if let Some(profile_name) = opts.profile.as_deref() {
-        scope_layers.push(user_cfg.require_profile(profile_name)?);
+        let profile = user_cfg.require_profile(profile_name)?;
+        if profile.has_tool_surface() {
+            return Err(format!(
+                "profile '{profile_name}' limits MCP tools, which only `{} mcp serve` can enforce",
+                brand::APP_NAME
+            ));
+        }
+        scope_layers.push(profile);
     }
     if let Some(repo) = &trusted_repo {
         scope_layers.push(&repo.manifest);

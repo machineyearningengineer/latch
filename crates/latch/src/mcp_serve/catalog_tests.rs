@@ -110,7 +110,7 @@ fn pages_cover_every_tool_once_even_with_a_note() {
     let tools: Vec<_> = (0..150)
         .map(|i| tool("real", &format!("page_{i:03}"), &"long text ".repeat(20)))
         .collect();
-    let catalog = Catalog::renew(None, tools, vec!["slow".into()], true, false);
+    let catalog = Catalog::renew(None, tools, vec!["slow".into()], true, &Surface::default());
     let mut seen = Vec::new();
     let mut offset = Some(0);
     while let Some(at) = offset {
@@ -144,7 +144,7 @@ fn a_route_that_stops_answering_keeps_its_tools_and_is_named() {
         vec![tool("ok", "ping", "")],
         missing,
         true,
-        false,
+        &Surface::default(),
     );
     let found = rows(&next, json!({"query":"page"}));
     assert_eq!(found[0]["unavailable"], json!(["busy", "slow"]));
@@ -158,7 +158,7 @@ fn a_route_that_stops_answering_keeps_its_tools_and_is_named() {
         vec![tool("ok", "ping", "")],
         vec![],
         true,
-        false,
+        &Surface::default(),
     );
     assert!(names(&last, "page").is_empty());
 }
@@ -166,7 +166,13 @@ fn a_route_that_stops_answering_keeps_its_tools_and_is_named() {
 #[test]
 fn search_is_offered_while_every_route_is_starting() {
     for compact in [true, false] {
-        let waiting = Catalog::renew(None, vec![], vec!["slow".into()], compact, false);
+        let waiting = Catalog::renew(
+            None,
+            vec![],
+            vec!["slow".into()],
+            compact,
+            &Surface::default(),
+        );
         assert_eq!(waiting.listed.len(), 1);
         assert_eq!(waiting.listed[0]["name"], SEARCH);
         assert!(waiting.instructions().contains("slow"));
@@ -185,11 +191,17 @@ fn a_tool_that_differs_from_what_the_client_received_is_refused() {
     assert!(!refused(&old, &seen));
 
     // It goes away, then comes back different.
-    let gone = Catalog::renew(Some(&old), others().collect(), vec![], true, false);
+    let gone = Catalog::renew(
+        Some(&old),
+        others().collect(),
+        vec![],
+        true,
+        &Surface::default(),
+    );
     let mut page = tool("real", "get_page", "");
     page.input_schema["properties"]["url"] = json!({"type":"string"});
     let tools: Vec<_> = others().chain([page]).collect();
-    let back = Catalog::renew(Some(&gone), tools, vec![], true, false);
+    let back = Catalog::renew(Some(&gone), tools, vec![], true, &Surface::default());
     assert!(refused(&back, &seen));
     // Browsing shows no schema, so it settles nothing.
     assert!(search(&back, json!({})).1.is_empty());
@@ -216,9 +228,9 @@ fn a_page_never_continues_in_another_catalog() {
             .resolve(SEARCH, json!({"offset":offset}), false, &Seen::new())
             .map(|_| ())
     };
-    let same = Catalog::renew(Some(&first), tools(1), vec![], true, false);
+    let same = Catalog::renew(Some(&first), tools(1), vec![], true, &Surface::default());
     page(&same, &next).unwrap();
-    let changed = Catalog::renew(Some(&same), tools(0), vec![], true, false);
+    let changed = Catalog::renew(Some(&same), tools(0), vec![], true, &Surface::default());
     assert!(page(&changed, &next).unwrap_err().contains("Search again"));
     let next = rows(&changed, json!({})).last().unwrap()["nextOffset"].clone();
     page(&changed, &next).unwrap();
@@ -243,7 +255,7 @@ fn one_tool_with_a_large_schema_and_description_arrives_whole() {
     let silent = (0..200)
         .map(|i| format!("{i:03}{}", "r".repeat(61)))
         .collect();
-    let catalog = Catalog::renew(None, vec![large], silent, true, false);
+    let catalog = Catalog::renew(None, vec![large], silent, true, &Surface::default());
     let (mut found, seen) = search(&catalog, json!({"query":"real__large"}));
     let note = found.remove(0);
     assert_eq!(note["unavailable"][20], "and 180 more");
@@ -295,8 +307,8 @@ fn a_client_shown_a_direct_list_keeps_its_names_as_tools_are_added() {
     let tools: Vec<_> = (0..30)
         .map(|i| tool("real", &format!("page_{i}"), ""))
         .collect();
-    assert!(Catalog::renew(None, tools.clone(), vec![], false, false).compact);
-    let catalog = Catalog::renew(None, tools, vec![], Layout::Direct, false);
+    assert!(Catalog::renew(None, tools.clone(), vec![], false, &Surface::default()).compact);
+    let catalog = Catalog::renew(None, tools, vec![], Layout::Direct, &Surface::default());
     assert!(!catalog.compact);
     let seen = catalog.listing();
     assert!(

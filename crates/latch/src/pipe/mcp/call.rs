@@ -54,12 +54,14 @@ impl McpRouter {
         acp_session: Option<&str>,
         selection: Option<&str>,
     ) -> Result<McpCallResult, McpError> {
-        self.call_as(route, tool, arguments, acp_session, selection, None)
+        self.call_as(route, tool, arguments, acp_session, selection, None, None)
             .await
     }
 
     /// [`Self::call_with_context`] under an agent session's lease, if it has one; otherwise
-    /// under a lease minted for this call alone.
+    /// under a lease minted for this call alone. `listed_as` is the virtual tool the agent
+    /// called, if `tool` is what it stands for: only the audit log uses it.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn call_as(
         &self,
         route: &str,
@@ -67,6 +69,7 @@ impl McpRouter {
         arguments: Value,
         acp_session: Option<&str>,
         selection: Option<&str>,
+        listed_as: Option<&str>,
         session: Option<&SessionGrant>,
     ) -> Result<McpCallResult, McpError> {
         self.call_gated(
@@ -75,6 +78,7 @@ impl McpRouter {
             arguments,
             acp_session,
             selection,
+            listed_as,
             session,
             OnGate::Wait,
         )
@@ -95,6 +99,7 @@ impl McpRouter {
         arguments: Value,
         acp_session: Option<&str>,
         selection: Option<&str>,
+        listed_as: Option<&str>,
         session: Option<&SessionGrant>,
         on_gate: OnGate,
     ) -> Result<Option<McpCallResult>, McpError> {
@@ -135,6 +140,13 @@ impl McpRouter {
             ),
             (OnGate::Open(t) | OnGate::Resume(t), _) => (LeaseId(t.id), t.expires_at_ms),
         };
+        // A resumed task's names were recorded when it began.
+        if resumed_task.is_none()
+            && let Ok(store) = Store::open(&self.paths.db_file)
+        {
+            let listed_as = listed_as.filter(|name| ToolName::parse(name).is_ok());
+            let _ = store.record_call(lease_id.0, tool, listed_as);
+        }
         // A refused session call is audited under its own lease row, beneath the session's.
         if let Some(s) = session {
             self.store_call_lease(lease_id.0, s, lease_expires_ms);

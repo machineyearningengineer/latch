@@ -148,6 +148,7 @@ fn daemon_with_slow_tool() -> (std::path::PathBuf, Daemon) {
 
 fn slow_call(name: &str, sleep: f64) -> latch::daemon::ipc::DataRequest {
     latch::daemon::ipc::DataRequest::CallTool {
+        listed_as: None,
         route: "mock".into(),
         tool: "wait".into(),
         arguments: serde_json::json!({"call": name, "sleep": sleep}),

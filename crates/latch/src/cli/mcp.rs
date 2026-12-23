@@ -360,6 +360,7 @@ async fn call_tool_via_daemon_or_local(
     let acp_session = std::env::var("ACP_SESSION_TAG").ok();
     if is_daemon_alive(&paths.data_sock).await {
         let request = DataRequest::CallTool {
+            listed_as: None,
             selection: None,
             acp_session,
             route: route.to_owned(),

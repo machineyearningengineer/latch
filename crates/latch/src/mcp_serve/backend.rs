@@ -123,6 +123,7 @@ pub(super) async fn call_tool(
     target: &ToolId,
     arguments: Value,
     selection: String,
+    listed_as: Option<String>,
     acp_session: Option<String>,
     tasks: bool,
 ) -> Result<Value, String> {
@@ -136,6 +137,7 @@ pub(super) async fn call_tool(
                 arguments,
                 acp_session.as_deref(),
                 Some(&selection),
+                listed_as.as_deref(),
                 link.grant(),
             )
             .await
@@ -145,6 +147,7 @@ pub(super) async fn call_tool(
     if tasks {
         let request = DataRequest::StartTask {
             selection: Some(selection.clone()),
+            listed_as: listed_as.clone(),
             acp_session: acp_session.clone(),
             route: route.to_owned(),
             tool: tool.to_owned(),
@@ -160,6 +163,7 @@ pub(super) async fn call_tool(
             paths,
             DataRequest::CallTool {
                 selection: Some(selection),
+                listed_as,
                 acp_session,
                 route: route.to_owned(),
                 tool: tool.to_owned(),

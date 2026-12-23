@@ -90,6 +90,7 @@ pub(super) async fn answer(
             tool,
             arguments,
             selection,
+            listed_as,
             acp_session,
         }) => match router
             .call_as(
@@ -98,6 +99,7 @@ pub(super) async fn answer(
                 arguments,
                 acp_session.as_deref(),
                 selection.as_deref(),
+                listed_as.as_deref(),
                 session,
             )
             .await
@@ -110,6 +112,7 @@ pub(super) async fn answer(
             tool,
             arguments,
             selection,
+            listed_as,
             acp_session,
         }) => match router
             .call_selected_task(
@@ -119,6 +122,7 @@ pub(super) async fn answer(
                 acp_session,
                 peer,
                 selection,
+                listed_as.as_deref(),
                 session,
             )
             .await

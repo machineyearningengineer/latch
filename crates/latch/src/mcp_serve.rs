@@ -19,8 +19,6 @@ use crate::pipe::mcp::progress;
 use crate::pipe::mcp::protocol::{
     DEFAULT_INIT_PROTOCOL_VERSION, McpCallResult, SUPPORTED_PROTOCOL_VERSIONS,
 };
-use crate::store::Store;
-use crate::trust::{RepoManifest, compose_narrowing_scopes, verify_repo_if_present};
 
 mod admission;
 mod backend;
@@ -35,6 +33,7 @@ mod modern;
 mod output;
 pub(crate) mod schema;
 mod skills;
+pub mod surface;
 use catalog::{Catalog, Dispatch, Seen};
 
 use admission::{Admission, Carried, Out, Refusal};
@@ -42,6 +41,7 @@ use discovery::{Published, Shown, list_changed, stale};
 use handover::{Handover, State};
 use input::Input;
 use output::{Output, progress_to};
+use surface::Surface;
 
 /// Serves an aggregated MCP JSON-RPC 2.0 server over stdio.
 ///
@@ -67,13 +67,15 @@ pub(crate) async fn serve(
 ) -> Result<(), String> {
     // Set when this process ran an older build until now, for the same client.
     let resumed = State::take()?;
-    let (effective_servers, repo_blocked) = match &resumed {
+    let (effective_servers, repo_blocked, mut surface) = match &resumed {
         Some(state) => (
             state.servers.clone(),
             state.blocked.iter().cloned().collect(),
+            state.surface.clone(),
         ),
-        None => compose_scope(&paths, servers, profile)?,
+        None => surface::compose(&paths, servers, profile)?,
     };
+    surface.read_only |= read_only;
     let repo_blocked_vec: Vec<String> = repo_blocked.iter().cloned().collect();
     // Resumed, this session is the daemon's, even if the daemon is itself switching builds.
     let use_daemon = resumed.is_some() || is_daemon_alive(&paths.data_sock).await;
@@ -122,7 +124,7 @@ pub(crate) async fn serve(
     let relist = legacy_session && shown_compact.is_some();
     let serve = Arc::new(Serve {
         paths,
-        read_only,
+        surface,
         link,
         published: std::sync::Mutex::new(Published::resumed(seen)),
         refresh: tokio::sync::Mutex::default(),
@@ -310,39 +312,6 @@ pub(crate) async fn serve(
     Ok(())
 }
 
-/// The routes a new client may use (all if `None`), and the tools its repo and scopes block.
-fn compose_scope(
-    paths: &StatePaths,
-    servers: Option<Vec<String>>,
-    profile: Option<String>,
-) -> Result<(Option<Vec<String>>, BTreeSet<String>), String> {
-    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-    let trusted_repo = {
-        paths.ensure_dirs().map_err(|e| e.to_string())?;
-        let store = Store::open(&paths.db_file).map_err(|e| e.to_string())?;
-        verify_repo_if_present(&store, &cwd).map_err(|e| e.to_string())?
-    };
-
-    let user_cfg = UserConfig::load(&paths.config_file).map_err(|e| e.to_string())?;
-    let mut scope_layers: Vec<&RepoManifest> = user_cfg.matching_scopes(&cwd);
-    if let Some(profile_name) = profile.as_deref() {
-        scope_layers.push(user_cfg.require_profile(profile_name)?);
-    }
-    if let Some(repo) = &trusted_repo {
-        scope_layers.push(&repo.manifest);
-    }
-    let composed = compose_narrowing_scopes(&scope_layers, None)?;
-
-    // Intersect `--servers` with composed `[scopes]` ∩ `--profile` ∩ repo manifest routes.
-    let effective_servers = match (servers, composed.routes) {
-        (Some(cli), Some(scoped)) => Some(cli.into_iter().filter(|r| scoped.contains(r)).collect()),
-        (Some(cli), None) => Some(cli),
-        (None, Some(scoped)) => Some(scoped),
-        (None, None) => None,
-    };
-    Ok((effective_servers, composed.blocked_tools))
-}
-
 /// Most requests one client may have in flight; past it, a request is refused at once so the
 /// loop keeps reading cancellations.
 const MAX_IN_FLIGHT: usize = 64;
@@ -353,7 +322,7 @@ const STREAMS_END: Duration = Duration::from_secs(5);
 /// One client's view: its routes, its blocked tools, and where calls run.
 struct Serve {
     paths: StatePaths,
-    read_only: bool,
+    surface: Surface,
     /// The tools this client was last shown. A request takes it when admitted, so a call is
     /// checked against the catalog as it stood when the call arrived.
     published: std::sync::Mutex<Published>,
@@ -390,6 +359,7 @@ impl Serve {
             legacy_session,
             servers: self.effective_servers.clone(),
             blocked: self.repo_blocked_vec.clone(),
+            surface: self.surface.clone(),
             compact: self
                 .published()
                 .map(|shown| shown.catalog.compact)
@@ -414,7 +384,7 @@ impl Serve {
         let paths = &self.paths;
         let local_router = &self.local_router;
         let compact = self.compact;
-        let read_only = self.read_only;
+        let no_eval = self.surface.limits();
         let allowed_set = &self.allowed_set;
         let effective_servers = &self.effective_servers;
         let repo_blocked = &self.repo_blocked;
@@ -449,7 +419,7 @@ impl Serve {
             && method == "tools/call"
             && view.is_none()
             && early.is_none()
-            && let Err(why) = catalog::check_wrapper(&params, read_only)
+            && let Err(why) = catalog::check_wrapper(&params, no_eval)
         {
             early = Some(rpc_error(&id, -32602, &why));
         }
@@ -528,7 +498,7 @@ impl Serve {
                         local_router.as_ref(),
                         &self.link,
                         compact,
-                        read_only,
+                        no_eval,
                         view,
                         seen,
                         &mut received,
@@ -638,7 +608,7 @@ async fn handle_tools_call(
     local_router: Option<&Arc<McpRouter>>,
     link: &SessionLink,
     compact: bool,
-    read_only: bool,
+    no_eval: bool,
     catalog: &Catalog,
     seen: &Seen,
     received: &mut Seen,
@@ -659,10 +629,7 @@ async fn handle_tools_call(
         .cloned()
         .unwrap_or_else(|| json!({}));
 
-    if compact
-        && !read_only
-        && tool_name == "eval"
-        && args.as_object().is_some_and(|o| o.len() == 1)
+    if compact && !no_eval && tool_name == "eval" && args.as_object().is_some_and(|o| o.len() == 1)
     {
         let Some(script) = args.get("script").and_then(Value::as_str) else {
             return rpc_error(id, -32602, "eval requires string argument 'script'");
@@ -703,15 +670,15 @@ async fn handle_tools_call(
         };
     }
 
-    let (wire_target, call_args, selection) = match catalog.resolve(tool_name, args, compact, seen)
-    {
-        Ok(Dispatch::Call(target, args, selection)) => (target, args, selection),
-        Err(why) => return rpc_error(id, -32602, &why),
-        Ok(Dispatch::Search(result, shown)) => {
-            *received = shown;
-            return json!({"jsonrpc":"2.0","id":id,"result":result});
-        }
-    };
+    let (wire_target, call_args, selection, listed_as) =
+        match catalog.resolve(tool_name, args, compact, seen) {
+            Ok(Dispatch::Call(target, args, selection, name)) => (target, args, selection, name),
+            Err(why) => return rpc_error(id, -32602, &why),
+            Ok(Dispatch::Search(result, shown)) => {
+                *received = shown;
+                return json!({"jsonrpc":"2.0","id":id,"result":result});
+            }
+        };
     let Ok(tool_id) = ToolId::parse_wire(&wire_target) else {
         return rpc_error(
             id,
@@ -751,6 +718,7 @@ async fn handle_tools_call(
         &tool_id,
         call_args,
         selection,
+        listed_as,
         crate::pipe::mcp::caller_meta::acp_session(params),
         tasks,
     )

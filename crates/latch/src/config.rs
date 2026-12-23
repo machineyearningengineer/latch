@@ -468,6 +468,7 @@ impl UserConfig {
         for (pat, scope) in &cfg.scopes {
             scope
                 .validate()
+                .and_then(|()| scope.refuse_tool_surface())
                 .map_err(|e| ConfigError::InvalidScope(format!("scopes.{pat}"), e.to_string()))?;
         }
         for (name, profile) in &cfg.profiles {
