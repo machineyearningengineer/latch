@@ -11,9 +11,9 @@ use serde_json::json;
 use url::Url;
 
 use crate::custody::http::validate_outbound_url;
-use crate::pipe::mcp::protocol::JsonRpcNotification;
 use crate::pipe::mcp::session::SessionCheck;
 use crate::store::Store;
+use crate::upstream::{AuthorizedHttpClient, McpControl};
 
 /// How long the cancel itself may take.
 pub(crate) const CANCEL_WAIT: Duration = Duration::from_secs(10);
@@ -61,7 +61,7 @@ pub(crate) async fn drain_cancels(wait: Duration) -> bool {
 /// `dispatched` is set just before the request is sent, so a call cancelled while its
 /// connection opens may send a cancel for a request the server never got, which it ignores.
 pub(super) struct Abandoned {
-    pub client: reqwest::Client,
+    pub client: AuthorizedHttpClient,
     pub url: Url,
     pub headers: HeaderMap,
     pub id: u64,
@@ -157,15 +157,11 @@ impl Drop for Abandoned {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let note = JsonRpcNotification::new(
-            "notifications/cancelled",
-            Some(json!({"requestId": self.id, "reason": "cancelled by the client"})),
-        );
+        let params = json!({"requestId": self.id, "reason": "cancelled by the client"});
         let request = self
             .client
-            .post(self.url.clone())
+            .mcp_control(McpControl::Cancelled, self.url.clone(), None, Some(params))
             .headers(std::mem::take(&mut self.headers))
-            .json(&note)
             .send();
         let check = self.check.take();
         let (standing, bearer, session) = (self.standing.clone(), self.bearer, self.session.take());
