@@ -9,6 +9,9 @@
 //! A call that breaks an argument rule is refused with `ArgumentRefused`, or as
 //! it already was, approved or not (`law7_broken_rule_refuses_*`).
 //!
+//! `law7_frames` shows that a digest stands for one frame, so an approval of
+//! one request never authorises another.
+//!
 //! The evaluation, the digest and the approval are any, for any policy and
 //! request (`crate::hop` says how). `law7_every_verdict_is_reached` runs the
 //! real `PolicyLayer::evaluate` on a tool call, so the four cases are ones a

@@ -79,6 +79,9 @@ positions that do not exist; most of these stubs only keep it from doing so.
   `push`, `Box::new_uninit_in` and deallocation. Allocation always succeeds,
   which Kani assumes anyway, and memory is never freed. Contents and lengths
   are the standard library's.
+- **What a digest is fed** (`src/law7_frames.rs`): `blake3::Hasher::update`
+  records the bytes, and the proof compares the two records. That distinct
+  records give distinct digests is the BLAKE3 assumption above.
 - **Text and bytes** (`src/stubs.rs`): `memchr`, `str::contains(&str)`,
   `String::push` and `push_str`, and `<[u8]>::copy_from_slice`, written as
   plain loops. `tests/stubs.rs` compares each with the standard library.
@@ -120,7 +123,7 @@ long a proof takes, not what it proves.
 | 4 Traversal | `law4_*`, one or two per attack: the attack alone, and after any `/` and 1 or 2 ASCII bytes | past the proof's bounds: each of the 16 attacks after every prefix of 3 bytes that parses |
 | 5 Tool ID wire | `law5_*`: route key and tool name of 1 to 3 ASCII bytes; any wire name of 1 to 8 ASCII bytes that parses | nothing |
 | 6 Attenuation, **in part** | For a root that grants all routes and one caveat that grants none: any `u64` expiries after the check time, any `Option<u64>` budgets, either read-only flag, any other caveat signature, fixed distinct keys, no needs. Widening is refused whatever `is_subset_of` answers. `law6_encodes_as_written_*` and `law6_written_decodes_*`: the codec, for every value of every field, with scopes that are all routes or none. | **Encoding, decoding or verifying a chain that names a route**: every pair of scopes on `{a, b}` with edge expiries and budgets, with real signatures; every bit of one caveat signature flipped |
-| 7 Hop witness | `law7_*`: any evaluation, digest and approval, for any policy, alone or intersected with a user's. `law7_every_verdict_is_reached` and `law7_unmet_need_refuses`: what the evaluator decides on one tool rule with one-letter names, with no need satisfied | What the evaluator decides on one **HTTP** rule: every request with two routes, seven methods and four paths |
+| 7 Hop witness | `law7_*`: any evaluation, digest and approval, for any policy, alone or intersected with a user's. `law7_every_verdict_is_reached` and `law7_unmet_need_refuses`: what the evaluator decides on one tool rule with one-letter names, with no need satisfied. `law7_frames_*`, an approval is for one frame: two frames feed BLAKE3 the same bytes only if they are the same frame. HTTP frames may differ in the query, payload and user, each of up to 1 byte; or in the query, payload and one header, with a 1-byte name and a value of up to 1 byte; or in the method, a one-letter route, one of four paths, and a query and payload of up to 1 byte. Tool frames may differ in one-letter names, either hint, and a payload and user of up to 2 bytes. An HTTP frame and a tool frame never feed it the same bytes | What the evaluator decides on one **HTTP** rule: every request with two routes, seven methods and four paths. Frames with two headers, with a header and a user, or with longer text: every frame over a small set of values, including text that looks like another field's length, with the real BLAKE3, and a smaller set through `authorize_hop` |
 | 8 Money, **in part** | `law8_currency_must_match_*`: a currency of 3 or 4 upper-case letters matches itself and no other | **`parse(format(m, c)) = (m, c)`**: every amount below 1,000 units (`10^9` micros); every such currency with 6 amounts |
 
 "Proven" is what the Kani harnesses show, for symbolic inputs. "Only tested"
@@ -154,7 +157,9 @@ deletes its entry in the same PR.
 - Law 6 is joined the same way: apart from `is_subset_of`, the kernel copies,
   signs, encodes and returns a route scope without reading it. The tests with
   real signatures run the law whole. Needs a caveat adds are not covered.
-- Laws 2 and 7 build frames with no query and no forwarded header, and do not
-  show that different requests get different digests (#120).
-- PLAN L7 puts the unbounded money and attenuation laws in Verus. Nothing here
-  is unbounded.
+- Law 7 is joined by hand too: `law7_witness` proves that a gate takes only an
+  approval that carries the frame's digest, for any digest, and
+  `law7_frames` that a digest stands for one frame. The law 2 and 7 proofs
+  that run `authorize_hop` build frames with no query and no forwarded header.
+  Beyond the digest, only `Policy::argument_violation` reads those, and these
+  proofs let it answer anything.
