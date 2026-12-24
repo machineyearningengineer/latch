@@ -15,7 +15,7 @@ CREATE TABLE IF NOT EXISTS browser_agent_grants (
   expires_at_ms INTEGER NOT NULL,
   revoked_at_ms INTEGER
 ) STRICT;
-CREATE INDEX IF NOT EXISTS idx_browser_agent_grants_agent ON browser_agent_grants(agent, created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_browser_agent_grants_agent ON browser_agent_grants(agent);
 CREATE INDEX IF NOT EXISTS idx_browser_agent_grants_live ON browser_agent_grants(expires_at_ms) WHERE revoked_at_ms IS NULL;
 CREATE TABLE IF NOT EXISTS browser_leases (
   id            TEXT PRIMARY KEY,

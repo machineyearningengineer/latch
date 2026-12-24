@@ -193,7 +193,7 @@ fn a_lease_says_what_was_granted_and_ends_with_its_grant() {
         "parent_lease_id": "grant-1", "agent": "codex", "identities": ["work", "home"],
         "scopes": ["act"], "session_key": wanted(None, None, &[]).session_key,
         "issued_at_ms": NOW - CLOCK_SKEW_MS, "expires_at_ms": NOW + LEASE_MS,
-        "parent_expires_at_ms": NOW + DAY});
+        "parent_expires_at_ms": NOW + DAY, "revocation_seq": 0});
     assert_eq!(lease, want);
     assert_eq!(issued.expires_at_ms, NOW + LEASE_MS);
     let stored = latch.store().browser_lease(&issued.lease_id).unwrap();
