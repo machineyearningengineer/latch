@@ -112,8 +112,12 @@ fn decide(
     let signed = payload(&decided.envelope);
     assert_eq!(signed["verdict"], verdict_json(&decided));
     assert_eq!(signed["issued_at_ms"], now);
-    assert_eq!(signed["expires_at_ms"], now + DECISION_TTL_MS);
+    if decided.gate.is_none() {
+        assert_eq!(signed["expires_at_ms"], now + DECISION_TTL_MS);
+    }
     if let Some(gate) = &decided.gate {
+        assert_eq!(gate.expires_at_ms, now + GATE_TTL_MS);
+        assert_eq!(signed["expires_at_ms"], gate.expires_at_ms);
         assert_eq!(signed["decision_id"], gate.decision_id);
         assert_eq!(
             store.browser_gate(&gate.request_id).unwrap().as_ref(),
