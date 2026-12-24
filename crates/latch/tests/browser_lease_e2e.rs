@@ -1,6 +1,11 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 //! Real-binary check of fronted browser leases (SEAM C1, #130): a person grants an agent a
-//! browser, its session's adapter gets a signed lease, and revoking the session cuts it.
+//! browser, its session's adapter gets a signed lease, and revoking the session cuts it. An
+//! adapter outside latch gets one on `lease.sock`, from a grant made direct.
+
+use std::io::{Read as _, Write as _};
+use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::net::UnixStream;
 
 use latch::store::Store;
 use latch_kernel::brand;
@@ -96,4 +101,63 @@ fn a_grant_gets_a_lease_until_its_session_is_revoked_through_the_daemon() {
 #[test]
 fn a_grant_gets_a_lease_until_its_session_is_revoked_without_the_daemon() {
     a_grant_gets_a_lease_until_its_session_is_revoked(false);
+}
+
+/// What `lease.sock` answers an adapter that names `agent`, until it hangs up.
+fn ask_directly(env: &Env, agent: Option<&str>) -> Vec<Value> {
+    let mut request = json!({"type": "lease_request", "generation": "seam/v1",
+        "tool": {"name": "browser-relay", "version": "1"}, "capabilities": ["seam.lease"],
+        "request_id": "d", "scopes": ["act"],
+        "session_key": "c9PTXRESByL3b-gtfdlPQ3ymQY65N8ivte1EF4MnndI"});
+    if let Some(agent) = agent {
+        request["agent"] = json!(agent);
+    }
+    let mut socket = UnixStream::connect(env.state.join("lease.sock")).unwrap();
+    socket
+        .set_read_timeout(Some(std::time::Duration::from_secs(20)))
+        .unwrap();
+    socket.write_all(format!("{request}\n").as_bytes()).unwrap();
+    let mut heard = String::new();
+    socket.read_to_string(&mut heard).unwrap();
+    heard
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+/// One request, one reply, then latch hangs up. Only an agent with a live direct grant gets a
+/// lease, and every other hears the same.
+#[test]
+fn an_adapter_outside_latch_gets_a_lease_from_a_direct_grant_only() {
+    let env = Env::new();
+    assert!(env.run(&["up"]).status.success());
+    let socket = env.state.join("lease.sock");
+    let mode = socket.metadata().unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    for (agent, extra) in [("codex", Some("--direct")), ("fronted", None)] {
+        let mut grant = vec!["browser", "grant", agent, "--identity", "work"];
+        grant.extend(extra);
+        assert!(env.run(&grant).status.success());
+    }
+    let refused = [json!({"type": "refused", "request_id": "d", "reason": "not_granted"})];
+    for agent in [None, Some("fronted"), Some("nobody")] {
+        assert_eq!(ask_directly(&env, agent), refused, "{agent:?}");
+    }
+    let [lease] = &ask_directly(&env, Some("codex"))[..] else {
+        panic!("not one reply");
+    };
+    assert_eq!(lease["type"], "lease", "{lease}");
+    let store = Store::open(&env.state.join("state.db")).unwrap();
+    let id = lease["lease_id"].as_str().unwrap();
+    let stored = store.browser_lease(id).unwrap().unwrap();
+    assert_eq!((&*stored.agent, stored.session), ("codex", None));
+
+    let revoke = env.run(&["browser", "revoke", "agent", "codex"]);
+    assert!(revoke.status.success(), "{revoke:?}");
+    let cut = store.browser_lease(id).unwrap().unwrap();
+    assert!(cut.revoked_at_ms.is_some());
+    assert_eq!(ask_directly(&env, Some("codex")), refused);
+
+    assert!(env.run(&["up", "--stop"]).status.success());
+    assert!(!socket.exists());
 }

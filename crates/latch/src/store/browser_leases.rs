@@ -215,7 +215,7 @@ impl Store {
     /// Records a lease before it is signed, and returns the newest revocation log entry then:
     /// an agent or Identity revoke cuts the leases from before it. Returns `None`, recording
     /// nothing, unless its grant is live and at least as wide, as long and as old, and the agent
-    /// session it is for is unrevoked.
+    /// session it is for is unrevoked. One for no session needs a direct grant.
     pub fn issue_browser_lease(
         &self,
         lease: &BrowserLease,
@@ -232,6 +232,7 @@ impl Store {
         let within = grant.is_some_and(|g| {
             g.live(now_ms)
                 && g.created_at_ms <= lease.issued_at_ms
+                && (g.direct || lease.session.is_some())
                 && g.agent == lease.agent
                 && covers(&g.identities, &lease.identities)
                 && covers(&g.scopes, &lease.scopes)

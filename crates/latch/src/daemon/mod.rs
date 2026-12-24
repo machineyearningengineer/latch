@@ -2,6 +2,7 @@
 
 mod data;
 pub mod ipc;
+mod lease_sock;
 pub mod service;
 pub(crate) mod session;
 pub mod session_client;
@@ -29,6 +30,7 @@ use crate::daemon::ipc::{CtlRequest, CtlResponse, DataRequest};
 use crate::gate::parse_gate_id;
 use crate::pipe::http_proxy::{HttpProxyState, MintLeaseRequest, bind_http_proxy};
 use crate::pipe::mcp::McpRouter;
+use crate::provider::{ProviderKey, leases::LeaseIssuer};
 use crate::run::build_http_policy;
 use crate::store::Store;
 
@@ -59,15 +61,18 @@ async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String
     }
     let http_state = HttpProxyState::new(paths.clone(), master_key.clone())?;
     http_state.gates.note_server(std::process::id());
+    let provider = ProviderKey::from_master(&master_key);
     let router = McpRouter::new_with_gates(paths.clone(), master_key, http_state.gates.clone())
         .map_err(|e| e.to_string())?;
     router.resume_tasks().map_err(|e| e.to_string())?;
 
     let ctl_listener = bind_private_socket(&paths.ctl_sock)?;
     let data_listener = bind_private_socket(&paths.data_sock)?;
+    let lease_listener = lease_sock::bind(&paths.lease_sock);
     let owned_sockets = [
         (&paths.ctl_sock, socket_identity(&paths.ctl_sock)),
         (&paths.data_sock, socket_identity(&paths.data_sock)),
+        (&paths.lease_sock, socket_identity(&paths.lease_sock)),
     ];
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -95,6 +100,11 @@ async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String
 
     // Held for each reply due, so a daemon being replaced writes them all first.
     let replies: Arc<tokio::sync::RwLock<()>> = Arc::default();
+    let issuer = Arc::new(LeaseIssuer::new(paths.db_file.clone(), provider));
+    let lease_task = lease_listener.map(|listener| {
+        let (stop, replies) = (shutdown_rx.clone(), Arc::clone(&replies));
+        tokio::spawn(lease_sock::serve(listener, issuer, stop, replies))
+    });
     let ctl_replies = Arc::clone(&replies);
     let data_replies = Arc::clone(&replies);
     let ctl_router = Arc::clone(&router);
@@ -188,6 +198,9 @@ async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String
 
     let _ = ctl_task.await;
     let _ = data_task.await;
+    if let Some(task) = lease_task {
+        let _ = task.await;
+    }
     if let Some(ht) = http_task {
         let _ = ht.await;
     }

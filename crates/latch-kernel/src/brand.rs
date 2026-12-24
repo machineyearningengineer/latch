@@ -24,6 +24,9 @@ pub const CTL_SOCKET: &str = "ctl.sock";
 /// Agent data-plane Unix socket (`0600`).
 pub const DATA_SOCKET: &str = "data.sock";
 
+/// Unix socket (`0600`) where a browser adapter the agent started asks for its lease.
+pub const LEASE_SOCKET: &str = "lease.sock";
+
 /// Environment variable carrying an active lease token inside child processes.
 /// Operator commands on [`CTL_SOCKET`] hard-refuse execution when this is set.
 pub const LEASE_ENV: &str = "LATCH_LEASE";

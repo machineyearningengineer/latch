@@ -20,7 +20,7 @@ use crate::pipe::mcp::protocol::{
     fail_closed_server_request_reply, initialize_params,
 };
 use crate::process::disclaimed_command;
-use crate::provider::leases::LeaseIssuer;
+use crate::provider::{lease_wire::Asker, leases::LeaseIssuer};
 
 mod aside;
 mod cache;
@@ -58,7 +58,7 @@ impl StdioProcess {
     async fn spawn_and_init(
         route_key: &str,
         cfg: &RouteConfig,
-        leases: lease::Asker,
+        leases: Asker,
         stderr_ring: Arc<Mutex<VecDeque<String>>>,
     ) -> Result<Self, McpError> {
         let program = cfg.command.as_deref().ok_or_else(|| {
@@ -458,7 +458,7 @@ impl StdioMcpPool {
         cfg: &RouteConfig,
         ring: &Arc<Mutex<VecDeque<String>>>,
     ) -> Result<StdioProcess, McpError> {
-        let asker = lease::Asker(Arc::clone(&self.issuer), session);
+        let asker = Asker::Fronted(Arc::clone(&self.issuer), session);
         StdioProcess::spawn_and_init(route_key, cfg, asker, Arc::clone(ring)).await
     }
 
