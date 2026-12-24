@@ -2986,6 +2986,10 @@
         "parent_expires_at_ms": {
           "$ref": "#/$defs/Uint53",
           "description": "When the parent lease or grant expires: never earlier than expires_at_ms, and present only with parent_lease_id (schema.invalid otherwise). After the lease itself expires, the relay host keeps two kinds of connection open until this time, for status and events only (SEAM C1). Absent, it closes them when the lease expires."
+        },
+        "revocation_seq": {
+          "$ref": "#/$defs/Uint53",
+          "description": "The latest entry in the provider's revocation log when it issued this lease. An agent or identity revoke cuts a matching lease issued before it; absent, any such revoke does."
         }
       }
     },

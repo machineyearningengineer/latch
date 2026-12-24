@@ -315,6 +315,7 @@ export function checkSyncReply(
   reply: SyncReply,
   open: { key_id: string; seqs: number[]; nonces: string[]; state_seq: number },
 ): void
+export function revokeCuts(revoke: Revoke, lease: SessionLease): boolean
 export function checkPasskeyApproval(
   a: PasskeyApproval,
   held: { agent: string; ceremony: PasskeyCeremony },

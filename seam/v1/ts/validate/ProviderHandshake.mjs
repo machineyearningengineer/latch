@@ -1,7 +1,7 @@
 // Generated from seam/v1/seam.schema.json by scripts/seam/gen-ts.mjs. Do not edit.
 "use strict";
-export const validate = validate239;
-export default validate239;
+export const validate = validate240;
+export default validate240;
 const schema80 = {"oneOf":[{"type":"object","additionalProperties":false,"required":["type","generation","tool","capabilities","nonce","binding"],"properties":{"type":{"const":"hello"},"generation":{"$ref":"#/$defs/Generation"},"tool":{"$ref":"#/$defs/Tool"},"capabilities":{"$ref":"#/$defs/Capabilities"},"nonce":{"$ref":"#/$defs/Nonce"},"binding":{"$ref":"#/$defs/ChannelBinding"}}},{"type":"object","additionalProperties":false,"required":["type","generation","tool","capabilities","host_kid","nonce","proof"],"properties":{"type":{"const":"auth"},"generation":{"$ref":"#/$defs/Generation"},"tool":{"$ref":"#/$defs/Tool"},"capabilities":{"$ref":"#/$defs/Capabilities"},"host_kid":{"$ref":"#/$defs/KeyId"},"nonce":{"$ref":"#/$defs/Nonce"},"proof":{"$ref":"#/$defs/Signature"}}},{"type":"object","additionalProperties":false,"required":["type","channel_id","revocation_seq","proof"],"properties":{"type":{"const":"welcome"},"channel_id":{"$ref":"#/$defs/Id"},"revocation_seq":{"$ref":"#/$defs/Uint53"},"proof":{"$ref":"#/$defs/Signature"}}},{"type":"object","additionalProperties":false,"required":["type","tag"],"properties":{"type":{"const":"error"},"tag":{"$ref":"#/$defs/ErrorTag"},"message":{"$ref":"#/$defs/ErrorText"},"supported":{"$ref":"#/$defs/Generations"}}}]};
 const schema21 = {"type":"string","maxLength":12,"pattern":"^seam/v[1-9][0-9]{0,3}$"};
 const func1 = (s) => { let n = 0; for (const _c of s) n++; return n; };
@@ -616,10 +616,10 @@ return errors === 0;
 validate99.evaluated = {"items":true,"dynamicProps":false,"dynamicItems":false};
 
 
-function validate239(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
+function validate240(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
 let errors = 0;
-const evaluated0 = validate239.evaluated;
+const evaluated0 = validate240.evaluated;
 if(evaluated0.dynamicProps){
 evaluated0.props = undefined;
 }
@@ -1151,7 +1151,7 @@ else {
 vErrors.push(err16);
 }
 errors++;
-validate239.errors = vErrors;
+validate240.errors = vErrors;
 return false;
 }
 else {
@@ -1165,9 +1165,9 @@ vErrors = null;
 }
 }
 }
-validate239.errors = vErrors;
+validate240.errors = vErrors;
 evaluated0.props = props0;
 return errors === 0;
 }
-validate239.evaluated = {"dynamicProps":true,"dynamicItems":false};
+validate240.evaluated = {"dynamicProps":true,"dynamicItems":false};
 

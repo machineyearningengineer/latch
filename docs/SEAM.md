@@ -189,10 +189,14 @@ never sees, so latch cannot sign each one. Instead:
   soon as the relay host applies it (C5), whatever `parent_expires_at_ms`
   says. An expired parent sends no revoke, which is why the lease says when
   that is.
-- A revoke (C5) applies to every lease issued for its target, whenever it
-  was issued. Latch logs the revoke before it refuses further requests,
-  so a lease issued after the revoke is logged never exists, and one
-  issued before it is cut with the rest.
+- A revoke (C5) applies to every lease issued for its target before the
+  revoke was logged. The provider issues nothing more on the authority it
+  ended, so a later lease comes only from a new grant. A signed lease says
+  how far the log had got (`revocation_seq`), read in the same transaction
+  that records the lease. An `agent` or `identity` revoke cuts a matching
+  lease from an earlier position, or with none; a `lease` revoke always cuts.
+  Times are never compared, since a clock can go back (`revoke_cuts` /
+  `revokeCuts`).
 
 `fixtures/{accept,reject}/lease-*` pin each check and each refusal in
 order; both runners check them.
@@ -212,6 +216,16 @@ approvals, dispatch acks, revokes, revocation log answers, heartbeats,
 receipt acks and queries). [`seam/README.md`](../seam/README.md) gives the
 transcript.
 
+- On one machine the relay host connects to `provider.sock` in latch's state
+  directory, under the same rules as `lease.sock`: JSON lines, the same OS
+  user by peer credentials, binding `unix`, and it fails closed.
+- One relay host key may hold several channels at once, as when each browser
+  session opens its own. The provider answers a descriptor on the channel
+  that sent it, and sends heartbeats, revokes and approvals on all of them.
+  An `operation_id` is therefore unique across that key's sessions and
+  restarts, and a relay host ignores an approval for an operation it does not
+  hold. Any one of them may answer `receipt_query` for all, but only if it can
+  read every session's operation log; otherwise it does not answer.
 - Built-in mode: the same handshake, with relay's own grants and its own key
   as the provider key.
 - Grants never appear in `get_status`, argv, environment variables or
@@ -447,6 +461,8 @@ what they mean (Formal models).
 - Latch returns `allow`, `gate`, `deny` or `hide`, using standing grants and
   consequence defaults (latch PLAN L4). Built-in mode applies the same
   defaults in relay.
+- A `gate` decision expires when its gate does, so the relay host waits as
+  long as the inbox shows the question.
 - A `gate` approval is single-use and signed. It always binds the epoch,
   ticket and an expiry, and binds operation, origin, account, amount and
   destination when a **site adapter** can read them. Relay revalidates it

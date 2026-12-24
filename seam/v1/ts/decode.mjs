@@ -844,6 +844,20 @@ export function checkSyncReply(reply, open) {
 }
 
 /**
+ * Whether a revoke, an entry in the provider's log, cuts this lease payload. An
+ * agent or identity target cuts the leases issued before it was logged, by log
+ * position and never by clock; a lease without one is cut.
+ */
+export function revokeCuts(revoke, lease) {
+  const { target } = revoke
+  const before = lease.revocation_seq === undefined || lease.revocation_seq < revoke.seq
+  if (target.type === 'lease') return lease.lease_id === target.lease_id || lease.parent_lease_id === target.lease_id
+  if (target.type === 'agent') return before && lease.agent === target.agent
+  if (target.type === 'identity') return before && lease.identities.includes(target.identity)
+  return false
+}
+
+/**
  * The relay host's check of a verified passkey_approval against the ceremony
  * it would sign now ({agent, ceremony}), immediately before it signs. If it
  * passes and the outcome is approved, the host durably marks approval_id used

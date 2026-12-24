@@ -29,6 +29,7 @@ pub mod recipe;
 pub mod recipe_reject;
 pub mod reject;
 pub mod reject_more;
+pub mod revoke;
 pub mod suite;
 pub mod sync;
 pub mod sync_reject;
@@ -310,6 +311,7 @@ pub fn run(fixture: &Value, keys: &BTreeMap<String, VerifyingKey>) -> Result<(),
                 sync::run_reply(&reply, ctx, &trusted)?;
             }
         }
+        Target::Revoke => revoke::check(&value, ctx),
         Target::LeaseReply => {
             let reply: LeaseReply = from(&value);
             let offered: Vec<Capability> = from(&ctx["offered"]);

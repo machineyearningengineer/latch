@@ -2,7 +2,7 @@
 "use strict";
 export const validate = validate107;
 export default validate107;
-const schema42 = {"type":"object","additionalProperties":false,"required":["type","lease_id","agent","identities","scopes","session_key","issued_at_ms","expires_at_ms"],"properties":{"type":{"const":"session_lease"},"lease_id":{"$ref":"#/$defs/Id"},"parent_lease_id":{"$ref":"#/$defs/Id"},"agent":{"$ref":"#/$defs/AgentName"},"identities":{"$ref":"#/$defs/IdentityNames"},"scopes":{"$ref":"#/$defs/Scopes"},"session_key":{"$ref":"#/$defs/PublicKey"},"issued_at_ms":{"$ref":"#/$defs/Uint53"},"expires_at_ms":{"$ref":"#/$defs/Uint53"},"parent_expires_at_ms":{"$ref":"#/$defs/Uint53"}}};
+const schema42 = {"type":"object","additionalProperties":false,"required":["type","lease_id","agent","identities","scopes","session_key","issued_at_ms","expires_at_ms"],"properties":{"type":{"const":"session_lease"},"lease_id":{"$ref":"#/$defs/Id"},"parent_lease_id":{"$ref":"#/$defs/Id"},"agent":{"$ref":"#/$defs/AgentName"},"identities":{"$ref":"#/$defs/IdentityNames"},"scopes":{"$ref":"#/$defs/Scopes"},"session_key":{"$ref":"#/$defs/PublicKey"},"issued_at_ms":{"$ref":"#/$defs/Uint53"},"expires_at_ms":{"$ref":"#/$defs/Uint53"},"parent_expires_at_ms":{"$ref":"#/$defs/Uint53"},"revocation_seq":{"$ref":"#/$defs/Uint53"}}};
 const func17 = Object.prototype.hasOwnProperty;
 const schema35 = {"type":"string","maxLength":64,"pattern":"^[A-Za-z0-9_-]{1,64}$"};
 const func1 = (s) => { let n = 0; for (const _c of s) n++; return n; };
@@ -497,6 +497,19 @@ var valid0 = _errs11 === errors;
 }
 else {
 var valid0 = true;
+}
+if(valid0){
+if(data.revocation_seq !== undefined){
+const _errs12 = errors;
+if(!(validate93(data.revocation_seq, {instancePath:instancePath+"/revocation_seq",parentData:data,parentDataProperty:"revocation_seq",rootData,dynamicAnchors}))){
+vErrors = vErrors === null ? validate93.errors : vErrors.concat(validate93.errors);
+errors = vErrors.length;
+}
+var valid0 = _errs12 === errors;
+}
+else {
+var valid0 = true;
+}
 }
 }
 }

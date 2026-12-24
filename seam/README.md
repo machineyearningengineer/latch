@@ -127,6 +127,9 @@ when policy decides). `read_approved` (`readApproved`) says whether an
 approval covers a read; its fixtures have a `read_approval` and whether it is
 `approved`.
 
+`revoke_cuts` (`revokeCuts`) says whether a revoke cuts a lease. A `Revoke`
+fixture for it has the `lease` and whether it `cuts` in its context.
+
 `page_outcome` (`pageOutcome`) is what the relay host does with a request a
 page makes by itself: let it through, use up an approval, ask the provider,
 refuse, or report a WebSocket it could not stop. A `Descriptor` fixture for it has `page_host` (the host's state),

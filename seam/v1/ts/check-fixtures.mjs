@@ -91,6 +91,9 @@ function run(f) {
   } else if (f.message === 'Descriptor') {
     const deny = seam.leaseDenies(value, ctx.issued_leases[value.lease_id], nowMs)
     if (deny !== (ctx.deny ?? null)) throw new Error(`lease denies: got ${deny}, expected ${ctx.deny ?? null}`)
+  } else if (f.message === 'Revoke') {
+    const cuts = seam.revokeCuts(value, ctx.lease)
+    if (cuts !== ctx.cuts) throw new Error(`revoke cuts: got ${cuts}, expected ${ctx.cuts}`)
   } else if (f.message === 'LeaseReply') {
     seam.checkLeaseReply(value, ctx.request_id, ctx.offered)
   } else if (f.message === 'SyncToHost' && value.type === 'frame') {

@@ -1660,6 +1660,10 @@ export interface SessionLease {
    * A non-negative integer that JavaScript represents exactly (at most 2^53 - 1). Larger values, such as money, are decimal strings.
    */
   parent_expires_at_ms?: number;
+  /**
+   * A non-negative integer that JavaScript represents exactly (at most 2^53 - 1). Larger values, such as money, are decimal strings.
+   */
+  revocation_seq?: number;
 }
 /**
  * A person's single-use, signed answer to a passkey_request (seam.passkey). Carried as a signed envelope payload. It repeats the whole ceremony the person was shown and names the lease's agent. The relay host durably marks approval_id used before it signs, so one approval gives at most one assertion.
