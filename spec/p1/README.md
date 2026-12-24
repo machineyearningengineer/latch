@@ -174,7 +174,7 @@ by the revoke, and no held exchange that ended.
 | `revoke` | the driver takes in what latch has already written (a connection must not have closed before its end), then calls `HttpProxyState::revoke_lease`; every client connection, ended streams' included, must be seen closed within 10 s of the call, or the trace fails. The driver reads each to its end, so any byte after the revoke counts. An exchange waiting on the provider must be answered within the same 10 s while the provider still holds its answer, and that answer is its outcome. |
 | `read(r)` | the client takes the next frame: a chunk, the end, or the connection closing without it (the cut) |
 | `ask` | a request on `s3`; waiting while the STS call is held, else its outcome |
-| `answer` | (before the revoke only) the request must still be waiting on the STS; the STS's gate releases its answer (counted at release, before the mock writes it); the request's outcome |
+| `answer` | (before the revoke only) two separate checks: the request has not finished just before the driver opens the STS's gate, and once the request has ended the gate has released one more answer (counted at release, before the mock writes it). They do not show when latch received the answer, or that the request was still waiting when the gate opened. The request's outcome is compared |
 | relay actions, `tick` | nothing (lane D1) |
 
 | Field of `s.latch` | Observed as |
