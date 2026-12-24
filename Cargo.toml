@@ -6,6 +6,7 @@ members = [
     "crates/latch-disclaim",
     "crates/latch",
     "seam/v1/rust",
+    "spec/kani",
     "spec/connect",
     "xtask",
 ]

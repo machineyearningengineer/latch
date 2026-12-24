@@ -71,24 +71,8 @@ jobs:
           name: mutants-out
           path: mutants.out
 
-  kani-kernel:
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - name: Install Kani
-        run: |
-          cargo install --locked kani-verifier
-          cargo kani setup
-
-      - name: Verify latch-kernel Kani harnesses
-        run: cargo kani -p latch-kernel
-
   report:
-    needs: [fuzz-smoke, mutants-kernel, kani-kernel]
+    needs: [fuzz-smoke, mutants-kernel]
     if: failure() && github.event_name == 'schedule'
     runs-on: ubuntu-latest
     permissions:
@@ -100,9 +84,10 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          n=$(gh issue list --label nightly --state open --json number -q '.[0].number')
+          title="Nightly verification failed"
+          n=$(gh issue list --label nightly --state open --search "\"$title\" in:title" --json number,title -q "[.[] | select(.title == \"$title\")][0].number // empty")
           if [ -n "$n" ]; then
             gh issue comment "$n" --body "Failed again: $RUN_URL"
           else
-            gh issue create --label nightly --title "Nightly verification failed" --body "$RUN_URL"
+            gh issue create --label nightly --title "$title" --body "$RUN_URL"
           fi

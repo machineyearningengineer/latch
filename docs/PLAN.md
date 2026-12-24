@@ -41,7 +41,10 @@ browser, which reaches the many sites that have no API.
 - `crates/latch-kernel`: about 2.4k lines, no I/O, Apache-2.0. Eight proptest
   laws (`tests/proptest_laws.rs`), four cargo-fuzz targets on wire parsers,
   cargo-mutants, one Kani proof (`policy.rs`, verdict combination). The
-  nightly workflow runs them and passed (run 50610151237).
+  nightly workflow runs the fuzzers and mutants (run 50610151237). Kani,
+  pinned, runs in `assurance.yml`: the kernel's proof and lane M's bounded
+  harnesses (`spec/kani`, `cargo xtask kani`). L7 lists what they
+  prove and what is only tested.
 - Hub: 6-digit SPAKE2+ pairing, inbound CI OIDC (`hub/oidc.rs`), Ed25519
   leases with DPoP, PQC TLS 1.3, org spend caps, Touch ID and passkey gate
   approvals, revocation in under 100 ms.
@@ -369,8 +372,20 @@ ever needed.
   variable to one observed field. Counterexamples become regression tests.
 - CI: `quint test` and `quint verify` on every PR touching the modelled
   modules; longer runs nightly.
-- Kani proofs for all eight kernel laws; Verus where a law must hold with no
-  bound (money, attenuation).
+- Kani proofs of the kernel laws, each within the bounds in
+  `spec/kani/README.md`; Verus where a law must hold with no bound (money,
+  attenuation).
+  - Proven: fail-closed needs (2), canonical paths (3), traversal (4), tool ID
+    wire names (5) and the hop witness (7).
+  - Proven in part. Intersection (1): for two policies of one layer each, it is
+    commutative and idempotent and never more permissive in verdict or cap.
+    Attenuation (6): for one caveat and no needs, with a root that grants all
+    routes and a caveat that grants none; and the wire codec for chains that
+    name no route. Money (8): a currency matches
+    itself and no other.
+  - Only tested: that intersection is associative, and policies of more than
+    one layer; encoding, decoding or verifying a chain that names a route; that
+    a formatted amount parses back to itself; what one HTTP rule decides. #172 tracks these.
 - Keep fuzzing, mutants and nightly.
 
 ### L8. Docs
