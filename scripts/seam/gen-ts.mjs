@@ -60,6 +60,7 @@ const messages = [
   'SyncFrame',
   'SyncReply',
   'Member',
+  'PasskeyApproval',
   'SiteRecipe',
   'JarContents',
 ]
@@ -82,6 +83,10 @@ const inline = (code) => {
     if (!helpers[mod]) throw new Error(`gen-ts: no inline helper for ajv/dist/runtime/${mod}`)
     return `const ${name} = ${helpers[mod]};`
   })
+  // Nothing reads what an error says, only whether there is one, and the
+  // details are half the code. Each error object is on a line of its own.
+  code = code.replace(/^((?:const err\d+ = |validate\d+\.errors = \[))\{instancePath\b.*,schemaPath:.*\}(\]?;)$/gm, '$1{}$2')
+  if (code.includes('schemaPath:')) throw new Error('gen-ts: an error object kept its details')
   if (code.includes('require(')) throw new Error('gen-ts: generated validators still require a runtime module')
   return code
 }
