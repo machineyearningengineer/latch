@@ -335,6 +335,8 @@ pub async fn run_interactive_login(
     store
         .put_or_cas_secret(account.id, existing_gen, &sealed, now_unix_ms())?
         .stored()?;
+    // This login has its own token, so an older one held for a move is of no more use.
+    store.drop_fence(account.id)?;
 
     // Pin discovered RFC 9728 issuer + token_origin onto the account row.
     let token_origin = Url::parse(&discovered.token_endpoint)

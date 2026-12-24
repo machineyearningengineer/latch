@@ -12,6 +12,7 @@ use zeroize::Zeroizing;
 
 use crate::custody::crypto::MasterKey;
 use crate::custody::http::{build_safe_client, validate_outbound_url};
+use crate::custody::moving::settle_command;
 use crate::custody::oauth::now_unix_ms;
 use crate::custody::{CustodyError, OAuthTokenSet};
 use crate::secret::SecretBytes;
@@ -118,17 +119,19 @@ impl RefreshCoordinator {
         // Fast path without taking refresh lock if token is still fresh and not forced.
         let observed_gen = {
             let store = Store::open(db_path)?;
-            let Some(row) = store.get_secret(account_id)? else {
-                return Err(CustodyError::AuthRequired {
-                    route_key: route_key.to_owned(),
-                });
-            };
-            let tokens = decode_tokens(master_key, account_id, &row.ciphertext)?;
-            if !force && !is_expiring(&tokens, now_unix_ms()) {
-                let token = SecretBytes::from_vec(tokens.access_token.into_bytes());
-                return Ok((token, row.ciphertext));
+            match store.get_secret(account_id)? {
+                Some(row) => {
+                    let tokens = decode_tokens(master_key, account_id, &row.ciphertext)?;
+                    if !force && !is_expiring(&tokens, now_unix_ms()) {
+                        let token = SecretBytes::from_vec(tokens.access_token.into_bytes());
+                        return Ok((token, row.ciphertext));
+                    }
+                    row.generation
+                }
+                // On its way to another machine: once the move ends, it may be back.
+                None if store.fence_of(account_id)?.is_some() => i64::MAX,
+                None => return Err(no_token(&store, account_id, route_key)),
             }
-            row.generation
         };
 
         // A caller dropped while it waits for either lock, as when an agent cancels its call,
@@ -141,9 +144,7 @@ impl RefreshCoordinator {
         let (current_gen, current_tokens) = {
             let store = Store::open(db_path)?;
             let Some(row) = store.get_secret(account_id)? else {
-                return Err(CustodyError::AuthRequired {
-                    route_key: route_key.to_owned(),
-                });
+                return Err(no_token(&store, account_id, route_key));
             };
             let tokens = decode_tokens(master_key, account_id, &row.ciphertext)?;
             if (row.generation > observed_gen || !force) && !is_expiring(&tokens, now_unix_ms()) {
@@ -343,6 +344,19 @@ pub fn reopen_refreshes() {
 /// before latch stored the new one. True if none is left.
 pub async fn close_refreshes(wait: Duration) -> bool {
     ADMISSION.drain(true, wait).await
+}
+
+/// Why the account has no token to use: it is held for an unsettled move, or needs a login.
+fn no_token(store: &Store, account_id: [u8; 16], route_key: &str) -> CustodyError {
+    let route_key = route_key.to_owned();
+    match store.fence_of(account_id) {
+        Ok(Some(fence)) => CustodyError::Held {
+            settle: settle_command(&fence.destination, &route_key),
+            route_key,
+        },
+        Ok(None) => CustodyError::AuthRequired { route_key },
+        Err(e) => e.into(),
+    }
 }
 
 fn is_expiring(tokens: &OAuthTokenSet, now_ms: i64) -> bool {

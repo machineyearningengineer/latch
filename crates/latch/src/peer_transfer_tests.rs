@@ -1,0 +1,177 @@
+//! A move between this version and one from before transfer IDs. The login stays where it is, and
+//! all else is copied.
+
+use super::*;
+use crate::config::UserConfig;
+use crate::store::UpsertAccount;
+
+const CODE: &str = "482-910";
+
+struct Laptop {
+    paths: StatePaths,
+    key: MasterKey,
+}
+
+impl Laptop {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!("latch-peer-{}", uuid::Uuid::now_v7()));
+        let paths = StatePaths::from_root(root, None);
+        paths.ensure_dirs().unwrap();
+        let key = MasterKey::generate().unwrap();
+        Self { paths, key }
+    }
+
+    /// With a login for `linear` and an API key for `openai`.
+    fn with_secrets() -> Self {
+        let laptop = Self::new();
+        let config = "[routes.linear]\nkind = \"oauth2\"\nurl = \"https://mcp.example\"\n\
+             [routes.openai]\nkind = \"api-key\"\nurl = \"https://api.example\"\n";
+        let config: UserConfig = toml::from_str(config).unwrap();
+        config.save(&laptop.paths.config_file).unwrap();
+        let mut store = Store::open(&laptop.paths.db_file).unwrap();
+        let owner_id = store.ensure_local_owner(1).unwrap();
+        for (route_key, kind) in [("linear", "oauth2"), ("openai", "api-key")] {
+            let account = store
+                .upsert_account(&UpsertAccount {
+                    owner_id,
+                    route_key,
+                    kind,
+                    destination_origin: "https://mcp.example",
+                    issuer: None,
+                    token_origin: None,
+                    config_json: "{}",
+                    now_ms: 1,
+                })
+                .unwrap();
+            let sealed = laptop.key.seal(&account.id, b"secret").unwrap();
+            store.take(&[], &[(account.id, sealed)], 1).unwrap();
+        }
+        laptop
+    }
+
+    fn has(&self, route: &str) -> bool {
+        let store = Store::open(&self.paths.db_file).unwrap();
+        let owner = store.ensure_local_owner(1).unwrap();
+        let account = store.get_account(owner, route).unwrap();
+        account.is_some_and(|a| store.get_secret(a.id).unwrap().is_some())
+    }
+
+    fn holds_none(&self) -> bool {
+        let store = Store::open(&self.paths.db_file).unwrap();
+        let owner = store.ensure_local_owner(1).unwrap();
+        store.fences(owner).unwrap().is_empty()
+    }
+}
+
+impl Drop for Laptop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.paths.root);
+    }
+}
+
+async fn line(reader: &mut BufReader<TcpStream>) -> serde_json::Value {
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    serde_json::from_str(&line).unwrap()
+}
+
+async fn say(stream: &mut BufReader<TcpStream>, value: &serde_json::Value) {
+    write_json_line(stream.get_mut(), value).await.unwrap();
+}
+
+fn text(value: &serde_json::Value) -> [u8; 32] {
+    let bytes = URL_SAFE_NO_PAD.decode(value.as_str().unwrap()).unwrap();
+    bytes.try_into().unwrap()
+}
+
+#[tokio::test]
+async fn an_older_receiver_gets_everything_but_the_login() {
+    let laptop = Laptop::with_secrets();
+    let handle = start_peer_transfer_server(
+        laptop.paths.clone(),
+        laptop.key.clone(),
+        "127.0.0.1:0".parse().unwrap(),
+        PEER_WAIT,
+        LocalExportOptions {
+            route_filter: Vec::new(),
+            move_oauth: true,
+        },
+        Some(CODE),
+    )
+    .await
+    .unwrap();
+
+    // The receiver of the version before: no `hello`, and an unsealed answer.
+    let mut peer = BufReader::new(TcpStream::connect(handle.addr).await.unwrap());
+    let code = normalize_pairing_code(CODE).unwrap();
+    let (client, share) = SpakeClient::start(&code, PEER_CONTEXT).unwrap();
+    let share = URL_SAFE_NO_PAD.encode(share);
+    say(&mut peer, &serde_json::json!({ "share_a_b64": share })).await;
+    let challenge = line(&mut peer).await;
+    let session = client
+        .finish(
+            &text(&challenge["share_b_b64"]),
+            &text(&challenge["confirm_b_b64"]),
+        )
+        .unwrap();
+    let confirm = URL_SAFE_NO_PAD.encode(session.confirm_a);
+    say(&mut peer, &serde_json::json!({ "confirm_a_b64": confirm })).await;
+    let sealed: PeerBundleMsg = serde_json::from_value(line(&mut peer).await).unwrap();
+    let bundle: LocalCloneBundle = unseal(&session.session_key, PEER_CONTEXT, &sealed).unwrap();
+    say(&mut peer, &serde_json::json!({ "ok": true })).await;
+
+    assert_eq!(bundle.static_secrets.len(), 1);
+    assert_eq!(bundle.oauth_routes, ["linear"]);
+    assert!(bundle.oauth_secrets.is_empty() && bundle.transfers.is_empty());
+    let report = handle.result_rx.await.unwrap().unwrap();
+    assert!(report.oauth_moved.is_empty());
+    assert_eq!(report.oauth_not_moved[0].route, "linear");
+    assert!(report.oauth_not_moved[0].reason.contains("Update latch"));
+    assert!(laptop.has("linear") && laptop.holds_none());
+}
+
+#[tokio::test]
+async fn an_older_sender_keeps_its_login() {
+    let (old, new) = (Laptop::with_secrets(), Laptop::new());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = format!("{CODE}@{}", listener.local_addr().unwrap());
+    let sender = async {
+        let mut peer = BufReader::new(listener.accept().await.unwrap().0);
+        let code = normalize_pairing_code(CODE).unwrap();
+        let (_, _, verifier) = SpakeVerifier::from_code(&code, PEER_CONTEXT);
+        let share_a = text(&line(&mut peer).await["share_a_b64"]);
+        let (share_b, session) =
+            crate::hub::spake2::respond_spake_once(&verifier, PEER_CONTEXT, &share_a).unwrap();
+        let challenge = serde_json::json!({
+            "share_b_b64": URL_SAFE_NO_PAD.encode(share_b),
+            "confirm_b_b64": URL_SAFE_NO_PAD.encode(session.confirm_b),
+        });
+        say(&mut peer, &challenge).await;
+        assert_eq!(
+            text(&line(&mut peer).await["confirm_a_b64"]),
+            session.confirm_a
+        );
+        // The version before sent the login with nothing to name its transfer. An archive still
+        // has it so.
+        let opts = LocalExportOptions {
+            route_filter: Vec::new(),
+            move_oauth: true,
+        };
+        let (prepared, _) =
+            prepare_local_bundle(&old.paths, &old.key, &opts, ExportTo::Archive).await?;
+        assert_eq!(prepared.bundle.oauth_secrets.len(), 1);
+        let bundle = seal(&session.session_key, PEER_CONTEXT, &prepared.bundle)?;
+        write_json_line(peer.get_mut(), &bundle).await?;
+        Ok::<_, String>(line(&mut peer).await)
+    };
+    let (ack, received) = tokio::join!(
+        sender,
+        receive_peer_transfer(&target, &new.paths, &new.key, false)
+    );
+    // The version before keeps its login when the answer is no.
+    assert_eq!(ack.unwrap()["ok"], false);
+    let report = received.unwrap();
+    assert_eq!(report.oauth_refused, ["linear"]);
+    assert!(report.oauth_restored.is_empty());
+    assert!(new.has("openai") && !new.has("linear"));
+}

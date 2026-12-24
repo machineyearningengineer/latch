@@ -5,13 +5,10 @@
 //! Each trace starts two real sides with their own databases and keys, a
 //! provider that rotates refresh tokens, and a relay between the two sides.
 //! The provider decides a refresh as it arrives and answers when the trace
-//! stores it. The relay holds the request or the confirmation until the trace
-//! delivers or loses it. After each step the fields of `s.latch` are compared
-//! with the tokens both databases hold and with what the provider issued.
-//!
-//! The model's `twoAuthorities` and `possessionLost` are known bugs in latch,
-//! so a trace that reaches them records what latch does, not what it should
-//! (`spec/p2/README.md`).
+//! stores it. The relay holds each offer and each answer until the trace
+//! delivers, delays or loses it. After each step the fields of `s.latch` are
+//! compared with the tokens both databases hold, usable and fenced, and with
+//! what the provider issued.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -20,29 +17,28 @@
     dead_code
 )]
 
+#[path = "p2/side.rs"]
+mod side;
 #[path = "p2/wire.rs"]
 mod wire;
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use latch::config::{StatePaths, UserConfig};
-use latch::custody::OAuthTokenSet;
-use latch::custody::crypto::{MasterKey, load_or_create_master_key};
+use latch::config::StatePaths;
 use latch::custody::oauth::now_unix_ms;
 use latch::custody::refresh::RefreshCoordinator;
 use latch::hub::custody_sync::push_routes_to_hub;
 use latch::hub::server::start_hub_server;
 use latch::local_clone::{LocalExportOptions, receive_peer_transfer, start_peer_transfer_server};
 use latch::pipe::tunnel::pair_with_hub;
-use latch::store::{Store, UpsertAccount};
 use quint_connect::{Driver, Result, State, Step, quint_run, switch};
 use serde::Deserialize;
-use tokio::sync::watch;
+use side::{Side, laptop, log_in, side};
 use tokio::task::JoinHandle;
-use wire::{Confirms, Gate, Held, Provider, Relay, WAIT};
+use uuid::Uuid;
+use wire::{Conn, Gate, Provider, Relay, Source, WAIT};
 
 const ROUTE: &str = "linear";
 const CODE: &str = "482-910";
@@ -51,158 +47,58 @@ const CODE: &str = "482-910";
 #[derive(Debug, PartialEq, Eq, Deserialize)]
 struct Latch {
     holds: BTreeMap<String, i64>,
+    fenced: BTreeMap<String, i64>,
     newest: i64,
     refused: bool,
-}
-
-/// One machine's custody: its database, key and refreshes.
-struct Side {
-    db: PathBuf,
-    owner: [u8; 16],
-    key: MasterKey,
-    refresh: RefreshCoordinator,
-    /// A refresh the provider has decided, and latch's call waiting for it.
-    under_way: Option<(Held, JoinHandle<()>)>,
-}
-
-impl Side {
-    fn account(&self) -> Option<[u8; 16]> {
-        let store = Store::open(&self.db).unwrap();
-        let account = store.get_account(self.owner, ROUTE).unwrap();
-        account.map(|a| a.id)
-    }
-
-    /// The number of the refresh token stored, or 0 for none.
-    fn holds(&self) -> i64 {
-        let Some(id) = self.account() else { return 0 };
-        let store = Store::open(&self.db).unwrap();
-        let Some(row) = store.get_secret(id).unwrap() else {
-            return 0;
-        };
-        let plain = self.key.unseal(&id, &row.ciphertext).unwrap();
-        let tokens: OAuthTokenSet = serde_json::from_slice(plain.as_slice()).unwrap();
-        let refresh = tokens.refresh_token.unwrap();
-        let n = refresh.strip_prefix("rt-").unwrap().parse().unwrap();
-        assert_eq!(tokens.access_token, format!("at-{n}"), "one token set");
-        n
-    }
-
-    /// How often the stored secret was written, or None.
-    fn generation(&self) -> Option<i64> {
-        let store = Store::open(&self.db).unwrap();
-        store
-            .get_secret(self.account()?)
-            .unwrap()
-            .map(|s| s.generation)
-    }
-
-    /// Starts a refresh as a request to the upstream does after a 401.
-    fn ask(&self) -> JoinHandle<()> {
-        let (refresh, db, key) = (self.refresh.clone(), self.db.clone(), self.key.clone());
-        let id = self.account().unwrap();
-        tokio::spawn(async move {
-            // What it returns, a token or that a login is needed, is not
-            // modelled; what it stores is.
-            let _ = refresh
-                .get_or_refresh_bearer(&db, &key, id, ROUTE, true, true)
-                .await;
-        })
-    }
 }
 
 /// How the two sides move the token.
 enum Mover {
     Hub { relay: Relay },
-    Peer { to: StatePaths },
+    Peer { paths: BTreeMap<String, StatePaths> },
 }
 
 type Reports = JoinHandle<std::result::Result<Vec<String>, String>>;
 
-/// A transfer under way: what the source will report, and the relay's gate
-/// once the source has read its token.
+/// The command under way.
 struct Moving {
+    from: String,
+    transfer: Uuid,
+    /// What the source will report.
     source: Reports,
-    gate: Option<watch::Sender<Gate>>,
-    /// Laptop to laptop, the relay and what the destination will report.
-    receiver: Option<(Relay, Reports)>,
+    /// The connection with the offer, and after it the one that calls it off.
+    conn: Conn,
+    /// Laptop to laptop, what the destination will report.
+    receiver: Option<Reports>,
+}
+
+/// An offer whose source is gone.
+struct Late {
+    to: String,
+    transfer: Uuid,
+    conn: Conn,
+    receiver: Option<Reports>,
 }
 
 struct World {
     _dir: tempfile::TempDir,
     provider: Provider,
-    from: StatePaths,
     sides: BTreeMap<String, Side>,
     mover: Mover,
     moving: Option<Moving>,
+    /// Every transfer in the order it began: the model's IDs count them.
+    begun: Vec<Uuid>,
+    late: Vec<Late>,
+    /// Delivered late, and still open.
+    done: Vec<Conn>,
 }
 
-fn laptop(root: PathBuf) -> (StatePaths, MasterKey) {
-    let key_file = root.join("master.key");
-    let paths = StatePaths::from_root(root.clone(), Some(key_file.clone()));
-    paths.ensure_dirs().unwrap();
-    let key = load_or_create_master_key(&root, Some(&key_file)).unwrap();
-    (paths, key)
+fn other(host: &str) -> &'static str {
+    if host == "a" { "b" } else { "a" }
 }
 
-fn side(paths: &StatePaths, key: &MasterKey) -> Side {
-    let store = Store::open(&paths.db_file).unwrap();
-    Side {
-        db: paths.db_file.clone(),
-        owner: store.ensure_local_owner(now_unix_ms()).unwrap(),
-        key: key.clone(),
-        refresh: RefreshCoordinator::new(paths.lock_dir.clone()).unwrap(),
-        under_way: None,
-    }
-}
-
-/// Stores the family's first token for one OAuth route, as a login does.
-fn log_in(paths: &StatePaths, key: &MasterKey, provider: SocketAddr) {
-    let config =
-        format!("[routes.{ROUTE}]\nkind = \"oauth2\"\nurl = \"https://mcp.example/mcp\"\n");
-    let config: UserConfig = toml_config(&config);
-    config.save(&paths.config_file).unwrap();
-    let mut store = Store::open(&paths.db_file).unwrap();
-    let now = now_unix_ms();
-    let endpoint = format!("http://{provider}/token");
-    let account = store
-        .upsert_account(&UpsertAccount {
-            owner_id: store.ensure_local_owner(now).unwrap(),
-            route_key: ROUTE,
-            kind: "oauth2",
-            destination_origin: "https://mcp.example",
-            issuer: None,
-            token_origin: None,
-            config_json: "{}",
-            now_ms: now,
-        })
-        .unwrap();
-    let tokens = OAuthTokenSet {
-        access_token: "at-1".to_owned(),
-        refresh_token: Some("rt-1".to_owned()),
-        token_type: "Bearer".to_owned(),
-        expires_at_ms: Some(now + 3_600_000),
-        scope: None,
-        client_id: "cid".to_owned(),
-        client_secret: None,
-        token_endpoint: endpoint,
-        token_endpoint_auth_method: "none".to_owned(),
-        issuer: "https://idp.example".to_owned(),
-    };
-    let sealed = key
-        .seal(&account.id, &serde_json::to_vec(&tokens).unwrap())
-        .unwrap();
-    store
-        .put_or_cas_secret(account.id, None, &sealed, now)
-        .unwrap()
-        .stored()
-        .unwrap();
-}
-
-fn toml_config(text: &str) -> UserConfig {
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("config.toml");
-    std::fs::write(&file, text).unwrap();
-    UserConfig::load(&file).unwrap()
+async fn soon<T>(what: &str, task: impl Future<Output = T>) -> T {
+    tokio::time::timeout(WAIT, task).await.expect(what)
 }
 
 impl World {
@@ -211,24 +107,29 @@ impl World {
         let provider = Provider::start().await;
         let (from, key) = laptop(dir.path().join("a"));
         log_in(&from, &key, provider.addr);
-        let (dst, mover) = if via_hub {
+        let a = side(&from, &key);
+        let (b, mover) = if via_hub {
             hub(dir.path().join("hub"), &from).await
         } else {
             let (to, key) = laptop(dir.path().join("b"));
-            (side(&to, &key), Mover::Peer { to })
+            let b = side(&to, &key);
+            let paths = BTreeMap::from([("a".to_owned(), from), ("b".to_owned(), to)]);
+            (b, Mover::Peer { paths })
         };
-        let sides = BTreeMap::from([
-            ("src".to_owned(), side(&from, &key)),
-            ("dst".to_owned(), dst),
-        ]);
         Self {
             _dir: dir,
             provider,
-            from,
-            sides,
+            sides: BTreeMap::from([("a".to_owned(), a), ("b".to_owned(), b)]),
             mover,
             moving: None,
+            begun: Vec::new(),
+            late: Vec::new(),
+            done: Vec::new(),
         }
+    }
+
+    fn via_hub(&self) -> bool {
+        matches!(self.mover, Mover::Hub { .. })
     }
 
     /// One action of the model.
@@ -236,40 +137,40 @@ impl World {
         match action.split_once(' ') {
             Some(("ask", host)) => self.ask(host).await,
             Some(("store", host)) => self.store(host).await,
-            None if action == "read" => self.read().await,
-            None if action == "activate" => self.activate().await,
-            None if action == "ack" => {
-                let moved = self.finish(Gate::Open).await.unwrap();
-                assert_eq!(moved, [ROUTE], "the source reports the move");
-            }
-            None if action == "lose" => self.lost().await,
-            None if action == "drop" => self.lost().await,
+            Some(("send", host)) => self.send(host).await,
+            Some(("arrive", id)) => self.arrive(id.parse().unwrap()).await,
+            None if action == "deliver" => self.deliver().await,
+            None if action == "reply" || action == "calledOff" => self.answered().await,
+            None if action == "cut" => self.fail(Gate::Cut).await,
+            None if action == "delay" => self.fail(Gate::Late).await,
+            None if action == "loseReply" => self.fail(Gate::Cut).await,
+            None if action == "callOff" => self.call_off().await,
+            None if action == "giveUp" => self.give_up().await,
             _ => panic!("unknown action {action}"),
         }
     }
 
-    /// The source reads its token and starts to send it.
-    async fn read(&mut self) {
-        self.begin().await;
-        self.offered().await;
+    /// A person moves the token, and the relay holds the offer.
+    async fn send(&mut self, from: &str) {
+        let start = self.start_move(from).await;
+        self.offered(from, start).await;
     }
 
-    /// A person starts a move. For a laptop, the other one connects too.
-    async fn begin(&mut self) {
-        let (from, key) = (self.from.clone(), self.sides["src"].key.clone());
-        self.moving = Some(match &self.mover {
-            Mover::Hub { .. } => Moving {
-                source: tokio::spawn(async move {
-                    push_routes_to_hub(&from, &key, "team", &[], false, false)
-                        .await
-                        .map(|report| report.oauth_handed_off)
-                }),
-                gate: None,
-                receiver: None,
-            },
-            Mover::Peer { to } => {
+    /// Runs the commands. For a laptop, the other one connects too.
+    async fn start_move(&mut self, from: &str) -> (Reports, Option<Reports>, Option<Relay>) {
+        let key = self.sides[from].key.clone();
+        match &self.mover {
+            Mover::Hub { .. } => {
+                let paths = self.sides[from].paths();
+                let source = tokio::spawn(async move {
+                    let pushed = push_routes_to_hub(&paths, &key, "team", &[], false, false).await;
+                    pushed.map(|report| report.oauth_handed_off)
+                });
+                (source, None, None)
+            }
+            Mover::Peer { paths } => {
                 let handle = start_peer_transfer_server(
-                    from,
+                    paths[from].clone(),
                     key,
                     "127.0.0.1:0".parse().unwrap(),
                     WAIT * 3,
@@ -281,74 +182,175 @@ impl World {
                 )
                 .await
                 .unwrap();
-                let relay = Relay::start(handle.addr, Confirms::ClientThirdLine, Gate::Shut).await;
+                let relay = Relay::start(handle.addr, Source::Server).await;
                 let target = format!("{CODE}@{}", relay.addr);
-                let (to, key) = (to.clone(), self.sides["dst"].key.clone());
+                let to = other(from);
+                let (paths, key) = (paths[to].clone(), self.sides[to].key.clone());
                 let receiver = tokio::spawn(async move {
-                    let report = receive_peer_transfer(&target, &to, &key, false).await;
+                    let report = receive_peer_transfer(&target, &paths, &key, false).await;
                     report.map(|r| r.oauth_restored)
                 });
-                Moving {
-                    source: tokio::spawn(async move {
-                        handle.result_rx.await.unwrap().map(|r| r.oauth_moved)
-                    }),
-                    gate: None,
-                    receiver: Some((relay, receiver)),
-                }
+                let source =
+                    tokio::spawn(
+                        async move { handle.result_rx.await.unwrap().map(|r| r.oauth_moved) },
+                    );
+                (source, Some(receiver), Some(relay))
             }
+        }
+    }
+
+    async fn offered(
+        &mut self,
+        from: &str,
+        (source, receiver, relay): (Reports, Option<Reports>, Option<Relay>),
+    ) {
+        let mut conn = match (&mut self.mover, relay) {
+            (_, Some(mut relay)) => relay.next().await,
+            (Mover::Hub { relay }, _) => {
+                // First the push asks whether the Hub knows transfers.
+                relay.next().await.set(Gate::Open);
+                relay.next().await
+            }
+            _ => unreachable!(),
+        };
+        if self.via_hub() {
+            conn.set(Gate::Greet);
+        }
+        conn.held().await;
+        let transfer = self.sides[from].fenced().1.expect("fenced as it is sent");
+        if !self.begun.contains(&transfer) {
+            self.begun.push(transfer);
+        }
+        self.moving = Some(Moving {
+            from: from.to_owned(),
+            transfer,
+            source,
+            conn,
+            receiver,
         });
     }
 
-    fn relay(&mut self) -> (&mut Relay, &mut Option<watch::Sender<Gate>>) {
-        let moving = self.moving.as_mut().expect("a move began");
-        let relay = match (&mut self.mover, &mut moving.receiver) {
-            (_, Some((relay, _))) | (Mover::Hub { relay }, _) => relay,
-            _ => unreachable!(),
-        };
-        (relay, &mut moving.gate)
-    }
-
-    async fn offered(&mut self) {
-        let (relay, gate) = self.relay();
-        *gate = Some(relay.offered().await);
-    }
-
-    /// The destination stores the token. The confirmation stays in the relay.
-    async fn activate(&mut self) {
-        let moving = self.moving.as_mut().expect("read ran");
-        let dst = &self.sides["dst"];
-        let before = dst.generation();
-        let gate = moving.gate.as_ref().unwrap();
-        gate.send(Gate::Request).unwrap();
-        if let Some((_, receiver)) = &mut moving.receiver {
-            let restored = tokio::time::timeout(WAIT, receiver).await;
-            assert_eq!(restored.unwrap().unwrap().unwrap(), [ROUTE]);
-        } else {
-            let stored = async {
-                while dst.generation() == before {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            };
-            tokio::time::timeout(WAIT, stored)
-                .await
-                .expect("the Hub stores the token");
-        }
-        assert_ne!(dst.generation(), before);
+    /// The destination gets the offer. Its answer stays in the relay.
+    async fn deliver(&mut self) {
+        let moving = self.moving.as_mut().expect("send ran");
+        moving.conn.set(Gate::Request);
+        let to = other(&moving.from);
+        received(moving.receiver.take()).await;
+        self.sides[to].decided(moving.transfer).await;
         assert!(!moving.source.is_finished(), "the source waits for a reply");
     }
 
-    async fn finish(&mut self, gate: Gate) -> std::result::Result<Vec<String>, String> {
-        let moving = self.moving.take().expect("read ran");
-        moving.gate.unwrap().send(gate).unwrap();
-        tokio::time::timeout(WAIT, moving.source)
-            .await
-            .expect("the source reports")
-            .unwrap()
+    /// The source gets the answer, and reports as moved what the other side took.
+    async fn answered(&mut self) {
+        let moving = self.moving.take().expect("send ran");
+        // A token that came back meanwhile is not this move's to report.
+        let came_back = self.sides[&moving.from].fenced().1 != Some(moving.transfer);
+        moving.conn.set(Gate::Open);
+        let report = soon("the source reports", moving.source).await.unwrap();
+        if came_back {
+            return;
+        }
+        let held = self.sides[&moving.from].holds();
+        match report {
+            Ok(moved) if held == 0 => assert_eq!(moved, [ROUTE]),
+            Ok(moved) => assert!(moved.is_empty(), "reported as moved: {moved:?}"),
+            Err(e) => {
+                assert_eq!(e.contains("did move"), held == 0, "{e}");
+                assert_eq!(e.contains("was not moved"), held != 0, "{e}");
+            }
+        }
     }
 
-    async fn lost(&mut self) {
-        let reported = self.finish(Gate::Cut).await;
-        assert!(reported.is_err(), "reported as moved: {reported:?}");
+    /// The connection breaks. A push goes on to call the transfer off.
+    async fn fail(&mut self, gate: Gate) {
+        let mut moving = self.moving.take().expect("send ran");
+        moving.conn.set(gate);
+        if gate == Gate::Late {
+            let next = match &mut self.mover {
+                Mover::Hub { relay } => Some(relay.next().await),
+                Mover::Peer { .. } => None,
+            };
+            let receiver = moving.receiver.take();
+            let conn = match next {
+                Some(next) => std::mem::replace(&mut moving.conn, next),
+                None => {
+                    self.reports_held(moving.source).await;
+                    self.late.push(Late {
+                        to: other(&moving.from).to_owned(),
+                        transfer: moving.transfer,
+                        conn: moving.conn,
+                        receiver,
+                    });
+                    return;
+                }
+            };
+            self.late.push(Late {
+                to: other(&moving.from).to_owned(),
+                transfer: moving.transfer,
+                conn,
+                receiver,
+            });
+            self.moving = Some(moving);
+            return;
+        }
+        if let Mover::Hub { relay } = &mut self.mover {
+            moving.conn = relay.next().await;
+            self.moving = Some(moving);
+            return;
+        }
+        if let Some(receiver) = moving.receiver.take() {
+            let received = soon("the receiver reports", receiver).await.unwrap();
+            assert!(received.is_err(), "received: {received:?}");
+        }
+        self.reports_held(moving.source).await;
+    }
+
+    /// The source ends without an answer: an error that names the command to run.
+    async fn reports_held(&self, source: Reports) {
+        let error = soon("the source reports", source).await.unwrap();
+        let error = error.expect_err("nothing confirmed the move");
+        let command = if self.via_hub() {
+            "`latch push team linear`"
+        } else {
+            "`latch send --move-oauth --route linear`"
+        };
+        assert!(error.contains(command), "{error}");
+    }
+
+    async fn call_off(&mut self) {
+        let moving = self.moving.as_ref().expect("the push failed");
+        moving.conn.set(Gate::Request);
+        self.sides[other(&moving.from)]
+            .decided(moving.transfer)
+            .await;
+    }
+
+    async fn give_up(&mut self) {
+        let moving = self.moving.take().expect("the push failed");
+        moving.conn.set(Gate::Cut);
+        self.reports_held(moving.source).await;
+    }
+
+    /// The process that moves the token is killed. The offer goes no further.
+    async fn kill(&mut self) {
+        let moving = self.moving.take().expect("send ran");
+        moving.source.abort();
+        let _ = moving.source.await;
+        moving.conn.set(Gate::Cut);
+    }
+
+    async fn arrive(&mut self, id: usize) {
+        let transfer = self.begun[id - 1];
+        let at = self.late.iter().position(|l| l.transfer == transfer);
+        let late = self.late.remove(at.expect("delay ran"));
+        late.conn.set(Gate::Request);
+        received(late.receiver).await;
+        self.sides[&late.to].decided(transfer).await;
+        if self.via_hub() {
+            // What it does to a transfer already decided would show by now.
+            tokio::time::sleep(LATE).await;
+        }
+        self.done.push(late.conn);
     }
 
     async fn ask(&mut self, host: &str) {
@@ -361,7 +363,18 @@ impl World {
         let side = self.sides.get_mut(host).unwrap();
         let (held, call) = side.under_way.take().expect("ask ran");
         held.send(()).unwrap();
-        tokio::time::timeout(WAIT, call).await.unwrap().unwrap();
+        soon("the refresh ends", call).await.unwrap();
+    }
+}
+
+/// How long a Hub gets to handle a late push that must change nothing.
+const LATE: Duration = Duration::from_millis(100);
+
+/// The receiving laptop reports the login as its own, also when it had it before.
+async fn received(receiver: Option<Reports>) {
+    if let Some(receiver) = receiver {
+        let report = soon("the receiver reports", receiver).await.unwrap();
+        assert_eq!(report.unwrap(), [ROUTE]);
     }
 }
 
@@ -392,15 +405,15 @@ async fn hub(root: PathBuf, from: &StatePaths) -> (Side, Mover) {
             Some("111-222"),
         )
         .unwrap();
-    let mut relay = Relay::start(hub.addr, Confirms::ServerAfterHandshake, Gate::Shut).await;
+    let mut relay = Relay::start(hub.addr, Source::Client).await;
     let target = format!("{code}@{}", relay.addr);
     let open = async {
         // Pairing may take several connections; let each through.
-        let mut gates = Vec::new();
+        let mut conns = Vec::new();
         loop {
-            let gate = relay.offered().await;
-            gate.send(Gate::Open).unwrap();
-            gates.push(gate);
+            let conn = relay.next().await;
+            conn.set(Gate::Open);
+            conns.push(conn);
         }
     };
     tokio::select! {
@@ -411,6 +424,7 @@ async fn hub(root: PathBuf, from: &StatePaths) -> (Side, Mover) {
     }
     let state = hub.state.clone();
     let side = Side {
+        paths: None,
         db: state.db_path.clone(),
         owner: state.hub_owner_id,
         key: state.master_key.clone(),
@@ -420,30 +434,30 @@ async fn hub(root: PathBuf, from: &StatePaths) -> (Side, Mover) {
     (side, Mover::Hub { relay })
 }
 
-/// `VIA_HUB`: `latch hub push`, otherwise `latch send`.
 #[derive(Default)]
-struct P2Driver<const VIA_HUB: bool> {
+struct P2Driver {
     world: Option<World>,
     rt: Option<tokio::runtime::Runtime>,
 }
 
-impl<const VIA_HUB: bool> State<P2Driver<VIA_HUB>> for Latch {
-    fn from_driver(driver: &P2Driver<VIA_HUB>) -> Result<Self> {
+impl State<P2Driver> for Latch {
+    fn from_driver(driver: &P2Driver) -> Result<Self> {
         let w = driver.world.as_ref().expect("init ran");
         let issued = w.provider.issued.lock().unwrap().clone();
+        let each = |f: fn(&Side) -> i64| {
+            let sides = w.sides.iter();
+            sides.map(|(h, s)| (h.clone(), f(s))).collect()
+        };
         Ok(Self {
-            holds: w
-                .sides
-                .iter()
-                .map(|(h, s)| (h.clone(), s.holds()))
-                .collect(),
+            holds: each(Side::holds),
+            fenced: each(|s| s.fenced().0),
             newest: issued.newest,
             refused: issued.refused,
         })
     }
 }
 
-impl<const VIA_HUB: bool> Driver for P2Driver<VIA_HUB> {
+impl Driver for P2Driver {
     type State = Latch;
 
     fn config() -> quint_connect::Config {
@@ -455,20 +469,25 @@ impl<const VIA_HUB: bool> Driver for P2Driver<VIA_HUB> {
 
     fn step(&mut self, step: &Step) -> Result {
         switch!(step {
-            init => self.init(),
-            read => self.run(async |w| w.act("read").await),
-            activate => self.run(async |w| w.act("activate").await),
-            ack => self.run(async |w| w.act("ack").await),
-            lose => self.run(async |w| w.act("lose").await),
-            drop => self.run(async |w| w.act("drop").await),
-            ask(h: String) => self.run(async |w| w.act(&format!("ask {h}")).await),
-            store(h: String) => self.run(async |w| w.act(&format!("store {h}")).await),
+            init(hub: bool) => self.init(hub),
+            send(h: String) => self.act(&format!("send {h}")),
+            deliver => self.act("deliver"),
+            reply => self.act("reply"),
+            cut => self.act("cut"),
+            delay => self.act("delay"),
+            loseReply => self.act("loseReply"),
+            callOff => self.act("callOff"),
+            calledOff => self.act("calledOff"),
+            giveUp => self.act("giveUp"),
+            arrive(id: i64) => self.act(&format!("arrive {id}")),
+            ask(h: String) => self.act(&format!("ask {h}")),
+            store(h: String) => self.act(&format!("store {h}")),
         })
     }
 }
 
-impl<const VIA_HUB: bool> P2Driver<VIA_HUB> {
-    fn init(&mut self) {
+impl P2Driver {
+    fn init(&mut self, via_hub: bool) {
         // The last trace's world, then its runtime and every task on it.
         self.world = None;
         self.rt = None;
@@ -477,160 +496,252 @@ impl<const VIA_HUB: bool> P2Driver<VIA_HUB> {
             .enable_all()
             .build()
             .unwrap();
-        self.world = Some(rt.block_on(World::start(VIA_HUB)));
+        self.world = Some(rt.block_on(World::start(via_hub)));
         self.rt = Some(rt);
     }
 
-    fn run(&mut self, step: impl AsyncFnOnce(&mut World)) {
+    fn act(&mut self, action: &str) {
         let world = self.world.as_mut().expect("init ran");
-        self.rt.as_ref().expect("init ran").block_on(step(world));
+        let rt = self.rt.as_ref().expect("init ran");
+        rt.block_on(world.act(action));
     }
 }
 
-/// The hub push and the laptop transfer, each from a seed whose traces reach
-/// every path `replay-check.mjs --cover` requires, and at random.
-macro_rules! replays {
-    ($($pinned:ident, $random:ident: $via_hub:literal;)+) => {$(
-        #[quint_run(spec = "../p2/p2.qnt", max_samples = 100, max_steps = 16, seed = "0x1")]
-        #[ignore = "needs quint on PATH; run by .github/workflows/p2.yml"]
-        fn $pinned() -> impl Driver {
-            P2Driver::<$via_hub>::default()
-        }
-
-        #[quint_run(spec = "../p2/p2.qnt", max_samples = 100, max_steps = 16)]
-        #[ignore = "needs quint on PATH; run by .github/workflows/p2.yml"]
-        fn $random() -> impl Driver {
-            P2Driver::<$via_hub>::default()
-        }
-    )+};
+/// From a seed whose traces reach every path `replay-check.mjs --cover` requires.
+#[quint_run(spec = "../p2/p2.qnt", max_samples = 200, max_steps = 20, seed = "0x1")]
+#[ignore = "needs quint on PATH; run by .github/workflows/p2.yml"]
+fn p2_pinned_traces() -> impl Driver {
+    P2Driver::default()
 }
 
-replays! {
-    p2_hub_pinned_traces, p2_hub_random_traces: true;
-    p2_peer_pinned_traces, p2_peer_random_traces: false;
+#[quint_run(spec = "../p2/p2.qnt", max_samples = 200, max_steps = 20)]
+#[ignore = "needs quint on PATH; run by .github/workflows/p2.yml"]
+fn p2_random_traces() -> impl Driver {
+    P2Driver::default()
 }
 
 /// The model's scenarios of the same names, replayed step by step: each line
-/// is the actions, then the tokens the source and the destination hold and
-/// the newest one after them.
-fn scenario<const VIA_HUB: bool>(steps: &[(&str, (i64, i64, i64))]) {
-    let mut driver = P2Driver::<VIA_HUB>::default();
-    driver.init();
-    for (actions, (src, dst, newest)) in steps {
+/// is the actions, then after them the token `a` may refresh and the one it
+/// has fenced, the same for `b`, and the newest one.
+fn scenario(via_hub: bool, steps: &[(&str, [i64; 5])]) {
+    let mut driver = P2Driver::default();
+    driver.init(via_hub);
+    for (actions, tokens) in steps {
         for action in actions.split(", ") {
-            driver.run(async |w| w.act(action).await);
+            driver.act(action);
         }
-        let latch = Latch::from_driver(&driver).unwrap();
-        let holds = BTreeMap::from([("src".to_owned(), *src), ("dst".to_owned(), *dst)]);
-        assert_eq!((&latch.holds, latch.newest), (&holds, *newest), "{actions}");
+        let l = Latch::from_driver(&driver).unwrap();
+        let latch = [
+            l.holds["a"],
+            l.fenced["a"],
+            l.holds["b"],
+            l.fenced["b"],
+            l.newest,
+        ];
+        assert_eq!(&latch, tokens, "{actions}");
+        assert!(!l.refused, "{actions}: a retired token was sent");
     }
 }
 
 macro_rules! scenarios {
-    ($($(#[$doc:meta])* $hub:ident, $peer:ident: $steps:expr;)+) => {$(
+    ($($(#[$doc:meta])* $name:ident($via_hub:literal): $steps:expr;)+) => {$(
         $(#[$doc])*
         #[test]
-        fn $hub() {
-            scenario::<true>(&$steps);
-        }
-
-        $(#[$doc])*
-        #[test]
-        fn $peer() {
-            scenario::<false>(&$steps);
+        fn $name() {
+            scenario($via_hub, &$steps);
         }
     )+};
 }
 
 scenarios! {
-    /// `moveTest`: one side holds the token after the move, and refreshes it.
-    p2_hub_move, p2_peer_move: [
-        ("read, activate", (1, 1, 1)),
-        ("ack", (0, 1, 1)),
-        ("ask dst, store dst", (0, 2, 2)),
+    /// `moveTest` and `moveTakenTest`: the token is fenced while it moves.
+    /// The other side may refresh it before the source knows.
+    p2_hub_move(true): [
+        ("send a", [0, 1, 0, 0, 1]),
+        ("deliver, ask b, store b", [0, 1, 2, 0, 2]),
+        ("reply", [0, 0, 2, 0, 2]),
     ];
-    /// `refreshBeforeAckTest`
-    p2_hub_refresh_before_ack, p2_peer_refresh_before_ack: [
-        ("read, activate, ask dst, store dst", (1, 2, 2)),
-        ("ack", (0, 2, 2)),
+    p2_peer_move(false): [
+        ("send a", [0, 1, 0, 0, 1]),
+        ("deliver, ask b, store b", [0, 1, 2, 0, 2]),
+        ("reply", [0, 0, 2, 0, 2]),
     ];
-    /// `dropTest`
-    p2_hub_drop, p2_peer_drop: [("read, drop", (1, 0, 1))];
 
-    /// KNOWN BUG, `lostReplyTest`: the reply is lost, and both sides hold the
-    /// token and may refresh it.
-    p2_hub_known_bug_lost_reply, p2_peer_known_bug_lost_reply: [
-        ("read, activate, lose", (1, 1, 1)),
-        ("ask dst, store dst", (1, 2, 2)),
-        ("ask src, store src", (1, 2, 2)),
+    /// `cutTest`: a lost offer is called off, and the token works here again.
+    p2_hub_cut(true): [
+        ("send a, cut", [0, 1, 0, 0, 1]),
+        ("callOff, calledOff", [1, 0, 0, 0, 1]),
+        ("ask a, store a", [2, 0, 0, 0, 2]),
+        ("send a, deliver, reply", [0, 0, 2, 0, 2]),
     ];
-    /// KNOWN BUG, `repeatDuringRefreshTest`: the same as the next one, while
-    /// the destination refreshes. Its new token is dropped.
-    p2_hub_known_bug_repeat_during_refresh, p2_peer_known_bug_repeat_during_refresh: [
-        ("read, activate, lose, ask dst", (1, 1, 2)),
-        ("read, activate, store dst", (1, 1, 2)),
+    /// Two laptops have no way to call it off. The repeated move settles it.
+    p2_peer_cut(false): [
+        ("send a, cut", [0, 1, 0, 0, 1]),
+        ("send a, deliver, reply", [0, 0, 1, 0, 1]),
     ];
-    /// KNOWN BUG, `repeatTest`: repeating a move whose reply was lost puts
-    /// the retired token over the destination's newer one.
-    p2_hub_known_bug_repeat, p2_peer_known_bug_repeat: [
-        ("read, activate, lose, ask dst, store dst", (1, 2, 2)),
-        ("read, activate", (1, 1, 2)),
-        ("ack", (0, 1, 2)),
+
+    /// `lostReplyTest`: the Hub says it had taken the token.
+    p2_hub_lost_reply(true): [
+        ("send a, deliver, loseReply", [0, 1, 1, 0, 1]),
+        ("callOff, calledOff", [0, 0, 1, 0, 1]),
+    ];
+
+    /// `repeatTest`: nobody answers, and the other side refreshes. Repeating
+    /// the move takes nothing from it.
+    p2_hub_repeat(true): [
+        ("send a, deliver, loseReply, giveUp", [0, 1, 1, 0, 1]),
+        ("ask b, store b", [0, 1, 2, 0, 2]),
+        ("send a, deliver, reply", [0, 0, 2, 0, 2]),
+        ("ask b, store b", [0, 0, 3, 0, 3]),
+    ];
+    p2_peer_repeat(false): [
+        ("send a, deliver, loseReply", [0, 1, 1, 0, 1]),
+        ("ask b, store b", [0, 1, 2, 0, 2]),
+        ("send a, deliver, reply", [0, 0, 2, 0, 2]),
+        ("ask b, store b", [0, 0, 3, 0, 3]),
+    ];
+
+    /// `repeatDuringRefreshTest`: the same, during the other side's refresh.
+    p2_hub_repeat_during_refresh(true): [
+        ("send a, deliver, loseReply, giveUp, ask b", [0, 1, 1, 0, 2]),
+        ("send a, deliver, store b, reply", [0, 0, 2, 0, 2]),
+    ];
+    p2_peer_repeat_during_refresh(false): [
+        ("send a, deliver, loseReply, ask b", [0, 1, 1, 0, 2]),
+        ("send a, deliver, store b, reply", [0, 0, 2, 0, 2]),
+    ];
+
+    /// `lateTest`: a push that arrives after it was called off does nothing.
+    p2_hub_late(true): [
+        ("send a, delay, callOff, calledOff", [1, 0, 0, 0, 1]),
+        ("ask a, store a, arrive 1", [2, 0, 0, 0, 2]),
+    ];
+    /// It arrives while the source has no answer, and is taken once.
+    p2_hub_late_taken(true): [
+        ("send a, delay, giveUp", [0, 1, 0, 0, 1]),
+        ("arrive 1, ask b, store b", [0, 1, 2, 0, 2]),
+        ("send a, deliver, reply", [0, 0, 2, 0, 2]),
+    ];
+    /// `lateTakenTest`
+    p2_peer_late_taken(false): [
+        ("send a, delay", [0, 1, 0, 0, 1]),
+        ("arrive 1, ask b, store b", [0, 1, 2, 0, 2]),
+        ("send a, deliver, reply", [0, 0, 2, 0, 2]),
+    ];
+
+    /// `cameBackTest`: the token is sent back before the source knew that it
+    /// had been taken.
+    p2_peer_came_back(false): [
+        ("send a, deliver, loseReply", [0, 1, 1, 0, 1]),
+        ("ask b, store b, send b", [0, 1, 0, 2, 2]),
+        ("deliver, reply", [2, 0, 0, 0, 2]),
+        ("ask a, store a", [3, 0, 0, 0, 3]),
+    ];
+    /// `cameBackDuringMoveTest`: the same while the source sends it again.
+    p2_peer_came_back_during_move(false): [
+        ("send a, deliver, loseReply", [0, 1, 1, 0, 1]),
+        ("send b, delay, send a, deliver", [0, 1, 0, 1, 1]),
+        ("arrive 2, reply, ask a, store a", [2, 0, 0, 1, 2]),
+        ("send b, deliver, reply", [2, 0, 0, 0, 2]),
     ];
 }
 
 /// Long enough for a step that must not happen to show itself.
 const STILL: Duration = Duration::from_millis(500);
 
-/// `refreshWaitsTest` and `refreshWaitsForReplyTest`: a request that needs a
-/// refresh during the move waits for it. The provider never sees one, and the
-/// request then finds no token here.
+/// A request that needs a refresh during the move waits for it. The provider
+/// never sees one while the token is fenced.
 async fn refresh_waits(via_hub: bool) {
     let mut w = World::start(via_hub).await;
-    w.act("read").await;
-    let call = w.sides["src"].ask();
+    w.act("send a").await;
+    let call = w.sides["a"].ask();
     tokio::time::sleep(STILL).await;
     assert!(!call.is_finished() && w.provider.idle(), "it waits");
-    w.act("activate").await;
+    w.act("deliver").await;
     tokio::time::sleep(STILL).await;
     assert!(!call.is_finished() && w.provider.idle(), "it still waits");
-    w.act("ack").await;
-    tokio::time::timeout(WAIT, call).await.unwrap().unwrap();
+    w.act("reply").await;
+    soon("the request ends", call).await.unwrap();
     assert!(w.provider.idle(), "nothing is left to refresh here");
-    assert_eq!((w.sides["src"].holds(), w.sides["dst"].holds()), (0, 1));
-    w.act("ask dst").await;
-    w.act("store dst").await;
-    assert_eq!(w.sides["dst"].holds(), 2, "the moved token works");
+    assert_eq!((w.sides["a"].holds(), w.sides["b"].holds()), (0, 1));
+    w.act("ask b").await;
+    w.act("store b").await;
+    assert_eq!(w.sides["b"].holds(), 2, "the moved token works");
 }
 
-/// `moveWaitsTest` and `moveAfterRefreshTest`: a move that begins during a
-/// refresh waits for it, and sends the new token.
+/// A request that waited for a move the Hub refused gets the token, refreshed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p2_hub_refresh_goes_on_after_a_refused_move() {
+    let mut w = World::start(true).await;
+    w.act("send a").await;
+    let call = w.sides["a"].ask();
+    for action in ["cut", "callOff", "calledOff"] {
+        w.act(action).await;
+    }
+    w.provider.asked().await.send(()).unwrap();
+    soon("the request ends", call).await.unwrap();
+    assert_eq!(w.sides["a"].holds(), 2);
+}
+
+/// `moveWaitsTest`: a move that begins during a refresh waits for it, and
+/// sends the new token.
 async fn move_waits(via_hub: bool) {
     let mut w = World::start(via_hub).await;
-    w.act("ask src").await;
-    w.begin().await;
+    w.act("ask a").await;
+    let start = w.start_move("a").await;
     tokio::time::sleep(STILL).await;
-    assert!(w.relay().0.nothing_offered(), "it waits");
-    w.act("store src").await;
-    w.offered().await;
-    w.act("activate").await;
-    w.act("ack").await;
-    assert_eq!((w.sides["src"].holds(), w.sides["dst"].holds()), (0, 2));
+    assert_eq!(w.sides["a"].fenced().0, 0, "it waits");
+    w.act("store a").await;
+    w.offered("a", start).await;
+    w.act("deliver").await;
+    w.act("reply").await;
+    assert_eq!((w.sides["a"].holds(), w.sides["b"].holds()), (0, 2));
     assert!(!w.provider.issued.lock().unwrap().refused);
 }
 
-macro_rules! waits {
-    ($($name:ident: $test:ident($via_hub:literal);)+) => {$(
+/// The process that moves the token is killed, before and after the other
+/// side has it. A new one finds the fence, and the repeated move settles it.
+/// Until then a request is told which command to run.
+async fn killed(via_hub: bool, delivered: bool) {
+    let mut w = World::start(via_hub).await;
+    w.act("send a").await;
+    if delivered {
+        w.act("deliver").await;
+    }
+    w.kill().await;
+    assert_eq!((w.sides["a"].holds(), w.sides["a"].fenced().0), (0, 1));
+    let a = &w.sides["a"];
+    let fresh = RefreshCoordinator::new(a.paths().lock_dir).unwrap();
+    let id = a.account().unwrap();
+    let refused = fresh
+        .get_or_refresh_bearer(&a.db, &a.key, id, ROUTE, true, false)
+        .await;
+    let refused = refused.expect_err("the token is held").to_string();
+    assert!(refused.contains("Settle it with `latch "), "{refused}");
+    assert!(w.provider.idle());
+    for action in ["send a", "deliver", "reply", "ask b", "store b"] {
+        w.act(action).await;
+    }
+    assert_eq!(w.begun.len(), 1, "the same transfer");
+    assert_eq!((w.sides["a"].fenced().0, w.sides["b"].holds()), (0, 2));
+}
+
+macro_rules! cases {
+    ($($name:ident: $test:ident($($arg:literal),+);)+) => {$(
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn $name() {
-            $test($via_hub).await;
+            $test($($arg),+).await;
         }
     )+};
 }
 
-waits! {
+cases! {
     p2_hub_refresh_waits_for_the_move: refresh_waits(true);
     p2_peer_refresh_waits_for_the_move: refresh_waits(false);
     p2_hub_move_waits_for_the_refresh: move_waits(true);
     p2_peer_move_waits_for_the_refresh: move_waits(false);
+    p2_hub_killed_before_delivery: killed(true, false);
+    p2_hub_killed_after_delivery: killed(true, true);
+    p2_peer_killed_before_delivery: killed(false, false);
+    p2_peer_killed_after_delivery: killed(false, true);
 }

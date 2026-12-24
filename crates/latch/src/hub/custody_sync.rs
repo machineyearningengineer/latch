@@ -6,19 +6,21 @@
 //! - `GET /v1/meta/pull` returns only route metadata, custom presets, and `has_secret: bool` flags
 //!   scoped to the caller's authorized routes.
 //! - `POST /v1/custody/push` requires `PrincipalRole::Owner` + RFC 9449 DPoP proof.
-//! - Pushing an `oauth2` route hands off custody (deletes the local refresh token once the Hub
-//!   confirms receipt) unless `--keep-oauth` is explicitly passed.
+//! - Pushing an `oauth2` route hands off custody under a transfer ID (`custody/moving.rs`) unless
+//!   `--keep-oauth` is explicitly passed. The Hub refuses an OAuth token that has none.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use bytes::Bytes;
 use http::{Request, Response, StatusCode};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
+use latch_kernel::brand::APP_NAME;
 use latch_kernel::{RouteKey, RouteScope};
 use serde::{Deserialize, Serialize};
 use url::Url;
+use uuid::Uuid;
 
 use crate::custody::moving::NotMoved;
 use crate::custody::oauth::now_unix_ms;
@@ -26,6 +28,7 @@ use crate::hub::config::HubRouteConfig;
 use crate::hub::proxy::{authenticate_dpop_request, json_error};
 use crate::hub::state::HubState;
 use crate::pipe::http_proxy::ProxyBody;
+use crate::store::custody_moves::{Decision, Offered};
 use crate::store::m4::PrincipalRole;
 use crate::store::{NewEvent, Store, UpsertAccount};
 
@@ -72,6 +75,9 @@ pub struct HubMetaPullResponse {
     pub routes: Vec<HubRouteSummary>,
     #[serde(default)]
     pub presets: BTreeMap<String, String>,
+    /// Whether this Hub decides each OAuth transfer once. An older one does not say.
+    #[serde(default)]
+    pub custody_transfers: bool,
 }
 
 /// Typed credential kind carried on `POST /v1/custody/push` (invalid values fail deserialization).
@@ -123,6 +129,9 @@ pub struct PushRouteSpec {
     pub token_origin: Option<String>,
     #[serde(default = "default_empty_json")]
     pub config_json: String,
+    /// Names the transfer of an OAuth token, for the Hub to decide once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer_id: Option<Uuid>,
 }
 
 fn default_http_kind() -> String {
@@ -139,6 +148,10 @@ pub struct HubCustodyPushRequest {
     #[serde(default)]
     pub dry_run: bool,
     pub routes: Vec<PushRouteSpec>,
+    /// Transfers to call off. One the Hub has not decided is refused for good, so a push of it
+    /// that arrives late does nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cancel: Vec<Uuid>,
 }
 
 /// Per-route outcome returned by `POST /v1/custody/push`.
@@ -148,6 +161,9 @@ pub struct PushRouteOutcome {
     pub action: String,
     pub credential_kind: CredentialKind,
     pub secret_sealed: bool,
+    /// What the Hub decided about the route's transfer, now or when it first saw it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided: Option<Decision>,
 }
 
 /// Response returned by `POST /v1/custody/push`.
@@ -159,6 +175,9 @@ pub struct HubCustodyPushResponse {
     pub unchanged: usize,
     pub results: Vec<PushRouteOutcome>,
     pub routes: Vec<String>,
+    /// What the Hub decided about each transfer in `cancel`.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub cancelled: HashMap<Uuid, Decision>,
 }
 
 /// Client-side summary returned by [`pull_hub_metadata`].
@@ -180,7 +199,7 @@ pub struct LocalPushReport {
     pub dry_run: bool,
     pub response: HubCustodyPushResponse,
     pub oauth_handed_off: Vec<String>,
-    /// Sent to the Hub, and still stored here too.
+    /// Chosen to move, and held or still in use here.
     #[serde(default)]
     pub oauth_not_moved: Vec<NotMoved>,
     pub oauth_kept_local: Vec<String>,
@@ -251,6 +270,7 @@ pub async fn handle_meta_pull(
         role: caller.principal.role.as_str().to_owned(),
         routes: summaries,
         presets,
+        custody_transfers: true,
     };
     json_ok(&payload)
 }
@@ -283,10 +303,10 @@ pub async fn handle_custody_push(
         Ok(p) => p,
         Err(e) => return json_error(StatusCode::BAD_REQUEST, &format!("invalid push JSON: {e}")),
     };
-    if parsed.routes.is_empty() {
+    if parsed.routes.is_empty() && parsed.cancel.is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "push request contains no routes");
     }
-    if parsed.routes.len() > MAX_PUSH_ROUTES {
+    if parsed.routes.len().max(parsed.cancel.len()) > MAX_PUSH_ROUTES {
         return json_error(
             StatusCode::BAD_REQUEST,
             "push request exceeds maximum 64 routes",
@@ -304,6 +324,16 @@ pub async fn handle_custody_push(
                 &format!("duplicate route '{}' in push batch", spec.key),
             );
         }
+        // Without an ID a repeat can't be told from a new token. The older laptop keeps its own.
+        if !parsed.dry_run && moves_oauth(spec) && spec.transfer_id.is_none() {
+            return json_error(
+                StatusCode::UPGRADE_REQUIRED,
+                &format!(
+                    "the login for '{}' can't be moved by this version of {APP_NAME}, and nothing was changed. Update {APP_NAME} on this laptop, or push only the routes without a login",
+                    spec.key
+                ),
+            );
+        }
     }
 
     let mut cfg = state.current_config();
@@ -317,6 +347,7 @@ pub async fn handle_custody_push(
     let mut unchanged = 0usize;
     let mut results = Vec::with_capacity(parsed.routes.len());
     let mut secrets = Vec::new();
+    let mut offered = Vec::new();
     let now = now_unix_ms();
 
     for spec in &parsed.routes {
@@ -394,7 +425,14 @@ pub async fn handle_custody_push(
                 Ok(c) => c,
                 Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
             };
-            secrets.push((acct.id, ct));
+            match spec.transfer_id.filter(|_| moves_oauth(spec)) {
+                Some(transfer_id) => offered.push(Offered {
+                    transfer_id,
+                    account_id: acct.id,
+                    ciphertext: ct,
+                }),
+                None => secrets.push((acct.id, ct)),
+            }
             secret_sealed = true;
         }
 
@@ -422,14 +460,31 @@ pub async fn handle_custody_push(
             action: action.to_owned(),
             credential_kind: spec.credential_kind,
             secret_sealed,
+            decided: None,
         });
     }
 
-    // All or none: a sender told of an error keeps every token.
-    if let Err(e) = store.put_secrets(&secrets, now) {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    // All or none, so a sender told of an error can call every transfer off.
+    let taken = match store.take(&offered, &secrets, now) {
+        Ok(taken) => taken,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    let moved = parsed.routes.iter().zip(&mut results);
+    let moved = moved.filter(|(spec, _)| !parsed.dry_run && moves_oauth(spec));
+    for ((_, outcome), decision) in moved.zip(taken) {
+        outcome.decided = Some(decision);
+        outcome.secret_sealed = decision == Decision::Took;
     }
+    let cancelled = if parsed.dry_run || parsed.cancel.is_empty() {
+        HashMap::new()
+    } else {
+        match store.refuse(&parsed.cancel, now) {
+            Ok(decided) => parsed.cancel.iter().copied().zip(decided).collect(),
+            Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        }
+    };
     if !parsed.dry_run
+        && !parsed.routes.is_empty()
         && let Err(e) = persist_hub_config_atomic(state, cfg)
     {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e);
@@ -452,7 +507,13 @@ pub async fn handle_custody_push(
         unchanged,
         results,
         routes: route_keys,
+        cancelled,
     })
+}
+
+fn moves_oauth(spec: &PushRouteSpec) -> bool {
+    spec.credential_kind == CredentialKind::Oauth2
+        && spec.secret_value.as_deref().is_some_and(|v| !v.is_empty())
 }
 
 fn caller_allowed_route_keys<'a>(

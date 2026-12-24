@@ -723,6 +723,7 @@ pub fn audit_query_plans(conn: &Connection) -> Result<Vec<(String, Vec<String>)>
     for entry in REGISTERED_QUERIES
         .iter()
         .chain(super::queries_inbox::INBOX_QUERIES)
+        .chain(super::queries_custody::MOVE_QUERIES)
         .chain(super::browser::BROWSER_QUERIES)
         .chain(super::queries_browser::BROWSER_LEASE_QUERIES)
     {

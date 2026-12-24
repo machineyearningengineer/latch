@@ -1,8 +1,11 @@
 //! Ephemeral one-shot SPAKE2+ peer transfer (`latch send` / `latch receive <code>@<host:port>`).
 //!
 //! Uses Ristretto255 SPAKE2+ mutual key confirmation + ChaCha20-Poly1305 AEAD keyed directly by
-//! the confirmed PAKE session key, with strict 5-attempt rate limiting and ACK-before-scrub for
-//! `--move-oauth`. Zero cloud relay, zero persistent listening port.
+//! the confirmed PAKE session key, with strict 5-attempt rate limiting. Zero cloud relay, zero
+//! persistent listening port.
+//!
+//! With `--move-oauth` the receiver names itself as it confirms the code, and answers with what it
+//! decided about each token (`custody/moving.rs`). An older one does neither, and gets no token.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -11,6 +14,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
+use latch_kernel::brand::APP_NAME;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -19,20 +24,27 @@ use zeroize::Zeroizing;
 
 use crate::config::StatePaths;
 use crate::custody::crypto::MasterKey;
+use crate::custody::moving::{Decisions, failed};
+use crate::custody::oauth::now_unix_ms;
 use crate::hub::spake2::{
     MAX_PAIRING_ATTEMPTS, SpakeClient, SpakeVerifier, generate_pairing_code,
     normalize_pairing_code, parse_pair_target,
 };
 use crate::local_clone::{
-    LocalCloneBundle, LocalExportOptions, LocalExportReport, LocalRestoreReport,
-    apply_local_bundle, count_routes_in_toml, exported_config, prepare_local_bundle,
+    ExportTo, LocalCloneBundle, LocalExportOptions, LocalExportReport, LocalRestoreReport,
+    count_routes_in_toml, decide_local_bundle, exported_config, prepare_local_bundle,
 };
+use crate::store::Store;
+use crate::store::custody_moves::Destination;
 
 const NONCE_LEN: usize = 12;
 const PEER_CONTEXT: &[u8] = b"latch-local-peer-transfer-v1";
+const HELLO_AAD: &[u8] = b"latch-local-peer-transfer-v1/hello";
+const ACK_AAD: &[u8] = b"latch-local-peer-transfer-v1/ack";
 /// How long either side waits for the other to read or write one line.
 const PEER_WAIT: Duration = Duration::from_secs(30);
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ACK_BYTES: usize = 64 * 1024;
 
 /// Active one-shot SPAKE2+ peer transfer sender handle.
 pub struct PeerTransferHandle {
@@ -55,6 +67,15 @@ struct PeerChallengeMsg {
 #[derive(Serialize, Deserialize)]
 struct PeerConfirmMsg {
     confirm_a_b64: String,
+    /// A sealed [`Hello`]. An older receiver has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hello: Option<PeerBundleMsg>,
+}
+
+/// Which laptop receives, so a repeated transfer goes to the same one.
+#[derive(Serialize, Deserialize)]
+struct Hello {
+    machine_id: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -66,6 +87,55 @@ struct PeerBundleMsg {
 #[derive(Serialize, Deserialize)]
 struct PeerAckMsg {
     ok: bool,
+    /// The sealed [`Decisions`] about the tokens in the bundle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decided: Option<PeerBundleMsg>,
+}
+
+fn seal<T: Serialize>(key: &[u8; 32], aad: &[u8], value: &T) -> Result<PeerBundleMsg, String> {
+    let plaintext =
+        Zeroizing::new(serde_json::to_vec(value).map_err(|e| format!("encode failed: {e}"))?);
+    let mut nonce = [0u8; NONCE_LEN];
+    getrandom::fill(&mut nonce).map_err(|e| format!("nonce rng failed: {e}"))?;
+    let cipher =
+        ChaCha20Poly1305::new_from_slice(key).map_err(|_| "invalid session key".to_owned())?;
+    let payload = Payload {
+        msg: &plaintext,
+        aad,
+    };
+    let ciphertext = cipher
+        .encrypt(Nonce::from_slice(&nonce), payload)
+        .map_err(|_| "peer bundle encryption failed".to_owned())?;
+    Ok(PeerBundleMsg {
+        nonce_b64: URL_SAFE_NO_PAD.encode(nonce),
+        ciphertext_b64: URL_SAFE_NO_PAD.encode(&ciphertext),
+    })
+}
+
+fn unseal<T: DeserializeOwned>(
+    key: &[u8; 32],
+    aad: &[u8],
+    sealed: &PeerBundleMsg,
+) -> Result<T, String> {
+    let nonce: [u8; NONCE_LEN] = URL_SAFE_NO_PAD
+        .decode(&sealed.nonce_b64)
+        .map_err(|_| "invalid nonce".to_owned())?
+        .try_into()
+        .map_err(|_| "nonce must be 12 bytes".to_owned())?;
+    let ciphertext = URL_SAFE_NO_PAD
+        .decode(&sealed.ciphertext_b64)
+        .map_err(|_| "invalid ciphertext".to_owned())?;
+    let cipher =
+        ChaCha20Poly1305::new_from_slice(key).map_err(|_| "invalid session key".to_owned())?;
+    let payload = Payload {
+        msg: &ciphertext,
+        aad,
+    };
+    let plaintext = cipher
+        .decrypt(Nonce::from_slice(&nonce), payload)
+        .map_err(|_| "bundle decryption failed (tampered payload)".to_owned())?;
+    let plaintext = Zeroizing::new(plaintext);
+    serde_json::from_slice(&plaintext).map_err(|e| format!("corrupted bundle JSON: {e}"))
 }
 
 /// Starts a one-shot ephemeral SPAKE2+ peer transfer listener (self-destructs on transfer,
@@ -184,42 +254,46 @@ async fn run_peer_sender_loop(
             continue;
         }
 
-        let (prepared, moving) = prepare_local_bundle(&paths, &master_key, &opts).await?;
-        let plaintext = Zeroizing::new(
-            serde_json::to_vec(&prepared.bundle).map_err(|e| format!("encode failed: {e}"))?,
+        let key = &session.session_key;
+        let hello = confirm_msg.hello.as_ref();
+        let hello = hello.and_then(|h| unseal::<Hello>(key, HELLO_AAD, h).ok());
+        let receiver = hello.map(|h| Destination {
+            id: h.machine_id,
+            hub_alias: None,
+        });
+        let too_old = format!(
+            "the other machine runs an older {APP_NAME}, which can't take a login safely. Update {APP_NAME} there, then send again"
         );
-        let mut nonce_bytes = [0u8; NONCE_LEN];
-        getrandom::fill(&mut nonce_bytes).map_err(|e| format!("nonce rng failed: {e}"))?;
-        let cipher = ChaCha20Poly1305::new_from_slice(&*session.session_key)
-            .map_err(|_| "invalid session key".to_owned())?;
-        let ciphertext = cipher
-            .encrypt(
-                Nonce::from_slice(&nonce_bytes),
-                Payload {
-                    msg: &plaintext,
-                    aad: PEER_CONTEXT,
-                },
-            )
-            .map_err(|_| "peer bundle encryption failed".to_owned())?;
-
-        let msg = PeerBundleMsg {
-            nonce_b64: URL_SAFE_NO_PAD.encode(nonce_bytes),
-            ciphertext_b64: URL_SAFE_NO_PAD.encode(&ciphertext),
-        };
-        write_json_line(reader.get_mut(), &msg)
-            .await
-            .map_err(|e| format!("failed sending encrypted bundle: {e}"))?;
-
-        let ack_line = read_bounded_line(&mut reader, 4 * 1024)
-            .await
-            .map_err(|e| format!("receiver did not acknowledge transfer: {e}"))?;
-        let ack: PeerAckMsg =
-            serde_json::from_str(&ack_line).map_err(|e| format!("invalid receiver ack: {e}"))?;
-        if !ack.ok {
-            return Err("receiver rejected transferred bundle".to_owned());
+        let to = ExportTo::Peer(receiver.as_ref().ok_or(&too_old));
+        let (prepared, moving) = prepare_local_bundle(&paths, &master_key, &opts, to).await?;
+        let sent = async {
+            let msg = seal(key, PEER_CONTEXT, &prepared.bundle)?;
+            write_json_line(reader.get_mut(), &msg)
+                .await
+                .map_err(|e| format!("failed sending encrypted bundle: {e}"))?;
+            let ack_line = read_bounded_line(&mut reader, MAX_ACK_BYTES)
+                .await
+                .map_err(|e| format!("receiver did not acknowledge transfer: {e}"))?;
+            let ack: PeerAckMsg = serde_json::from_str(&ack_line)
+                .map_err(|e| format!("invalid receiver ack: {e}"))?;
+            Ok::<_, String>((msg.ciphertext_b64.len() * 3 / 4, ack))
         }
-
-        let (oauth_moved, oauth_not_moved) = moving.settle(&paths, |_| true);
+        .await;
+        // Only what the receiver sealed counts for the tokens.
+        let decisions = sent.as_ref().ok().and_then(|(_, ack)| {
+            let decided = ack.decided.as_ref()?;
+            unseal::<Decisions>(key, ACK_AAD, decided).ok()
+        });
+        let decisions = decisions.unwrap_or_default();
+        let (oauth_moved, oauth_not_moved) = moving.settle(&paths, &decisions);
+        let bytes = match sent {
+            Ok((bytes, ack)) if ack.ok => bytes,
+            Ok(_) => {
+                let rejected = "receiver rejected transferred bundle";
+                return Err(failed(rejected, &oauth_moved, &oauth_not_moved));
+            }
+            Err(e) => return Err(failed(&e, &oauth_moved, &oauth_not_moved)),
+        };
         return Ok(LocalExportReport {
             routes_exported: count_routes_in_toml(&prepared.bundle.config_toml),
             static_keys_exported: prepared.bundle.static_secrets.len(),
@@ -227,7 +301,7 @@ async fn run_peer_sender_loop(
             oauth_not_moved,
             oauth_skipped: prepared.oauth_skipped,
             presets_exported: prepared.bundle.presets.len(),
-            bytes: ciphertext.len(),
+            bytes,
         });
     }
 }
@@ -279,10 +353,17 @@ pub async fn receive_peer_transfer(
         .finish(&share_b, &confirm_b)
         .map_err(|_| "wrong transfer code (SPAKE2+ verification failed)".to_owned())?;
 
+    target_paths.ensure_dirs().map_err(|e| e.to_string())?;
+    let machine_id = Store::open(&target_paths.db_file)
+        .and_then(|store| store.machine_id())
+        .map_err(|e| e.to_string())?;
+    let key = &session.session_key;
+    let hello = seal(key, HELLO_AAD, &Hello { machine_id })?;
     write_json_line(
         reader.get_mut(),
         &PeerConfirmMsg {
             confirm_a_b64: URL_SAFE_NO_PAD.encode(session.confirm_a),
+            hello: Some(hello),
         },
     )
     .await
@@ -293,34 +374,35 @@ pub async fn receive_peer_transfer(
         .map_err(|e| format!("failed receiving encrypted bundle: {e}"))?;
     let bundle_msg: PeerBundleMsg =
         serde_json::from_str(&bundle_line).map_err(|e| format!("invalid bundle envelope: {e}"))?;
-    let nonce_bytes: [u8; NONCE_LEN] = URL_SAFE_NO_PAD
-        .decode(&bundle_msg.nonce_b64)
-        .map_err(|_| "invalid nonce".to_owned())?
-        .try_into()
-        .map_err(|_| "nonce must be 12 bytes".to_owned())?;
-    let ciphertext = URL_SAFE_NO_PAD
-        .decode(&bundle_msg.ciphertext_b64)
-        .map_err(|_| "invalid ciphertext".to_owned())?;
+    let mut bundle: LocalCloneBundle = unseal(key, PEER_CONTEXT, &bundle_msg)?;
 
-    let cipher = ChaCha20Poly1305::new_from_slice(&*session.session_key)
-        .map_err(|_| "invalid session key".to_owned())?;
-    let plaintext = Zeroizing::new(
-        cipher
-            .decrypt(
-                Nonce::from_slice(&nonce_bytes),
-                Payload {
-                    msg: &ciphertext,
-                    aad: PEER_CONTEXT,
-                },
-            )
-            .map_err(|_| "bundle decryption failed (tampered payload)".to_owned())?,
-    );
-
-    let bundle: LocalCloneBundle =
-        serde_json::from_slice(&plaintext).map_err(|e| format!("corrupted bundle JSON: {e}"))?;
-    let applied = apply_local_bundle(target_paths, target_master_key, &bundle, replace_config);
+    // An older sender names no transfer. Refusing its tokens, and saying so, makes it keep them.
+    let mut refused = Vec::new();
+    bundle.oauth_secrets.retain(|entry| {
+        let named = bundle.transfers.contains_key(&entry.route_key);
+        if !named {
+            refused.push(entry.route_key.clone());
+        }
+        named
+    });
+    let transfers: Vec<_> = bundle.transfers.values().copied().collect();
+    let applied = decide_local_bundle(target_paths, target_master_key, &bundle, replace_config);
+    let (applied, decisions) = match applied {
+        Ok((mut report, decisions)) => {
+            report.oauth_refused = refused;
+            (Ok(report), Some(decisions))
+        }
+        Err(e) => {
+            // The sender gets its tokens back. Without this it holds them until it asks again.
+            let decided = Store::open(&target_paths.db_file)
+                .and_then(|mut store| store.refuse(&transfers, now_unix_ms()));
+            let decided = decided.ok().map(|d| transfers.into_iter().zip(d).collect());
+            (Err(e), decided)
+        }
+    };
     let ack = PeerAckMsg {
-        ok: applied.is_ok(),
+        ok: applied.as_ref().is_ok_and(|r| r.oauth_refused.is_empty()),
+        decided: decisions.and_then(|d: Decisions| seal(key, ACK_AAD, &d).ok()),
     };
     let _ = write_json_line(reader.get_mut(), &ack).await;
     applied
@@ -357,3 +439,7 @@ async fn read_bounded_line(
     }
     Ok(line)
 }
+
+#[cfg(test)]
+#[path = "peer_transfer_tests.rs"]
+mod tests;

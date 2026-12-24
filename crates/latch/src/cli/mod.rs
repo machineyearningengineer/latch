@@ -1,6 +1,7 @@
 //! Quiet, literal CLI command dispatch for `latch`.
 
 mod browser;
+mod custody;
 mod doctor;
 mod hub;
 mod hub_ops;
@@ -60,6 +61,7 @@ pub async fn dispatch(args: Vec<String>) -> ExitCode {
         "spend" => spend::command(&args[1..], false).await,
         "top" => cmd_top(&args[1..]).await,
         "revoke" => cmd_revoke(&args[1..]).await,
+        "custody" => custody::command(&args[1..]).await,
         "trust" => cmd_trust(&args[1..]).await,
         "add" => cmd_add(&args[1..]).await,
         "gate" => cmd_gate(&args[1..]).await,
@@ -785,7 +787,7 @@ fn print_usage() {
            {app} trust [--revoke] [path]\n\n\
          Clone & Inspect:\n  \
            {app} backup <file> [--move-oauth] | restore <file> [--replace]\n  \
-           {app} send [--move-oauth] | receive <code>@<host:port> [--replace]\n  \
+           {app} send [--move-oauth] | receive <code>@<host:port> [--replace]\n  {app} custody [take-back <route>]\n  \
            {app} spend [--by agent] [--tree | --pending | --settle <operation> <amount>] [--json]\n  {app} doctor [--hubs] [--tools] | top [--json] | log <route> [--limit N] [--stderr] | import mcporter\n\n\
          Remote Hub:\n  \
            {app} up <code>@<host> | --oidc --hub <url> | --grant-stdin | --grant-file <path>\n  \

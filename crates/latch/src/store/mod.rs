@@ -3,12 +3,14 @@
 mod browser;
 mod browser_leases;
 mod calls;
+pub mod custody_moves;
 pub mod inbox;
 pub mod ledger;
 pub mod m2;
 pub mod m4;
 pub mod queries;
 pub mod queries_browser;
+pub mod queries_custody;
 pub mod queries_inbox;
 pub mod schema;
 pub mod tasks;
@@ -448,45 +450,15 @@ impl Store {
         Ok(outcome)
     }
 
-    /// Stores every secret, over whatever each account has, or none of them.
-    pub(crate) fn put_secrets(
-        &mut self,
-        secrets: &[([u8; 16], Vec<u8>)],
-        now_ms: i64,
-    ) -> Result<(), StoreError> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for (account_id, ciphertext) in secrets {
-            let generation: Option<i64> = tx
-                .query_row(
-                    queries::SELECT_ACCOUNT_SECRET,
-                    params![account_id.as_slice()],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            match generation {
-                None => tx.execute(
-                    queries::INSERT_ACCOUNT_SECRET,
-                    params![account_id.as_slice(), ciphertext, now_ms],
-                )?,
-                Some(generation) => tx.execute(
-                    queries::CAS_UPDATE_ACCOUNT_SECRET,
-                    params![account_id.as_slice(), ciphertext, now_ms, generation],
-                )?,
-            };
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// Deletes stored secret material for `account_id` (used on revoke/logout).
+    /// Deletes stored secret material for `account_id` (used on revoke/logout), a token fenced
+    /// for a move included.
     pub fn delete_secret(&self, account_id: [u8; 16]) -> Result<bool, StoreError> {
+        let fenced = self.drop_fence(account_id)?;
         let affected = self.conn.execute(
             queries::DELETE_ACCOUNT_SECRET,
             params![account_id.as_slice()],
         )?;
-        Ok(affected > 0)
+        Ok(affected > 0 || fenced)
     }
 
     /// Deletes the account's secret only if it is still `ciphertext`. A login or refresh since
@@ -663,6 +635,33 @@ fn map_event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<EventRecord
 
 pub(crate) fn decode_uuid(bytes: &[u8], col: &'static str) -> Result<[u8; 16], StoreError> {
     bytes.try_into().map_err(|_| StoreError::InvalidUuid(col))
+}
+
+/// Stores the secret over whatever the account has.
+fn put_secret(
+    tx: &rusqlite::Transaction<'_>,
+    account_id: [u8; 16],
+    ciphertext: &[u8],
+    now_ms: i64,
+) -> rusqlite::Result<()> {
+    let generation: Option<i64> = tx
+        .query_row(
+            queries::SELECT_ACCOUNT_SECRET,
+            params![account_id.as_slice()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match generation {
+        None => tx.execute(
+            queries::INSERT_ACCOUNT_SECRET,
+            params![account_id.as_slice(), ciphertext, now_ms],
+        )?,
+        Some(generation) => tx.execute(
+            queries::CAS_UPDATE_ACCOUNT_SECRET,
+            params![account_id.as_slice(), ciphertext, now_ms, generation],
+        )?,
+    };
+    Ok(())
 }
 
 #[cfg(test)]

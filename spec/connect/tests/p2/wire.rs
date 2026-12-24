@@ -140,172 +140,198 @@ async fn read_request(sock: &mut TcpStream) -> String {
 /// How far the relay lets one connection go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Gate {
-    /// The request, with the token in it, is still on its way.
+    /// Nothing passes to the Hub yet. To a laptop, the pairing passes and the bundle does not.
     Shut,
-    /// All but the confirmation passes.
+    /// The handshake passes, and the request behind it is held.
+    Greet,
+    /// All but the answer to it passes.
     Request,
     /// Everything passes.
     Open,
+    /// The source's end is closed. What it offered is still held, for a later `Request`.
+    Late,
     /// Both ends are closed.
     Cut,
 }
 
-/// Which bytes are the transfer's confirmation.
+/// Who offers the token over the relayed connection.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum Confirms {
-    /// All the server sends after the client has answered its first bytes.
-    /// Over TLS the server's first bytes are its half of the handshake, and
+pub(crate) enum Source {
+    /// The client, to a Hub. Over TLS the server's first bytes are its half of the handshake, and
     /// the client's next ones finish it and carry the request.
-    ServerAfterHandshake,
-    /// The client's third line: start, confirm, then the acknowledgement.
-    /// The token comes the other way, as the server's second line.
-    ClientThirdLine,
+    Client,
+    /// The server, to a laptop, as its second line. The client's third line is its answer.
+    Server,
 }
 
-/// Relays connections to a server. The driver holds one at a time.
+/// One relayed connection, as the driver holds it.
+pub(crate) struct Conn {
+    gate: watch::Sender<Gate>,
+    held: watch::Receiver<bool>,
+}
+
+impl Conn {
+    pub(crate) fn set(&self, gate: Gate) {
+        // A connection that has ended needs no more of it.
+        let _ = self.gate.send(gate);
+    }
+
+    /// Waits until the relay holds all of the offer.
+    pub(crate) async fn held(&mut self) {
+        tokio::time::timeout(WAIT, self.held.wait_for(|held| *held))
+            .await
+            .expect("latch offers a token")
+            .expect("the connection stays open");
+    }
+}
+
+/// Relays connections to a server. The driver holds them one by one.
 pub(crate) struct Relay {
     pub(crate) addr: SocketAddr,
-    offered: mpsc::UnboundedReceiver<watch::Sender<Gate>>,
+    conns: mpsc::UnboundedReceiver<Conn>,
 }
 
 impl Relay {
-    pub(crate) async fn start(to: SocketAddr, confirms: Confirms, gate: Gate) -> Self {
+    pub(crate) async fn start(to: SocketAddr, source: Source) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (tell, offered) = mpsc::unbounded_channel();
+        let (tell, conns) = mpsc::unbounded_channel();
         tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
-                let (set, gate) = watch::channel(gate);
-                let offer = Offer(tell.clone(), Some(set));
-                tokio::spawn(carry(client, to, confirms, gate, offer));
+                let (gate, gated) = watch::channel(Gate::Shut);
+                let (holds, held) = watch::channel(false);
+                let _ = tell.send(Conn { gate, held });
+                tokio::spawn(carry(client, to, source, gated, holds));
             }
         });
-        Self { addr, offered }
+        Self { addr, conns }
     }
 
-    /// The gate of the next transfer, once its source has read the token.
-    /// To a Hub it reads before it connects. To a laptop it reads once that
-    /// has paired, and sends at once.
-    pub(crate) async fn offered(&mut self) -> watch::Sender<Gate> {
-        tokio::time::timeout(WAIT, self.offered.recv())
+    /// The next connection latch opens.
+    pub(crate) async fn next(&mut self) -> Conn {
+        tokio::time::timeout(WAIT, self.conns.recv())
             .await
-            .expect("latch sends a token")
+            .expect("latch connects")
             .unwrap()
-    }
-
-    pub(crate) fn nothing_offered(&self) -> bool {
-        self.offered.is_empty()
     }
 }
 
-/// Gives the driver a connection's gate, once.
-struct Offer(
-    mpsc::UnboundedSender<watch::Sender<Gate>>,
-    Option<watch::Sender<Gate>>,
-);
+/// A Hub's request is held whole once this much of it came, and no more for a while: its token
+/// alone is longer than all that finishes the handshake.
+const REQUEST_LEN: usize = 900;
+const QUIET: Duration = Duration::from_millis(60);
 
-impl Offer {
-    fn tell(&mut self) {
-        if let Some(gate) = self.1.take() {
-            let _ = self.0.send(gate);
-        }
+/// Reads from a closed end never return.
+async fn read(from: &mut Option<TcpStream>, buf: &mut [u8]) -> usize {
+    match from {
+        Some(stream) => stream.read(buf).await.unwrap_or(0),
+        None => std::future::pending().await,
     }
+}
+
+/// Writes all, and closes an end that takes no more.
+async fn write(to: &mut Option<TcpStream>, bytes: &mut Vec<u8>) {
+    if let Some(stream) = to
+        && !bytes.is_empty()
+        && stream.write_all(bytes).await.is_err()
+    {
+        *to = None;
+    }
+    bytes.clear();
 }
 
 async fn carry(
-    mut client: TcpStream,
+    client: TcpStream,
     to: SocketAddr,
-    confirms: Confirms,
+    source: Source,
     mut gate: watch::Receiver<Gate>,
-    mut offer: Offer,
+    holds: watch::Sender<bool>,
 ) {
-    let laptop = matches!(confirms, Confirms::ClientThirdLine);
-    if !laptop {
-        offer.tell();
+    let from_hub_client = matches!(source, Source::Client);
+    if from_hub_client {
         let passed = gate.wait_for(|g| *g != Gate::Shut).await.map(|g| *g);
-        if !matches!(passed, Ok(Gate::Request | Gate::Open)) {
+        if matches!(passed, Err(_) | Ok(Gate::Cut)) {
             return;
         }
     }
-    let mut server = TcpStream::connect(to).await.unwrap();
-    let (mut held_up, mut held_down) = (Vec::new(), Vec::new());
-    let (mut lines, mut server_lines) = (0, 0);
+    let (mut client, mut server) = (Some(client), TcpStream::connect(to).await.ok());
+    // Bytes on their way from the client, and from the server.
+    let (mut up, mut down) = (Vec::new(), Vec::new());
+    let (mut client_lines, mut server_lines) = (0, 0);
     // Whether the server has sent anything, and the client anything since.
     let (mut greeted, mut answered) = (false, false);
     let mut watched = true;
-    let (mut up, mut down) = ([0u8; 16 * 1024], [0u8; 16 * 1024]);
+    let (mut a, mut b) = ([0u8; 16 * 1024], [0u8; 16 * 1024]);
     loop {
         let now = *gate.borrow_and_update();
+        if now == Gate::Cut {
+            return;
+        }
+        if now == Gate::Late {
+            if from_hub_client {
+                client = None;
+            } else {
+                server = None;
+            }
+        }
         let open = now == Gate::Open;
-        if laptop && now != Gate::Shut && !held_down.is_empty() {
-            if client.write_all(&held_down).await.is_err() {
-                return;
+        let delivers = open || now == Gate::Request;
+        if from_hub_client {
+            if delivers || !greeted {
+                write(&mut server, &mut up).await;
             }
-            held_down.clear();
-        }
-        if open {
-            if client.write_all(&held_down).await.is_err()
-                || server.write_all(&held_up).await.is_err()
-            {
-                return;
+            if open || !answered {
+                write(&mut client, &mut down).await;
             }
-            held_down.clear();
-            held_up.clear();
+        } else {
+            if open || client_lines <= 2 {
+                write(&mut server, &mut up).await;
+            }
+            if delivers || server_lines <= 1 {
+                write(&mut client, &mut down).await;
+            }
         }
+        // Once either end is gone and nothing is held for the other, nothing more can happen.
+        // The destination of a late offer still reads until it is done.
+        if open && (client.is_none() || server.is_none()) {
+            return;
+        }
+        let offered = if from_hub_client {
+            now == Gate::Greet && up.len() >= REQUEST_LEN && !*holds.borrow()
+        } else {
+            false
+        };
         tokio::select! {
             changed = gate.changed(), if watched => {
-                // The driver drops an open gate once it needs no more of it.
-                // The connection still ends when latch ends it.
+                // The driver drops a gate once it needs no more of the connection.
                 watched = changed.is_ok();
-                if *gate.borrow() == Gate::Cut || (!watched && !open) {
+                if !watched && !open {
                     return;
                 }
             }
-            n = client.read(&mut up) => {
-                let Ok(n @ 1..) = n else {
-                    // The client is done writing: pass its end on.
-                    if !open && !held_up.is_empty() {
-                        // What it wrote last is still held; keep it.
-                        let _ = gate.wait_for(|g| matches!(g, Gate::Open | Gate::Cut)).await;
-                        if *gate.borrow() == Gate::Open {
-                            let _ = server.write_all(&held_up).await;
-                        }
-                    }
-                    return;
-                };
-                answered |= greeted;
-                for &byte in &up[..n] {
-                    if laptop && lines >= 2 && !open {
-                        held_up.push(byte);
-                    } else if server.write_all(&[byte]).await.is_err() {
-                        return;
-                    }
-                    lines += usize::from(byte == b'\n');
-                }
-            }
-            n = server.read(&mut down) => {
-                let Ok(n @ 1..) = n else {
-                    if open {
-                        return;
-                    }
-                    let _ = gate.wait_for(|g| matches!(g, Gate::Open | Gate::Cut)).await;
-                    continue;
-                };
-                let hold = if laptop {
-                    now == Gate::Shut && server_lines >= 1
+            n = read(&mut client, &mut a) => {
+                if n == 0 {
+                    client = None;
                 } else {
-                    answered && !open
-                };
-                greeted = true;
-                server_lines += down[..n].iter().filter(|b| **b == b'\n').count();
-                if laptop && server_lines >= 2 {
-                    offer.tell();
+                    answered |= greeted;
+                    up.extend_from_slice(&a[..n]);
+                    client_lines += a[..n].iter().filter(|c| **c == b'\n').count();
                 }
-                if hold {
-                    held_down.extend_from_slice(&down[..n]);
-                } else if client.write_all(&down[..n]).await.is_err() {
-                    return;
+            }
+            n = read(&mut server, &mut b) => {
+                if n == 0 {
+                    server = None;
+                } else {
+                    greeted = true;
+                    down.extend_from_slice(&b[..n]);
+                    server_lines += b[..n].iter().filter(|c| **c == b'\n').count();
+                    if !from_hub_client && server_lines >= 2 {
+                        let _ = holds.send(true);
+                    }
                 }
+            }
+            () = tokio::time::sleep(QUIET), if offered => {
+                let _ = holds.send(true);
             }
         }
     }
