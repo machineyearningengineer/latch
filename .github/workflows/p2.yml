@@ -71,15 +71,15 @@ jobs:
         run: |
           eval "$(sh scripts/formal-tools.sh env)"
           for model in p2 p2_fenced; do
+            log="$RUNNER_TEMP/$model.log"
             status=0
-            quint verify "spec/p2/$model.qnt" --invariant SAFETY --backend tlc --out "$RUNNER_TEMP/$model.json" > "$RUNNER_TEMP/$model.log" 2>&1 || status=$?
-            grep -E "distinct states found|complete state graph" "$RUNNER_TEMP/$model.log"
-            # Only Quint's own "ok" with no errors passes.
-            node -e '
-              const r = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"))
-              console.log(r.stage, r.status, r.message ?? "")
-              if (r.stage !== "verifying" || r.status !== "ok" || r.errors.length || process.argv[2] !== "0") process.exit(1)
-            ' "$RUNNER_TEMP/$model.json" "$status"
+            quint verify "spec/p2/$model.qnt" --invariant SAFETY --backend tlc > "$log" 2>&1 || status=$?
+            tail -8 "$log"
+            # A pass is Quint's own "ok", with TLC having no state left to visit.
+            if [ "$status" != 0 ] || ! grep -q "^\[ok\] No violation found" "$log" || ! grep -q " 0 states left on queue" "$log"; then
+              echo "::error::SAFETY was not shown for every state of $model"
+              exit 1
+            fi
           done
       # Each mutant breaks one rule; the checks above must catch all.
       - name: Every mutant is caught
