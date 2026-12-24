@@ -19,6 +19,7 @@ impl Home {
         let mut command = Command::new(env!("CARGO_BIN_EXE_latch"));
         command
             .env("LATCH_HOME", &self.0)
+            .env("LATCH_MASTER_KEY_FILE", self.0.join("k"))
             .env_remove("LATCH_LEASE")
             .args(args);
         command
@@ -165,6 +166,44 @@ fn bad_input_grants_and_revokes_nothing() {
     assert_eq!(store.latest_browser_revocation().unwrap(), 0);
 }
 
+/// A person pins a relay host's key, and latch's own key stays the same for it to pin.
+#[test]
+fn a_person_trusts_and_untrusts_a_relay_host() {
+    let home = Home::new();
+    let key = home.ok(&["browser", "key"]);
+    let provider = latch_seam::sign::public_key(key.trim()).unwrap();
+    assert_eq!(home.ok(&["browser", "key"]), key);
+
+    // Any valid key does for a relay host here; this one is the provider's own.
+    let kid = latch_seam::sign::key_id(&provider);
+    let trust = ["browser", "trust", key.trim()];
+    assert_eq!(home.ok(&trust), format!("trusted {kid}\n"));
+    assert_eq!(home.ok(&trust), format!("already trusted {kid}\n"));
+    let store = home.store();
+    let host = store.relay_host(&kid).unwrap().unwrap();
+    assert_eq!(&host.public_key, provider.as_bytes());
+    assert!(home.ok(&["browser"]).contains(&format!("relay host {kid}")));
+
+    assert!(
+        home.ok(&["browser", "untrust", &kid])
+            .contains("no longer trusted")
+    );
+    assert_eq!(store.relay_host(&kid).unwrap(), None);
+    let log = store.browser_revocations_after(0).unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!((&*log[0].kind, &log[0].target), ("device", &kid));
+
+    let zero = "A".repeat(43);
+    for bad in [
+        &["browser", "trust", &zero][..],
+        &["browser", "untrust", &kid],
+    ] {
+        home.refused(bad);
+    }
+    assert_eq!(store.relay_hosts().unwrap(), []);
+    assert_eq!(store.latest_browser_revocation().unwrap(), 1);
+}
+
 #[test]
 fn an_agent_inside_a_lease_cannot_grant_itself_a_browser() {
     let home = Home::new();
@@ -176,6 +215,14 @@ fn an_agent_inside_a_lease_cannot_grant_itself_a_browser() {
         .unwrap();
     assert!(!out.status.success());
     assert_eq!(home.store().agent_grant("codex").unwrap(), None);
+    let key = home.ok(&["browser", "key"]);
+    let out = home
+        .command(&["browser", "trust", key.trim()])
+        .env("LATCH_LEASE", "held")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert_eq!(home.store().relay_hosts().unwrap(), []);
 }
 
 #[test]

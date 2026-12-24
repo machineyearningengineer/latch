@@ -3,6 +3,7 @@
 //! `latch-seam` defines these messages and is not published, so latch writes them here and its
 //! tests read them back with that crate.
 
+pub mod hosts;
 pub(crate) mod lease_wire;
 pub mod leases;
 
@@ -21,6 +22,11 @@ const KEY_CONTEXT: &str = "latch seam provider v1";
 /// The context every envelope signature starts with (SEAM, Wire).
 const ENVELOPE_CONTEXT: &[u8] = b"latch-seam/v1/envelope\0";
 
+/// How the seam names an Ed25519 key: SHA-256 of its public half.
+fn key_id(public: &[u8; 32]) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(public))
+}
+
 /// The provider's signing key. A relay host pins its public half at pairing.
 pub struct ProviderKey(SigningKey);
 
@@ -37,10 +43,10 @@ impl ProviderKey {
         self.0.verifying_key().to_bytes()
     }
 
-    /// How an envelope names the key: SHA-256 of its public half.
+    /// How an envelope names the key.
     #[must_use]
     pub fn id(&self) -> String {
-        URL_SAFE_NO_PAD.encode(Sha256::digest(self.public()))
+        key_id(&self.public())
     }
 
     /// Signs `payload` as an envelope that is good only as a `payload_type`.

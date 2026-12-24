@@ -41,6 +41,11 @@ CREATE TABLE IF NOT EXISTS browser_revocations (
   target TEXT NOT NULL,
   at_ms  INTEGER NOT NULL
 ) STRICT;
+CREATE TABLE IF NOT EXISTS browser_relay_hosts (
+  kid         TEXT PRIMARY KEY,
+  public_key  BLOB NOT NULL CHECK (length(public_key) = 32),
+  added_at_ms INTEGER NOT NULL
+) STRICT;
 ";
 
 pub const INSERT_AGENT_GRANT: &str = "INSERT INTO browser_agent_grants (id, agent, identities, scopes, direct, created_at_ms, expires_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
@@ -69,6 +74,13 @@ pub const LIST_BROWSER_REVOCATIONS: &str =
 pub const LATEST_BROWSER_REVOCATION: &str =
     "SELECT seq FROM browser_revocations ORDER BY seq DESC LIMIT 1";
 
+pub const INSERT_RELAY_HOST: &str = "INSERT INTO browser_relay_hosts (kid, public_key, added_at_ms) VALUES (?1, ?2, ?3) ON CONFLICT(kid) DO NOTHING";
+pub const SELECT_RELAY_HOST: &str =
+    "SELECT kid, public_key, added_at_ms FROM browser_relay_hosts WHERE kid = ?1";
+pub const LIST_RELAY_HOSTS: &str =
+    "SELECT kid, public_key, added_at_ms FROM browser_relay_hosts ORDER BY kid";
+pub const DELETE_RELAY_HOST: &str = "DELETE FROM browser_relay_hosts WHERE kid = ?1";
+
 const fn q(name: &'static str, sql: &'static str, explainable: bool) -> RegisteredQuery {
     RegisteredQuery {
         name,
@@ -77,8 +89,8 @@ const fn q(name: &'static str, sql: &'static str, explainable: bool) -> Register
     }
 }
 
-/// Every statement above, for the query-plan audit. The newest log entry is one step
-/// along its primary key, which the audit would call a scan.
+/// Every statement above, for the query-plan audit. The newest log entry is one step along its
+/// primary key, and every relay host is a few rows: the audit would call both scans.
 pub const BROWSER_LEASE_QUERIES: &[RegisteredQuery] = &[
     q("INSERT_AGENT_GRANT", INSERT_AGENT_GRANT, false),
     q("SELECT_AGENT_GRANT", SELECT_AGENT_GRANT, true),
@@ -103,4 +115,8 @@ pub const BROWSER_LEASE_QUERIES: &[RegisteredQuery] = &[
         LATEST_BROWSER_REVOCATION,
         false,
     ),
+    q("INSERT_RELAY_HOST", INSERT_RELAY_HOST, false),
+    q("SELECT_RELAY_HOST", SELECT_RELAY_HOST, true),
+    q("LIST_RELAY_HOSTS", LIST_RELAY_HOSTS, false),
+    q("DELETE_RELAY_HOST", DELETE_RELAY_HOST, true),
 ];
