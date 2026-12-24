@@ -51,12 +51,12 @@ async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String
     crate::custody::refresh::reopen_refreshes();
     let master_key = load_or_create_master_key(&paths.root, paths.master_key_override.as_deref())
         .map_err(|e| e.to_string())?;
-    {
-        let store = Store::open_at_daemon_start(&paths.db_file).map_err(|e| e.to_string())?;
-        store
-            .verify_or_seed_master_key(&master_key)
-            .map_err(|e| e.to_string())?;
-    }
+    // Kept open while the daemon serves: closing a store's last connection syncs it to disk with
+    // every other opener locked out, and a slow disk can outlast how long they wait.
+    let store = Store::open_at_daemon_start(&paths.db_file).map_err(|e| e.to_string())?;
+    store
+        .verify_or_seed_master_key(&master_key)
+        .map_err(|e| e.to_string())?;
     let http_state = HttpProxyState::new(paths.clone(), master_key.clone())?;
     http_state.gates.note_server(std::process::id());
     let router = McpRouter::new_with_gates(paths.clone(), master_key, http_state.gates.clone())

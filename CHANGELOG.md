@@ -47,6 +47,7 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - `ungated_listing` lets a gated dispatcher tool's bare `{}` call, which lists its operations, skip the gate. It is opt-in per tool and counts toward `ungated_limits`.
 
 ### Fixed
+- A call no longer fails with "database is locked" because the disk is slow: the daemon and the Hub keep their store open. Before, each request could be the last to close it, which locks out the others until the disk has caught up.
 - A newer CLI can no longer migrate an existing managed database ahead of the daemon. Migrations save a private SQLite snapshot first.
 
 ## [0.2.0] - 2026-12-16
