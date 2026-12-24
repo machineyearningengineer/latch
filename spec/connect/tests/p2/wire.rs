@@ -232,6 +232,7 @@ async fn carry(
     let (mut lines, mut server_lines) = (0, 0);
     // Whether the server has sent anything, and the client anything since.
     let (mut greeted, mut answered) = (false, false);
+    let mut watched = true;
     let (mut up, mut down) = ([0u8; 16 * 1024], [0u8; 16 * 1024]);
     loop {
         let now = *gate.borrow_and_update();
@@ -252,8 +253,11 @@ async fn carry(
             held_up.clear();
         }
         tokio::select! {
-            changed = gate.changed() => {
-                if changed.is_err() || *gate.borrow() == Gate::Cut {
+            changed = gate.changed(), if watched => {
+                // The driver drops an open gate once it needs no more of it.
+                // The connection still ends when latch ends it.
+                watched = changed.is_ok();
+                if *gate.borrow() == Gate::Cut || (!watched && !open) {
                     return;
                 }
             }
