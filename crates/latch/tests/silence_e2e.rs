@@ -15,8 +15,15 @@ use serde_json::{Value, json};
 mod serve_env;
 use serve_env::{Env, Serve};
 
-const QUIET_ROUTE: &str = "silence_secs = 2\n\
-    ungated_operations.write_thing = [\"list\"]\nungated_limits.write_thing = { per_day = 99 }\n";
+/// A route whose calls need no approval and may be silent for `silence` seconds. A busy runner
+/// can stall a server for seconds, so a call that must live gets far more than the half second
+/// between its reports.
+fn quiet_route(silence: u32) -> String {
+    format!(
+        "silence_secs = {silence}\n\
+         ungated_operations.write_thing = [\"list\"]\nungated_limits.write_thing = {{ per_day = 99 }}\n"
+    )
+}
 
 /// Starts `latch mcp serve` under a shell (its agent host), recording its PID in `name`.
 fn serve(env: &Env, name: &str) -> (Serve, std::path::PathBuf) {
@@ -61,11 +68,11 @@ fn assert_unknown(reply: &Value) {
     );
 }
 
-/// Longer than the route's two seconds of silence and the session's twelve: the upstream
+/// Longer than the route's eight seconds of silence and the session's twelve: the upstream
 /// reports progress each half second, and the daemon says it is still working.
 fn progress_keeps_a_long_call_alive(daemon: bool) {
     let env = Env::new();
-    env.write_gated_tool(QUIET_ROUTE);
+    env.write_gated_tool(&quiet_route(8));
     if !daemon {
         assert!(env.run(&["up", "--stop"]).status.success());
     }
@@ -89,13 +96,13 @@ fn progress_keeps_a_long_call_alive_through_the_daemon() {
     progress_keeps_a_long_call_alive(true);
 }
 
-/// A person may take longer to approve than the route's two seconds of silence and the
+/// A person may take longer to approve than the route's eight seconds of silence and the
 /// session's twelve: the call waits, then runs once. Through the daemon only, as approving
 /// without it needs a person at the keyboard.
 #[test]
 fn a_long_approval_never_times_out_the_call() {
     let env = Env::new();
-    env.write_gated_tool("silence_secs = 2\n");
+    env.write_gated_tool("silence_secs = 8\n");
     let mut one = serve(&env, "one.pid");
     let msg = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
         "name": "mock__write_thing", "arguments": {"x": 1},
@@ -122,7 +129,7 @@ fn a_long_approval_never_times_out_the_call() {
 /// unknown as soon as the window passes, and the call is not sent again.
 fn a_silent_stdio_call_is_unknown(daemon: bool) {
     let env = Env::new();
-    env.write_gated_tool(QUIET_ROUTE);
+    env.write_gated_tool(&quiet_route(4));
     if !daemon {
         assert!(env.run(&["up", "--stop"]).status.success());
     }
@@ -132,18 +139,18 @@ fn a_silent_stdio_call_is_unknown(daemon: bool) {
             .map_or(0, |t| t.lines().count())
     };
     let started = Instant::now();
-    let reply = call(&mut one.0, 1, "mock__write_thing", &json!({"sleep": 6}));
-    assert!(started.elapsed() < Duration::from_secs(5));
+    let reply = call(&mut one.0, 1, "mock__write_thing", &json!({"sleep": 12}));
+    assert!(started.elapsed() < Duration::from_secs(10));
     assert_unknown(&reply);
     // Output that is not progress on the call does not count as being heard from: noise,
-    // blank lines and other notifications for six seconds still end it after two.
+    // blank lines and other notifications for twelve seconds still end it after four.
     let started = Instant::now();
-    let reply = call(&mut one.0, 2, "mock__write_thing", &json!({"noise": 6}));
-    assert!(started.elapsed() < Duration::from_secs(5));
+    let reply = call(&mut one.0, 2, "mock__write_thing", &json!({"noise": 12}));
+    assert!(started.elapsed() < Duration::from_secs(10));
     assert_unknown(&reply);
     // Each silent process was stopped, so its call never finished, and nothing sent either
     // call again.
-    std::thread::sleep(Duration::from_secs(5));
+    std::thread::sleep(Duration::from_secs(9));
     assert_eq!(received(), 2);
     assert_eq!(env.upstream_count(), 0);
     stop(one);
@@ -159,8 +166,8 @@ fn a_silent_stdio_call_is_unknown_through_the_daemon() {
     a_silent_stdio_call_is_unknown(true);
 }
 
-/// An HTTP MCP server whose `tools/call` either streams progress for four seconds before its
-/// answer (`stream`), or answers nothing for six (`silent`).
+/// An HTTP MCP server whose `tools/call` either streams progress for six seconds before its
+/// answer (`stream`), or answers nothing for twelve (`silent`).
 fn spawn_http() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -222,7 +229,7 @@ fn answer(mut stream: std::net::TcpStream) {
             ),
         ),
         Some("tools/call") if msg["params"]["arguments"]["input"]["silent"] == "headers" => {
-            std::thread::sleep(Duration::from_secs(6));
+            std::thread::sleep(Duration::from_secs(12));
             json_reply(&mut stream, reply(json!({"content": []})));
         }
         Some("tools/call") if msg["params"]["arguments"]["input"]["silent"] == "body" => {
@@ -230,7 +237,7 @@ fn answer(mut stream: std::net::TcpStream) {
             let _ = stream.write_all(
                 b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
             );
-            for _ in 0..12 {
+            for _ in 0..24 {
                 let _ = stream.write_all(b": ping\n\n");
                 std::thread::sleep(Duration::from_millis(500));
             }
@@ -240,7 +247,7 @@ fn answer(mut stream: std::net::TcpStream) {
             let _ = stream.write_all(
                 b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
             );
-            for step in 0..8 {
+            for step in 0..12 {
                 if !token.is_null() {
                     let note = json!({"jsonrpc": "2.0", "method": "notifications/progress",
                         "params": {"progressToken": token, "progress": step}});
@@ -272,7 +279,7 @@ fn http_calls_time_out_on_silence_not_length() {
         env.state.join(brand::CONFIG_FILE),
         format!(
             "[routes.web]\nkind = \"http\"\nurl = \"http://127.0.0.1:{port}/mcp\"\n\
-             silence_secs = 2\nungated_operations.send = [\"list\"]\n"
+             silence_secs = 4\nungated_operations.send = [\"list\"]\n"
         ),
     )
     .unwrap();
@@ -293,7 +300,7 @@ fn http_calls_time_out_on_silence_not_length() {
         streamed["result"]["content"][0]["text"], "streamed",
         "{streamed}"
     );
-    assert!(started.elapsed() < Duration::from_secs(7));
+    assert!(started.elapsed() < Duration::from_secs(11));
     // An agent that asks hears the streamed progress, under its own token.
     let msg = json!({"jsonrpc": "2.0", "id": 104, "method": "tools/call", "params": {
         "name": "web__send", "arguments": {"operation": "list", "input": {}},
@@ -311,7 +318,7 @@ fn http_calls_time_out_on_silence_not_length() {
             notes.push(got["params"].clone());
         }
     }
-    assert_eq!(notes.len(), 8, "{notes:?}");
+    assert_eq!(notes.len(), 12, "{notes:?}");
     assert!(
         notes.iter().all(|n| n["progressToken"] == "web-1"),
         "{notes:?}"
@@ -319,8 +326,41 @@ fn http_calls_time_out_on_silence_not_length() {
     for (id, silent) in [(102, "headers"), (103, "body")] {
         let started = Instant::now();
         let reply = call(&mut one.0, id, "web__send", &json!({"silent": silent}));
-        assert!(started.elapsed() < Duration::from_secs(5), "{silent}");
+        assert!(started.elapsed() < Duration::from_secs(10), "{silent}");
         assert_unknown(&reply);
     }
     stop(one);
+}
+
+/// `latch mcp call` waits past the daemon's silence limit for a call that keeps working, and
+/// hears that it does; a client that does not ask, as an older one, gets the reply alone.
+#[test]
+fn a_one_off_call_hears_that_the_daemon_is_working() {
+    let env = Env::new();
+    env.write_gated_tool(&quiet_route(8));
+    let send = |beats: &str| {
+        let sock = env.state.join("data.sock");
+        let mut stream = std::os::unix::net::UnixStream::connect(sock).unwrap();
+        let call = format!(
+            r#"{{"op":"call_tool","route":"mock","tool":"write_thing",{beats}"arguments":{{"operation":"list","input":{{"progress":5}}}}}}"#
+        );
+        writeln!(stream, "{call}").unwrap();
+        let lines = BufReader::new(stream).lines().map(Result::unwrap);
+        lines.collect::<Vec<_>>()
+    };
+    let older = send("");
+    assert_eq!(older.len(), 1, "{older:?}");
+    assert!(older[0].contains("call_result"), "{older:?}");
+    let heard = send(r#""beats":true,"#);
+    // One each two seconds of a call that takes five, or more on a busy machine.
+    let (reply, beats) = heard.split_last().unwrap();
+    assert!(reply.contains("call_result"), "{heard:?}");
+    assert!(beats.len() >= 2, "{heard:?}");
+    assert!(beats.iter().all(|l| l == r#"{"working":1}"#), "{heard:?}");
+
+    let args = r#"{"operation":"list","input":{"progress":14}}"#;
+    let out = env.run(&["mcp", "call", "mock.write_thing", "--args", args, "--json"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    assert!(!text.contains("unknown"), "{text}");
 }

@@ -443,13 +443,14 @@ fn run_gate_types(root: &Path) -> Result<(), String> {
                 }
             }
             if rel != "crates/latch/src/store/queries.rs"
+                && rel != "crates/latch/src/store/queries_browser.rs"
                 && rel != "crates/latch/src/store/queries_inbox.rs"
                 && rel != "crates/latch/src/store/schema.rs"
             {
                 for &sql_pat in SQL_DML_PATTERNS {
                     if line.contains(sql_pat) {
                         violations.push(format!(
-                            "{rel}:{}: inline SQL '{sql_pat}' forbidden; register in crates/latch/src/store/queries.rs or queries_inbox.rs",
+                            "{rel}:{}: inline SQL '{sql_pat}' forbidden; register in crates/latch/src/store/queries.rs, queries_browser.rs or queries_inbox.rs",
                             idx + 1
                         ));
                     }
