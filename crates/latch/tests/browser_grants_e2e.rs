@@ -91,6 +91,7 @@ fn a_person_grants_and_revokes_an_agents_browsers() {
         store
             .issue_browser_lease(&lease, lease.issued_at_ms)
             .unwrap()
+            .is_some()
     );
     let said = home.ok(&["browser", "revoke", "agent", "claude-code"]);
     assert!(said.contains("2 live grants and leases"), "{said}");

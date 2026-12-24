@@ -212,14 +212,15 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Records a lease before it is signed. Returns false, recording nothing, unless its grant
-    /// is live and at least as wide, as long and as old, and the agent session it is for is
-    /// unrevoked.
+    /// Records a lease before it is signed, and returns the newest revocation log entry then:
+    /// an agent or Identity revoke cuts the leases from before it. Returns `None`, recording
+    /// nothing, unless its grant is live and at least as wide, as long and as old, and the agent
+    /// session it is for is unrevoked.
     pub fn issue_browser_lease(
         &self,
         lease: &BrowserLease,
         now_ms: i64,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<Option<i64>, StoreError> {
         let tx = self.browser_write()?;
         let grant = tx
             .query_row(
@@ -238,7 +239,7 @@ impl Store {
                 && lease.parent_expires_at_ms <= g.expires_at_ms
         });
         if !within || !self.session_live(lease.session)? {
-            return Ok(false);
+            return Ok(None);
         }
         tx.execute(
             q::INSERT_BROWSER_LEASE,
@@ -254,8 +255,9 @@ impl Store {
                 lease.parent_expires_at_ms
             ],
         )?;
+        let revocation_seq = self.latest_browser_revocation()?;
         tx.commit()?;
-        Ok(true)
+        Ok(Some(revocation_seq))
     }
 
     /// A lease latch issued, revoked or not.

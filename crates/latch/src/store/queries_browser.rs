@@ -44,8 +44,8 @@ CREATE TABLE IF NOT EXISTS browser_revocations (
 ";
 
 pub const INSERT_AGENT_GRANT: &str = "INSERT INTO browser_agent_grants (id, agent, identities, scopes, direct, created_at_ms, expires_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
-/// The agent's newest grant, live or not.
-pub const SELECT_AGENT_GRANT: &str = "SELECT id, agent, identities, scopes, direct, created_at_ms, expires_at_ms, revoked_at_ms FROM browser_agent_grants WHERE agent = ?1 ORDER BY created_at_ms DESC LIMIT 1";
+/// The agent's newest grant, live or not. By insertion, since a clock can go back.
+pub const SELECT_AGENT_GRANT: &str = "SELECT id, agent, identities, scopes, direct, created_at_ms, expires_at_ms, revoked_at_ms FROM browser_agent_grants WHERE agent = ?1 ORDER BY rowid DESC LIMIT 1";
 pub const SELECT_AGENT_GRANT_BY_ID: &str = "SELECT id, agent, identities, scopes, direct, created_at_ms, expires_at_ms, revoked_at_ms FROM browser_agent_grants WHERE id = ?1";
 pub const LIST_AGENT_GRANTS: &str = "SELECT id, agent, identities, scopes, direct, created_at_ms, expires_at_ms, revoked_at_ms FROM browser_agent_grants WHERE revoked_at_ms IS NULL AND expires_at_ms > ?1 ORDER BY expires_at_ms";
 pub const REVOKE_AGENT_GRANT: &str =

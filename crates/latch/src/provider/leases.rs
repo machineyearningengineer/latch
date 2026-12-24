@@ -114,9 +114,9 @@ impl LeaseIssuer {
             revoked_at_ms: None,
         };
         // Checks the grant and the session again, against any revoke since.
-        if !store.issue_browser_lease(&lease, now_ms)? {
-            return Err(Refused::NotGranted);
-        }
+        let revocation_seq = store
+            .issue_browser_lease(&lease, now_ms)?
+            .ok_or(Refused::NotGranted)?;
         let payload = json!({
             "type": "session_lease",
             "lease_id": lease.id,
@@ -128,6 +128,7 @@ impl LeaseIssuer {
             "issued_at_ms": lease.issued_at_ms,
             "expires_at_ms": lease.expires_at_ms,
             "parent_expires_at_ms": lease.parent_expires_at_ms,
+            "revocation_seq": revocation_seq,
         });
         Ok(Issued {
             envelope: self.key.envelope("session_lease", &payload),

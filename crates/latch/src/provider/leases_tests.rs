@@ -299,3 +299,49 @@ fn the_provider_key_comes_from_the_master_key() {
     let other = MasterKey::generate().unwrap();
     assert_ne!(ProviderKey::from_master(&other).id(), id);
 }
+
+/// What a relay host reading the whole log cuts: every lease from before a revoke, and none
+/// from a new grant after it, even when the clock went back in between.
+#[test]
+fn a_new_grant_outlives_the_revoke_before_it() {
+    use latch_seam::revoke::revoke_cuts;
+    use latch_seam::types::Revoke;
+    let latch = Latch::new(Some("codex"));
+    latch.grant(&["act"], NOW, NOW + DAY);
+    let wanted = wanted(None, None, &["act"]);
+    let lease = |issued: Issued| -> SessionLease {
+        let envelope: Envelope = serde_json::from_value(issued.envelope).unwrap();
+        sign::open_as(
+            &envelope,
+            &[VerifyingKey::from_bytes(&latch.issuer.key.public()).unwrap()],
+            PayloadType::SessionLease,
+            Target::SessionLease,
+        )
+        .unwrap()
+    };
+    let old = lease(latch.ask(&wanted).unwrap());
+
+    let earlier = NOW - 1_000;
+    let store = latch.store();
+    let (entry, _) = store
+        .revoke_browser(BrowserRevoke::Agent("codex"), earlier)
+        .unwrap();
+    let again = AgentGrant {
+        id: "grant-2".into(),
+        created_at_ms: earlier,
+        ..store.agent_grant("codex").unwrap().unwrap()
+    };
+    assert!(store.insert_agent_grant(&again).unwrap());
+    let new = lease(latch.ask(&wanted).unwrap());
+
+    for target in [
+        json!({"type": "agent", "agent": "codex"}),
+        json!({"type": "identity", "identity": "work"}),
+    ] {
+        let revoke: Revoke = serde_json::from_value(json!({"type": "revoke", "seq": entry.seq,
+            "target": target, "issued_at_ms": entry.at_ms}))
+        .unwrap();
+        assert!(revoke_cuts(&revoke, &old));
+        assert!(!revoke_cuts(&revoke, &new));
+    }
+}
