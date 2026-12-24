@@ -24,12 +24,14 @@ use crate::hub::spake2::{
     normalize_pairing_code, parse_pair_target,
 };
 use crate::local_clone::{
-    LocalCloneBundle, LocalExportOptions, LocalExportReport, LocalRestoreReport, PreparedBundle,
-    apply_local_bundle, count_routes_in_toml, prepare_local_bundle, scrub_moved_oauth,
+    LocalCloneBundle, LocalExportOptions, LocalExportReport, LocalRestoreReport,
+    apply_local_bundle, count_routes_in_toml, exported_config, prepare_local_bundle,
 };
 
 const NONCE_LEN: usize = 12;
 const PEER_CONTEXT: &[u8] = b"latch-local-peer-transfer-v1";
+/// How long either side waits for the other to read or write one line.
+const PEER_WAIT: Duration = Duration::from_secs(30);
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Active one-shot SPAKE2+ peer transfer sender handle.
@@ -76,10 +78,8 @@ pub async fn start_peer_transfer_server(
     opts: LocalExportOptions,
     code_override: Option<&str>,
 ) -> Result<PeerTransferHandle, String> {
-    let prepared = prepare_local_bundle(&paths, &master_key, &opts)?;
-    let plaintext = Zeroizing::new(
-        serde_json::to_vec(&prepared.bundle).map_err(|e| format!("encode failed: {e}"))?,
-    );
+    // The bundle itself is read once a receiver has paired. What can't be sent fails now.
+    exported_config(&paths, &opts)?;
     let code = match code_override {
         Some(c) => normalize_pairing_code(c).map_err(|e| e.to_string())?,
         None => generate_pairing_code().map_err(|e| e.to_string())?,
@@ -93,16 +93,7 @@ pub async fn start_peer_transfer_server(
     let (tx, rx) = oneshot::channel();
 
     tokio::spawn(async move {
-        let res = run_peer_sender_loop(
-            listener,
-            verifier,
-            plaintext,
-            paths,
-            prepared,
-            opts.move_oauth,
-            ttl,
-        )
-        .await;
+        let res = run_peer_sender_loop(listener, verifier, paths, master_key, opts, ttl).await;
         let _ = tx.send(res);
     });
 
@@ -116,10 +107,9 @@ pub async fn start_peer_transfer_server(
 async fn run_peer_sender_loop(
     listener: TcpListener,
     verifier: SpakeVerifier,
-    plaintext: Zeroizing<Vec<u8>>,
     paths: StatePaths,
-    prepared: PreparedBundle,
-    move_oauth: bool,
+    master_key: MasterKey,
+    opts: LocalExportOptions,
     ttl: Duration,
 ) -> Result<LocalExportReport, String> {
     let deadline = tokio::time::Instant::now() + ttl;
@@ -194,6 +184,10 @@ async fn run_peer_sender_loop(
             continue;
         }
 
+        let (prepared, moving) = prepare_local_bundle(&paths, &master_key, &opts).await?;
+        let plaintext = Zeroizing::new(
+            serde_json::to_vec(&prepared.bundle).map_err(|e| format!("encode failed: {e}"))?,
+        );
         let mut nonce_bytes = [0u8; NONCE_LEN];
         getrandom::fill(&mut nonce_bytes).map_err(|e| format!("nonce rng failed: {e}"))?;
         let cipher = ChaCha20Poly1305::new_from_slice(&*session.session_key)
@@ -225,18 +219,12 @@ async fn run_peer_sender_loop(
             return Err("receiver rejected transferred bundle".to_owned());
         }
 
-        if move_oauth {
-            scrub_moved_oauth(&paths, &prepared.oauth_ids_to_scrub);
-        }
-
+        let (oauth_moved, oauth_not_moved) = moving.settle(&paths, |_| true);
         return Ok(LocalExportReport {
             routes_exported: count_routes_in_toml(&prepared.bundle.config_toml),
             static_keys_exported: prepared.bundle.static_secrets.len(),
-            oauth_moved: prepared
-                .oauth_ids_to_scrub
-                .into_iter()
-                .map(|(k, _)| k)
-                .collect(),
+            oauth_moved,
+            oauth_not_moved,
             oauth_skipped: prepared.oauth_skipped,
             presets_exported: prepared.bundle.presets.len(),
             bytes: ciphertext.len(),
@@ -330,16 +318,26 @@ pub async fn receive_peer_transfer(
 
     let bundle: LocalCloneBundle =
         serde_json::from_slice(&plaintext).map_err(|e| format!("corrupted bundle JSON: {e}"))?;
-    let report = apply_local_bundle(target_paths, target_master_key, &bundle, replace_config)?;
-    let _ = write_json_line(reader.get_mut(), &PeerAckMsg { ok: true }).await;
-    Ok(report)
+    let applied = apply_local_bundle(target_paths, target_master_key, &bundle, replace_config);
+    let ack = PeerAckMsg {
+        ok: applied.is_ok(),
+    };
+    let _ = write_json_line(reader.get_mut(), &ack).await;
+    applied
 }
 
 async fn write_json_line<T: Serialize>(stream: &mut TcpStream, msg: &T) -> Result<(), String> {
     let mut bytes = serde_json::to_vec(msg).map_err(|e| e.to_string())?;
     bytes.push(b'\n');
-    stream.write_all(&bytes).await.map_err(|e| e.to_string())?;
-    stream.flush().await.map_err(|e| e.to_string())
+    // Bounded, as a token being sent can't be refreshed until this ends.
+    let write = async {
+        stream.write_all(&bytes).await?;
+        stream.flush().await
+    };
+    tokio::time::timeout(PEER_WAIT, write)
+        .await
+        .map_err(|_| "peer write timeout".to_owned())?
+        .map_err(|e| e.to_string())
 }
 
 async fn read_bounded_line(
@@ -347,7 +345,7 @@ async fn read_bounded_line(
     limit: usize,
 ) -> Result<String, String> {
     let mut line = String::new();
-    let n = tokio::time::timeout(Duration::from_secs(30), reader.read_line(&mut line))
+    let n = tokio::time::timeout(PEER_WAIT, reader.read_line(&mut line))
         .await
         .map_err(|_| "peer read timeout".to_owned())?
         .map_err(|e| e.to_string())?;

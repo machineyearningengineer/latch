@@ -39,6 +39,17 @@ struct RefreshResponse {
     scope: Option<String>,
 }
 
+/// How long a request waits for a refresh or a move of its token that is under way: past the
+/// provider's time to answer, so that a slow refresh is waited for.
+const LOCK_WAIT: Duration = Duration::from_secs(30);
+
+/// Held by whoever refreshes an account's token or moves it to another machine, one at a time
+/// across every process that shares the lock directory.
+pub(crate) struct AccountLock {
+    _in_process: tokio::sync::OwnedMutexGuard<()>,
+    _file: std::fs::File,
+}
+
 type AccountLockMap = HashMap<[u8; 16], Arc<tokio::sync::Mutex<()>>>;
 
 /// Coordinates single-writer OAuth token refreshes per `account_id`.
@@ -123,23 +134,19 @@ impl RefreshCoordinator {
         // A caller dropped while it waits for either lock, as when an agent cancels its call,
         // asks for no refresh.
         // 1. In-process single-flight mutex per account_id.
-        let in_process = self.account_mutex(account_id).lock_owned().await;
-
         // 2. Cross-process advisory flock on lock file (held across re-read + refresh + CAS).
-        let lock_file = self.acquire_flock(account_id).await?;
+        let lock = self.lock(account_id, route_key, LOCK_WAIT).await?;
 
         // 3. Re-read under lock: if another task/process already refreshed, reuse immediately.
         let (current_gen, current_tokens) = {
             let store = Store::open(db_path)?;
             let Some(row) = store.get_secret(account_id)? else {
-                drop(lock_file);
                 return Err(CustodyError::AuthRequired {
                     route_key: route_key.to_owned(),
                 });
             };
             let tokens = decode_tokens(master_key, account_id, &row.ciphertext)?;
             if (row.generation > observed_gen || !force) && !is_expiring(&tokens, now_unix_ms()) {
-                drop(lock_file);
                 let token = SecretBytes::from_vec(tokens.access_token.into_bytes());
                 return Ok((token, row.ciphertext));
             }
@@ -156,11 +163,33 @@ impl RefreshCoordinator {
             route_key.to_owned(),
             allow_loopback,
             (current_gen, current_tokens),
-            (in_process, lock_file),
+            lock,
         );
         tokio::spawn(refresh)
             .await
             .map_err(|e| CustodyError::OAuth(format!("token refresh stopped: {e}")))?
+    }
+
+    /// Waits up to `wait` for the account's lock.
+    pub(crate) async fn lock(
+        &self,
+        account_id: [u8; 16],
+        route_key: &str,
+        wait: Duration,
+    ) -> Result<AccountLock, CustodyError> {
+        let locked = async {
+            Ok(AccountLock {
+                _in_process: self.account_mutex(account_id).lock_owned().await,
+                _file: self.acquire_flock(account_id).await?,
+            })
+        };
+        tokio::time::timeout(wait, locked)
+            .await
+            .unwrap_or_else(|_| {
+                Err(CustodyError::Busy {
+                    route_key: route_key.to_owned(),
+                })
+            })
     }
 
     /// Waits for the lock, which another process, or another coordinator in this one, may hold
@@ -188,7 +217,7 @@ impl RefreshCoordinator {
     }
 }
 
-/// The refresh itself, under both `locks`, from asking the provider to storing the new token.
+/// The refresh itself, under the account's lock, from asking the provider to storing the new token.
 async fn refresh_locked(
     db_path: PathBuf,
     master_key: MasterKey,
@@ -196,11 +225,9 @@ async fn refresh_locked(
     route_key: String,
     allow_loopback: bool,
     (current_gen, current_tokens): (i64, OAuthTokenSet),
-    locks: (tokio::sync::OwnedMutexGuard<()>, std::fs::File),
+    _lock: AccountLock,
 ) -> Result<(SecretBytes, Vec<u8>), CustodyError> {
-    let (_in_process, lock_file) = locks;
     let Some(refresh_token) = current_tokens.refresh_token.as_deref() else {
-        drop(lock_file);
         return Err(CustodyError::AuthRequired {
             route_key: route_key.clone(),
         });
@@ -214,15 +241,11 @@ async fn refresh_locked(
     {
         Ok(t) => t,
         Err(CustodyError::OAuth(msg)) if msg.contains("HTTP 400") || msg.contains("HTTP 401") => {
-            drop(lock_file);
             return Err(CustodyError::AuthRequired {
                 route_key: route_key.clone(),
             });
         }
-        Err(err) => {
-            drop(lock_file);
-            return Err(err);
-        }
+        Err(err) => return Err(err),
     };
     let access_bytes = refreshed.access_token.as_bytes().to_vec();
 
@@ -234,7 +257,6 @@ async fn refresh_locked(
 
     let mut store = Store::open(&db_path)?;
     let cas = store.put_or_cas_secret(account_id, Some(current_gen), &sealed, now_unix_ms())?;
-    drop(lock_file);
 
     match cas {
         CasOutcome::Updated { .. } => Ok((SecretBytes::from_vec(access_bytes), sealed)),
@@ -498,6 +520,8 @@ mod tests {
             .unwrap();
         store
             .put_or_cas_secret(acct.id, None, &ct, now_unix_ms())
+            .unwrap()
+            .stored()
             .unwrap();
         drop(store);
 
@@ -620,6 +644,26 @@ mod tests {
         let exits = exits.recv_timeout(Duration::from_secs(5));
         assert!(exits.is_ok(), "the lock kept the process from exiting");
         drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A request that needs a refresh while the token is moved waits only so long, then says so.
+    #[tokio::test]
+    async fn waiting_for_a_locked_account_ends() {
+        let dir = std::env::temp_dir().join(format!("latch-lock-test-{}", uuid::Uuid::now_v7()));
+        let short = Duration::from_millis(100);
+        let mover = RefreshCoordinator::new(dir.clone()).unwrap();
+        let held = mover.lock([1; 16], "porkbun", short).await.unwrap();
+        // Another task of this process, and another process.
+        for coord in [mover.clone(), RefreshCoordinator::new(dir.clone()).unwrap()] {
+            let Err(err) = coord.lock([1; 16], "porkbun", short).await else {
+                panic!("two hold one account");
+            };
+            assert!(matches!(err, CustodyError::Busy { .. }), "{err}");
+            coord.lock([2; 16], "other", short).await.unwrap();
+        }
+        drop(held);
+        mover.lock([1; 16], "porkbun", short).await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

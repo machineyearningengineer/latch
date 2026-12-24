@@ -116,12 +116,15 @@ enum Mover {
     Peer { to: StatePaths },
 }
 
-/// A transfer under way: what the source will report, and the relay's gate.
+type Reports = JoinHandle<std::result::Result<Vec<String>, String>>;
+
+/// A transfer under way: what the source will report, and the relay's gate
+/// once the source has read its token.
 struct Moving {
-    source: JoinHandle<std::result::Result<Vec<String>, String>>,
+    source: Reports,
     gate: Option<watch::Sender<Gate>>,
-    /// Laptop to laptop, where the source listens.
-    listens: Option<SocketAddr>,
+    /// Laptop to laptop, the relay and what the destination will report.
+    receiver: Option<(Relay, Reports)>,
 }
 
 struct World {
@@ -190,6 +193,8 @@ fn log_in(paths: &StatePaths, key: &MasterKey, provider: SocketAddr) {
         .unwrap();
     store
         .put_or_cas_secret(account.id, None, &sealed, now)
+        .unwrap()
+        .stored()
         .unwrap();
 }
 
@@ -238,29 +243,31 @@ impl World {
                 assert_eq!(moved, [ROUTE], "the source reports the move");
             }
             None if action == "lose" => self.lost().await,
-            None if action == "drop" => self.drop_request().await,
+            None if action == "drop" => self.lost().await,
             _ => panic!("unknown action {action}"),
         }
     }
 
     /// The source reads its token and starts to send it.
     async fn read(&mut self) {
+        self.begin().await;
+        self.offered().await;
+    }
+
+    /// A person starts a move. For a laptop, the other one connects too.
+    async fn begin(&mut self) {
         let (from, key) = (self.from.clone(), self.sides["src"].key.clone());
-        self.moving = Some(match &mut self.mover {
-            Mover::Hub { relay } => {
-                let source = tokio::spawn(async move {
+        self.moving = Some(match &self.mover {
+            Mover::Hub { .. } => Moving {
+                source: tokio::spawn(async move {
                     push_routes_to_hub(&from, &key, "team", &[], false, false)
                         .await
                         .map(|report| report.oauth_handed_off)
-                });
-                // Latch reads the token before it connects.
-                Moving {
-                    gate: Some(relay.accepted().await),
-                    source,
-                    listens: None,
-                }
-            }
-            Mover::Peer { .. } => {
+                }),
+                gate: None,
+                receiver: None,
+            },
+            Mover::Peer { to } => {
                 let handle = start_peer_transfer_server(
                     from,
                     key,
@@ -274,15 +281,36 @@ impl World {
                 )
                 .await
                 .unwrap();
+                let relay = Relay::start(handle.addr, Confirms::ClientThirdLine, Gate::Shut).await;
+                let target = format!("{CODE}@{}", relay.addr);
+                let (to, key) = (to.clone(), self.sides["dst"].key.clone());
+                let receiver = tokio::spawn(async move {
+                    let report = receive_peer_transfer(&target, &to, &key, false).await;
+                    report.map(|r| r.oauth_restored)
+                });
                 Moving {
-                    listens: Some(handle.addr),
                     source: tokio::spawn(async move {
                         handle.result_rx.await.unwrap().map(|r| r.oauth_moved)
                     }),
                     gate: None,
+                    receiver: Some((relay, receiver)),
                 }
             }
         });
+    }
+
+    fn relay(&mut self) -> (&mut Relay, &mut Option<watch::Sender<Gate>>) {
+        let moving = self.moving.as_mut().expect("a move began");
+        let relay = match (&mut self.mover, &mut moving.receiver) {
+            (_, Some((relay, _))) | (Mover::Hub { relay }, _) => relay,
+            _ => unreachable!(),
+        };
+        (relay, &mut moving.gate)
+    }
+
+    async fn offered(&mut self) {
+        let (relay, gate) = self.relay();
+        *gate = Some(relay.offered().await);
     }
 
     /// The destination stores the token. The confirmation stays in the relay.
@@ -290,30 +318,20 @@ impl World {
         let moving = self.moving.as_mut().expect("read ran");
         let dst = &self.sides["dst"];
         let before = dst.generation();
-        match &self.mover {
-            Mover::Hub { .. } => {
-                let gate = moving.gate.as_ref().unwrap();
-                gate.send(Gate::Request).unwrap();
-                let stored = async {
-                    while dst.generation() == before {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                    }
-                };
-                tokio::time::timeout(WAIT, stored)
-                    .await
-                    .expect("the Hub stores the token");
-            }
-            Mover::Peer { to } => {
-                let listens = moving.listens.unwrap();
-                let mut relay =
-                    Relay::start(listens, Confirms::ClientThirdLine, Gate::Request).await;
-                let target = format!("{CODE}@{}", relay.addr);
-                let report = receive_peer_transfer(&target, to, &dst.key, false)
-                    .await
-                    .unwrap();
-                assert_eq!(report.oauth_restored, [ROUTE]);
-                moving.gate = Some(relay.accepted().await);
-            }
+        let gate = moving.gate.as_ref().unwrap();
+        gate.send(Gate::Request).unwrap();
+        if let Some((_, receiver)) = &mut moving.receiver {
+            let restored = tokio::time::timeout(WAIT, receiver).await;
+            assert_eq!(restored.unwrap().unwrap().unwrap(), [ROUTE]);
+        } else {
+            let stored = async {
+                while dst.generation() == before {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(WAIT, stored)
+                .await
+                .expect("the Hub stores the token");
         }
         assert_ne!(dst.generation(), before);
         assert!(!moving.source.is_finished(), "the source waits for a reply");
@@ -330,20 +348,6 @@ impl World {
 
     async fn lost(&mut self) {
         let reported = self.finish(Gate::Cut).await;
-        assert!(reported.is_err(), "reported as moved: {reported:?}");
-    }
-
-    async fn drop_request(&mut self) {
-        let listens = self.moving.as_ref().expect("read ran").listens;
-        let Some(listens) = listens else {
-            return self.lost().await;
-        };
-        // Nobody connects: use up the attempts, which closes the listener.
-        for _ in 0..5 {
-            drop(tokio::net::TcpStream::connect(listens).await.unwrap());
-        }
-        let source = self.moving.take().unwrap().source;
-        let reported = tokio::time::timeout(WAIT, source).await.unwrap().unwrap();
         assert!(reported.is_err(), "reported as moved: {reported:?}");
     }
 
@@ -394,7 +398,7 @@ async fn hub(root: PathBuf, from: &StatePaths) -> (Side, Mover) {
         // Pairing may take several connections; let each through.
         let mut gates = Vec::new();
         loop {
-            let gate = relay.accepted().await;
+            let gate = relay.offered().await;
             gate.send(Gate::Open).unwrap();
             gates.push(gate);
         }
@@ -560,19 +564,11 @@ scenarios! {
         ("ask dst, store dst", (1, 2, 2)),
         ("ask src, store src", (1, 2, 2)),
     ];
-    /// KNOWN BUG, `refreshDuringMoveTest`: the source refreshes during the
-    /// move. The destination has the retired token, and the source deletes
-    /// the only one that works.
-    p2_hub_known_bug_refresh_during_move, p2_peer_known_bug_refresh_during_move: [
-        ("read, ask src, store src", (2, 0, 2)),
-        ("activate", (2, 1, 2)),
-        ("ack", (0, 1, 2)),
-    ];
-    /// KNOWN BUG, `refreshAcrossMoveTest`: a refresh that was under way when
-    /// the move began ends after it, and its token is stored nowhere.
-    p2_hub_known_bug_refresh_across_move, p2_peer_known_bug_refresh_across_move: [
-        ("ask src, read, activate, ack", (0, 1, 2)),
-        ("store src", (0, 1, 2)),
+    /// KNOWN BUG, `repeatDuringRefreshTest`: the same as the next one, while
+    /// the destination refreshes. Its new token is dropped.
+    p2_hub_known_bug_repeat_during_refresh, p2_peer_known_bug_repeat_during_refresh: [
+        ("read, activate, lose, ask dst", (1, 1, 2)),
+        ("read, activate, store dst", (1, 1, 2)),
     ];
     /// KNOWN BUG, `repeatTest`: repeating a move whose reply was lost puts
     /// the retired token over the destination's newer one.
@@ -581,4 +577,60 @@ scenarios! {
         ("read, activate", (1, 1, 2)),
         ("ack", (0, 1, 2)),
     ];
+}
+
+/// Long enough for a step that must not happen to show itself.
+const STILL: Duration = Duration::from_millis(500);
+
+/// `refreshWaitsTest` and `refreshWaitsForReplyTest`: a request that needs a
+/// refresh during the move waits for it. The provider never sees one, and the
+/// request then finds no token here.
+async fn refresh_waits(via_hub: bool) {
+    let mut w = World::start(via_hub).await;
+    w.act("read").await;
+    let call = w.sides["src"].ask();
+    tokio::time::sleep(STILL).await;
+    assert!(!call.is_finished() && w.provider.idle(), "it waits");
+    w.act("activate").await;
+    tokio::time::sleep(STILL).await;
+    assert!(!call.is_finished() && w.provider.idle(), "it still waits");
+    w.act("ack").await;
+    tokio::time::timeout(WAIT, call).await.unwrap().unwrap();
+    assert!(w.provider.idle(), "nothing is left to refresh here");
+    assert_eq!((w.sides["src"].holds(), w.sides["dst"].holds()), (0, 1));
+    w.act("ask dst").await;
+    w.act("store dst").await;
+    assert_eq!(w.sides["dst"].holds(), 2, "the moved token works");
+}
+
+/// `moveWaitsTest` and `moveAfterRefreshTest`: a move that begins during a
+/// refresh waits for it, and sends the new token.
+async fn move_waits(via_hub: bool) {
+    let mut w = World::start(via_hub).await;
+    w.act("ask src").await;
+    w.begin().await;
+    tokio::time::sleep(STILL).await;
+    assert!(w.relay().0.nothing_offered(), "it waits");
+    w.act("store src").await;
+    w.offered().await;
+    w.act("activate").await;
+    w.act("ack").await;
+    assert_eq!((w.sides["src"].holds(), w.sides["dst"].holds()), (0, 2));
+    assert!(!w.provider.issued.lock().unwrap().refused);
+}
+
+macro_rules! waits {
+    ($($name:ident: $test:ident($via_hub:literal);)+) => {$(
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn $name() {
+            $test($via_hub).await;
+        }
+    )+};
+}
+
+waits! {
+    p2_hub_refresh_waits_for_the_move: refresh_waits(true);
+    p2_peer_refresh_waits_for_the_move: refresh_waits(false);
+    p2_hub_move_waits_for_the_refresh: move_waits(true);
+    p2_peer_move_waits_for_the_refresh: move_waits(false);
 }

@@ -58,8 +58,6 @@ const paths = {
   'a lost request': 0,
   'a refused refresh': 0,
   'a lost reply, with both sides holding a token (known bug)': 0,
-  'a move that deleted a newer token than it sent (known bug)': 0,
-  'a refresh that ended after its token was deleted (known bug)': 0,
   "a repeated move over the destination's newer token (known bug)": 0,
 }
 for (const trace of traces) {
@@ -70,7 +68,6 @@ for (const trace of traces) {
     if (s.action === 'ack') {
       hit.add('a confirmed move')
       moved = true
-      if (prev.src > prev.dst) hit.add('a move that deleted a newer token than it sent (known bug)')
     }
     if (s.action === 'store' && s.host === 'dst' && moved && s.dst > prev.dst) {
       hit.add('a refresh by the destination after a confirmed move')
@@ -78,9 +75,6 @@ for (const trace of traces) {
     if (s.action === 'drop') hit.add('a lost request')
     if (s.refused) hit.add('a refused refresh')
     if (s.action === 'lose' && s.src && s.dst) hit.add('a lost reply, with both sides holding a token (known bug)')
-    if (s.action === 'store' && s.host === 'src' && s.src === 0) {
-      hit.add('a refresh that ended after its token was deleted (known bug)')
-    }
     if (s.action === 'activate' && prev.dst > s.dst) {
       hit.add("a repeated move over the destination's newer token (known bug)")
     }

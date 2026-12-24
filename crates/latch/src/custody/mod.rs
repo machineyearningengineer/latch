@@ -2,6 +2,7 @@
 
 pub mod crypto;
 pub mod http;
+pub(crate) mod moving;
 pub mod oauth;
 pub mod refresh;
 
@@ -24,6 +25,8 @@ pub enum CustodyError {
         latch_kernel::brand::APP_NAME
     )]
     AuthRequired { route_key: String },
+    #[error("the token for '{route_key}' is being refreshed or moved; try again")]
+    Busy { route_key: String },
     #[error("store error: {0}")]
     Store(#[from] StoreError),
     #[error("io error: {0}")]

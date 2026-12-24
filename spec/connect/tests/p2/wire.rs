@@ -51,6 +51,11 @@ impl Provider {
         }
     }
 
+    /// Whether no refresh has reached the provider since the last one taken.
+    pub(crate) fn idle(&self) -> bool {
+        self.asked.is_empty()
+    }
+
     /// The next refresh to reach the provider, already decided.
     pub(crate) async fn asked(&mut self) -> Held {
         tokio::time::timeout(WAIT, self.asked.recv())
@@ -135,7 +140,7 @@ async fn read_request(sock: &mut TcpStream) -> String {
 /// How far the relay lets one connection go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Gate {
-    /// Accepted, and nothing passed on: the request is still on its way.
+    /// The request, with the token in it, is still on its way.
     Shut,
     /// All but the confirmation passes.
     Request,
@@ -153,35 +158,57 @@ pub(crate) enum Confirms {
     /// the client's next ones finish it and carry the request.
     ServerAfterHandshake,
     /// The client's third line: start, confirm, then the acknowledgement.
+    /// The token comes the other way, as the server's second line.
     ClientThirdLine,
 }
 
 /// Relays connections to a server. The driver holds one at a time.
 pub(crate) struct Relay {
     pub(crate) addr: SocketAddr,
-    accepted: mpsc::UnboundedReceiver<watch::Sender<Gate>>,
+    offered: mpsc::UnboundedReceiver<watch::Sender<Gate>>,
 }
 
 impl Relay {
     pub(crate) async fn start(to: SocketAddr, confirms: Confirms, gate: Gate) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (tell, accepted) = mpsc::unbounded_channel();
+        let (tell, offered) = mpsc::unbounded_channel();
         tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
                 let (set, gate) = watch::channel(gate);
-                let _ = tell.send(set);
-                tokio::spawn(carry(client, to, confirms, gate));
+                let offer = Offer(tell.clone(), Some(set));
+                tokio::spawn(carry(client, to, confirms, gate, offer));
             }
         });
-        Self { addr, accepted }
+        Self { addr, offered }
     }
 
-    pub(crate) async fn accepted(&mut self) -> watch::Sender<Gate> {
-        tokio::time::timeout(WAIT, self.accepted.recv())
+    /// The gate of the next transfer, once its source has read the token.
+    /// To a Hub it reads before it connects. To a laptop it reads once that
+    /// has paired, and sends at once.
+    pub(crate) async fn offered(&mut self) -> watch::Sender<Gate> {
+        tokio::time::timeout(WAIT, self.offered.recv())
             .await
-            .expect("latch connects")
+            .expect("latch sends a token")
             .unwrap()
+    }
+
+    pub(crate) fn nothing_offered(&self) -> bool {
+        self.offered.is_empty()
+    }
+}
+
+/// Gives the driver a connection's gate, once.
+struct Offer(
+    mpsc::UnboundedSender<watch::Sender<Gate>>,
+    Option<watch::Sender<Gate>>,
+);
+
+impl Offer {
+    fn tell(&mut self) {
+        if let Some(gate) = self.1.take() {
+            let _ = self.0.send(gate);
+        }
     }
 }
 
@@ -190,21 +217,31 @@ async fn carry(
     to: SocketAddr,
     confirms: Confirms,
     mut gate: watch::Receiver<Gate>,
+    mut offer: Offer,
 ) {
-    let Ok(now) = gate.wait_for(|g| *g != Gate::Shut).await.map(|g| *g) else {
-        return;
-    };
-    if now == Gate::Cut {
-        return;
+    let laptop = matches!(confirms, Confirms::ClientThirdLine);
+    if !laptop {
+        offer.tell();
+        let passed = gate.wait_for(|g| *g != Gate::Shut).await.map(|g| *g);
+        if !matches!(passed, Ok(Gate::Request | Gate::Open)) {
+            return;
+        }
     }
     let mut server = TcpStream::connect(to).await.unwrap();
     let (mut held_up, mut held_down) = (Vec::new(), Vec::new());
-    let mut lines = 0;
+    let (mut lines, mut server_lines) = (0, 0);
     // Whether the server has sent anything, and the client anything since.
     let (mut greeted, mut answered) = (false, false);
     let (mut up, mut down) = ([0u8; 16 * 1024], [0u8; 16 * 1024]);
     loop {
-        let open = *gate.borrow_and_update() == Gate::Open;
+        let now = *gate.borrow_and_update();
+        let open = now == Gate::Open;
+        if laptop && now != Gate::Shut && !held_down.is_empty() {
+            if client.write_all(&held_down).await.is_err() {
+                return;
+            }
+            held_down.clear();
+        }
         if open {
             if client.write_all(&held_down).await.is_err()
                 || server.write_all(&held_up).await.is_err()
@@ -234,7 +271,7 @@ async fn carry(
                 };
                 answered |= greeted;
                 for &byte in &up[..n] {
-                    if matches!(confirms, Confirms::ClientThirdLine) && lines >= 2 && !open {
+                    if laptop && lines >= 2 && !open {
                         held_up.push(byte);
                     } else if server.write_all(&[byte]).await.is_err() {
                         return;
@@ -250,9 +287,17 @@ async fn carry(
                     let _ = gate.wait_for(|g| matches!(g, Gate::Open | Gate::Cut)).await;
                     continue;
                 };
-                let confirmation = matches!(confirms, Confirms::ServerAfterHandshake) && answered;
+                let hold = if laptop {
+                    now == Gate::Shut && server_lines >= 1
+                } else {
+                    answered && !open
+                };
                 greeted = true;
-                if confirmation && !open {
+                server_lines += down[..n].iter().filter(|b| **b == b'\n').count();
+                if laptop && server_lines >= 2 {
+                    offer.tell();
+                }
+                if hold {
                     held_down.extend_from_slice(&down[..n]);
                 } else if client.write_all(&down[..n]).await.is_err() {
                     return;

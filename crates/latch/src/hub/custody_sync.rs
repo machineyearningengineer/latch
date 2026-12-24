@@ -20,6 +20,7 @@ use latch_kernel::{RouteKey, RouteScope};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::custody::moving::NotMoved;
 use crate::custody::oauth::now_unix_ms;
 use crate::hub::config::HubRouteConfig;
 use crate::hub::proxy::{authenticate_dpop_request, json_error};
@@ -179,6 +180,9 @@ pub struct LocalPushReport {
     pub dry_run: bool,
     pub response: HubCustodyPushResponse,
     pub oauth_handed_off: Vec<String>,
+    /// Sent to the Hub, and still stored here too.
+    #[serde(default)]
+    pub oauth_not_moved: Vec<NotMoved>,
     pub oauth_kept_local: Vec<String>,
 }
 
@@ -312,6 +316,7 @@ pub async fn handle_custody_push(
     let mut updated = 0usize;
     let mut unchanged = 0usize;
     let mut results = Vec::with_capacity(parsed.routes.len());
+    let mut secrets = Vec::new();
     let now = now_unix_ms();
 
     for spec in &parsed.routes {
@@ -389,14 +394,7 @@ pub async fn handle_custody_push(
                 Ok(c) => c,
                 Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
             };
-            let expected_gen = store
-                .get_secret(acct.id)
-                .ok()
-                .flatten()
-                .map(|s| s.generation);
-            if let Err(e) = store.put_or_cas_secret(acct.id, expected_gen, &ct, now) {
-                return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-            }
+            secrets.push((acct.id, ct));
             secret_sealed = true;
         }
 
@@ -427,6 +425,10 @@ pub async fn handle_custody_push(
         });
     }
 
+    // All or none: a sender told of an error keeps every token.
+    if let Err(e) = store.put_secrets(&secrets, now) {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    }
     if !parsed.dry_run
         && let Err(e) = persist_hub_config_atomic(state, cfg)
     {

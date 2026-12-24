@@ -31,6 +31,10 @@ pub const LOCAL_OWNER_SUBJECT: &str = "local-owner";
 /// Errors returned by the SQLite store.
 #[derive(Debug, Error)]
 pub enum StoreError {
+    #[error(
+        "another process changed this credential at the same time; nothing was stored, try again"
+    )]
+    SecretChanged,
     #[error("gate requires valid operator presence for this request (Hub operators use --passkey)")]
     Presence,
     #[error("delegated lease identity conflicts with stored lineage")]
@@ -104,9 +108,20 @@ pub struct SealedSecretRow {
 
 /// Result of an atomic `BEGIN IMMEDIATE` generation CAS rotation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "a conflict stored nothing"]
 pub enum CasOutcome {
     Updated { new_generation: i64 },
     Conflict,
+}
+
+impl CasOutcome {
+    /// The new generation, or an error if nothing was stored.
+    pub fn stored(self) -> Result<i64, StoreError> {
+        match self {
+            Self::Updated { new_generation } => Ok(new_generation),
+            Self::Conflict => Err(StoreError::SecretChanged),
+        }
+    }
 }
 
 /// Pinned upstream MCP session record (`Mcp-Session-Id`).
@@ -433,11 +448,57 @@ impl Store {
         Ok(outcome)
     }
 
+    /// Stores every secret, over whatever each account has, or none of them.
+    pub(crate) fn put_secrets(
+        &mut self,
+        secrets: &[([u8; 16], Vec<u8>)],
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (account_id, ciphertext) in secrets {
+            let generation: Option<i64> = tx
+                .query_row(
+                    queries::SELECT_ACCOUNT_SECRET,
+                    params![account_id.as_slice()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match generation {
+                None => tx.execute(
+                    queries::INSERT_ACCOUNT_SECRET,
+                    params![account_id.as_slice(), ciphertext, now_ms],
+                )?,
+                Some(generation) => tx.execute(
+                    queries::CAS_UPDATE_ACCOUNT_SECRET,
+                    params![account_id.as_slice(), ciphertext, now_ms, generation],
+                )?,
+            };
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Deletes stored secret material for `account_id` (used on revoke/logout).
     pub fn delete_secret(&self, account_id: [u8; 16]) -> Result<bool, StoreError> {
         let affected = self.conn.execute(
             queries::DELETE_ACCOUNT_SECRET,
             params![account_id.as_slice()],
+        )?;
+        Ok(affected > 0)
+    }
+
+    /// Deletes the account's secret only if it is still `ciphertext`. A login or refresh since
+    /// then has sealed another, which stays.
+    pub(crate) fn delete_secret_if(
+        &self,
+        account_id: [u8; 16],
+        ciphertext: &[u8],
+    ) -> Result<bool, StoreError> {
+        let affected = self.conn.execute(
+            queries::DELETE_THIS_ACCOUNT_SECRET,
+            params![account_id.as_slice(), ciphertext],
         )?;
         Ok(affected > 0)
     }
@@ -710,7 +771,11 @@ mod tests {
             })
             .unwrap();
         let ct = key_a.seal(&acct.id, b"secret").unwrap();
-        store.put_or_cas_secret(acct.id, None, &ct, 1_001).unwrap();
+        store
+            .put_or_cas_secret(acct.id, None, &ct, 1_001)
+            .unwrap()
+            .stored()
+            .unwrap();
 
         // Wrong key must fail loudly before seeding a bad canary.
         assert!(matches!(

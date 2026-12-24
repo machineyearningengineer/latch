@@ -332,7 +332,9 @@ pub async fn run_interactive_login(
     );
     let sealed = master_key.seal(&account.id, &serialized)?;
     let existing_gen = store.get_secret(account.id)?.map(|s| s.generation);
-    store.put_or_cas_secret(account.id, existing_gen, &sealed, now_unix_ms())?;
+    store
+        .put_or_cas_secret(account.id, existing_gen, &sealed, now_unix_ms())?
+        .stored()?;
 
     // Pin discovered RFC 9728 issuer + token_origin onto the account row.
     let token_origin = Url::parse(&discovered.token_endpoint)

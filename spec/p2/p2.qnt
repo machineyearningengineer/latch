@@ -13,10 +13,12 @@
  * hub/custody_sync*.rs), or `latch send --move-oauth` (laptop to laptop,
  * peer_transfer.rs). Both do the same four things:
  *
- *   read      the source reads its stored token, without the refresh lock.
+ *   read      the source reads its stored token and starts to send it. From
+ *             here until the move ends it holds the account's refresh lock,
+ *             so it waits for a refresh under way and starts none.
  *   activate  the destination stores what it was sent, over whatever it
  *             holds, and may use it from then on.
- *   ack       the source reads the reply and deletes what it stores by then.
+ *   ack       the source reads the reply and deletes the token it sent.
  *   lose      the reply is lost after the destination activated. The source
  *             reports an error and keeps its token.
  *   drop      the request is lost. The destination never sees it.
@@ -28,16 +30,15 @@
  *             went in between.
  *
  * What holds, within the bounds below:
- *   - `cleanMove`: as long as no reply is lost and the source does not
- *     refresh while it moves the token, exactly one side holds a token, and
- *     that token, or the one a refresh is about to store, works.
+ *   - `cleanMove`: as long as no reply is lost, exactly one side holds a
+ *     token outside a move, and that token, or the one a refresh is about to
+ *     store, works.
  *
  * What does not hold, each a known bug with a trace replayed against latch
  * (spec/p2/README.md):
  *   - `oneAuthority`: after `lose`, both sides hold the token and refresh it.
- *   - `possession`: a refresh by the source between `read` and `ack` leaves
- *     nobody with a working token. So does repeating a transfer whose reply
- *     was lost, once the destination has refreshed.
+ *   - `possession`: repeating a transfer whose reply was lost, once the
+ *     destination has refreshed, leaves nobody with a working token.
  *
  * spec/p2/p2_fenced.qnt models a protocol for which both hold. It is not
  * built.
@@ -64,10 +65,8 @@ module p2 {
     stage: str,
     sent: int,
     moves: int,
-    // Ghosts: whether a reply was lost, and whether the source had a refresh
-    // under way at any point of a transfer.
+    // Ghost: whether a reply was lost.
     lost: bool,
-    overlapped: bool,
   }
 
   var s: State
@@ -88,15 +87,14 @@ module p2 {
     sent: NONE,
     moves: 0,
     lost: false,
-    overlapped: false,
   }
 
   action read = all {
     s.stage == "idle",
     s.moves < MAX_MOVES,
     s.latch.holds.get("src") != NONE,
-    s' = { ...s, stage: "read", sent: s.latch.holds.get("src"), moves: s.moves + 1,
-           overlapped: s.overlapped or s.refresh.get("src").on },
+    not(s.refresh.get("src").on),
+    s' = { ...s, stage: "read", sent: s.latch.holds.get("src"), moves: s.moves + 1 },
   }
 
   action activate = all {
@@ -104,7 +102,7 @@ module p2 {
     s' = { ...stored(s, "dst", s.sent), stage: "activated" },
   }
 
-  // The source deletes its token, whichever it holds by now.
+  // The source deletes its token, which is still the one it sent.
   action ack = all {
     s.stage == "activated",
     s' = { ...stored(s, "src", NONE), stage: "idle" },
@@ -122,6 +120,7 @@ module p2 {
 
   action askR(h: str): bool = all {
     not(s.refresh.get(h).on),
+    h == "src" implies s.stage == "idle",
     s.latch.holds.get(h) != NONE,
     s.latch.newest < MAX_TOKEN,
     val good = s.latch.holds.get(h) == s.latch.newest
@@ -132,7 +131,6 @@ module p2 {
         newest: if (good) fresh else s.latch.newest,
         refused: s.latch.refused or not(good) },
       refresh: s.refresh.set(h, { on: true, got: if (good) fresh else NONE, changed: false }),
-      overlapped: s.overlapped or (h == "src" and s.stage != "idle"),
     },
   }
   action ask = { nondet h = HOSTS.oneOf() askR(h) }
@@ -160,7 +158,7 @@ module p2 {
   val possession = HOSTS.exists(h => works(h))
 
   // Safety: what holds today.
-  val cleanMove = not(s.lost) and not(s.overlapped) implies all {
+  val cleanMove = not(s.lost) implies all {
     oneAuthority,
     possession,
     not(s.latch.refused),
@@ -175,7 +173,7 @@ module p2 {
   val twoAuthorities = not(oneAuthority)
   val possessionLost = not(possession)
   val moved = s.stage == "idle" and s.latch.holds.get("dst") != NONE and s.latch.holds.get("src") == NONE
-  val movedThenRefreshed = moved and s.latch.holds.get("dst") > 1 and not(s.lost) and not(s.overlapped)
+  val movedThenRefreshed = moved and s.latch.holds.get("dst") > 1 and not(s.lost)
 
   // Scenarios.
 
@@ -210,16 +208,25 @@ module p2 {
     init.then(read).then(activate).then(lose)
       .expect(all { twoAuthorities, SAFETY })
 
-  // Known bug: the source refreshes during the move. The destination has the
-  // retired token, and the source deletes the only one that works.
-  run refreshDuringMoveTest =
-    init.then(read).then(askR("src")).then(storeR("src")).then(activate).then(ack)
-      .expect(all { s.latch.holds == Map("src" -> NONE, "dst" -> 1), possessionLost, SAFETY })
+  // The source starts no refresh while it moves the token.
+  run refreshWaitsTest =
+    init.then(read).then(askR("src").fail())
+  run refreshWaitsForReplyTest =
+    init.then(read).then(activate).then(askR("src").fail())
 
-  // Known bug: the refresh ends after the delete, so it stores nothing.
-  run refreshAcrossMoveTest =
-    init.then(askR("src")).then(read).then(activate).then(ack).then(storeR("src"))
-      .expect(all { s.latch.holds == Map("src" -> NONE, "dst" -> 1), possessionLost, SAFETY })
+  // A move waits for the source's refresh, and sends the new token.
+  run moveWaitsTest =
+    init.then(askR("src")).then(read.fail())
+  run moveAfterRefreshTest =
+    init.then(askR("src")).then(storeR("src")).then(read).then(activate).then(ack)
+      .expect(all { s.latch.holds == Map("src" -> NONE, "dst" -> 2), possession, SAFETY })
+
+  // Known bug: the same, while the destination refreshes. Its new token finds
+  // the stored one changed, and is dropped.
+  run repeatDuringRefreshTest =
+    init.then(read).then(activate).then(lose)
+      .then(askR("dst")).then(read).then(activate).then(storeR("dst"))
+      .expect(all { s.latch.holds.get("dst") == 1, s.latch.newest == 2, possessionLost, SAFETY })
 
   // Known bug: the transfer is repeated after a lost reply, and puts the
   // retired token over the destination's newer one.

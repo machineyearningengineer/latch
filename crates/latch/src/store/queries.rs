@@ -89,6 +89,9 @@ pub const CAS_UPDATE_ACCOUNT_SECRET: &str = "UPDATE account_secrets \
 
 pub const DELETE_ACCOUNT_SECRET: &str = "DELETE FROM account_secrets WHERE account_id = ?1";
 
+pub const DELETE_THIS_ACCOUNT_SECRET: &str =
+    "DELETE FROM account_secrets WHERE account_id = ?1 AND ciphertext = ?2";
+
 // --- Policies, Leases & Gates (M2) ---
 pub const INSERT_POLICY_IF_ABSENT: &str =
     "INSERT OR IGNORE INTO policies (hash, snapshot) VALUES (?1, ?2)";
@@ -448,6 +451,11 @@ pub const REGISTERED_QUERIES: &[RegisteredQuery] = &[
     RegisteredQuery {
         name: "DELETE_ACCOUNT_SECRET",
         sql: DELETE_ACCOUNT_SECRET,
+        explainable: true,
+    },
+    RegisteredQuery {
+        name: "DELETE_THIS_ACCOUNT_SECRET",
+        sql: DELETE_THIS_ACCOUNT_SECRET,
         explainable: true,
     },
     RegisteredQuery {
