@@ -345,11 +345,7 @@ impl Store {
         principal_id: [u8; 16],
         now_ms: i64,
     ) -> Result<usize, StoreError> {
-        let count = self.conn.execute(
-            queries::REVOKE_LEASES_BY_PRINCIPAL,
-            params![now_ms, principal_id.as_slice()],
-        )?;
-        Ok(count)
+        self.revoke_leases_and_browsers(queries::REVOKE_LEASES_BY_PRINCIPAL, principal_id, now_ms)
     }
 
     /// Revokes all active OBO leases acting on behalf of `user_id`.
@@ -358,11 +354,7 @@ impl Store {
         user_id: [u8; 16],
         now_ms: i64,
     ) -> Result<usize, StoreError> {
-        let count = self.conn.execute(
-            queries::REVOKE_LEASES_BY_OBO,
-            params![now_ms, user_id.as_slice()],
-        )?;
-        Ok(count)
+        self.revoke_leases_and_browsers(queries::REVOKE_LEASES_BY_OBO, user_id, now_ms)
     }
 
     /// Persists or updates a paired remote Hub record.
