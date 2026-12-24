@@ -1,0 +1,291 @@
+name: Assurance
+
+# Kani proofs of the kernel laws (spec/kani) and of latch-kernel's own
+# harnesses; this replaces the unpinned Kani job that nightly.yml ran.
+#
+# - Pull requests: only when something the proofs depend on changes. The job
+#   `changes` decides for a dependency change.
+# - main: every night. Not on a push, because the updater installs a commit
+#   once its push checks pass, and must not wait for these.
+on:
+  pull_request:
+    paths:
+      - crates/latch-kernel/**
+      - "!crates/latch-kernel/tests/**"
+      - spec/kani/**
+      # The Kani version is pinned here, and Kani pins its Rust toolchain.
+      - xtask/src/kani.rs
+      - xtask/src/kani/**
+      - .github/workflows/assurance.yml
+      - rust-toolchain*
+      - .cargo/config.toml
+      - Cargo.toml
+      - Cargo.lock
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+concurrency:
+  # A scheduled run can take a day: it never cancels, and is never cancelled
+  # by, a push or a later scheduled run. A later scheduled run waits for it;
+  # GitHub keeps one waiting run per group, so a third replaces the second
+  # while the first still runs, and the first always finishes.
+  group: assurance-${{ github.event_name == 'schedule' && 'schedule' || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Whether to prove: always, except on a pull request that changes only
+  # Cargo.toml or Cargo.lock and leaves the packages, versions and features
+  # that the kernel and its harnesses build with as they were.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      prove: ${{ steps.prove.outputs.prove }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # A pull request's merge commit, and its base as the first parent.
+          fetch-depth: 2
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Decide whether to prove
+        id: prove
+        run: |
+          builds_with() {
+            tree=$(cd "$1" && cargo tree --locked -p latch-kernel -p latch-kani \
+              -e normal,build --target all --prefix none --no-dedupe -f '{p} {f}') || return 1
+            # This repository's own crates carry a path, and a version that a
+            # release changes.
+            printf '%s\n' "$tree" | grep -v '(/' | sort -u
+            grep '^edition' "$1/Cargo.toml"
+          }
+          prove=true
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            files=$(git diff --name-only HEAD^1 HEAD -- crates/latch-kernel ':!crates/latch-kernel/tests' \
+              spec/kani xtask/src/kani.rs xtask/src/kani .github/workflows/assurance.yml \
+              'rust-toolchain*' .cargo/config.toml)
+            if [ -z "$files" ]; then
+              git worktree add -q --detach "$RUNNER_TEMP/base" HEAD^1
+              before=$(builds_with "$RUNNER_TEMP/base")
+              after=$(builds_with .)
+              if [ "$before" = "$after" ]; then
+                prove=false
+              fi
+            fi
+          fi
+          echo "prove=$prove"
+          echo "prove=$prove" >> "$GITHUB_OUTPUT"
+
+  # The harnesses to prove, from `cargo kani list`, so a harness the compiler
+  # sees always gets a job. It also checks every law 1 to 8 has a harness.
+  harnesses:
+    needs: changes
+    if: needs.changes.outputs.prove == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      list: ${{ steps.list.outputs.list }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Read the pinned Kani version
+        id: kani-version
+        run: echo "version=$(cargo xtask kani version | head -n 1)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Kani
+        id: kani-cache
+        uses: actions/cache@v4
+        with:
+          # Kani runs on the nightly it installs under rustup, so the cache
+          # holds that toolchain too; without it `cargo kani --version` still
+          # works but every proof fails to start.
+          path: |
+            ~/.kani
+            ~/.cargo/bin/kani
+            ~/.cargo/bin/cargo-kani
+            ~/.rustup/toolchains/nightly-*
+          key: kani-v2-${{ runner.os }}-${{ steps.kani-version.outputs.version }}
+
+      - name: Install Kani
+        if: steps.kani-cache.outputs.cache-hit != 'true'
+        run: cargo xtask kani setup
+
+      - name: Check Kani's toolchain is installed
+        run: rustup run "$(cat ~/.kani/kani-*/rust-toolchain-version)" rustc --version
+
+      - name: List the harnesses
+        id: list
+        run: |
+          list=$(cargo xtask kani harnesses | grep '^\[')
+          echo "$list"
+          echo "list=$list" >> "$GITHUB_OUTPUT"
+
+  # One job per harness: each gets a whole runner, CBMC's memory included,
+  # and a slow harness cannot hide the result of another.
+  kani:
+    name: kani (${{ matrix.harness }})
+    needs: harnesses
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      # Leave most of the account's 20 hosted runners to other workflows.
+      max-parallel: 4
+      matrix:
+        harness: ${{ fromJSON(needs.harnesses.outputs.list) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Read the pinned Kani version
+        id: kani-version
+        run: echo "version=$(cargo xtask kani version | head -n 1)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Kani
+        id: kani-cache
+        uses: actions/cache@v4
+        with:
+          # Kani runs on the nightly it installs under rustup, so the cache
+          # holds that toolchain too; without it `cargo kani --version` still
+          # works but every proof fails to start.
+          path: |
+            ~/.kani
+            ~/.cargo/bin/kani
+            ~/.cargo/bin/cargo-kani
+            ~/.rustup/toolchains/nightly-*
+          key: kani-v2-${{ runner.os }}-${{ steps.kani-version.outputs.version }}
+
+      - name: Install Kani
+        if: steps.kani-cache.outputs.cache-hit != 'true'
+        run: cargo xtask kani setup
+
+      - name: Check Kani's toolchain is installed
+        run: rustup run "$(cat ~/.kani/kani-*/rust-toolchain-version)" rustc --version
+
+      - name: Prove ${{ matrix.harness }}
+        run: cargo xtask kani --harness "${{ matrix.harness }}"
+
+  # Every input at the laws' stated bounds, run natively: tests, not proofs.
+  exhaustive:
+    name: exhaustive tests
+    needs: changes
+    if: needs.changes.outputs.prove == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test the search stubs and every input within the bounds
+        run: cargo test --locked --release -p latch-kani -- --include-ignored
+
+  kernel:
+    name: kani (kernel)
+    needs: changes
+    if: needs.changes.outputs.prove == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Read the pinned Kani version
+        id: kani-version
+        run: echo "version=$(cargo xtask kani version | head -n 1)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Kani
+        id: kani-cache
+        uses: actions/cache@v4
+        with:
+          # Kani runs on the nightly it installs under rustup, so the cache
+          # holds that toolchain too; without it `cargo kani --version` still
+          # works but every proof fails to start.
+          path: |
+            ~/.kani
+            ~/.cargo/bin/kani
+            ~/.cargo/bin/cargo-kani
+            ~/.rustup/toolchains/nightly-*
+          key: kani-v2-${{ runner.os }}-${{ steps.kani-version.outputs.version }}
+
+      - name: Install Kani
+        if: steps.kani-cache.outputs.cache-hit != 'true'
+        run: cargo xtask kani setup
+
+      - name: Check Kani's toolchain is installed
+        run: rustup run "$(cat ~/.kani/kani-*/rust-toolchain-version)" rustc --version
+
+      - name: Prove latch-kernel's own harnesses
+        run: cargo xtask kani --kernel
+
+  kani-all:
+    name: kani
+    needs: [changes, harnesses, kani, kernel, exhaustive]
+    # Runs after a failure too, and is skipped only when `changes` succeeded
+    # and found nothing to prove.
+    if: always() && !(needs.changes.result == 'success' && needs.changes.outputs.prove == 'false')
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Every harness verified
+        # A matrix cancelled before its jobs get runners can still report
+        # `success`, so each listed harness's own job must have succeeded,
+        # in its latest attempt: a job re-run after a failure counts by the
+        # re-run, and one not re-run by its earlier attempt.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          HARNESSES: ${{ needs.harnesses.outputs.list }}
+          JOBS: repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs?filter=all&per_page=100
+        run: |
+          test "${{ needs.harnesses.result }}" = success
+          test "${{ needs.kani.result }}" = success
+          test "${{ needs.kernel.result }}" = success
+          test "${{ needs.exhaustive.result }}" = success
+          gh api "$JOBS" --paginate --slurp > "$RUNNER_TEMP/jobs.json"
+          cargo xtask kani jobs "$RUNNER_TEMP/jobs.json" "$HARNESSES"
+
+  report:
+    needs: [changes, harnesses, kani, kernel, exhaustive, kani-all]
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the scheduled assurance failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Scheduled assurance failed"
+          n=$(gh issue list --label nightly --state open --search "\"$title\" in:title" --json number,title -q "[.[] | select(.title == \"$title\")][0].number // empty")
+          if [ -n "$n" ]; then
+            gh issue comment "$n" --body "Failed again: $RUN_URL"
+          else
+            gh issue create --label nightly --title "$title" --body "$RUN_URL"
+          fi

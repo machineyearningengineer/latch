@@ -39,6 +39,11 @@ for crate, crate_dir in (("latch-cli", "latch"), ("latch-kernel", "latch-kernel"
         f'{crate} = {{ version = "{version}", path = "../../crates/{crate_dir}" }}',
     )
 replace_once(
+    "spec/kani/Cargo.toml",
+    r'^latch-kernel = \{ version = "[^"]+", path = "\.\./\.\./crates/latch-kernel" \}$',
+    f'latch-kernel = {{ version = "{version}", path = "../../crates/latch-kernel" }}',
+)
+replace_once(
     "npm/latch/package.json",
     r'^  "version": "[^"]+",$',
     f'  "version": "{version}",',
