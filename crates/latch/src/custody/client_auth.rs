@@ -61,8 +61,9 @@ impl StaticClientAuth {
 }
 
 /// Finds the secret of the static client `client_id`: the one just entered, else the one sealed
-/// with this account's last login, held for a move or not, if that login was with the same client at the same provider,
-/// else, if the config names a method that needs one, the one `prompt` asks for.
+/// with this account's last login, held for a move or not, if that login was with the same client
+/// at the same provider, else, if the config names a method that needs one, the one `prompt` asks
+/// for.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn static_client_auth(
     store: &Store,

@@ -746,6 +746,8 @@ async fn a_push_hands_the_secret_to_the_hub_which_refreshes_with_it() {
     let sealed = paired_key.seal(&m.account.id, &sealed).unwrap();
     store
         .put_or_cas_secret(m.account.id, None, &sealed, now_unix_ms())
+        .unwrap()
+        .stored()
         .unwrap();
     m.key = paired_key;
     pair_with_hub(
