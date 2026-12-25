@@ -43,7 +43,12 @@ case "$*" in
     [ ! -f "$S/active" ] || exit 0
     : > "$S/active"
     "$LATCH_BIN" up --foreground >/dev/null 2>&1 & echo $! > "$S/pid" ;;
-  *stop*|unload*) echo "$*" >> "$S/log"; rm -f "$S/active"; kill "$(cat "$S/pid")" ;;
+  *stop*|unload*)
+    echo "$*" >> "$S/log"; rm -f "$S/active"
+    [ -f "$S/slow-stop" ] || { kill "$(cat "$S/pid")"; exit; }
+    # As launchd: back at once. The old daemon answers pings for a while, but takes no command.
+    rm "$S/home/.latch/ctl.sock"
+    { sleep 1; kill "$(cat "$S/pid")"; } & ;;
 esac
 "#;
 
@@ -281,6 +286,24 @@ fn one_command_sets_up_and_a_second_changes_nothing() {
     assert!(ok, "{said}");
     assert!(!machine.path("routes").exists());
     assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+}
+
+/// A service that is still stopping when it is asked to shut down is replaced all the same.
+#[test]
+fn a_service_that_stops_slowly_is_replaced() {
+    let machine = Machine::new();
+    let (ok, said) = machine.latch(&["up", "--setup"]);
+    assert!(ok, "{said}");
+    let unit_file = "home/.config/systemd/user/latch.service";
+    machine.write(unit_file, "[Service]\n");
+    machine.write("slow-stop", "");
+    let pid = machine.read("pid");
+    let (ok, said) = machine.latch(&["up", "--setup"]);
+    assert!(ok, "{said}");
+    assert!(said.contains("service: latch.service running"), "{said}");
+    assert!(machine.path("active").exists(), "{said}");
+    assert_ne!(machine.read("pid"), pid);
+    std::fs::remove_file(machine.path("slow-stop")).unwrap();
 }
 
 #[test]

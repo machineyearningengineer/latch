@@ -314,17 +314,16 @@ async fn serve_always(paths: &StatePaths, home: &Path, latch: &Path) -> Result<S
     }
     service.write()?;
     // One daemon at a time, and the service as it is written now.
-    let was_active = service.is_active();
-    if was_active {
+    if service.is_active() {
         service.stop();
     }
-    // One that is stopping may answer the ping and not this, so only its exit counts.
+    // One that is stopping may answer the ping and not this, so its exit decides.
     let asked = if is_daemon_alive(&paths.data_sock).await {
         send(paths, CtlRequest::Shutdown).await.err()
     } else {
         None
     };
-    if (was_active || running.is_some()) && !wait_daemon_exit(&paths.root).await {
+    if !wait_daemon_exit(&paths.root).await {
         let still = "the daemon started earlier is still stopping. Run this again";
         return Err(asked.unwrap_or_else(|| still.to_owned()));
     }
