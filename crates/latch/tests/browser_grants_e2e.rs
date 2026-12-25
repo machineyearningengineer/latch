@@ -323,18 +323,18 @@ fn a_person_allows_and_removes_a_device() {
     store.request_device(&host, &tablet, "Tablet", 5).unwrap();
     home.refused(&["browser", "allow", &tablet]);
 
+    // A relay host is not one of its own devices.
+    store.request_device(&host, &host, "itself", 6).unwrap();
+    let refused = home.refused(&["browser", "revoke", "device", &host]);
+    assert!(refused.contains("untrust"), "{refused}");
+    assert!(store.relay_host(&host).unwrap().is_some());
+
     // A person sees when a relay host has too many waiting for another to show.
     for i in 0..64 {
         let kid = kid(&format!("D{i:02}"));
         store.request_device(&host, &kid, "x", 6).unwrap();
     }
     assert!(home.ok(&["browser"]).contains("64 of its devices wait"));
-
-    // A relay host is not one of its own devices.
-    store.request_device(&host, &host, "itself", 2).unwrap();
-    let refused = home.refused(&["browser", "revoke", "device", &host]);
-    assert!(refused.contains("untrust"), "{refused}");
-    assert!(store.relay_host(&host).unwrap().is_some());
 }
 
 #[test]

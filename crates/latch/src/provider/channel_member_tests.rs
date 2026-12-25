@@ -175,6 +175,24 @@ fn a_sync_brings_a_grant_made_since_the_last_look() {
     assert_eq!(channel.look(false, 7).unwrap(), (vec![], true));
 }
 
+/// With as many waiting as latch keeps, one more gets no answer and leaves no record. The channel
+/// stays open, and the device is recorded once there is room.
+#[test]
+fn a_device_past_the_waiting_limit_is_asked_about_again_later() {
+    let latch = Latch::new();
+    let mut channel = latch.channel();
+    let ask = |seed| Line::Whole(format!("{}\n", request(seed)).into_bytes());
+    let past = u8::try_from(crate::store::MAX_WAITING_DEVICES).unwrap() + 1;
+    for seed in 1..=past {
+        assert_eq!(channel.answer(ask(seed), 5).unwrap(), (vec![], true));
+    }
+    let host = sign::key_id(&host_key().verifying_key());
+    assert_eq!(latch.store().device(&host, &kid(past)).unwrap(), None);
+    assert!(latch.allow(1));
+    channel.answer(ask(past), 6).unwrap();
+    assert!(latch.store().device(&host, &kid(past)).unwrap().is_some());
+}
+
 /// A relay host that did not agree to `seam.sync` cannot ask, and nothing is recorded.
 #[tokio::test]
 async fn a_relay_host_without_sync_asks_about_no_device() {
