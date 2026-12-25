@@ -3,6 +3,7 @@
 pub mod action_card;
 pub mod add;
 pub mod argument_config;
+mod body;
 pub mod browser;
 pub mod budget;
 pub mod cli;

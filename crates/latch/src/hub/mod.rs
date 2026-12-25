@@ -13,6 +13,7 @@ pub mod inbox;
 pub mod obo;
 pub mod oidc;
 pub mod oidc_route;
+mod pairing;
 pub(crate) mod passkey;
 pub mod proxy;
 pub mod roles;
