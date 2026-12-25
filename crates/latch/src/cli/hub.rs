@@ -10,8 +10,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::SigningKey;
 use latch_kernel::{
-    CaveatSpec, LeaseId, PublicKeyBytes, RouteKey, RouteScope, brand, decode_lease_chain,
-    encode_lease_chain, parse_money_micros,
+    CaveatSpec, LeaseId, PublicKeyBytes, RouteScope, brand, decode_lease_chain, encode_lease_chain,
 };
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -254,13 +253,17 @@ pub async fn cmd_grant(args: &[String]) -> ExitCode {
         eprintln!("error: {err}");
         return ExitCode::from(2);
     }
-    let Some(alias) = flag_value(args, "--hub") else {
-        eprintln!(
-            "usage: {} grant --hub <alias> [--route <r>] [--budget <usd>] [--read-only] [--ttl <secs>]",
-            brand::APP_NAME
-        );
-        return ExitCode::from(2);
+    let grant_args = match super::grant_args::parse(args) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!(
+                "error: {e}\nusage: {} grant --hub <alias> [--route <r>] [--budget <amount>] [--read-only] [--ttl <secs>] [--holder-pk <pk> | --save-as <alias>]",
+                brand::APP_NAME
+            );
+            return ExitCode::from(2);
+        }
     };
+    let alias = &grant_args.hub;
 
     let paths = match StatePaths::resolve() {
         Ok(p) => p,
@@ -277,7 +280,7 @@ pub async fn cmd_grant(args: &[String]) -> ExitCode {
                 return ExitCode::from(1);
             }
         };
-    let session = match load_sealed_hub_session(&paths.root, &master_key, &alias) {
+    let session = match load_sealed_hub_session(&paths.root, &master_key, alias) {
         Ok(Some(s)) => s,
         Ok(None) => {
             eprintln!("error: hub '{alias}' is not paired");
@@ -311,24 +314,9 @@ pub async fn cmd_grant(args: &[String]) -> ExitCode {
         }
     };
 
-    let holder_pk_arg = flag_value(args, "--holder-pk");
-    let save_as_arg = flag_value(args, "--save-as");
-    if holder_pk_arg.is_some() && save_as_arg.is_some() {
-        eprintln!(
-            "error: --holder-pk cannot be combined with --save-as (private key lives in target VM)"
-        );
-        return ExitCode::from(2);
-    }
-
     let (child_pk, holder_seed_b64): (PublicKeyBytes, Option<String>) =
-        if let Some(raw_pk) = holder_pk_arg.as_deref() {
-            match crate::grant_bundle::decode_ed25519_32(raw_pk, "--holder-pk") {
-                Ok(pk) => (PublicKeyBytes(pk), None),
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return ExitCode::from(2);
-                }
-            }
+        if let Some(pk) = grant_args.holder_pk {
+            (PublicKeyBytes(pk), None)
         } else {
             let mut child_seed = Zeroizing::new([0u8; 32]);
             if let Err(e) = getrandom::fill(&mut *child_seed) {
@@ -340,26 +328,6 @@ pub async fn cmd_grant(args: &[String]) -> ExitCode {
             (pk, Some(URL_SAFE_NO_PAD.encode(*child_seed)))
         };
 
-    let mut routes = BTreeSet::new();
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == "--route"
-            && let Some(r) = args.get(i + 1)
-        {
-            match RouteKey::parse(r) {
-                Ok(rk) => {
-                    routes.insert(rk);
-                }
-                Err(e) => {
-                    eprintln!("error: invalid route '{r}': {e}");
-                    return ExitCode::from(2);
-                }
-            }
-            i += 2;
-            continue;
-        }
-        i += 1;
-    }
     let (parent_exp, parent_budget, parent_routes, parent_ro) = match chain.effective_bounds() {
         Ok(b) => b,
         Err(e) => {
@@ -367,32 +335,18 @@ pub async fn cmd_grant(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let route_scope = if routes.is_empty() {
+    let route_scope = if grant_args.routes.is_empty() {
         parent_routes.clone()
     } else {
-        RouteScope::Only(routes.clone())
+        RouteScope::Only(grant_args.routes)
     };
-
-    let budget_micros = match flag_value(args, "--budget") {
-        Some(raw) => match parse_money_micros(&raw) {
-            Ok(amount) => Some(amount.micros),
-            Err(e) => {
-                eprintln!("error: invalid --budget '{raw}': {e}");
-                return ExitCode::from(2);
-            }
-        },
-        None => parent_budget,
-    };
-
-    let ttl_secs = flag_value(args, "--ttl")
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(3_600);
+    let budget_micros = grant_args.budget_micros.or(parent_budget);
     let now_u64 = u64::try_from(now_unix_ms()).unwrap_or(0);
     let expires_at_ms = now_u64
-        .saturating_add(ttl_secs.saturating_mul(1_000))
+        .saturating_add(grant_args.ttl_secs.saturating_mul(1_000))
         .min(parent_exp);
 
-    let read_only_only = args.iter().any(|a| a == "--read-only") || parent_ro;
+    let read_only_only = grant_args.read_only || parent_ro;
     let child_jti = Uuid::now_v7();
     let attenuated = match chain.attenuate(
         &parent_key,
@@ -423,7 +377,7 @@ pub async fn cmd_grant(args: &[String]) -> ExitCode {
         RouteScope::Only(ref set) => set.iter().map(|r| r.as_str().to_owned()).collect(),
     };
 
-    if let Some(save_alias) = save_as_arg {
+    if let Some(save_alias) = grant_args.save_as {
         let child_session = PairedHubSession {
             alias: save_alias.clone(),
             endpoint: session.endpoint.clone(),

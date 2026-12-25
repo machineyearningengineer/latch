@@ -1,0 +1,179 @@
+//! Setting up a Hub with the real command: pairing the people in `hub.toml`, and `latch grant`.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::Duration;
+
+use latch::custody::crypto::MasterKey;
+
+const ALICE: &str = r#"
+[[members]]
+subject = "alice"
+role = "owner"
+routes = ["*"]
+"#;
+
+const BOB: &str = r#"
+[[members]]
+subject = "bob"
+routes = ["dev-api"]
+budget_micros = 2000000
+"#;
+
+struct Hub {
+    dir: PathBuf,
+    port: u16,
+    process: Child,
+}
+
+impl Drop for Hub {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Hub {
+    /// `hub.toml` is outside the state folder, and is not reloaded by itself during a test.
+    fn start(people: &str) -> Self {
+        let id = &uuid::Uuid::now_v7().simple().to_string()[24..];
+        let dir = PathBuf::from(format!("/tmp/ls-{id}"));
+        std::fs::create_dir_all(dir.join("etc")).unwrap();
+        for key in ["hub.key", "laptop.key"] {
+            let hex = MasterKey::generate().unwrap().encode_hex();
+            std::fs::write(dir.join(key), hex.as_bytes()).unwrap();
+        }
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let toml = format!(
+            "[hub]\nbind = \"127.0.0.1:{port}\"\nhot_reload_ms = 3600000\n{people}\n\
+             [[routes]]\nkey = \"dev-api\"\nurl = \"https://api.example.com\"\n"
+        );
+        std::fs::write(dir.join("etc/hub.toml"), toml).unwrap();
+        let process = Command::new(env!("CARGO_BIN_EXE_latch"))
+            .args(["hub", "serve", "--state-dir"])
+            .arg(dir.join("state"))
+            .arg("--config")
+            .arg(dir.join("etc/hub.toml"))
+            .arg("--master-key-file")
+            .arg(dir.join("hub.key"))
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let hub = Self { dir, port, process };
+        for _ in 0..400 {
+            if hub.latch(&["hub", "status"]).status.success() {
+                return hub;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("the hub did not start");
+    }
+
+    /// Runs `latch` as the laptop; `latch hub` commands go to this Hub.
+    fn latch(&self, args: &[&str]) -> Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_latch"));
+        cmd.args(args)
+            .env("LATCH_HOME", self.dir.join("laptop"))
+            .env("LATCH_MASTER_KEY_FILE", self.dir.join("laptop.key"));
+        if args[0] == "hub" {
+            cmd.arg("--state-dir").arg(self.dir.join("state"));
+        }
+        cmd.output().unwrap()
+    }
+
+    /// Pairs a laptop and returns what `latch up --json` printed.
+    fn pair(&self, args: &[&str]) -> serde_json::Value {
+        let slot = json(&self.latch(&[&["hub", "pair", "--json"], args].concat()));
+        let target = format!("{}@localhost:{}", slot["code"].as_str().unwrap(), self.port);
+        let cert = self.dir.join("state/hub-tls.crt");
+        let cert = cert.to_str().unwrap();
+        let up = [
+            "up",
+            &target,
+            "--alias",
+            "team",
+            "--ca-cert",
+            cert,
+            "--json",
+        ];
+        json(&self.latch(&up))
+    }
+}
+
+fn json(out: &Output) -> serde_json::Value {
+    assert!(out.status.success(), "{}", stderr(out));
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn saved(dir: &Path) -> bool {
+    dir.join("laptop/hubs/child.sealed").exists()
+}
+
+#[test]
+fn grant_refuses_unknown_flags_and_invalid_values() {
+    let hub = Hub::start(&format!("{ALICE}{BOB}"));
+    hub.pair(&["--subject", "bob"]);
+    for (bad, why) in [
+        (&["--readonly"][..], "--readonly"),
+        (&["--read-only=true"], "--read-only"),
+        (&["--routes", "dev-api"], "--routes"),
+        (&["dev-api"], "dev-api"),
+        (&["--route"], "--route"),
+        (&["--budget"], "--budget"),
+        (&["--budget", "--read-only"], "--budget"),
+        (&["--budget=0.50"], "--budget 0.50"),
+        (&["--ttl"], "--ttl"),
+        (&["--ttl", "60s"], "60s"),
+        (&["--ttl", "0"], "--ttl"),
+        (&["--ttl", "-5"], "--ttl"),
+        (&["--holder-pk"], "--holder-pk"),
+    ] {
+        let mut args = vec!["grant", "--hub", "team"];
+        if bad[0] != "--holder-pk" {
+            args.extend(["--save-as", "child"]);
+        }
+        let out = hub.latch(&[&args, bad].concat());
+        assert_eq!(out.status.code(), Some(2), "{bad:?}: {}", stderr(&out));
+        assert!(stderr(&out).contains(why), "{bad:?}: {}", stderr(&out));
+        assert!(out.stdout.is_empty(), "{bad:?} printed a grant");
+        assert!(!saved(&hub.dir), "{bad:?} saved a grant");
+    }
+}
+
+#[test]
+fn every_documented_grant_flag_is_accepted() {
+    let hub = Hub::start(&format!("{ALICE}{BOB}"));
+    hub.pair(&["--subject", "bob"]);
+    let grant = |args: &[&str]| json(&hub.latch(&[&["grant", "--hub", "team"], args].concat()));
+
+    let all = grant(&[
+        "--route",
+        "dev-api",
+        "--budget",
+        "0.50",
+        "--read-only",
+        "--ttl",
+        "3600",
+        "--save-as",
+        "child",
+    ]);
+    assert_eq!(all["routes"], serde_json::json!(["dev-api"]));
+    assert!(saved(&hub.dir));
+    // The key a VM made. In base64url it may start with a dash.
+    let pk = "-Hh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHg";
+    let bound = grant(&["--route", "dev-api", "--ttl", "1800", "--holder-pk", pk]);
+    assert!(bound.get("holder_seed_b64").is_none(), "{bound}");
+    // With no limits given, and with a time longer than the laptop's own lease.
+    grant(&[]);
+    grant(&["--ttl", "18446744073709551615"]);
+}
