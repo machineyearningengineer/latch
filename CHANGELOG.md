@@ -11,6 +11,7 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - A profile can expose only read-only tools (`read_only_tools`) and virtual tools: another tool under a new name with some arguments fixed (`[[profiles.<name>.virtual_tools]]`). See [agent setup](docs/AGENT-SETUP.md#expose-only-the-tools-a-job-needs).
 - `latch log` shows the tool behind each MCP call.
 - `latch doctor` shows the scheduled update channel, and reports when another install replaced the binary and stopped updates. `auto-update.py enable --adopt` resumes them.
+- The Hub's inbox opens a step only you can do, such as signing in, at that step in the relay viewer.
 
 ### Changed
 - The daemon switches to a newly installed build while agents keep calling tools. Before, it needed a moment with no request running.

@@ -258,7 +258,7 @@ Each request names its action, target and caller; **Details** shows the raw requ
 
 Browser requests from Browser Relay wait in the same list. Each names the agent, Identity, site and action, and a payment's amount and payee. The passkey challenge binds the whole recorded request. When a request can leave a standing grant, **Allow this agent to do this here for 30 days** is ticked; untick it to allow the action once. **Standing grants** lists every live grant, and **Revoke** makes the agent ask again.
 
-A step only you can do, such as signing in at the strict level or paying on a site without an adapter, shows no approve button. Set `hub.browser_viewer_url` to the relay viewer's `https` address and it gets an **Open the browser** link; **Dismiss** clears it. Repeated requests for the same agent, Identity, site and action send one notification while the first still waits.
+A step only you can do, such as signing in at the strict level or paying on a site without an adapter, shows no approve button. Set `hub.browser_viewer_url` to the relay viewer's `https` address and it gets an **Open the browser** link to that step; **Dismiss** clears it. Repeated requests for the same agent, Identity, site and action send one notification while the first still waits.
 
 Every inbox request is signed by the device key over the Hub's origin and the exact body, with a time within two minutes and a fresh nonce. Opening the page approves nothing. Unpair a lost device from any other paired device, or with `latch hub inbox unpair <kid>` (`latch hub inbox devices` lists them). An unpaired device's page says so and offers to pair again.
 
