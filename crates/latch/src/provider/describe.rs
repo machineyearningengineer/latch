@@ -50,6 +50,8 @@ pub(super) struct Asked {
     pub ticket: String,
     pub password_field: bool,
     pub login: LoginKind,
+    /// The caller's ACP session tag. It correlates and grants nothing.
+    pub acp_session: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -133,7 +135,7 @@ pub(super) struct Caller {
         default,
         deserialize_with = "present"
     )]
-    session: Option<String>,
+    pub(super) session: Option<String>,
 }
 
 /// The members a variant must and may have besides `type`, `identity`, `op` and `at_ms`, and its
@@ -198,8 +200,9 @@ fn members(variant: &str) -> Option<Members> {
     })
 }
 
-/// Reads one `describe`, whose JSON is `shape`, strictly. The error is a SEAM tag.
-pub(super) fn decode(line: &[u8], shape: &Value) -> Result<Described, &'static str> {
+/// Reads one `describe`, whose JSON is `shape`, strictly. It may name a caller only if `callers`,
+/// which both sides agreed. The error is a SEAM tag.
+pub(super) fn decode(line: &[u8], shape: &Value, callers: bool) -> Result<Described, &'static str> {
     let d = &shape["descriptor"];
     // Serde would take a struct written as an array.
     let nested = ["target", "evidence", "caller"];
@@ -218,8 +221,8 @@ pub(super) fn decode(line: &[u8], shape: &Value) -> Result<Described, &'static s
     if !fits || !read.valid() {
         return Err(INVALID);
     }
-    // latch offers neither `seam.money` nor `seam.caller_meta`.
-    if read.evidence.is_some() || read.caller.is_some() {
+    // latch does not offer `seam.money`.
+    if read.evidence.is_some() || (read.caller.is_some() && !callers) {
         return Err("meaning.no_common_capability");
     }
     if !["action", "page"].contains(&&*read.r#type) {
@@ -306,6 +309,7 @@ impl Descriptor {
             login: self
                 .login
                 .map_or(Some(LoginKind::Credentials), |l| login(&l))?,
+            acp_session: self.caller.and_then(|c| c.session),
         })
     }
 }

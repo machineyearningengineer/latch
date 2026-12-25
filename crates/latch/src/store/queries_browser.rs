@@ -69,7 +69,8 @@ CREATE TABLE IF NOT EXISTS browser_decisions (
   verdict      TEXT NOT NULL CHECK (verdict IN ('allow', 'gate', 'deny', 'reported')),
   detail       TEXT,
   request_id   TEXT UNIQUE REFERENCES browser_gates(request_id),
-  at_ms        INTEGER NOT NULL
+  at_ms        INTEGER NOT NULL,
+  acp_session  TEXT
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_browser_decisions_operation ON browser_decisions(host_kid, operation_id) WHERE request_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS browser_receipts (
@@ -82,6 +83,7 @@ CREATE TABLE IF NOT EXISTS browser_receipts (
   approval_id    TEXT,
   at_ms          INTEGER NOT NULL,
   received_at_ms INTEGER NOT NULL,
+  acp_session    TEXT,
   PRIMARY KEY (host_kid, operation_id)
 ) STRICT;
 ";
@@ -130,8 +132,8 @@ pub const SELECT_DEVICE: &str = "SELECT d.host_kid, d.kid, d.label, d.requested_
 pub const LIST_DEVICES: &str = "SELECT d.host_kid, d.kid, d.label, d.requested_at_ms, d.granted_at_ms, EXISTS (SELECT 1 FROM browser_revocations r WHERE r.kind = 'device' AND r.target = d.kid) FROM browser_relay_hosts h CROSS JOIN browser_devices d ON d.host_kid = h.kid ORDER BY d.rowid";
 pub const GRANT_DEVICE: &str = "UPDATE browser_devices SET granted_at_ms = ?3 WHERE host_kid = ?1 AND kid = ?2 AND granted_at_ms IS NULL AND NOT EXISTS (SELECT 1 FROM browser_revocations r WHERE r.kind = 'device' AND r.target = ?2)";
 
-pub const INSERT_BROWSER_DECISION: &str = "INSERT INTO browser_decisions (decision_id, host_kid, operation_id, lease_id, agent, identity, page, op, class, origin, verdict, detail, request_id, at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)";
-pub const SELECT_BROWSER_DECISION: &str = "SELECT decision_id, host_kid, operation_id, lease_id, agent, identity, page, op, class, origin, verdict, detail, request_id, at_ms FROM browser_decisions WHERE decision_id = ?1";
+pub const INSERT_BROWSER_DECISION: &str = "INSERT INTO browser_decisions (decision_id, host_kid, operation_id, lease_id, agent, identity, page, op, class, origin, verdict, detail, request_id, at_ms, acp_session) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)";
+pub const SELECT_BROWSER_DECISION: &str = "SELECT decision_id, host_kid, operation_id, lease_id, agent, identity, page, op, class, origin, verdict, detail, request_id, at_ms, acp_session FROM browser_decisions WHERE decision_id = ?1";
 /// The newest gate a relay host's operation opened.
 pub const SELECT_OPERATION_GATE: &str = "SELECT g.request_id, g.decision_id, g.operation_id, g.lease_id, g.agent, g.identity, g.origin, g.class, g.epoch, g.ticket, g.evidence, g.kind, g.grants_standing, g.created_at_ms, g.expires_at_ms, g.outcome, g.approval_id, g.decided_at_ms FROM browser_decisions d JOIN browser_gates g ON g.request_id = d.request_id WHERE d.host_kid = ?1 AND d.operation_id = ?2 AND d.request_id IS NOT NULL ORDER BY d.rowid DESC LIMIT 1";
 /// Gates of a relay host that a person answered, whose lease nothing has revoked since. `CROSS`
@@ -139,8 +141,8 @@ pub const SELECT_OPERATION_GATE: &str = "SELECT g.request_id, g.decision_id, g.o
 pub const LIST_ANSWERED_GATES: &str = "SELECT g.request_id, g.decision_id, g.operation_id, g.lease_id, g.agent, g.identity, g.origin, g.class, g.epoch, g.ticket, g.evidence, g.kind, g.grants_standing, g.created_at_ms, g.expires_at_ms, g.outcome, g.approval_id, g.decided_at_ms FROM browser_gates g CROSS JOIN browser_decisions d ON d.request_id = g.request_id CROSS JOIN browser_leases l ON l.id = g.lease_id WHERE g.expires_at_ms > ?2 AND g.outcome IN ('approved', 'denied') AND d.host_kid = ?1 AND l.revoked_at_ms IS NULL";
 pub const DROP_BROWSER_GATE: &str = "UPDATE browser_gates SET outcome = 'revoked', decided_at_ms = ?2 WHERE request_id = ?1 AND outcome IS NULL";
 
-pub const INSERT_BROWSER_RECEIPT: &str = "INSERT INTO browser_receipts (host_kid, operation_id, seq, epoch, outcome, reason, approval_id, at_ms, received_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(host_kid, operation_id) DO NOTHING";
-pub const SELECT_BROWSER_RECEIPT: &str = "SELECT host_kid, operation_id, seq, epoch, outcome, reason, approval_id, at_ms, received_at_ms FROM browser_receipts WHERE host_kid = ?1 AND operation_id = ?2";
+pub const INSERT_BROWSER_RECEIPT: &str = "INSERT INTO browser_receipts (host_kid, operation_id, seq, epoch, outcome, reason, approval_id, at_ms, received_at_ms, acp_session) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT(host_kid, operation_id) DO NOTHING";
+pub const SELECT_BROWSER_RECEIPT: &str = "SELECT host_kid, operation_id, seq, epoch, outcome, reason, approval_id, at_ms, received_at_ms, acp_session FROM browser_receipts WHERE host_kid = ?1 AND operation_id = ?2";
 /// An operation asked about again may have had several gates.
 pub const SELECT_ISSUED_APPROVAL: &str = "SELECT 1 FROM browser_decisions d JOIN browser_gates g ON g.request_id = d.request_id WHERE d.host_kid = ?1 AND d.operation_id = ?2 AND d.request_id IS NOT NULL AND g.approval_id = ?3";
 

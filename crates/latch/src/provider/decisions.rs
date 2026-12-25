@@ -175,6 +175,7 @@ fn entry(
         verdict: verdict.to_owned(),
         detail: None,
         request_id: None,
+        acp_session: asked.acp_session.clone(),
         at_ms: now_ms,
     }
 }

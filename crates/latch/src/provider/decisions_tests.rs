@@ -132,6 +132,7 @@ fn submit(operation_id: &str) -> Asked {
         ticket: "t-1".into(),
         password_field: false,
         login: LoginKind::Credentials,
+        acp_session: Some("acp-1".into()),
     }
 }
 
@@ -404,6 +405,7 @@ fn every_decision_is_logged() {
         verdict: "gate".into(),
         detail: Some("ask".into()),
         request_id,
+        acp_session: Some("acp-1".into()),
         at_ms: NOW,
     };
     assert_eq!(logged(&gated), want);

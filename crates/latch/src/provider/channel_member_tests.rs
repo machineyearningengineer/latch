@@ -27,7 +27,7 @@ fn syncing() -> Proof {
 impl Latch {
     /// A channel that speaks `seam.sync`, past its first heartbeat.
     async fn syncing(&self) -> Host {
-        let mut host = self.open_as(QUIET, syncing()).await;
+        let mut host = self.open_as(&syncing(), QUIET).await;
         assert_eq!(host.frame().await.unwrap()["type"], "heartbeat");
         host
     }

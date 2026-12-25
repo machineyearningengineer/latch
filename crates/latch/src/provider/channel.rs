@@ -32,8 +32,11 @@ const CAPABILITY: &str = "seam.provider";
 /// Lets a relay host ask which of its devices may sync logins (SEAM C2).
 const SYNC: &str = "seam.sync";
 
+/// Lets a relay host name the caller of an operation (SEAM C6).
+const CALLER_META: &str = "seam.caller_meta";
+
 /// What latch speaks here, in its order.
-const CAPABILITIES: [&str; 3] = ["seam.core", CAPABILITY, SYNC];
+const CAPABILITIES: [&str; 4] = ["seam.core", CAPABILITY, SYNC, CALLER_META];
 
 /// The context both proofs start with (SEAM, Signatures).
 const CONTEXT: &[u8] = b"latch-seam/v1/provider\0";
@@ -190,6 +193,7 @@ impl Provider {
             key: self.key.clone(),
             id,
             syncs: agreed(SYNC),
+            callers: agreed(CALLER_META),
             host_kid: auth.host_kid,
             sent,
             answered: BTreeSet::new(),
@@ -441,6 +445,8 @@ struct Channel {
     id: String,
     /// Whether both sides speak `seam.sync`.
     syncs: bool,
+    /// Whether both sides speak `seam.caller_meta`.
+    callers: bool,
     host_kid: String,
     /// The newest log entry this relay host has been told of.
     sent: i64,
@@ -517,7 +523,14 @@ impl Channel {
             }
             Some("describe") => self.describe(&line, &shape, now_ms),
             Some("receipt") => {
-                let taken = receipt::take(&self.store, &self.host_kid, &line, &shape, now_ms)?;
+                let taken = receipt::take(
+                    &self.store,
+                    &self.host_kid,
+                    &line,
+                    &shape,
+                    self.callers,
+                    now_ms,
+                )?;
                 let id = &shape["receipt"]["operation_id"];
                 Ok((vec![taken.unwrap_or_else(|tag| about(tag, id))], true))
             }
@@ -537,7 +550,7 @@ impl Channel {
     fn describe(&mut self, line: &[u8], shape: &Value, now_ms: i64) -> Result<Frames, StoreError> {
         let id = &shape["descriptor"]["operation_id"];
         let refuse = |tag| Ok((vec![about(tag, id)], true));
-        let asked = match describe::decode(line, shape) {
+        let asked = match describe::decode(line, shape, self.callers) {
             Ok(Described::Asked(asked)) => asked,
             Ok(Described::Reported(asked)) => {
                 decisions::report(&self.store, &self.host_kid, &asked, now_ms)?;

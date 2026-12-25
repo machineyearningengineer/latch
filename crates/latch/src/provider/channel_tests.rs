@@ -155,6 +155,7 @@ impl Latch {
             key: self.provider.key.clone(),
             id: "c".into(),
             syncs: true,
+            callers: false,
             host_kid: sign::key_id(&host_key().verifying_key()),
             sent: 0,
             answered: BTreeSet::new(),
@@ -189,10 +190,10 @@ impl Latch {
 
     /// An open channel, its `welcome` checked.
     async fn open(&self, times: Times) -> Host {
-        self.open_as(times, Proof::default()).await
+        self.open_as(&Proof::default(), times).await
     }
 
-    async fn open_as(&self, times: Times, proof: Proof) -> Host {
+    async fn open_as(&self, proof: &Proof, times: Times) -> Host {
         let (mut host, hello) = self.connect(times).await;
         host.send(&proof.auth(&hello)).await;
         let welcome = host.next().await.unwrap();
@@ -594,8 +595,8 @@ async fn what_latch_cannot_do_is_refused() {
                 assert_eq!(&answer["operation_id"], id);
             }
             let why = match frame["type"].as_str() {
-                // latch issued none of the contract's approvals, asked for no receipt, and
-                // offers no `seam.caller_meta`, so none may name a caller.
+                // latch issued none of the contract's approvals and asked for no receipt, and
+                // this relay host does not speak `seam.caller_meta`, so none may name a caller.
                 Some("receipt") if frame["receipt"]["caller"].is_null() => {
                     "meaning.approval_consumed"
                 }

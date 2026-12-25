@@ -245,8 +245,34 @@ pub(super) fn initialize_file(
     if daemon_start {
         conn.execute_batch(TASKS_DDL)?;
         add_task_selection(conn)?;
-        conn.execute_batch(super::browser::BROWSER_DDL)?;
-        conn.execute_batch(super::queries_browser::BROWSER_LEASE_DDL)?;
+        add_browser_tables(conn)?;
+    }
+    Ok(())
+}
+
+/// Creates the browser tables that are missing, and adds `acp_session` to the two an older
+/// binary may have created without it. Older binaries ignore it.
+pub(super) fn add_browser_tables(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute_batch(super::browser::BROWSER_DDL)?;
+    conn.execute_batch(super::queries_browser::BROWSER_LEASE_DDL)?;
+    let missing = |conn: &Connection, table: &str| {
+        conn.query_row(
+            "SELECT COUNT(*) = 0 FROM pragma_table_info(?1) WHERE name = 'acp_session'",
+            [table],
+            |r| r.get::<_, bool>(0),
+        )
+    };
+    for table in ["browser_decisions", "browser_receipts"] {
+        if !missing(conn, table)? {
+            continue;
+        }
+        // Looked up again under the write lock: another latch process may be adding it.
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        if missing(&tx, table)? {
+            tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN acp_session TEXT"))?;
+        }
+        tx.commit()?;
     }
     Ok(())
 }
@@ -530,5 +556,42 @@ mod task_selection_tests {
             .query_row("SELECT selection FROM mcp_tasks", [], |r| r.get(0))
             .unwrap();
         assert_eq!(selection, None);
+    }
+}
+
+#[cfg(test)]
+mod browser_tables_tests {
+    use super::*;
+    use crate::store::queries_browser::BROWSER_LEASE_DDL;
+
+    /// Tables an older binary made gain `acp_session`, once, keeping their rows.
+    #[test]
+    fn older_browser_tables_gain_the_session_column() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::store::browser::BROWSER_DDL)
+            .unwrap();
+        let older = BROWSER_LEASE_DDL
+            .replace(",\n  acp_session  TEXT", "")
+            .replace("  acp_session    TEXT,\n", "");
+        assert!(!older.contains("acp_session"));
+        conn.execute_batch(&older).unwrap();
+        conn.execute(
+            "INSERT INTO browser_receipts (host_kid, operation_id, seq, epoch, outcome, at_ms, received_at_ms) \
+             VALUES ('k', 'op', 1, 1, 'done', 1, 1)",
+            [],
+        )
+        .unwrap();
+        add_browser_tables(&conn).unwrap();
+        add_browser_tables(&conn).unwrap();
+        let kept: (String, Option<String>) = conn
+            .query_row(
+                "SELECT operation_id, acp_session FROM browser_receipts",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(kept, ("op".to_owned(), None));
+        conn.prepare("SELECT acp_session FROM browser_decisions")
+            .unwrap();
     }
 }
