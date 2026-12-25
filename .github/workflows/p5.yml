@@ -107,6 +107,27 @@ jobs:
         run: |
           eval "$(sh scripts/formal-tools.sh env)"
           node spec/p5/mutants.mjs
+  # Scenarios and random traces of the P5 model replayed against latch: which
+  # devices may sync logins, and what a relay host hears of a removal.
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/cache@v4
+        with:
+          path: target/formal
+          key: formal-${{ runner.os }}-${{ hashFiles('scripts/formal-tools.sh', 'spec/tools/package-lock.json') }}
+      - run: sh scripts/formal-tools.sh quint
+      - uses: dtolnay/rust-toolchain@stable
+      # The driver itself checks how many traces ran and which steps they had.
+      - name: Replay every scenario, the pinned seed's traces and random ones
+        run: |
+          eval "$(sh scripts/formal-tools.sh env)"
+          cargo test --locked -p latch-connect --test p5 -- --ignored --nocapture
   # The agent passkey model (spec/p5/README.md, Agent passkey): scenarios,
   # random traces, observations, every trace of up to 8 steps from init, and
   # its mutants.

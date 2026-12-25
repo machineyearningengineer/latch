@@ -1811,8 +1811,11 @@ version = "0.2.1"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
+ "ed25519-dalek 2.2.0",
+ "itf",
  "latch-cli",
  "latch-kernel",
+ "latch-seam",
  "quint-connect",
  "reqwest",
  "rusqlite",

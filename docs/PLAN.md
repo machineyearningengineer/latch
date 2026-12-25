@@ -219,9 +219,14 @@ recorded real-AWS smoke test.
 Implements SEAM.md C1, C2, C5 and the latch side of the Action lifecycle:
 the provider channel, session leases for both topologies, signed decisions,
 revoke push with heartbeat and revocation-log sync, dispatch-intent acks,
-receipt intake with de-duplication and `receipt/query`. Policy and revoke
-for login jars and generated passwords per Identity (F2). Jars stay on the
+receipt intake with de-duplication and `receipt/query`. Jars stay on the
 relay host (decision D2); the Hub never exports secrets.
+
+Login sync (F2): a person allows each device a relay host has paired before
+that host takes its logins, and removes it with `latch browser revoke
+device`. The removal is an entry in the revocation log, so a relay host that
+was offline deletes the device's logins when it is back. P5 traces replay
+against this (`spec/connect/tests/p5.rs`).
 
 ### L3. Agent sessions and safe MCP passthrough (lane E1)
 
