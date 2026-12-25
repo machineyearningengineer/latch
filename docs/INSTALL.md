@@ -21,9 +21,13 @@ after v0.2.1. It does this, and says what it did:
 - shows a code that pairs your phone
 
 With [Browser Relay](https://github.com/machineyearningengineer/browser-relay)
-installed, the same command also gives your agents a browser. Once Relay has a
-release, one line installs both; until then, install Relay from its checkout
-first. It needs Chrome or Chromium on the machine.
+installed, the same command also gives your agents a browser. Run it in a
+terminal: before it turns anything on, it says what it is about to do, which
+agents get access and how to undo it. Where nobody can read that, as in a script
+or an agent's shell, it leaves the browser as it is, says so and does the rest.
+
+Relay needs Chrome or Chromium on the machine. Once Relay has a release, one
+line installs both; until then, install Relay from its checkout first.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/machineyearningengineer/latch/main/scripts/install.sh | sh && curl -fsSL https://github.com/machineyearningengineer/browser-relay/releases/latest/download/install.sh | sh && PATH="$HOME/.local/bin:$PATH" latch up --setup

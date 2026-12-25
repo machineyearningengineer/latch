@@ -139,6 +139,7 @@ person "paste one line"
 said=$(at_terminal "$line") || { echo "$said"; fail "the line did not work"; }
 echo "$said"
 grep -q '^inbox: *https://fresh.tail.ts.net:4732$' <<<"$said" || fail "setup published no inbox"
+[ -z "$relay" ] || grep -q 'for 30 days: cursor$' <<<"$said" || fail "setup did not say who gets the browser"
 grep -q "\"$latch\"" "$home/.cursor/mcp.json" || fail "Cursor has no latch server"
 code=$(sed -n 's/^Code: \([0-9 -]*\).*/\1/p' <<<"$said")
 [ -n "$code" ] || fail "setup showed no pairing code"
@@ -208,6 +209,7 @@ before=$(files; pid)
 [ ! -e "$home/.latch/master.key.cred" ] || [ ! -e "$home/.latch/master.key" ] || fail "latch made two master keys"
 echo "master key: $(basename "$home"/.latch/master.key*)"
 again=$(at_terminal "PATH=$home/.local/bin:\$PATH latch up --setup") || { echo "$again"; fail "setup did not work twice"; }
+! grep -q 'about to:' <<<"$again" || { echo "$again"; fail "setup turned something on the second time"; }
 grep -q '^phones: *1 paired$' <<<"$again" || { echo "$again"; fail "setup did not see the phone"; }
 [ "$(files; pid)" = "$before" ] || fail "setup changed something the second time"
 report=$(as env PATH="$home/.local/bin:$work/bin:/usr/bin:/bin" latch doctor) || { echo "$report"; fail "doctor found something missing"; }

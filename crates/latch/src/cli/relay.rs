@@ -2,14 +2,18 @@
 //! server, latch decides what they may do in it, and the phone that pairs with the inbox can
 //! open the viewer too. Without Browser Relay installed there is nothing to do.
 //!
-//! Relay changes its own settings (`browser-relay up --latch <key>`), and only for a person at a
-//! terminal. latch takes from its answer the host's key, which it trusts because this command
+//! Running setup is the person's yes to this, so it first says what it is about to turn on and how
+//! to undo it. Where nobody can read that, nothing is turned on.
+//!
+//! Relay changes its own settings (`browser-relay up --latch <key>`), under the same rule. latch
+//! takes from its answer the host's key, which it trusts because this command
 //! ran it here, and never an address: the viewer's is this machine's own Tailscale name (SEAM C4).
 
+use std::io::{IsTerminal as _, Write as _};
 use std::path::Path;
 use std::process::Stdio;
 
-use latch_kernel::RouteKey;
+use latch_kernel::{RouteKey, brand};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -37,6 +41,16 @@ const SESSION_ENV: [&str; 6] = [
     "BROWSER_RELAY_MOCK_KEYCHAIN",
 ];
 
+/// Set where an agent runs the commands, even when it gives them a terminal.
+const AGENT_ENV: [&str; 6] = [
+    brand::LEASE_ENV,
+    "BROWSER_RELAY_AGENT",
+    "CLAUDECODE",
+    "CODEX_SANDBOX",
+    "CODEX_THREAD_ID",
+    "CURSOR_AGENT",
+];
+
 /// The one line `browser-relay up --latch` writes to its standard output.
 #[derive(Deserialize)]
 struct Answer {
@@ -52,6 +66,59 @@ struct Answer {
 pub(super) struct Browser {
     pub(super) lines: Vec<Result<String, String>>,
     pub(super) pair: Option<String>,
+}
+
+impl Browser {
+    /// The browser is in place. `ended` are the agents whose access ended or was taken away.
+    fn say(&mut self, ended: Vec<&str>) {
+        self.lines
+            .push(Ok("Browser Relay, through latch".to_owned()));
+        for agent in ended {
+            self.lines.push(Ok(format!(
+                "{agent} may not use it any more. To allow it: latch browser grant {agent} --identity {IDENTITY}"
+            )));
+        }
+    }
+}
+
+/// Whether a person is at a terminal and reads what this says.
+fn person() -> bool {
+    let agent = AGENT_ENV.iter().any(|key| std::env::var_os(key).is_some());
+    std::io::stdin().is_terminal() && std::io::stderr().is_terminal() && !agent
+}
+
+/// What this run is about to turn on, for whom, and how to undo it.
+fn notice(first: bool, new: &[&str]) -> String {
+    let mut does = Vec::new();
+    let mut undo = Vec::new();
+    if first {
+        does.push(
+            "turn on Browser Relay's action policy, so a risky step in this browser waits for your yes"
+                .to_owned(),
+        );
+        does.push("put latch in charge of what agents can do in this browser".to_owned());
+    }
+    if new.is_empty() {
+        does.push("give no agent access yet, as there is none to add".to_owned());
+    } else {
+        let agents = new.join(", ");
+        does.push(format!(
+            "give these agents access to this browser for {GRANT_DAYS} days: {agents}"
+        ));
+        undo.extend(
+            new.iter()
+                .map(|a| format!("latch browser revoke agent {a}")),
+        );
+    }
+    if first {
+        undo.push(format!("{COMMAND} latch off"));
+        undo.push(format!("{COMMAND} policy off"));
+    }
+    format!(
+        "\nBROWSER CONTROL\nThis is about to:\n  {}\nTo undo it, run:\n  {}\n\n",
+        does.join("\n  "),
+        undo.join("\n  ")
+    )
 }
 
 /// Puts Browser Relay behind latch. `None` when it is not installed.
@@ -80,34 +147,50 @@ fn join(
             paths.config_file.display()
         ));
     }
+    let now = now_unix_ms();
+    let first = !ours || store.relay_hosts().map_err(|e| text(&e))?.is_empty();
+    let (new, ended) = agents(&store, &agents::here(home), now).map_err(|e| text(&e))?;
+    let adds = first || !new.is_empty();
+    if !person() {
+        if adds {
+            let what = if first {
+                "browser control is not turned on".to_owned()
+            } else {
+                format!("{} may not use the browser yet", new.join(", "))
+            };
+            return Err(format!(
+                "{what}, as a person has to read what that does first. In a terminal, run: latch up --setup"
+            ));
+        }
+        // Relay's part needs a person too, and nothing of latch's is left to do.
+        browser.say(ended);
+        return Ok(());
+    }
+    if adds {
+        // Before the first change. If it cannot be shown, there is none.
+        std::io::stderr()
+            .write_all(notice(first, &new).as_bytes())
+            .map_err(|e| {
+                format!("browser control is not turned on, as this cannot be shown: {e}")
+            })?;
+    }
     let key = browser::key(paths, &store).map_err(|e| text(&e))?;
     let answer = ask(program, &key)?;
 
-    let now = now_unix_ms();
     let host = relay_host(&answer.host_key, now)
         .ok_or("Browser Relay gave no usable key. Update it, then run: latch up --setup")?;
     store.trust_relay_host(&host).map_err(|e| text(&e))?;
-    let (granted, asked) = grant(&store, &agents::here(home), now).map_err(|e| text(&e))?;
+    for agent in new {
+        let grant = browser::grant_for(agent, IDENTITY, GRANT_DAYS, now);
+        store.insert_agent_grant(&grant).map_err(|e| text(&e))?;
+    }
     // Last, so a run that fails before it is a run that starts over.
     if !ours {
         config.routes.insert(ROUTE.to_owned(), route(program)?);
         config.save(&paths.config_file).map_err(|e| text(&e))?;
     }
 
-    let mut line = "Browser Relay, through latch".to_owned();
-    if !granted.is_empty() {
-        line += &format!(
-            ". {} may use it for {GRANT_DAYS} days, and ask first for what is risky. \
-             To stop one: latch browser revoke agent <name>",
-            granted.join(", ")
-        );
-    }
-    browser.lines.push(Ok(line));
-    for agent in asked {
-        browser.lines.push(Ok(format!(
-            "{agent} may not use it any more. To allow it: latch browser grant {agent} --identity {IDENTITY}"
-        )));
-    }
+    browser.say(ended);
     browser.lines.extend(view(paths, &answer).map(Err));
     if answer.restart {
         browser.lines.push(Err(format!(
@@ -159,25 +242,22 @@ fn route(program: &Path) -> Result<RouteConfig, String> {
     .map_err(|e| e.to_string())
 }
 
-/// Lets each agent that never had a grant use the browser. Returns those that may, for the
-/// person to read when it is new, and those whose grant ended or was taken away: that stands.
-fn grant(
+/// The agents to let in, which never had a grant, and those whose grant ended or was taken away:
+/// that stands.
+fn agents(
     store: &Store,
     agents: &[&'static str],
     now: i64,
 ) -> Result<(Vec<&'static str>, Vec<&'static str>), crate::store::StoreError> {
-    let (mut granted, mut ended) = (Vec::new(), Vec::new());
+    let (mut new, mut ended) = (Vec::new(), Vec::new());
     for &agent in agents {
         match store.agent_grant(agent)? {
             Some(grant) if grant.live(now) => {}
             Some(_) => ended.push(agent),
-            None => {
-                store.insert_agent_grant(&browser::grant_for(agent, IDENTITY, GRANT_DAYS, now))?;
-                granted.push(agent);
-            }
+            None => new.push(agent),
         }
     }
-    Ok((granted, ended))
+    Ok((new, ended))
 }
 
 /// Links human steps to the viewer when it is where Tailscale serves it on this machine.
@@ -210,7 +290,7 @@ pub(super) fn missing(paths: &StatePaths) -> Option<String> {
     let route = config.routes.values().any(|route| route.lease_channel);
     let trusted = !store.relay_hosts().ok()?.is_empty();
     (!route || !trusted).then(|| {
-        "Browser Relay is installed, but agents do not reach it through latch (run: latch up --setup)"
+        "Browser Relay is installed, but agents do not reach it through latch (in a terminal, run: latch up --setup)"
             .to_owned()
     })
 }
@@ -237,11 +317,35 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         store.ensure_browser_tables().unwrap();
         let both = ["codex", "cursor"];
-        assert_eq!(grant(&store, &both, 1).unwrap(), (both.to_vec(), vec![]));
-        assert_eq!(grant(&store, &both, 2).unwrap(), (vec![], vec![]));
+        assert_eq!(agents(&store, &both, 1).unwrap(), (both.to_vec(), vec![]));
+        for agent in both {
+            let grant = browser::grant_for(agent, IDENTITY, GRANT_DAYS, 1);
+            store.insert_agent_grant(&grant).unwrap();
+        }
+        assert_eq!(agents(&store, &both, 2).unwrap(), (vec![], vec![]));
         store
             .revoke_browser(BrowserRevoke::Agent("codex"), 3)
             .unwrap();
-        assert_eq!(grant(&store, &both, 4).unwrap(), (vec![], vec!["codex"]));
+        assert_eq!(agents(&store, &both, 4).unwrap(), (vec![], vec!["codex"]));
+    }
+
+    #[test]
+    fn the_notice_says_what_changes_for_whom_and_how_to_undo_it() {
+        let all = notice(true, &["codex", "cursor"]);
+        for part in [
+            "turn on Browser Relay's action policy",
+            "put latch in charge of what agents can do in this browser",
+            "for 30 days: codex, cursor\n",
+            "latch browser revoke agent codex\n",
+            "latch browser revoke agent cursor\n",
+            "browser-relay latch off\n",
+            "browser-relay policy off\n",
+        ] {
+            assert!(all.contains(part), "no '{part}' in: {all}");
+        }
+        let one = notice(false, &["cursor"]);
+        assert!(one.contains("for 30 days: cursor\n"), "{one}");
+        assert!(!one.contains("policy"), "{one}");
+        assert!(notice(true, &[]).contains("no agent access yet"));
     }
 }

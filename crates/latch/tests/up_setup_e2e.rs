@@ -79,6 +79,8 @@ S=${0%/bin/*}
 [ -f "$S/relay" ] || { echo "up takes only --session" >&2; exit 1; }
 [ "$1 $2" = "up --latch" ] && [ ${#3} = 43 ] || exit 1
 echo "the policy is on" >&2
+echo called >> "$S/relay-log"
+cp "$S/home/.latch/config.toml" "$S/config-then"
 cat "$S/relay"
 "#;
 
@@ -156,6 +158,26 @@ impl Machine {
             status.success(),
             String::from_utf8_lossy(&stdout).into_owned(),
         )
+    }
+
+    /// The same at a terminal, as a person runs it: one stream, with everything in order.
+    fn at_terminal(&self, env: &[(&str, &str)]) -> (bool, String) {
+        let bin = env!("CARGO_BIN_EXE_latch");
+        let out = Command::new("/usr/bin/script")
+            .args(["-qec", &format!("{bin} up --setup"), "/dev/null"])
+            .stdin(std::process::Stdio::null())
+            .env_clear()
+            .env("HOME", self.path("home"))
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", self.path("bin").display()),
+            )
+            .env("LATCH_HTTP_PORT", "0")
+            .envs(env.iter().copied())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).replace('\r', "");
+        (out.status.success(), said)
     }
 
     /// Every file the person's agents, service manager and latch read, and what was changed.
@@ -370,18 +392,35 @@ fn what_is_missing_is_named() {
     assert!(said.contains("no phone is paired"), "{said}");
 }
 
-/// Browser Relay goes behind latch's one server, and what the person took back stays so.
-#[test]
-fn the_browser_comes_with_it() {
+const NOTICE: &str = "This is about to:";
+
+/// Relay's answer to `up --latch`.
+fn relay_says(origin: &str, pair: &str, restart: bool) -> String {
     use base64::Engine as _;
+    let host = ed25519_dalek::SigningKey::from_bytes(&[5; 32]).verifying_key();
+    let host = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(host.to_bytes());
+    format!(r#"{{"host_key":"{host}","origin":"{origin}","pair":{pair},"restart":{restart}}}"#)
+}
+
+fn with_relay() -> Machine {
     use std::os::unix::fs::PermissionsExt as _;
     let machine = Machine::new();
     let program = machine.path("bin/browser-relay");
     std::fs::write(&program, RELAY).unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    machine.write("home/.latch/config.toml", "[defaults]\n");
+    machine
+}
+
+const VIEWER: &str = "https://box.tail.ts.net";
+
+/// Browser Relay goes behind latch's one server, after the person is told, and what they took
+/// back stays so.
+#[test]
+fn the_browser_comes_with_it() {
+    let machine = with_relay();
     let config = "home/.latch/config.toml";
-    machine.write(config, "[defaults]\n");
-    let (ok, said) = machine.latch(&["up", "--setup"]);
+    let (ok, said) = machine.at_terminal(&[]);
     assert!(!ok && said.contains("If it is an older version"), "{said}");
     assert!(!machine.read(config).contains("routes"), "{said}");
     let (ok, said) = machine.latch(&["doctor"]);
@@ -390,28 +429,30 @@ fn the_browser_comes_with_it() {
         "{said}"
     );
 
-    let host = ed25519_dalek::SigningKey::from_bytes(&[5; 32]);
-    let host =
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(host.verifying_key().to_bytes());
-    let answer = |origin: &str, pair: &str, restart: bool| {
-        format!(r#"{{"host_key":"{host}","origin":"{origin}","pair":{pair},"restart":{restart}}}"#)
-    };
-    let viewer = "https://box.tail.ts.net";
-    machine.write(
-        "relay",
-        &answer(viewer, r#""https://box.tail.ts.net/#once""#, false),
-    );
-    let (ok, said) = machine.latch(&["up", "--setup"]);
+    let link = r#""https://box.tail.ts.net/#once""#;
+    machine.write("relay", &relay_says(VIEWER, link, false));
+    let (ok, said) = machine.at_terminal(&[]);
     assert!(ok, "{said}");
-    assert!(
-        said.contains("claude-code, codex, cursor may use it for 30 days"),
-        "{said}"
-    );
+    // The notice comes before Relay is asked for anything, and latch changes nothing until then.
+    let notice = said.find(NOTICE).unwrap();
+    assert!(notice < said.find("the policy is on").unwrap(), "{said}");
+    assert!(!machine.read("config-then").contains("routes"));
+    for part in [
+        "turn on Browser Relay's action policy",
+        "put latch in charge",
+        "for 30 days: claude-code, codex, cursor\n",
+        "latch browser revoke agent codex\n",
+        "browser-relay latch off\n",
+        "browser-relay policy off\n",
+    ] {
+        assert!(said.contains(part), "no '{part}' in: {said}");
+    }
     assert!(
         !said.contains("#once"),
         "the link goes to the phone only: {said}"
     );
     let routes = machine.read(config);
+    let program = machine.path("bin/browser-relay");
     for part in ["lease_channel = true", &program.display().to_string()] {
         assert!(routes.contains(part), "no '{part}' in: {routes}");
     }
@@ -421,25 +462,76 @@ fn the_browser_comes_with_it() {
             .contains(r#""viewer": "https://box.tail.ts.net""#)
     );
 
-    // Again, once a phone is paired: nothing changes, and a revoked agent stays out.
+    // Again, once a phone is paired: nothing changes, it is quiet, and a revoked agent stays out.
     pair_a_phone(&machine.path("home"));
     let (ok, said) = machine.latch(&["browser", "revoke", "agent", "codex"]);
     assert!(ok, "{said}");
-    machine.write("relay", &answer(viewer, "null", false));
+    machine.write("relay", &relay_says(VIEWER, "null", false));
     let before = (machine.state(), machine.read(config));
-    let (ok, said) = machine.latch(&["up", "--setup"]);
-    assert!(ok, "{said}");
-    assert!(said.contains("codex may not use it any more"), "{said}");
-    assert!(!said.contains("for 30 days"), "{said}");
+    for (ok, said) in [machine.at_terminal(&[]), machine.latch(&["up", "--setup"])] {
+        assert!(ok, "{said}");
+        assert!(said.contains("codex may not use it any more"), "{said}");
+        assert!(!said.contains(NOTICE), "{said}");
+    }
     assert_eq!((machine.state(), machine.read(config)), before);
 
     // An address that is not this machine's own is never taken from Relay.
     machine.write("host", "new");
-    machine.write("relay", &answer("https://elsewhere.test", "null", true));
-    let (ok, said) = machine.latch(&["up", "--setup"]);
+    machine.write("relay", &relay_says("https://elsewhere.test", "null", true));
+    let (ok, said) = machine.at_terminal(&[]);
     assert!(!ok && said.contains("restart it to finish"), "{said}");
     assert!(said.contains("have no link"), "{said}");
     assert!(!machine.read("home/.latch/inbox.json").contains("viewer"));
+}
+
+/// Nobody reads the notice in a script or an agent's shell, so the browser stays as it is there.
+#[test]
+fn the_browser_waits_for_a_person_who_can_read_the_notice() {
+    let machine = with_relay();
+    let config = "home/.latch/config.toml";
+    std::fs::remove_dir(machine.path("home/.cursor")).unwrap();
+    machine.write("relay", &relay_says(VIEWER, "null", false));
+    let off = |(ok, said): (bool, String), what: &str| {
+        assert!(!ok && said.contains(what), "{said}");
+        assert!(
+            said.contains("In a terminal, run: latch up --setup"),
+            "{said}"
+        );
+        assert!(!said.contains(NOTICE), "{said}");
+        // The rest of setup is done.
+        assert!(
+            said.contains("inbox:   https://box.tail.ts.net:4732"),
+            "{said}"
+        );
+    };
+    let first = "browser control is not turned on";
+    off(machine.latch(&["up", "--setup"]), first);
+    off(machine.at_terminal(&[("CLAUDECODE", "1")]), first);
+    assert!(!machine.path("relay-log").exists());
+    assert!(!machine.read(config).contains("routes"));
+
+    let (ok, said) = machine.at_terminal(&[]);
+    assert!(
+        ok && said.contains("for 30 days: claude-code, codex\n"),
+        "{said}"
+    );
+
+    // An agent that came later is told of too, or not let in.
+    std::fs::create_dir(machine.path("home/.cursor")).unwrap();
+    let asked = machine.read("relay-log");
+    off(
+        machine.latch(&["up", "--setup"]),
+        "cursor may not use the browser yet",
+    );
+    assert_eq!(machine.read("relay-log"), asked);
+    let (ok, said) = machine.at_terminal(&[]);
+    assert!(ok && said.contains("for 30 days: cursor\n"), "{said}");
+    assert!(
+        !said.contains("turn on Browser Relay's action policy"),
+        "{said}"
+    );
+    let (ok, said) = machine.at_terminal(&[]);
+    assert!(ok && !said.contains(NOTICE), "{said}");
 }
 
 /// The address follows the machine: a new name, or one of the person's own.
