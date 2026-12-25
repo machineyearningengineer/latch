@@ -1,5 +1,6 @@
 //! Minimal, audited macOS TCC responsibility-disclaiming `exec` trampoline for `latch`, and what
-//! it needs around an `exec` of itself ([`inherited_fd`], [`ignore_sigpipe`]).
+//! it needs around an `exec` of itself ([`inherited_fd`], [`ignore_sigpipe`]) and to end by a
+//! signal it handled ([`is_ignored`], [`die_of`]).
 //!
 //! Why this exists as a separate micro-crate:
 //! - Both `crates/latch-kernel` and `crates/latch` enforce `unsafe_code = "forbid"`.
@@ -93,6 +94,42 @@ pub fn ignore_sigpipe() {
     // SAFETY: `SIG_IGN` installs no handler.
     unsafe {
         signal(SIGPIPE, SIG_IGN);
+    }
+}
+
+/// Whether this process ignores `signum`, as it does from its start under `nohup`.
+#[cfg(unix)]
+pub fn is_ignored(signum: i32) -> bool {
+    use std::ffi::{c_int, c_void};
+
+    // The same on Linux and macOS.
+    const SIG_IGN: usize = 1;
+    unsafe extern "C" {
+        fn sigaction(signum: c_int, act: *const c_void, old: *mut c_void) -> c_int;
+    }
+    // Larger than any `struct sigaction`, which starts with the handler on both.
+    let mut old = [0usize; 64];
+    // SAFETY: without a new action this only writes the current one, which fits in `old`.
+    let read = unsafe { sigaction(signum, std::ptr::null(), old.as_mut_ptr().cast()) };
+    read == 0 && old[0] == SIG_IGN
+}
+
+/// Ends this process by `signum`, whatever handler it has, so that its parent sees that signal.
+/// Returns only for a signal that ends no process.
+#[cfg(unix)]
+pub fn die_of(signum: i32) {
+    use std::ffi::c_int;
+
+    // The same on Linux and macOS.
+    const SIG_DFL: usize = 0;
+    unsafe extern "C" {
+        fn signal(signum: c_int, handler: usize) -> usize;
+        fn raise(signum: c_int) -> c_int;
+    }
+    // SAFETY: `SIG_DFL` installs no handler, and `raise` takes any number.
+    unsafe {
+        signal(signum, SIG_DFL);
+        raise(signum);
     }
 }
 

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::BufReader;
 use tokio::process::{Child, ChildStdout};
 use tokio::sync::Mutex;
 
@@ -27,13 +27,12 @@ mod cache;
 mod events;
 pub(crate) mod io;
 mod lease;
+mod log;
 #[cfg(test)]
 mod tests;
 use aside::{Aside, Owned, Proc};
 pub(crate) use aside::{Asked, Heard, SUBSCRIPTION_KEY};
 use cache::{launch_fingerprint, read_tool_cache, write_tool_cache};
-
-const STDERR_RING_CAPACITY: usize = 200;
 
 struct StdioProcess {
     last_used: std::time::Instant,
@@ -96,16 +95,7 @@ impl StdioProcess {
             .ok_or_else(|| McpError::Process("child stdout unavailable".to_owned()))?;
 
         if let Some(stderr) = child.stderr.take() {
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let mut ring = stderr_ring.lock().await;
-                    if ring.len() >= STDERR_RING_CAPACITY {
-                        ring.pop_front();
-                    }
-                    ring.push_back(line);
-                }
-            });
+            tokio::spawn(log::keep(stderr, stderr_ring));
         }
 
         let stdin = io::Stdin::spawn(stdin);
@@ -465,7 +455,7 @@ impl StdioMcpPool {
     async fn ring_for(&self, route_key: &str) -> Arc<Mutex<VecDeque<String>>> {
         let mut map = self.stderr_logs.lock().await;
         map.entry(route_key.to_owned())
-            .or_insert_with(|| Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_RING_CAPACITY))))
+            .or_insert_with(|| Arc::new(Mutex::new(VecDeque::with_capacity(log::RING_CAPACITY))))
             .clone()
     }
 
@@ -714,22 +704,16 @@ impl StdioMcpPool {
         guard.iter().skip(skip).cloned().collect()
     }
 
-    /// Returns the number of currently alive `keep-alive` stdio child processes.
+    /// Returns the number of currently alive `keep-alive` stdio child processes, without waiting
+    /// for one in use, as by a call that takes minutes: it counts as alive.
     pub async fn active_keepalive_count(&self) -> usize {
-        let slots: Vec<Arc<Proc>> = {
-            let map = self.processes.lock().await;
-            map.values().map(|slot| slot.process.clone()).collect()
-        };
-        let mut count = 0;
-        for slot in slots {
-            let mut guard = slot.lock().await;
-            if let Some(proc) = guard.as_mut()
-                && proc.is_alive()
-            {
-                count += 1;
-            }
-        }
-        count
+        let map = self.processes.lock().await;
+        map.values()
+            .filter(|slot| match slot.process.try_lock() {
+                Some(mut guard) => guard.as_mut().is_some_and(StdioProcess::is_alive),
+                None => true,
+            })
+            .count()
     }
 
     /// Busy slots are skipped, never interrupted or waited on by the sweeper.

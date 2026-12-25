@@ -3,8 +3,10 @@
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::net::SocketAddr;
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::PathBuf;
-use std::process::ExitCode;
+use std::process::{ExitCode, ExitStatus};
+use std::time::Duration;
 
 use latch_kernel::{
     CanonicalPath, CurrencyCode, HttpMethod, MethodMatcher, Policy, PolicyLayer, PolicyRule,
@@ -18,11 +20,14 @@ use crate::daemon::ipc::{CtlRequest, CtlResponse, is_daemon_alive, send_ctl};
 use crate::pipe::http_proxy::{HttpProxyState, MintLeaseRequest, bind_http_proxy};
 use crate::pipe::tunnel::load_sealed_hub_session;
 use crate::presets::PresetRegistry;
-use crate::process::scoped_run_command;
+use crate::process::{Ended, scoped_run_command, wait_through_signals};
 use crate::store::Store;
 use crate::trust::{RepoManifest, compose_narrowing_scopes, verify_repo_if_present};
 
 const DEFAULT_RUN_TTL_MS: u64 = 4 * 60 * 60 * 1000; // 4 hours
+
+/// Longest `latch run` waits for the daemon to say that the lease ended.
+const REVOKE_WAIT: Duration = Duration::from_secs(5);
 
 /// Parsed options for `latch run`.
 #[derive(Debug, Clone, Default)]
@@ -289,21 +294,34 @@ pub async fn execute_run(paths: &StatePaths, opts: RunOptions) -> Result<ExitCod
         scoped_run_command(&opts.command[0], &token, extra_env).map_err(|e| e.to_string())?;
     cmd.args(&opts.command[1..]);
 
-    let status = tokio::process::Command::from(cmd)
-        .status()
-        .await
-        .map_err(|e| format!("failed running '{}': {e}", opts.command[0]))?;
+    let ended = match tokio::process::Command::from(cmd).spawn() {
+        Ok(mut child) => wait_through_signals(&mut child).await,
+        Err(e) => Err(e),
+    };
 
-    // 6. Auto-revoke lease / shut down ephemeral proxy on child exit.
-    if let Some((shutdown_tx, handle)) = ephemeral_guard {
-        let _ = shutdown_tx.send(true);
-        let _ = handle.await;
-    } else if is_daemon_alive(&paths.data_sock).await {
-        let _ = send_ctl(&paths.ctl_sock, &CtlRequest::Revoke { target: lease_id }).await;
-    }
+    // 6. Auto-revoke lease / shut down ephemeral proxy once the wait is over, or if the command
+    // never started. A daemon that is stuck has the request by then, and cannot keep latch here.
+    let revoke = async {
+        if let Some((shutdown_tx, handle)) = ephemeral_guard {
+            let _ = shutdown_tx.send(true);
+            let _ = handle.await;
+        } else {
+            let _ = send_ctl(&paths.ctl_sock, &CtlRequest::Revoke { target: lease_id }).await;
+        }
+    };
+    let _ = tokio::time::timeout(REVOKE_WAIT, revoke).await;
 
+    let status = match ended.map_err(|e| format!("failed running '{}': {e}", opts.command[0]))? {
+        Ended::Command(status) => status,
+        Ended::Signal(kind) => {
+            latch_disclaim::die_of(kind.as_raw_value());
+            ExitStatus::from_raw(kind.as_raw_value())
+        }
+    };
+    // A command that another signal ended reports 128 plus its number, as from a shell.
     let code = status
         .code()
+        .or_else(|| status.signal().map(|signal| 128 + signal))
         .and_then(|c| u8::try_from(c).ok())
         .unwrap_or(1);
     Ok(ExitCode::from(code))
