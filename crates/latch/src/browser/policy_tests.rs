@@ -87,7 +87,7 @@ fn envelope(value: &Value) -> Envelope {
     serde_json::from_value(value.clone()).unwrap()
 }
 
-/// `browser_policy::decide`, with every signed decision opened by
+/// `policy::decide`, with every signed decision opened by
 /// `latch-seam` (signature, schema) and checked against the operation, and
 /// its signed verdict compared with the one returned.
 fn decide(
@@ -130,7 +130,7 @@ fn decide(
     Ok(decided)
 }
 
-/// `browser_policy::answer`, with every signed approval opened by
+/// `policy::answer`, with every signed approval opened by
 /// `latch-seam` (signature, schema) and compared, field for field, with the
 /// gate as stored.
 fn answer(

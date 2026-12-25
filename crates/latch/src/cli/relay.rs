@@ -20,11 +20,11 @@ use serde_json::json;
 
 use super::doctor::command_exists;
 use super::{agents, browser};
+use crate::browser::provider::hosts::relay_host;
 use crate::config::{RouteConfig, StatePaths, UserConfig};
 use crate::custody::oauth::now_unix_ms;
 use crate::daemon::inbox::{PORT, Settings};
 use crate::process::{find_on_path, scrubbed_command};
-use crate::provider::hosts::relay_host;
 use crate::store::Store;
 
 const COMMAND: &str = "browser-relay";

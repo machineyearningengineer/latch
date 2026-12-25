@@ -8,12 +8,12 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use uuid::Uuid;
 
 use super::hub::resolve_hub_state_dir;
+use crate::browser::provider::{ProviderKey, hosts::relay_host};
 use crate::config::StatePaths;
 use crate::custody::crypto::load_or_create_master_key;
 use crate::custody::oauth::now_unix_ms;
 use crate::pipe::mcp::session::valid_agent;
 use crate::process::ensure_not_inside_lease;
-use crate::provider::{ProviderKey, hosts::relay_host};
 use crate::store::{
     AgentGrant, BrowserRevoke, Device, MAX_WAITING_DEVICES, Store, identity_prefix,
 };

@@ -15,7 +15,7 @@
 use latch_kernel::browser::{self as kernel, BrowserVerdict, Class, Facts, GateKind, Level};
 use serde_json::{Value, json};
 
-use crate::provider::ProviderKey;
+use crate::browser::provider::ProviderKey;
 use crate::store::{BrowserGate, RelaxationScope, Store, StoreError};
 
 /// How long a standing grant lasts unless a person says otherwise.
@@ -29,6 +29,10 @@ pub const DECISION_TTL_MS: i64 = 60_000;
 /// revalidates it immediately before dispatch.
 pub const APPROVAL_TTL_MS: i64 = 120_000;
 
+/// The class of a gate that asks about a sign-in with an agent passkey, which no descriptor can
+/// have. Its evidence is the ceremony the relay host sent.
+pub(crate) const PASSKEY: &str = "passkey";
+
 #[derive(Debug, thiserror::Error)]
 pub enum BrowserPolicyError {
     #[error(transparent)]
@@ -41,6 +45,10 @@ pub enum BrowserPolicyError {
     HumanStep,
     #[error("this gate offers no standing grant to remember")]
     NothingToRemember,
+    #[error(
+        "this site asks for Touch ID or a passkey. Approve it in the inbox, or run latch gate --enroll first"
+    )]
+    Unverified,
     #[error("the gate was already answered or has expired")]
     AlreadySettled,
     #[error("message does not match seam/v1")]
@@ -353,6 +361,28 @@ pub fn answer(
     remember: bool,
     now_ms: i64,
 ) -> Result<(), BrowserPolicyError> {
+    answer_by(store, request_id, approved, remember, By::Person, now_ms)
+}
+
+/// How the person who answers proved they were there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum By {
+    /// They use this OS account, or a device paired with the inbox.
+    Person,
+    /// They also passed Touch ID or a passkey for exactly this answer. A site may ask for that
+    /// before it takes a passkey sign-in.
+    Verified,
+}
+
+/// [`answer`], and how the person proved they were there.
+pub(crate) fn answer_by(
+    store: &Store,
+    request_id: &str,
+    approved: bool,
+    remember: bool,
+    by: By,
+    now_ms: i64,
+) -> Result<(), BrowserPolicyError> {
     let gate = store
         .browser_gate(request_id)?
         .ok_or_else(|| BrowserPolicyError::NoGate(request_id.to_owned()))?;
@@ -365,6 +395,9 @@ pub fn answer(
     if gate.outcome.is_some() || now_ms >= gate.expires_at_ms {
         return Err(BrowserPolicyError::AlreadySettled);
     }
+    if approved && by != By::Verified && needs_verification(&gate) {
+        return Err(BrowserPolicyError::Unverified);
+    }
     let approval_id = new_id();
     let grant_id = new_id();
     let grant = (approved && remember).then(|| {
@@ -373,12 +406,24 @@ pub fn answer(
             now_ms.saturating_add(STANDING_GRANT_TTL_MS),
         )
     });
-    if !store.settle_browser_gate(request_id, approved, &approval_id, grant, now_ms)? {
+    let verified = approved && by == By::Verified;
+    if !store.settle_browser_gate(request_id, approved, verified, &approval_id, grant, now_ms)? {
         return Err(BrowserPolicyError::AlreadySettled);
     }
     Ok(())
 }
 
+/// Whether `gate` asks about a passkey sign-in at a site that wants the person verified.
+fn needs_verification(gate: &BrowserGate) -> bool {
+    let ceremony = |e: &String| serde_json::from_str::<Value>(e).ok();
+    gate.class == PASSKEY
+        && gate
+            .evidence
+            .as_ref()
+            .and_then(ceremony)
+            .is_none_or(|c| c["verification_required"] != false)
+}
+
 #[cfg(test)]
-#[path = "browser_policy_tests.rs"]
+#[path = "policy_tests.rs"]
 mod tests;

@@ -34,6 +34,7 @@ use serde_json::json;
 use thiserror::Error;
 use tokio::sync::RwLock;
 
+use crate::browser::provider::{ProviderKey, leases::LeaseIssuer};
 use crate::config::{RouteConfig, StatePaths, UserConfig};
 use crate::custody::CustodyError;
 use crate::custody::crypto::MasterKey;
@@ -46,7 +47,6 @@ use crate::pipe::mcp::extensions::{McpExtensions, SkillEntry, load_lease_filtere
 use crate::pipe::mcp::http::HttpMcpClient;
 use crate::pipe::mcp::protocol::{McpCallResult, McpToolDef};
 use crate::pipe::mcp::stdio::StdioMcpPool;
-use crate::provider::{ProviderKey, leases::LeaseIssuer};
 use crate::store::{NewEvent, Store, StoreError, UpsertAccount};
 
 /// Errors produced by the MCP router and transports.

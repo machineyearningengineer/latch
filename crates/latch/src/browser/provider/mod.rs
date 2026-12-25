@@ -9,6 +9,7 @@ mod describe;
 pub mod hosts;
 pub(crate) mod lease_wire;
 pub mod leases;
+mod passkey;
 mod receipt;
 mod shape;
 

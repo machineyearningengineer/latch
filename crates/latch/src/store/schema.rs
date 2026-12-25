@@ -254,7 +254,7 @@ pub(super) fn initialize_file(
 /// binary may have created without it. Older binaries ignore it.
 pub(super) fn add_browser_tables(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(super::browser::BROWSER_DDL)?;
-    conn.execute_batch(super::queries_browser::BROWSER_LEASE_DDL)?;
+    conn.execute_batch(super::browser::queries::BROWSER_LEASE_DDL)?;
     let missing = |conn: &Connection, table: &str| {
         conn.query_row(
             "SELECT COUNT(*) = 0 FROM pragma_table_info(?1) WHERE name = 'acp_session'",
@@ -562,7 +562,7 @@ mod task_selection_tests {
 #[cfg(test)]
 mod browser_tables_tests {
     use super::*;
-    use crate::store::queries_browser::BROWSER_LEASE_DDL;
+    use crate::store::browser::queries::BROWSER_LEASE_DDL;
 
     /// Tables an older binary made gain `acp_session`, once, keeping their rows.
     #[test]
