@@ -10,6 +10,7 @@ use latch::config::StatePaths;
 use latch::custody::OAuthTokenSet;
 use latch::custody::crypto::{MasterKey, load_or_create_master_key};
 use latch::custody::refresh::RefreshCoordinator;
+use latch::local_clone::{LocalCloneBundle, apply_local_bundle};
 use latch::pipe::mcp::McpRouter;
 use latch::store::queries_custody::MOVES_DDL;
 use latch::store::{Store, UpsertAccount};
@@ -180,8 +181,11 @@ async fn a_late_refresh_leaves_a_key_added_after_revoke() {
     home.revoke();
     let url = "https://mcp.example/mcp";
     let add = ["add", "linear", "--url", url, "--api-key-stdin"];
-    let (code, out) = home.latch(&add, "key-1\n");
-    assert_eq!(code, 0, "{out}");
+    // The second replaces the first.
+    for key in ["key-0\n", "key-1\n"] {
+        let (code, out) = home.latch(&add, key);
+        assert_eq!(code, 0, "{out}");
+    }
     let key = home.stored();
     assert!(key.is_some());
 
@@ -250,6 +254,36 @@ fn a_backup_leaves_out_a_login_whose_route_changed_kind() {
     let (code, out) = home.latch(&["restore", archive, pass[0], pass[1]], "");
     assert_eq!(code, 0, "{out}");
     assert_eq!(home.stored(), None, "the archive had the login");
+}
+
+/// An archive from an earlier version may have one among its keys.
+#[test]
+fn an_older_archive_does_not_bring_back_a_login_kept_as_a_key() {
+    let home = Home::new("mcp");
+    let sealed = home.sealed_login("old", None, "http://127.0.0.1:1/token");
+    let login = home.key.unseal(&home.account, &sealed).unwrap();
+    let entry = |route: &str, secret: &[u8]| {
+        serde_json::json!({
+            "route_key": route,
+            "kind": "mcp",
+            "destination_origin": "https://mcp.example",
+            "issuer": null,
+            "token_origin": null,
+            "config_json": "{}",
+            "secret_value": std::str::from_utf8(secret).unwrap(),
+        })
+    };
+    let bundle: LocalCloneBundle = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "created_at_ms": 1,
+        "config_toml": "",
+        "static_secrets": [entry("linear", login.as_slice()), entry("other", b"key-1")],
+    }))
+    .unwrap();
+    let report = apply_local_bundle(&home.paths, &home.key, &bundle, false).unwrap();
+    assert_eq!(home.stored(), None, "the login is back");
+    assert_eq!(report.oauth_reauth_needed, ["linear"]);
+    assert_eq!(report.static_keys_sealed, 1);
 }
 
 /// `latch custody` lists it, so `take-back` takes it back.

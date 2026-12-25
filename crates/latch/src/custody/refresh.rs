@@ -1,4 +1,4 @@
-//! Single-writer OAuth token refresh (`tokio::sync::Mutex` + cross-process `File::lock` + SQLite `generation` CAS).
+//! Single-writer OAuth token refresh (`tokio::sync::Mutex` + cross-process `File::lock` + SQLite CAS on the exact secret read).
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;

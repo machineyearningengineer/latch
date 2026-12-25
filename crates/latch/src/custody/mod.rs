@@ -97,13 +97,14 @@ pub(crate) fn revoke_login(
     if account.kind == "oauth2" {
         return Ok(store.delete_secret(account.id)?);
     }
+    // The held one goes first: taken back in between, it would be stored after the check.
+    let held = store.delete_held(account.id)?;
     let stored = delete_stored_login(store, account.id, master_key).map_err(|e| {
         CustodyError::Crypto(format!(
-            "could not tell whether '{}' has a login stored, so what it has was kept: {e}",
+            "could not tell whether '{}' has a login stored, so what it has was kept; its leases and sessions were stopped: {e}",
             account.route_key
         ))
     });
-    let held = store.delete_held(account.id)?;
     Ok(stored? || held)
 }
 

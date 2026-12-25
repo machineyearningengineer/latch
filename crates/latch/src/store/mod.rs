@@ -639,33 +639,6 @@ fn get_account(
     .transpose()
 }
 
-/// Stores the secret over whatever the account has.
-fn put_secret(
-    tx: &rusqlite::Transaction<'_>,
-    account_id: [u8; 16],
-    ciphertext: &[u8],
-    now_ms: i64,
-) -> rusqlite::Result<()> {
-    let generation: Option<i64> = tx
-        .query_row(
-            queries::SELECT_ACCOUNT_SECRET,
-            params![account_id.as_slice()],
-            |row| row.get(0),
-        )
-        .optional()?;
-    match generation {
-        None => tx.execute(
-            queries::INSERT_ACCOUNT_SECRET,
-            params![account_id.as_slice(), ciphertext, now_ms],
-        )?,
-        Some(generation) => tx.execute(
-            queries::CAS_UPDATE_ACCOUNT_SECRET,
-            params![account_id.as_slice(), ciphertext, now_ms, generation],
-        )?,
-    };
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

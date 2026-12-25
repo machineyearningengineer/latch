@@ -14,7 +14,7 @@ use uuid::Uuid;
 use super::queries as q;
 use super::queries_custody::{
     DELETE_FENCE, INSERT_DECISION, INSERT_FENCE, INSERT_MACHINE, LIST_FENCES, MOVES_DDL,
-    SELECT_DECISION, SELECT_FENCE, SELECT_MACHINE,
+    REPLACE_ACCOUNT_SECRET, SELECT_DECISION, SELECT_FENCE, SELECT_MACHINE,
 };
 use super::{AccountRow, Store, StoreError, UpsertAccount};
 
@@ -296,7 +296,10 @@ impl Receiving<'_> {
         ciphertext: &[u8],
         now_ms: i64,
     ) -> Result<(), StoreError> {
-        super::put_secret(&self.tx, account_id, ciphertext, now_ms)?;
+        self.tx.execute(
+            REPLACE_ACCOUNT_SECRET,
+            params![account_id.as_slice(), ciphertext, now_ms],
+        )?;
         self.tx.execute(DELETE_FENCE, [account_id.as_slice()])?;
         Ok(())
     }

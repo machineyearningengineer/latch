@@ -232,9 +232,15 @@ fn read_local_bundle(
                     .map_err(|_| format!("non-UTF8 secret for '{route_key}'"))?,
             );
 
+            // A login goes only as a login, whatever kind its route has now.
+            let is_login = is_acct_oauth || OAuthTokenSet::is_in(secret_str.as_bytes());
             let entry = ClonedSecretEntry {
                 route_key: route_key.clone(),
-                kind: acct.kind.clone(),
+                kind: if is_login {
+                    "oauth2".to_owned()
+                } else {
+                    acct.kind.clone()
+                },
                 destination_origin: acct.destination_origin.clone(),
                 issuer: acct.issuer.clone(),
                 token_origin: acct.token_origin.clone(),
@@ -242,8 +248,7 @@ fn read_local_bundle(
                 secret_value: secret_str.as_str().to_owned(),
             };
 
-            // A login goes only as a login, whatever kind its route has now.
-            if is_acct_oauth || OAuthTokenSet::is_in(secret_str.as_bytes()) {
+            if is_login {
                 if !oauth_routes.contains(route_key) {
                     oauth_routes.push(route_key.clone());
                 }
@@ -349,7 +354,13 @@ pub(crate) fn decide_local_bundle(
     // Last, and all or none, so that after an error every transfer can be refused.
     let mut decisions = Decisions::new();
     let receiving = store.receive().map_err(|e| e.to_string())?;
-    for entry in bundle.static_secrets.iter().chain(&bundle.oauth_secrets) {
+    // An older version archived a login as a key when its route's kind had been changed. It was
+    // not meant to be copied, and may have been revoked since.
+    let (logins, keys): (Vec<_>, Vec<_>) = bundle
+        .static_secrets
+        .iter()
+        .partition(|entry| OAuthTokenSet::is_in(entry.secret_value.as_bytes()));
+    for entry in keys.iter().copied().chain(&bundle.oauth_secrets) {
         let transfer_id = bundle.transfers.get(&entry.route_key).copied();
         let transfer_id = transfer_id.filter(|_| entry.kind == "oauth2");
         // One already decided changes nothing: the account may have another credential since.
@@ -391,13 +402,19 @@ pub(crate) fn decide_local_bundle(
     let oauth_reauth_needed: Vec<String> = bundle
         .oauth_routes
         .iter()
+        .chain(
+            logins
+                .iter()
+                .map(|entry| &entry.route_key)
+                .filter(|route| !bundle.oauth_routes.contains(route)),
+        )
         .filter(|r| !restored_set.contains(r.as_str()))
         .cloned()
         .collect();
 
     let report = LocalRestoreReport {
         routes_restored: incoming_cfg.routes.len(),
-        static_keys_sealed: bundle.static_secrets.len(),
+        static_keys_sealed: keys.len(),
         oauth_restored,
         oauth_reauth_needed,
         oauth_refused: Vec::new(),
