@@ -1,5 +1,5 @@
 //! `latch browser`: what a person lets an agent do in browsers, which relay hosts may ask latch,
-//! and cutting either off.
+//! which of their devices may sync logins, and cutting any of them off.
 
 use std::process::ExitCode;
 
@@ -8,13 +8,14 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use uuid::Uuid;
 
 use super::hub::resolve_hub_state_dir;
+use crate::action_card::escape_controls;
 use crate::config::StatePaths;
 use crate::custody::crypto::load_or_create_master_key;
 use crate::custody::oauth::now_unix_ms;
 use crate::pipe::mcp::session::valid_agent;
 use crate::process::ensure_not_inside_lease;
 use crate::provider::{ProviderKey, hosts::relay_host};
-use crate::store::{AgentGrant, BrowserRevoke, Store};
+use crate::store::{AgentGrant, BrowserRevoke, Device, Store};
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
 const DEFAULT_DAYS: i64 = 30;
@@ -66,6 +67,29 @@ fn run(args: &[String], hub: bool) -> Result<()> {
             println!("granted {}", grant.id);
             Ok(())
         }
+        ["revoke", "device", id] if !hub => {
+            let store = open(db)?;
+            let device = find_device(&store, id)?;
+            if store.relay_host(&device.kid)?.is_some() {
+                return Err(format!(
+                    "{id} is a trusted relay host. To remove it: latch browser untrust {}",
+                    device.kid
+                )
+                .into());
+            }
+            let known = name(&device);
+            if device.removed {
+                println!("already removed: {known}");
+                return Ok(());
+            }
+            store.revoke_browser(BrowserRevoke::Device(&device.kid), now)?;
+            println!(
+                "removed {known}\nits relay host deletes the logins it synced, now or when it next \
+                 connects"
+            );
+            Ok(())
+        }
+        ["allow", id] if !hub => allow(&open(db)?, id, now),
         ["revoke", kind, name] => {
             let target = match *kind {
                 "lease" => BrowserRevoke::Lease(name),
@@ -113,7 +137,7 @@ fn run(args: &[String], hub: bool) -> Result<()> {
         _ => Err(
             "usage: browser [grant <agent> --identity <a,b> [--observe] [--direct] [--days <n>] \
              | revoke <lease|agent|identity> <name> | key | trust <relay host public key> \
-             | untrust <key ID>]"
+             | untrust <key ID> | allow <device ID> | revoke device <device ID>]"
                 .into(),
         ),
     }
@@ -144,7 +168,76 @@ fn list(store: &Store, now: i64) -> Result<()> {
     for host in store.relay_hosts()? {
         println!("relay host {}", host.kid);
     }
+    for d in store.devices()?.iter().filter(|d| !d.removed) {
+        let state = if d.granted_at_ms.is_some() {
+            "syncs logins"
+        } else {
+            "waiting for you to allow it"
+        };
+        println!(
+            "device {}  {state}  relay host {}",
+            name(d),
+            short(&d.host_kid)
+        );
+    }
     Ok(())
+}
+
+/// Lets a device sync logins to each relay host that is waiting for an answer about it.
+fn allow(store: &Store, id: &str, now: i64) -> Result<()> {
+    let device = find_device(store, id)?;
+    let mut hosts = Vec::new();
+    for d in store.devices()?.iter().filter(|d| d.kid == device.kid) {
+        if store.grant_device(&d.host_kid, &d.kid, now)? {
+            hosts.push(short(&d.host_kid));
+        }
+    }
+    let known = name(&device);
+    if !hosts.is_empty() {
+        println!(
+            "allowed {known} to sync logins to relay host {}",
+            hosts.join(", ")
+        );
+    } else if store
+        .device(&device.host_kid, &device.kid)?
+        .is_some_and(|d| d.removed)
+    {
+        return Err(format!("{known} was removed. Pair it with the relay host again.").into());
+    } else {
+        println!("already allowed: {known}");
+    }
+    Ok(())
+}
+
+/// The device a person names by its ID as `latch browser` or Relay prints it, or by its key ID.
+fn find_device(store: &Store, id: &str) -> Result<Device> {
+    let mut found = store.devices()?;
+    found.retain(|d| d.kid == id || short(&d.kid).eq_ignore_ascii_case(id));
+    let device = found.pop();
+    let device = device.ok_or_else(|| {
+        format!("no relay host has asked about a device '{id}'. latch browser lists them")
+    })?;
+    found.push(device.clone());
+    let kids: std::collections::BTreeSet<&str> = found.iter().map(|d| &*d.kid).collect();
+    if kids.len() > 1 {
+        let kids: Vec<_> = kids.into_iter().collect();
+        return Err(format!(
+            "several devices have that ID. Use one of {}",
+            kids.join(", ")
+        )
+        .into());
+    }
+    Ok(device)
+}
+
+fn name(device: &Device) -> String {
+    format!("{} {}", short(&device.kid), escape_controls(&device.label))
+}
+
+/// A key ID as Relay shows it: its first 4 bytes in hex.
+fn short(kid: &str) -> String {
+    let bytes = URL_SAFE_NO_PAD.decode(kid).unwrap_or_default();
+    bytes.iter().take(4).map(|b| format!("{b:02x}")).collect()
 }
 
 fn parse_grant(agent: &str, options: &[&str], now: i64) -> Result<AgentGrant> {

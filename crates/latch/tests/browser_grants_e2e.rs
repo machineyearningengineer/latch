@@ -204,6 +204,66 @@ fn a_person_trusts_and_untrusts_a_relay_host() {
     assert_eq!(store.latest_browser_revocation().unwrap(), 1);
 }
 
+/// A person allows a relay host's device to sync logins, then removes it for good.
+#[test]
+fn a_person_allows_and_removes_a_device() {
+    let home = Home::new();
+    let key = home.ok(&["browser", "key"]);
+    let host = latch_seam::sign::key_id(&latch_seam::sign::public_key(key.trim()).unwrap());
+    home.ok(&["browser", "trust", key.trim()]);
+    let store = home.store();
+    // Two key IDs that Relay would show as the same `00000000`, and one of its own.
+    let kid = |first: &str| format!("{first}{}", "A".repeat(43 - first.len()));
+    let (laptop, twin, other) = (kid("_-79AB"), kid("AAAAAAA"), kid("AAAAAAB"));
+    for (kid, label) in [(&laptop, "Work\u{202e}laptop"), (&twin, "b"), (&other, "c")] {
+        store.request_device(&host, kid, label, 1).unwrap();
+    }
+    let list = home.ok(&["browser"]);
+    let line = list.lines().find(|l| l.contains("Work")).unwrap();
+    assert!(
+        line.starts_with("device ffeefd00 Work\\u{202e}laptop  waiting for you to allow it"),
+        "{line}"
+    );
+    assert!(
+        home.ok(&["browser", "allow", "ffeefd00"])
+            .contains("allowed ffeefd00")
+    );
+    assert!(
+        home.ok(&["browser", "allow", &laptop])
+            .contains("already allowed")
+    );
+    assert!(home.ok(&["browser"]).contains("syncs logins"));
+
+    // Neither is guessed from a shared short ID, and an ID nobody asked about is an error.
+    let shared = home.refused(&["browser", "revoke", "device", "00000000"]);
+    assert!(
+        shared.contains(&twin) && shared.contains(&other),
+        "{shared}"
+    );
+    for command in [&["browser", "allow"][..], &["browser", "revoke", "device"]] {
+        home.refused(&[command, &["12345678"]].concat());
+    }
+    assert_eq!(store.latest_browser_revocation().unwrap(), 0);
+
+    let remove = ["browser", "revoke", "device", "FFEEFD00"];
+    assert!(home.ok(&remove).starts_with("removed ffeefd00"));
+    assert!(home.ok(&remove).starts_with("already removed"));
+    let log = store.browser_revocations_after(0).unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!((&*log[0].kind, &log[0].target), ("device", &laptop));
+    assert!(
+        home.refused(&["browser", "allow", "ffeefd00"])
+            .contains("was removed")
+    );
+    assert!(!home.ok(&["browser"]).contains("ffeefd00"));
+
+    // A relay host is not one of its own devices.
+    store.request_device(&host, &host, "itself", 2).unwrap();
+    let refused = home.refused(&["browser", "revoke", "device", &host]);
+    assert!(refused.contains("untrust"), "{refused}");
+    assert!(store.relay_host(&host).unwrap().is_some());
+}
+
 #[test]
 fn an_agent_inside_a_lease_cannot_grant_itself_a_browser() {
     let home = Home::new();

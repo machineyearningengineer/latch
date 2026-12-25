@@ -2,7 +2,8 @@
 //! prove their pinned keys. Then latch sends a heartbeat every 5 seconds and each new entry of
 //! its revocation log, and answers with the entries the relay host missed. It decides each
 //! action the relay host describes, and sends the person's answer to one that had to wait. It
-//! records how each one ended.
+//! records how each one ended. It signs which of the relay host's paired devices may sync logins
+//! (SEAM C2, Membership).
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -18,6 +19,7 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::watch;
 
 use super::describe::{self, Described};
+use super::hosts::relay_host;
 use super::shape::{GENERATION, MAX_LINE, Tool, bytes, capabilities, generation, name, opaque};
 use super::{ProviderKey, decisions, receipt};
 use crate::browser_policy::{self, BrowserPolicyError};
@@ -27,8 +29,11 @@ use crate::store::{Revocation, Store, StoreError};
 
 const CAPABILITY: &str = "seam.provider";
 
+/// Lets a relay host ask which of its devices may sync logins (SEAM C2).
+const SYNC: &str = "seam.sync";
+
 /// What latch speaks here, in its order.
-const CAPABILITIES: [&str; 2] = ["seam.core", CAPABILITY];
+const CAPABILITIES: [&str; 3] = ["seam.core", CAPABILITY, SYNC];
 
 /// The context both proofs start with (SEAM, Signatures).
 const CONTEXT: &[u8] = b"latch-seam/v1/provider\0";
@@ -169,7 +174,8 @@ impl Provider {
         if auth.generation != GENERATION {
             return Err("meaning.version_mismatch");
         }
-        if !auth.capabilities.iter().any(|c| c == CAPABILITY) {
+        let agreed = |capability| auth.capabilities.iter().any(|c| c == capability);
+        if !agreed(CAPABILITY) {
             return Err("meaning.no_common_capability");
         }
         let sent = store.latest_browser_revocation().map_err(unknown)?;
@@ -183,9 +189,11 @@ impl Provider {
             store,
             key: self.key.clone(),
             id,
+            syncs: agreed(SYNC),
             host_kid: auth.host_kid,
             sent,
             answered: BTreeSet::new(),
+            waiting: BTreeSet::new(),
             beats: 0,
         };
         Ok((channel, welcome))
@@ -234,7 +242,7 @@ impl Driven {
         }
     }
 
-    /// What latch sends by itself: new revokes and answers, and a heartbeat if `beat`.
+    /// What latch sends by itself: new revokes, answers and grants, and a heartbeat if `beat`.
     pub fn look(&mut self, beat: bool, now_ms: i64) -> Result<Frames, StoreError> {
         match &mut self.at {
             At::Open(channel) => channel.look(beat, now_ms),
@@ -386,6 +394,34 @@ struct Sync {
     after_seq: i64,
 }
 
+/// `member_request` of `HostToProvider`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemberRequest {
+    #[serde(rename = "type")]
+    _type: String,
+    request_id: String,
+    key: String,
+    label: String,
+}
+
+impl MemberRequest {
+    /// The key ID and name of the device it asks about.
+    fn decode(line: &[u8]) -> Result<(String, String), &'static str> {
+        let asked: Self = serde_json::from_slice(line).map_err(|_| INVALID)?;
+        let ok = describe::valid_id(&asked.request_id)
+            && (1..=64).contains(&asked.label.chars().count())
+            && !asked.label.chars().any(|c| c.is_ascii_control())
+            && bytes::<32>(&asked.key).is_some();
+        if !ok {
+            return Err(INVALID);
+        }
+        // A device key signs what it syncs, so it must be one the contract takes signatures from.
+        let key = relay_host(&asked.key, 0).ok_or("auth.bad_signature")?;
+        Ok((key.kid, asked.label))
+    }
+}
+
 /// A refusal of a message about the operation `id`, which it names if that can be read.
 fn about(tag: &str, id: &Value) -> Value {
     let mut error = json!({"type": "error", "tag": tag});
@@ -403,17 +439,21 @@ struct Channel {
     store: Store,
     key: ProviderKey,
     id: String,
+    /// Whether both sides speak `seam.sync`.
+    syncs: bool,
     host_kid: String,
     /// The newest log entry this relay host has been told of.
     sent: i64,
     /// The gates whose answers this relay host has been sent.
     answered: BTreeSet<String>,
+    /// The devices this relay host asked about on this channel that no person has allowed yet.
+    waiting: BTreeSet<String>,
     beats: u64,
 }
 
 impl Channel {
-    /// Sends every revoke logged since the last look, each answer a person gave since, and then
-    /// a heartbeat if one is due: it counts only for a relay host that has applied every revoke.
+    /// Sends every revoke logged since the last look, each answer and grant a person gave since,
+    /// and then a heartbeat if one is due: it counts only for a relay host that has applied every revoke.
     /// Ends the channel of a host whose key is no longer pinned, after the revoke that says so.
     fn look(&mut self, beat: bool, now_ms: i64) -> Result<Frames, StoreError> {
         // Read first: whoever removes it logs the revoke in the same transaction.
@@ -441,6 +481,7 @@ impl Channel {
                     .map(|approval| json!({"type": "approval", "approval": approval})),
             );
             self.answered = gates.into_iter().map(|g| g.request_id).collect();
+            frames.extend(self.granted()?);
         }
         if beat && pinned {
             self.beats += 1;
@@ -481,6 +522,10 @@ impl Channel {
                 Ok((vec![taken.unwrap_or_else(|tag| about(tag, id))], true))
             }
             Some("receipt_answer") => refuse(receipt::unasked(&line, &shape)),
+            Some("member_request") if self.syncs => match MemberRequest::decode(&line) {
+                Ok((kid, label)) => self.member_request(kid, &label, now_ms),
+                Err(tag) => refuse(tag),
+            },
             Some("dispatch_intent" | "member_request" | "passkey_request") => {
                 refuse("meaning.no_common_capability")
             }
@@ -519,15 +564,59 @@ impl Channel {
         }
     }
 
-    /// One page of the log after `after`. The relay host asks again until it has reached
-    /// `latest_seq`, so no entry up to there is sent to it on its own.
+    /// Records the device the relay host asks about, and answers at once if a person already
+    /// allowed it. One that waits is answered when they do. One they removed gets no answer: the
+    /// revocation log says so.
+    fn member_request(
+        &mut self,
+        kid: String,
+        label: &str,
+        now_ms: i64,
+    ) -> Result<Frames, StoreError> {
+        let asked = self
+            .store
+            .request_device(&self.host_kid, &kid, label, now_ms)?;
+        if asked.is_none() {
+            // The relay host's own key is no longer pinned. The next look ends the channel.
+            let refused = json!({"type": "error", "tag": "auth.unknown_key"});
+            return Ok((vec![refused], true));
+        }
+        self.waiting.insert(kid);
+        Ok((self.granted()?, true))
+    }
+
+    /// The grants of waiting devices that a person has since allowed. None for a relay host whose
+    /// key is no longer pinned.
+    fn granted(&mut self) -> Result<Vec<Value>, StoreError> {
+        let mut frames = Vec::new();
+        if self.waiting.is_empty() || self.store.relay_host(&self.host_kid)?.is_none() {
+            return Ok(frames);
+        }
+        for kid in std::mem::take(&mut self.waiting) {
+            let Some(device) = self.store.device(&self.host_kid, &kid)? else {
+                continue;
+            };
+            if let Some(at) = device.member_since() {
+                let payload = json!({"type": "member", "key_id": kid, "granted_at_ms": at});
+                let member = self.key.envelope("member", &payload);
+                frames.push(json!({"type": "member", "member": member}));
+            } else if !device.removed {
+                self.waiting.insert(kid);
+            }
+        }
+        Ok(frames)
+    }
+
+    /// One page of the log after `after`, behind every grant made before it. The relay host asks
+    /// again until it has reached `latest_seq`, so no entry up to there is sent to it on its own.
     fn sync(&mut self, after: i64) -> Result<Frames, StoreError> {
+        let mut frames = self.granted()?;
         let page = self.store.browser_revocations_after(after)?;
         let latest = self.store.latest_browser_revocation()?;
         self.sent = self.sent.max(latest);
         let revokes: Vec<_> = page.iter().map(|r| self.revoke(r)).collect();
-        let answer = json!({"type": "revocations", "revokes": revokes, "latest_seq": latest});
-        Ok((vec![answer], true))
+        frames.push(json!({"type": "revocations", "revokes": revokes, "latest_seq": latest}));
+        Ok((frames, true))
     }
 
     fn revoke(&self, entry: &Revocation) -> Value {

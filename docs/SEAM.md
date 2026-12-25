@@ -1052,9 +1052,9 @@ Where the prose was silent, P6 decides:
   its `latest_seq` still raises the head (the validators do the same);
 - the heartbeat timeout counts from a heartbeat's issue time.
 
-P5 is in [spec/p5](../spec/p5/README.md) with its CI job. It has no driver
-yet: replay comes with lanes F1 and F2, and its README maps each model
-action to the sync channel (C2). Where the prose was silent, P5
+P5 is in [spec/p5](../spec/p5/README.md) with its CI job. Its
+README maps each model action to the sync channel (C2). latch replays its
+traces in `spec/connect/tests/p5.rs`, and Relay in its own repository. Where the prose was silent, P5
 decides:
 - sync frames go one way, extension to relay host; the host never sends a
   jar anywhere, and an extension learns the host's sync state (switch,
