@@ -438,13 +438,15 @@ impl Store {
     /// `grant` is given records the standing grant the approved gate offered,
     /// in the same transaction. The grant's agent, Identity, origin and class
     /// come from the gate row itself, and only an approved gate that offered
-    /// one yields it. Returns false, changing nothing, if the gate was
+    /// one yields it. A gate for an agent passkey also keeps whether the person
+    /// was `verified`. Returns false, changing nothing, if the gate was
     /// already settled, has expired, does not exist, or offered no grant
     /// when one was asked for.
     pub(crate) fn settle_browser_gate(
         &self,
         request_id: &str,
         approved: bool,
+        verified: bool,
         approval_id: &str,
         grant: Option<(&str, i64)>,
         now_ms: i64,
@@ -461,6 +463,10 @@ impl Store {
         {
             return Ok(false);
         }
+        tx.execute(
+            super::queries_browser::VERIFY_PASSKEY_GATE,
+            params![request_id, verified],
+        )?;
         if let Some((id, expires_at_ms)) = grant
             && tx.execute(
                 queries::BROWSER_GRANT_FROM_GATE,

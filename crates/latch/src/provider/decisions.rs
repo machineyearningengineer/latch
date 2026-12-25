@@ -46,7 +46,7 @@ pub(super) fn decide(
         evidence: None,
     };
     let (decision_id, decision, verdict, detail, request_id) = if let Some(reason) =
-        refused(store, lease.as_ref(), asked, now_ms)?
+        refused(store, lease.as_ref(), &asked.identity, asked.page, now_ms)?
     {
         let (id, envelope) = browser_policy::deny(key, &op, reason, now_ms);
         (id, envelope, "deny", Some(reason.to_owned()), None)
@@ -111,10 +111,11 @@ fn lease(store: &Store, asked: &Asked) -> Result<Option<BrowserLease>, StoreErro
 
 /// Why the lease alone denies it (SEAM, `lease_denies`). A page's request may outlast the lease,
 /// never the grant: a sign-in page polls while the person approves elsewhere.
-fn refused(
+pub(super) fn refused(
     store: &Store,
     lease: Option<&BrowserLease>,
-    asked: &Asked,
+    identity: &str,
+    page: bool,
     now_ms: i64,
 ) -> Result<Option<&'static str>, StoreError> {
     let Some(lease) = lease.filter(|l| l.revoked_at_ms.is_none()) else {
@@ -123,13 +124,13 @@ fn refused(
     if !store.session_live(lease.session)? {
         return Ok(Some("revoked"));
     }
-    let ends = if asked.page {
+    let ends = if page {
         lease.parent_expires_at_ms
     } else {
         lease.expires_at_ms
     };
     let granted = now_ms < ends
-        && lease.identities.contains(&asked.identity)
+        && lease.identities.iter().any(|i| i == identity)
         && lease.scopes.iter().any(|s| s == "act");
     Ok((!granted).then_some("not_granted"))
 }
