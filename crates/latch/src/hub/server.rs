@@ -243,9 +243,13 @@ async fn handle_hub_ctl_conn(stream: UnixStream, state: Arc<HubState>) {
             role_from_config,
             code,
         }) => {
+            // Someone just added to hub.toml can pair at once.
+            let reloaded = state.hot_reload_if_changed();
             let cfg = state.current_config();
             match super::roles::pairing_role(&cfg, &subject, role, role_from_config) {
-                Err(message) => HubCtlResponse::Error { message },
+                Err(why) => HubCtlResponse::Error {
+                    message: reloaded.err().unwrap_or(why),
+                },
                 Ok(role) => {
                     let mut reg = state
                         .pairings

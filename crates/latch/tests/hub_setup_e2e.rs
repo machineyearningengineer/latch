@@ -104,6 +104,12 @@ impl Hub {
         ];
         json(&self.latch(&up))
     }
+
+    fn add(&self, text: &str) {
+        let path = self.dir.join("etc/hub.toml");
+        let old = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, old + text).unwrap();
+    }
 }
 
 fn json(out: &Output) -> serde_json::Value {
@@ -125,6 +131,38 @@ fn pairing_without_a_role_uses_the_one_in_hub_toml() {
     // A role that is given still wins.
     let bob = hub.pair(&["--subject", "bob", "--role", "admin"]);
     assert_eq!(bob["role"], "admin");
+}
+
+#[test]
+fn a_person_not_in_hub_toml_is_refused_until_added() {
+    let hub = Hub::start(ALICE);
+    let refused = hub.latch(&["hub", "pair", "--subject", "bob", "--role", "member"]);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    let why = stderr(&refused);
+    assert!(why.contains("'bob' is not in hub.toml"), "{why}");
+    assert!(why.contains("[[members]]\nsubject = \"bob\"\n"), "{why}");
+
+    // Adding them is enough: no reload and no restart.
+    hub.add(BOB);
+    let bob = hub.pair(&["--subject", "bob"]);
+    assert_eq!(bob["routes"], serde_json::json!(["dev-api"]));
+
+    // A mistake in the edit is named, instead of the person it hides.
+    hub.add("[[members]]\nsubject = \n");
+    let broken = hub.latch(&["hub", "pair", "--subject", "carol"]);
+    assert!(stderr(&broken).contains("parse"), "{}", stderr(&broken));
+}
+
+#[test]
+fn a_hub_that_lists_nobody_pairs_anyone_and_a_bot_needs_no_member_entry() {
+    let hub = Hub::start("");
+    assert_eq!(hub.pair(&["--subject", "bob"])["role"], "member");
+    assert_eq!(hub.pair(&[])["subject"], "member");
+    drop(hub);
+
+    let bot = "[[bots]]\nsubject = \"ci-bot\"\nowner = \"alice\"\nroutes = [\"dev-api\"]\n";
+    let hub = Hub::start(&format!("{ALICE}{bot}"));
+    assert_eq!(hub.pair(&["--subject", "ci-bot"])["role"], "member");
 }
 
 fn saved(dir: &Path) -> bool {

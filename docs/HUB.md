@@ -106,6 +106,15 @@ Master-key custody on headless Linux resolves in order: `--master-key-file` / `L
 
 **Pair a developer laptop (6-digit SPAKE2+, 300 s TTL):**
 
+First add the person to `hub.toml`. The Hub refuses to pair anyone who is not in it, unless it lists no members at all:
+
+```toml
+[[members]]
+subject = "bob"
+role = "member"              # or "admin" or "owner"; default: member
+routes = ["openai"]          # or ["*"] for every route
+```
+
 ```sh
 # On the Hub (or via docker exec latch-hub /latch ...). The role comes from hub.toml:
 latch hub pair --subject bob --state-dir /var/lib/latch

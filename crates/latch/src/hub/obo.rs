@@ -129,7 +129,7 @@ fn policy_for_principal(cfg: &HubConfig, p: &PrincipalRow) -> Policy {
     {
         return cfg.compile_policy(&wl.routes, false, wl.budget_micros);
     }
-    // Paired device/human default: full configured routes unless narrowed by lease chain.
+    // Not in hub.toml: no routes.
     cfg.compile_policy(&[], false, None)
 }
 

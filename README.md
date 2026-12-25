@@ -75,7 +75,8 @@ Run one `latch hub` server for your other machines, CI runners, or your whole te
 
 ```sh
 latch hub init --owner alice --public-url https://hub.example.com:8443
-latch hub pair --subject bob --role member
+# First add Bob to hub.toml: a [[members]] entry with their routes
+latch hub pair --subject bob
 latch up 849-201@hub.example.com:8443 --alias team
 latch up --oidc --hub https://hub.example.com:8443 --jwt-env LATCH_OIDC_TOKEN
 ```

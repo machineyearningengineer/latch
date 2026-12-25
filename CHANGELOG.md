@@ -41,6 +41,7 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - At the default level, a remembered browser approval covers only what was approved: allowing an agent to open pages on a site no longer lets it type there, or the reverse. At `strict`, any grant for a site still counts.
 - `latch up` waits up to 15 s for a daemon that is still starting, as on a busy machine. Before, it reported an error after 2 s although the daemon then came up.
 - `latch hub pair` without `--role` uses the person's role in `hub.toml`. Before, it made them a member, so an owner who paired a laptop could no longer push to the Hub.
+- `latch hub pair` refuses someone who is not in `hub.toml`, and prints the lines to add. Before, they paired but could reach no route, and the next change to `hub.toml` revoked them. A Hub that lists no `[[members]]` still pairs anyone. Someone just added can pair at once.
 - `latch grant` refuses unknown flags and invalid values, with exit code 2. Before, it ignored them, so `--readonly`, `--budget` with no amount or `--ttl 60s` gave a wider or longer grant than was asked for. `--ttl` takes seconds: write `--ttl 60`.
 - `latch trust --revoke` works from any folder in the repository. Before, from a subfolder, it revoked nothing.
 
