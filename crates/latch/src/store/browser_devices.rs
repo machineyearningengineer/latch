@@ -9,6 +9,10 @@ use rusqlite::{OptionalExtension, Row, params};
 use super::queries_browser as q;
 use super::{Store, StoreError};
 
+/// The most devices of one relay host that wait for a person at once. It asks again about any
+/// past that at its next sync.
+const MAX_WAITING: i64 = 64;
+
 /// A device key paired with a relay host, as that host reported it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Device {
@@ -48,7 +52,8 @@ fn device_row(r: &Row<'_>) -> rusqlite::Result<Device> {
 
 impl Store {
     /// Records that a relay host asked about a device, and returns what is known of it. `None`,
-    /// recording nothing, once the host's own key is no longer pinned.
+    /// recording nothing, once the host's own key is no longer pinned, or for a new device while
+    /// `MAX_WAITING` of its others wait for a person.
     pub fn request_device(
         &self,
         host_kid: &str,
@@ -66,6 +71,11 @@ impl Store {
         }
         let tx = self.browser_write()?;
         if self.relay_host(host_kid)?.is_none() {
+            return Ok(None);
+        }
+        let waiting: i64 =
+            tx.query_row(q::COUNT_WAITING_DEVICES, params![host_kid], |r| r.get(0))?;
+        if known.is_none() && waiting >= MAX_WAITING {
             return Ok(None);
         }
         tx.execute(q::UPSERT_DEVICE, params![host_kid, kid, label, now_ms])?;
@@ -179,5 +189,29 @@ mod tests {
             assert_eq!(store.request_device("home", kid, "x", 4).unwrap(), None);
         }
         assert_eq!(store.device("home", "new").unwrap(), None);
+
+        // Trusting that relay host again brings back none of what it was allowed.
+        pin(&store, "home");
+        let again = store.request_device("home", "laptop", "x", 5).unwrap();
+        assert_eq!(again.unwrap().member_since(), None);
+    }
+
+    /// A relay host cannot fill the store. Deciding about a device makes room for another.
+    #[test]
+    fn only_so_many_devices_wait_at_once() {
+        let store = store();
+        let ask = |host: &str, kid: &str| store.request_device(host, kid, "x", 1).unwrap();
+        for i in 0..MAX_WAITING {
+            assert!(ask("home", &format!("d{i}")).is_some());
+        }
+        assert_eq!(ask("home", "new"), None);
+        assert!(ask("home", "d0").is_some() && ask("office", "new").is_some());
+        assert!(store.grant_device("home", "d0", 2).unwrap());
+        assert!(ask("home", "new").is_some());
+        assert_eq!(ask("home", "newer"), None);
+        store
+            .revoke_browser(BrowserRevoke::Device("d1"), 3)
+            .unwrap();
+        assert!(ask("home", "newer").is_some());
     }
 }

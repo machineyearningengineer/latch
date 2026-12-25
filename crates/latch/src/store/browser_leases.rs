@@ -320,7 +320,10 @@ impl Store {
         let (kind, name) = target.parts();
         let entry = log(&tx, kind, name, now_ms)?;
         let mut cut = match target {
-            BrowserRevoke::Device(kid) => tx.execute(q::DELETE_RELAY_HOST, params![kid])?,
+            BrowserRevoke::Device(kid) => {
+                tx.execute(q::DELETE_HOST_DEVICES, params![kid])?;
+                tx.execute(q::DELETE_RELAY_HOST, params![kid])?
+            }
             _ => 0,
         };
         for grant in self.list_agent_grants(now_ms)? {

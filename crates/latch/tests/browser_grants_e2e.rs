@@ -182,7 +182,7 @@ fn a_person_trusts_and_untrusts_a_relay_host() {
     let store = home.store();
     let host = store.relay_host(&kid).unwrap().unwrap();
     assert_eq!(&host.public_key, provider.as_bytes());
-    assert!(home.ok(&["browser"]).contains(&format!("relay host {kid}")));
+    assert!(home.ok(&["browser"]).contains(&format!("  {kid}\n")));
 
     assert!(
         home.ok(&["browser", "untrust", &kid])
@@ -204,6 +204,9 @@ fn a_person_trusts_and_untrusts_a_relay_host() {
     assert_eq!(store.latest_browser_revocation().unwrap(), 1);
 }
 
+/// Any other valid Ed25519 public key: the first in RFC 8032's tests.
+const SECOND_HOST: &str = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo";
+
 /// A person allows a relay host's device to sync logins, then removes it for good.
 #[test]
 fn a_person_allows_and_removes_a_device() {
@@ -221,7 +224,7 @@ fn a_person_allows_and_removes_a_device() {
     let list = home.ok(&["browser"]);
     let line = list.lines().find(|l| l.contains("Work")).unwrap();
     assert!(
-        line.starts_with("device ffeefd00 Work\\u{202e}laptop  waiting for you to allow it"),
+        line.starts_with("device ffeefd00 \"Work\\u{202e}laptop\"  waiting for you to allow it"),
         "{line}"
     );
     assert!(
@@ -256,6 +259,27 @@ fn a_person_allows_and_removes_a_device() {
             .contains("was removed")
     );
     assert!(!home.ok(&["browser"]).contains("ffeefd00"));
+
+    // Two relay hosts ask about one device: a person says which of them may have its logins.
+    let second = latch_seam::sign::public_key(SECOND_HOST).unwrap();
+    let second = latch_seam::sign::key_id(&second);
+    home.ok(&["browser", "trust", SECOND_HOST]);
+    let phone = kid("BBBBBBB");
+    for host in [&host, &second] {
+        store.request_device(host, &phone, "Phone", 3).unwrap();
+    }
+    let refused = home.refused(&["browser", "allow", &phone]);
+    assert!(
+        refused.contains(&host) && refused.contains(&second),
+        "{refused}"
+    );
+    home.refused(&["browser", "allow", &phone, "12345678"]);
+    home.ok(&["browser", "allow", &phone, &second]);
+    let since = |host: &str| store.device(host, &phone).unwrap().unwrap().member_since();
+    assert!(since(&second).is_some() && since(&host).is_none());
+    // Asking for it again does not reach the other one.
+    home.refused(&["browser", "allow", &phone]);
+    assert!(since(&host).is_none());
 
     // A relay host is not one of its own devices.
     store.request_device(&host, &host, "itself", 2).unwrap();

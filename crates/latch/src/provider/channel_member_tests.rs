@@ -160,6 +160,21 @@ fn a_device_allowed_and_removed_between_looks_is_never_granted() {
     assert_eq!(frames[0]["type"], "revoke");
 }
 
+/// Allowed since the last look: the sync that completes still has the grant, ahead of the log.
+#[test]
+fn a_sync_brings_a_grant_made_since_the_last_look() {
+    let latch = Latch::new();
+    let mut channel = latch.channel();
+    let ask = Line::Whole(format!("{}\n", request(1)).into_bytes());
+    assert_eq!(channel.answer(ask, 5).unwrap(), (vec![], true));
+    assert!(latch.allow(1));
+    let sync = Line::Whole(b"{\"type\":\"revocation_sync\",\"after_seq\":0}\n".to_vec());
+    let (frames, _) = channel.answer(sync, 6).unwrap();
+    let types: Vec<_> = frames.iter().map(|f| &f["type"]).collect();
+    assert_eq!(types, ["member", "revocations"]);
+    assert_eq!(channel.look(false, 7).unwrap(), (vec![], true));
+}
+
 /// A relay host that did not agree to `seam.sync` cannot ask, and nothing is recorded.
 #[tokio::test]
 async fn a_relay_host_without_sync_asks_about_no_device() {

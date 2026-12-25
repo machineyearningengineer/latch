@@ -118,8 +118,12 @@ pub const SELECT_RELAY_HOST: &str =
 pub const LIST_RELAY_HOSTS: &str =
     "SELECT kid, public_key, added_at_ms FROM browser_relay_hosts ORDER BY kid";
 pub const DELETE_RELAY_HOST: &str = "DELETE FROM browser_relay_hosts WHERE kid = ?1";
+/// What a person allowed ends with the relay host, so trusting its key again starts with none.
+pub const DELETE_HOST_DEVICES: &str = "DELETE FROM browser_devices WHERE host_kid = ?1";
 
 pub const UPSERT_DEVICE: &str = "INSERT INTO browser_devices (host_kid, kid, label, requested_at_ms) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(host_kid, kid) DO UPDATE SET label = excluded.label";
+/// The devices of a relay host that wait for a person.
+pub const COUNT_WAITING_DEVICES: &str = "SELECT COUNT(*) FROM browser_devices d WHERE d.host_kid = ?1 AND d.granted_at_ms IS NULL AND NOT EXISTS (SELECT 1 FROM browser_revocations r WHERE r.kind = 'device' AND r.target = d.kid)";
 /// The log alone says a device was removed, so nothing can disagree with it.
 pub const SELECT_DEVICE: &str = "SELECT d.host_kid, d.kid, d.label, d.requested_at_ms, d.granted_at_ms, EXISTS (SELECT 1 FROM browser_revocations r WHERE r.kind = 'device' AND r.target = d.kid) FROM browser_devices d WHERE d.host_kid = ?1 AND d.kid = ?2";
 /// Every device of a pinned relay host, removed ones too, in the order they asked.
@@ -179,7 +183,9 @@ pub const BROWSER_LEASE_QUERIES: &[RegisteredQuery] = &[
     q("SELECT_RELAY_HOST", SELECT_RELAY_HOST, true),
     q("LIST_RELAY_HOSTS", LIST_RELAY_HOSTS, false),
     q("DELETE_RELAY_HOST", DELETE_RELAY_HOST, true),
+    q("DELETE_HOST_DEVICES", DELETE_HOST_DEVICES, true),
     q("UPSERT_DEVICE", UPSERT_DEVICE, false),
+    q("COUNT_WAITING_DEVICES", COUNT_WAITING_DEVICES, true),
     q("SELECT_DEVICE", SELECT_DEVICE, true),
     q("LIST_DEVICES", LIST_DEVICES, false),
     q("GRANT_DEVICE", GRANT_DEVICE, true),

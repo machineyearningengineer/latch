@@ -577,6 +577,10 @@ impl Channel {
             .store
             .request_device(&self.host_kid, &kid, label, now_ms)?;
         if asked.is_none() {
+            if self.store.relay_host(&self.host_kid)?.is_some() {
+                // Too many wait already. The relay host asks again at its next sync.
+                return Ok((Vec::new(), true));
+            }
             // The relay host's own key is no longer pinned. The next look ends the channel.
             let refused = json!({"type": "error", "tag": "auth.unknown_key"});
             return Ok((vec![refused], true));
