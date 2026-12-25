@@ -64,6 +64,10 @@ device, ends standing browser grants and lets the new device make its own
 passkey. The code works once, and a new one is shown. If the connection drops
 before you see it, enter the same code again on that phone within a day.
 
+A browser that syncs its logins to Browser Relay is a device of its own, with
+its own key. If you lost one, also run `latch browser` to find it, then
+`latch browser revoke device <ID>`.
+
 On Linux:
 
 - If Tailscale lets only root publish, run

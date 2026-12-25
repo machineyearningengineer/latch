@@ -1,5 +1,5 @@
 //! `latch browser`: what a person lets an agent do in browsers, which relay hosts may ask latch,
-//! and cutting either off.
+//! which of their devices may sync logins, and cutting any of them off.
 
 use std::process::ExitCode;
 
@@ -14,7 +14,9 @@ use crate::custody::oauth::now_unix_ms;
 use crate::pipe::mcp::session::valid_agent;
 use crate::process::ensure_not_inside_lease;
 use crate::provider::{ProviderKey, hosts::relay_host};
-use crate::store::{AgentGrant, BrowserRevoke, Store, identity_prefix};
+use crate::store::{
+    AgentGrant, BrowserRevoke, Device, MAX_WAITING_DEVICES, Store, identity_prefix,
+};
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
 const DEFAULT_DAYS: i64 = 30;
@@ -69,6 +71,36 @@ fn run(args: &[String], hub: bool) -> Result<()> {
             }
             Ok(())
         }
+        ["revoke", "device", id] if !hub => {
+            let store = open(db)?;
+            // A relay host asks only about a device it has no answer for, so one it still lets in
+            // may be unknown here, after its relay host was untrusted. Its key ID is enough.
+            let (kid, known) = match find_device(&store, id)? {
+                Some(d) if d.removed => {
+                    println!("already removed: {}", name(&d));
+                    return Ok(());
+                }
+                Some(d) => (d.kid.clone(), name(&d)),
+                None if key_id(id) => ((*id).to_owned(), short(id)),
+                None => {
+                    return Err(format!("{} Or give its full key ID", unknown(id)).into());
+                }
+            };
+            if store.relay_host(&kid)?.is_some() {
+                return Err(format!(
+                    "{id} is a trusted relay host. To remove it: latch browser untrust {kid}"
+                )
+                .into());
+            }
+            store.revoke_browser(BrowserRevoke::Device(&kid), now)?;
+            println!(
+                "removed {known} from every relay host\neach deletes the logins it synced, now or when \
+                 it next connects"
+            );
+            Ok(())
+        }
+        ["allow", id] if !hub => allow(&open(db)?, id, None, now),
+        ["allow", id, host] if !hub => allow(&open(db)?, id, Some(host), now),
         ["revoke", kind, name] => {
             let target = match *kind {
                 "lease" => BrowserRevoke::Lease(name),
@@ -120,7 +152,7 @@ fn run(args: &[String], hub: bool) -> Result<()> {
         _ => Err(
             "usage: browser [grant <agent> --identity <a,b,prefix*> [--observe] [--direct] [--days <n>] \
              | revoke <lease|agent|identity> <name> | key | trust <relay host public key> \
-             | untrust <key ID>]"
+             | untrust <key ID> | allow <device ID> [<relay host>] | revoke device <device ID>]"
                 .into(),
         ),
     }
@@ -170,10 +202,116 @@ fn list(store: &Store, now: i64) -> Result<()> {
             (g.expires_at_ms - now + DAY_MS - 1) / DAY_MS,
         );
     }
+    let devices = store.devices()?;
     for host in store.relay_hosts()? {
-        println!("relay host {}", host.kid);
+        println!("relay host {}  {}", short(&host.kid), host.kid);
+        let waits = |d: &&Device| d.host_kid == host.kid && !d.removed && d.granted_at_ms.is_none();
+        if devices.iter().filter(waits).count() >= MAX_WAITING_DEVICES {
+            println!(
+                "{MAX_WAITING_DEVICES} of its devices wait for you. Allow or remove one to see any other"
+            );
+        }
+    }
+    for d in devices.iter().filter(|d| !d.removed) {
+        let state = if d.granted_at_ms.is_some() {
+            "syncs logins"
+        } else {
+            "waiting for you to allow it"
+        };
+        println!(
+            "device {}  {state}  relay host {}",
+            name(d),
+            short(&d.host_kid)
+        );
     }
     Ok(())
+}
+
+/// Lets a device sync logins to one relay host that asked about it. A person names the relay
+/// host, by the ID `latch browser` prints or its key ID, when several have asked.
+fn allow(store: &Store, id: &str, host: Option<&str>, now: i64) -> Result<()> {
+    let known = find_device(store, id)?.ok_or_else(|| unknown(id))?;
+    let mut asked = store.devices()?;
+    asked.retain(|d| {
+        d.kid == known.kid
+            && host.is_none_or(|h| d.host_kid == h || short(&d.host_kid).eq_ignore_ascii_case(h))
+    });
+    if asked.is_empty() {
+        return Err(format!("that relay host has not asked about {}", name(&known)).into());
+    }
+    if known.removed {
+        return Err(format!(
+            "{} was removed. Pair it with the relay host again.",
+            name(&known)
+        )
+        .into());
+    }
+    let [device] = &*asked else {
+        if asked.iter().all(|d| d.granted_at_ms.is_some()) {
+            println!("already allowed: {}", name(&known));
+            return Ok(());
+        }
+        let each = asked.iter().map(|d| format!("\n{}", d.host_kid));
+        return Err(format!(
+            "several relay hosts have asked about that device. Name one of these after it:{}",
+            each.collect::<String>()
+        )
+        .into());
+    };
+    if store.grant_device(&device.host_kid, &device.kid, now)? {
+        println!(
+            "allowed {} to sync logins to relay host {}",
+            name(device),
+            short(&device.host_kid)
+        );
+    } else if store
+        .device(&device.host_kid, &device.kid)?
+        .is_some_and(|d| d.member_since().is_some())
+    {
+        println!("already allowed: {}", name(device));
+    } else {
+        return Err(format!("{} was just removed", name(device)).into());
+    }
+    Ok(())
+}
+
+/// The device a person names by its ID as `latch browser` or Relay prints it, or by its key ID.
+/// None if no relay host has asked about it.
+fn find_device(store: &Store, id: &str) -> Result<Option<Device>> {
+    let mut found = store.devices()?;
+    found.retain(|d| d.kid == id || short(&d.kid).eq_ignore_ascii_case(id));
+    let Some(device) = found.first().cloned() else {
+        return Ok(None);
+    };
+    if found.iter().any(|d| d.kid != device.kid) {
+        let each = found.iter().map(|d| format!("\n{}  {:?}", d.kid, d.label));
+        return Err(format!(
+            "several devices have that ID. Use one of these:{}",
+            each.collect::<String>()
+        )
+        .into());
+    }
+    Ok(Some(device))
+}
+
+fn unknown(id: &str) -> String {
+    format!("no relay host has asked about a device '{id}'. latch browser lists them.")
+}
+
+/// Whether it is a whole key ID: 32 bytes in base64url.
+fn key_id(id: &str) -> bool {
+    URL_SAFE_NO_PAD.decode(id).is_ok_and(|b| b.len() == 32)
+}
+
+/// Its short ID, and its label quoted: the relay host chose that text.
+fn name(device: &Device) -> String {
+    format!("{} {:?}", short(&device.kid), device.label)
+}
+
+/// A key ID as Relay shows it: its first 4 bytes in hex.
+fn short(kid: &str) -> String {
+    let bytes = URL_SAFE_NO_PAD.decode(kid).unwrap_or_default();
+    bytes.iter().take(4).map(|b| format!("{b:02x}")).collect()
 }
 
 /// The exact names, then each prefix in words.

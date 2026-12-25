@@ -602,7 +602,7 @@ fn print_usage() {
            {app} gate --enroll | --unenroll\n  \
            {app} inbox [pair | devices | unpair <kid> | off]\n  \
            {app} gate [gate-id] [--deny] [--yes] [--remember] [-v] [--json]\n  \
-           {app} revoke <route|lease-id>\n  {app} browser [grant <agent> --identity <a,b,prefix*> [--observe] [--direct] [--days <n>] | revoke <lease|agent|identity> <name> | key | trust <relay host public key> | untrust <key ID>]\n  \
+           {app} revoke <route|lease-id>\n  {app} browser [grant <agent> --identity <a,b,prefix*> [--observe] [--direct] [--days <n>] | revoke <lease|agent|identity> <name> | key | trust <relay host public key> | untrust <key ID> | allow <device ID> [<relay host>] | revoke device <device ID>]\n  \
            {app} trust [--revoke] [path]\n\n\
          Clone & Inspect:\n  \
            {app} backup <file> [--move-oauth] | restore <file> [--replace]\n  \

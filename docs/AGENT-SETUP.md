@@ -106,6 +106,21 @@ An agent that starts its browser adapter itself, not through latch, needs a
 grant made with `--direct`. Any program running as you can then use that
 agent's name to get a browser lease.
 
+A device paired with a trusted Browser Relay host syncs logins only once you
+allow it. `latch browser` lists the ones waiting, with the ID Relay shows:
+
+```sh
+latch browser allow 1f2e3d4c
+latch browser revoke device 1f2e3d4c
+```
+
+If several relay hosts have asked about the same device, name one after its ID.
+
+Removing one is final for that pairing, on every relay host. Each deletes the
+logins it synced, at once or when it next connects. `latch browser untrust`
+also forgets what you allowed for that relay host. To remove a device latch no
+longer lists, give its full key ID.
+
 For Nanocode, generate a scoped entry with `latch mcp nanocode --servers github,linear`. See [compact discovery and parallel Luau examples](NANOCODE.md). Use `latch mcp list github --refresh` when upstream tools change. Operators can inspect delegated budgets with [the spend report](HUB.md#spend-and-recovery).
 
 For a dispatcher that selects exactly one operation via a top-level string,

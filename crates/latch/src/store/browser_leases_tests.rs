@@ -276,6 +276,39 @@ fn revoking_an_identity_takes_every_prefix_that_covers_it() {
     }
 }
 
+/// Who may sync logins and what an agent may use are separate: removing a device or a relay host
+/// takes no prefix, name or lease from a grant, even when the key ID starts with the prefix.
+#[test]
+fn removing_a_device_or_relay_host_leaves_the_grants() {
+    let store = store();
+    let g = grant("g", "codex", &["jobs-*", "home"]);
+    assert!(store.insert_agent_grant(&g).unwrap());
+    let l = lease("l", &g, &["jobs-app-x"]);
+    assert!(store.issue_browser_lease(&l, NOW).unwrap().is_some());
+    let host = RelayHost {
+        kid: "jobs-host".into(),
+        public_key: [1; 32],
+        added_at_ms: NOW,
+    };
+    assert!(store.trust_relay_host(&host).unwrap());
+    store
+        .request_device("jobs-host", "jobs-laptop", "Laptop", NOW)
+        .unwrap();
+    assert!(store.grant_device("jobs-host", "jobs-laptop", NOW).unwrap());
+
+    for (kid, cut) in [("jobs-laptop", 0), ("jobs-host", 1)] {
+        let revoked = store
+            .revoke_browser(BrowserRevoke::Device(kid), NOW)
+            .unwrap();
+        assert_eq!((revoked.cut, revoked.prefixes), (cut, vec![]));
+        assert_eq!(live(&store), ["l"]);
+        let left = store.agent_grant("codex").unwrap().unwrap();
+        assert_eq!(left.identities, ["jobs-*", "home"]);
+    }
+    let again = lease("again", &g, &["jobs-app-y"]);
+    assert!(store.issue_browser_lease(&again, NOW).unwrap().is_some());
+}
+
 #[test]
 fn a_revoke_that_no_prefix_covers_leaves_them() {
     let store = store();
