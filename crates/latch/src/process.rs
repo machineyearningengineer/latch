@@ -2,15 +2,15 @@
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::sync::OnceLock;
 
 use latch_kernel::brand;
-use rustix::process::{Pid, Signal, kill_process};
 use thiserror::Error;
 use tokio::process::Child;
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::signal::unix::{Signal, SignalKind, signal};
 
 /// Hidden first argument that turns the `latch` binary into a TCC-disclaiming exec trampoline.
 pub const EXEC_DISCLAIMED_ARG: &str = "__exec-disclaimed";
@@ -111,29 +111,67 @@ pub fn descends_from(pid: u32, roots: &BTreeSet<u32>) -> Option<bool> {
     None
 }
 
-/// Waits for the command `latch run` started, as a shell does. Ctrl-C and Ctrl-\\ reach it from
-/// the terminal, and a SIGTERM or SIGHUP is passed on, so latch is still here when it ends.
+/// How the wait for a command ended.
+pub(crate) enum Ended {
+    /// The command ended by itself.
+    Command(ExitStatus),
+    /// By this signal, which latch must now end by too, so that a script that runs it stops.
+    Signal(SignalKind),
+}
+
+/// Waits for the command `latch run` started, so that latch can end its lease first whatever
+/// signal comes. After Ctrl-C or Ctrl-\\, which reach the command from the terminal, it goes on
+/// waiting, as a shell does. SIGTERM and SIGHUP end the wait.
+///
+/// None is passed on: latch cannot tell one sent to it alone from one the command got as well,
+/// and a second one can cut short the command's cleanup.
 ///
 /// For a command that has started: it inherits the signals latch was told to ignore, as by
-/// `nohup`, but would not once latch handles them.
-pub(crate) async fn wait_through_signals(child: &mut Child) -> std::io::Result<ExitStatus> {
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut quit = signal(SignalKind::quit())?;
-    let mut terminate = signal(SignalKind::terminate())?;
-    let mut hangup = signal(SignalKind::hangup())?;
-    loop {
-        let passed = tokio::select! {
-            status = child.wait() => return status,
-            _ = interrupt.recv() => continue,
-            _ = quit.recv() => continue,
-            _ = terminate.recv() => Signal::TERM,
-            _ = hangup.recv() => Signal::HUP,
-        };
-        // `id` is `None` once it was waited for, so this never reaches another process.
-        let pid = child.id().and_then(|pid| i32::try_from(pid).ok());
-        if let Some(pid) = pid.and_then(Pid::from_raw) {
-            let _ = kill_process(pid, passed);
+/// `nohup`, and latch goes on ignoring them.
+pub(crate) async fn wait_through_signals(child: &mut Child) -> std::io::Result<Ended> {
+    const ENDING: [SignalKind; 4] = [
+        SignalKind::terminate(),
+        SignalKind::hangup(),
+        SignalKind::interrupt(),
+        SignalKind::quit(),
+    ];
+    let [terminate, hangup, interrupt, quit] = ENDING;
+    let mut on_terminate = unless_ignored(terminate)?;
+    let mut on_hangup = unless_ignored(hangup)?;
+    let mut on_interrupt = unless_ignored(interrupt)?;
+    let mut on_quit = unless_ignored(quit)?;
+    let mut caught = None;
+    let status = loop {
+        tokio::select! {
+            biased;
+            () = received(&mut on_terminate) => return Ok(Ended::Signal(terminate)),
+            () = received(&mut on_hangup) => return Ok(Ended::Signal(hangup)),
+            () = received(&mut on_interrupt) => caught = Some(interrupt),
+            () = received(&mut on_quit) => caught = Some(quit),
+            status = child.wait() => break status?,
         }
+    };
+    // The command's death by a signal sent to both can be seen before latch's own signal.
+    let died_of = status.signal().map(SignalKind::from_raw);
+    let signal = died_of.filter(|kind| ENDING.contains(kind)).or(caught);
+    Ok(signal.map_or(Ended::Command(status), Ended::Signal))
+}
+
+/// Catches `kind`, unless latch was told to ignore it.
+fn unless_ignored(kind: SignalKind) -> std::io::Result<Option<Signal>> {
+    if latch_disclaim::is_ignored(kind.as_raw_value()) {
+        return Ok(None);
+    }
+    signal(kind).map(Some)
+}
+
+/// Returns when the signal comes: never for one that is ignored.
+async fn received(signal: &mut Option<Signal>) {
+    match signal {
+        Some(signal) => {
+            signal.recv().await;
+        }
+        None => std::future::pending().await,
     }
 }
 

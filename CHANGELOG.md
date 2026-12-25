@@ -63,7 +63,7 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 ### Fixed
 - `latch top` answers while a keep-alive MCP server is in a call. Before, it waited until the call ended.
 - A stdio MCP server that logs a line that is not UTF-8 keeps its log, and `latch logs` keeps showing it. Before, latch closed the pipe the server logs to, and a server that wrote to it again could die during a call.
-- `latch run` stays until its command ends when you press Ctrl-C or close the terminal, then revokes the lease. Before, it could exit first and leave a leftover lease for up to four hours, as it also did for a command it could not start. It passes a SIGTERM or SIGHUP on to the command, and exits with 128 plus the signal's number if a signal ended the command.
+- `latch run` revokes its lease when Ctrl-C, a SIGTERM or a closed terminal ends it, and when its command could not start. Before, it left a leftover lease for up to four hours. After Ctrl-C it now waits for the command to end first, as a shell does. A command that another signal ended now gives exit code 128 plus the signal's number, not 1.
 
 ### Security
 - A gate on a path (`latch run --gate`, or `gate_paths` in a repo) also covers that path written with percent-escapes. Before, `DELETE /b/%61dmin` skipped a gate on `DELETE /b/admin`, although an upstream reads both as the same path.
