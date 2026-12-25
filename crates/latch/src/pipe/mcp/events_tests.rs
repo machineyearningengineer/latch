@@ -40,7 +40,7 @@ impl Fixture {
     fn session(&self) -> SessionGrant {
         let key = SessionKey::generate().unwrap();
         self.router
-            .open_session(key.public(), RouteScope::All)
+            .open_session(key.public(), RouteScope::All, None)
             .unwrap()
     }
 
@@ -273,7 +273,7 @@ async fn a_session_goes_on_past_its_first_lease() {
     let key = SessionKey::generate().unwrap();
     let open = |ttl| {
         fix.router
-            .open_session_for(key.public(), RouteScope::All, ttl)
+            .open_session_for(key.public(), RouteScope::All, None, ttl)
             .unwrap()
     };
     let idle = open(1);

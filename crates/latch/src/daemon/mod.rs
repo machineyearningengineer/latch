@@ -624,27 +624,7 @@ async fn handle_data_conn(
         http_addr,
         peer,
     });
-    if let Ok(DataRequest::OpenSession {
-        presenter,
-        lease,
-        routes,
-        heartbeats,
-        cancels,
-        progress,
-        returns,
-        events,
-    }) = request
-    {
-        let opening = session::Opening {
-            presenter,
-            lease,
-            routes,
-            heartbeats,
-            cancels,
-            progress,
-            returns,
-            events,
-        };
+    if let Ok(DataRequest::OpenSession(opening)) = request {
         let router = Arc::clone(&ctx.router);
         // From here each of the session's requests holds its own.
         drop(replying);

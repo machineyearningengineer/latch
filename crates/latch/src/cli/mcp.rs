@@ -16,6 +16,7 @@ use crate::daemon::ipc::{DataRequest, DataResponse, is_daemon_alive, send_data};
 use crate::gate::{GATE_WAIT, format_gate_id};
 
 use crate::pipe::mcp::protocol::McpCallResult;
+use crate::pipe::mcp::session::valid_agent;
 use crate::pipe::mcp::{McpError, McpRouter, NamespacedTool, RouteSummary};
 use crate::store::Store;
 use crate::store::m2::GateRow;
@@ -24,7 +25,7 @@ use crate::store::m2::GateRow;
 pub async fn cmd_mcp(args: &[String]) -> ExitCode {
     let Some(sub) = args.first().map(String::as_str) else {
         eprintln!(
-            "usage: {} mcp <list [server] [--schema] [--json] [--refresh] | call <server>.<tool> [--args '<json>'] [--json] | nanocode --servers <a,b> [--profile <name>] | serve [--servers <a,b>] [--profile <name>] [--compact] [--read-only] [--toolsets <a,b>]>",
+            "usage: {} mcp <list [server] [--schema] [--json] [--refresh] | call <server>.<tool> [--args '<json>'] [--json] | nanocode --servers <a,b> [--profile <name>] [--agent <name>] | serve [--servers <a,b>] [--profile <name>] [--agent <name>] [--compact] [--read-only] [--toolsets <a,b>]>",
             brand::APP_NAME
         );
         return ExitCode::from(2);
@@ -46,6 +47,7 @@ pub async fn cmd_mcp(args: &[String]) -> ExitCode {
             let mut toolsets = None;
             let mut servers: Option<Vec<String>> = None;
             let mut profile: Option<String> = None;
+            let mut agent: Option<String> = None;
             let rest = &args[1..];
             let mut i = 0;
             while i < rest.len() {
@@ -96,6 +98,16 @@ pub async fn cmd_mcp(args: &[String]) -> ExitCode {
                         };
                         profile = Some(p.clone());
                     }
+                    "--agent" => {
+                        i += 1;
+                        let Some(name) = rest.get(i).filter(|name| valid_agent(name)) else {
+                            eprintln!(
+                                "error: --agent requires a name of letters, digits, '.', '_' or '-', at most 64"
+                            );
+                            return ExitCode::from(2);
+                        };
+                        agent = Some(name.clone());
+                    }
                     other => {
                         eprintln!("error: unexpected argument '{other}'");
                         return ExitCode::from(2);
@@ -120,6 +132,9 @@ pub async fn cmd_mcp(args: &[String]) -> ExitCode {
                 if let Some(name) = profile {
                     arguments.extend(["--profile".to_owned(), name]);
                 }
+                if let Some(name) = agent {
+                    arguments.extend(["--agent".to_owned(), name]);
+                }
                 let config = serde_json::json!({"mcpServers":{"latch":{"type":"stdio","command":brand::APP_NAME,"args":arguments}}});
                 println!("{config}");
                 return ExitCode::SUCCESS;
@@ -139,7 +154,9 @@ pub async fn cmd_mcp(args: &[String]) -> ExitCode {
                     servers = Some(list);
                 }
             }
-            match crate::mcp_serve::serve(paths, compact, servers, profile, read_only).await {
+            let served =
+                crate::mcp_serve::serve(paths, compact, servers, profile, read_only, agent).await;
+            match served {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("error: {e}");
