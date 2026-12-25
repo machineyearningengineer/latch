@@ -443,7 +443,10 @@ impl P1Driver {
         }
     }
 
-    /// The provider answers the held exchange.
+    /// The provider answers the held exchange. The driver makes two separate
+    /// observations: the request had not finished just before it opens the
+    /// gate, and, once the request has ended, the gate's count is one higher.
+    /// Neither shows when latch received the answer.
     fn answer(&mut self) {
         let rt = self.rt().handle().clone();
         let w = self.world();
@@ -461,8 +464,7 @@ impl P1Driver {
                 .unwrap()
         });
         // Counted when the gate releases the answer, before the mock writes
-        // its response: this shows the provider was released, not that
-        // latch received the answer.
+        // its response.
         assert_eq!(
             w.sts_answers.load(Ordering::SeqCst),
             answers + 1,
