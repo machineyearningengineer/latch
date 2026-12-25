@@ -310,6 +310,26 @@ fn a_person_allows_and_removes_a_device() {
     home.refused(&["browser", "allow", &phone]);
     assert!(since(&host).is_none());
 
+    // Untrusting a relay host forgets its devices, though it may still let one in. The key ID
+    // alone removes that one; the short ID no longer names it.
+    let tablet = kid("CCCCCCC");
+    store.request_device(&second, &tablet, "Tablet", 4).unwrap();
+    home.ok(&["browser", "allow", &tablet]);
+    home.ok(&["browser", "untrust", &second]);
+    home.refused(&["browser", "revoke", "device", "08208208"]);
+    home.ok(&["browser", "revoke", "device", &tablet]);
+    let last = store.browser_revocations_after(0).unwrap().pop().unwrap();
+    assert_eq!((&*last.kind, &last.target), ("device", &tablet));
+    store.request_device(&host, &tablet, "Tablet", 5).unwrap();
+    home.refused(&["browser", "allow", &tablet]);
+
+    // A person sees when a relay host has too many waiting for another to show.
+    for i in 0..64 {
+        let kid = kid(&format!("D{i:02}"));
+        store.request_device(&host, &kid, "x", 6).unwrap();
+    }
+    assert!(home.ok(&["browser"]).contains("64 of its devices wait"));
+
     // A relay host is not one of its own devices.
     store.request_device(&host, &host, "itself", 2).unwrap();
     let refused = home.refused(&["browser", "revoke", "device", &host]);

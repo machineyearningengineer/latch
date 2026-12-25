@@ -11,7 +11,7 @@ use super::{Store, StoreError};
 
 /// The most devices of one relay host that wait for a person at once. It asks again about any
 /// past that at its next sync.
-const MAX_WAITING: i64 = 64;
+pub const MAX_WAITING_DEVICES: usize = 64;
 
 /// A device key paired with a relay host, as that host reported it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,7 +53,7 @@ fn device_row(r: &Row<'_>) -> rusqlite::Result<Device> {
 impl Store {
     /// Records that a relay host asked about a device, and returns what is known of it. `None`,
     /// recording nothing, once the host's own key is no longer pinned, or for a new device while
-    /// `MAX_WAITING` of its others wait for a person.
+    /// `MAX_WAITING_DEVICES` of its others wait for a person.
     pub fn request_device(
         &self,
         host_kid: &str,
@@ -75,7 +75,7 @@ impl Store {
         }
         let waiting: i64 =
             tx.query_row(q::COUNT_WAITING_DEVICES, params![host_kid], |r| r.get(0))?;
-        if known.is_none() && waiting >= MAX_WAITING {
+        if known.is_none() && usize::try_from(waiting).is_ok_and(|n| n >= MAX_WAITING_DEVICES) {
             return Ok(None);
         }
         tx.execute(q::UPSERT_DEVICE, params![host_kid, kid, label, now_ms])?;
@@ -201,7 +201,7 @@ mod tests {
     fn only_so_many_devices_wait_at_once() {
         let store = store();
         let ask = |host: &str, kid: &str| store.request_device(host, kid, "x", 1).unwrap();
-        for i in 0..MAX_WAITING {
+        for i in 0..MAX_WAITING_DEVICES {
             assert!(ask("home", &format!("d{i}")).is_some());
         }
         assert_eq!(ask("home", "new"), None);
