@@ -258,6 +258,22 @@ pub fn sync_config_principals(
     Ok(combined)
 }
 
+/// The role `subject` pairs with. `from_config` prefers the one in `hub.toml` over `asked`.
+pub fn pairing_role(
+    cfg: &HubConfig,
+    subject: &str,
+    asked: String,
+    from_config: bool,
+) -> Result<String, String> {
+    if PrincipalRole::parse(&asked).is_none() {
+        return Err(format!("invalid role '{asked}'"));
+    }
+    match cfg.member(subject) {
+        Some(member) if from_config => Ok(member.role.clone()),
+        _ => Ok(asked),
+    }
+}
+
 fn decode_opt_pk(raw: Option<&str>) -> Option<Vec<u8>> {
     let s = raw?.trim();
     if s.is_empty() {

@@ -106,6 +106,7 @@ allow_loopback = true
     let HubCtlResponse::PairedSlot { code, .. } = ctl(HubCtlRequest::Pair {
         subject: "alice".to_owned(),
         role: "owner".to_owned(),
+        role_from_config: false,
         code: None,
     })
     .await

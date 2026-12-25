@@ -240,32 +240,33 @@ async fn handle_hub_ctl_conn(stream: UnixStream, state: Arc<HubState>) {
         Ok(HubCtlRequest::Pair {
             subject,
             role,
+            role_from_config,
             code,
         }) => {
-            if PrincipalRole::parse(&role).is_none() {
-                HubCtlResponse::Error {
-                    message: format!("invalid role '{role}'"),
-                }
-            } else {
-                let mut reg = state
-                    .pairings
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                match reg.create_slot(
-                    subject,
-                    role,
-                    &state.hub_pk(),
-                    now_unix_ms(),
-                    code.as_deref(),
-                ) {
-                    Ok((pair_id, code)) => HubCtlResponse::PairedSlot {
-                        pair_id,
-                        code,
-                        expires_in_secs: 300,
-                    },
-                    Err(e) => HubCtlResponse::Error {
-                        message: e.to_string(),
-                    },
+            let cfg = state.current_config();
+            match super::roles::pairing_role(&cfg, &subject, role, role_from_config) {
+                Err(message) => HubCtlResponse::Error { message },
+                Ok(role) => {
+                    let mut reg = state
+                        .pairings
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match reg.create_slot(
+                        subject,
+                        role,
+                        &state.hub_pk(),
+                        now_unix_ms(),
+                        code.as_deref(),
+                    ) {
+                        Ok((pair_id, code)) => HubCtlResponse::PairedSlot {
+                            pair_id,
+                            code,
+                            expires_in_secs: 300,
+                        },
+                        Err(e) => HubCtlResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
                 }
             }
         }

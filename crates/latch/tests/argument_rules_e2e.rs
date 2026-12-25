@@ -97,6 +97,7 @@ async fn a_hub_refuses_a_forbidden_argument_and_names_the_rule() {
     let pair = HubCtlRequest::Pair {
         subject: "alice".to_owned(),
         role: "owner".to_owned(),
+        role_from_config: false,
         code: None,
     };
     let HubCtlResponse::PairedSlot { code, .. } = send_hub_ctl(&hub.ctl_sock, &pair).await.unwrap()

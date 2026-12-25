@@ -115,6 +115,18 @@ fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
+#[test]
+fn pairing_without_a_role_uses_the_one_in_hub_toml() {
+    let hub = Hub::start(&format!("{ALICE}{BOB}"));
+    assert_eq!(hub.pair(&["--subject", "alice"])["role"], "owner");
+    // Pairing a second laptop keeps it too.
+    assert_eq!(hub.pair(&["--subject", "alice"])["role"], "owner");
+    assert_eq!(hub.pair(&["--subject", "bob"])["role"], "member");
+    // A role that is given still wins.
+    let bob = hub.pair(&["--subject", "bob", "--role", "admin"]);
+    assert_eq!(bob["role"], "admin");
+}
+
 fn saved(dir: &Path) -> bool {
     dir.join("laptop/hubs/child.sealed").exists()
 }

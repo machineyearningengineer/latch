@@ -483,7 +483,7 @@ async fn cmd_hub_serve(args: &[String]) -> ExitCode {
 async fn cmd_hub_pair(args: &[String]) -> ExitCode {
     let state_dir = resolve_hub_state_dir(args);
     let subject = flag_value(args, "--subject").unwrap_or_else(|| "member".to_owned());
-    let role = flag_value(args, "--role").unwrap_or_else(|| "member".to_owned());
+    let role = flag_value(args, "--role");
     let code = flag_value(args, "--code");
     let ctl_sock = state_dir.join("hub-ctl.sock");
 
@@ -491,7 +491,8 @@ async fn cmd_hub_pair(args: &[String]) -> ExitCode {
         &ctl_sock,
         &HubCtlRequest::Pair {
             subject,
-            role,
+            role_from_config: role.is_none(),
+            role: role.unwrap_or_else(|| "member".to_owned()),
             code,
         },
     )
