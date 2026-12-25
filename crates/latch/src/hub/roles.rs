@@ -270,7 +270,7 @@ pub fn sync_config_principals(
 }
 
 /// The role `subject` pairs with. `from_config` prefers the one in `hub.toml` over `asked`:
-/// see [`listed_role`]. A bot's is never used.
+/// see `listed_role`. A bot's is never used.
 ///
 /// A Hub that lists its members pairs nobody else: they would have no routes, and
 /// [`sync_config_principals`] would revoke them at the next change of `hub.toml`.
