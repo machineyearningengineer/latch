@@ -626,7 +626,7 @@ fn validate_push_spec(spec: &PushRouteSpec) -> Result<(), String> {
     // An older laptop sends one so after its route's kind was changed. As a key it would go
     // to the upstream whole, refresh token included.
     if let Some(secret) = &spec.secret_value
-        && spec.credential_kind == CredentialKind::ApiKey
+        && spec.credential_kind != CredentialKind::Oauth2
         && OAuthTokenSet::is_in(secret.as_bytes())
     {
         return Err(format!("the key for '{}' is a login, not a key", spec.key));
@@ -764,6 +764,10 @@ mod tests {
         };
         assert!(check(login).unwrap_err().contains("is a login"));
         assert!(check("key-1").is_ok());
+        let unset = serde_json::json!({
+            "key": "linear", "url": "https://mcp.example/mcp", "secret_value": login,
+        });
+        assert!(validate_push_spec(&serde_json::from_value(unset).unwrap()).is_err());
     }
 
     /// A laptop pushes no argument rules, so the Hub's own must survive a push.

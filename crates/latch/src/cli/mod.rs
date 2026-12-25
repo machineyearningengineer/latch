@@ -324,8 +324,9 @@ async fn cmd_login(args: &[String]) -> ExitCode {
     };
     if route_cfg.kind != "oauth2" {
         eprintln!(
-            "error: route '{route}' does not use OAuth ({})",
-            route_cfg.kind
+            "error: route '{route}' does not use OAuth ({}). Set its kind to \"oauth2\" to sign in, or store a key with `{} add {route}`",
+            route_cfg.kind,
+            brand::APP_NAME
         );
         return ExitCode::from(1);
     }

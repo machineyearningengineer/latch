@@ -224,6 +224,20 @@ async fn revoke_ends_a_login_whose_route_changed_kind() {
     }
 }
 
+/// A key added before its route's kind was changed to `oauth2` is still a key.
+#[test]
+fn revoke_keeps_a_key_whose_route_became_oauth2() {
+    let home = Home::new("oauth2");
+    let secret = br#"{"value":"key-1","header_name":"authorization","header_prefix":"Bearer "}"#;
+    let sealed = home.key.seal(&home.account, secret).unwrap();
+    let mut store = Store::open(&home.paths.db_file).unwrap();
+    let stored = store.put_or_cas_secret(home.account, None, &sealed, 1);
+    stored.unwrap().stored().unwrap();
+    let (code, out) = home.latch(&["revoke", "linear"], "");
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(home.stored(), Some(sealed));
+}
+
 /// What can't be opened may be a login, so revoke does not say it is gone.
 #[test]
 fn revoke_reports_a_secret_it_cannot_open() {
@@ -235,7 +249,10 @@ fn revoke_reports_a_secret_it_cannot_open() {
     stored.unwrap().stored().unwrap();
     let (code, out) = home.latch(&["revoke", "linear"], "");
     assert_eq!(code, 1, "{out}");
-    assert!(out.contains("could not tell whether 'linear'"), "{out}");
+    assert!(
+        out.contains("could not tell whether what is stored for 'linear'"),
+        "{out}"
+    );
     assert_eq!(home.stored(), Some(sealed));
 }
 

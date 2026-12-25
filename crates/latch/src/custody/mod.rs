@@ -94,32 +94,40 @@ pub(crate) fn revoke_login(
     account: &AccountRow,
     master_key: impl FnOnce() -> Result<crypto::MasterKey, CustodyError>,
 ) -> Result<bool, CustodyError> {
-    if account.kind == "oauth2" {
-        return Ok(store.delete_secret(account.id)?);
-    }
     // The held one goes first: taken back in between, it would be stored after the check.
     let held = store.delete_held(account.id)?;
-    let stored = delete_stored_login(store, account.id, master_key).map_err(|e| {
-        CustodyError::Crypto(format!(
-            "could not tell whether '{}' has a login stored, so what it has was kept; its leases and sessions were stopped: {e}",
-            account.route_key
-        ))
-    });
-    Ok(stored? || held)
+    let stored = match delete_stored_login(store, account, master_key) {
+        // On an `oauth2` route, what can't be opened counts as a login.
+        Err(_) if account.kind == "oauth2" => store.delete_secret(account.id)?,
+        Err(e) => {
+            return Err(CustodyError::Crypto(format!(
+                "could not tell whether what is stored for '{}' is a login, so it was kept; the route's leases and sessions were stopped: {e}",
+                account.route_key
+            )));
+        }
+        Ok(deleted) => deleted,
+    };
+    Ok(stored || held)
 }
 
 fn delete_stored_login(
     store: &Store,
-    account_id: [u8; 16],
+    account: &AccountRow,
     master_key: impl FnOnce() -> Result<crypto::MasterKey, CustodyError>,
 ) -> Result<bool, CustodyError> {
+    let account_id = account.id;
     let Some(mut row) = store.get_secret(account_id)? else {
         return Ok(false);
     };
     let master_key = master_key()?;
     loop {
         let secret = master_key.unseal(&account_id, &row.ciphertext)?;
-        if !OAuthTokenSet::is_in(secret.as_slice()) {
+        let is_login = if account.kind == "oauth2" {
+            serde_json::from_slice::<crate::add::ApiKeySecret>(secret.as_slice()).is_err()
+        } else {
+            OAuthTokenSet::is_in(secret.as_slice())
+        };
+        if !is_login {
             return Ok(false);
         }
         if store.delete_secret_if(account_id, &row.ciphertext)? {
