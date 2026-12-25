@@ -4,8 +4,8 @@ use std::path::Path;
 use latch_seam::validate::Target;
 
 use super::*;
+use crate::browser::provider::ProviderKey;
 use crate::custody::crypto::MasterKey;
-use crate::provider::ProviderKey;
 
 impl Asker {
     /// A caller outside any agent session, which is refused before the store is read.

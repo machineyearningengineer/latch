@@ -150,6 +150,10 @@ pub enum InboxCtl {
     /// Opens a pairing slot and returns its code.
     Pair {
         label: String,
+        /// A one-use link that pairs the same device with Browser Relay's viewer. The device
+        /// gets it once it is paired here.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        viewer: Option<String>,
     },
     Devices,
     Unpair {
@@ -159,7 +163,7 @@ pub enum InboxCtl {
 
 pub(crate) fn ctl(state: &dyn Host, request: InboxCtl) -> Result<String, String> {
     match request {
-        InboxCtl::Pair { label } => pairing::open(state, &label),
+        InboxCtl::Pair { label, viewer } => pairing::open(state, &label, viewer),
         InboxCtl::Devices => listing::devices_text(state),
         InboxCtl::Unpair { kid } => api::unpair(state, &kid).map(|()| format!("unpaired {kid}")),
     }

@@ -12,8 +12,8 @@ use std::sync::Arc;
 use command_fds::{CommandFdExt as _, FdMapping};
 use tokio::net::UnixStream;
 
+use crate::browser::provider::lease_wire::{Asker, answer};
 use crate::pipe::mcp::McpError;
-use crate::provider::lease_wire::{Asker, answer};
 
 const LEASE_FD: i32 = 3;
 

@@ -5,9 +5,9 @@ use latch_kernel::browser::{Class, LoginKind};
 use latch_seam::meaning::{IssuedLease, lease_denies};
 
 use super::*;
-use crate::browser_policy::{APPROVAL_TTL_MS, GATE_TTL_MS};
+use crate::browser::policy::{APPROVAL_TTL_MS, GATE_TTL_MS};
+use crate::browser::provider::channel::testing::{open_decision, page_or_action};
 use crate::custody::crypto::MasterKey;
-use crate::provider::channel::testing::{open_decision, page_or_action};
 use crate::store::m4::NewHubLease;
 use crate::store::{AgentGrant, BrowserRevoke, SessionLinks};
 
@@ -242,7 +242,7 @@ fn asking_again_gets_the_same_gate_and_not_a_second_question() {
     );
 
     // Answered, it is still the same gate for as long as the approval counts.
-    browser_policy::answer(&latch.store, &gate, true, false, NOW + 2).unwrap();
+    policy::answer(&latch.store, &gate, true, false, NOW + 2).unwrap();
     assert_eq!(latch.ask(&submit("op"), NOW + 3).0, first);
     let late = NOW + 2 + APPROVAL_TTL_MS;
     let (_, next) = latch.ask(&submit("op"), late);
@@ -290,7 +290,7 @@ fn a_changed_operation_drops_the_old_gate() {
         assert_ne!(old, new, "{n}");
         assert_eq!(latch.outcome(&old).as_deref(), Some("revoked"), "{n}");
         assert!(
-            browser_policy::answer(&latch.store, &old, true, true, NOW + 2).is_err(),
+            policy::answer(&latch.store, &old, true, true, NOW + 2).is_err(),
             "{n}"
         );
         assert_eq!(latch.outcome(&new), None, "{n}");
@@ -333,20 +333,17 @@ fn an_approval_ends_with_its_gate() {
     let latch = latch();
     let id = latch.ask(&submit("op"), NOW).1.unwrap();
     let gate = || latch.store.browser_gate(&id).unwrap().unwrap();
-    assert_eq!(browser_policy::approval(&latch.key, &gate()), None);
+    assert_eq!(policy::approval(&latch.key, &gate()), None);
     let at = NOW + GATE_TTL_MS - 1000;
-    browser_policy::answer(&latch.store, &id, true, false, at).unwrap();
-    let signed = browser_policy::approval(&latch.key, &gate()).unwrap();
+    policy::answer(&latch.store, &id, true, false, at).unwrap();
+    let signed = policy::approval(&latch.key, &gate()).unwrap();
     assert!(signed.is_object());
-    assert_eq!(
-        browser_policy::approval_ends(&gate()),
-        Some(NOW + GATE_TTL_MS)
-    );
+    assert_eq!(policy::approval_ends(&gate()), Some(NOW + GATE_TTL_MS));
     let revoked = BrowserGate {
         outcome: Some("revoked".into()),
         ..gate()
     };
-    assert_eq!(browser_policy::approval(&latch.key, &revoked), None);
+    assert_eq!(policy::approval(&latch.key, &revoked), None);
 }
 
 #[test]
@@ -356,8 +353,8 @@ fn an_answer_is_for_the_relay_host_that_asked_until_a_revoke() {
     let no = latch.ask(&submit("no"), NOW).1.unwrap();
     latch.ask(&submit("open"), NOW);
     assert_eq!(latch.answered(NOW), 0);
-    browser_policy::answer(&latch.store, &yes, true, false, NOW + 1).unwrap();
-    browser_policy::answer(&latch.store, &no, false, false, NOW + 2).unwrap();
+    policy::answer(&latch.store, &yes, true, false, NOW + 1).unwrap();
+    policy::answer(&latch.store, &no, false, false, NOW + 2).unwrap();
     assert_eq!(latch.answered(NOW + 3), 2);
     assert_eq!(
         latch

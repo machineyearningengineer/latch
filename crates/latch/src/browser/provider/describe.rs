@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::shape::{MAX_INT, digit, lower, name, opaque, present};
-use crate::browser_policy::class_name;
+use crate::browser::policy::class_name;
 
 const INVALID: &str = "schema.invalid";
 
@@ -393,7 +393,7 @@ fn origin_shape(text: &str) -> bool {
 }
 
 /// An origin as the WHATWG URL standard writes it, so that one origin has one spelling.
-fn origin(text: &str) -> bool {
+pub(super) fn origin(text: &str) -> bool {
     origin_shape(text)
         && url::Url::parse(text).is_ok_and(|url| url.origin().ascii_serialization() == text)
 }
