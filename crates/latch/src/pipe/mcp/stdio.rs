@@ -30,7 +30,8 @@ mod lease;
 mod log;
 #[cfg(test)]
 mod tests;
-use aside::{Aside, Owned, Proc};
+pub(super) use aside::Proc;
+use aside::{Aside, Owned};
 pub(crate) use aside::{Asked, Heard, SUBSCRIPTION_KEY};
 use cache::{launch_fingerprint, read_tool_cache, write_tool_cache};
 
@@ -624,6 +625,7 @@ impl StdioMcpPool {
             let mut guard = slot.lock().await;
             let mut respawned = false;
             loop {
+                super::check_route()?;
                 let need_spawn = match guard.as_mut() {
                     Some(p) => !p.is_alive(),
                     None => true,
@@ -738,15 +740,16 @@ impl StdioMcpPool {
         }
     }
 
-    /// Terminates a route's pooled `stdio` processes, every session's (used by `latch revoke`).
-    pub async fn kill_route(&self, route_key: &str) -> bool {
-        let slots: Vec<_> = {
-            let map = self.processes.lock().await;
-            map.iter()
-                .filter(|((route, _), _)| route == route_key)
-                .map(|(_, slot)| slot.process.clone())
-                .collect()
-        };
+    /// Takes a route's processes, every session's, out of the pool (used by `latch revoke`).
+    pub(super) async fn take_route(&self, route_key: &str) -> Vec<Arc<Proc>> {
+        let mut map = self.processes.lock().await;
+        map.extract_if(|(route, _), _| route == route_key)
+            .map(|(_, slot)| slot.process)
+            .collect()
+    }
+
+    /// Terminates processes taken out of the pool, once their calls let go of them.
+    pub(super) async fn kill(&self, slots: Vec<Arc<Proc>>) -> bool {
         let mut killed = false;
         for slot in slots {
             let mut guard = slot.lock().await;

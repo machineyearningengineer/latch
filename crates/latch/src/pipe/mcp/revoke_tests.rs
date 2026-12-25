@@ -1,0 +1,296 @@
+#![allow(clippy::unwrap_used, clippy::panic)]
+//! What revoking a route does to calls that are running, waiting or not yet sent.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use latch_kernel::RouteScope;
+use tokio::task::JoinHandle;
+
+use super::*;
+use crate::custody::OAuthTokenSet;
+use crate::pipe::mcp::http::pin_tests::{result_of, serve};
+use crate::pipe::mcp::session::{SessionGrant, SessionKey};
+
+const SERVER: &str = include_str!("../../../tests/fixtures/held_server.py");
+const DIRECT: &str = "command = \"python3\"\nargs = [\"ROOT/server.py\", \"ROOT\"]\n";
+const KEPT: &str = "lifecycle = \"keep-alive\"\n";
+const ON_DEMAND: &str = "lifecycle = \"on-demand\"\n";
+
+type Called = JoinHandle<Result<McpCallResult, McpError>>;
+
+struct Fixture {
+    router: Arc<McpRouter>,
+    key: MasterKey,
+    root: PathBuf,
+    /// Its own name in each test: revokes are counted for the whole process.
+    route: String,
+}
+
+impl Fixture {
+    fn new(settings: &str) -> Self {
+        let id = uuid::Uuid::now_v7().simple().to_string();
+        let root = std::env::temp_dir().join(format!("latch-revoke-{id}"));
+        let paths = StatePaths::from_root(root.clone(), None);
+        paths.ensure_dirs().unwrap();
+        std::fs::write(root.join("server.py"), SERVER).unwrap();
+        let route = format!("r{}", &id[20..]);
+        let settings = settings.replace("ROOT", &root.display().to_string());
+        std::fs::write(&paths.config_file, format!("[routes.{route}]\n{settings}")).unwrap();
+        let key = MasterKey::generate().unwrap();
+        let router = McpRouter::new(paths, key.clone()).unwrap();
+        Self {
+            router,
+            key,
+            root,
+            route,
+        }
+    }
+
+    fn stdio(launch: &str, lifecycle: &str) -> Self {
+        Self::new(&format!("kind = \"stdio\"\n{launch}{lifecycle}"))
+    }
+
+    fn session(&self) -> SessionGrant {
+        let key = SessionKey::generate().unwrap();
+        self.router
+            .open_session(key.public(), RouteScope::All, None)
+            .unwrap()
+    }
+
+    fn call(&self, session: &SessionGrant, name: &str) -> Called {
+        let (router, session) = (Arc::clone(&self.router), session.clone());
+        let (route, arguments) = (self.route.clone(), json!({ "name": name }));
+        tokio::spawn(async move {
+            router
+                .call_as(&route, "ping", arguments, None, None, None, Some(&session))
+                .await
+        })
+    }
+
+    /// Revokes the route, which never waits for the server.
+    async fn revoke(&self) -> bool {
+        soon(self.router.revoke_route(&self.route)).await.unwrap()
+    }
+
+    fn hold(&self, name: &str) {
+        std::fs::write(self.root.join(format!("hold-{name}")), "").unwrap();
+    }
+
+    fn let_go(&self, name: &str) {
+        std::fs::remove_file(self.root.join(format!("hold-{name}"))).unwrap();
+    }
+
+    /// How often the server logged `line`.
+    fn logged(&self, line: &str) -> usize {
+        let log = std::fs::read_to_string(self.root.join("log")).unwrap_or_default();
+        log.lines().filter(|l| *l == line).count()
+    }
+
+    async fn logs(&self, line: &str, times: usize) {
+        for _ in 0..500 {
+            if self.logged(line) >= times {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the server never logged {line:?} {times} times");
+    }
+
+    /// Whether the server is gone within two seconds: it rewrites a file every 20 ms.
+    async fn stops(&self) -> bool {
+        let beat = || std::fs::read_to_string(self.root.join("beat")).unwrap_or_default();
+        for _ in 0..4 {
+            let before = beat();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if beat() == before {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+async fn soon<T>(work: impl Future<Output = T>) -> T {
+    let ended = tokio::time::timeout(Duration::from_secs(5), work).await;
+    ended.unwrap_or_else(|_| panic!("still waiting after 5 s"))
+}
+
+/// The call may have run, and its agent is told so.
+async fn outcome_unknown(call: Called) {
+    let result = soon(call).await.unwrap().unwrap();
+    let wire = serde_json::to_value(&result).unwrap();
+    assert!(McpCallResult::is_outcome_unknown(&wire), "{wire}");
+}
+
+/// The call was never sent, and its agent is told why.
+async fn not_sent(call: Called) {
+    let err = soon(call).await.unwrap().unwrap_err().to_string();
+    assert!(err.contains("route revoked"), "{err}");
+}
+
+async fn answered(call: Called) {
+    let result = soon(call).await.unwrap().unwrap();
+    assert!(!result.is_error, "{result:?}");
+}
+
+/// A call whose server is still starting is never sent, and nothing starts the server again.
+#[tokio::test]
+async fn revoke_before_write_never_respawns() {
+    for lifecycle in [KEPT, ON_DEMAND] {
+        let fix = Fixture::stdio(DIRECT, lifecycle);
+        answered(fix.call(&fix.session(), "first")).await;
+        let starts = fix.logged("start");
+        fix.hold("initialize");
+        let call = fix.call(&fix.session(), "second");
+        fix.logs("held initialize", 1).await;
+        fix.revoke().await;
+        not_sent(call).await;
+        fix.let_go("initialize");
+        assert!(fix.stops().await, "the server still runs");
+        assert_eq!(fix.logged("start"), starts + 1);
+        assert_eq!(fix.logged("call second"), 0);
+    }
+}
+
+/// A running call ends at once as one that may have run; one queued behind it is never sent.
+#[tokio::test]
+async fn revoke_after_write_is_outcome_unknown() {
+    let fix = Fixture::stdio(DIRECT, KEPT);
+    let session = fix.session();
+    fix.hold("running");
+    let running = fix.call(&session, "running");
+    fix.logs("held running", 1).await;
+    let queued = fix.call(&session, "queued");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(fix.revoke().await);
+    outcome_unknown(running).await;
+    not_sent(queued).await;
+    assert!(fix.stops().await, "the server still runs");
+    assert_eq!(fix.logged("start"), 1);
+    assert_eq!(fix.logged("call queued"), 0);
+}
+
+/// A server started for one call is in no pool, and is stopped all the same.
+#[tokio::test]
+async fn revoke_kills_on_demand_child() {
+    let fix = Fixture::stdio(DIRECT, ON_DEMAND);
+    fix.hold("running");
+    let running = fix.call(&fix.session(), "running");
+    fix.logs("held running", 1).await;
+    assert!(fix.revoke().await, "revoke said it changed nothing");
+    outcome_unknown(running).await;
+    assert!(fix.stops().await, "the server still runs");
+}
+
+/// A listing under way is dropped, and its server with it. The next one starts afresh.
+#[tokio::test]
+async fn revoke_ends_a_listing() {
+    let fix = Fixture::stdio(DIRECT, KEPT);
+    fix.hold("tools-list");
+    let (router, route) = (Arc::clone(&fix.router), fix.route.clone());
+    let listing = tokio::spawn(async move { router.list_tools(&route).await });
+    fix.logs("held tools-list", 1).await;
+    fix.revoke().await;
+    assert!(soon(listing).await.unwrap().is_err());
+    assert!(fix.stops().await, "the server still runs");
+    fix.let_go("tools-list");
+    assert_eq!(fix.router.list_tools(&fix.route).await.unwrap().len(), 1);
+}
+
+/// An event stream being opened is dropped, and its server with it.
+#[tokio::test]
+async fn revoke_ends_a_stream_being_opened() {
+    let fix = Fixture::stdio(DIRECT, KEPT);
+    fix.hold("server-discover");
+    let (router, route, session) = (Arc::clone(&fix.router), fix.route.clone(), fix.session());
+    let polled = tokio::spawn(async move {
+        let params = json!({});
+        router.poll_events(&route, "ping", &params, &session).await
+    });
+    fix.logs("held server-discover", 1).await;
+    fix.revoke().await;
+    assert!(soon(polled).await.unwrap().is_err());
+    assert!(fix.stops().await, "the server still runs");
+    assert_eq!(fix.logged("start"), 1);
+}
+
+/// A revoke cuts a running HTTP call and drops the login; a new login serves calls again.
+#[tokio::test]
+async fn route_works_after_revoke_and_login() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let arrived = Arc::clone(&calls);
+    let port = serve(move |asked| {
+        if asked["method"] == "tools/call" {
+            arrived.fetch_add(1, Ordering::SeqCst);
+        }
+        if asked["params"]["arguments"]["name"] == "running" {
+            // Never answered: its caller is long gone.
+            std::thread::sleep(Duration::from_secs(60));
+        }
+        (result_of(asked), None)
+    });
+    let url = format!("http://127.0.0.1:{port}/mcp");
+    let fix = Fixture::new(&format!("kind = \"oauth2\"\nurl = \"{url}\"\n"));
+    let login = || {
+        let mut store = Store::open(&fix.root.join("state.db")).unwrap();
+        let account = store.get_account(fix.router.owner_id, &fix.route);
+        let account = account.unwrap().unwrap().id;
+        let tokens = OAuthTokenSet {
+            access_token: "token".to_owned(),
+            refresh_token: None,
+            expires_at_ms: None,
+            token_type: "Bearer".to_owned(),
+            scope: None,
+            client_id: "client".to_owned(),
+            client_secret: None,
+            token_endpoint: format!("{url}/token"),
+            token_endpoint_auth_method: "none".to_owned(),
+            issuer: url.clone(),
+        };
+        let sealed = fix
+            .key
+            .seal(&account, &serde_json::to_vec(&tokens).unwrap());
+        let put = store.put_or_cas_secret(account, None, &sealed.unwrap(), now_unix_ms());
+        put.unwrap().stored().unwrap();
+    };
+    login();
+    let session = fix.session();
+    let running = fix.call(&session, "running");
+    soon(async {
+        while calls.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(fix.revoke().await);
+    outcome_unknown(running).await;
+
+    let refused = soon(fix.call(&session, "after")).await.unwrap();
+    let wanted = matches!(
+        refused,
+        Err(McpError::Custody(CustodyError::AuthRequired { .. }))
+    );
+    assert!(wanted, "{refused:?}");
+    login();
+    answered(fix.call(&session, "again")).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+/// A stdio route needs no login: a call made after the revoke starts its server again.
+#[tokio::test]
+async fn a_call_after_the_revoke_starts_the_server_again() {
+    let fix = Fixture::stdio(DIRECT, KEPT);
+    let session = fix.session();
+    answered(fix.call(&session, "first")).await;
+    assert!(fix.revoke().await);
+    answered(fix.call(&session, "second")).await;
+    assert_eq!(fix.logged("start"), 2);
+}

@@ -190,7 +190,9 @@ impl McpRouter {
             .await
         {
             Ok(catalog) => catalog,
-            Err(why @ McpError::CatalogRefused(_)) => return refused(why),
+            Err(why @ (McpError::CatalogRefused(_) | McpError::RouteRevoked)) => {
+                return refused(why);
+            }
             Err(e) => return Err(e),
         };
         // Approval reads the listed annotations. A tool the catalog lacks (never listed, or
@@ -394,6 +396,8 @@ impl McpRouter {
             }
         };
 
+        // Watched before the check: a revoke after it cuts the call.
+        let revoked = super::http::watch_route(route);
         if !self
             .catalog
             .lock()
@@ -401,10 +405,7 @@ impl McpRouter {
             .get(&(route.to_owned(), route_cfg.listed_for(session_id)))
             .is_some_and(|current| std::sync::Arc::ptr_eq(current, &slot))
         {
-            self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start);
-            return Err(McpError::Config(
-                "route revoked or reloaded during request".into(),
-            ));
+            return refused(McpError::RouteRevoked);
         }
         if resumed_task.is_some() && !approved {
             self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start);
@@ -431,14 +432,24 @@ impl McpRouter {
         };
         let owner = check.as_ref().map(super::session::SessionCheck::lease_id);
         let dispatch = self.dispatch_authorized(hop, &route_cfg, arguments, meta.as_ref(), owner);
-        let result = super::SENT
-            .scope(sent, super::SESSION.scope(check.clone(), dispatch))
-            .await;
+        let dispatch = super::SESSION.scope(check.clone(), dispatch);
+        let dispatch = super::REVOKED.scope(revoked.clone(), dispatch);
+        let dispatch = super::SENT.scope(std::sync::Arc::clone(&sent), dispatch);
+        let result = match super::unless_revoked(revoked, dispatch).await {
+            Some(result) => result,
+            // Cut on its way out or while it ran: it may have acted.
+            None if sent.load(std::sync::atomic::Ordering::SeqCst) => Err(
+                McpError::OutcomeUnknown("the route was revoked while the call ran".to_owned()),
+            ),
+            None => Err(McpError::RouteRevoked),
+        };
         unanswered.settled = true;
-        // The session was revoked while the call waited: nothing was sent.
-        if check
+        // The session or the route was revoked while the call waited: nothing was sent.
+        let session_refused = check
             .as_ref()
-            .is_some_and(|c| c.refused.load(std::sync::atomic::Ordering::SeqCst))
+            .is_some_and(|c| c.refused.load(std::sync::atomic::Ordering::SeqCst));
+        if matches!(result, Err(McpError::RouteRevoked))
+            || session_refused && !matches!(result, Err(McpError::OutcomeUnknown(_)))
         {
             self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start);
             return result.map(Some);

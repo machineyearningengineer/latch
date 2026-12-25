@@ -226,7 +226,7 @@ impl Drop for AbortOnDrop {
 }
 
 /// A pooled process, held by one call at a time and read by a pump while no call holds it.
-pub(super) struct Proc {
+pub(in crate::pipe::mcp) struct Proc {
     process: Mutex<Option<StdioProcess>>,
     /// Callers waiting for the process: a pump gives it up to them at once.
     wanted: watch::Sender<usize>,

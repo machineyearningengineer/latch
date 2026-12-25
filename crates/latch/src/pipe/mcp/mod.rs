@@ -13,6 +13,8 @@ pub mod http;
 mod listing;
 pub mod progress;
 pub mod protocol;
+#[cfg(test)]
+mod revoke_tests;
 pub mod session;
 pub mod stdio;
 pub mod tasks;
@@ -82,6 +84,9 @@ pub enum McpError {
     /// A `tools/call` reached the upstream and its reply was lost. It is never sent again.
     #[error("outcome unknown: {0}")]
     OutcomeUnknown(String),
+    /// The call was never sent.
+    #[error("config error: route revoked or reloaded during request")]
+    RouteRevoked,
 }
 
 /// Summary row for a configured route (`latch mcp list` / `latch top`).
@@ -166,9 +171,31 @@ pub(crate) fn mark_dispatch() -> Result<(), McpError> {
     if let Ok(Some(Err(e))) = SESSION.try_with(|check| check.as_ref().map(|c| c.verify())) {
         return Err(e);
     }
+    check_route()?;
     eval::note_dispatch().map_err(|reason| McpError::Upstream(format!("not sent: {reason}")))?;
     let _ = SENT.try_with(|sent| sent.store(true, std::sync::atomic::Ordering::SeqCst));
     Ok(())
+}
+
+/// Refuses the running call once its route has been revoked: it is not sent, and starts no
+/// server again.
+pub(crate) fn check_route() -> Result<(), McpError> {
+    match REVOKED.try_with(|revoked| revoked.has_changed()) {
+        Ok(Ok(true)) => Err(McpError::RouteRevoked),
+        _ => Ok(()),
+    }
+}
+
+/// Runs `work` until it ends or the watched route is revoked, which drops it there: `None`.
+async fn unless_revoked<T>(
+    mut route: tokio::sync::watch::Receiver<u64>,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = route.changed() => None,
+        done = work => Some(done),
+    }
 }
 
 /// What checks the running call's agent session again, if it has one, as [`mark_dispatch`]
@@ -177,17 +204,23 @@ pub(crate) fn dispatch_check() -> Option<session::SessionCheck> {
     SESSION.try_with(Clone::clone).ok().flatten()
 }
 
-/// What checks again, just before a call's line starts out, both its agent session and whether
-/// its script may still send it: a call marked and then queued behind another's write.
+/// What checks again, just before a call's line starts out, its agent session, its route and
+/// whether its script may still send it: a call marked and then queued behind another's write.
 pub(crate) fn dispatch_recheck() -> Option<Box<dyn Fn() -> Result<(), McpError> + Send + Sync>> {
     let session = dispatch_check();
     let script = eval::dispatch_recheck();
-    if session.is_none() && script.is_none() {
+    let route = REVOKED.try_with(Clone::clone).ok();
+    if session.is_none() && script.is_none() && route.is_none() {
         return None;
     }
     Some(Box::new(move || {
         if let Some(check) = &session {
             check.verify()?;
+        }
+        if let Some(route) = &route
+            && route.has_changed().unwrap_or(false)
+        {
+            return Err(McpError::RouteRevoked);
         }
         if let Some(script) = &script {
             script().map_err(|reason| McpError::Upstream(format!("not sent: {reason}")))?;
@@ -233,6 +266,8 @@ tokio::task_local! {
     static SENT: std::sync::Arc<std::sync::atomic::AtomicBool>;
     /// The agent session the running call belongs to, checked again by [`mark_dispatch`].
     static SESSION: Option<session::SessionCheck>;
+    /// Changes once the running call's route is revoked, checked by [`check_route`].
+    static REVOKED: tokio::sync::watch::Receiver<u64>;
 }
 
 impl McpRouter {
@@ -392,6 +427,20 @@ impl McpRouter {
     }
 
     async fn catalog_tools(
+        &self,
+        route: &str,
+        session: Option<[u8; 16]>,
+        route_cfg: &RouteConfig,
+        slot: &CatalogSlot,
+    ) -> Result<Arc<Vec<McpToolDef>>, McpError> {
+        let revoked = http::watch_route(route);
+        let fetched = self.fetch_catalog(route, session, route_cfg, slot);
+        unless_revoked(revoked, fetched)
+            .await
+            .unwrap_or(Err(McpError::RouteRevoked))
+    }
+
+    async fn fetch_catalog(
         &self,
         route: &str,
         session: Option<[u8; 16]>,
@@ -561,12 +610,32 @@ impl McpRouter {
         self.stdio_pool.active_keepalive_count().await
     }
 
-    /// Revokes a route immediately: kills pooled stdio child, clears pinned session, and clears
-    /// cached OAuth session tokens while preserving operator-sealed `api-key` secrets.
+    /// Revokes a route immediately: cuts its running calls, kills its stdio children, clears pinned
+    /// sessions, and clears cached OAuth session tokens while preserving operator-sealed `api-key`
+    /// secrets. A call that may have reached its server ends as an unknown outcome.
     pub async fn revoke_route(&self, route: &str) -> Result<bool, McpError> {
-        http::note_route_revoked(route);
-        self.catalog.lock().await.retain(|(r, _), _| r != route);
-        let killed = self.stdio_pool.kill_route(route).await;
+        let (cut, mut processes) = self.cut_route(route).await;
+        let cleared = self.clear_route(route);
+        // Again, for what started meanwhile with the login just cleared.
+        let (cut_again, started) = self.cut_route(route).await;
+        processes.extend(started);
+        // Waited for last, and even if the store failed.
+        let killed = self.stdio_pool.kill(processes).await;
+        Ok(cleared? || cut || cut_again || killed)
+    }
+
+    /// Cuts every call, listing and event request now on `route`, and takes its processes out of
+    /// the pool. All under the catalog lock: a call holding the route's old catalog entry is
+    /// refused, and one that found its entry still there is cut.
+    async fn cut_route(&self, route: &str) -> (bool, Vec<Arc<stdio::Proc>>) {
+        let mut catalog = self.catalog.lock().await;
+        catalog.retain(|(r, _), _| r != route);
+        let cut = http::note_route_revoked(route);
+        (cut, self.stdio_pool.take_route(route).await)
+    }
+
+    /// Clears what the store keeps for `route`'s calls. True if there was anything.
+    fn clear_route(&self, route: &str) -> Result<bool, McpError> {
         let store = Store::open(&self.paths.db_file)?;
         // Every session's pin on the route, not only the shared one.
         let cleared_session = store.delete_route_upstream_sessions(route)? > 0;
@@ -576,7 +645,7 @@ impl McpRouter {
             }
             None => false,
         };
-        Ok(killed || cleared_session || cleared_secret)
+        Ok(cleared_session || cleared_secret)
     }
 
     /// Reaps all pooled child processes cleanly, once every credential refresh running in this

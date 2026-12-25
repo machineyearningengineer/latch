@@ -158,7 +158,8 @@ impl McpRouter {
                 .ok()?;
             asked.reply().await?.ok()
         };
-        let Ok(Some(mut listed)) = tokio::time::timeout(LIST_WAIT, listing).await else {
+        let listing = super::unless_revoked(super::http::watch_route(route), listing);
+        let Ok(Some(Some(mut listed))) = tokio::time::timeout(LIST_WAIT, listing).await else {
             return Vec::new();
         };
         let Value::Array(mut events) = listed["events"].take() else {
@@ -290,10 +291,11 @@ impl McpRouter {
             Some(Box::new(recheck) as Box<dyn Fn() -> Result<(), McpError> + Send + Sync>)
         };
         let id = Some(session.lease_id());
-        let asked = self
-            .stdio_pool
-            .ask_events(route, id, &cfg, method, params, cfg.silence(), recheck)
-            .await?;
+        let pool = &self.stdio_pool;
+        let asked = pool.ask_events(route, id, &cfg, method, params, cfg.silence(), recheck);
+        let asked = super::unless_revoked(super::http::watch_route(route), asked)
+            .await
+            .unwrap_or_else(|| Err(Refused::failed(&McpError::RouteRevoked.to_string())))?;
         Ok((asked, cfg))
     }
 
