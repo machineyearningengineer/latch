@@ -41,7 +41,9 @@ impl Fixture {
         let settings = settings.replace("ROOT", &root.display().to_string());
         std::fs::write(&paths.config_file, format!("[routes.{route}]\n{settings}")).unwrap();
         let key = MasterKey::generate().unwrap();
-        let router = McpRouter::new(paths, key.clone()).unwrap();
+        // The daemon's router: each server leads a group of its own.
+        let gates = GateBroker::new(paths.db_file.clone());
+        let router = McpRouter::new_with_gates(paths, key.clone(), gates).unwrap();
         Self {
             router,
             key,

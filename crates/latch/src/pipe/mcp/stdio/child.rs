@@ -4,24 +4,30 @@
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 
-/// Leads a process group of its own, which it and its children stay in unless one leaves it.
-/// Dropped, the whole group is killed.
+/// With `own_group` it leads a process group, which it and its children stay in unless one leaves
+/// it. Dropped, the whole group is killed. Otherwise it stays in latch's own group, where the
+/// terminal reaches it, and it alone is killed.
 pub(super) struct Child {
     leader: tokio::process::Child,
+    own_group: bool,
     pub(super) stdin: Option<ChildStdin>,
     pub(super) stdout: Option<ChildStdout>,
     pub(super) stderr: Option<ChildStderr>,
 }
 
 impl Child {
-    pub(super) fn spawn(cmd: std::process::Command) -> std::io::Result<Self> {
+    pub(super) fn spawn(cmd: std::process::Command, own_group: bool) -> std::io::Result<Self> {
         let mut cmd = tokio::process::Command::from(cmd);
-        let mut leader = cmd.process_group(0).kill_on_drop(true).spawn()?;
+        if own_group {
+            cmd.process_group(0);
+        }
+        let mut leader = cmd.kill_on_drop(true).spawn()?;
         Ok(Self {
             stdin: leader.stdin.take(),
             stdout: leader.stdout.take(),
             stderr: leader.stderr.take(),
             leader,
+            own_group,
         })
     }
 
@@ -39,13 +45,15 @@ impl Child {
     }
 
     fn kill_group(&self) {
-        if let Some(pid) = self.pid() {
+        if self.own_group
+            && let Some(pid) = self.pid()
+        {
             // Fails if every process in it has exited.
             let _ = kill_process_group(pid, Signal::KILL);
         }
     }
 
-    /// Kills the group and reaps the leader.
+    /// Kills it, with its group if it leads one, and reaps the leader.
     pub(super) async fn kill(&mut self) -> std::io::Result<()> {
         self.kill_group();
         self.leader.kill().await

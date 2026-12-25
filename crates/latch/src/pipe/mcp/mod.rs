@@ -271,17 +271,29 @@ tokio::task_local! {
 }
 
 impl McpRouter {
-    /// Initializes the router, syncing configured routes into `accounts`.
+    /// Initializes the router of one command, syncing configured routes into `accounts`. Its
+    /// stdio servers stay in the command's process group: Ctrl-C and a closed terminal stop them
+    /// too, and one may ask on the terminal.
     pub fn new(paths: StatePaths, master_key: MasterKey) -> Result<Arc<Self>, McpError> {
         let gates = GateBroker::new(paths.db_file.clone());
-        Self::new_with_gates(paths, master_key, gates)
+        Self::build(paths, master_key, gates, false)
     }
 
-    /// Initializes the router sharing an existing [`GateBroker`] with the HTTP proxy / daemon.
+    /// Initializes the daemon's router, sharing its [`GateBroker`] with the HTTP proxy. Each stdio
+    /// server leads a process group of its own, so stopping it stops what it started.
     pub fn new_with_gates(
         paths: StatePaths,
         master_key: MasterKey,
         gates: GateBroker,
+    ) -> Result<Arc<Self>, McpError> {
+        Self::build(paths, master_key, gates, true)
+    }
+
+    fn build(
+        paths: StatePaths,
+        master_key: MasterKey,
+        gates: GateBroker,
+        own_groups: bool,
     ) -> Result<Arc<Self>, McpError> {
         paths
             .ensure_dirs()
@@ -303,6 +315,7 @@ impl McpRouter {
         let stdio_pool = StdioMcpPool::new(
             paths.stdio_tool_cache_dir(),
             LeaseIssuer::new(paths.db_file.clone(), ProviderKey::from_master(&master_key)),
+            own_groups,
         );
         let router = Arc::new(Self {
             paths,
