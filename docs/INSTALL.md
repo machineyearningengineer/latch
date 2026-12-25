@@ -21,7 +21,13 @@ after v0.2.1. It does this, and says what it did:
 - shows a code that pairs your phone
 
 With [Browser Relay](https://github.com/machineyearningengineer/browser-relay)
-installed, the same command also gives your agents a browser:
+installed, the same command also gives your agents a browser. Once Relay has a
+release, one line installs both; until then, install Relay from its checkout
+first. It needs Chrome or Chromium on the machine.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/machineyearningengineer/latch/main/scripts/install.sh | sh && curl -fsSL https://github.com/machineyearningengineer/browser-relay/releases/latest/download/install.sh | sh && PATH="$HOME/.local/bin:$PATH" latch up --setup
+```
 
 - the browser comes through the `latch` server, so agents get no second entry
 - the agents found here may use Relay's default browser for 30 days. Relay's

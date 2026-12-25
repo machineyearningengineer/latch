@@ -2,7 +2,10 @@
 // phone or push service is involved.
 //   world DIR            a mail service with OAuth sign-in and one risky tool, and a push service
 //   agent MCP_JSON TO    a coding agent that starts the server its settings name and sends mail
-//   phone FILE OP [ARG]  a phone: pair CODE, notified N, approve TEXT, waiting N, recover, gone
+//   browse MCP_JSON URL TEXT  the same agent opens a site in its browser and reads TEXT there
+//   tailscale ROUTES ...      Tailscale's command, with what it serves kept in ROUTES
+//   phone FILE OP [ARG]  a phone: pair CODE, notified N, approve TEXT, waiting N, recover,
+//                        gone, viewer FILE (saves the link to the browser's viewer)
 import { spawn } from 'node:child_process'
 import {
   createECDH, createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign,
@@ -86,8 +89,22 @@ function world([dir]) {
   server.listen(0, '127.0.0.1', () => writeFileSync(`${dir}/port`, String(server.address().port)))
 }
 
-/** Runs the server the agent's own settings name, as the agent would. */
-async function agent([settings, to]) {
+function tailscale([file, ...said]) {
+  const routes = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {}
+  const [command, option, https, proxy] = said
+  if (command === 'status') {
+    console.log('{"BackendState":"Running","Self":{"DNSName":"fresh.tail.ts.net."}}')
+  } else if (command === 'serve' && option === 'status') console.log(JSON.stringify(routes))
+  else if (command === 'serve' && option === '--bg' && https.startsWith('--https=')) {
+    const port = https.slice('--https='.length)
+    routes.TCP = { ...routes.TCP, [port]: { HTTPS: true } }
+    routes.Web = { ...routes.Web, [`fresh.tail.ts.net:${port}`]: { Handlers: { '/': { Proxy: proxy } } } }
+    writeFileSync(file, JSON.stringify(routes))
+  } else fail(`tailscale: unknown: ${said.join(' ')}`)
+}
+
+/** Starts the server the agent's own settings name, as the agent would. */
+async function connect(settings) {
   const { command, args: argv } = JSON.parse(readFileSync(settings, 'utf8')).mcpServers.latch
   const child = spawn(command, argv, { stdio: ['pipe', 'pipe', 'inherit'] })
   const waiting = new Map()
@@ -103,13 +120,32 @@ async function agent([settings, to]) {
   await ask('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'fresh', version: '1' } })
   child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`)
   const { result } = await ask('tools/list', {})
-  const tool = result.tools.find((t) => t.name.includes('send_mail'))
-  if (!tool) fail(`the agent does not see the mail tool: ${JSON.stringify(result)}`)
-  const answer = await ask('tools/call', { name: tool.name, arguments: { to } })
-  child.kill()
-  const said = answer.result?.content?.[0]?.text
-  if (answer.error || answer.result?.isError || said !== 'sent') fail(`the call failed: ${JSON.stringify(answer)}`)
+  const call = async (name, params) => {
+    const tool = result.tools.find((t) => t.name.includes(name))
+    if (!tool) fail(`the agent does not see ${name}: ${JSON.stringify(result.tools.map((t) => t.name))}`)
+    const answer = await ask('tools/call', { name: tool.name, arguments: params })
+    if (answer.error || answer.result.isError) fail(`${name} failed: ${JSON.stringify(answer)}`)
+    return answer.result.content[0].text
+  }
+  return { call, close: () => child.kill() }
+}
+
+async function agent([settings, to]) {
+  const { call, close } = await connect(settings)
+  const said = await call('send_mail', { to })
+  close()
+  if (said !== 'sent') fail(`the mail tool said: ${said}`)
   console.log('the agent sent the mail')
+}
+
+async function browse([settings, url, text]) {
+  const { call, close } = await connect(settings)
+  const page = JSON.parse(await call('inspect_page', {}))
+  await call('open_url', { url, epoch: page.epoch, ticket: page.last.next })
+  const seen = await call('inspect_page', {})
+  close()
+  if (!seen.includes(text)) fail(`the agent does not see "${text}": ${seen.slice(0, 600)}`)
+  console.log(`the agent sees: ${text}`)
 }
 
 /** A phone, kept in FILE: { port, origin, push, seed, kid, passkey, recovery }. */
@@ -191,6 +227,7 @@ async function phone([file, op, arg]) {
     const { confirmP } = await proverReply({ hello, sent, x, secrets }, await step(sent))
     const done = await step({ type: 'pair_confirm', pairing_id: hello.pairing_id, confirm: b64url(confirmP) })
     self.kid = done.paired
+    self.viewer = done.viewer
     self.recovery = (await createPasskey()).recovery
     if (!self.recovery) fail('creating the passkey showed no recovery code')
     const curve = createECDH('prime256v1')
@@ -200,14 +237,19 @@ async function phone([file, op, arg]) {
     await until(`${arg} notifications`, () => lines(self.pushes).length === Number(arg))
   } else if (op === 'approve') {
     const item = await until(`a request naming ${arg}`, async () => {
-      const { items } = await api({ type: 'list' })
-      return items.find((i) => JSON.stringify(i).includes(arg))
+      const { items, browser } = await api({ type: 'list' })
+      return [...items, ...browser].find((i) => JSON.stringify(i).includes(arg))
     })
-    const start = await api({ type: 'approve_start', gate: item.id })
+    const start = await api(item.kind === 'browser'
+      ? { type: 'browser_approve_start', request: item.id, remember: false }
+      : { type: 'approve_start', gate: item.id })
     await api({ type: 'approve_finish', ticket: start.ticket, response: ceremony('webauthn.get', start.get) })
   } else if (op === 'waiting') {
     const { items, browser } = await api({ type: 'list' })
     if (items.length + browser.length !== Number(arg)) fail(`${items.length + browser.length} requests wait, not ${arg}`)
+  } else if (op === 'viewer') {
+    if (!self.viewer) fail('pairing gave the phone no link to the viewer')
+    writeFileSync(arg, self.viewer, { mode: 0o600 })
   } else if (op === 'recover') {
     newKey()
     const done = await ok(post('recover', { code: self.recovery, key: rawKey(deviceKey()) }))
@@ -220,4 +262,5 @@ async function phone([file, op, arg]) {
   } else fail(`unknown: ${op}`)
 }
 
-await ({ world, agent, phone }[role] ?? (() => fail('usage: world | agent | phone')))(args)
+const roles = { world, agent, browse, tailscale, phone }
+await (roles[role] ?? (() => fail(`usage: ${Object.keys(roles).join(' | ')}`)))(args)
