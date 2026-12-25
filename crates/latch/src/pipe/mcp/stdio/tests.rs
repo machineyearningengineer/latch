@@ -3,8 +3,9 @@
 use std::time::Duration;
 
 use super::*;
+use crate::config::StatePaths;
 use crate::custody::crypto::MasterKey;
-use crate::provider::ProviderKey;
+use crate::pipe::mcp::McpRouter;
 
 /// A child that answers each request in order; it answers a request whose `size` argument is
 /// set with a reply that long, which it writes before reading anything more.
@@ -267,8 +268,9 @@ async fn a_child_that_stops_reading_fails_its_start() {
 #[tokio::test]
 async fn a_running_call_does_not_hold_up_the_count() {
     let (proc, dir) = sequential_child().await;
-    let key = ProviderKey::from_master(&MasterKey::generate().unwrap());
-    let pool = StdioMcpPool::new(dir.clone(), LeaseIssuer::new("/dev/null".into(), key));
+    let paths = StatePaths::from_root(dir.join("state"), None);
+    let router = McpRouter::new(paths, MasterKey::generate().unwrap()).unwrap();
+    let pool = &router.stdio_pool;
     let cfg: RouteConfig = serde_json::from_value(json!({"kind": "stdio"})).unwrap();
     let slot = pool.slot_for("seq", None, &cfg).await;
     let mut call = slot.lock().await;
