@@ -123,7 +123,7 @@ pub const SELECT_RELAY_HOST: &str =
 pub const LIST_RELAY_HOSTS: &str =
     "SELECT kid, public_key, added_at_ms FROM browser_relay_hosts ORDER BY kid";
 pub const DELETE_RELAY_HOST: &str = "DELETE FROM browser_relay_hosts WHERE kid = ?1";
-/// What a person allowed ends with the relay host, so trusting its key again starts with none.
+/// What a person allowed ends with the relay host.
 pub const DELETE_HOST_DEVICES: &str = "DELETE FROM browser_devices WHERE host_kid = ?1";
 
 pub const UPSERT_DEVICE: &str = "INSERT INTO browser_devices (host_kid, kid, label, requested_at_ms) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(host_kid, kid) DO UPDATE SET label = excluded.label";
