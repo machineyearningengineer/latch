@@ -10,6 +10,7 @@
 //!   `--keep-oauth` is explicitly passed. The Hub refuses an OAuth token that has none.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use bytes::Bytes;
@@ -27,6 +28,7 @@ use crate::custody::oauth::now_unix_ms;
 use crate::hub::config::HubRouteConfig;
 use crate::hub::proxy::{authenticate_dpop_request, json_error};
 use crate::hub::state::HubState;
+use crate::oidc::store::write_atomic;
 use crate::pipe::http_proxy::ProxyBody;
 use crate::store::custody_moves::{Decision, Offered};
 use crate::store::m4::PrincipalRole;
@@ -37,7 +39,7 @@ pub use crate::hub::custody_sync_client::{
 };
 
 const MAX_PUSH_BODY_BYTES: usize = 2 * 1024 * 1024;
-const MAX_PUSH_ROUTES: usize = 64;
+pub(crate) const MAX_PUSH_ROUTES: usize = 64;
 const MAX_SYNC_PRESETS: usize = 32;
 const MAX_PRESET_FILE_BYTES: usize = 64 * 1024;
 
@@ -329,28 +331,55 @@ pub async fn handle_custody_push(
             return json_error(
                 StatusCode::UPGRADE_REQUIRED,
                 &format!(
-                    "the login for '{}' can't be moved by this version of {APP_NAME}, and nothing was changed. Update {APP_NAME} on this laptop, or push only the routes without a login",
+                    "the hub can't take the login for '{}' from this version of {APP_NAME}, and nothing was changed. Update {APP_NAME} on this laptop and run the command again. Routes without a login can be pushed by name",
                     spec.key
                 ),
             );
         }
     }
 
-    let mut cfg = state.current_config();
     let mut store = match Store::open(&state.db_path) {
         Ok(s) => s,
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
+    // Everything the push stores is committed last, once hub.toml has its routes. After an error
+    // the Hub has none of it, so a sender can call every transfer off. The write lock also keeps
+    // another push from replacing hub.toml with one that lacks these routes.
+    let receiving = match store.receive() {
+        Ok(r) => r,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    let before = state.current_config();
+    let mut cfg = before.clone();
+    let mut cfg_changed = false;
 
     let mut created = 0usize;
     let mut updated = 0usize;
     let mut unchanged = 0usize;
     let mut results = Vec::with_capacity(parsed.routes.len());
-    let mut secrets = Vec::new();
-    let mut offered = Vec::new();
     let now = now_unix_ms();
 
     for spec in &parsed.routes {
+        // Its token is not stored again, nor its account changed: that may have another
+        // credential since. One that was refused leaves the route alone too.
+        let transfer_id = spec
+            .transfer_id
+            .filter(|_| !parsed.dry_run && moves_oauth(spec));
+        let earlier = match transfer_id.map(|id| receiving.decided(id)).transpose() {
+            Ok(earlier) => earlier.flatten(),
+            Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        };
+        if earlier == Some(Decision::Refused) {
+            unchanged += 1;
+            results.push(PushRouteOutcome {
+                key: spec.key.clone(),
+                action: "unchanged".to_owned(),
+                credential_kind: spec.credential_kind,
+                secret_sealed: false,
+                decided: earlier,
+            });
+            continue;
+        }
         let new_route_cfg = HubRouteConfig {
             key: spec.key.clone(),
             kind: spec.kind.clone(),
@@ -375,19 +404,18 @@ pub async fn handle_custody_push(
         let action = match existing_idx {
             None => {
                 created += 1;
-                if !parsed.dry_run {
-                    cfg.routes.push(new_route_cfg);
-                }
+                cfg_changed = true;
+                cfg.routes.push(new_route_cfg);
                 "create"
             }
             Some(idx) => {
                 let prev = &cfg.routes[idx];
                 let merged = merge_hub_route_cfg(prev, &new_route_cfg);
-                if route_cfg_differs(prev, &merged) || has_secret_input {
+                let differs = route_cfg_differs(prev, &merged);
+                if differs || has_secret_input {
                     updated += 1;
-                    if !parsed.dry_run {
-                        cfg.routes[idx] = merged;
-                    }
+                    cfg_changed |= differs;
+                    cfg.routes[idx] = merged;
                     "update"
                 } else {
                     unchanged += 1;
@@ -396,8 +424,10 @@ pub async fn handle_custody_push(
             }
         };
 
-        let mut secret_sealed = false;
+        let mut secret_sealed = earlier.is_some();
+        let mut decided = earlier;
         if !parsed.dry_run
+            && earlier.is_none()
             && has_secret_input
             && let Some(secret_val) = spec.secret_value.as_deref()
         {
@@ -408,7 +438,7 @@ pub async fn handle_custody_push(
                 CredentialKind::Oauth2 => "oauth2",
                 CredentialKind::ApiKey | CredentialKind::None => "api-key",
             };
-            let acct = match store.upsert_account(&UpsertAccount {
+            let acct = match receiving.upsert_account(&UpsertAccount {
                 owner_id: state.hub_owner_id,
                 route_key: &spec.key,
                 kind: acct_kind,
@@ -425,18 +455,56 @@ pub async fn handle_custody_push(
                 Ok(c) => c,
                 Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
             };
-            match spec.transfer_id.filter(|_| moves_oauth(spec)) {
-                Some(transfer_id) => offered.push(Offered {
-                    transfer_id,
-                    account_id: acct.id,
-                    ciphertext: ct,
-                }),
-                None => secrets.push((acct.id, ct)),
-            }
+            let stored = match transfer_id {
+                Some(transfer_id) => {
+                    let offer = Offered {
+                        transfer_id,
+                        account_id: acct.id,
+                        ciphertext: ct,
+                    };
+                    receiving.take(&offer, now).map(Some)
+                }
+                None => receiving.put_secret(acct.id, &ct, now).map(|()| None),
+            };
+            decided = match stored {
+                Ok(decided) => decided,
+                Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+            };
             secret_sealed = true;
         }
 
-        if !parsed.dry_run {
+        results.push(PushRouteOutcome {
+            key: spec.key.clone(),
+            action: action.to_owned(),
+            credential_kind: spec.credential_kind,
+            secret_sealed,
+            decided,
+        });
+    }
+
+    let mut cancelled = HashMap::new();
+    if !parsed.dry_run {
+        for id in &parsed.cancel {
+            match receiving.refuse(*id, now) {
+                Ok(decision) => cancelled.insert(*id, decision),
+                Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+            };
+        }
+        if cfg_changed && let Err(e) = replace_hub_config(state, cfg) {
+            tracing::warn!(error = %e, "hub custody push refused");
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("the hub could not save the routes, so it stored nothing: {e}"),
+            );
+        }
+        if let Err(e) = receiving.commit() {
+            // Its routes would have no credential, or an earlier one.
+            if cfg_changed && let Err(undo) = replace_hub_config(state, before) {
+                tracing::error!(error = %undo, "hub.toml keeps the routes of a push that failed");
+            }
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+        for spec in &parsed.routes {
             let _ = store.record_event(&NewEvent {
                 lease_id: caller.lease.jti().0,
                 principal_id: caller.principal.id,
@@ -454,40 +522,6 @@ pub async fn handle_custody_push(
                 pricing_ver: None,
             });
         }
-
-        results.push(PushRouteOutcome {
-            key: spec.key.clone(),
-            action: action.to_owned(),
-            credential_kind: spec.credential_kind,
-            secret_sealed,
-            decided: None,
-        });
-    }
-
-    // All or none, so a sender told of an error can call every transfer off.
-    let taken = match store.take(&offered, &secrets, now) {
-        Ok(taken) => taken,
-        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
-    };
-    let moved = parsed.routes.iter().zip(&mut results);
-    let moved = moved.filter(|(spec, _)| !parsed.dry_run && moves_oauth(spec));
-    for ((_, outcome), decision) in moved.zip(taken) {
-        outcome.decided = Some(decision);
-        outcome.secret_sealed = decision == Decision::Took;
-    }
-    let cancelled = if parsed.dry_run || parsed.cancel.is_empty() {
-        HashMap::new()
-    } else {
-        match store.refuse(&parsed.cancel, now) {
-            Ok(decided) => parsed.cancel.iter().copied().zip(decided).collect(),
-            Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
-        }
-    };
-    if !parsed.dry_run
-        && !parsed.routes.is_empty()
-        && let Err(e) = persist_hub_config_atomic(state, cfg)
-    {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e);
     }
 
     let current = state.current_config();
@@ -606,20 +640,19 @@ fn route_cfg_differs(a: &HubRouteConfig, b: &HubRouteConfig) -> bool {
         || a.allow_loopback != b.allow_loopback
 }
 
-fn persist_hub_config_atomic(
-    state: &HubState,
-    cfg: crate::hub::config::HubConfig,
-) -> Result<(), String> {
+/// Replaces `hub.toml`, on disk for good and then in memory, or changes neither.
+fn replace_hub_config(state: &HubState, cfg: crate::hub::config::HubConfig) -> Result<(), String> {
     cfg.validate().map_err(|e| e.to_string())?;
     let toml_text = toml::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
     let digest = *blake3::hash(toml_text.as_bytes()).as_bytes();
-    let tmp_path = state
-        .config_path
-        .with_extension(format!("toml.tmp.{}", uuid::Uuid::now_v7()));
-    std::fs::write(&tmp_path, toml_text.as_bytes())
-        .map_err(|e| format!("failed writing {}: {e}", tmp_path.display()))?;
-    std::fs::rename(&tmp_path, &state.config_path)
-        .map_err(|e| format!("failed replacing {}: {e}", state.config_path.display()))?;
+    let path = &state.config_path;
+    let mode = std::fs::metadata(path).map_or(0o644, |m| m.permissions().mode() & 0o777);
+    write_atomic(path, toml_text.as_bytes(), mode).map_err(|e| {
+        format!(
+            "failed replacing {}: {e}. If it is mounted into a container as a single file, mount its directory instead",
+            path.display()
+        )
+    })?;
     *state
         .config
         .write()

@@ -78,8 +78,9 @@ requests that change the models, the driver or the code they model.
   a Hub or a second laptop. The pinned traces must reach every path in
   `replay-check.mjs`.
 - **Scenarios against latch.** The scenarios of `p2.qnt` also run as ordinary
-  tests, without Quint. Others kill the process that moves the token before
-  and after the other side has it, and check that a request needing a refresh
+  tests, without Quint. Others stop a push before and after the Hub has the
+  token, as a killed process would, or cut the connection to a second laptop
+  then, and check that a request needing a refresh
   waits while the token moves, and that a move waits for a refresh.
 
 ### The driver
@@ -114,6 +115,13 @@ running Hub, or a second laptop's state.
   its own (`peer_transfer_tests.rs`, `sync_e2e.rs`). An older build that opens
   a newer database finds no token for a fenced account
   (`custody_moves_tests.rs`).
+- A push the Hub can't save to `hub.toml`, and one it refuses: the Hub stores
+  nothing, and the source gets its token back (`sync_e2e.rs`).
+- A second laptop that can't apply what it was sent refuses the transfer
+  itself, and the source gets its token back (`peer_transfer_tests.rs`). In
+  the model only a Hub refuses.
+- A transfer already decided, repeated after the destination's account got
+  another credential: that one stays (`sync_e2e.rs`).
 - `latch custody take-back`, which a person uses to end a fence without an
   answer. It gives up `oneAuthority` if the other machine has the token, and
   says so (`custody_hold_e2e.rs`).
@@ -127,6 +135,9 @@ running Hub, or a second laptop's state.
   same holds for a Hub that goes back to a build without transfer IDs, if a
   push from before that arrives late.
 - **`--keep-oauth`** copies the token on purpose, and warns about it.
+- **A sending laptop killed during `latch send`** is not tested: its sender runs
+  on after the driver stops waiting for it. Its fence is on disk by then, and
+  `moving_tests.rs` checks that a fence outlives its process.
 - **Not modelled:** a provider that revokes the whole session when a retired
   token is used; a process killed between the provider's answer and the store,
   which loses the token under any protocol; one command that begins on each

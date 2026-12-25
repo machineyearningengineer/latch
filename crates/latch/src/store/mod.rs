@@ -330,23 +330,7 @@ impl Store {
 
     /// Inserts or updates an account for `(owner_id, route_key)` and returns the current row.
     pub fn upsert_account(&self, input: &UpsertAccount<'_>) -> Result<AccountRow, StoreError> {
-        let new_id = *Uuid::now_v7().as_bytes();
-        self.conn.execute(
-            queries::UPSERT_ACCOUNT,
-            params![
-                new_id.as_slice(),
-                input.owner_id.as_slice(),
-                input.route_key,
-                input.kind,
-                input.destination_origin,
-                input.issuer,
-                input.token_origin,
-                input.config_json,
-                input.now_ms,
-            ],
-        )?;
-        self.get_account(input.owner_id, input.route_key)?
-            .ok_or_else(|| StoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows))
+        upsert_account(&self.conn, input)
     }
 
     /// Fetches an account by `(owner_id, route_key)`.
@@ -355,14 +339,7 @@ impl Store {
         owner_id: [u8; 16],
         route_key: &str,
     ) -> Result<Option<AccountRow>, StoreError> {
-        self.conn
-            .query_row(
-                queries::SELECT_ACCOUNT_BY_OWNER_ROUTE,
-                params![owner_id.as_slice(), route_key],
-                map_account_row,
-            )
-            .optional()?
-            .transpose()
+        get_account(&self.conn, owner_id, route_key)
     }
 
     /// Lists all accounts belonging to `owner_id`, ordered by `route_key`.
@@ -450,17 +427,6 @@ impl Store {
         };
         tx.commit()?;
         Ok(outcome)
-    }
-
-    /// Deletes stored secret material for `account_id` (used on revoke/logout), a token fenced
-    /// for a move included.
-    pub fn delete_secret(&self, account_id: [u8; 16]) -> Result<bool, StoreError> {
-        let fenced = self.drop_fence(account_id)?;
-        let affected = self.conn.execute(
-            queries::DELETE_ACCOUNT_SECRET,
-            params![account_id.as_slice()],
-        )?;
-        Ok(affected > 0 || fenced)
     }
 
     /// Deletes the account's secret only if it is still `ciphertext`. A login or refresh since
@@ -637,6 +603,40 @@ fn map_event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<EventRecord
 
 pub(crate) fn decode_uuid(bytes: &[u8], col: &'static str) -> Result<[u8; 16], StoreError> {
     bytes.try_into().map_err(|_| StoreError::InvalidUuid(col))
+}
+
+fn upsert_account(conn: &Connection, input: &UpsertAccount<'_>) -> Result<AccountRow, StoreError> {
+    let new_id = *Uuid::now_v7().as_bytes();
+    conn.execute(
+        queries::UPSERT_ACCOUNT,
+        params![
+            new_id.as_slice(),
+            input.owner_id.as_slice(),
+            input.route_key,
+            input.kind,
+            input.destination_origin,
+            input.issuer,
+            input.token_origin,
+            input.config_json,
+            input.now_ms,
+        ],
+    )?;
+    get_account(conn, input.owner_id, input.route_key)?
+        .ok_or_else(|| StoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows))
+}
+
+fn get_account(
+    conn: &Connection,
+    owner_id: [u8; 16],
+    route_key: &str,
+) -> Result<Option<AccountRow>, StoreError> {
+    conn.query_row(
+        queries::SELECT_ACCOUNT_BY_OWNER_ROUTE,
+        params![owner_id.as_slice(), route_key],
+        map_account_row,
+    )
+    .optional()?
+    .transpose()
 }
 
 /// Stores the secret over whatever the account has.

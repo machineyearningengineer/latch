@@ -23,9 +23,9 @@ use zeroize::Zeroizing;
 
 use crate::config::{RouteKind, StatePaths, UserConfig};
 use crate::custody::crypto::MasterKey;
-use crate::custody::moving::{Decisions, Moving, NotMoved};
+use crate::custody::moving::{Decisions, Moving, NotMoved, failed};
 use crate::custody::oauth::now_unix_ms;
-use crate::store::custody_moves::{Decision, Destination, Offered};
+use crate::store::custody_moves::{Decision, Destination, Offered, Receiving};
 use crate::store::{Store, UpsertAccount};
 
 pub use crate::peer_transfer::{
@@ -155,8 +155,14 @@ pub(crate) async fn prepare_local_bundle(
         ExportTo::Peer(Ok(destination)) => moving.fence(paths, destination)?,
         ExportTo::Peer(Err(reason)) => moving.decline(reason),
     }
-    let prepared = read_local_bundle(paths, master_key, &cfg, &mut moving)?;
-    Ok((prepared, moving))
+    match read_local_bundle(paths, master_key, &cfg, &mut moving) {
+        Ok(prepared) => Ok((prepared, moving)),
+        Err(e) => {
+            let unsent = moving.unsent();
+            let (moved, not_moved) = moving.settle(paths, &unsent);
+            Err(failed(&e, &moved, &not_moved))
+        }
+    }
 }
 
 fn read_local_bundle(
@@ -330,23 +336,35 @@ pub(crate) fn decide_local_bundle(
     let presets_restored = write_presets_dir(&paths.root.join("presets"), &bundle.presets)?;
 
     // Last, and all or none, so that after an error every transfer can be refused.
-    let mut secrets = Vec::new();
-    let mut offered = Vec::new();
+    let mut decisions = Decisions::new();
+    let receiving = store.receive().map_err(|e| e.to_string())?;
     for entry in bundle.static_secrets.iter().chain(&bundle.oauth_secrets) {
-        let (account_id, ciphertext) = sealed_entry(&store, master_key, owner_id, entry, now)?;
-        match bundle.transfers.get(&entry.route_key) {
-            Some(transfer_id) if entry.kind == "oauth2" => offered.push(Offered {
-                transfer_id: *transfer_id,
-                account_id,
-                ciphertext,
-            }),
-            _ => secrets.push((account_id, ciphertext)),
+        let transfer_id = bundle.transfers.get(&entry.route_key).copied();
+        let transfer_id = transfer_id.filter(|_| entry.kind == "oauth2");
+        // One already decided changes nothing: the account may have another credential since.
+        if let Some(id) = transfer_id
+            && let Some(decision) = receiving.decided(id).map_err(|e| e.to_string())?
+        {
+            decisions.insert(id, decision);
+            continue;
+        }
+        let (account_id, ciphertext) = sealed_entry(&receiving, master_key, owner_id, entry, now)?;
+        match transfer_id {
+            Some(transfer_id) => {
+                let offer = Offered {
+                    transfer_id,
+                    account_id,
+                    ciphertext,
+                };
+                let decision = receiving.take(&offer, now).map_err(|e| e.to_string())?;
+                decisions.insert(transfer_id, decision);
+            }
+            None => receiving
+                .put_secret(account_id, &ciphertext, now)
+                .map_err(|e| e.to_string())?,
         }
     }
-    let taken = store
-        .take(&offered, &secrets, now)
-        .map_err(|e| e.to_string())?;
-    let decisions: Decisions = offered.iter().map(|o| o.transfer_id).zip(taken).collect();
+    receiving.commit().map_err(|e| e.to_string())?;
     let refused = |route: &str| {
         let id = bundle.transfers.get(route);
         id.and_then(|id| decisions.get(id)) == Some(&Decision::Refused)
@@ -379,13 +397,13 @@ pub(crate) fn decide_local_bundle(
 
 /// The entry's account, and its secret sealed for that account.
 fn sealed_entry(
-    store: &Store,
+    receiving: &Receiving<'_>,
     master_key: &MasterKey,
     owner_id: [u8; 16],
     entry: &ClonedSecretEntry,
     now: i64,
 ) -> Result<([u8; 16], Vec<u8>), String> {
-    let acct = store
+    let acct = receiving
         .upsert_account(&UpsertAccount {
             owner_id,
             route_key: &entry.route_key,

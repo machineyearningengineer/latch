@@ -21,7 +21,7 @@ use crate::custody::moving::{Decisions, Moving, failed};
 use crate::custody::oauth::now_unix_ms;
 use crate::hub::custody_sync::{
     CredentialKind, HubCustodyPushRequest, HubCustodyPushResponse, HubMetaPullResponse,
-    LocalPullReport, LocalPushReport, PushRouteSpec, is_safe_preset_filename,
+    LocalPullReport, LocalPushReport, MAX_PUSH_ROUTES, PushRouteSpec, is_safe_preset_filename,
 };
 use crate::pipe::tunnel::{
     HubH2Client, PairedHubSession, load_sealed_hub_session, save_sealed_hub_session,
@@ -117,7 +117,11 @@ pub async fn push_routes_to_hub(
     let mut moving = if dry_run {
         Moving::default()
     } else {
-        Moving::lock(paths, cfg.routes.keys().filter(|k| chosen(k))).await?
+        // A route with no URL is only pushed by name, which fails and settles an earlier move.
+        let pushed = cfg.routes.iter().filter(|(key, route)| {
+            chosen(key) && (route.url.is_some() || !route_filter.is_empty())
+        });
+        Moving::lock(paths, pushed.map(|(key, _)| key)).await?
     };
     if keep_oauth {
         moving.skip_fenced(paths)?;
@@ -143,6 +147,11 @@ pub async fn push_routes_to_hub(
         keep_oauth,
         &mut moving,
     );
+    // What this move fenced works here again if nothing was sent, whatever the Hub answers.
+    let unsent = match &read {
+        Ok(routes) if !routes.is_empty() => Decisions::new(),
+        _ => moving.unsent(),
+    };
     let sent = match read {
         Ok(routes) if routes.is_empty() => {
             Err("no pushable HTTP/MCP routes matched locally".to_owned())
@@ -160,7 +169,8 @@ pub async fn push_routes_to_hub(
     let response = match sent {
         Ok(response) => response,
         Err(e) => {
-            let decisions = call_off(&sess, moving.transfers()).await;
+            let mut decisions = call_off(&sess, moving.transfers()).await;
+            decisions.extend(unsent);
             let (moved, not_moved) = moving.settle(paths, &decisions);
             return Err(failed(&e, &moved, &not_moved));
         }
@@ -207,18 +217,21 @@ fn destination(hub: &HubMetaPullResponse, alias: &str) -> Result<Option<Destinat
 }
 
 /// Asks the Hub to refuse the transfers of a push that failed. Its answer says which it had
-/// taken. None if it doesn't answer.
+/// taken. None from where it stops answering.
 async fn call_off(sess: &PairedHubSession, transfers: Vec<Uuid>) -> Decisions {
-    if transfers.is_empty() {
-        return Decisions::new();
+    let mut decisions = Decisions::new();
+    for some in transfers.chunks(MAX_PUSH_ROUTES) {
+        let request = HubCustodyPushRequest {
+            dry_run: false,
+            routes: Vec::new(),
+            cancel: some.to_vec(),
+        };
+        match send_custody_push(sess, &request, CANCEL_TIMEOUT).await {
+            Ok(answer) => decisions.extend(answer.cancelled),
+            Err(_) => break,
+        }
     }
-    let request = HubCustodyPushRequest {
-        dry_run: false,
-        routes: Vec::new(),
-        cancel: transfers,
-    };
-    let answer = send_custody_push(sess, &request, CANCEL_TIMEOUT).await;
-    answer.map(|r| r.cancelled).unwrap_or_default()
+    decisions
 }
 
 /// The chosen routes with their credentials, as the Hub takes them. `moving` learns which OAuth

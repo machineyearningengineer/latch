@@ -17,13 +17,16 @@ use latch::config::{RouteConfig, StatePaths, UserConfig};
 use latch::custody::OAuthTokenSet;
 use latch::custody::crypto::load_or_create_master_key;
 use latch::custody::oauth::now_unix_ms;
-use latch::hub::custody_sync::{pull_hub_metadata, push_routes_to_hub};
+use latch::hub::custody_sync::{
+    CredentialKind, PushRouteSpec, pull_hub_metadata, push_routes_to_hub, push_single_route_to_hub,
+};
 use latch::hub::server::start_hub_server;
 use latch::local_clone::{
     LocalExportOptions, create_local_backup, receive_peer_transfer, restore_local_backup,
     start_peer_transfer_server,
 };
 use latch::pipe::tunnel::{HubH2Client, load_sealed_hub_session, pair_with_hub};
+use latch::store::custody_moves::Decision;
 use latch::store::{Store, UpsertAccount};
 use latch::web_intake::{WebIntakeOptions, WebIntakeOutcome, start_web_intake};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -450,6 +453,201 @@ routes = ["*"]
 
     let _ = hub.state.shutdown_tx.send(true);
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// A Hub with no routes, and the laptop of its owner paired with it as `team`.
+struct Paired {
+    tmp: PathBuf,
+    hub_toml: PathBuf,
+    hub: latch::hub::server::RunningHub,
+    paths: StatePaths,
+    mk: latch::custody::crypto::MasterKey,
+}
+
+impl Paired {
+    async fn new(tag: &str) -> Self {
+        let tmp = short_tmp_dir(tag);
+        let hub_state = tmp.join("hub-state");
+        std::fs::create_dir_all(&hub_state).unwrap();
+        let hub_toml = tmp.join("hub.toml");
+        std::fs::write(
+            &hub_toml,
+            "[hub]\nbind = \"127.0.0.1:0\"\n[[members]]\nsubject = \"alice\"\nrole = \"owner\"\nroutes = [\"*\"]\n",
+        )
+        .unwrap();
+        let hub = start_hub_server(
+            hub_state.clone(),
+            hub_toml.clone(),
+            Some("127.0.0.1:0".parse().unwrap()),
+            Some(&hub_state.join("master.key")),
+        )
+        .await
+        .unwrap();
+        let (_, code) = hub
+            .state
+            .pairings
+            .lock()
+            .unwrap()
+            .create_slot(
+                "alice".to_owned(),
+                "owner".to_owned(),
+                &hub.state.hub_pk(),
+                now_unix_ms(),
+                Some("111-222"),
+            )
+            .unwrap();
+        let home = tmp.join("alice");
+        let key_file = home.join("master.key");
+        let paths = StatePaths::from_root(home.clone(), Some(key_file.clone()));
+        pair_with_hub(
+            &format!("{code}@127.0.0.1:{}", hub.addr.port()),
+            &paths,
+            Some("team"),
+            Some(&hub.cert_pem),
+        )
+        .await
+        .unwrap();
+        let mk = load_or_create_master_key(&home, Some(&key_file)).unwrap();
+        Self {
+            tmp,
+            hub_toml,
+            hub,
+            paths,
+            mk,
+        }
+    }
+
+    /// The Hub's account for a route, and its secret in the clear.
+    fn on_hub(&self, route: &str) -> Option<(latch::store::AccountRow, String)> {
+        let state = &self.hub.state;
+        let store = Store::open(&state.db_path).unwrap();
+        let account = store.get_account(state.hub_owner_id, route).unwrap()?;
+        let sealed = store.get_secret(account.id).unwrap()?.ciphertext;
+        let plain = state.master_key.unseal(&account.id, &sealed).unwrap();
+        Some((account, String::from_utf8(plain.to_vec()).unwrap()))
+    }
+}
+
+/// A Hub that can't replace `hub.toml`, as when it is mounted into a container as a single file,
+/// stores nothing of a push that adds a route, and the laptop's login stays in use.
+#[tokio::test]
+async fn a_hub_that_cannot_save_the_route_takes_no_login() {
+    let team = Paired::new("roconf").await;
+    let Paired {
+        tmp,
+        hub_toml,
+        paths,
+        mk,
+        ..
+    } = &team;
+    let url = "https://mcp.example";
+    let account = seed_local_oauth_route(paths, mk, "linear", url, "at-1", "rt-1");
+    let push = || push_routes_to_hub(paths, mk, "team", &[], false, false);
+    let laptop = Store::open(&paths.db_file).unwrap();
+    // Nothing can be renamed over a directory, whoever runs this.
+    let aside = tmp.join("aside.toml");
+    std::fs::rename(hub_toml, &aside).unwrap();
+    std::fs::create_dir(hub_toml).unwrap();
+    let err = push().await.unwrap_err();
+    assert!(err.contains("it stored nothing"), "{err}");
+    assert!(err.contains("It works here as before"), "{err}");
+    assert!(laptop.get_secret(account).unwrap().is_some(), "{err}");
+    assert!(
+        team.on_hub("linear").is_none(),
+        "the hub kept a login with no route"
+    );
+    assert!(team.hub.state.current_config().routes.is_empty());
+    let left = std::fs::read_dir(tmp).unwrap().flatten();
+    let left = left.filter(|e| e.file_name().to_string_lossy().contains(".tmp"));
+    assert_eq!(left.count(), 0, "a temporary file was left behind");
+
+    // The same push works once the Hub can save the route.
+    std::fs::remove_dir(hub_toml).unwrap();
+    std::fs::rename(&aside, hub_toml).unwrap();
+    assert_eq!(push().await.unwrap().oauth_handed_off, ["linear"]);
+    assert!(laptop.get_secret(account).unwrap().is_none());
+    assert!(team.on_hub("linear").unwrap().1.contains("rt-1"));
+    assert!(std::fs::read_to_string(hub_toml).unwrap().contains(url));
+
+    // A login for a route hub.toml already has leaves the file alone.
+    seed_local_oauth_route(&paths, &mk, "linear", url, "at-2", "rt-2");
+    std::fs::rename(hub_toml, &aside).unwrap();
+    std::fs::create_dir(hub_toml).unwrap();
+    assert_eq!(push().await.unwrap().oauth_handed_off, ["linear"]);
+    assert!(team.on_hub("linear").unwrap().1.contains("rt-2"));
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+/// A transfer the Hub has already decided changes nothing when it comes again: by then the route
+/// may have another credential.
+#[tokio::test]
+async fn a_repeated_transfer_leaves_a_newer_credential_alone() {
+    let team = Paired::new("again").await;
+    let url = "https://mcp.example";
+    let push = |kind, secret: &str, transfer_id| {
+        let spec = PushRouteSpec {
+            key: "linear".to_owned(),
+            kind: "http".to_owned(),
+            url: url.to_owned(),
+            auth_header: None,
+            auth_prefix: None,
+            budget_micros: None,
+            allow_unpriced: false,
+            allow_loopback: false,
+            blocked_tools: Vec::new(),
+            credential_kind: kind,
+            secret_value: Some(secret.to_owned()),
+            issuer: None,
+            token_origin: None,
+            config_json: "{}".to_owned(),
+            transfer_id,
+        };
+        push_single_route_to_hub(&team.paths, &team.mk, "team", spec)
+    };
+    let id = Some(uuid::Uuid::now_v7());
+    push(CredentialKind::Oauth2, "login", id).await.unwrap();
+    assert_eq!(team.on_hub("linear").unwrap().0.kind, "oauth2");
+    push(CredentialKind::ApiKey, "key", None).await.unwrap();
+
+    let again = push(CredentialKind::Oauth2, "login", id).await.unwrap();
+    assert_eq!(again.results[0].decided, Some(Decision::Took));
+    let (account, secret) = team.on_hub("linear").unwrap();
+    assert_eq!((account.kind.as_str(), secret.as_str()), ("api-key", "key"));
+    let _ = std::fs::remove_dir_all(&team.tmp);
+}
+
+/// A push fences only what it sends, and gives every login back when the Hub refuses the push,
+/// also when there are more than one request may name.
+#[tokio::test]
+async fn a_refused_push_gives_every_login_back() {
+    let team = Paired::new("many").await;
+    let Paired { paths, mk, .. } = &team;
+    let url = "https://mcp.example";
+    let mut accounts = Vec::new();
+    for n in 0..65 {
+        let route = format!("r{n}");
+        accounts.push(seed_local_oauth_route(paths, mk, &route, url, "at", "rt"));
+    }
+    let stored = || {
+        let store = Store::open(&paths.db_file).unwrap();
+        let stored = |id: &&[u8; 16]| store.get_secret(**id).unwrap().is_some();
+        accounts.iter().filter(stored).count()
+    };
+    let push = || push_routes_to_hub(paths, mk, "team", &[], false, false);
+    let err = push().await.unwrap_err();
+    assert!(err.contains("maximum 64 routes"), "{err}");
+    assert_eq!(stored(), 65, "{err}");
+
+    // The route of the last account now runs a command, which is not pushed.
+    let mut cfg = UserConfig::load(&paths.config_file).unwrap();
+    let route = cfg.routes.get_mut("r64").unwrap();
+    (route.kind, route.url, route.command) = ("mcp".to_owned(), None, Some("true".to_owned()));
+    cfg.save(&paths.config_file).unwrap();
+    let report = push().await.unwrap();
+    assert_eq!(report.oauth_handed_off.len(), 64);
+    assert!(report.oauth_not_moved.is_empty(), "{report:?}");
+    assert_eq!(stored(), 1);
+    let _ = std::fs::remove_dir_all(&team.tmp);
 }
 
 #[tokio::test]

@@ -16,7 +16,7 @@ use super::queries_custody::{
     DELETE_FENCE, INSERT_DECISION, INSERT_FENCE, INSERT_MACHINE, LIST_FENCES, MOVES_DDL,
     SELECT_DECISION, SELECT_FENCE, SELECT_MACHINE,
 };
-use super::{Store, StoreError};
+use super::{AccountRow, Store, StoreError, UpsertAccount};
 
 /// What a destination decided about one transfer, for good.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +46,8 @@ pub struct Fence {
     pub destination: Destination,
     pub ciphertext: Vec<u8>,
     pub created_at_ms: i64,
+    /// Made by this call to [`Store::fence`], so no machine was offered the token yet.
+    pub fresh: bool,
 }
 
 /// A token offered to this machine, sealed for its account here.
@@ -66,6 +68,7 @@ fn fence(row: &rusqlite::Row<'_>) -> rusqlite::Result<Fence> {
         },
         ciphertext: row.get(4)?,
         created_at_ms: row.get(5)?,
+        fresh: false,
     })
 }
 
@@ -120,6 +123,7 @@ impl Store {
                     destination: destination.clone(),
                     ciphertext,
                     created_at_ms: now_ms,
+                    fresh: true,
                 };
                 // A fence beside a stored token is from before a new login.
                 tx.execute(DELETE_FENCE, [account_id.as_slice()])?;
@@ -190,60 +194,56 @@ impl Store {
         Ok(true)
     }
 
-    /// Drops the account's fence, and the token in it, if there is one.
-    pub(crate) fn drop_fence(&self, account_id: [u8; 16]) -> Result<bool, StoreError> {
-        self.conn.execute_batch(MOVES_DDL)?;
-        Ok(self.conn.execute(DELETE_FENCE, [account_id.as_slice()])? > 0)
+    /// Stores a new login's token over whatever the account has. An older token held for a move
+    /// is of no more use, and goes with it, so a move that starts now finds one or the other.
+    pub(crate) fn log_in(
+        &mut self,
+        account_id: [u8; 16],
+        ciphertext: &[u8],
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        let receiving = self.receive()?;
+        receiving.put_secret(account_id, ciphertext, now_ms)?;
+        receiving
+            .tx
+            .execute(DELETE_FENCE, [account_id.as_slice()])?;
+        receiving.commit()
     }
 
-    /// Decides every offered transfer and stores `secrets`, or does nothing at all. A transfer
-    /// not seen before is taken: its token replaces whatever its account has. One already
-    /// decided changes nothing.
+    /// Deletes stored secret material for `account_id` (used on revoke/logout), a token fenced
+    /// for a move included.
+    pub fn delete_secret(&self, account_id: [u8; 16]) -> Result<bool, StoreError> {
+        self.conn.execute_batch(MOVES_DDL)?;
+        // Its first statement writes, so no move can fence the token in between.
+        let tx = self.conn.unchecked_transaction()?;
+        let fenced = tx.execute(DELETE_FENCE, [account_id.as_slice()])?;
+        let stored = tx.execute(q::DELETE_ACCOUNT_SECRET, [account_id.as_slice()])?;
+        tx.commit()?;
+        Ok(fenced + stored > 0)
+    }
+
+    /// Starts taking what another machine sent. Nothing is stored until [`Receiving::commit`].
+    pub(crate) fn receive(&mut self) -> Result<Receiving<'_>, StoreError> {
+        Ok(Receiving { tx: self.moves()? })
+    }
+
+    /// Decides every offered transfer and stores `secrets`.
+    #[cfg(test)]
     pub(crate) fn take(
         &mut self,
         offered: &[Offered],
         secrets: &[([u8; 16], Vec<u8>)],
         now_ms: i64,
     ) -> Result<Vec<Decision>, StoreError> {
-        let tx = self.moves()?;
+        let receiving = self.receive()?;
         let mut decisions = Vec::with_capacity(offered.len());
         for offer in offered {
-            let decision = if let Some(decision) = decided(&tx, offer.transfer_id)? {
-                decision
-            } else {
-                super::put_secret(&tx, offer.account_id, &offer.ciphertext, now_ms)?;
-                tx.execute(DELETE_FENCE, [offer.account_id.as_slice()])?;
-                tx.execute(
-                    INSERT_DECISION,
-                    params![offer.transfer_id.as_bytes(), true, now_ms],
-                )?;
-                Decision::Took
-            };
-            decisions.push(decision);
+            decisions.push(receiving.take(offer, now_ms)?);
         }
         for (account_id, ciphertext) in secrets {
-            super::put_secret(&tx, *account_id, ciphertext, now_ms)?;
+            receiving.put_secret(*account_id, ciphertext, now_ms)?;
         }
-        tx.commit()?;
-        Ok(decisions)
-    }
-
-    /// Refuses every transfer not decided yet, for good, and says what each is.
-    pub(crate) fn refuse(
-        &mut self,
-        transfers: &[Uuid],
-        now_ms: i64,
-    ) -> Result<Vec<Decision>, StoreError> {
-        let tx = self.moves()?;
-        let mut decisions = Vec::with_capacity(transfers.len());
-        for id in transfers {
-            let decision = decided(&tx, *id)?;
-            if decision.is_none() {
-                tx.execute(INSERT_DECISION, params![id.as_bytes(), false, now_ms])?;
-            }
-            decisions.push(decision.unwrap_or(Decision::Refused));
-        }
-        tx.commit()?;
+        receiving.commit()?;
         Ok(decisions)
     }
 
@@ -256,6 +256,68 @@ impl Store {
             .conn
             .query_row(SELECT_MACHINE, [], |r| r.get::<_, [u8; 16]>(0))?;
         Ok(Uuid::from_bytes(id).to_string())
+    }
+}
+
+/// One push or bundle being stored: all of it on [`Self::commit`], none of it if dropped. Holds
+/// the store's write lock, so what is received is stored one at a time.
+pub(crate) struct Receiving<'a> {
+    tx: Transaction<'a>,
+}
+
+impl Receiving<'_> {
+    pub(crate) fn upsert_account(
+        &self,
+        input: &UpsertAccount<'_>,
+    ) -> Result<AccountRow, StoreError> {
+        super::upsert_account(&self.tx, input)
+    }
+
+    /// Stores the secret over whatever its account has.
+    pub(crate) fn put_secret(
+        &self,
+        account_id: [u8; 16],
+        ciphertext: &[u8],
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        Ok(super::put_secret(&self.tx, account_id, ciphertext, now_ms)?)
+    }
+
+    /// What was decided about a transfer, if anything was.
+    pub(crate) fn decided(&self, transfer_id: Uuid) -> Result<Option<Decision>, StoreError> {
+        Ok(decided(&self.tx, transfer_id)?)
+    }
+
+    /// Decides one transfer. One not seen before is taken: its token replaces whatever its
+    /// account has. One already decided changes nothing.
+    pub(crate) fn take(&self, offer: &Offered, now_ms: i64) -> Result<Decision, StoreError> {
+        if let Some(decision) = decided(&self.tx, offer.transfer_id)? {
+            return Ok(decision);
+        }
+        self.put_secret(offer.account_id, &offer.ciphertext, now_ms)?;
+        self.tx
+            .execute(DELETE_FENCE, [offer.account_id.as_slice()])?;
+        self.tx.execute(
+            INSERT_DECISION,
+            params![offer.transfer_id.as_bytes(), true, now_ms],
+        )?;
+        Ok(Decision::Took)
+    }
+
+    /// Refuses a transfer not decided yet, for good, and says what it is.
+    pub(crate) fn refuse(&self, transfer_id: Uuid, now_ms: i64) -> Result<Decision, StoreError> {
+        if let Some(decision) = decided(&self.tx, transfer_id)? {
+            return Ok(decision);
+        }
+        self.tx.execute(
+            INSERT_DECISION,
+            params![transfer_id.as_bytes(), false, now_ms],
+        )?;
+        Ok(Decision::Refused)
+    }
+
+    pub(crate) fn commit(self) -> Result<(), StoreError> {
+        Ok(self.tx.commit()?)
     }
 }
 

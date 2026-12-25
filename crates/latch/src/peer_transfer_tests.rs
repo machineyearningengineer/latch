@@ -175,3 +175,54 @@ async fn an_older_sender_keeps_its_login() {
     assert!(report.oauth_restored.is_empty());
     assert!(new.has("openai") && !new.has("linear"));
 }
+
+/// `from` sends everything to `to`, logins included.
+async fn send(from: &Laptop, to: &Laptop) -> (Result<LocalExportReport, String>, bool) {
+    let handle = start_peer_transfer_server(
+        from.paths.clone(),
+        from.key.clone(),
+        "127.0.0.1:0".parse().unwrap(),
+        PEER_WAIT,
+        LocalExportOptions {
+            route_filter: Vec::new(),
+            move_oauth: true,
+        },
+        Some(CODE),
+    )
+    .await
+    .unwrap();
+    let target = format!("{CODE}@{}", handle.addr);
+    let received = receive_peer_transfer(&target, &to.paths, &to.key, false).await;
+    (handle.result_rx.await.unwrap(), received.is_ok())
+}
+
+/// A receiver that can't apply the bundle refuses the login for good, and says so.
+#[tokio::test]
+async fn a_receiver_that_fails_gives_the_login_back() {
+    let (from, to) = (Laptop::with_secrets(), Laptop::new());
+    std::fs::write(&to.paths.config_file, "not toml").unwrap();
+    let (sent, received) = send(&from, &to).await;
+    let err = sent.unwrap_err();
+    assert!(!received);
+    assert!(err.contains("did not take it"), "{err}");
+    assert!(from.has("linear") && from.holds_none(), "{err}");
+    assert!(!to.has("linear") && !to.has("openai"));
+}
+
+/// A secret that can't be read stops the move before anything is sent, and every login stays in
+/// use.
+#[tokio::test]
+async fn a_login_that_was_never_sent_stays_in_use() {
+    let (from, to) = (Laptop::with_secrets(), Laptop::new());
+    let mut store = Store::open(&from.paths.db_file).unwrap();
+    let owner = store.ensure_local_owner(1).unwrap();
+    let key = store.get_account(owner, "openai").unwrap().unwrap();
+    store
+        .take(&[], &[(key.id, b"unreadable".to_vec())], 2)
+        .unwrap();
+    let (sent, received) = send(&from, &to).await;
+    let err = sent.unwrap_err();
+    assert!(!received);
+    assert!(err.contains("openai") && err.contains("'linear'"), "{err}");
+    assert!(from.has("linear") && from.holds_none(), "{err}");
+}

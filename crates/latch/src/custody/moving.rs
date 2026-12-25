@@ -232,6 +232,16 @@ impl Moving {
         fences.map(|f| f.transfer_id).collect()
     }
 
+    /// The decisions if nothing was sent after all: a token fenced for this move works here
+    /// again. One held for an earlier move is not in it.
+    pub(crate) fn unsent(&self) -> Decisions {
+        let fences = self.tokens.iter().filter_map(|t| t.fence.as_ref());
+        fences
+            .filter(|f| f.fresh)
+            .map(|f| (f.transfer_id, Decision::Refused))
+            .collect()
+    }
+
     /// Settles each offered token by its decision. Returns the routes that moved and those that
     /// did not. A token with no decision stays fenced.
     pub(crate) fn settle(
