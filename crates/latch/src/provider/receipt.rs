@@ -105,8 +105,9 @@ fn objects(receipt: &Value) -> bool {
     receipt.is_object() && !nested.iter().any(|k| receipt[*k].is_array())
 }
 
-/// Reads one `receipt`, whose JSON is `shape`, strictly. The error is a SEAM tag.
-fn decode(line: &[u8], shape: &Value) -> Result<Receipt, &'static str> {
+/// Reads one `receipt`, whose JSON is `shape`, strictly. It may name a caller only if `callers`,
+/// which both sides agreed. The error is a SEAM tag.
+fn decode(line: &[u8], shape: &Value, callers: bool) -> Result<Receipt, &'static str> {
     if !objects(&shape["receipt"]) {
         return Err(INVALID);
     }
@@ -115,8 +116,8 @@ fn decode(line: &[u8], shape: &Value) -> Result<Receipt, &'static str> {
     if !receipt.valid() {
         return Err(INVALID);
     }
-    // latch offers neither `seam.money` nor `seam.caller_meta`.
-    if receipt.evidence.is_some() || receipt.caller.is_some() {
+    // latch does not offer `seam.money`.
+    if receipt.evidence.is_some() || (receipt.caller.is_some() && !callers) {
         return Err("meaning.no_common_capability");
     }
     Ok(receipt)
@@ -150,9 +151,10 @@ pub(super) fn take(
     host_kid: &str,
     line: &[u8],
     shape: &Value,
+    callers: bool,
     now_ms: i64,
 ) -> Result<Result<Value, &'static str>, StoreError> {
-    let receipt = match decode(line, shape) {
+    let receipt = match decode(line, shape, callers) {
         Ok(receipt) => receipt,
         Err(tag) => return Ok(Err(tag)),
     };
@@ -181,6 +183,7 @@ pub(super) fn take(
         outcome: receipt.outcome.r#type,
         reason: receipt.outcome.reason,
         approval_id: receipt.approval_id,
+        acp_session: receipt.caller.and_then(|c| c.session),
         at_ms: number(receipt.at_ms),
         received_at_ms: now_ms,
     })?;

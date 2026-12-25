@@ -242,10 +242,7 @@ pub(super) fn gate_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BrowserGate>
 impl Store {
     /// Creates the browser policy tables if they are missing.
     pub fn ensure_browser_tables(&self) -> Result<(), StoreError> {
-        self.conn.execute_batch(BROWSER_DDL)?;
-        self.conn
-            .execute_batch(super::queries_browser::BROWSER_LEASE_DDL)?;
-        Ok(())
+        super::schema::add_browser_tables(&self.conn)
     }
 
     /// The classes live grants cover for the agent, Identity and origin.

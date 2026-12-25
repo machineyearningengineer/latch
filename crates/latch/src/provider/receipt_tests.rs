@@ -35,7 +35,7 @@ fn fixtures() -> Vec<Value> {
 fn agree(frame: &Value) -> bool {
     let line = frame.to_string().into_bytes();
     let tag = if frame["type"] == "receipt" {
-        decode(&line, frame).err()
+        decode(&line, frame, false).err()
     } else {
         Some(unasked(&line, frame))
     };

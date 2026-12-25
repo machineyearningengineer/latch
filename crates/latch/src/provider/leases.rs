@@ -54,7 +54,7 @@ pub struct Wanted {
     /// The adapter's own key, in base64url: only its holder can use the lease.
     pub session_key: String,
     pub agent: Option<String>,
-    /// `None`: every Identity the grant covers.
+    /// `None`: every Identity the grant names exactly.
     pub identities: Option<Vec<String>>,
     pub scopes: Vec<String>,
 }
@@ -123,12 +123,26 @@ impl LeaseIssuer {
         wanted: &Wanted,
         now_ms: i64,
     ) -> Result<Issued, Refused> {
+        let identities = match &wanted.identities {
+            Some(named) => named.clone(),
+            None => grant.exact_identities(),
+        };
+        if identities.is_empty() {
+            // `seam/v1` has no reason of its own for this, so only the log can say it.
+            eprintln!(
+                "latch: no browser lease: the grant for {} covers Identities only by prefix ({}), \
+                 so the request must name one",
+                grant.agent,
+                grant.identities.join(",")
+            );
+            return Err(Refused::NotGranted);
+        }
         let lease = BrowserLease {
             id: uuid::Uuid::now_v7().simple().to_string(),
             grant_id: grant.id,
             session,
             agent: grant.agent,
-            identities: wanted.identities.clone().unwrap_or(grant.identities),
+            identities,
             scopes: wanted.scopes.clone(),
             issued_at_ms: (now_ms - CLOCK_SKEW_MS).max(grant.created_at_ms),
             expires_at_ms: (now_ms + LEASE_MS).min(grant.expires_at_ms),
