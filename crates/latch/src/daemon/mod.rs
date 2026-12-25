@@ -102,7 +102,13 @@ async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String
     // Held for each reply due, so a daemon being replaced writes them all first.
     let replies: Arc<tokio::sync::RwLock<()>> = Arc::default();
     let (stop, held) = (shutdown_rx.clone(), Arc::clone(&replies));
-    let seam_task = tokio::spawn(seam_socks.serve(provider, paths.db_file.clone(), stop, held));
+    let seam_task = tokio::spawn(seam_socks.serve(
+        provider,
+        paths.db_file.clone(),
+        http_state.gates.clone(),
+        stop,
+        held,
+    ));
     let ctl_replies = Arc::clone(&replies);
     let data_replies = Arc::clone(&replies);
     let ctl_router = Arc::clone(&router);
@@ -432,7 +438,9 @@ async fn handle_ctl_conn(
     // would end. Both are stored, so they hold in the next daemon too.
     let at_once = matches!(
         request,
-        Ok(CtlRequest::Revoke { .. } | CtlRequest::DecideGate { .. })
+        Ok(CtlRequest::Revoke { .. }
+            | CtlRequest::DecideGate { .. }
+            | CtlRequest::AnswerBrowser { .. })
     ) && !*stop.borrow();
     let _active = if at_once {
         None
@@ -559,25 +567,28 @@ async fn handle_ctl_conn(
             })
             .and_then(|()| http_state.gates.decide(id, approve, http_state.owner_id))
             {
-                Ok(true) => CtlResponse::Ok {
-                    message: format!(
-                        "{} gate {gate_id}",
-                        if approve { "approved" } else { "denied" }
-                    ),
-                },
+                Ok(true) => CtlResponse::answered(&gate_id, approve),
                 Ok(false) => CtlResponse::Error {
                     code: "gate_not_pending".to_owned(),
                     message: format!("gate '{gate_id}' is not pending or has expired"),
                 },
-                Err(e) => CtlResponse::Error {
-                    code: "gate_error".to_owned(),
-                    message: e.to_string(),
-                },
+                Err(e) => CtlResponse::gate_error(&e),
             },
             Err(e) => CtlResponse::Error {
                 code: "invalid_gate_id".to_owned(),
                 message: e.to_string(),
             },
+        },
+        Ok(CtlRequest::AnswerBrowser {
+            request_id,
+            approve,
+            remember,
+        }) => match http_state
+            .gates
+            .answer_browser(peer, &request_id, approve, remember)
+        {
+            Ok(()) => CtlResponse::answered(&request_id, approve),
+            Err(e) => CtlResponse::gate_error(&e),
         },
         Ok(CtlRequest::Shutdown) => {
             let _ = shutdown_tx.send(true);

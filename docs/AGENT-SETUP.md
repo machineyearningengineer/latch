@@ -185,4 +185,6 @@ latch run --hub team --route openai --budget 1.00 -- pnpm dev
 latch gate
 ```
 
+Requests from a trusted Browser Relay host wait in the same list; answering one needs the running daemon. A step only you can do, such as signing in, can only be dismissed (`--deny`): do it in the browser.
+
 An MCP client speaking protocol 2026-07-28 that declares the Tasks extension gets a task for a gated call instead of a held request, while the daemon is running. The task waits for your decision and survives a daemon restart. Answers the client sends in `tasks/update` never decide a gate.
