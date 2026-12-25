@@ -11,7 +11,6 @@ use crate::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use http::{Method, Request, Response, StatusCode};
-use http_body_util::{BodyExt, Limited};
 use hyper::body::Incoming;
 use passkey_auth::{
     Attachment, AuthenticationState, Challenge, PasskeyCredential, RegistrationState, Webauthn,
@@ -230,11 +229,9 @@ async fn post(req: Request<Incoming>, state: &HubState) -> Result<Value, StoreEr
     if header("content-type")? != "application/json" {
         return Err(StoreError::Presence);
     }
-    let body = Limited::new(body, 65536)
-        .collect()
+    let body = crate::body::read(body, "body", crate::body::SMALL)
         .await
-        .map_err(|_| StoreError::Presence)?
-        .to_bytes();
+        .map_err(|_| StoreError::Presence)?;
     let response = serde_json::from_slice(&body).map_err(|_| StoreError::Presence)?;
     submit(state, origin, ticket, response)
 }

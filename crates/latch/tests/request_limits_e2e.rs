@@ -4,10 +4,14 @@
 #[path = "support/paired.rs"]
 mod support;
 
+use std::time::Duration;
+
 use http::{Request, StatusCode};
+use latch::hub::server::send_hub_ctl;
+use latch::hub::state::{HubCtlRequest, HubCtlResponse};
 use latch::hub::webhooks::sign_webhook_body;
 use latch::pipe::http_proxy::ProxyBody;
-use support::{Laptop, Paired, ask, unfinished};
+use support::{Laptop, Paired, ask, unfinished, within};
 
 const KIB: usize = 1024;
 
@@ -102,4 +106,92 @@ async fn a_laptop_proxy_reads_16_mib_of_a_request() {
     let (status, text) = ask(&mut client, post(body)).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{text}");
     assert!(text.contains("request body exceeds 16 MiB"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hub_waits_10_s_for_a_pairing_request() {
+    let paired = Paired::start("").await;
+    let mut client = paired.dial().await;
+    let (body, _rest) = unfinished(b"{".to_vec());
+    let post = Request::post(paired.url("/v1/pair/start"))
+        .body(body)
+        .unwrap();
+    let (status, text) = ask(&mut client, post).await;
+    assert_eq!(status, StatusCode::REQUEST_TIMEOUT, "{text}");
+    assert!(text.contains("body took too long"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hub_waits_10_s_for_an_inbox_or_passkey_request() {
+    let paired = Paired::start("").await;
+    let origin = "https://hub.example.com";
+    let path = &paired.hub.state.config_path;
+    let public = format!("[hub]\npublic_url = \"{origin}\"\n");
+    let config = std::fs::read_to_string(path).unwrap();
+    std::fs::write(path, config.replace("[hub]\n", &public)).unwrap();
+    let reloaded = send_hub_ctl(&paired.hub.ctl_sock, &HubCtlRequest::Reload).await;
+    assert!(matches!(reloaded, Ok(HubCtlResponse::Ok { .. })));
+
+    let slow = async |path: &str| {
+        let mut client = paired.dial().await;
+        let (body, _rest) = unfinished(b"{".to_vec());
+        let post = Request::post(paired.url(path))
+            .header("origin", origin)
+            .header("content-type", "application/json")
+            .header("x-latch-ticket", "ticket")
+            .body(body)
+            .unwrap();
+        ask(&mut client, post).await.0
+    };
+    let (inbox, passkey) = tokio::join!(slow("/v1/inbox/api"), slow("/v1/passkey"));
+    assert_eq!(inbox, StatusCode::REQUEST_TIMEOUT);
+    // The passkey page gets one answer for every refusal.
+    assert_eq!(passkey, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hub_stops_reading_a_request_when_its_lease_ends() {
+    let paired = Paired::start("").await;
+    let mut client = paired.dial().await;
+    for (ttl_ms, revoke, why) in [
+        (2_000, false, "lease expired"),
+        (600_000, true, "lease revoked"),
+    ] {
+        let lease = paired.child(ttl_ms);
+        let (body, _rest) = unfinished(b"half".to_vec());
+        let request = paired.signed(&lease, "POST", "/v1/up/api/size", body);
+        let end = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if revoke {
+                let id = uuid::Uuid::from_bytes(lease.id).to_string();
+                paired.hub.state.revoke_target(&id).unwrap();
+            }
+        };
+        let (answer, ()) = tokio::join!(within(8, ask(&mut client, request)), end);
+        assert_eq!(answer.0, StatusCode::FORBIDDEN, "{}", answer.1);
+        assert!(answer.1.contains(why), "{}", answer.1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_laptop_stops_reading_a_request_when_its_lease_ends() {
+    let laptop = Laptop::start().await;
+    let mut client = laptop.dial().await;
+    for (ttl_ms, revoke, why) in [
+        (2_000, false, "lease expired"),
+        (600_000, true, "lease revoked"),
+    ] {
+        let lease = laptop.lease(ttl_ms);
+        let (body, _rest) = unfinished(b"half".to_vec());
+        let request = laptop.request(&lease, "POST", "/size", body);
+        let end = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if revoke {
+                assert!(laptop.state.revoke_lease(lease.lease_id).unwrap());
+            }
+        };
+        let (answer, ()) = tokio::join!(within(8, ask(&mut client, request)), end);
+        assert_eq!(answer.0, StatusCode::FORBIDDEN, "{}", answer.1);
+        assert!(answer.1.contains(why), "{}", answer.1);
+    }
 }

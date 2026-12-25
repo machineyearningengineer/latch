@@ -36,9 +36,6 @@ use crate::pipe::http_proxy::stalled::{StreamExecutor, until_stalled};
 use crate::store::Store;
 use crate::store::m4::{NewPrincipal, PrincipalKind, PrincipalRole};
 
-/// The largest webhook payload the Hub reads, before it can check who signed it.
-const MAX_WEBHOOK_BYTES: usize = 1024 * 1024;
-
 /// Running handle returned by [`start_hub_server`] (used by CLI and integration tests).
 pub struct RunningHub {
     pub addr: SocketAddr,
@@ -525,7 +522,8 @@ async fn handle_webhook_ingest(
         .get(wh_cfg.signature_header.as_str())
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    let body = match crate::body::read(req.into_body(), "webhook body", MAX_WEBHOOK_BYTES).await {
+    let body = match crate::body::read(req.into_body(), "webhook body", crate::body::WEBHOOK).await
+    {
         Ok(body) => body,
         Err((status, msg)) => return json_error(status, &msg),
     };

@@ -169,9 +169,11 @@ async fn handle_request(
 
     let caller_headers = req.headers().clone();
     let read = crate::body::read(req.into_body(), "request body", crate::body::PROXIED);
-    let body_bytes = match read.await {
-        Ok(body) => body,
-        Err((status, msg)) => return error_response(status, &msg),
+    let expires = active_lease.verified.expires_at_ms();
+    let body_bytes = match unless_ended(&mut active_lease.revoke_rx.clone(), expires, read).await {
+        Ok(Ok(body)) => body,
+        Ok(Err((status, msg))) => return error_response(status, &msg),
+        Err(why) => return error_response(StatusCode::FORBIDDEN, why),
     };
 
     // What is forwarded is what is authorized: the digest binds the query

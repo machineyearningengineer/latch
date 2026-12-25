@@ -192,7 +192,7 @@ pub async fn handle_hub_upstream_proxy(
         return json_error(StatusCode::BAD_REQUEST, "disallowed path or traversal");
     };
 
-    let body_bytes = match crate::body::read(req.into_body(), "body", crate::body::PROXIED).await {
+    let body_bytes = match revoke::read_body(req.into_body(), &state, &caller).await {
         Ok(body) => body,
         Err((status, msg)) => return json_error(status, &msg),
     };
