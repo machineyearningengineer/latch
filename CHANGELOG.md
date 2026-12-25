@@ -13,6 +13,12 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - `latch doctor` shows the scheduled update channel, and reports when another install replaced the binary and stopped updates. `auto-update.py enable --adopt` resumes them.
 - The Hub's inbox opens a step only you can do, such as signing in, at that step in the relay viewer.
 - `latch mcp serve --agent <name>` says which agent the session is for. Browser grants are per agent, so a session without a name gets no browser.
+- latch signs browser leases for MCP servers on the lease channel (`lease_channel`): up to an hour each, only for an agent you granted a browser. Revoking the session or the grant cuts the leases already issued.
+- A browser adapter that latch did not start can ask the daemon for a lease on `lease.sock`, for an agent granted with `latch browser grant --direct`.
+- `latch browser grant <agent> --identity 'jobs-*'` covers every browser Identity whose name starts with `jobs-`, including later ones. Revoking one of them takes the prefix out of the grant. See [agent setup](docs/AGENT-SETUP.md).
+- `latch browser trust <key>` pins a Browser Relay host's public key and `latch browser untrust <key ID>` removes it. `latch browser key` prints latch's own, for the relay host to pin.
+- A Browser Relay host whose key you pinned keeps a channel to the daemon on `provider.sock`. latch sends it a heartbeat every 5 seconds and each revoke as it happens, and answers with the ones it missed. It decides each action the relay host asks about, from the browser policy and the lease, and sends your answer to one that had to wait for you. It records how each one ended, with the Job Harness session it was for when the relay host says so.
+- `latch gate` lists and answers browser requests too. `--remember` also allows the same action there for 30 days.
 
 ### Changed
 - The daemon switches to a newly installed build while agents keep calling tools. Before, it needed a moment with no request running.

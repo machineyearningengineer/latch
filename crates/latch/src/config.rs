@@ -37,6 +37,8 @@ pub enum ConfigError {
     UnsupportedVersion(String),
     #[error("invalid argument_rules on route '{0}': {1}")]
     InvalidArgumentRule(String, String),
+    #[error("route '{0}': lease_channel needs kind = \"stdio\" and lifecycle = \"keep-alive\"")]
+    InvalidLeaseChannel(String),
     #[error("invalid oidc_exchange: {0}")]
     InvalidOidc(String),
 }
@@ -49,6 +51,8 @@ pub struct StatePaths {
     pub db_file: PathBuf,
     pub ctl_sock: PathBuf,
     pub data_sock: PathBuf,
+    pub lease_sock: PathBuf,
+    pub provider_sock: PathBuf,
     pub lock_dir: PathBuf,
     pub master_key_override: Option<PathBuf>,
 }
@@ -76,6 +80,8 @@ impl StatePaths {
             db_file: root.join("state.db"),
             ctl_sock: root.join(brand::CTL_SOCKET),
             data_sock: root.join(brand::DATA_SOCKET),
+            lease_sock: root.join(brand::LEASE_SOCKET),
+            provider_sock: root.join(brand::PROVIDER_SOCKET),
             lock_dir: root.join("locks"),
             root,
             master_key_override,
@@ -250,6 +256,13 @@ impl RouteConfig {
     #[must_use]
     pub fn is_keep_alive(&self) -> bool {
         matches!(self.lifecycle.as_str(), "keep-alive" | "idle")
+    }
+
+    /// The agent session whose own server lists this route's tools. `None` is the shared one: only
+    /// Browser Relay's adapter needs its session's lease before it can start.
+    #[must_use]
+    pub fn listed_for(&self, session: Option<[u8; 16]>) -> Option<[u8; 16]> {
+        session.filter(|_| self.lease_channel)
     }
 
     /// How long a call may hear nothing from the upstream: [`Self::silence_secs`], or 130 s.
@@ -463,6 +476,10 @@ impl UserConfig {
                     route.kind.clone(),
                 ));
             }
+            // Its lease belongs to one session, so its server must live as long as the session.
+            if route.lease_channel && !(route.kind == "stdio" && route.is_keep_alive()) {
+                return Err(ConfigError::InvalidLeaseChannel(key.clone()));
+            }
         }
         cfg.validate_oidc()?;
         for (pat, scope) in &cfg.scopes {
@@ -534,6 +551,28 @@ mod tests {
     use super::*;
     use latch_kernel::{EvalContext, RequestTarget, ToolAnnotations};
     use serde_json::json;
+
+    #[test]
+    fn a_lease_channel_needs_a_server_that_stays_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        let load = |kind: &str, lifecycle: &str| {
+            let route = format!(
+                "[routes.browser]\nkind = \"{kind}\"\nlifecycle = \"{lifecycle}\"\nlease_channel = true\n"
+            );
+            std::fs::write(&file, route).unwrap();
+            UserConfig::load(&file)
+        };
+        assert!(load("stdio", "keep-alive").is_ok());
+        assert!(load("stdio", "idle").is_ok());
+        for (kind, lifecycle) in [("stdio", "on-demand"), ("http", "keep-alive")] {
+            let refused = load(kind, lifecycle).unwrap_err();
+            assert!(
+                matches!(refused, ConfigError::InvalidLeaseChannel(_)),
+                "{refused}"
+            );
+        }
+    }
 
     #[test]
     fn dispatcher_exception_is_exact_and_preserves_other_rules()

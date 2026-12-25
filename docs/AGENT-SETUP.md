@@ -82,6 +82,24 @@ started without a name gets no browser. The name is what the client's own
 config says: it tells your agents apart, and does not prove which one is
 running.
 
+For a program that makes a new browser Identity each time, such as one per job
+application, grant a name prefix:
+
+```sh
+latch browser grant job-harness --identity 'jobs-*'
+```
+
+This covers every Identity starting with `jobs-`, including later ones. `*`
+goes only at the end, after at least one character, so no grant covers all
+Identities. The browser adapter must name the Identity it wants, since a lease
+never holds a prefix. `latch browser revoke identity jobs-app-1` also takes
+`jobs-*` out of every grant that has it, and says so. Leases already issued for
+other `jobs-` Identities run until they expire, an hour at most.
+
+An agent that starts its browser adapter itself, not through latch, needs a
+grant made with `--direct`. Any program running as you can then use that
+agent's name to get a browser lease.
+
 For Nanocode, generate a scoped entry with `latch mcp nanocode --servers github,linear`. See [compact discovery and parallel Luau examples](NANOCODE.md). Use `latch mcp list github --refresh` when upstream tools change. Operators can inspect delegated budgets with [the spend report](HUB.md#spend-and-recovery).
 
 For a dispatcher that selects exactly one operation via a top-level string,
@@ -180,5 +198,7 @@ latch run --hub team --route openai --budget 1.00 -- pnpm dev
 ```sh
 latch gate
 ```
+
+Requests from a trusted Browser Relay host wait in the same list; answering one needs the running daemon. A step only you can do, such as signing in, can only be dismissed (`--deny`): do it in the browser.
 
 An MCP client speaking protocol 2026-07-28 that declares the Tasks extension gets a task for a gated call instead of a held request, while the daemon is running. The task waits for your decision and survives a daemon restart. Answers the client sends in `tasks/update` never decide a gate.

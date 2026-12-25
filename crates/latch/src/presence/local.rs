@@ -54,6 +54,27 @@ pub(crate) fn sign(db: &Path, gate: &GateRow) -> Result<(), StoreError> {
     }
 }
 
+/// Signs a browser approval's `challenge` for [`check_browser`], replacing a proof never used.
+pub(crate) fn sign_browser(
+    db: &Path,
+    request_id: uuid::Uuid,
+    challenge: &[u8; 32],
+) -> Result<(), StoreError> {
+    match load(db)? {
+        None => Ok(()),
+        Some(Enrollment::Mac { wrapped, .. }) => {
+            let (_, _, sig) = invoke(&wrapped, challenge)?;
+            let path = directory(db).join(request_id.to_string());
+            match fs::remove_file(&path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+            write(&path, &Proof::Mac(sig))
+        }
+        Some(Enrollment::Hub { .. }) => Err(StoreError::Presence),
+    }
+}
+
 pub(crate) type Signed = (Vec<u8>, Vec<u8>, Vec<u8>);
 
 #[cfg(not(target_os = "macos"))]

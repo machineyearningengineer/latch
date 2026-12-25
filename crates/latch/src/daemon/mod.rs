@@ -2,6 +2,7 @@
 
 mod data;
 pub mod ipc;
+mod seam_socks;
 pub mod service;
 pub(crate) mod session;
 pub mod session_client;
@@ -29,6 +30,7 @@ use crate::daemon::ipc::{CtlRequest, CtlResponse, DataRequest};
 use crate::gate::parse_gate_id;
 use crate::pipe::http_proxy::{HttpProxyState, MintLeaseRequest, bind_http_proxy};
 use crate::pipe::mcp::McpRouter;
+use crate::provider::ProviderKey;
 use crate::run::build_http_policy;
 use crate::store::Store;
 
@@ -59,15 +61,19 @@ async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String
         .map_err(|e| e.to_string())?;
     let http_state = HttpProxyState::new(paths.clone(), master_key.clone())?;
     http_state.gates.note_server(std::process::id());
+    let provider = ProviderKey::from_master(&master_key);
     let router = McpRouter::new_with_gates(paths.clone(), master_key, http_state.gates.clone())
         .map_err(|e| e.to_string())?;
     router.resume_tasks().map_err(|e| e.to_string())?;
 
     let ctl_listener = bind_private_socket(&paths.ctl_sock)?;
     let data_listener = bind_private_socket(&paths.data_sock)?;
+    let seam_socks = seam_socks::Sockets::bind(paths);
     let owned_sockets = [
         (&paths.ctl_sock, socket_identity(&paths.ctl_sock)),
         (&paths.data_sock, socket_identity(&paths.data_sock)),
+        (&paths.lease_sock, socket_identity(&paths.lease_sock)),
+        (&paths.provider_sock, socket_identity(&paths.provider_sock)),
     ];
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -95,6 +101,14 @@ async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String
 
     // Held for each reply due, so a daemon being replaced writes them all first.
     let replies: Arc<tokio::sync::RwLock<()>> = Arc::default();
+    let (stop, held) = (shutdown_rx.clone(), Arc::clone(&replies));
+    let seam_task = tokio::spawn(seam_socks.serve(
+        provider,
+        paths.db_file.clone(),
+        http_state.gates.clone(),
+        stop,
+        held,
+    ));
     let ctl_replies = Arc::clone(&replies);
     let data_replies = Arc::clone(&replies);
     let ctl_router = Arc::clone(&router);
@@ -188,6 +202,7 @@ async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String
 
     let _ = ctl_task.await;
     let _ = data_task.await;
+    let _ = seam_task.await;
     if let Some(ht) = http_task {
         let _ = ht.await;
     }
@@ -423,7 +438,9 @@ async fn handle_ctl_conn(
     // would end. Both are stored, so they hold in the next daemon too.
     let at_once = matches!(
         request,
-        Ok(CtlRequest::Revoke { .. } | CtlRequest::DecideGate { .. })
+        Ok(CtlRequest::Revoke { .. }
+            | CtlRequest::DecideGate { .. }
+            | CtlRequest::AnswerBrowser { .. })
     ) && !*stop.borrow();
     let _active = if at_once {
         None
@@ -550,25 +567,28 @@ async fn handle_ctl_conn(
             })
             .and_then(|()| http_state.gates.decide(id, approve, http_state.owner_id))
             {
-                Ok(true) => CtlResponse::Ok {
-                    message: format!(
-                        "{} gate {gate_id}",
-                        if approve { "approved" } else { "denied" }
-                    ),
-                },
+                Ok(true) => CtlResponse::answered(&gate_id, approve),
                 Ok(false) => CtlResponse::Error {
                     code: "gate_not_pending".to_owned(),
                     message: format!("gate '{gate_id}' is not pending or has expired"),
                 },
-                Err(e) => CtlResponse::Error {
-                    code: "gate_error".to_owned(),
-                    message: e.to_string(),
-                },
+                Err(e) => CtlResponse::gate_error(&e),
             },
             Err(e) => CtlResponse::Error {
                 code: "invalid_gate_id".to_owned(),
                 message: e.to_string(),
             },
+        },
+        Ok(CtlRequest::AnswerBrowser {
+            request_id,
+            approve,
+            remember,
+        }) => match http_state
+            .gates
+            .answer_browser(peer, &request_id, approve, remember)
+        {
+            Ok(()) => CtlResponse::answered(&request_id, approve),
+            Err(e) => CtlResponse::gate_error(&e),
         },
         Ok(CtlRequest::Shutdown) => {
             let _ = shutdown_tx.send(true);

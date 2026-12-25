@@ -1,5 +1,14 @@
 name: P5
-on: [pull_request, workflow_dispatch]
+on:
+  pull_request:
+    paths:
+      - spec/p5/**
+      - spec/tools/**
+      - "!spec/**/*.md"
+      - scripts/formal-tools.sh
+      - .github/workflows/p5.yml
+  workflow_call: # weekly.yml, on main
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency:

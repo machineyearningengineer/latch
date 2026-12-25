@@ -1,7 +1,4 @@
 use super::*;
-use latch_seam::sign::open_as;
-use latch_seam::types::{Approval, ApprovalOutcome, Envelope, PayloadType};
-use latch_seam::validate::Target;
 
 fn gate(id: &str, kind: &str) -> BrowserGate {
     let now = now_unix_ms();
@@ -23,6 +20,7 @@ fn gate(id: &str, kind: &str) -> BrowserGate {
         expires_at_ms: now + 60_000,
         outcome: None,
         approval_id: None,
+        decided_at_ms: None,
     }
 }
 
@@ -76,7 +74,7 @@ fn an_agent_repeating_itself_is_announced_once_until_answered() {
 }
 
 #[tokio::test]
-async fn an_answer_reaches_the_provider_channel_once_signed_by_the_hub() {
+async fn an_answer_is_recorded_once() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("hub.toml");
     std::fs::write(&config, "[hub]\n").unwrap();
@@ -86,35 +84,17 @@ async fn an_answer_reaches_the_provider_channel_once_signed_by_the_hub() {
     for (id, kind) in [("yes", "ask"), ("no", "ask"), ("step", "human_step")] {
         store.insert_browser_gate(&gate(id, kind)).unwrap();
     }
-    let mut answers = state.browser_answers.subscribe();
-
     assert_eq!(
         answer(&state, "yes", true, true).unwrap()["approved"],
         "yes"
     );
     assert_eq!(answer(&state, "no", false, false).unwrap()["denied"], "no");
-    for (id, outcome) in [
-        ("yes", ApprovalOutcome::Approved),
-        ("no", ApprovalOutcome::Denied),
-    ] {
-        let sent = answers.try_recv().unwrap();
-        let envelope: Envelope = serde_json::from_value(sent.envelope).unwrap();
-        let approval: Approval = open_as(
-            &envelope,
-            &[state.hub_identity.verifying_key()],
-            PayloadType::Approval,
-            Target::Approval,
-        )
-        .unwrap();
-        assert_eq!(
-            (sent.request_id.as_str(), approval.request_id.as_str()),
-            (id, id)
-        );
-        assert_eq!(approval.outcome, outcome);
-    }
-    // A second answer, and approving a human step, send nothing.
-    assert!(answer(&state, "yes", true, true).is_err());
+    // Neither a second answer nor approving a human step changes anything.
+    assert!(answer(&state, "yes", false, false).is_err());
     assert!(answer(&state, "step", true, false).is_err());
-    assert!(answers.try_recv().is_err());
+    let outcome = |id| store.browser_gate(id).unwrap().unwrap().outcome;
+    assert_eq!(outcome("yes").as_deref(), Some("approved"));
+    assert_eq!(outcome("no").as_deref(), Some("denied"));
+    assert_eq!(outcome("step"), None);
     assert_eq!(grants(&store, now_unix_ms()).unwrap().len(), 1);
 }

@@ -6,6 +6,8 @@
 #[path = "support/inbox.rs"]
 mod support;
 use latch::browser_policy::{self, Operation, Spend};
+use latch::custody::crypto::MasterKey;
+use latch::provider::ProviderKey;
 use latch::store::BrowserGate;
 use latch_kernel::browser::{Class, LoginKind};
 use support::*;
@@ -17,6 +19,7 @@ fn ask(store: &Store, class: Class, evidence: Option<&Value>) -> Option<BrowserG
     let op = Operation {
         operation_id: "op-1",
         lease_id: "lease-1",
+        lease_ends_at_ms: i64::MAX,
         identity: "mac-chrome",
         origin: ORIGIN,
         class,
@@ -26,7 +29,7 @@ fn ask(store: &Store, class: Class, evidence: Option<&Value>) -> Option<BrowserG
         login: LoginKind::Credentials,
         evidence,
     };
-    let key = SigningKey::from_bytes(&[7; 32]);
+    let key = ProviderKey::from_master(&MasterKey::generate().unwrap());
     let now = now_unix_ms();
     browser_policy::decide(store, &key, "agent-a", &op, Spend::default(), true, now)
         .unwrap()

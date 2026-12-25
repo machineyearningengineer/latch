@@ -476,5 +476,6 @@ impl McpRouter {
         // First, and at once: a process slow to end must not keep them.
         self.http_client.end_session(&self.paths.db_file, session);
         self.stdio_pool.end_session(session).await;
+        self.forget_listings(session).await;
     }
 }

@@ -79,6 +79,13 @@ pub enum CtlRequest {
         gate_id: String,
         approve: bool,
     },
+    /// A person's answer to a browser request.
+    AnswerBrowser {
+        request_id: String,
+        approve: bool,
+        /// Also allow this agent the same action there for 30 days.
+        remember: bool,
+    },
     Shutdown,
 }
 
@@ -106,6 +113,23 @@ pub enum CtlResponse {
         code: String,
         message: String,
     },
+}
+
+impl CtlResponse {
+    /// The operator's answer to a gate was recorded.
+    pub(super) fn answered(id: &str, approve: bool) -> Self {
+        let answer = if approve { "approved" } else { "denied" };
+        Self::Ok {
+            message: format!("{answer} gate {id}"),
+        }
+    }
+
+    pub(super) fn gate_error(error: &dyn std::fmt::Display) -> Self {
+        Self::Error {
+            code: "gate_error".to_owned(),
+            message: error.to_string(),
+        }
+    }
 }
 
 pub(super) fn task_reply(task: Result<serde_json::Value, McpError>) -> DataResponse {
