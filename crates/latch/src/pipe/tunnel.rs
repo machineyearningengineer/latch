@@ -752,7 +752,13 @@ pub async fn forward_via_hub_session(
     let mut incoming = resp.into_body();
     tokio::spawn(async move {
         // The body ends with the cut by itself; dropping `tx` wakes it.
-        while let Ok(Some(next)) = unless_ended(&mut revoke_rx, expires, incoming.frame()).await {
+        loop {
+            // A client that has gone gives up its place on the Hub at once.
+            let next = tokio::select! {
+                next = unless_ended(&mut revoke_rx, expires, incoming.frame()) => next,
+                () = tx.closed() => break,
+            };
+            let Ok(Some(next)) = next else { break };
             let (frame, ended) = match next {
                 Ok(frame) => (Ok(frame), false),
                 Err(e) => (Err(std::io::Error::other(e.to_string())), true),

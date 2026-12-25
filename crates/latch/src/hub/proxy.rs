@@ -192,8 +192,8 @@ pub async fn handle_hub_upstream_proxy(
         return json_error(StatusCode::BAD_REQUEST, "disallowed path or traversal");
     };
 
-    let body_bytes = match revoke::read_body(req.into_body(), &state, &caller).await {
-        Ok(body) => body,
+    let (open, body_bytes) = match revoke::admit(req.into_body(), &state, &caller).await {
+        Ok(admitted) => admitted,
         Err((status, msg)) => return json_error(status, &msg),
     };
 
@@ -633,7 +633,9 @@ pub async fn handle_hub_upstream_proxy(
     let status_i64 = i64::from(status.as_u16());
     let is_err = !status.is_success();
 
+    let open_bg = Arc::clone(&open);
     tokio::spawn(async move {
+        let _open = open_bg;
         let mut usage = TokenUsage::default();
         let mut sse_buf = String::new();
         let mut json_buf = Vec::new();
@@ -739,7 +741,7 @@ pub async fn handle_hub_upstream_proxy(
 
     // Frames already queued when the lease ends are never written (P1 #77).
     resp_builder
-        .body(hub_body(&state, root_id, lineage_body, expires, rx))
+        .body(hub_body(&state, root_id, lineage_body, expires, rx).holding(open))
         .unwrap_or_else(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "response build error"))
 }
 

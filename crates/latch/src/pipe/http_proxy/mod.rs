@@ -36,6 +36,7 @@ use crate::budget::{BudgetError, BudgetReservation, ScopeCap};
 use crate::config::UserConfig;
 use crate::custody::http::validate_outbound_url;
 use crate::custody::oauth::now_unix_ms;
+use crate::open_limit::Permit;
 use crate::pipe::http_proxy::helpers::{
     acting_for, current_eval_context, error_response, expired, extract_sse_usage_incremental,
     header_pairs, is_allowed_loopback_host, load_route_auth_header, parse_capability_route,
@@ -93,9 +94,8 @@ pub async fn bind_http_proxy(
                                     return Ok::<_, std::convert::Infallible>(error_response(
                                         StatusCode::SERVICE_UNAVAILABLE, "daemon restarting"));
                                 };
-                                let mut response = handle_request(req, st, Arc::clone(&active)).await;
-                                response.body_mut().activity = Some(active);
-                                Ok(response)
+                                let response = handle_request(req, st, Arc::clone(&active)).await;
+                                Ok(response.map(|body| body.holding(active)))
                             }
                         });
                         let builder = AutoServerBuilder::new(StreamExecutor);
@@ -168,12 +168,9 @@ async fn handle_request(
     };
 
     let caller_headers = req.headers().clone();
-    let read = crate::body::read(req.into_body(), "request body", crate::body::PROXIED);
-    let expires = active_lease.verified.expires_at_ms();
-    let body_bytes = match unless_ended(&mut active_lease.revoke_rx.clone(), expires, read).await {
-        Ok(Ok(body)) => body,
-        Ok(Err((status, msg))) => return error_response(status, &msg),
-        Err(why) => return error_response(StatusCode::FORBIDDEN, why),
+    let (open, body_bytes) = match active_lease.admit(&state, req.into_body()).await {
+        Ok(admitted) => admitted,
+        Err((status, msg)) => return error_response(status, &msg),
     };
 
     // What is forwarded is what is authorized: the digest binds the query
@@ -327,7 +324,8 @@ async fn handle_request(
             run,
             active_lease.revoke_rx.clone(),
         )
-        .await;
+        .await
+        .map(|body| body.holding(open));
     }
 
     if hub_alias != "local" {
@@ -351,7 +349,8 @@ async fn handle_request(
             run,
             active_lease.revoke_rx.clone(),
         )
-        .await;
+        .await
+        .map(|body| body.holding(open));
     }
 
     dispatch_authorized_http(
@@ -361,9 +360,10 @@ async fn handle_request(
         body_bytes.clone(),
         &upstream_path_raw,
         start,
-        active,
+        (active, Arc::clone(&open)),
     )
     .await
+    .map(|body| body.holding(open))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -374,7 +374,7 @@ async fn dispatch_authorized_http<'frame>(
     mut body_bytes: Bytes,
     upstream_path_raw: &str,
     start: Instant,
-    active: Share,
+    active: (Share, Arc<Permit>),
 ) -> Response<ProxyBody> {
     // The query and headers the approval bound, never the caller's copies.
     let (raw_query, forwarded) = (hop.frame().query, hop.frame().headers);

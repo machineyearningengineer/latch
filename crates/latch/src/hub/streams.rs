@@ -34,12 +34,16 @@ pub(super) async fn events(
             .find_map(|kv| kv.strip_prefix("topic=").map(str::to_owned))
     });
 
+    let root_id = caller.lease.root_lease_id().0;
+    let open = match state.open_streams.admit(root_id) {
+        Ok(open) => open,
+        Err((status, msg)) => return json_error(status, &msg),
+    };
     let (tx, rx) = mpsc::channel(32);
     let mut sub = state.events.subscribe();
     let expires = caller.lease.expires_at_ms();
-    let root_id = caller.lease.root_lease_id().0;
     let lineage = caller.lineage;
-    let body = hub_body(&state, root_id, lineage.clone(), expires, rx);
+    let body = hub_body(&state, root_id, lineage.clone(), expires, rx).holding(open);
 
     tokio::spawn(async move {
         let relay = async {
@@ -83,15 +87,19 @@ pub(super) async fn revocations(
         Ok(c) => c,
         Err((status, msg)) => return json_error(status, &msg),
     };
+    let root_id = caller.lease.root_lease_id().0;
+    let open = match state.open_streams.admit(root_id) {
+        Ok(open) => open,
+        Err((status, msg)) => return json_error(status, &msg),
+    };
     let (tx, rx) = mpsc::channel(32);
     let mut sub = state.revocation_bus.subscribe();
     let expires = caller.lease.expires_at_ms();
-    let root_id = caller.lease.root_lease_id().0;
     let lineage = caller.lineage;
     // Not cut at the revoke, as other bodies are: the reader is owed the notice of it.
     let over = Box::new(move || expired(expires));
     let wait = told_or_expired(Arc::clone(&state), root_id, lineage.clone(), expires);
-    let body = ProxyBody::stream_until_revoked(rx, over, wait);
+    let body = ProxyBody::stream_until_revoked(rx, over, wait).holding(open);
 
     tokio::spawn(async move {
         let own: Vec<String> = lineage

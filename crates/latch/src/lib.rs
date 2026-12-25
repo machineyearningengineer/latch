@@ -19,6 +19,7 @@ pub mod import;
 pub mod local_clone;
 pub mod mcp_serve;
 pub mod oidc;
+mod open_limit;
 pub mod peer_transfer;
 pub mod pipe;
 mod presence;

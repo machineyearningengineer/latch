@@ -9,6 +9,7 @@ use tokio::sync::{mpsc, watch};
 
 use super::AuthenticatedHubCaller;
 use crate::hub::state::HubState;
+use crate::open_limit::Permit;
 use crate::pipe::http_proxy::helpers::{expired, wait_ended};
 use crate::pipe::http_proxy::{ProxyBody, RevokeCheck};
 
@@ -31,19 +32,21 @@ pub(crate) async fn wait_hub_revoked(
     }
 }
 
-/// Reads the body of a request made with a Hub lease, for as long as the lease lasts.
-pub(super) async fn read_body(
+/// Counts a request against its lease's limit and reads its body, for as long as the lease
+/// lasts.
+pub(super) async fn admit(
     body: Incoming,
     state: &HubState,
     caller: &AuthenticatedHubCaller,
-) -> Result<Bytes, (StatusCode, String)> {
-    let mut epoch = state.revoke_epoch_tx.subscribe();
+) -> Result<(Arc<Permit>, Bytes), (StatusCode, String)> {
     let root_id = caller.lease.root_lease_id().0;
+    let open = state.open_requests.admit(root_id)?;
+    let mut epoch = state.revoke_epoch_tx.subscribe();
     let revoked = wait_hub_revoked(state, &mut epoch, root_id, &caller.lineage);
     // The body first: one that is already here needs no look at the store.
     tokio::select! {
         biased;
-        read = crate::body::read(body, "body", crate::body::PROXIED) => read,
+        read = crate::body::read(body, "body", crate::body::PROXIED) => Ok((open, read?)),
         why = wait_ended(revoked, caller.lease.expires_at_ms()) => {
             Err((StatusCode::FORBIDDEN, why.to_owned()))
         }
