@@ -318,11 +318,15 @@ async fn serve_always(paths: &StatePaths, home: &Path, latch: &Path) -> Result<S
     if was_active {
         service.stop();
     }
-    if is_daemon_alive(&paths.data_sock).await {
-        send(paths, CtlRequest::Shutdown).await?;
-    }
+    // One that is stopping may answer the ping and not this, so only its exit counts.
+    let asked = if is_daemon_alive(&paths.data_sock).await {
+        send(paths, CtlRequest::Shutdown).await.err()
+    } else {
+        None
+    };
     if (was_active || running.is_some()) && !wait_daemon_exit(&paths.root).await {
-        return Err("the daemon started earlier is still stopping. Run this again".to_owned());
+        let still = "the daemon started earlier is still stopping. Run this again";
+        return Err(asked.unwrap_or_else(|| still.to_owned()));
     }
     let active = service.start();
     for _ in 0..300 {
