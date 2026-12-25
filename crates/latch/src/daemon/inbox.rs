@@ -38,6 +38,9 @@ pub struct Settings {
     pub port: u16,
     /// `latch up --setup` published `origin` with Tailscale Serve, so it may take it back.
     pub served: bool,
+    /// A route latch published that it could not take back when `origin` changed.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub left: bool,
     /// The relay viewer's address.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub viewer: Option<String>,
@@ -203,8 +206,8 @@ impl Inbox {
         }
     }
 
-    /// Answers `latch inbox`. Only a person may open a pairing, replace the recovery code or
-    /// remove a device: `peer` must not run beneath a gated agent.
+    /// Answers `latch inbox`. Only a person may open a pairing or remove a
+    /// device: `peer` must not run beneath a gated agent.
     pub(super) fn ctl(&self, peer: Option<u32>, request: InboxCtl) -> Result<String, String> {
         if !matches!(request, InboxCtl::Devices) {
             self.gates

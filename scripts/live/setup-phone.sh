@@ -13,8 +13,9 @@
 # setup ends with 1 and says the service is not installed: that is this check's
 # own home, not a fault. What to check, with Tailscale on in the phone:
 #   a. Open the address. On an iPhone add it to the Home Screen and open it from
-#      there. Enter the code. Write down the recovery code and tap I saved it.
-#   b. Tap Create passkey, then Turn on notifications.
+#      there. Enter the code.
+#   b. Tap Create passkey. Write down the recovery code it shows and tap I saved
+#      it. Then tap Turn on notifications.
 #   c. Lock the phone and run `request`. A notification says "Something is
 #      waiting for you." Tap it and approve with the passkey.
 #   d. Lost phone: delete the Home Screen app (or the site's data), open the

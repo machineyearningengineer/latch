@@ -150,27 +150,6 @@ pub(crate) async fn pair(
     device: &SigningKey,
     finish: Finish,
 ) -> Result<String, Value> {
-    let done = pair_reply(hub, code, device, finish).await?;
-    Ok(done["paired"].as_str().unwrap().to_owned())
-}
-
-/// Pairs a device and returns its key ID and the recovery code, if one was shown.
-pub(crate) async fn pair_for_code(
-    hub: &mut Hub,
-    code: &str,
-    device: &SigningKey,
-) -> (String, Option<String>) {
-    let done = pair_reply(hub, code, device, Finish::Honest).await.unwrap();
-    let text = |key: &str| done[key].as_str().map(str::to_owned);
-    (text("paired").unwrap(), text("recovery"))
-}
-
-async fn pair_reply(
-    hub: &mut Hub,
-    code: &str,
-    device: &SigningKey,
-    finish: Finish,
-) -> Result<Value, Value> {
     let (status, hello) = pair_step(hub, json!({"start": true})).await;
     if status != StatusCode::OK {
         return Err(hello);
@@ -232,7 +211,7 @@ async fn pair_reply(
     if status != StatusCode::OK {
         return Err(done);
     }
-    Ok(done)
+    Ok(done["paired"].as_str().unwrap().to_owned())
 }
 
 pub(crate) struct Device {
@@ -339,12 +318,14 @@ pub(crate) async fn paired(hub: &mut Hub, seed: [u8; 32]) -> Device {
     Device { key, kid }
 }
 
-/// Enrolls the operator's passkey from `device`.
-pub(crate) async fn enroll(hub: &mut Hub, device: &Device) {
+/// Enrolls the operator's passkey from `device`, and returns the recovery code that shows.
+pub(crate) async fn enroll(hub: &mut Hub, device: &Device) -> Option<String> {
     let (_, start) = api(hub, device, json!({"type": "enroll_start"})).await;
     let created = authenticator(&hub.origin, &start["create"]["challenge"], true);
     let finish = json!({"type": "enroll_finish", "ticket": start["ticket"], "response": created});
-    assert_eq!(api(hub, device, finish).await.0, StatusCode::OK);
+    let (status, done) = api(hub, device, finish).await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    done["recovery"].as_str().map(str::to_owned)
 }
 
 /// Starts an approval ceremony for `gate`.

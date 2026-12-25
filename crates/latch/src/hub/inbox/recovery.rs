@@ -1,19 +1,20 @@
 //! A lost device: what the inbox does when its only paired device is gone.
 //!
 //! - Another paired device unpairs it (`unpair`), which needs nothing here.
-//! - Without one, the recovery code pairs a new device and unpairs every other. The first
-//!   pairing shows the code once. The host stores only its hash. Using it replaces it.
+//! - Without one, the recovery code pairs a new device and unpairs every other. Creating the
+//!   passkey shows the code once. The host stores only its hash. Using it replaces it.
 //!   Standing grants end too: the lost device may have left them.
-//! - A code can replace the passkey, so once one approves here only the passkey makes a new
-//!   code. An agent that runs a command on this machine must not get one.
+//! - A code can replace the passkey, so only the passkey makes a new one. No command does: an
+//!   agent on this machine could run it.
 //! - The lost device may have held the only passkey, so the recovered device may create a new
-//!   one. Until it does, the old one stays enrolled: no approval is ever possible without one.
+//!   one. Until it does, or uses the old one, that stays enrolled: no approval is
+//!   ever possible without one.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use http::StatusCode;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use sha2::{Digest as _, Sha256};
 
 use super::Host;
@@ -82,37 +83,11 @@ fn passkey_enrolled(state: &dyn Host) -> Result<bool, StoreError> {
     Ok(matches!(enrolled, Some(Enrollment::Hub { .. })))
 }
 
-/// The recovery code to show with a pairing: one if none was ever made and no passkey guards it.
-fn first(state: &dyn Host, store: &Store) -> Result<Option<String>, StoreError> {
-    if passkey_enrolled(state)? {
-        return Ok(None);
-    }
-    let (code, hash) = fresh()?;
-    Ok(store
-        .put_inbox_recovery(&hash, now_unix_ms(), false)?
-        .then_some(code))
-}
-
-/// Makes a new code in place of any earlier one. The caller has checked who asks.
+/// Makes a new code in place of any earlier one. The caller has just checked the passkey.
 pub(super) fn replace(state: &dyn Host) -> Result<String, StoreError> {
     let (code, hash) = fresh()?;
-    Store::open(state.db_path())?.put_inbox_recovery(&hash, now_unix_ms(), true)?;
+    Store::open(state.db_path())?.put_inbox_recovery(&hash, now_unix_ms())?;
     Ok(code)
-}
-
-/// A new code for the operator at the host, while no passkey is enrolled.
-pub(super) fn renew(state: &dyn Host) -> Result<String, String> {
-    let _settling = state.runtime().settle();
-    if passkey_enrolled(state).map_err(|e| e.to_string())? {
-        return Err(
-            "a new code can replace your passkey, so it needs the passkey. Open the inbox on a paired device and tap New recovery code"
-                .to_owned(),
-        );
-    }
-    let code = replace(state).map_err(|e| e.to_string())?;
-    Ok(format!(
-        "Recovery code: {code}\nKeep it off your phone. It replaces any earlier code and works once."
-    ))
 }
 
 /// Pairs a new device with the recovery code and unpairs every other.
@@ -158,16 +133,6 @@ pub(super) fn removed(state: &dyn Host, kids: &[String]) {
 pub(super) fn replaces_passkey(state: &dyn Host, kid: &str) -> Result<bool, StoreError> {
     let allowed = Store::open(state.db_path())?.inbox_passkey_replacer()?;
     Ok(allowed.as_deref() == Some(kid))
-}
-
-/// Adds the recovery code to a pairing's reply. A pairing stands without one.
-pub(super) fn with_code(state: &dyn Host, store: &Store, mut reply: Value) -> Value {
-    match first(state, store) {
-        Ok(Some(code)) => reply["recovery"] = code.into(),
-        Ok(None) => {}
-        Err(error) => tracing::warn!(%error, "no recovery code was made"),
-    }
-    reply
 }
 
 #[cfg(test)]

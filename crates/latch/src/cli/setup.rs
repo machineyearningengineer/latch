@@ -15,9 +15,10 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use super::hub::flag_value;
 use super::{agents, inbox::send};
+use crate::compat::current_version;
 use crate::config::StatePaths;
 use crate::daemon::inbox::{PORT, Settings};
-use crate::daemon::ipc::{CtlRequest, is_daemon_alive};
+use crate::daemon::ipc::{CtlRequest, is_daemon_alive, ping_daemon};
 use crate::daemon::service::{caller_path, comes_up, installed_service_manager, without_path};
 use crate::daemon::{render_launch_agent_plist, render_systemd_user_unit, wait_daemon_exit};
 use crate::hub::inbox::InboxCtl;
@@ -253,6 +254,16 @@ impl Service {
             && self.manager(&["--user", "enable", "--now", &self.name()])
     }
 
+    /// Ends the running service. launchd keeps what it loaded, so a changed file counts only
+    /// after this.
+    fn stop(&self) -> bool {
+        if self.mac {
+            self.manager(&["unload", &self.path.to_string_lossy()])
+        } else {
+            self.manager(&["--user", "stop", &self.name()])
+        }
+    }
+
     fn by_hand(&self) -> String {
         if self.mac {
             format!("launchctl load -w {}", self.path.display())
@@ -268,7 +279,11 @@ pub(super) fn install_agent(paths: &StatePaths) -> Result<(), String> {
     let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
     let latch = crate::daemon::update::install_path(&exe);
     let service = Service::new(Path::new(&home), &latch, &paths.root);
+    let changed = !service.is_written();
     service.write()?;
+    if changed && service.mac && service.is_active() {
+        service.stop();
+    }
     println!("wrote {}", service.path.display());
     match (service.start(), service.mac) {
         (true, true) => println!("loaded and started launch agent"),
@@ -282,8 +297,12 @@ pub(super) fn install_agent(paths: &StatePaths) -> Result<(), String> {
 /// Runs the daemon as a service from now on, in place of one started by hand.
 async fn serve_always(paths: &StatePaths, home: &Path, latch: &Path) -> Result<String, String> {
     let service = Service::new(home, latch, &paths.root);
-    let alive = is_daemon_alive(&paths.data_sock).await;
-    if service.is_written() && alive && service.is_active() {
+    let running = ping_daemon(&paths.data_sock).await;
+    // A daemon from before an upgrade may have no inbox. It would switch by itself, but later.
+    let current = running
+        .as_ref()
+        .is_some_and(|(_, version, _)| version.as_deref() == Some(current_version()));
+    if service.is_written() && current && service.is_active() {
         return Ok(format!("{} running", service.name()));
     }
     // Checked first, so a machine without a user session keeps the daemon it has.
@@ -294,15 +313,18 @@ async fn serve_always(paths: &StatePaths, home: &Path, latch: &Path) -> Result<S
         ));
     }
     service.write()?;
-    let mut active = service.is_active();
-    if alive && !active {
-        // One daemon at a time: the service's own could not start beside this one.
-        send(paths, CtlRequest::Shutdown).await?;
-        if !wait_daemon_exit(&paths.root).await {
-            return Err("the daemon started earlier is still stopping. Run this again".to_owned());
-        }
+    // One daemon at a time, and the service as it is written now.
+    let was_active = service.is_active();
+    if was_active {
+        service.stop();
     }
-    active = service.start() || active;
+    if is_daemon_alive(&paths.data_sock).await {
+        send(paths, CtlRequest::Shutdown).await?;
+    }
+    if (was_active || running.is_some()) && !wait_daemon_exit(&paths.root).await {
+        return Err("the daemon started earlier is still stopping. Run this again".to_owned());
+    }
+    let active = service.start();
     for _ in 0..300 {
         if !active {
             break;
@@ -332,11 +354,13 @@ async fn publish(paths: &StatePaths, own: Option<&str>) -> Result<String, String
     let tailscale = Tailscale::find();
     if let Some(origin) = own {
         next.origin = origin;
+        next.left |= next.served;
         next.served = false;
     } else {
         let dns = connected(&tailscale).await?;
         next.origin = format!("https://{dns}:{PORT}");
         next.served = true;
+        next.left = false;
         let route = tailscale.route(&dns, PORT, next.port).await?;
         if route == Route::Free {
             tailscale.publish(PORT, next.port).await?;
@@ -370,13 +394,15 @@ async fn publish(paths: &StatePaths, own: Option<&str>) -> Result<String, String
         return Err(e);
     }
     // The address moved off Tailscale, so the route latch made there ends too.
-    if let Some(old) = old.filter(|old| old.served && !next.served) {
-        take_back(&tailscale, &old).await.map_err(|e| {
+    if next.left {
+        take_back(&tailscale, &next).await.map_err(|e| {
             format!(
-                "{} works, but {} is still published. {e}",
-                next.origin, old.origin
+                "{} works, but the Tailscale address is still published. {e}",
+                next.origin
             )
         })?;
+        next.left = false;
+        next.save(&paths.root)?;
     }
     Ok(if next.served {
         next.origin
@@ -454,7 +480,7 @@ async fn answers(port: u16) -> Result<(), String> {
     match page {
         Ok(Ok(page)) if page.windows(ours.len()).any(|w| w == ours) => Ok(()),
         _ => Err(format!(
-            "the inbox does not answer on 127.0.0.1:{port}. Run: latch up --restart"
+            "the inbox does not answer on 127.0.0.1:{port}. Run: latch up --restart, {AGAIN}"
         )),
     }
 }
@@ -499,6 +525,11 @@ pub(super) async fn doctor(paths: &StatePaths) -> usize {
         notes.extend(agents::without(&home));
     }
     wrong.extend(answers(settings.port).await.err());
+    if settings.left {
+        wrong.push(
+            "latch's old Tailscale address is still published (run: latch up --setup)".to_owned(),
+        );
+    }
     if settings.served {
         wrong.extend(served(&settings).await.err());
     }

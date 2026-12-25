@@ -66,11 +66,9 @@ pub const INSERT_INBOX_NOTIFIED: &str =
     "INSERT OR IGNORE INTO inbox_notified (item, at_ms) VALUES (?1, ?2)";
 pub const PRUNE_INBOX_NOTIFIED: &str = "DELETE FROM inbox_notified WHERE at_ms < ?1";
 
-/// Keeps an earlier code; [`REPLACE_INBOX_RECOVERY`] does not.
-pub const INSERT_INBOX_RECOVERY: &str =
-    "INSERT OR IGNORE INTO inbox_recovery (id, hash, made_at_ms) VALUES (1, ?1, ?2)";
+/// The new code of whoever holds the passkey, so it is not lost and nobody need replace it.
 pub const REPLACE_INBOX_RECOVERY: &str = "INSERT INTO inbox_recovery (id, hash, made_at_ms) VALUES (1, ?1, ?2) \
-     ON CONFLICT(id) DO UPDATE SET hash = excluded.hash, made_at_ms = excluded.made_at_ms, used = NULL, used_by = NULL";
+     ON CONFLICT(id) DO UPDATE SET hash = excluded.hash, made_at_ms = excluded.made_at_ms, used = NULL, used_by = NULL, replace_passkey_by = NULL";
 /// Burns the code `?1` for the next one. `?5` lets the recovered device replace the passkey.
 pub const USE_INBOX_RECOVERY: &str = "UPDATE inbox_recovery SET hash = ?2, made_at_ms = ?3, used = ?1, used_by = ?4, \
      replace_passkey_by = CASE WHEN ?5 THEN ?4 END WHERE id = 1 AND hash = ?1";
@@ -113,7 +111,6 @@ pub const INBOX_QUERIES: &[RegisteredQuery] = &[
     ),
     q("INSERT_INBOX_NOTIFIED", INSERT_INBOX_NOTIFIED, false),
     q("PRUNE_INBOX_NOTIFIED", PRUNE_INBOX_NOTIFIED, true),
-    q("INSERT_INBOX_RECOVERY", INSERT_INBOX_RECOVERY, false),
     q("REPLACE_INBOX_RECOVERY", REPLACE_INBOX_RECOVERY, false),
     q("USE_INBOX_RECOVERY", USE_INBOX_RECOVERY, true),
     q("REPEAT_INBOX_RECOVERY", REPEAT_INBOX_RECOVERY, true),

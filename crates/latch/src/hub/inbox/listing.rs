@@ -102,12 +102,13 @@ pub(super) fn list(state: &dyn Host, kid: &str) -> Reply {
         .map_err(unavailable)?
         .is_some();
     let vapid = super::sender(state).map(|s| s.public_b64());
-    let passkey = match presence::load(state.db_path()).map_err(unavailable)? {
-        None => false,
-        Some(presence::Enrollment::Mac { .. }) => true,
+    let (passkey, renews) = match presence::load(state.db_path()).map_err(unavailable)? {
+        None => (false, false),
+        Some(presence::Enrollment::Mac { .. }) => (true, false),
         // The lost device may have held the only one, so a recovered device is offered another.
         Some(presence::Enrollment::Hub { .. }) => {
-            !super::recovery::replaces_passkey(state, kid).map_err(unavailable)?
+            let kept = !super::recovery::replaces_passkey(state, kid).map_err(unavailable)?;
+            (kept, kept)
         }
     };
     Ok(json!({
@@ -118,6 +119,7 @@ pub(super) fn list(state: &dyn Host, kid: &str) -> Reply {
         "devices": devices,
         "next": {"items": next_items, "devices": next_devices},
         "passkey": passkey,
+        "new_recovery": renews,
         "push": push,
         "vapid": vapid,
         "now_ms": now,

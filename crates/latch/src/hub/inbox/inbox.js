@@ -119,7 +119,6 @@ async function pair(code) {
     const { hubKey, confirmP } = await proverReply({ hello, sent, x, secrets }, reply)
     const done = await pairStep({ type: 'pair_confirm', pairing_id: hello.pairing_id, confirm: b64url(confirmP) })
     found = { key: keys.privateKey, kid: done.paired, hub: hubKey }
-    showRecovery(done.recovery)
   } catch (e) {
     // Any reject aborts the pairing: tell the Hub with SEAM's error frame, which burns the code.
     if (!e.hub) {
@@ -133,14 +132,14 @@ async function pair(code) {
 }
 
 // Pairs this device with the recovery code, which unpairs every other. The code works once, so
-// the key is kept first: if the answer is lost, the same code and key may ask again for a while.
-const RECOVERY_REPEAT = 600000
+// the key is kept first: if the answer is lost, the same code and key may ask again for a day.
+const RECOVERY_REPEAT = 24 * 3600000
 async function recover(code) {
   const last = await stored(undefined, 'recovering')
   const keys = last && Date.now() - last.at < RECOVERY_REPEAT
     ? last.keys
     : await crypto.subtle.generateKey({ name: 'Ed25519' }, false, ['sign', 'verify'])
-  if (!last || last.keys !== keys) await stored({ keys, at: Date.now() }, 'recovering')
+  await stored({ keys, at: Date.now() }, 'recovering')
   const key = b64url(new Uint8Array(await crypto.subtle.exportKey('raw', keys.publicKey)))
   const reply = await post('/v1/inbox/recover', JSON.stringify({ code, key }))
   if (!reply.ok) throw new Error(reply.data.error || 'Latch refused this request.')
@@ -382,7 +381,7 @@ async function refreshOnce() {
   el('pairing').hidden = true
   el('inbox').hidden = false
   el('enroll').hidden = data.passkey
-  el('renew').hidden = !data.passkey
+  el('renew').hidden = !data.new_recovery
   lastVapid = data.vapid
   syncPush(data)
   if (!loaded) {
@@ -541,7 +540,8 @@ el('renew-button').onclick = () => act(el('renew-button'), async () => {
 el('enroll-button').onclick = () => act(el('enroll-button'), async () => {
   const start = await api({ type: 'enroll_start' })
   const credential = await navigator.credentials.create({ publicKey: publicKeyOptions(start.create) })
-  await api({ type: 'enroll_finish', ticket: start.ticket, response: credentialJson(credential) })
+  const done = await api({ type: 'enroll_finish', ticket: start.ticket, response: credentialJson(credential) })
+  if (done.recovery) showRecovery(done.recovery)
   status('Passkey created.')
 })
 el('notify-button').onclick = turnOnNotifications

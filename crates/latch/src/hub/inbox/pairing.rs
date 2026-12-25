@@ -356,11 +356,7 @@ fn on_confirm(state: &dyn Host, slot: Slot, confirm: &str) -> Reply {
             revoked_at_ms: None,
         })
         .map_err(|_| error("meaning.unknown_operation"))?;
-    Ok(super::recovery::with_code(
-        state,
-        &store,
-        json!({"paired": kid}),
-    ))
+    Ok(json!({"paired": kid}))
 }
 
 /// SEAM `KeyId`: unpadded base64url of SHA-256 over the raw key.

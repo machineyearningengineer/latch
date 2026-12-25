@@ -20,7 +20,7 @@ use crate::hub::passkey::relying_party;
 use crate::presence::{self, Enrollment, Proof};
 use crate::store::inbox::PushSubscription;
 use crate::store::m2::{GateRow, GateStatus};
-use crate::store::{BrowserGate, Store};
+use crate::store::{BrowserGate, Store, StoreError};
 
 /// How long a started ceremony may take.
 const CEREMONY_SECS: u64 = 180;
@@ -327,8 +327,22 @@ fn recovery_finish(state: &dyn Host, kid: &str, ticket: &str, response: &Value) 
     Ok(json!({ "recovery": code }))
 }
 
+/// From here on no device may replace the passkey.
+fn keep_passkey(state: &dyn Host) -> Result<(), StoreError> {
+    Store::open(state.db_path())?.clear_inbox_passkey_replacer()
+}
+
 fn approve_finish(state: &dyn Host, kid: &str, ticket: &str, response: Value) -> Reply {
     let _settling = state.runtime().settle();
+    let done = approve(state, kid, ticket, response)?;
+    // Whoever approves has the passkey, so it is not lost.
+    if let Err(error) = keep_passkey(state) {
+        tracing::warn!(%error, "a recovered device may still replace the passkey");
+    }
+    Ok(done)
+}
+
+fn approve(state: &dyn Host, kid: &str, ticket: &str, response: Value) -> Reply {
     let ceremony = take_ceremony(state, kid, ticket)?;
     if state.origin().ok().as_deref() != Some(ceremony.origin.as_str()) {
         return Err(fail(
@@ -444,14 +458,14 @@ fn enroll_finish(state: &dyn Host, kid: &str, ticket: &str, response: Value) -> 
     };
     if may_enroll(state, kid)? {
         presence::replace(state.db_path(), &enrollment).map_err(unavailable)?;
-    } else {
-        presence::enroll(state.db_path(), &enrollment)
-            .map_err(|_| fail(StatusCode::CONFLICT, "a passkey is already enrolled"))?;
+        // The code this device was shown when it recovered still stands.
+        keep_passkey(state).map_err(unavailable)?;
+        return Ok(json!({ "enrolled": true }));
     }
-    Store::open(state.db_path())
-        .and_then(|s| s.clear_inbox_passkey_replacer())
-        .map_err(unavailable)?;
-    Ok(json!({ "enrolled": true }))
+    presence::enroll(state.db_path(), &enrollment)
+        .map_err(|_| fail(StatusCode::CONFLICT, "a passkey is already enrolled"))?;
+    let code = super::recovery::replace(state).map_err(unavailable)?;
+    Ok(json!({ "enrolled": true, "recovery": code }))
 }
 
 async fn subscribe(

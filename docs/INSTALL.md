@@ -20,9 +20,9 @@ after v0.2.1. It does this, and says what it did:
   and a route you made yourself is left alone
 - shows a code that pairs your phone
 
-Open the address on the phone and enter the code. Then tap **Create passkey**
-and **Turn on notifications**, and keep the recovery code it shows somewhere
-other than the phone.
+Open the address on the phone and enter the code. Then tap **Create passkey**,
+keep the recovery code it shows somewhere other than the phone, and tap **Turn
+on notifications**.
 
 From then on an agent's risky step reaches the phone, and you approve it with
 the passkey. Until a passkey exists you approve with `latch gate`; after that,
@@ -39,14 +39,14 @@ forward that address to the loopback port it names.
 | Pair another device | `latch inbox pair` |
 | See paired devices | `latch inbox devices` |
 | Remove a lost device | `latch inbox unpair <ID>`, or **Unpair** on another paired device |
-| Get a new recovery code | **New recovery code** in the inbox, with the passkey (`latch inbox recovery` before a passkey exists) |
+| Get a new recovery code | **New recovery code** in the inbox, with the passkey |
 | Close the inbox | `latch inbox off` |
 
 If the lost phone was your only device, open the inbox on a new one, tap
 **Lost your paired device?** and enter the recovery code. It unpairs every other
 device, ends standing browser grants and lets the new device make its own
 passkey. The code works once, and a new one is shown. If the connection drops
-before you see it, enter the same code again on that phone within ten minutes.
+before you see it, enter the same code again on that phone within a day.
 
 On Linux:
 

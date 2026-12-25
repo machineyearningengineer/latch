@@ -69,7 +69,7 @@ pub struct PushSubscription {
 /// How long the Hub remembers that it already notified an item.
 pub const NOTIFIED_KEEP_MS: i64 = 24 * 60 * 60 * 1_000;
 /// How long a recovered device may ask again, if the answer never reached it.
-pub const REPEAT_MS: i64 = 10 * 60 * 1_000;
+pub const REPEAT_MS: i64 = 24 * 60 * 60 * 1_000;
 
 impl Store {
     pub(crate) fn ensure_inbox_tables(&self) -> Result<(), StoreError> {
@@ -129,21 +129,12 @@ impl Store {
         Ok(revoked)
     }
 
-    /// Stores the hash of a recovery code. Without `replace`, an earlier code stays and this
-    /// returns `false`.
-    pub fn put_inbox_recovery(
-        &self,
-        hash: &[u8; 32],
-        now_ms: i64,
-        replace: bool,
-    ) -> Result<bool, StoreError> {
+    /// Stores the hash of a new recovery code in place of any earlier one.
+    pub fn put_inbox_recovery(&self, hash: &[u8; 32], now_ms: i64) -> Result<(), StoreError> {
         self.ensure_inbox_tables()?;
-        let sql = if replace {
-            q::REPLACE_INBOX_RECOVERY
-        } else {
-            q::INSERT_INBOX_RECOVERY
-        };
-        Ok(self.conn.execute(sql, params![hash.as_slice(), now_ms])? == 1)
+        self.conn
+            .execute(q::REPLACE_INBOX_RECOVERY, params![hash.as_slice(), now_ms])?;
+        Ok(())
     }
 
     /// Burns the recovery code hashed as `used` for `next`, unpairs every device, ends every
@@ -218,7 +209,7 @@ impl Store {
             .flatten())
     }
 
-    /// Ends that permission: the passkey was replaced.
+    /// Ends that permission: the passkey was replaced, or used, so it is not lost.
     pub fn clear_inbox_passkey_replacer(&self) -> Result<(), StoreError> {
         self.ensure_inbox_tables()?;
         self.conn.execute(q::CLEAR_INBOX_PASSKEY_REPLACER, [])?;
@@ -376,8 +367,8 @@ mod tests {
     #[test]
     fn a_recovery_code_works_once_and_leaves_one_device() {
         let store = Store::open_in_memory().unwrap();
-        assert!(store.put_inbox_recovery(&[1; 32], 1, false).unwrap());
-        assert!(!store.put_inbox_recovery(&[9; 32], 1, false).unwrap());
+        store.put_inbox_recovery(&[8; 32], 1).unwrap();
+        store.put_inbox_recovery(&[1; 32], 1).unwrap();
         // More than a page of them.
         for n in 0..150 {
             store.insert_inbox_device(&device(n, 1)).unwrap();

@@ -152,10 +152,14 @@ pub(crate) fn caller_path() -> String {
     path.split(':').filter(usable).collect::<Vec<_>>().join(":")
 }
 
-/// `text` without its `PATH` line: a shell with another `PATH` does not change the service.
+/// `text` with its `PATH` left out: a shell with another `PATH` does not change the service, but
+/// a service written before latch kept the `PATH` is written again.
 pub(crate) fn without_path(text: &str) -> String {
     text.lines()
-        .filter(|l| !l.contains("<key>PATH</key>") && !l.starts_with("Environment=\"PATH="))
+        .map(|l| {
+            let path = l.contains("<key>PATH</key>") || l.starts_with("Environment=\"PATH=");
+            if path { "PATH" } else { l }
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -326,9 +330,9 @@ mod tests {
             without_path(&plist("/usr/bin"))
         );
         assert_ne!(plist("/a"), without_path(&plist("/a")));
-        // A service written before latch kept the path is left as it is.
+        // A service written before latch kept the path gets one.
         let bare = unit("").replace("Environment=\"PATH=\"\n", "");
-        assert_eq!(without_path(&bare), without_path(&unit("/usr/bin")));
+        assert_ne!(without_path(&bare), without_path(&unit("/usr/bin")));
     }
 
     #[test]

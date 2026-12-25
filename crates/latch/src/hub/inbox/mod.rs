@@ -155,8 +155,6 @@ pub enum InboxCtl {
     Unpair {
         kid: String,
     },
-    /// Makes a new recovery code in place of any earlier one, while no passkey approves here.
-    Recovery,
 }
 
 pub(crate) fn ctl(state: &dyn Host, request: InboxCtl) -> Result<String, String> {
@@ -164,7 +162,6 @@ pub(crate) fn ctl(state: &dyn Host, request: InboxCtl) -> Result<String, String>
         InboxCtl::Pair { label } => pairing::open(state, &label),
         InboxCtl::Devices => listing::devices_text(state),
         InboxCtl::Unpair { kid } => api::unpair(state, &kid).map(|()| format!("unpaired {kid}")),
-        InboxCtl::Recovery => recovery::renew(state),
     }
 }
 

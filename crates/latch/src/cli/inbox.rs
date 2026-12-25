@@ -13,7 +13,7 @@ use crate::hub::inbox::InboxCtl;
 use crate::process::ensure_not_inside_lease;
 use crate::tailscale::Tailscale;
 
-pub(super) const ACTIONS: &str = "pair [--label <name>] | devices | unpair <kid> | recovery";
+pub(super) const ACTIONS: &str = "pair [--label <name>] | devices | unpair <kid>";
 
 /// The request `args` make, or `None` if they are not one.
 pub(super) fn parse(args: &[String]) -> Option<InboxCtl> {
@@ -36,7 +36,6 @@ pub(super) fn parse(args: &[String]) -> Option<InboxCtl> {
         }),
         ("devices", []) => Some(InboxCtl::Devices),
         ("unpair", [kid]) => Some(InboxCtl::Unpair { kid: kid.clone() }),
-        ("recovery", []) => Some(InboxCtl::Recovery),
         _ => None,
     }
 }
@@ -86,7 +85,7 @@ async fn off() -> Result<String, String> {
     let Some(settings) = Settings::load(&paths.root)? else {
         return Ok("inbox already off".to_owned());
     };
-    if settings.served {
+    if settings.served || settings.left {
         super::setup::take_back(&Tailscale::find(), &settings).await?;
     }
     Settings::remove(&paths.root)?;

@@ -166,7 +166,7 @@ async function phone([file, op, arg]) {
   async function createPasskey() {
     if ((await api({ type: 'list' })).passkey) fail('a passkey is already there')
     const start = await api({ type: 'enroll_start' })
-    await api({ type: 'enroll_finish', ticket: start.ticket, response: ceremony('webauthn.create', start.create) })
+    return api({ type: 'enroll_finish', ticket: start.ticket, response: ceremony('webauthn.create', start.create) })
   }
   async function until(what, check) {
     for (let i = 0; i < 60; i += 1) {
@@ -191,9 +191,8 @@ async function phone([file, op, arg]) {
     const { confirmP } = await proverReply({ hello, sent, x, secrets }, await step(sent))
     const done = await step({ type: 'pair_confirm', pairing_id: hello.pairing_id, confirm: b64url(confirmP) })
     self.kid = done.paired
-    self.recovery = done.recovery
-    if (!self.recovery) fail('the first pairing showed no recovery code')
-    await createPasskey()
+    self.recovery = (await createPasskey()).recovery
+    if (!self.recovery) fail('creating the passkey showed no recovery code')
     const curve = createECDH('prime256v1')
     await api({ type: 'subscribe', endpoint: self.push, p256dh: b64url(curve.generateKeys()), auth: b64url(randomBytes(16)) })
     save()

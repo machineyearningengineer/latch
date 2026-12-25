@@ -351,7 +351,7 @@ Relay in the same command and the same test.
 - Headless Linux has no Keychain: secrets are encrypted at rest with a key
   from the service manager's credential store, or held by the Hub.
 - Lost-device recovery: revoke the device from any other paired device, or
-  with a recovery code shown at first pairing.
+  with a recovery code shown when the passkey is created.
 - Fresh-VM CI jobs for latch alone and both together (Relay alone is lane
   B2). Each fails if a human decision is added beyond: paste one line, pair
   a phone, sign in once, approve the first risky step. CI uses a software

@@ -40,8 +40,10 @@ case "$*" in
   *is-active*|list*) [ -f "$S/active" ] ;;
   *enable*|load*)
     echo "$*" >> "$S/log"
+    [ ! -f "$S/active" ] || exit 0
     : > "$S/active"
     "$LATCH_BIN" up --foreground >/dev/null 2>&1 & echo $! > "$S/pid" ;;
+  *stop*|unload*) echo "$*" >> "$S/log"; rm -f "$S/active"; kill "$(cat "$S/pid")" ;;
 esac
 "#;
 
@@ -258,6 +260,20 @@ fn one_command_sets_up_and_a_second_changes_nothing() {
     assert!(said.contains("phones:  1 paired"), "{said}");
     assert!(!said.contains("Code: "), "{said}");
     assert_eq!(machine.state(), before);
+
+    // A service from before latch kept the PATH is written again, and restarted once.
+    let unit_file = "home/.config/systemd/user/latch.service";
+    let old: String = unit
+        .lines()
+        .filter(|l| !l.starts_with("Environment="))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    machine.write(unit_file, &old);
+    let pid = machine.read("pid");
+    let (ok, said) = machine.latch(&["up", "--setup"]);
+    assert!(ok, "{said}");
+    assert_eq!(machine.read(unit_file), unit);
+    assert_ne!(machine.read("pid"), pid);
 
     let (ok, said) = machine.latch(&["inbox", "unpair", "phone-1"]);
     assert!(ok, "{said}");
