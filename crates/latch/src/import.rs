@@ -129,9 +129,13 @@ pub fn import_mcporter(
             None
         };
 
-        // Login takes a secret only for a client with an ID that does not say it has none.
+        // Login takes a secret only for a client with an ID and a method that sends one.
         let secret_usable = oauth.as_ref().is_some_and(|o| {
-            o.client_id.is_some() && o.token_endpoint_auth_method.as_deref() != Some("none")
+            o.client_id.is_some()
+                && matches!(
+                    o.token_endpoint_auth_method.as_deref(),
+                    None | Some("client_secret_post" | "client_secret_basic")
+                )
         });
         if kind == "oauth2"
             && secret_usable

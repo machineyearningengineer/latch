@@ -93,8 +93,15 @@ pub trait AuthPrompt: Send + Sync {
         )))
     }
 
-    /// Says where a secret just entered will be sent. The MCP server's metadata chose it.
-    fn present_secret_destination(&self, _route_key: &str, _origin: &str) {}
+    /// Says where a secret just entered will be sent, and may refuse. The MCP server's metadata
+    /// chose it, and a browser can come back at once without the person approving anything.
+    fn confirm_secret_destination(
+        &self,
+        _route_key: &str,
+        _origin: &str,
+    ) -> Result<(), CustodyError> {
+        Ok(())
+    }
 }
 
 /// Fail-closed prompt used by non-interactive CLI commands (`latch mcp list`, `latch mcp call`).
@@ -115,11 +122,27 @@ impl AuthPrompt for NonInteractivePrompt {
 pub struct InteractiveBrowserPrompt;
 
 impl AuthPrompt for InteractiveBrowserPrompt {
-    fn present_secret_destination(&self, route_key: &str, origin: &str) {
-        let _ = writeln!(
-            std::io::stderr(),
-            "Approving sends the client secret for {route_key} to {origin}"
-        );
+    fn confirm_secret_destination(
+        &self,
+        route_key: &str,
+        origin: &str,
+    ) -> Result<(), CustodyError> {
+        let mut err = std::io::stderr();
+        let _ = writeln!(err, "The client secret for {route_key} goes to {origin}");
+        // A piped secret leaves nobody to ask.
+        if !std::io::stdin().is_terminal() {
+            return Ok(());
+        }
+        let _ = write!(err, "Continue? [y/N] ");
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        if matches!(answer.trim(), "y" | "Y" | "yes") {
+            Ok(())
+        } else {
+            Err(CustodyError::OAuth(
+                "stopped; the client secret was not sent".to_owned(),
+            ))
+        }
     }
 
     fn present_auth_url(&self, route_key: &str, url: &str) -> Result<(), CustodyError> {

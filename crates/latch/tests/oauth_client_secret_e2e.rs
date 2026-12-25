@@ -25,6 +25,8 @@ use zeroize::Zeroizing;
 
 /// Has characters that HTTP Basic must form-encode first.
 const SECRET: &str = "hush:1/+secret";
+/// Entered by a person who then refuses the address it would go to.
+const DECLINED: &str = "hush-declined";
 const CLIENT: &str = "client 1";
 
 #[derive(Clone, Default)]
@@ -160,6 +162,7 @@ async fn provider(rules: Rules) -> Provider {
                             serde_json::json!({
                                 "ok": false,
                                 "error": "invalid_client",
+                                "access_token": "",
                                 "error_description": format!("no such client secret {sent}"),
                             }),
                         )
@@ -206,11 +209,16 @@ struct Approves {
     redirect: Mutex<String>,
     asked: Option<&'static str>,
     told: Mutex<Option<String>>,
+    declines: bool,
 }
 
 impl AuthPrompt for Approves {
-    fn present_secret_destination(&self, _route: &str, origin: &str) {
+    fn confirm_secret_destination(&self, _route: &str, origin: &str) -> Result<(), CustodyError> {
         *self.told.lock().unwrap() = Some(origin.to_owned());
+        if self.declines {
+            return Err(CustodyError::OAuth("declined".to_owned()));
+        }
+        Ok(())
     }
 
     fn present_auth_url(&self, _route: &str, url: &str) -> Result<(), CustodyError> {
@@ -299,6 +307,7 @@ impl Machine {
             redirect: Mutex::default(),
             asked,
             told: Mutex::default(),
+            declines: secret == Some(DECLINED),
         };
         let mut store = Store::open(&self.paths.db_file).unwrap();
         run_interactive_login(
@@ -539,6 +548,13 @@ async fn an_error_sent_with_http_200_is_an_error() {
     let err = m.login(&p, Some("hush-bad"), None).await.unwrap_err();
     assert!(err.to_string().contains("invalid_client"), "{err}");
     assert!(m.tokens().is_none());
+
+    // Refusing the address sends nothing and never opens the browser.
+    let before = p.seen.lock().unwrap().len();
+    *p.challenge.lock().unwrap() = String::new();
+    assert!(m.login(&p, Some(DECLINED), None).await.is_err());
+    assert_eq!(p.seen.lock().unwrap().len(), before);
+    assert!(p.challenge.lock().unwrap().is_empty());
 
     m.login(&p, Some(SECRET), None).await.unwrap();
     p.rules.lock().unwrap().secret = Some("hush-2");

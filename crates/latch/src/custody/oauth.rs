@@ -273,8 +273,10 @@ pub async fn run_interactive_login(
         if auth.source == SecretSource::Entered {
             let to = Url::parse(&discovered.token_endpoint)
                 .map_err(|e| CustodyError::OAuth(format!("invalid token_endpoint: {e}")))?;
-            prompt
-                .present_secret_destination(&account.route_key, &to.origin().ascii_serialization());
+            prompt.confirm_secret_destination(
+                &account.route_key,
+                &to.origin().ascii_serialization(),
+            )?;
         }
         auth_method.clone_from(&auth.method);
         let secret = auth.secret.clone();

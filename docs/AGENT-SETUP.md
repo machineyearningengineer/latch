@@ -94,8 +94,9 @@ latch login search-console --client-secret-stdin
   later `latch login` reuses it while the client and provider stay the same; use
   the flag again after replacing the secret, and for every `--hub` login, which
   keeps nothing here.
-- Before the browser opens, latch prints where the secret will be sent. The MCP
-  server chooses that address, so check that it is your provider's.
+- Before the browser opens, latch prints where the secret will be sent and asks
+  whether to continue. The MCP server chooses that address, so check that it is
+  your provider's. A piped secret is sent without asking.
 - Update a Hub or another machine before moving such a login to it. An older
   latch cannot refresh one whose provider wants `client_secret_basic`.
 - The secret moves with the sign-in. After `latch push`, or `latch send` and

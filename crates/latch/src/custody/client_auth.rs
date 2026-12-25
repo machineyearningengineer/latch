@@ -8,7 +8,6 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use reqwest::RequestBuilder;
 use serde::Deserialize;
-use serde::de::IgnoredAny;
 use zeroize::Zeroizing;
 
 use crate::custody::crypto::MasterKey;
@@ -197,16 +196,17 @@ fn form_encode(raw: &str) -> Zeroizing<String> {
 pub(crate) struct TokenError {
     error: String,
     error_description: Option<String>,
-    access_token: Option<IgnoredAny>,
+    access_token: Option<serde_json::Value>,
 }
 
 impl TokenError {
     /// None for an answer with a token in it, whatever else it says: that token may be the
     /// only one left that works.
     pub(crate) fn parse(body: &str) -> Option<Self> {
-        serde_json::from_str::<Self>(body)
-            .ok()
-            .filter(|e| e.access_token.is_none())
+        serde_json::from_str::<Self>(body).ok().filter(|e| {
+            let token = e.access_token.as_ref().and_then(|t| t.as_str());
+            token.is_none_or(str::is_empty)
+        })
     }
 
     /// Whether only a new login helps, not another try.
@@ -301,6 +301,7 @@ mod tests {
             "bad: client_secret=[redacted] Basic [redacted] code=[redacted]"
         );
         assert!(TokenError::parse(r#"{"error":"","access_token":"at"}"#).is_none());
+        assert!(TokenError::parse(r#"{"error":"invalid_grant","access_token":""}"#).is_some());
         assert!(TokenError::parse("<html>").is_none());
         let busy = TokenError::parse(r#"{"ok":false,"error":"ratelimited"}"#).unwrap();
         assert!(!busy.needs_login());
