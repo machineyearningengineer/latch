@@ -218,15 +218,10 @@ impl Store {
         Ok(fenced + stored > 0)
     }
 
-    /// Deletes the account's login, stored or held for a move. An API key stays: revoking a route
-    /// ends what was signed in, not what a person entered. An earlier build could leave a held
-    /// login beside a key.
-    pub(crate) fn revoke_login(&self, account: &AccountRow) -> Result<bool, StoreError> {
-        if account.kind == "oauth2" {
-            return self.delete_secret(account.id);
-        }
+    /// Deletes a token held for a move, and leaves what is stored.
+    pub(crate) fn delete_held(&self, account_id: [u8; 16]) -> Result<bool, StoreError> {
         self.conn.execute_batch(MOVES_DDL)?;
-        Ok(self.conn.execute(DELETE_FENCE, [account.id.as_slice()])? > 0)
+        Ok(self.conn.execute(DELETE_FENCE, [account_id.as_slice()])? > 0)
     }
 
     /// Starts taking what another machine sent. Nothing is stored until [`Receiving::commit`].

@@ -17,7 +17,7 @@ use crate::custody::moving::settle_command;
 use crate::custody::oauth::now_unix_ms;
 use crate::custody::{CustodyError, OAuthTokenSet};
 use crate::secret::SecretBytes;
-use crate::store::{CasOutcome, Store};
+use crate::store::{CasOutcome, SealedSecretRow, Store};
 
 /// Refresh window ahead of token expiry (60 seconds).
 const REFRESH_SKEW_MS: i64 = 60_000;
@@ -143,7 +143,7 @@ impl RefreshCoordinator {
         let lock = self.lock(account_id, route_key, LOCK_WAIT).await?;
 
         // 3. Re-read under lock: if another task/process already refreshed, reuse immediately.
-        let (current_gen, current_tokens) = {
+        let (current, current_tokens) = {
             let store = Store::open(db_path)?;
             let Some(row) = store.get_secret(account_id)? else {
                 return Err(no_token(&store, account_id, route_key));
@@ -153,7 +153,7 @@ impl RefreshCoordinator {
                 let token = SecretBytes::from_vec(tokens.access_token.into_bytes());
                 return Ok((token, row.ciphertext));
             }
-            (row.generation, tokens)
+            (row, tokens)
         };
 
         // From here the refresh runs to the end on its own: a caller dropped after the provider
@@ -165,7 +165,7 @@ impl RefreshCoordinator {
             account_id,
             route_key.to_owned(),
             allow_loopback,
-            (current_gen, current_tokens),
+            (current, current_tokens),
             lock,
         );
         tokio::spawn(refresh)
@@ -227,7 +227,7 @@ async fn refresh_locked(
     account_id: [u8; 16],
     route_key: String,
     allow_loopback: bool,
-    (current_gen, current_tokens): (i64, OAuthTokenSet),
+    (current, current_tokens): (SealedSecretRow, OAuthTokenSet),
     _lock: AccountLock,
 ) -> Result<(SecretBytes, Vec<u8>), CustodyError> {
     let Some(refresh_token) = current_tokens.refresh_token.as_deref() else {
@@ -249,12 +249,13 @@ async fn refresh_locked(
     let sealed = master_key.seal(&account_id, &serialized)?;
 
     let mut store = Store::open(&db_path)?;
-    let cas = store.put_or_cas_secret(account_id, Some(current_gen), &sealed, now_unix_ms())?;
+    let cas = store.put_or_cas_secret(account_id, Some(&current), &sealed, now_unix_ms())?;
 
     match cas {
         CasOutcome::Updated { .. } => Ok((SecretBytes::from_vec(access_bytes), sealed)),
         CasOutcome::Conflict => {
-            // Another writer somehow beat CAS; re-read winning generation.
+            // The login was revoked or replaced meanwhile. What came back is dropped, and what
+            // is stored now, if it is a login, is used.
             let latest =
                 store
                     .get_secret(account_id)?

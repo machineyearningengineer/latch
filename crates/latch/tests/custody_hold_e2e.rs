@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
 use latch::config::StatePaths;
-use latch::custody::crypto::MasterKey;
+use latch::custody::crypto::{MasterKey, load_or_create_master_key};
 use latch::pipe::mcp::McpRouter;
 use latch::store::queries_custody::MOVES_DDL;
 use latch::store::{Store, UpsertAccount};
@@ -118,6 +118,12 @@ impl Home {
         assert_eq!(code, 0, "{out}");
     }
 
+    /// The key latch made for this home.
+    fn master_key(&self) -> MasterKey {
+        let file = self.state.join("k");
+        load_or_create_master_key(&self.state, Some(&file)).unwrap()
+    }
+
     fn has_key(&self) -> bool {
         self.store.get_secret(self.account).unwrap().is_some()
     }
@@ -220,7 +226,7 @@ async fn revoke_ends_a_login_left_beside_a_key() {
     assert!(home.has_key());
 
     home.hold();
-    let router = McpRouter::new(home.paths.clone(), MasterKey::generate().unwrap());
+    let router = McpRouter::new(home.paths.clone(), home.master_key());
     // What the daemon runs for `latch revoke`.
     assert!(router.unwrap().revoke_route("linear").await.unwrap());
     home.assert_nothing_held();

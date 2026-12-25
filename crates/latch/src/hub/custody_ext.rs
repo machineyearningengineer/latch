@@ -159,9 +159,9 @@ fn sync_external_vault_with_sops_program(
             })?,
         };
         let sealed = master_key.seal(&acct.id, secret.as_slice())?;
-        let current_gen = store.get_secret(acct.id)?.map(|s| s.generation);
+        let current = store.get_secret(acct.id)?;
         store
-            .put_or_cas_secret(acct.id, current_gen, &sealed, now)?
+            .put_or_cas_secret(acct.id, current.as_ref(), &sealed, now)?
             .stored()?;
         synced += 1;
     }

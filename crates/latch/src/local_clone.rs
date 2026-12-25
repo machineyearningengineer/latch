@@ -22,6 +22,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::config::{RouteKind, StatePaths, UserConfig};
+use crate::custody::OAuthTokenSet;
 use crate::custody::crypto::MasterKey;
 use crate::custody::moving::{Decisions, Moving, NotMoved, failed};
 use crate::custody::oauth::now_unix_ms;
@@ -241,7 +242,8 @@ fn read_local_bundle(
                 secret_value: secret_str.as_str().to_owned(),
             };
 
-            if is_acct_oauth {
+            // A login goes only as a login, whatever kind its route has now.
+            if is_acct_oauth || OAuthTokenSet::is_in(secret_str.as_bytes()) {
                 if !oauth_routes.contains(route_key) {
                     oauth_routes.push(route_key.clone());
                 }

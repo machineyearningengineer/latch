@@ -16,6 +16,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::config::{RouteKind, StatePaths, UserConfig};
+use crate::custody::OAuthTokenSet;
 use crate::custody::crypto::MasterKey;
 use crate::custody::moving::{Decisions, Moving, failed};
 use crate::custody::oauth::now_unix_ms;
@@ -301,7 +302,14 @@ fn push_specs(
                         .map_err(|e| format!("failed unsealing '{route_key}': {e}"))?;
                     let txt = String::from_utf8(plain.as_slice().to_vec())
                         .map_err(|_| format!("non-UTF8 secret for '{route_key}'"))?;
-                    Some(Zeroizing::new(txt))
+                    let txt = Zeroizing::new(txt);
+                    if !oauth && OAuthTokenSet::is_in(txt.as_bytes()) {
+                        return Err(format!(
+                            "'{route_key}' is no longer an oauth2 route but still has its login, which is not sent as a key. Delete it with `{} revoke {route_key}`, then push again",
+                            latch_kernel::brand::APP_NAME
+                        ));
+                    }
+                    Some(txt)
                 }
                 None => None,
             };
@@ -510,5 +518,46 @@ mod tests {
         assert_eq!(destination(&reply(""), "team").unwrap(), None);
         let hub = destination(&reply(r#","custody_transfers":true"#), "team").unwrap();
         assert_eq!(hub.unwrap().id, "pk");
+    }
+
+    /// A login is never sent as a key, even when its route's kind was changed since.
+    #[test]
+    fn a_login_whose_route_changed_kind_is_not_pushed() {
+        let root = std::env::temp_dir().join(format!("latch-push-{}", Uuid::now_v7()));
+        let paths = StatePaths::from_root(root, None);
+        paths.ensure_dirs().unwrap();
+        let mut store = Store::open(&paths.db_file).unwrap();
+        let account = store
+            .upsert_account(&crate::store::UpsertAccount {
+                owner_id: store.ensure_local_owner(1).unwrap(),
+                route_key: "linear",
+                kind: "mcp",
+                destination_origin: "https://mcp.example",
+                issuer: None,
+                token_origin: None,
+                config_json: "{}",
+                now_ms: 1,
+            })
+            .unwrap();
+        let login = r#"{"access_token":"at","refresh_token":null,"expires_at_ms":null,"token_type":"Bearer","scope":null,"client_id":"c","client_secret":null,"token_endpoint":"https://mcp.example/token","token_endpoint_auth_method":"none","issuer":"https://mcp.example"}"#;
+        let key = MasterKey::generate().unwrap();
+        let sealed = key.seal(&account.id, login.as_bytes()).unwrap();
+        let stored = store.put_or_cas_secret(account.id, None, &sealed, 1);
+        stored.unwrap().stored().unwrap();
+        let cfg: UserConfig =
+            toml::from_str("[routes.linear]\nkind = \"mcp\"\nurl = \"https://mcp.example/mcp\"\n")
+                .unwrap();
+
+        let specs = push_specs(
+            &paths,
+            &key,
+            &cfg,
+            &[],
+            false,
+            false,
+            &mut Moving::default(),
+        );
+        assert!(specs.unwrap_err().contains("revoke linear"));
+        let _ = std::fs::remove_dir_all(&paths.root);
     }
 }

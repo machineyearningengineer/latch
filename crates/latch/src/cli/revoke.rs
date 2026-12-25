@@ -7,10 +7,12 @@ use std::time::{Duration, SystemTime};
 use latch_kernel::brand;
 
 use crate::config::StatePaths;
+use crate::custody::crypto::load_or_create_master_key;
 use crate::custody::oauth::now_unix_ms;
+use crate::custody::{CustodyError, revoke_login};
 use crate::daemon::ipc::{CtlRequest, CtlResponse, is_daemon_alive, send_ctl};
 use crate::process::ensure_not_inside_lease;
-use crate::store::{Store, StoreError};
+use crate::store::Store;
 
 pub(super) async fn cmd_revoke(args: &[String]) -> ExitCode {
     if let Err(err) = ensure_not_inside_lease() {
@@ -96,7 +98,7 @@ pub(super) fn sweep_handoffs(root: &Path) {
 }
 
 /// `latch revoke` with no daemon running.
-fn revoke_in_store(paths: &StatePaths, target: &str) -> Result<String, StoreError> {
+fn revoke_in_store(paths: &StatePaths, target: &str) -> Result<String, CustodyError> {
     let store = Store::open(&paths.db_file)?;
     let now = now_unix_ms();
     if let Ok(lease) = uuid::Uuid::parse_str(target.trim()) {
@@ -113,7 +115,9 @@ fn revoke_in_store(paths: &StatePaths, target: &str) -> Result<String, StoreErro
     let leases = store.revoke_leases_by_principal(owner, now)?;
     let sessions = store.delete_route_upstream_sessions(target)?;
     let token = match store.get_account(owner, target)? {
-        Some(account) => store.revoke_login(&account)?,
+        Some(account) => revoke_login(&store, &account, || {
+            load_or_create_master_key(&paths.root, paths.master_key_override.as_deref())
+        })?,
         None => false,
     };
     Ok(if leases > 0 {

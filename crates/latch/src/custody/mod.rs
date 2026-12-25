@@ -17,7 +17,7 @@ use thiserror::Error;
 use zeroize::Zeroizing;
 
 use crate::process::scrubbed_command;
-use crate::store::StoreError;
+use crate::store::{AccountRow, Store, StoreError};
 
 /// Distinct CLI exit code when a non-interactive call requires `latch login <server>`.
 pub const AUTH_REQUIRED_EXIT_CODE: u8 = 10;
@@ -76,6 +76,60 @@ pub struct OAuthTokenSet {
     pub token_endpoint: String,
     pub token_endpoint_auth_method: String,
     pub issuer: String,
+}
+
+impl OAuthTokenSet {
+    /// Whether an unsealed secret is a login and not an API key. What is stored says so: a
+    /// route's kind can be edited in the config while its login stays.
+    pub(crate) fn is_in(secret: &[u8]) -> bool {
+        serde_json::from_slice::<Self>(secret).is_ok()
+    }
+}
+
+/// Deletes the account's login, stored or held for a move. An API key stays: revoking a route
+/// ends what was signed in, not what a person entered. An earlier build could leave a held
+/// login beside a key.
+pub(crate) fn revoke_login(
+    store: &Store,
+    account: &AccountRow,
+    master_key: impl FnOnce() -> Result<crypto::MasterKey, CustodyError>,
+) -> Result<bool, CustodyError> {
+    if account.kind == "oauth2" {
+        return Ok(store.delete_secret(account.id)?);
+    }
+    let stored = delete_stored_login(store, account.id, master_key).map_err(|e| {
+        CustodyError::Crypto(format!(
+            "could not tell whether '{}' has a login stored, so what it has was kept: {e}",
+            account.route_key
+        ))
+    });
+    let held = store.delete_held(account.id)?;
+    Ok(stored? || held)
+}
+
+fn delete_stored_login(
+    store: &Store,
+    account_id: [u8; 16],
+    master_key: impl FnOnce() -> Result<crypto::MasterKey, CustodyError>,
+) -> Result<bool, CustodyError> {
+    let Some(mut row) = store.get_secret(account_id)? else {
+        return Ok(false);
+    };
+    let master_key = master_key()?;
+    loop {
+        let secret = master_key.unseal(&account_id, &row.ciphertext)?;
+        if !OAuthTokenSet::is_in(secret.as_slice()) {
+            return Ok(false);
+        }
+        if store.delete_secret_if(account_id, &row.ciphertext)? {
+            return Ok(true);
+        }
+        // It changed since it was read, as when a refresh ended.
+        match store.get_secret(account_id)? {
+            Some(next) => row = next,
+            None => return Ok(true),
+        }
+    }
 }
 
 /// Names the client and provider; never prints a token or the client secret.
