@@ -82,6 +82,10 @@ started without a name gets no browser. The name is what the client's own
 config says: it tells your agents apart, and does not prove which one is
 running.
 
+An agent that starts its browser adapter itself, not through latch, needs a
+grant made with `--direct`. Any program running as you can then use that
+agent's name to get a browser lease.
+
 For Nanocode, generate a scoped entry with `latch mcp nanocode --servers github,linear`. See [compact discovery and parallel Luau examples](NANOCODE.md). Use `latch mcp list github --refresh` when upstream tools change. Operators can inspect delegated budgets with [the spend report](HUB.md#spend-and-recovery).
 
 For a dispatcher that selects exactly one operation via a top-level string,

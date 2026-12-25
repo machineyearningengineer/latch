@@ -88,8 +88,10 @@ browser, which reaches the many sites that have no API.
   be granted a browser, so it gets none. A request gets a
   signed lease of up to an hour if a person granted the session's agent a
   browser (`latch browser grant`). The signing key comes from the master key.
-  Revoking the session, or the grant, cuts the leases already issued. Relay
-  cannot use one until it is paired with latch.
+  Revoking the session, or the grant, cuts the leases already issued. An
+  adapter latch did not start asks the daemon on `lease.sock`, and gets one
+  only from a grant made with `--direct`. Relay cannot use a lease until it is
+  paired with latch.
 - The README comparison with Cloudflare `federated_credentials` is in #36.
 - Each agent session has its own upstream connections: a keep-alive stdio
   process of its own, and an HTTP `Mcp-Session-Id` pinned under its lease,

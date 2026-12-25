@@ -54,12 +54,16 @@ impl Latch {
     }
 
     fn grant(&self, scopes: &[&str], created_at_ms: i64, expires_at_ms: i64) {
+        self.grant_for(false, scopes, created_at_ms, expires_at_ms);
+    }
+
+    fn grant_for(&self, direct: bool, scopes: &[&str], created_at_ms: i64, expires_at_ms: i64) {
         let grant = AgentGrant {
             id: "grant-1".into(),
             agent: "codex".into(),
             identities: vec!["work".into(), "home".into()],
             scopes: scopes.iter().map(|&s| s.to_owned()).collect(),
-            direct: false,
+            direct,
             created_at_ms,
             expires_at_ms,
             revoked_at_ms: None,
@@ -112,6 +116,16 @@ enum Grant {
 /// Every mix of grant and request gets the contract's answer.
 #[test]
 fn a_request_is_decided_as_the_contract_says() {
+    let fronted = LeaseChannel::Fronted { agent: "codex" };
+    assert_eq!(issued(fronted, false), 2 * 2 * 3 + 2 * 2);
+    assert_eq!(issued(fronted, true), 2 * 2 * 3 + 2 * 2);
+    // One that names no agent, or whose grant is not direct, gets nothing.
+    assert_eq!(issued(LeaseChannel::Direct, true), 2 * 3 + 2);
+    assert_eq!(issued(LeaseChannel::Direct, false), 0);
+}
+
+/// How many of the requests on `channel` got a lease, each as the contract says.
+fn issued(channel: LeaseChannel<'_>, direct: bool) -> usize {
     use latch_seam::types::Scope;
     let mut issued = 0;
     for grant in [
@@ -128,8 +142,8 @@ fn a_request_is_decided_as_the_contract_says() {
         };
         match grant {
             Grant::None => {}
-            Grant::Expired => latch.grant(scopes, NOW - DAY, NOW),
-            _ => latch.grant(scopes, NOW - DAY, NOW + DAY),
+            Grant::Expired => latch.grant_for(direct, scopes, NOW - DAY, NOW),
+            _ => latch.grant_for(direct, scopes, NOW - DAY, NOW + DAY),
         }
         if grant == Grant::Revoked {
             let target = BrowserRevoke::Lease("grant-1");
@@ -142,12 +156,12 @@ fn a_request_is_decided_as_the_contract_says() {
                 Grant::ObserveOnly => &[Scope::Observe],
                 _ => &[Scope::Act, Scope::Observe],
             },
-            direct: false,
+            direct,
             revoked: grant == Grant::Revoked,
             expired: grant == Grant::Expired,
         });
         let state = LeaseState {
-            channel: LeaseChannel::Fronted { agent: "codex" },
+            channel,
             grant: held,
             unavailable: false,
         };
@@ -155,7 +169,10 @@ fn a_request_is_decided_as_the_contract_says() {
             for identities in [None, Some(&["work"][..]), Some(&["work", "other"][..])] {
                 for scopes in [&["act"][..], &["observe"], &["observe", "act"]] {
                     let wanted = wanted(agent, identities, scopes);
-                    let ours = latch.ask(&wanted);
+                    let ours = match channel {
+                        LeaseChannel::Fronted { .. } => latch.ask(&wanted),
+                        LeaseChannel::Direct => latch.issuer.issue_direct(&wanted, NOW),
+                    };
                     let theirs = lease_refusal(&request(&wanted), &state).map(|r| r.to_string());
                     issued += usize::from(ours.is_ok());
                     assert_eq!(
@@ -167,7 +184,7 @@ fn a_request_is_decided_as_the_contract_says() {
             }
         }
     }
-    assert_eq!(issued, 2 * 2 * 3 + 2 * 2);
+    issued
 }
 
 fn open(latch: &Latch, issued: &Issued) -> SessionLease {
@@ -287,6 +304,8 @@ fn a_caller_latch_cannot_name_gets_nothing() {
     let key = ProviderKey::from_master(&MasterKey::generate().unwrap());
     let locked = LeaseIssuer::new(dir.path().to_owned(), key);
     let refused = locked.issue_fronted(Some(ROOT), &act, NOW);
+    assert_eq!(refused.unwrap_err(), Refused::Unavailable);
+    let refused = locked.issue_direct(&act, NOW);
     assert_eq!(refused.unwrap_err(), Refused::Unavailable);
 }
 

@@ -23,7 +23,7 @@ fn grant(id: &str, agent: &str, identities: &[&str]) -> AgentGrant {
         agent: agent.into(),
         identities: strings(identities),
         scopes: strings(&["act", "observe"]),
-        direct: false,
+        direct: true,
         created_at_ms: NOW,
         expires_at_ms: NOW + 24 * HOUR,
         revoked_at_ms: None,
@@ -108,6 +108,13 @@ fn a_lease_is_never_wider_or_longer_than_its_live_grant() {
         );
         assert_eq!(store.browser_lease("bad").unwrap(), None, "{why}");
     }
+    let fronted = AgentGrant {
+        direct: false,
+        ..grant("g-f", "codex", &["work"])
+    };
+    assert!(store.insert_agent_grant(&fronted).unwrap());
+    let direct = lease("bad", &fronted, &["work"]);
+    assert_eq!(store.issue_browser_lease(&direct, NOW).unwrap(), None);
     let late = g.expires_at_ms;
     assert!(store.issue_browser_lease(&good, late).unwrap().is_none());
     assert!(store.issue_browser_lease(&good, NOW).unwrap().is_some());

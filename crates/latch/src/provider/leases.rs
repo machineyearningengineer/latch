@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use serde_json::{Value, json};
 
 use super::ProviderKey;
-use crate::store::{BrowserLease, Store, StoreError};
+use crate::store::{AgentGrant, BrowserLease, SessionLinks, Store, StoreError};
 
 /// How long a lease lasts, unless its grant ends sooner. Its adapter asks again before then.
 const LEASE_MS: i64 = 60 * 60 * 1000;
@@ -101,11 +101,33 @@ impl LeaseIssuer {
         if grant.revoked_at_ms.is_some() {
             return Err(Refused::Revoked);
         }
+        self.issue(&store, grant, Some(links), wanted, now_ms)
+    }
+
+    /// Issues what `wanted` asks to a program of this OS user, for the agent it names, from a
+    /// grant the person made direct. Every refusal but `Unavailable` reads the same, so a caller
+    /// learns nothing about which agents exist or were revoked.
+    pub fn issue_direct(&self, wanted: &Wanted, now_ms: i64) -> Result<Issued, Refused> {
+        let store = Store::open(&self.db)?;
+        let agent = wanted.agent.as_ref().ok_or(Refused::NotGranted)?;
+        let grant = store.agent_grant(agent)?.ok_or(Refused::NotGranted)?;
+        self.issue(&store, grant, None, wanted, now_ms)
+    }
+
+    /// Records the lease, then signs it.
+    fn issue(
+        &self,
+        store: &Store,
+        grant: AgentGrant,
+        session: Option<SessionLinks>,
+        wanted: &Wanted,
+        now_ms: i64,
+    ) -> Result<Issued, Refused> {
         let lease = BrowserLease {
             id: uuid::Uuid::now_v7().simple().to_string(),
             grant_id: grant.id,
-            session: Some(links),
-            agent,
+            session,
+            agent: grant.agent,
             identities: wanted.identities.clone().unwrap_or(grant.identities),
             scopes: wanted.scopes.clone(),
             issued_at_ms: (now_ms - CLOCK_SKEW_MS).max(grant.created_at_ms),

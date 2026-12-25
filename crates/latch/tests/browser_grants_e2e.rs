@@ -63,12 +63,12 @@ fn a_person_grants_and_revokes_an_agents_browsers() {
         "work,home",
         "--days",
         "2",
+        "--direct",
     ]);
     let store = home.store();
     let grant = store.agent_grant("claude-code").unwrap().unwrap();
     assert_eq!(grant.identities, ["work", "home"]);
     assert_eq!(grant.scopes, ["act", "observe"]);
-    assert!(!grant.direct, "the direct path is opt-in");
     assert_eq!(
         grant.expires_at_ms - grant.created_at_ms,
         2 * 24 * 60 * 60 * 1_000
@@ -118,6 +118,9 @@ fn options_say_what_the_grant_covers() {
         (grant.scopes, grant.direct),
         (vec!["observe".to_owned()], true)
     );
+    home.ok(&["browser", "grant", "plain", "--identity", "work"]);
+    let plain = home.store().agent_grant("plain").unwrap().unwrap();
+    assert!(!plain.direct, "the direct path is opt-in");
     let why = home.refused(&["browser", "grant", "watcher", "--identity", "home"]);
     assert!(why.contains("already has a grant"), "{why}");
 }

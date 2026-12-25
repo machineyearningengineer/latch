@@ -3,6 +3,7 @@
 //! `latch-seam` defines these messages and is not published, so latch writes them here and its
 //! tests read them back with that crate.
 
+pub(crate) mod lease_wire;
 pub mod leases;
 
 use base64::Engine as _;
