@@ -4,7 +4,12 @@ on:
     paths:
       - spec/p5/**
       - spec/tools/**
+      - spec/connect/**
       - "!spec/**/*.md"
+      - crates/latch/src/browser/**
+      - crates/latch/src/store/**
+      - seam/v1/**
+      - Cargo.lock
       - scripts/formal-tools.sh
       - .github/workflows/p5.yml
   workflow_call: # weekly.yml, on main
