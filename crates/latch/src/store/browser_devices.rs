@@ -90,6 +90,15 @@ impl Store {
             .optional()?)
     }
 
+    /// Whether a device's or relay host's key was removed. The log keeps that for good.
+    pub fn device_revoked(&self, kid: &str) -> Result<bool, StoreError> {
+        Ok(self
+            .conn
+            .query_row(q::DEVICE_REVOKED, params![kid], |_| Ok(()))
+            .optional()?
+            .is_some())
+    }
+
     /// Every device a pinned relay host asked about, removed ones too.
     pub fn devices(&self) -> Result<Vec<Device>, StoreError> {
         let mut stmt = self.conn.prepare_cached(q::LIST_DEVICES)?;

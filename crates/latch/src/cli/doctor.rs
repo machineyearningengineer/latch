@@ -345,7 +345,7 @@ async fn check_tool_names(paths: &StatePaths, name: &str, route: &RouteConfig) -
     }
 }
 
-fn command_exists(cmd: &str) -> bool {
+pub(super) fn command_exists(cmd: &str) -> bool {
     let p = PathBuf::from(cmd);
     if p.components().count() > 1 {
         return p.is_file();

@@ -18,7 +18,7 @@ use crate::store::{
     AgentGrant, BrowserRevoke, Device, MAX_WAITING_DEVICES, Store, identity_prefix,
 };
 
-const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
+pub(super) const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
 const DEFAULT_DAYS: i64 = 30;
 const MAX_DAYS: i64 = 365;
 /// The most Identities a signed lease can name (`seam/v1`), so the most a grant does.

@@ -36,8 +36,11 @@ curl -fsSL https://raw.githubusercontent.com/machineyearningengineer/latch/main/
 - the browser comes through the `latch` server, so agents get no second entry
 - the agents found here may use Relay's default browser for 30 days. Relay's
   action policy is on, so opening a new site or submitting a form waits for you
-- a phone that pairs here gets a **Connect the browser** link to the viewer, for
-  steps only you can do, such as signing in
+- the phone that pairs with setup's own code gets a **Connect the browser** link
+  to the viewer, for steps only you can do, such as signing in. For another
+  phone, run `browser-relay pair`
+- a `browser` server an agent had of its own stops working, as latch decides now.
+  Remove it from that agent
 
 Open the address on the phone and enter the code. Then tap **Create passkey**,
 keep the recovery code it shows somewhere other than the phone, and tap **Turn
@@ -60,6 +63,7 @@ forward that address to the loopback port it names.
 | Remove a lost device | `latch inbox unpair <ID>`, or **Unpair** on another paired device |
 | Get a new recovery code | **New recovery code** in the inbox, with the passkey |
 | Stop an agent using the browser | `latch browser revoke agent <name>` |
+| Turn browser control off | `browser-relay latch off`, `browser-relay policy off`, `browser-relay down` |
 | Close the inbox | `latch inbox off` |
 
 If the lost phone was your only device, open the inbox on a new one, tap
@@ -67,6 +71,10 @@ If the lost phone was your only device, open the inbox on a new one, tap
 device, ends standing browser grants and lets the new device make its own
 passkey. The code works once, and a new one is shown. If the connection drops
 before you see it, enter the same code again on that phone within a day.
+
+The phone's pairing with Relay's viewer is separate. Find the lost phone with
+`browser-relay devices`, remove it with `browser-relay revoke --device <ID>`, and
+pair the new one with `browser-relay pair`.
 
 A browser that syncs its logins to Browser Relay is a device of its own, with
 its own key. If you lost one, also run `latch browser` to find it, then

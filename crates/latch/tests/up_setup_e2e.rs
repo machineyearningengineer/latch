@@ -74,11 +74,20 @@ esac
 /// The inbox's port is the machine's, so one test at a time.
 static PORT: Mutex<()> = Mutex::new(());
 
-/// Browser Relay: `$S/relay` holds its answer. An older one knows no `--latch`.
+/// Browser Relay: `$S/relay` holds its answer, `$S/relay-on` whether it is on and `$S/relay-key`
+/// whether it ever ran. An older one knows no `--latch`.
 const RELAY: &str = r#"#!/bin/sh
 S=${0%/bin/*}
 [ -f "$S/relay" ] || { echo "up takes only --session" >&2; exit 1; }
 [ "$1 $2" = "up --latch" ] && [ ${#3} = 43 ] || exit 1
+if [ "$4" = --check ]; then
+  key=null; origin=null; on=false
+  [ ! -f "$S/relay-key" ] || key=$(sed 's/.*"host_key":\("[^"]*"\).*/\1/' "$S/relay")
+  [ ! -f "$S/relay-on" ] || { on=true; origin=$(sed 's/.*"origin":\("[^"]*"\).*/\1/' "$S/relay"); }
+  echo "{\"host_key\":$key,\"origin\":$origin,\"policy\":$on,\"latch\":$on,\"service\":$on}"
+  exit
+fi
+: > "$S/relay-on"; : > "$S/relay-key"
 echo "the policy is on" >&2
 echo called >> "$S/relay-log"
 cp "$S/home/.latch/config.toml" "$S/config-then"
@@ -163,9 +172,13 @@ impl Machine {
 
     /// The same at a terminal, as a person runs it: one stream, with everything in order.
     fn at_terminal(&self, env: &[(&str, &str)]) -> (bool, String) {
+        self.at_terminal_with("", env)
+    }
+
+    fn at_terminal_with(&self, redirect: &str, env: &[(&str, &str)]) -> (bool, String) {
         let bin = env!("CARGO_BIN_EXE_latch");
         let out = Command::new("/usr/bin/script")
-            .args(["-qec", &format!("{bin} up --setup"), "/dev/null"])
+            .args(["-qec", &format!("{bin} up --setup {redirect}"), "/dev/null"])
             .stdin(std::process::Stdio::null())
             .env_clear()
             .env("HOME", self.path("home"))
@@ -445,6 +458,7 @@ fn the_browser_comes_with_it() {
         "latch browser revoke agent codex\n",
         "browser-relay latch off\n",
         "browser-relay policy off\n",
+        "browser-relay down\n",
     ] {
         assert!(said.contains(part), "no '{part}' in: {said}");
     }
@@ -478,10 +492,12 @@ fn the_browser_comes_with_it() {
 
     // An address that is not this machine's own is never taken from Relay.
     machine.write("host", "new");
-    machine.write("relay", &relay_says("https://elsewhere.test", "null", true));
+    let link = r#""https://elsewhere.test/#once""#;
+    machine.write("relay", &relay_says("https://elsewhere.test", link, true));
     let (ok, said) = machine.at_terminal(&[]);
     assert!(!ok && said.contains("restart it to finish"), "{said}");
     assert!(said.contains("have no link"), "{said}");
+    assert!(!said.contains("paired with the viewer"), "{said}");
     assert!(!machine.read("home/.latch/inbox.json").contains("viewer"));
 }
 
@@ -533,6 +549,67 @@ fn the_browser_waits_for_a_person_who_can_read_the_notice() {
     );
     let (ok, said) = machine.at_terminal(&[]);
     assert!(ok && !said.contains(NOTICE), "{said}");
+}
+
+/// What the person turned off or untrusted is not turned on again without telling them who gets in.
+#[test]
+fn a_browser_that_was_turned_off_is_told_of_again() {
+    let machine = with_relay();
+    let config = "home/.latch/config.toml";
+    machine.write("relay", &relay_says(VIEWER, "null", false));
+    let (ok, said) = machine.at_terminal(&[]);
+    assert!(ok, "{said}");
+    let asked = machine.read("relay-log");
+
+    std::fs::remove_file(machine.path("relay-on")).unwrap();
+    let (ok, said) = machine.latch(&["doctor"]);
+    assert!(
+        !ok && said.contains("agents do not reach it through latch"),
+        "{said}"
+    );
+    // Its standard error goes to a file, so nobody reads the notice.
+    let file = machine.path("err").display().to_string();
+    let (ok, said) = machine.at_terminal_with(&format!("2> {file}"), &[]);
+    assert!(
+        !ok && said.contains("browser control is not turned on"),
+        "{said}"
+    );
+    assert!(!machine.read("err").contains(NOTICE));
+    assert_eq!(machine.read("relay-log"), asked);
+    let (ok, said) = machine.at_terminal(&[]);
+    assert!(ok && said.contains(NOTICE), "{said}");
+    assert!(said.contains("codex (30 days left)"), "{said}");
+    assert!(!said.contains("for 30 days:"), "{said}");
+
+    // Relay moved, so the route's command is gone.
+    let program = machine.path("bin/browser-relay").display().to_string();
+    let routes = machine.read(config);
+    machine.write(config, &routes.replace(&program, "/gone/browser-relay"));
+    let (ok, said) = machine.at_terminal(&[]);
+    assert!(ok && said.contains(NOTICE), "{said}");
+    assert_eq!(machine.read(config), routes);
+
+    pair_a_phone(&machine.path("home"));
+    let (ok, said) = machine.latch(&["inbox", "unpair", "phone-1"]);
+    assert!(
+        ok && said.contains("browser-relay revoke --device"),
+        "{said}"
+    );
+
+    let store = Store::open(&machine.path("home/.latch/state.db")).unwrap();
+    let kid = store.relay_hosts().unwrap().remove(0).kid;
+    drop(store);
+    let (ok, said) = machine.latch(&["browser", "untrust", &kid]);
+    assert!(ok, "{said}");
+    let asked = machine.read("relay-log");
+    for (ok, said) in [machine.at_terminal(&[]), machine.latch(&["doctor"])] {
+        assert!(
+            !ok && said.contains("Browser Relay was untrusted"),
+            "{said}"
+        );
+        assert!(!said.contains(NOTICE), "{said}");
+    }
+    assert_eq!(machine.read("relay-log"), asked);
 }
 
 /// The address follows the machine: a new name, or one of the person's own.

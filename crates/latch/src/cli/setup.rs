@@ -102,12 +102,16 @@ async fn set_up(own: Option<&str>) -> Result<usize, String> {
     let reachable = say("inbox:", publish(&paths, own).await);
     let browser = usual.then(|| relay::set_up(&paths, &home)).flatten();
     let browser = browser.unwrap_or_default();
-    if !browser.lines.is_empty() {
-        // Its route and the viewer's address.
-        send(&paths, CtlRequest::Reload).await?;
-    }
+    let changed = !browser.lines.is_empty();
     for line in browser.lines {
         say("browser:", line);
+    }
+    if changed {
+        // Its route and the viewer's address.
+        if let Err(e) = send(&paths, CtlRequest::Reload).await {
+            let line = format!("the daemon did not take this up: {e}. Run: latch up --restart");
+            say("browser:", Err(line));
+        }
     }
     if reachable {
         let phones = paired(&paths)?;

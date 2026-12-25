@@ -15,8 +15,10 @@ use std::process::Stdio;
 
 use latch_kernel::{RouteKey, brand};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::json;
 
+use super::doctor::command_exists;
 use super::{agents, browser};
 use crate::config::{RouteConfig, StatePaths, UserConfig};
 use crate::custody::oauth::now_unix_ms;
@@ -32,24 +34,42 @@ const IDENTITY: &str = "default";
 const GRANT_DAYS: i64 = 30;
 
 /// What Relay needs of the person's session: its service, its paths and its test settings.
-const SESSION_ENV: [&str; 6] = [
+const SESSION_ENV: [&str; 8] = [
     "XDG_RUNTIME_DIR",
     "DBUS_SESSION_BUS_ADDRESS",
     "XDG_CONFIG_HOME",
     "BROWSER_RELAY_FULL",
+    "BROWSER_RELAY_SHELL",
+    "BROWSER_RELAY_PAIR_ORIGIN",
     "BROWSER_RELAY_AGENT",
     "BROWSER_RELAY_MOCK_KEYCHAIN",
 ];
 
-/// Set where an agent runs the commands, even when it gives them a terminal.
-const AGENT_ENV: [&str; 6] = [
+/// Set where an agent runs the commands, even when it gives them a terminal. Relay has the same
+/// list (`agentRuns` in its cli.ts). An agent that sets none is not known.
+const AGENT_ENV: [&str; 9] = [
     brand::LEASE_ENV,
     "BROWSER_RELAY_AGENT",
     "CLAUDECODE",
     "CODEX_SANDBOX",
     "CODEX_THREAD_ID",
     "CURSOR_AGENT",
+    "GEMINI_CLI",
+    "OPENCODE",
+    "AI_AGENT",
 ];
+
+/// The one line `browser-relay up --latch KEY --check` writes: what is on, changing nothing.
+#[derive(Deserialize)]
+struct State {
+    /// None until it first runs.
+    host_key: Option<String>,
+    origin: Option<String>,
+    policy: bool,
+    /// The latch with this key decides.
+    latch: bool,
+    service: bool,
+}
 
 /// The one line `browser-relay up --latch` writes to its standard output.
 #[derive(Deserialize)]
@@ -87,32 +107,102 @@ fn person() -> bool {
     std::io::stdin().is_terminal() && std::io::stderr().is_terminal() && !agent
 }
 
-/// What this run is about to turn on, for whom, and how to undo it.
-fn notice(first: bool, new: &[&str]) -> String {
+/// What is on before this run.
+struct Now {
+    relay: State,
+    /// Relay's key is pinned here.
+    trusted: bool,
+    /// The agents' server has the browser, and its command is still there.
+    routed: bool,
+}
+
+impl Now {
+    fn find(
+        store: &Store,
+        config: &UserConfig,
+        program: &Path,
+        key: &str,
+        quiet: bool,
+    ) -> Result<Self, String> {
+        let relay: State = ask(program, &["up", "--latch", key, "--check"], quiet)?;
+        let mut trusted = false;
+        if let Some(host) = relay.host_key.as_deref().and_then(|k| relay_host(k, 0)) {
+            let known = store.relay_host(&host.kid).map_err(|e| e.to_string())?;
+            trusted = known.is_some();
+            if !trusted && store.device_revoked(&host.kid).map_err(|e| e.to_string())? {
+                return Err(format!(
+                    "this machine's Browser Relay was untrusted, and its key {} stays so. To use it again, give it a new key: {COMMAND} down, rm ~/.browser-relay/host.key, then: latch up --setup",
+                    host.kid
+                ));
+            }
+        }
+        let routed = config.routes.values().any(|route| {
+            let command = route.command.as_deref();
+            route.lease_channel && command.is_none_or(command_exists)
+        });
+        Ok(Self {
+            relay,
+            trusted,
+            routed,
+        })
+    }
+
+    const fn connected(&self) -> bool {
+        self.relay.latch && self.trusted && self.routed
+    }
+
+    const fn on(&self) -> bool {
+        self.relay.policy && self.relay.service && self.connected()
+    }
+}
+
+/// What this run is about to turn on, for whom, and how to undo it. `before` are the agents that
+/// have a grant already, with the days it has left: they get in once this is on.
+fn notice(now: &Now, new: &[&str], before: &[(String, i64)]) -> String {
     let mut does = Vec::new();
     let mut undo = Vec::new();
-    if first {
+    if !now.relay.policy {
         does.push(
             "turn on Browser Relay's action policy, so a risky step in this browser waits for your yes"
                 .to_owned(),
         );
-        does.push("put latch in charge of what agents can do in this browser".to_owned());
+        undo.push(format!("{COMMAND} policy off"));
     }
-    if new.is_empty() {
-        does.push("give no agent access yet, as there is none to add".to_owned());
-    } else {
+    if !now.connected() {
+        does.push("put latch in charge of what agents can do in this browser".to_owned());
+        undo.insert(0, format!("{COMMAND} latch off"));
+    }
+    if !now.relay.service {
+        does.push(
+            "start the browser as a service, and open its viewer to your own devices where Tailscale is set up"
+                .to_owned(),
+        );
+        undo.push(format!("{COMMAND} down"));
+    }
+    if !new.is_empty() {
         let agents = new.join(", ");
         does.push(format!(
             "give these agents access to this browser for {GRANT_DAYS} days: {agents}"
         ));
-        undo.extend(
-            new.iter()
-                .map(|a| format!("latch browser revoke agent {a}")),
-        );
+        let revoke = new
+            .iter()
+            .map(|a| format!("latch browser revoke agent {a}"));
+        undo.splice(0..0, revoke);
     }
-    if first {
-        undo.push(format!("{COMMAND} latch off"));
-        undo.push(format!("{COMMAND} policy off"));
+    if !now.on() && !before.is_empty() {
+        let agents: Vec<String> = before
+            .iter()
+            .map(|(agent, days)| {
+                let s = if *days == 1 { "" } else { "s" };
+                format!("{agent} ({days} day{s} left)")
+            })
+            .collect();
+        does.push(format!(
+            "let in the agents you gave access before: {}",
+            agents.join(", ")
+        ));
+    } else if new.is_empty() {
+        does.push("give no agent access yet, as there is none to add".to_owned());
     }
     format!(
         "\nBROWSER CONTROL\nThis is about to:\n  {}\nTo undo it, run:\n  {}\n\n",
@@ -140,23 +230,25 @@ fn join(
     let store = Store::open(&paths.db_file).map_err(|e| text(&e))?;
     store.ensure_browser_tables().map_err(|e| text(&e))?;
     let mut config = UserConfig::load(&paths.config_file).map_err(|e| text(&e))?;
-    let ours = config.routes.values().any(|route| route.lease_channel);
-    if !ours && config.routes.contains_key(ROUTE) {
+    let name = config.routes.iter().find(|(_, route)| route.lease_channel);
+    let name = name.map(|(name, _)| name.clone());
+    if name.is_none() && config.routes.contains_key(ROUTE) {
         return Err(format!(
             "not set up: {} already has a route named {ROUTE}. Rename it, then run: latch up --setup",
             paths.config_file.display()
         ));
     }
-    let now = now_unix_ms();
-    let first = !ours || store.relay_hosts().map_err(|e| text(&e))?.is_empty();
-    let (new, ended) = agents(&store, &agents::here(home), now).map_err(|e| text(&e))?;
-    let adds = first || !new.is_empty();
+    let key = browser::key(paths, &store).map_err(|e| text(&e))?;
+    let at = now_unix_ms();
+    let now = Now::find(&store, &config, program, &key, false)?;
+    let (new, ended) = agents(&store, &agents::here(home), at).map_err(|e| text(&e))?;
+    let adds = !now.on() || !new.is_empty();
     if !person() {
         if adds {
-            let what = if first {
-                "browser control is not turned on".to_owned()
-            } else {
+            let what = if now.on() {
                 format!("{} may not use the browser yet", new.join(", "))
+            } else {
+                "browser control is not turned on".to_owned()
             };
             return Err(format!(
                 "{what}, as a person has to read what that does first. In a terminal, run: latch up --setup"
@@ -164,56 +256,92 @@ fn join(
         }
         // Relay's part needs a person too, and nothing of latch's is left to do.
         browser.say(ended);
+        let view = view(paths, now.relay.origin.as_deref());
+        browser.lines.extend(view.map(Err));
         return Ok(());
     }
     if adds {
+        let before = store.list_agent_grants(at).map_err(|e| text(&e))?;
+        let before: Vec<_> = before
+            .into_iter()
+            .filter(|grant| grant.covers(IDENTITY))
+            .map(|grant| {
+                let days = (grant.expires_at_ms - at + browser::DAY_MS - 1) / browser::DAY_MS;
+                (grant.agent, days)
+            })
+            .collect();
         // Before the first change. If it cannot be shown, there is none.
         std::io::stderr()
-            .write_all(notice(first, &new).as_bytes())
+            .write_all(notice(&now, &new, &before).as_bytes())
             .map_err(|e| {
                 format!("browser control is not turned on, as this cannot be shown: {e}")
             })?;
     }
-    let key = browser::key(paths, &store).map_err(|e| text(&e))?;
-    let answer = ask(program, &key)?;
-
-    let host = relay_host(&answer.host_key, now)
+    let answer: Answer = ask(program, &["up", "--latch", &key], false)?;
+    let host = relay_host(&answer.host_key, at)
         .ok_or("Browser Relay gave no usable key. Update it, then run: latch up --setup")?;
-    store.trust_relay_host(&host).map_err(|e| text(&e))?;
-    for agent in new {
-        let grant = browser::grant_for(agent, IDENTITY, GRANT_DAYS, now);
-        store.insert_agent_grant(&grant).map_err(|e| text(&e))?;
-    }
-    // Last, so a run that fails before it is a run that starts over.
-    if !ours {
-        config.routes.insert(ROUTE.to_owned(), route(program)?);
-        config.save(&paths.config_file).map_err(|e| text(&e))?;
-    }
+    let take = || -> Result<(), String> {
+        store.trust_relay_host(&host).map_err(|e| text(&e))?;
+        for agent in new {
+            let grant = browser::grant_for(agent, IDENTITY, GRANT_DAYS, at);
+            store.insert_agent_grant(&grant).map_err(|e| text(&e))?;
+        }
+        if now.routed {
+            return Ok(());
+        }
+        // Last, so a run that fails before it is a run that starts over.
+        match name.and_then(|name| config.routes.get_mut(&name)) {
+            // Its command is gone; the rest is the person's.
+            Some(route) => route.command = Some(program.display().to_string()),
+            None => {
+                config.routes.insert(ROUTE.to_owned(), route(program)?);
+            }
+        }
+        config.save(&paths.config_file).map_err(|e| text(&e))
+    };
+    take().map_err(|e| {
+        format!(
+            "{e}. Browser Relay already leaves its decisions to latch. To finish, run: latch up --setup. To undo that, run: {COMMAND} latch off"
+        )
+    })?;
 
     browser.say(ended);
-    browser.lines.extend(view(paths, &answer).map(Err));
+    let view = view(paths, answer.origin.as_deref());
+    browser.lines.extend(view.map(Err));
     if answer.restart {
         browser.lines.push(Err(format!(
             "restart it to finish, which closes its tabs: {COMMAND} down, then: latch up --setup"
         )));
     }
+    // Only a link to the viewer the inbox opens too, which is on this machine.
+    let viewer = Settings::load(&paths.root).ok().flatten();
+    let viewer = viewer.and_then(|settings| settings.viewer);
     browser.pair = answer.pair.filter(|link| {
-        let viewer = answer.origin.as_deref().unwrap_or_default();
-        viewer.starts_with("https://") && link.starts_with(&format!("{viewer}/#"))
+        viewer.is_some()
+            && viewer == answer.origin
+            && viewer.is_some_and(|viewer| link.starts_with(&format!("{viewer}/#")))
     });
     Ok(())
 }
 
-/// Has Relay hand its decisions to latch. The person reads what it says; latch reads its answer.
-fn ask(program: &Path, key: &str) -> Result<Answer, String> {
+/// Runs Relay and reads its one line. The person reads the rest, unless `quiet`.
+fn ask<T: DeserializeOwned>(program: &Path, args: &[&str], quiet: bool) -> Result<T, String> {
     let env = SESSION_ENV
         .iter()
         .filter_map(|&key| Some((key, std::env::var_os(key)?)));
     let out = scrubbed_command(program, env)
         .map_err(|e| e.to_string())?
-        .args(["up", "--latch", key])
-        .stdin(Stdio::inherit())
-        .stderr(Stdio::inherit())
+        .args(args)
+        .stdin(if quiet {
+            Stdio::null()
+        } else {
+            Stdio::inherit()
+        })
+        .stderr(if quiet {
+            Stdio::null()
+        } else {
+            Stdio::inherit()
+        })
         .output()
         .map_err(|e| format!("Browser Relay did not start: {e}"))?;
     let said = String::from_utf8_lossy(&out.stdout);
@@ -262,7 +390,7 @@ fn agents(
 
 /// Links human steps to the viewer when it is where Tailscale serves it on this machine.
 /// Returns what the person has to do otherwise.
-fn view(paths: &StatePaths, answer: &Answer) -> Option<String> {
+fn view(paths: &StatePaths, origin: Option<&str>) -> Option<String> {
     let by_hand = format!(
         "steps only you can do have no link. Set \"viewer\" in {} to the viewer's https address",
         paths.root.join("inbox.json").display()
@@ -272,9 +400,9 @@ fn view(paths: &StatePaths, answer: &Answer) -> Option<String> {
         return None;
     }
     let here = settings.origin.strip_suffix(&format!(":{PORT}"));
-    match (&answer.origin, here) {
+    match (origin, here) {
         (Some(origin), Some(here)) if settings.served && origin == here => {
-            settings.viewer = Some(origin.clone());
+            settings.viewer = Some(origin.to_owned());
             settings.save(&paths.root).err()
         }
         _ => Some(by_hand),
@@ -283,16 +411,19 @@ fn view(paths: &StatePaths, answer: &Answer) -> Option<String> {
 
 /// For `latch doctor`: Browser Relay is here, but agents do not reach it through latch.
 pub(super) fn missing(paths: &StatePaths) -> Option<String> {
-    find_on_path(COMMAND)?;
+    let program = find_on_path(COMMAND)?;
     let config = UserConfig::load(&paths.config_file).ok()?;
     let store = Store::open(&paths.db_file).ok()?;
     store.ensure_browser_tables().ok()?;
-    let route = config.routes.values().any(|route| route.lease_channel);
-    let trusted = !store.relay_hosts().ok()?.is_empty();
-    (!route || !trusted).then(|| {
-        "Browser Relay is installed, but agents do not reach it through latch (in a terminal, run: latch up --setup)"
-            .to_owned()
-    })
+    let key = browser::key(paths, &store).ok()?;
+    match Now::find(&store, &config, &program, &key, true) {
+        Ok(now) if now.on() => None,
+        Err(e) => Some(format!("Browser Relay is installed, but {e}")),
+        Ok(_) => Some(
+            "Browser Relay is installed, but agents do not reach it through latch (in a terminal, run: latch up --setup)"
+                .to_owned(),
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -329,23 +460,43 @@ mod tests {
         assert_eq!(agents(&store, &both, 4).unwrap(), (vec![], vec!["codex"]));
     }
 
+    fn now(on: bool) -> Now {
+        let relay = State {
+            host_key: None,
+            origin: None,
+            policy: on,
+            latch: on,
+            service: on,
+        };
+        Now {
+            relay,
+            trusted: on,
+            routed: on,
+        }
+    }
+
     #[test]
     fn the_notice_says_what_changes_for_whom_and_how_to_undo_it() {
-        let all = notice(true, &["codex", "cursor"]);
+        let before = [("codex".to_owned(), 12), ("own".to_owned(), 1)];
+        let all = notice(&now(false), &["cursor"], &before);
         for part in [
             "turn on Browser Relay's action policy",
             "put latch in charge of what agents can do in this browser",
-            "for 30 days: codex, cursor\n",
-            "latch browser revoke agent codex\n",
-            "latch browser revoke agent cursor\n",
-            "browser-relay latch off\n",
-            "browser-relay policy off\n",
+            "start the browser as a service",
+            "for 30 days: cursor\n",
+            "gave access before: codex (12 days left), own (1 day left)\n",
+            "To undo it, run:\n  latch browser revoke agent cursor\n  browser-relay latch off\n  browser-relay policy off\n  browser-relay down\n",
         ] {
             assert!(all.contains(part), "no '{part}' in: {all}");
         }
-        let one = notice(false, &["cursor"]);
+        assert!(!all.contains("no agent access yet"), "{all}");
+        let one = notice(&now(true), &["cursor"], &before);
         assert!(one.contains("for 30 days: cursor\n"), "{one}");
-        assert!(!one.contains("policy"), "{one}");
-        assert!(notice(true, &[]).contains("no agent access yet"));
+        assert!(!one.contains("policy") && !one.contains("codex"), "{one}");
+        assert!(notice(&now(false), &[], &[]).contains("no agent access yet"));
+        // What the person had on before is not undone.
+        let mut had = now(false);
+        had.relay.policy = true;
+        assert!(!notice(&had, &[], &before).contains("policy off"));
     }
 }
