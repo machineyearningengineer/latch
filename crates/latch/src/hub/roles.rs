@@ -135,6 +135,18 @@ pub fn revoke_principal_cascade(
     Ok(report)
 }
 
+/// The role `[[members]]` gives `subject`: the lowest, if they are listed more than once.
+fn listed_role(cfg: &HubConfig, subject: &str) -> Result<Option<PrincipalRole>, RoleError> {
+    let mut lowest = None;
+    for member in cfg.members.iter().filter(|m| m.subject == subject) {
+        let role = PrincipalRole::parse(&member.role)
+            .ok_or_else(|| RoleError::InvalidRole(member.role.clone()))?;
+        // Owner sorts first, so the lowest role is the maximum.
+        lowest = lowest.max(Some(role));
+    }
+    Ok(lowest)
+}
+
 /// Synchronizes principals declared in `hub.toml` into SQLite and revokes any removed principals.
 pub fn sync_config_principals(
     store: &Store,
@@ -145,8 +157,7 @@ pub fn sync_config_principals(
 
     // 1. Ensure humans exist first so `owner_id` / `invited_by` foreign keys resolve.
     for member in &cfg.members {
-        let role = PrincipalRole::parse(&member.role)
-            .ok_or_else(|| RoleError::InvalidRole(member.role.clone()))?;
+        let role = listed_role(cfg, &member.subject)?.unwrap_or(PrincipalRole::Member);
         let pk_bytes = decode_opt_pk(member.public_key_b64.as_deref());
         let key_alg = pk_bytes.as_ref().map(|_| "ed25519");
         declared_subjects.insert(member.subject.clone());
@@ -259,7 +270,7 @@ pub fn sync_config_principals(
 }
 
 /// The role `subject` pairs with. `from_config` prefers the one in `hub.toml` over `asked`:
-/// the lowest, if they are listed more than once, and never for a bot.
+/// see [`listed_role`]. A bot's is never used.
 ///
 /// A Hub that lists its members pairs nobody else: they would have no routes, and
 /// [`sync_config_principals`] would revoke them at the next change of `hub.toml`.
@@ -273,12 +284,7 @@ pub fn pairing_role(
         return Err(format!("invalid role '{asked}'"));
     }
     let is_bot = cfg.bot(subject).is_some();
-    let listed = cfg.members.iter().filter(|m| m.subject == subject);
-    // Owner sorts first, so the lowest role is the maximum.
-    let role = listed
-        .map(|m| PrincipalRole::parse(&m.role).unwrap_or(PrincipalRole::Member))
-        .max();
-    match role {
+    match listed_role(cfg, subject).map_err(|e| e.to_string())? {
         Some(role) if from_config && !is_bot => Ok(role.as_str().to_owned()),
         None if !cfg.members.is_empty() && !is_bot => Err(format!(
             "'{subject}' is not in hub.toml. Add these lines with the routes they may use, then pair again:\n\n\
@@ -405,5 +411,25 @@ mod tests {
         assert!(carol.revoked_at_ms.is_none());
         let bot_after = store.get_principal_by_id(bot_id).unwrap().unwrap();
         assert!(bot_after.revoked_at_ms.is_some());
+    }
+
+    /// The Hub applies `hub.toml` when it starts and when the file changes.
+    #[test]
+    fn someone_listed_twice_keeps_the_lower_role() {
+        for (first, second) in [("admin", "member"), ("member", "admin")] {
+            let store = Store::open_in_memory().unwrap();
+            store.ensure_local_owner(1).unwrap();
+            let cfg = HubConfig::parse_str(&format!(
+                "[[members]]\nsubject = \"bob\"\nrole = \"{first}\"\n\
+                 [[members]]\nsubject = \"bob\"\nrole = \"{second}\"\n"
+            ))
+            .unwrap();
+            // The second time, bob is already in the store.
+            for now in [2, 3] {
+                sync_config_principals(&store, &cfg, now).unwrap();
+                let bob = store.get_principal_by_subject("bob").unwrap().unwrap();
+                assert_eq!(bob.role, PrincipalRole::Member, "{first}, {second}");
+            }
+        }
     }
 }
