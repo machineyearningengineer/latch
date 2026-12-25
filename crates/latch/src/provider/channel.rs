@@ -68,7 +68,8 @@ impl Provider {
     }
 
     /// Serves one relay host until it leaves, its key is no longer pinned, or `stop`.
-    pub(crate) async fn serve(self: Arc<Self>, stream: UnixStream, stop: watch::Receiver<bool>) {
+    #[doc(hidden)]
+    pub async fn serve(self: Arc<Self>, stream: UnixStream, stop: watch::Receiver<bool>) {
         self.serve_at(stream, stop, TIMES).await;
     }
 
@@ -100,8 +101,7 @@ impl Provider {
         let (mut channel, welcome) = match opened {
             Some(Ok(opened)) => opened,
             Some(Err(tag)) => {
-                let refused = json!({"type": "error", "tag": tag, "supported": [GENERATION]});
-                send(&mut write, &[refused], times.wait).await;
+                send(&mut write, &[unopened(tag)], times.wait).await;
                 return;
             }
             None => return,
@@ -190,6 +190,62 @@ impl Provider {
         };
         Ok((channel, welcome))
     }
+}
+
+/// A channel without a socket or a clock, for the shared suite (`examples/provider.rs`).
+#[doc(hidden)]
+pub struct Driven {
+    provider: Arc<Provider>,
+    at: At,
+}
+
+enum At {
+    Hello(Hello),
+    Open(Box<Channel>),
+    Closed,
+}
+
+impl Driven {
+    /// A new channel, and latch's `hello`.
+    #[must_use]
+    pub fn new(provider: Arc<Provider>) -> Option<(Self, Value)> {
+        let hello = Hello::new()?;
+        let frame = hello.frame();
+        let at = At::Hello(hello);
+        Some((Self { provider, at }, frame))
+    }
+
+    /// Answers one line, given without its newline.
+    pub fn line(&mut self, line: &str, now_ms: i64) -> Result<Frames, StoreError> {
+        let line = Line::Whole(format!("{line}\n").into_bytes());
+        match &mut self.at {
+            At::Closed => Ok((Vec::new(), false)),
+            At::Open(channel) => channel.answer(line, now_ms),
+            At::Hello(hello) => match self.provider.open(hello, line) {
+                Ok((channel, welcome)) => {
+                    self.at = At::Open(Box::new(channel));
+                    Ok((vec![welcome], true))
+                }
+                Err(tag) => {
+                    self.at = At::Closed;
+                    Ok((vec![unopened(tag)], false))
+                }
+            },
+        }
+    }
+
+    /// What latch sends by itself: new revokes and answers, and a heartbeat if `beat`.
+    pub fn look(&mut self, beat: bool, now_ms: i64) -> Result<Frames, StoreError> {
+        match &mut self.at {
+            At::Open(channel) => channel.look(beat, now_ms),
+            _ => Ok((Vec::new(), true)),
+        }
+    }
+}
+
+/// The refusal that ends a handshake.
+fn unopened(tag: &str) -> Value {
+    json!({"type": "error", "tag": tag, "supported": [GENERATION]})
 }
 
 /// Runs `work`, which reads the store on disk, off the async threads.
