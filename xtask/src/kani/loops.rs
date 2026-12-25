@@ -126,6 +126,17 @@ const LOOP_BOUNDS: &[Entry] = &[
             bound: 65,
         }]
     ),
+    entry!(
+        "law7_frames::",
+        // Compares two recorded streams of `ROOM` bytes.
+        161,
+        // The longest piece is the frame's version tag.
+        &[LoopBound {
+            function: "blake3::Hasher::update",
+            number: 0,
+            bound: 24,
+        }]
+    ),
     entry!("law7_witness::law7_every_", 8, &[]),
     entry!("law7_witness::law7_unmet_", 8, &[]),
     entry!("law7_witness::law7_", 146, &[], NO_RULES),

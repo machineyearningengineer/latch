@@ -398,8 +398,8 @@ ever needed.
 - CI: `quint test` and `quint verify` on every PR touching the modelled
   modules; longer runs nightly.
 - Kani proofs of the kernel laws, each within the bounds in
-  `spec/kani/README.md`; Verus where a law must hold with no bound (money,
-  attenuation).
+  `spec/kani/README.md`, with exhaustive tests and mutants. No law is proven
+  without a bound: Verus was planned for money and attenuation and dropped.
   - Proven: fail-closed needs (2), canonical paths (3), traversal (4), tool ID
     wire names (5) and the hop witness (7).
   - Proven in part. Intersection (1): for two policies of one layer each, it is
@@ -420,7 +420,7 @@ ever needed.
   AGENT-SETUP.
 - Once the pattern above is proven, add an assurance-ladder template to
   `~/dev/project-playbook`: kernel with no I/O, property laws, fuzz targets
-  on parsers, mutants, Kani or Verus for the laws, Quint models with Connect
+  on parsers, mutants, Kani for the laws, Quint models with Connect
   for protocols, nightly CI, and a fresh-VM first-run test.
 
 ### L9. Tool surfaces per job (lane E2)
