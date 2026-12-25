@@ -1,8 +1,10 @@
 // -*- mode: Bluespec; -*-
 /**
- * P2: OAuth custody with fencing and durable transfer IDs. A DESIGN: latch
- * does not do this yet, so nothing replays this model (spec/p2/README.md).
- * p2.qnt models what latch does today.
+ * P2: OAuth custody with fencing and durable transfer IDs, message by message.
+ * latch does this (custody/moving.rs). p2.qnt models its commands, and that
+ * model is replayed against latch. This one is not: it shows that the protocol
+ * itself stands a network that repeats, delays and reorders every message
+ * (spec/p2/README.md).
  *
  * Owner: lane M. Version: 1.
  *

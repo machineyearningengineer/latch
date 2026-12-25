@@ -144,6 +144,8 @@ pub struct HubState {
     pub hub_owner_id: [u8; 16],
     pub config: RwLock<HubConfig>,
     pub config_digest: RwLock<[u8; 32]>,
+    /// Held from reading the config to replacing it, so that no change is lost to another.
+    pub(super) config_change: Mutex<()>,
     pub pairings: Mutex<PairingRegistry>,
     pub dpop: DpopVerifier,
     pub events: HubEventBus,
@@ -225,6 +227,7 @@ impl HubState {
             hub_owner_id,
             config: RwLock::new(cfg),
             config_digest: RwLock::new(digest),
+            config_change: Mutex::new(()),
             pairings: Mutex::new(PairingRegistry::default()),
             dpop: DpopVerifier::default(),
             events: HubEventBus::default(),
@@ -330,6 +333,15 @@ impl HubState {
     /// Checks `hub.toml` BLAKE3 digest and hot-reloads if changed, immediately revoking
     /// active leases for any principals removed from GitOps config.
     pub fn hot_reload_if_changed(&self) -> Result<bool, String> {
+        let _changing = self
+            .config_change
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.reload_if_changed()
+    }
+
+    /// The caller holds `config_change`.
+    pub(super) fn reload_if_changed(&self) -> Result<bool, String> {
         let (new_cfg, new_digest) = HubConfig::load(&self.config_path)
             .map_err(|e| format!("hot-reload parse failed: {e}"))?;
         let current_digest = *self

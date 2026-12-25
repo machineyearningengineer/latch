@@ -12,7 +12,7 @@ This file covers only the judgment boundaries no linter can decide.
 ## Security & Custody Invariants
 - **Zero-secret spokes:** Raw API keys and OAuth tokens never enter child `env`, stdout, stderr, audit events, or non-secret metadata endpoints (`GET /v1/meta/pull`).
 - **Write-only Hub secrets:** Never add a network API that exports raw secrets out of a Hub (not even for `owner`). Disaster recovery stays host-local (`latch hub backup`).
-- **Strict `N = 1` active OAuth custody:** Rotating OAuth2 refresh tokens self-destruct if two machines refresh concurrently. Local→Hub push must hand off (scrub local token once Hub confirms); laptop→laptop clone must skip OAuth tokens by default unless `--move-oauth` scrubs the source after ACK.
+- **Strict `N = 1` active OAuth custody:** Rotating OAuth2 refresh tokens self-destruct if two machines refresh concurrently. A token that moves (`latch push`, `latch send --move-oauth`) is fenced at the source under a transfer ID, decided once by the destination, and deleted only when the destination says it took it (`custody/moving.rs`, `spec/p2`). Nothing but an answer or a person ends a fence. Laptop→laptop clone skips OAuth tokens by default.
 - **No grants in env/argv:** Portable ephemeral-VM grants are accepted only via `stdin` or `0600`/`0400` files (`--grant-file`, `--holder-key-file`), never env vars or positional CLI args.
 - **Wire & storage compatibility:** Binary version skew (`0.1.x` vs `0.2.x`) must never break peers on its own. Freeze golden binary fixtures whenever adding a v1 wire/archive format and only bump major protocol versions when genuinely incompatible.
 

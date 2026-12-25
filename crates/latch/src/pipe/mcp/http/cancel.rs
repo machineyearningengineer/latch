@@ -402,6 +402,8 @@ mod tests {
         // Revoked, then logged in again: the cancel's credential is gone.
         store
             .put_or_cas_secret(account.id, Some(generation), b"sealed-2", now_unix_ms())
+            .unwrap()
+            .stored()
             .unwrap();
         assert!(!standing.holds(true, None));
 
