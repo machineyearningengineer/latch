@@ -12,6 +12,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, ChildStdout};
 use tokio::sync::Mutex;
 
+use crate::browser::provider::{lease_wire::Asker, leases::LeaseIssuer};
 use crate::config::{RouteConfig, UserConfig};
 use crate::pipe::mcp::McpError;
 use crate::pipe::mcp::listing::ToolPages;
@@ -20,7 +21,6 @@ use crate::pipe::mcp::protocol::{
     fail_closed_server_request_reply, initialize_params,
 };
 use crate::process::disclaimed_command;
-use crate::provider::{lease_wire::Asker, leases::LeaseIssuer};
 
 mod aside;
 mod cache;

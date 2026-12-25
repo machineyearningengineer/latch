@@ -16,12 +16,12 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use latch::browser_policy::{self, BrowserPolicyError};
+use latch::browser::policy::{self, BrowserPolicyError};
+use latch::browser::provider::ProviderKey;
+use latch::browser::provider::channel::{Driven, Provider};
+use latch::browser::provider::hosts::relay_host;
 use latch::custody::crypto::MasterKey;
 use latch::custody::oauth::now_unix_ms;
-use latch::provider::ProviderKey;
-use latch::provider::channel::{Driven, Provider};
-use latch::provider::hosts::relay_host;
 use latch::store::{AgentGrant, BrowserGate, BrowserLease, BrowserRevoke, RelaxationScope, Store};
 use serde_json::{Value, json};
 use tokio::net::UnixListener;
@@ -167,14 +167,14 @@ fn remember(store: &Store, grant: &Value, class: &str, id: &str, now: i64) -> Re
         approval_id: None,
         decided_at_ms: None,
     })?;
-    Ok(browser_policy::answer(store, id, true, true, now)?)
+    Ok(policy::answer(store, id, true, true, now)?)
 }
 
 /// A person's answer. A yes also leaves the standing grant the gate offers. One to a gate that a
 /// revoke has closed changes nothing.
 fn answer(store: &Store, id: &str, yes: bool, now: i64) -> Result<()> {
     let gate = store.browser_gate(id)?.ok_or("no such gate")?;
-    match browser_policy::answer(store, id, yes, yes && gate.grants_standing, now) {
+    match policy::answer(store, id, yes, yes && gate.grants_standing, now) {
         Ok(()) | Err(BrowserPolicyError::AlreadySettled) => Ok(()),
         Err(e) => Err(e.into()),
     }

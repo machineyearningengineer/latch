@@ -7,7 +7,7 @@ use latch_seam::decode::decode_value;
 use latch_seam::validate::Target;
 
 use super::*;
-use crate::browser_policy::{APPROVAL_TTL_MS, BrowserPolicyError, By, answer, answer_by};
+use crate::browser::policy::{APPROVAL_TTL_MS, BrowserPolicyError, By, answer, answer_by};
 use crate::store::{AgentGrant, BrowserLease, BrowserReceipt, BrowserRevoke};
 
 const NOW: i64 = 1_800_000_000_000;

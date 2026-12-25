@@ -4,7 +4,7 @@
 use serde_json::Value;
 
 use crate::action_card::{ActionCard, escape_controls};
-use crate::browser_policy::PASSKEY;
+use crate::browser::policy::PASSKEY;
 use crate::store::BrowserGate;
 
 /// The challenge for approving `gate`. It covers every recorded field the person was

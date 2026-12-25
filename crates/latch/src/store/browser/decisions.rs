@@ -3,9 +3,9 @@
 
 use rusqlite::{OptionalExtension, params};
 
-use super::browser::{BrowserGate, gate_row};
-use super::queries_browser as q;
-use super::{Store, StoreError};
+use super::queries as q;
+use super::{BrowserGate, gate_row};
+use crate::store::{Store, StoreError};
 
 /// One entry of the decision log. It holds no URL, field name or page text.
 #[derive(Debug, Clone, PartialEq, Eq)]

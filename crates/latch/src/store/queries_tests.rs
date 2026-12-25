@@ -14,7 +14,7 @@ fn gate_sql_all_registered_queries_indexed() {
         .unwrap();
     conn.execute_batch(super::super::browser::BROWSER_DDL)
         .unwrap();
-    conn.execute_batch(super::super::queries_browser::BROWSER_LEASE_DDL)
+    conn.execute_batch(super::super::browser::queries::BROWSER_LEASE_DDL)
         .unwrap();
 
     conn.execute_batch(super::super::queries_custody::MOVES_DDL)
@@ -163,7 +163,7 @@ fn gate_sql_all_registered_queries_indexed() {
     let plans = audit_query_plans(&conn).unwrap();
     let added = crate::store::queries_inbox::INBOX_QUERIES
         .iter()
-        .chain(crate::store::queries_browser::BROWSER_LEASE_QUERIES)
+        .chain(crate::store::browser::queries::BROWSER_LEASE_QUERIES)
         .chain(crate::store::queries_custody::MOVE_QUERIES)
         .filter(|q| q.explainable)
         .count();

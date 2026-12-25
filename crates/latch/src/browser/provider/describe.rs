@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::shape::{MAX_INT, digit, lower, name, opaque, present};
-use crate::browser_policy::class_name;
+use crate::browser::policy::class_name;
 
 const INVALID: &str = "schema.invalid";
 

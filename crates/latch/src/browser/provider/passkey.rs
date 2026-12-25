@@ -12,7 +12,7 @@ use super::ProviderKey;
 use super::decisions::refused;
 use super::describe::{origin, valid_id};
 use super::shape::{MAX_INT, bytes_between, digit, lower, name};
-use crate::browser_policy::{GATE_TTL_MS, PASSKEY, approval_ends, new_id};
+use crate::browser::policy::{GATE_TTL_MS, PASSKEY, approval_ends, new_id};
 use crate::store::{BrowserGate, Store, StoreError};
 
 const INVALID: &str = "schema.invalid";

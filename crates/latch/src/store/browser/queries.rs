@@ -1,7 +1,7 @@
 //! SQL for what browser agents may be granted, the session leases issued from it, and the
 //! revocation log (SEAM C1, C5).
 
-use super::queries::RegisteredQuery;
+use crate::store::queries::RegisteredQuery;
 
 /// Additive, like the browser policy tables: older binaries ignore them.
 pub const BROWSER_LEASE_DDL: &str = "
