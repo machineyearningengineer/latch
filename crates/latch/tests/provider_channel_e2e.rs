@@ -91,13 +91,23 @@ fn a_revoke_reaches_a_trusted_relay_host() {
     assert_eq!(welcome["revocation_seq"], 0);
     assert_eq!(host.next().unwrap()["type"], "heartbeat");
 
-    let revoke = env.run(&["browser", "revoke", "agent", "codex"]);
-    assert!(revoke.status.success(), "{revoke:?}");
-    let asked = Instant::now();
-    let frame = host.next().unwrap();
-    assert_eq!(frame["type"], "revoke", "{frame}");
+    let mut pushed = |agent| {
+        let revoke = env.run(&["browser", "revoke", "agent", agent]);
+        assert!(revoke.status.success(), "{revoke:?}");
+        loop {
+            let frame = host.next().unwrap();
+            if frame["type"] != "heartbeat" {
+                assert_eq!(frame["type"], "revoke", "{frame}");
+                return frame;
+            }
+        }
+    };
+    let frame = pushed("codex");
+    // The first one arrived as latch looked at its log, so the next waits a whole turn.
+    let first = Instant::now();
+    pushed("other");
     assert!(
-        asked.elapsed() < Duration::from_secs(4),
+        first.elapsed() < Duration::from_secs(4),
         "it waited for a heartbeat"
     );
     let envelope: Envelope = serde_json::from_value(frame["revoke"].clone()).unwrap();
