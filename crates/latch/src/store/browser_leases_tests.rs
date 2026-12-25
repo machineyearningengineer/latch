@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::store::BrowserGate;
+use crate::store::m4::NewHubLease;
 
 const NOW: i64 = 1_800_000_000_000;
 const HOUR: i64 = 3_600_000;
@@ -33,7 +34,7 @@ fn lease(id: &str, grant: &AgentGrant, identities: &[&str]) -> BrowserLease {
     BrowserLease {
         id: id.into(),
         grant_id: grant.id.clone(),
-        session: Some(format!("session-{id}")),
+        session: None,
         agent: grant.agent.clone(),
         identities: strings(identities),
         scopes: strings(&["act"]),
@@ -177,17 +178,147 @@ fn revoking_an_identity_leaves_the_grants_other_identities() {
     assert!(!store.agent_grant("codex").unwrap().unwrap().live(NOW));
 }
 
+/// An agent session of `owner`'s, as the router stores one. Its rows have already lapsed.
+fn session(store: &Store, owner: [u8; 16], n: u8, acting_for: Option<[u8; 16]>) -> SessionLinks {
+    let links = SessionLinks {
+        root: [n; 16],
+        link: [n + 100; 16],
+    };
+    store.put_policy([1; 32], b"p").unwrap();
+    for (id, parent_id) in [(links.root, None), (links.link, Some(links.root))] {
+        store
+            .insert_hub_lease(&NewHubLease {
+                id,
+                root_lease_id: links.root,
+                parent_id,
+                principal_id: owner,
+                on_behalf_of_id: acting_for,
+                dpop_jkt: None,
+                policy_hash: [1; 32],
+                budget_micros: None,
+                expires_at_ms: NOW - HOUR,
+            })
+            .unwrap();
+    }
+    links
+}
+
+/// `claude-code` with one lease in each of two sessions, and `codex` with one in no session.
+fn sessions() -> (Store, [u8; 16], [SessionLinks; 2]) {
+    let store = store();
+    let owner = store.ensure_local_owner(NOW).unwrap();
+    let links = [
+        session(&store, owner, 1, None),
+        session(&store, owner, 2, None),
+    ];
+    let (a, b) = (
+        grant("g-a", "claude-code", &["work"]),
+        grant("g-b", "codex", &["work"]),
+    );
+    for g in [&a, &b] {
+        assert!(store.insert_agent_grant(g).unwrap());
+    }
+    for (id, g, session) in [
+        ("first", &a, Some(links[0])),
+        ("second", &a, Some(links[1])),
+        ("none", &b, None),
+    ] {
+        let lease = BrowserLease {
+            session,
+            ..lease(id, g, &["work"])
+        };
+        assert!(store.issue_browser_lease(&lease).unwrap());
+        assert_eq!(store.browser_lease(id).unwrap(), Some(lease));
+    }
+    (store, owner, links)
+}
+
 #[test]
-fn revoking_a_session_logs_and_cuts_its_leases_only() {
-    let store = two_agents();
-    let entries = store.revoke_browser_session("session-a-work", NOW).unwrap();
-    let named: Vec<_> = entries
-        .iter()
-        .map(|e| (e.kind.as_str(), e.target.as_str()))
-        .collect();
-    assert_eq!(named, [("lease", "a-work")]);
-    assert_eq!(live(&store), ["a-home", "b-work"]);
-    assert!(store.agent_grant("claude-code").unwrap().unwrap().live(NOW));
+fn every_revoke_of_a_session_logs_and_cuts_its_leases() {
+    type Revoke = fn(&Store, [u8; 16], SessionLinks);
+    let by: [(&str, Revoke, &[&str]); 4] = [
+        (
+            "root",
+            |s, _, l| assert_eq!(s.revoke_lease_by_root(l.root, NOW).unwrap(), 2),
+            &["first"],
+        ),
+        (
+            "link",
+            |s, _, l| assert!(s.revoke_lease_by_id(l.link, NOW).unwrap()),
+            &["first"],
+        ),
+        (
+            "principal",
+            |s, owner, _| assert_eq!(s.revoke_leases_by_principal(owner, NOW).unwrap(), 4),
+            &["first", "second"],
+        ),
+        (
+            "other lease",
+            |s, _, _| assert_eq!(s.revoke_lease_by_root([9; 16], NOW).unwrap(), 0),
+            &[],
+        ),
+    ];
+    for (why, revoke, cut) in by {
+        let (store, owner, links) = sessions();
+        revoke(&store, owner, links[0]);
+        let mut logged: Vec<_> = store
+            .browser_revocations_after(0)
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.kind, e.target))
+            .collect();
+        logged.sort();
+        let want: Vec<_> = cut
+            .iter()
+            .map(|&id| ("lease".to_owned(), id.to_owned()))
+            .collect();
+        assert_eq!(logged, want, "{why}");
+        let mut left = vec!["first", "none", "second"];
+        left.retain(|id| !cut.contains(id));
+        assert_eq!(live(&store), left, "{why}");
+        let grant = store.agent_grant("claude-code").unwrap().unwrap();
+        assert!(grant.live(NOW), "{why}: the grant stays");
+    }
+}
+
+#[test]
+fn an_on_behalf_of_revoke_cuts_the_sessions_leases() {
+    let (store, owner, _) = sessions();
+    let g = store.agent_grant("claude-code").unwrap().unwrap();
+    let theirs = BrowserLease {
+        session: Some(session(&store, owner, 3, Some(owner))),
+        ..lease("theirs", &g, &["work"])
+    };
+    assert!(store.issue_browser_lease(&theirs).unwrap());
+    assert_eq!(store.revoke_leases_by_obo(owner, NOW).unwrap(), 2);
+    assert_eq!(live(&store), ["first", "none", "second"]);
+}
+
+#[test]
+fn a_revoked_or_unknown_session_gets_no_lease() {
+    let (store, _, links) = sessions();
+    let g = store.agent_grant("claude-code").unwrap().unwrap();
+    let late = |session| BrowserLease {
+        session: Some(session),
+        ..lease("late", &g, &["work"])
+    };
+    store.revoke_lease_by_id(links[0].root, NOW).unwrap();
+    store.revoke_lease_by_id(links[1].link, NOW).unwrap();
+    let unknown = SessionLinks {
+        root: [8; 16],
+        link: [7; 16],
+    };
+    for session in [links[0], links[1], unknown] {
+        assert!(!store.issue_browser_lease(&late(session)).unwrap());
+    }
+}
+
+#[test]
+fn a_revoke_works_in_a_store_without_the_browser_tables() {
+    let store = Store::open_in_memory().unwrap();
+    let owner = store.ensure_local_owner(NOW).unwrap();
+    let links = session(&store, owner, 1, None);
+    assert_eq!(store.revoke_lease_by_root(links.root, NOW).unwrap(), 2);
 }
 
 #[test]

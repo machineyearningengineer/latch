@@ -122,7 +122,7 @@ one unit is one dollar.
 | `reserve(o, e)` | `BudgetManager::reserve` with the operation's scopes and caps; `Exceeded` is a refusal |
 | `release(o)` | drop the undispatched reservation |
 | `dispatch(o)` | keep the reservation alive |
-| `finish(o, a, …)` | the proxy's settle-or-keep rule, applied by the driver: `settle(a)` or keep |
+| `finish(o, a, …)` | `BudgetReservation::settles`, the rule the proxy applies, says whether to `settle(a)` or keep |
 | `crash` | keep every reservation alive, undispatched ones included |
 | `reconcile(o, a)` | `settle(a)` on the kept reservation |
 | `tick` | the clock moves 12 hours |
@@ -134,10 +134,10 @@ one unit is one dollar.
 
 ## Known gaps
 
-- **The settle-or-keep rule is checked in the model only.**
-  `BudgetReservation::finish` and `send`, which mark dispatch, are
-  crate-private, so the driver applies the rule itself and the replay does
-  not test latch's copy of it (#76).
+- **The proxy's own calls are not replayed.** The driver asks latch's
+  settle-or-keep rule and then settles or keeps the hold itself.
+  `BudgetReservation::finish`, which does both for the proxy, and `send`,
+  which marks dispatch, are crate-private.
 - **Crash and reconciliation are emulated.** The driver keeps a crashed
   operation's reservation alive rather than killing a process, and settles
   it with the same ledger call `latch spend --settle` makes, at the

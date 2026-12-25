@@ -25,7 +25,8 @@ use crate::store::{BrowserGate, RelaxationScope, Store, StoreError};
 pub const STANDING_GRANT_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
 /// How long a gate waits for a person.
 pub const GATE_TTL_MS: i64 = 600_000;
-/// How long the relay host may hold a decision before acting on it.
+/// How long the relay host may hold a decision before acting on it. One that opens a gate lasts
+/// as long as the gate, or the host would stop waiting while a person still sees the question.
 pub const DECISION_TTL_MS: i64 = 60_000;
 /// How long an approval stays valid after the person answers. The relay host
 /// revalidates it immediately before dispatch.
@@ -244,6 +245,10 @@ pub fn decide(
             )
         }
     };
+    let expires_at_ms = gate.as_ref().map_or_else(
+        || now_ms.saturating_add(DECISION_TTL_MS),
+        |gate| gate.expires_at_ms,
+    );
     let payload = json!({
         "type": "decision",
         "decision_id": decision_id,
@@ -254,7 +259,7 @@ pub fn decide(
         "ticket": op.ticket,
         "verdict": verdict,
         "issued_at_ms": now_ms,
-        "expires_at_ms": now_ms.saturating_add(DECISION_TTL_MS),
+        "expires_at_ms": expires_at_ms,
     });
     let envelope = signed(key, "decision", &payload)?;
     if let Some(gate) = &gate {

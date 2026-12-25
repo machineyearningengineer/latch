@@ -35,6 +35,36 @@ impl AgentGrant {
     }
 }
 
+/// The two lease rows an agent session stands on (`pipe::mcp::session`): the root, which names
+/// the session, and the link delegated to its key. It is live while neither is revoked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionLinks {
+    pub root: [u8; 16],
+    pub link: [u8; 16],
+}
+
+impl SessionLinks {
+    fn text(&self) -> String {
+        let hex = |id: [u8; 16]| uuid::Uuid::from_bytes(id).simple().to_string();
+        text(&[hex(self.root), hex(self.link)])
+    }
+
+    fn parse(stored: &str, column: usize) -> rusqlite::Result<Self> {
+        let ids = list(stored, column)?
+            .iter()
+            .map(|id| uuid::Uuid::parse_str(id).map(uuid::Uuid::into_bytes))
+            .collect::<Result<Vec<_>, _>>();
+        match ids.as_deref() {
+            Ok(&[root, link]) => Ok(Self { root, link }),
+            _ => Err(rusqlite::Error::InvalidColumnType(
+                column,
+                "session".into(),
+                rusqlite::types::Type::Text,
+            )),
+        }
+    }
+}
+
 /// A session lease as issued.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowserLease {
@@ -42,7 +72,7 @@ pub struct BrowserLease {
     /// The grant it came from: the signed lease's `parent_lease_id`.
     pub grant_id: String,
     /// The agent session it was issued to, when latch fronts the agent.
-    pub session: Option<String>,
+    pub session: Option<SessionLinks>,
     pub agent: String,
     pub identities: Vec<String>,
     pub scopes: Vec<String>,
@@ -112,7 +142,10 @@ fn lease_row(r: &Row<'_>) -> rusqlite::Result<BrowserLease> {
     Ok(BrowserLease {
         id: r.get(0)?,
         grant_id: r.get(1)?,
-        session: r.get(2)?,
+        session: r
+            .get::<_, Option<String>>(2)?
+            .map(|s| SessionLinks::parse(&s, 2))
+            .transpose()?,
         agent: r.get(3)?,
         identities: list(&r.get::<_, String>(4)?, 4)?,
         scopes: list(&r.get::<_, String>(5)?, 5)?,
@@ -179,7 +212,7 @@ impl Store {
     }
 
     /// Records a lease before it is signed. Returns false, recording nothing, unless its grant
-    /// is live and at least as wide and as long.
+    /// is live and at least as wide and as long, and the agent session it is for is unrevoked.
     pub fn issue_browser_lease(&self, lease: &BrowserLease) -> Result<bool, StoreError> {
         let tx = self.browser_write()?;
         let grant = tx
@@ -197,7 +230,7 @@ impl Store {
                 && lease.expires_at_ms <= lease.parent_expires_at_ms
                 && lease.parent_expires_at_ms <= g.expires_at_ms
         });
-        if !within {
+        if !within || !self.session_live(lease.session)? {
             return Ok(false);
         }
         tx.execute(
@@ -205,7 +238,7 @@ impl Store {
             params![
                 lease.id,
                 lease.grant_id,
-                lease.session,
+                lease.session.map(|s| s.text()),
                 lease.agent,
                 text(&lease.identities),
                 text(&lease.scopes),
@@ -273,23 +306,46 @@ impl Store {
         Ok((entry, cut))
     }
 
-    /// Cuts every lease issued to one agent session, logging each, since the log cannot name a
-    /// session. The agent's grant stays.
-    pub fn revoke_browser_session(
+    /// Whether both of a session's stored links are there and unrevoked. An expired one still
+    /// counts: it is renewed only when the session uses it.
+    fn session_live(&self, session: Option<SessionLinks>) -> Result<bool, StoreError> {
+        let Some(SessionLinks { root, link }) = session else {
+            return Ok(true);
+        };
+        for id in [root, link] {
+            if self
+                .get_lease(id)?
+                .is_none_or(|row| row.revoked_at_ms.is_some())
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Runs `revoke`, one of the statements that revoke rows of `leases`, and in the same
+    /// transaction cuts every browser lease whose agent session it ended. Each is logged on its
+    /// own, since the log cannot name a session. The agent's grant stays.
+    pub(super) fn revoke_leases_and_browsers(
         &self,
-        session: &str,
+        revoke: &str,
+        id: [u8; 16],
         now_ms: i64,
-    ) -> Result<Vec<Revocation>, StoreError> {
+    ) -> Result<usize, StoreError> {
+        // A store this binary has just upgraded, or a Hub's, may not have the tables yet.
+        self.ensure_browser_tables()?;
         let tx = self.browser_write()?;
-        let mut entries = Vec::new();
-        for lease in self.live_browser_leases(now_ms)? {
-            if lease.session.as_deref() == Some(session) {
-                entries.push(log(&tx, "lease", &lease.id, now_ms)?);
-                self.cut_lease(&tx, &lease.id, now_ms)?;
+        let count = tx.execute(revoke, params![now_ms, id.as_slice()])?;
+        if count > 0 {
+            for lease in self.live_browser_leases(now_ms)? {
+                if !self.session_live(lease.session)? {
+                    log(&tx, "lease", &lease.id, now_ms)?;
+                    self.cut_lease(&tx, &lease.id, now_ms)?;
+                }
             }
         }
         tx.commit()?;
-        Ok(entries)
+        Ok(count)
     }
 
     fn live_browser_leases(&self, now_ms: i64) -> Result<Vec<BrowserLease>, StoreError> {

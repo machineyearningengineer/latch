@@ -9,15 +9,13 @@
 //! with which reservations it refused.
 //!
 //! The driver calls the ledger's public API: `reserve`, `settle`, and
-//! dropping a reservation. Two parts of the model are not latch calls here:
-//!   - `finish` applies the proxy's settle-or-keep rule
-//!     (`BudgetReservation::finish`, which is crate-private) in the driver,
-//!     then settles or keeps the reservation; the rule itself is checked in
-//!     the model only.
-//!   - `crash` and `reconcile` keep the reservation alive instead of killing
-//!     the process, and reconcile settles it, as `latch spend --settle` does
-//!     through the same ledger call. What a real crash leaves behind is
-//!     covered by latch's own tests, not this replay.
+//! dropping a reservation. `finish` asks latch's own settle-or-keep rule
+//! (`BudgetReservation::settles`, which the proxy's `finish` asks too), then
+//! settles or keeps the reservation. `crash` and `reconcile` are not latch
+//! calls: they keep the reservation alive instead of killing the process, and
+//! reconcile settles it, as `latch spend --settle` does through the same
+//! ledger call. What a real crash leaves behind is covered by latch's own
+//! tests, not this replay.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -97,10 +95,10 @@ fn units(n: i64) -> u64 {
 /// What the driver holds of one operation.
 enum Op {
     /// Reserved, not dispatched: dropping it releases the hold.
-    Held(BudgetReservation, i64),
+    Held(BudgetReservation),
     /// Dispatched, or kept for a person: the reservation stays alive and
     /// only settling it releases the hold.
-    Kept(BudgetReservation, i64),
+    Kept(BudgetReservation),
     Refused,
     Done,
 }
@@ -189,7 +187,7 @@ impl Driver for P3Driver {
             release(o) => self.release(o),
             dispatch(o) => self.dispatch(o),
             finish(o, a, complete: bool, metered: bool, error: bool) => {
-                self.finish(o, a, complete && (metered || error), error);
+                self.finish(o, a, error, complete, metered);
             },
             crash => self.crash(),
             reconcile(o, a) => self.reconcile(o, a),
@@ -209,7 +207,7 @@ impl P3Driver {
         let w = self.world();
         let now = w.now();
         let entry = match w.manager.reserve(op_scopes(op), units(estimate), now) {
-            Ok(reservation) => Op::Held(reservation, estimate),
+            Ok(reservation) => Op::Held(reservation),
             Err(BudgetError::Exceeded { .. }) => Op::Refused,
             Err(e) => panic!("reserve {op}: {e}"),
         };
@@ -217,7 +215,7 @@ impl P3Driver {
     }
 
     fn release(&mut self, op: i64) {
-        let Op::Held(reservation, _) = self.world().take(op) else {
+        let Op::Held(reservation) = self.world().take(op) else {
             panic!("release {op}: not held");
         };
         drop(reservation);
@@ -225,23 +223,22 @@ impl P3Driver {
 
     fn dispatch(&mut self, op: i64) {
         let w = self.world();
-        let Op::Held(reservation, estimate) = w.take(op) else {
+        let Op::Held(reservation) = w.take(op) else {
             panic!("dispatch {op}: not held");
         };
-        w.ops.insert(op, Op::Kept(reservation, estimate));
+        w.ops.insert(op, Op::Kept(reservation));
     }
 
-    /// `settles` is the proxy's condition apart from the zero estimate,
-    /// which the driver reads from the reservation.
-    fn finish(&mut self, op: i64, actual: i64, settles: bool, error: bool) {
+    /// Latch decides whether the operation settles.
+    fn finish(&mut self, op: i64, actual: i64, error: bool, complete: bool, metered: bool) {
         let w = self.world();
-        let Op::Kept(reservation, estimate) = w.take(op) else {
+        let Op::Kept(reservation) = w.take(op) else {
             panic!("finish {op}: not dispatched");
         };
-        if estimate == 0 || settles {
+        if reservation.settles(error, complete, metered) {
             reservation.settle(units(actual), error, w.now());
         } else {
-            w.ops.insert(op, Op::Kept(reservation, estimate));
+            w.ops.insert(op, Op::Kept(reservation));
         }
     }
 
@@ -250,17 +247,17 @@ impl P3Driver {
         let w = self.world();
         for entry in w.ops.values_mut() {
             if let Op::Held(..) = entry {
-                let Op::Held(reservation, estimate) = std::mem::replace(entry, Op::Done) else {
+                let Op::Held(reservation) = std::mem::replace(entry, Op::Done) else {
                     unreachable!()
                 };
-                *entry = Op::Kept(reservation, estimate);
+                *entry = Op::Kept(reservation);
             }
         }
     }
 
     fn reconcile(&mut self, op: i64, actual: i64) {
         let w = self.world();
-        let Op::Kept(reservation, _) = w.take(op) else {
+        let Op::Kept(reservation) = w.take(op) else {
             panic!("reconcile {op}: not kept");
         };
         reservation.settle(units(actual), false, w.now());
