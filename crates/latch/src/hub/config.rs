@@ -364,7 +364,7 @@ impl HubConfig {
         budget_micros: Option<u64>,
     ) -> Policy {
         let mut rules = Vec::new();
-        let root_path = CanonicalPath::parse("/").unwrap_or_else(|_| unreachable_root());
+        let root_path = CanonicalPath::root();
         let filter_set: BTreeSet<&str> = allowed_routes.iter().map(String::as_str).collect();
         let allow_all_routes = filter_set.contains("*");
 
@@ -475,16 +475,6 @@ impl HubConfig {
             argument_rules,
         })
     }
-}
-
-fn unreachable_root() -> CanonicalPath {
-    // "/" is statically guaranteed valid by CanonicalPath::parse.
-    CanonicalPath::parse("/").unwrap_or_else(|_| {
-        // Unreachable fallback satisfying clippy without unwrap/panic.
-        loop {
-            std::hint::spin_loop();
-        }
-    })
 }
 
 #[cfg(test)]

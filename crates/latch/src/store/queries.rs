@@ -305,10 +305,10 @@ pub const BROWSER_INSERT_GATE: &str = "INSERT INTO browser_gates (request_id, de
 pub const BROWSER_SELECT_GATE: &str = "SELECT request_id, decision_id, operation_id, lease_id, agent, identity, origin, class, epoch, ticket, evidence, kind, grants_standing, created_at_ms, expires_at_ms, outcome, approval_id, decided_at_ms FROM browser_gates WHERE request_id = ?1";
 pub const BROWSER_SELECT_PENDING_GATE: &str = "SELECT request_id, decision_id, operation_id, lease_id, agent, identity, origin, class, epoch, ticket, evidence, kind, grants_standing, created_at_ms, expires_at_ms, outcome, approval_id, decided_at_ms FROM browser_gates WHERE request_id = ?1 AND outcome IS NULL AND expires_at_ms > ?2";
 pub const BROWSER_LIST_PENDING_GATES: &str = "SELECT request_id, decision_id, operation_id, lease_id, agent, identity, origin, class, epoch, ticket, evidence, kind, grants_standing, created_at_ms, expires_at_ms, outcome, approval_id, decided_at_ms FROM browser_gates WHERE expires_at_ms > ?1 AND outcome IS NULL ORDER BY expires_at_ms";
-/// Settles a gate once: only a pending, unexpired gate changes, so a second
-/// answer, or one after expiry, touches nothing.
 /// Ends every pending gate of a revoked lease, so a later answer signs nothing.
 pub const BROWSER_CLOSE_LEASE_GATES: &str = "UPDATE browser_gates SET outcome = 'revoked', decided_at_ms = ?2 WHERE lease_id = ?1 AND outcome IS NULL AND expires_at_ms > ?2";
+/// Settles a gate once: only a pending, unexpired gate changes, so a second
+/// answer, or one after expiry, touches nothing.
 pub const BROWSER_SETTLE_GATE: &str = "UPDATE browser_gates SET outcome = ?2, approval_id = ?3, decided_at_ms = ?4 WHERE request_id = ?1 AND outcome IS NULL AND expires_at_ms > ?4";
 
 /// Complete list of queries audited by `gate-sql`.

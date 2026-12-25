@@ -29,27 +29,6 @@ pub enum CallOrTask {
 
 impl McpRouter {
     /// Runs an ungated call to completion, or opens its gate and returns the new task.
-    pub async fn call_or_task(
-        self: &Arc<Self>,
-        route: &str,
-        tool: &str,
-        arguments: Value,
-        acp_session: Option<String>,
-        caller: Option<u32>,
-    ) -> Result<CallOrTask, McpError> {
-        self.call_selected_task(
-            route,
-            tool,
-            arguments,
-            acp_session,
-            caller,
-            None,
-            None,
-            None,
-        )
-        .await
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn call_selected_task(
         self: &Arc<Self>,

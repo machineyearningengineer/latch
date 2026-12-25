@@ -69,14 +69,6 @@ pub struct GateRow {
     pub consumed_at_ms: Option<i64>,
 }
 
-/// Aggregated counters returned from a dimensional `budget_counters` window seek.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct BudgetWindowTotals {
-    pub calls: i64,
-    pub errors: i64,
-    pub cost_micros: i64,
-}
-
 /// Stored repository TOFU trust record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoTrustRow {
@@ -345,53 +337,6 @@ impl Store {
             .execute(queries::DELETE_REPO_TRUST, [canonical_repo_path])?;
         Ok(changed > 0)
     }
-
-    /// Adds settled call/error/cost deltas into an hourly `budget_counters` bucket.
-    pub fn add_budget_counter_delta(
-        &self,
-        scope_kind: BudgetScopeKind,
-        scope_id: &[u8],
-        bucket_hour_ms: i64,
-        calls: i64,
-        errors: i64,
-        cost_micros: i64,
-    ) -> Result<(), StoreError> {
-        self.conn.execute(
-            queries::UPSERT_BUDGET_COUNTER,
-            params![
-                scope_kind as i64,
-                scope_id,
-                bucket_hour_ms,
-                calls,
-                errors,
-                cost_micros,
-            ],
-        )?;
-        Ok(())
-    }
-
-    /// Sums `budget_counters` over `[start_bucket_ms, end_bucket_ms]` (true <=24-row PK seek).
-    pub fn sum_budget_window(
-        &self,
-        scope_kind: BudgetScopeKind,
-        scope_id: &[u8],
-        start_bucket_ms: i64,
-        end_bucket_ms: i64,
-    ) -> Result<BudgetWindowTotals, StoreError> {
-        self.conn
-            .query_row(
-                queries::SUM_BUDGET_WINDOW,
-                params![scope_kind as i64, scope_id, start_bucket_ms, end_bucket_ms],
-                |r| {
-                    Ok(BudgetWindowTotals {
-                        calls: r.get(0)?,
-                        errors: r.get(1)?,
-                        cost_micros: r.get(2)?,
-                    })
-                },
-            )
-            .map_err(StoreError::from)
-    }
 }
 
 pub(crate) fn map_lease_row(
@@ -593,24 +538,5 @@ mod tests {
         assert!(gate(c, "mail", 4, 20_000, 2_000).is_some());
         assert!(gate(d, "mail", 5, 20_000, 2_000).is_none());
         assert!(gate(d, "mail", 5, 30_000, 20_000).is_some());
-    }
-
-    #[test]
-    fn budget_window_sums_hourly_buckets() {
-        let store = Store::open_in_memory().unwrap();
-        let h0 = 3_600_000i64 * 100;
-        let h1 = 3_600_000i64 * 101;
-        store
-            .add_budget_counter_delta(BudgetScopeKind::Route, b"openai", h0, 2, 0, 120_000)
-            .unwrap();
-        store
-            .add_budget_counter_delta(BudgetScopeKind::Route, b"openai", h1, 3, 1, 280_000)
-            .unwrap();
-        let totals = store
-            .sum_budget_window(BudgetScopeKind::Route, b"openai", h0, h1)
-            .unwrap();
-        assert_eq!(totals.calls, 5);
-        assert_eq!(totals.errors, 1);
-        assert_eq!(totals.cost_micros, 400_000);
     }
 }

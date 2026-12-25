@@ -294,16 +294,17 @@ fn approved_hop_binds_lease_payload_and_annotations() {
     };
     let ok = authorize_hop(&v, &gate, None, &f, &ctx, Some(&proof)).unwrap();
     assert_eq!(ok.approved_gate_id(), Some(proof.gate_id));
+    // Audit rows name the lease that made the call, not the one it came from.
+    assert_ne!(v.jti(), v.root_lease_id());
+    assert_eq!(ok.lease_id(), v.jti());
     assert_eq!(ok.request_digest(), digest);
     assert_eq!(ok.effective_budget_micros(), Some(10));
     assert!(ok.allow_unpriced());
     let mut priced = layer("api", Verdict::Allow);
     priced.allow_unpriced = false;
-    assert!(
-        !authorize_hop(&v, &Policy::from_layer(priced), None, &f, &ctx, None)
-            .unwrap()
-            .allow_unpriced()
-    );
+    let allowed = authorize_hop(&v, &Policy::from_layer(priced), None, &f, &ctx, None).unwrap();
+    assert!(!allowed.allow_unpriced());
+    assert_eq!(allowed.lease_id(), v.jti());
     for bad in [
         ApprovalProof {
             lease_id: LeaseId([3; 16]),

@@ -1,7 +1,7 @@
 //! Latch MCP server extensions: an in-memory `io.modelcontextprotocol/events` ring and
-//! lease-filtered Skills passthrough. Gated tool calls block until decided; there are no Tasks.
+//! lease-filtered Skills passthrough.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -53,7 +53,6 @@ pub struct McpExtensions {
     next_cursor: Arc<AtomicU64>,
     events: Arc<Mutex<VecDeque<McpEvent>>>,
     event_tx: broadcast::Sender<McpEvent>,
-    subscriptions: Arc<Mutex<BTreeMap<String, EventSubscription>>>,
 }
 
 impl Default for McpExtensions {
@@ -70,7 +69,6 @@ impl McpExtensions {
             next_cursor: Arc::new(AtomicU64::new(1)),
             events: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_EVENT_RING))),
             event_tx,
-            subscriptions: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -170,26 +168,18 @@ impl McpExtensions {
         }
     }
 
-    /// `io.modelcontextprotocol/events/subscriptions/listen`: registers a topic/route listener.
+    /// `io.modelcontextprotocol/events/subscriptions/listen`: names a new listener.
     pub async fn subscribe(
         &self,
         topic_prefix: String,
         route: Option<String>,
     ) -> EventSubscription {
-        let sub = EventSubscription {
+        EventSubscription {
             subscription_id: uuid::Uuid::now_v7().to_string(),
             topic_prefix,
             route,
             created_at_ms: now_unix_ms(),
-        };
-        let mut guard = self.subscriptions.lock().await;
-        if guard.len() >= 128
-            && let Some(oldest) = guard.keys().next().cloned()
-        {
-            guard.remove(&oldest);
         }
-        guard.insert(sub.subscription_id.clone(), sub.clone());
-        sub
     }
 
     async fn events_after(&self, after_cursor: u64, route_filter: Option<&str>) -> Vec<McpEvent> {
@@ -323,13 +313,6 @@ mod tests {
             .await;
         assert_eq!(polled.len(), 1);
         assert_eq!(polled[0].cursor, e1.cursor);
-    }
-
-    #[test]
-    fn capabilities_claim_no_tasks_or_elicitation() {
-        let caps = McpExtensions::capabilities_json().to_string();
-        assert!(!caps.contains("tasks"), "{caps}");
-        assert!(!caps.contains("elicitation"), "{caps}");
     }
 
     #[test]

@@ -655,15 +655,8 @@ secret_inline = "whsec_m4_e2e_secret"
     .await
     .expect("remote revocation watcher did not fire in time");
 
-    let mut saw_abort = false;
-    while let Some(frame) = slow_body.frame().await {
-        if frame.is_err() {
-            saw_abort = true;
-            break;
-        }
-    }
+    while let Some(Ok(_)) = slow_body.frame().await {}
     let kill_elapsed = revoke_start.elapsed();
-    assert!(saw_abort || kill_elapsed < Duration::from_millis(500));
     assert!(
         kill_elapsed < Duration::from_millis(250),
         "remote kill took too long: {kill_elapsed:?}"

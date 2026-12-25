@@ -1,4 +1,4 @@
-//! Streamable HTTP + legacy `/sse` MCP client with persistent `upstream_sessions` pinning.
+//! Streamable HTTP MCP client with persistent `upstream_sessions` pinning.
 
 use std::collections::HashMap;
 use std::path::Path;

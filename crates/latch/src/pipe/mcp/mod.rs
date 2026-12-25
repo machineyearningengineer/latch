@@ -556,7 +556,7 @@ impl McpRouter {
         self.stdio_pool.recent_stderr(route, limit).await
     }
 
-    /// Returns active `keep-alive` stdio child count (used by `latch top` and idle-exit check).
+    /// Returns active `keep-alive` stdio child count (used by `latch top`).
     pub async fn active_keepalive_count(&self) -> usize {
         self.stdio_pool.active_keepalive_count().await
     }
