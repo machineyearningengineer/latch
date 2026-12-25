@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use latch_kernel::brand;
 
 use super::hub::flag_value;
-use crate::config::StatePaths;
+use crate::config::{StatePaths, UserConfig};
 use crate::daemon::inbox::Settings;
 use crate::daemon::ipc::{CtlRequest, CtlResponse, send_ctl};
 use crate::hub::inbox::InboxCtl;
@@ -33,6 +33,7 @@ pub(super) fn parse(args: &[String]) -> Option<InboxCtl> {
     match (action.as_str(), operands.as_slice()) {
         ("pair", []) => Some(InboxCtl::Pair {
             label: flag_value(rest, "--label").unwrap_or_else(|| "phone".to_owned()),
+            viewer: None,
         }),
         ("devices", []) => Some(InboxCtl::Devices),
         ("unpair", [kid]) => Some(InboxCtl::Unpair { kid: kid.clone() }),
@@ -64,7 +65,16 @@ pub(super) async fn command(args: &[String]) -> ExitCode {
 async fn ask(request: InboxCtl) -> Result<String, String> {
     ensure_not_inside_lease().map_err(|e| e.to_string())?;
     let paths = StatePaths::resolve().map_err(|e| e.to_string())?;
-    send(&paths, CtlRequest::Inbox { request }).await
+    let unpairs = matches!(request, InboxCtl::Unpair { .. });
+    let mut said = send(&paths, CtlRequest::Inbox { request }).await?;
+    let browser = UserConfig::load(&paths.config_file)
+        .is_ok_and(|config| config.routes.values().any(|route| route.lease_channel));
+    if unpairs && browser {
+        said.push_str(
+            "\nIt may still open the browser's viewer. To find it: browser-relay devices. To remove it: browser-relay revoke --device <ID>",
+        );
+    }
+    Ok(said)
 }
 
 /// Sends `request` to the daemon and returns what it says.

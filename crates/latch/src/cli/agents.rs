@@ -48,6 +48,16 @@ pub(super) fn set_up(latch: &Path, home: &Path) -> Vec<Result<String, String>> {
     lines
 }
 
+/// The agents on this machine, by the names their entries give latch.
+pub(super) fn here(home: &Path) -> Vec<&'static str> {
+    let clis = CLIS.iter().filter(|(cli, ..)| find_on_path(cli).is_some());
+    let mut here: Vec<_> = clis.map(|&(_, _, agent)| agent).collect();
+    if home.join(".cursor").is_dir() {
+        here.push("cursor");
+    }
+    here
+}
+
 /// The agents here that have no latch server, for `latch doctor`. Changes nothing.
 pub(super) fn without(home: &Path) -> Vec<String> {
     let app = brand::APP_NAME;

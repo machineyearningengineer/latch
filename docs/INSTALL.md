@@ -5,7 +5,7 @@
 Paste one line. It installs latch and sets the machine up:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/machineyearningengineer/latch/main/scripts/install.sh | sh && ~/.local/bin/latch up --setup
+curl -fsSL https://raw.githubusercontent.com/machineyearningengineer/latch/main/scripts/install.sh | sh && PATH="$HOME/.local/bin:$PATH" latch up --setup
 ```
 
 With latch already installed, `latch up --setup` is enough. It needs a release
@@ -19,6 +19,28 @@ after v0.2.1. It does this, and says what it did:
   `https://<machine>.<tailnet>.ts.net:4732`. It is never open to the internet,
   and a route you made yourself is left alone
 - shows a code that pairs your phone
+
+With [Browser Relay](https://github.com/machineyearningengineer/browser-relay)
+installed, the same command also gives your agents a browser. Run it in a
+terminal: before it turns anything on, it says what it is about to do, which
+agents get access and how to undo it. Where nobody can read that, as in a script
+or an agent's shell, it leaves the browser as it is, says so and does the rest.
+
+Relay needs Chrome or Chromium on the machine. Once Relay has a release, one
+line installs both; until then, install Relay from its checkout first.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/machineyearningengineer/latch/main/scripts/install.sh | sh && curl -fsSL https://github.com/machineyearningengineer/browser-relay/releases/latest/download/install.sh | sh && PATH="$HOME/.local/bin:$PATH" latch up --setup
+```
+
+- the browser comes through the `latch` server, so agents get no second entry
+- the agents found here may use Relay's default browser for 30 days. Relay's
+  action policy is on, so opening a new site or submitting a form waits for you
+- the phone that pairs with setup's own code gets a **Connect the browser** link
+  to the viewer, for steps only you can do, such as signing in. For another
+  phone, run `browser-relay pair`
+- a `browser` server an agent had of its own stops working, as latch decides now.
+  Remove it from that agent
 
 Open the address on the phone and enter the code. Then tap **Create passkey**,
 keep the recovery code it shows somewhere other than the phone, and tap **Turn
@@ -40,6 +62,8 @@ forward that address to the loopback port it names.
 | See paired devices | `latch inbox devices` |
 | Remove a lost device | `latch inbox unpair <ID>`, or **Unpair** on another paired device |
 | Get a new recovery code | **New recovery code** in the inbox, with the passkey |
+| Stop an agent using the browser | `latch browser revoke agent <name>` |
+| Turn browser control off | `browser-relay latch off`, `browser-relay policy off`, `browser-relay down` |
 | Close the inbox | `latch inbox off` |
 
 If the lost phone was your only device, open the inbox on a new one, tap
@@ -47,6 +71,10 @@ If the lost phone was your only device, open the inbox on a new one, tap
 device, ends standing browser grants and lets the new device make its own
 passkey. The code works once, and a new one is shown. If the connection drops
 before you see it, enter the same code again on that phone within a day.
+
+The phone's pairing with Relay's viewer is separate. Find the lost phone with
+`browser-relay devices`, remove it with `browser-relay revoke --device <ID>`, and
+pair the new one with `browser-relay pair`.
 
 A browser that syncs its logins to Browser Relay is a device of its own, with
 its own key. If you lost one, also run `latch browser` to find it, then
