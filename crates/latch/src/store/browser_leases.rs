@@ -325,9 +325,12 @@ impl Store {
             .optional()?)
     }
 
-    /// Pins a relay host's key. Returns false if it already was.
+    /// Pins a relay host's key. Returns false if it already was. A key that was removed stays out.
     pub fn trust_relay_host(&self, host: &RelayHost) -> Result<bool, StoreError> {
         let tx = self.browser_write()?;
+        if self.device_revoked(&host.kid)? {
+            return Err(StoreError::RelayHostRemoved);
+        }
         let row = params![host.kid, host.public_key.as_slice(), host.added_at_ms];
         let added = tx.execute(q::INSERT_RELAY_HOST, row)? > 0;
         tx.commit()?;

@@ -221,6 +221,9 @@ fn a_person_trusts_and_untrusts_a_relay_host() {
     let log = store.browser_revocations_after(0).unwrap();
     assert_eq!(log.len(), 1);
     assert_eq!((&*log[0].kind, &log[0].target), ("device", &kid));
+    // That is final for its key.
+    let refused = home.refused(&trust);
+    assert!(refused.contains("Give it a new key"), "{refused}");
 
     let zero = "A".repeat(43);
     for bad in [

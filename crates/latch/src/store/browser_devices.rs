@@ -90,6 +90,15 @@ impl Store {
             .optional()?)
     }
 
+    /// Whether a device's or relay host's key was removed. The log keeps that for good.
+    pub fn device_revoked(&self, kid: &str) -> Result<bool, StoreError> {
+        Ok(self
+            .conn
+            .query_row(q::DEVICE_REVOKED, params![kid], |_| Ok(()))
+            .optional()?
+            .is_some())
+    }
+
     /// Every device a pinned relay host asked about, removed ones too.
     pub fn devices(&self) -> Result<Vec<Device>, StoreError> {
         let mut stmt = self.conn.prepare_cached(q::LIST_DEVICES)?;
@@ -116,18 +125,17 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         store.ensure_browser_tables().unwrap();
         for kid in ["home", "office"] {
-            pin(&store, kid);
+            assert!(store.trust_relay_host(&relay_host(kid)).unwrap());
         }
         store
     }
 
-    fn pin(store: &Store, kid: &str) {
-        let host = RelayHost {
+    fn relay_host(kid: &str) -> RelayHost {
+        RelayHost {
             kid: kid.into(),
             public_key: [1; 32],
             added_at_ms: 1,
-        };
-        assert!(store.trust_relay_host(&host).unwrap());
+        }
     }
 
     #[test]
@@ -190,10 +198,10 @@ mod tests {
         }
         assert_eq!(store.device("home", "new").unwrap(), None);
 
-        // Trusting that relay host again brings back none of what it was allowed.
-        pin(&store, "home");
-        let again = store.request_device("home", "laptop", "x", 5).unwrap();
-        assert_eq!(again.unwrap().member_since(), None);
+        // Its key stays out: no person can pin it again, so it asks about nothing.
+        let again = store.trust_relay_host(&relay_host("home"));
+        assert!(matches!(again, Err(StoreError::RelayHostRemoved)));
+        assert_eq!(store.relay_host("home").unwrap(), None);
     }
 
     /// A relay host cannot fill the store. Deciding about a device makes room for another.

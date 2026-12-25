@@ -118,8 +118,9 @@ If several relay hosts have asked about the same device, name one after its ID.
 
 Removing one is final for that pairing, on every relay host. Each deletes the
 logins it synced, at once or when it next connects. `latch browser untrust`
-also forgets what you allowed for that relay host. To remove a device latch no
-longer lists, give its full key ID.
+also forgets what you allowed for that relay host, and is final for its key: to
+use it again, give it a new host key and trust that one. To remove a device
+latch no longer lists, give its full key ID.
 
 For Nanocode, generate a scoped entry with `latch mcp nanocode --servers github,linear`. See [compact discovery and parallel Luau examples](NANOCODE.md). Use `latch mcp list github --refresh` when upstream tools change. Operators can inspect delegated budgets with [the spend report](HUB.md#spend-and-recovery).
 
