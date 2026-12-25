@@ -101,6 +101,17 @@ fn receipt(operation_id: &str, seq: u64, approval_id: Option<&str>) -> Value {
 }
 
 impl Host {
+    /// Sends each descriptor and each receipt, and checks that latch refuses it with its tag.
+    async fn refuses(&mut self, sent: &[((Value, Value), &str)]) {
+        for ((asked, ended), tag) in sent {
+            for frame in [&json!({"type": "describe", "descriptor": asked}), ended] {
+                self.send(frame).await;
+                let error = json!({"type": "error", "tag": tag, "operation_id": "bad"});
+                assert_eq!(self.frame().await.unwrap(), error, "{frame}");
+            }
+        }
+    }
+
     /// Sends `frame`, a receipt, and checks that latch's answer is its acknowledgement.
     async fn acked(&mut self, frame: &Value) {
         self.send(frame).await;
@@ -151,6 +162,70 @@ async fn a_receipt_is_acknowledged_every_time_and_recorded_once() {
     later["receipt"]["outcome"] = json!({"type": "unknown"});
     host.acked(&later).await;
     assert_eq!(store.browser_receipt(&kid, "op").unwrap(), Some(kept));
+}
+
+/// latch keeps the caller a descriptor or a receipt names if both sides speak `seam.caller_meta`,
+/// and refuses one from a relay host that did not say so.
+#[tokio::test]
+async fn a_caller_is_kept_where_both_sides_agreed_to_name_one() {
+    let latch = Latch::new();
+    latch.lease();
+    let kid = sign::key_id(&host_key().verifying_key());
+    let speaks = Proof {
+        capabilities: names(&["seam.caller_meta", "seam.provider"]),
+        ..Proof::default()
+    };
+    let caller = |tag: &str| json!({"org.job-harness/acp-session": tag});
+    let named = |id: &str, tag: &str| {
+        let mut asked = descriptor(id);
+        asked["caller"] = caller(tag);
+        let mut ended = receipt(id, 1, None);
+        ended["receipt"]["caller"] = caller(tag);
+        (asked, ended)
+    };
+
+    let mut host = latch.open_as(&speaks, QUIET).await;
+    host.frame().await.unwrap();
+    let (asked, ended) = named("op", "acp-1");
+    let decision = host.ask(&asked).await;
+    host.acked(&ended).await;
+    let store = latch.store();
+    let logged = store.browser_decision(&decision.decision_id).unwrap();
+    assert_eq!(logged.unwrap().acp_session.as_deref(), Some("acp-1"));
+    let kept = store.browser_receipt(&kid, "op").unwrap().unwrap();
+    assert_eq!(kept.acp_session.as_deref(), Some("acp-1"));
+
+    // Naming none, or an empty one, is allowed too.
+    let mut empty = receipt("none", 2, None);
+    host.acked(&empty).await;
+    empty["receipt"]["operation_id"] = json!("empty");
+    empty["receipt"]["caller"] = json!({});
+    host.acked(&empty).await;
+    for id in ["none", "empty"] {
+        let kept = store.browser_receipt(&kid, id).unwrap().unwrap();
+        assert_eq!(kept.acp_session, None);
+    }
+
+    // What the contract does not allow as a tag is refused, and nothing is recorded.
+    let long = "a".repeat(129);
+    let mut refused = Vec::new();
+    for tag in ["", "a b", ":a", "a\n", &long] {
+        refused.push((named("bad", tag), "schema.invalid"));
+    }
+    let mut other = named("bad", "acp-1");
+    other.0["caller"]["org.job-harness/job"] = json!("7");
+    other.1["receipt"]["caller"]["org.job-harness/job"] = json!("7");
+    refused.push((other, "schema.invalid"));
+    host.refuses(&refused).await;
+    drop(host);
+
+    let mut host = latch.open(QUIET).await;
+    host.frame().await.unwrap();
+    let unagreed = named("bad", "acp-1");
+    host.refuses(&[(unagreed, "meaning.no_common_capability")])
+        .await;
+    assert_eq!(store.browser_receipt(&kid, "bad").unwrap(), None);
+    assert!(store.browser_gate_of(&kid, "bad").unwrap().is_none());
 }
 
 /// A receipt may name only an approval latch issued for its own operation.

@@ -30,6 +30,8 @@ pub struct BrowserDecision {
     pub detail: Option<String>,
     /// The gate it opened.
     pub request_id: Option<String>,
+    /// The caller's ACP session tag, as the relay host reported it.
+    pub acp_session: Option<String>,
     pub at_ms: i64,
 }
 
@@ -47,6 +49,8 @@ pub struct BrowserReceipt {
     pub reason: Option<String>,
     /// The approval the relay host used for it.
     pub approval_id: Option<String>,
+    /// The caller's ACP session tag, as the relay host reported it.
+    pub acp_session: Option<String>,
     /// When it ended, by the relay host's clock.
     pub at_ms: i64,
     pub received_at_ms: i64,
@@ -64,7 +68,8 @@ impl Store {
             r.reason,
             r.approval_id,
             r.at_ms,
-            r.received_at_ms
+            r.received_at_ms,
+            r.acp_session
         ];
         self.conn.execute(q::INSERT_BROWSER_RECEIPT, row)?;
         Ok(())
@@ -89,6 +94,7 @@ impl Store {
                     approval_id: r.get(6)?,
                     at_ms: r.get(7)?,
                     received_at_ms: r.get(8)?,
+                    acp_session: r.get(9)?,
                 })
             })
             .optional()?)
@@ -164,7 +170,8 @@ impl Store {
                 d.verdict,
                 d.detail,
                 d.request_id,
-                d.at_ms
+                d.at_ms,
+                d.acp_session
             ],
         )?;
         Ok(())
@@ -189,6 +196,7 @@ impl Store {
                     detail: r.get(11)?,
                     request_id: r.get(12)?,
                     at_ms: r.get(13)?,
+                    acp_session: r.get(14)?,
                 })
             })
             .optional()?)

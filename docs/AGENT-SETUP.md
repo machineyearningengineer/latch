@@ -82,6 +82,20 @@ started without a name gets no browser. The name is what the client's own
 config says: it tells your agents apart, and does not prove which one is
 running.
 
+For a program that makes a new browser Identity each time, such as one per job
+application, grant a name prefix:
+
+```sh
+latch browser grant job-harness --identity 'jobs-*'
+```
+
+This covers every Identity starting with `jobs-`, including later ones. `*`
+goes only at the end, after at least one character, so no grant covers all
+Identities. The browser adapter must name the Identity it wants, since a lease
+never holds a prefix. `latch browser revoke identity jobs-app-1` also takes
+`jobs-*` out of every grant that has it, and says so. Leases already issued for
+other `jobs-` Identities run until they expire, an hour at most.
+
 An agent that starts its browser adapter itself, not through latch, needs a
 grant made with `--direct`. Any program running as you can then use that
 agent's name to get a browser lease.

@@ -34,7 +34,7 @@ fn fixtures() -> Vec<Value> {
 }
 
 fn read(frame: &Value) -> Result<Described, &'static str> {
-    decode(frame.to_string().as_bytes(), frame)
+    decode(frame.to_string().as_bytes(), frame, false)
 }
 
 /// Whether both accept `frame`. latch's refusal for a capability it does not offer is not about
@@ -173,7 +173,7 @@ fn latch_reads_descriptors_exactly_as_the_contract_does() {
 fn a_member_named_twice_or_a_struct_as_a_list_is_refused() {
     let line = br#"{"type":"describe","descriptor":{"type":"human","type":"human","identity":"work","op":"key","at_ms":1,"epoch":1}}"#;
     let shape = serde_json::from_slice(line).unwrap();
-    assert_eq!(decode(line, &shape).err(), Some(INVALID));
+    assert_eq!(decode(line, &shape, false).err(), Some(INVALID));
     for descriptor in [json!(null), json!([]), json!(["human", "work", "key", 1])] {
         assert!(!agree(
             &json!({"type": "describe", "descriptor": descriptor})
@@ -220,6 +220,16 @@ fn what_is_asked_is_what_the_descriptor_said() {
         panic!("not asked");
     };
     assert_eq!(asked.login, LoginKind::Credentials);
+    assert_eq!(asked.acp_session, None);
+
+    // It may name a caller only where both sides agreed to that.
+    let mut named = unsaid.clone();
+    named["descriptor"]["caller"] = json!({"org.job-harness/acp-session": "acp-1"});
+    assert_eq!(read(&named).err(), Some("meaning.no_common_capability"));
+    let Ok(Described::Asked(asked)) = decode(named.to_string().as_bytes(), &named, true) else {
+        panic!("not asked");
+    };
+    assert_eq!(asked.acp_session.as_deref(), Some("acp-1"));
 
     let mut money = unsaid;
     money["descriptor"]["evidence"] = json!({"adapter": "a", "amount": "1", "currency": "USD"});

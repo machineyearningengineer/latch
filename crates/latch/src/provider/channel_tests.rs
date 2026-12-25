@@ -152,6 +152,7 @@ impl Latch {
             store: self.store(),
             key: self.provider.key.clone(),
             id: "c".into(),
+            callers: false,
             host_kid: sign::key_id(&host_key().verifying_key()),
             passkeys: false,
             sent: 0,
@@ -186,17 +187,20 @@ impl Latch {
 
     /// An open channel, its `welcome` checked.
     async fn open(&self, times: Times) -> Host {
-        self.open_with(times, &["seam.money", "seam.provider"])
-            .await
+        self.open_as(&Proof::default(), times).await
     }
 
     /// The same, for a relay host that names `capabilities`.
     async fn open_with(&self, times: Times, capabilities: &[&str]) -> Host {
-        let (mut host, hello) = self.connect(times).await;
         let proof = Proof {
             capabilities: names(capabilities),
             ..Proof::default()
         };
+        self.open_as(&proof, times).await
+    }
+
+    async fn open_as(&self, proof: &Proof, times: Times) -> Host {
+        let (mut host, hello) = self.connect(times).await;
         host.send(&proof.auth(&hello)).await;
         let welcome = host.next().await.unwrap();
         let text = welcome.to_string();
@@ -447,6 +451,7 @@ async fn a_relay_host_catches_up_page_by_page() {
 fn a_synced_entry_is_not_pushed_again() {
     let latch = Latch::new();
     let mut channel = Channel {
+        callers: false,
         store: latch.store(),
         key: latch.provider.key.clone(),
         id: "c".into(),
@@ -609,8 +614,8 @@ async fn what_latch_cannot_do_is_refused() {
                 assert_eq!(&answer["operation_id"], id);
             }
             let why = match frame["type"].as_str() {
-                // latch issued none of the contract's approvals, asked for no receipt, and
-                // offers no `seam.caller_meta`, so none may name a caller.
+                // latch issued none of the contract's approvals and asked for no receipt, and
+                // this relay host does not speak `seam.caller_meta`, so none may name a caller.
                 Some("receipt") if frame["receipt"]["caller"].is_null() => {
                     "meaning.approval_consumed"
                 }
