@@ -39,54 +39,59 @@ for (const [i, trace] of traces.entries()) {
 // One step: the action, its nondet picks, and the state after it.
 function steps(trace) {
   return trace.split(/\[Step \d+\]/).slice(1).map((chunk) => {
-    const holds = chunk.match(/\+ holds: Map\("dst" -> (\d+), "src" -> (\d+)\)/)
-    if (!holds) fail('a step shows no tokens')
+    const tokens = (field) => {
+      const map = chunk.match(new RegExp(`\\+ ${field}: Map\\("a" -> (\\d+), "b" -> (\\d+)\\)`))
+      if (!map) fail('a step shows no tokens')
+      return { a: Number(map[1]), b: Number(map[2]) }
+    }
+    if (/\+ refused: true/.test(chunk)) fail('a trace sends a retired token')
     return {
-      action: chunk.match(/Action taken: (\w+)/)?.[1],
+      action: chunk.match(/Action taken: (\S+)/)?.[1],
+      hub: /\+ hub: true/.test(chunk),
       host: chunk.match(/\+ h: "(\w+)"/)?.[1],
-      dst: Number(holds[1]),
-      src: Number(holds[2]),
-      newest: Number(chunk.match(/\+ newest: (\d+)/)?.[1]),
-      refused: /\+ refused: true/.test(chunk),
+      holds: tokens('holds'),
+      fenced: tokens('fenced'),
     }
   })
 }
 
-const paths = {
-  'a confirmed move': 0,
-  'a refresh by the destination after a confirmed move': 0,
-  'a lost request': 0,
-  'a refused refresh': 0,
-  'a lost reply, with both sides holding a token (known bug)': 0,
-  'a move that deleted a newer token than it sent (known bug)': 0,
-  'a refresh that ended after its token was deleted (known bug)': 0,
-  "a repeated move over the destination's newer token (known bug)": 0,
+const paths = {}
+for (const way of ['hub', 'peer']) {
+  for (const path of [
+    'a confirmed move',
+    'a refresh by the destination before the source has its answer',
+    'a repeated move that takes nothing from a newer token',
+    'an offer that arrives late, and is taken',
+  ]) paths[`${way}: ${path}`] = 0
 }
+paths['hub: a move called off, with the token back in use'] = 0
+paths['hub: a push that arrives after it was called off'] = 0
+paths['hub: a call-off that came too late'] = 0
+paths['peer: a token that came back'] = 0
+
 for (const trace of traces) {
   const hit = new Set()
-  let prev = null
-  let moved = false
-  for (const s of steps(trace)) {
-    if (s.action === 'ack') {
-      hit.add('a confirmed move')
-      moved = true
-      if (prev.src > prev.dst) hit.add('a move that deleted a newer token than it sent (known bug)')
+  const all = steps(trace)
+  const way = all[0].hub ? 'hub' : 'peer'
+  let prev = all[0]
+  for (const s of all.slice(1)) {
+    const at = (path) => hit.add(`${way}: ${path}`)
+    if (s.action === '<anonymous>') fail('a step has no name')
+    if (s.action === 'reply' && prev.fenced.a && !s.fenced.a && s.holds.b) {
+      at('a confirmed move')
+      if (s.holds.b > prev.fenced.a) at('a repeated move that takes nothing from a newer token')
     }
-    if (s.action === 'store' && s.host === 'dst' && moved && s.dst > prev.dst) {
-      hit.add('a refresh by the destination after a confirmed move')
+    if (s.action === 'store' && s.host === 'b' && s.fenced.a) {
+      at('a refresh by the destination before the source has its answer')
     }
-    if (s.action === 'drop') hit.add('a lost request')
-    if (s.refused) hit.add('a refused refresh')
-    if (s.action === 'lose' && s.src && s.dst) hit.add('a lost reply, with both sides holding a token (known bug)')
-    if (s.action === 'store' && s.host === 'src' && s.src === 0) {
-      hit.add('a refresh that ended after its token was deleted (known bug)')
-    }
-    if (s.action === 'activate' && prev.dst > s.dst) {
-      hit.add("a repeated move over the destination's newer token (known bug)")
-    }
+    if (s.action === 'arrive' && !prev.holds.b && s.holds.b) at('an offer that arrives late, and is taken')
+    if (s.action === 'arrive' && prev.holds.a && s.holds.a) at('a push that arrives after it was called off')
+    if (s.action === 'calledOff' && s.holds.a) at('a move called off, with the token back in use')
+    if (s.action === 'calledOff' && s.holds.b) at('a call-off that came too late')
+    if (s.action === 'reply' && prev.fenced.b && s.holds.a) at('a token that came back')
     prev = s
   }
-  for (const p of hit) paths[p] += 1
+  for (const p of hit) if (p in paths) paths[p] += 1
 }
 for (const [path, n] of Object.entries(paths)) {
   if (n === 0 && cover) fail(`no trace reached ${path}`)

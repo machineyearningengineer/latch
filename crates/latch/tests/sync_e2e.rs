@@ -135,7 +135,11 @@ fn seed_local_oauth_route(
     };
     let json = serde_json::to_vec(&token_set).unwrap();
     let ct = mk.seal(&acct.id, &json).unwrap();
-    store.put_or_cas_secret(acct.id, None, &ct, now).unwrap();
+    store
+        .put_or_cas_secret(acct.id, None, &ct, now)
+        .unwrap()
+        .stored()
+        .unwrap();
     acct.id
 }
 
@@ -297,6 +301,40 @@ routes = ["*"]
         alice_store.get_secret(alice_linear_id).unwrap().is_some(),
         "dry-run must NOT delete local OAuth secret"
     );
+
+    // A laptop from before transfer IDs is told to update, and the Hub stores nothing. It keeps
+    // its login, as it does after any error.
+    let sess = latch::pipe::tunnel::load_sealed_hub_session(&alice_home, &alice_mk, "team")
+        .unwrap()
+        .unwrap();
+    let seed: [u8; 32] = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(&sess.device_seed_b64)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let old_push = serde_json::json!({ "routes": [
+        { "key": "openai", "url": up_url, "credential_kind": "api-key", "secret_value": "sk" },
+        { "key": "linear", "url": up_url, "credential_kind": "oauth2", "secret_value": "{}" },
+    ]});
+    let refused =
+        latch::pipe::tunnel::HubH2Client::connect(&sess.endpoint, Some(hub.cert_pem.as_ref()))
+            .await
+            .unwrap()
+            .send_dpop_request(
+                &ed25519_dalek::SigningKey::from_bytes(&seed),
+                &sess.lease_chain_b64,
+                http::Method::POST,
+                "/v1/custody/push",
+                Some(old_push.to_string().into()),
+                http::HeaderMap::new(),
+            )
+            .await
+            .unwrap();
+    assert_eq!(refused.status(), StatusCode::UPGRADE_REQUIRED);
+    assert!(hub.state.current_config().routes.is_empty());
+    let hub_store = Store::open(&hub.state.db_path).unwrap();
+    let hub_accounts = hub_store.list_accounts(hub.state.hub_owner_id).unwrap();
+    assert!(hub_accounts.is_empty());
 
     // 6. Real push: Hub seals both routes, hands off linear OAuth (scrubbed locally), keeps openai local.
     let pushed = push_routes_to_hub(&alice_paths, &alice_mk, "team", &[], false, false)
@@ -463,6 +501,7 @@ async fn local_backup_restore_and_spake2_peer_transfer_oauth_guard_e2e() {
             &archive,
             &LocalExportOptions::default()
         )
+        .await
         .is_err()
     );
     let exp = create_local_backup(
@@ -472,6 +511,7 @@ async fn local_backup_restore_and_spake2_peer_transfer_oauth_guard_e2e() {
         &archive,
         &LocalExportOptions::default(),
     )
+    .await
     .unwrap();
     assert_eq!(exp.static_keys_exported, 1);
     assert!(exp.oauth_moved.is_empty());

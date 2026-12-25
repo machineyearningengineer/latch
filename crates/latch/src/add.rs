@@ -204,7 +204,9 @@ pub fn add_api_key_route(
     let encoded = Zeroizing::new(serde_json::to_vec(&payload).unwrap_or_default());
     let sealed = master_key.seal(&acct.id, &encoded)?;
     let existing_gen = store.get_secret(acct.id)?.map(|s| s.generation);
-    store.put_or_cas_secret(acct.id, existing_gen, &sealed, now_ms)?;
+    store
+        .put_or_cas_secret(acct.id, existing_gen, &sealed, now_ms)?
+        .stored()?;
     Ok(())
 }
 

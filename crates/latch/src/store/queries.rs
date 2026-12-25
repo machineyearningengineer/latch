@@ -89,6 +89,9 @@ pub const CAS_UPDATE_ACCOUNT_SECRET: &str = "UPDATE account_secrets \
 
 pub const DELETE_ACCOUNT_SECRET: &str = "DELETE FROM account_secrets WHERE account_id = ?1";
 
+pub const DELETE_THIS_ACCOUNT_SECRET: &str =
+    "DELETE FROM account_secrets WHERE account_id = ?1 AND ciphertext = ?2";
+
 // --- Policies, Leases & Gates (M2) ---
 pub const INSERT_POLICY_IF_ABSENT: &str =
     "INSERT OR IGNORE INTO policies (hash, snapshot) VALUES (?1, ?2)";
@@ -451,6 +454,11 @@ pub const REGISTERED_QUERIES: &[RegisteredQuery] = &[
         explainable: true,
     },
     RegisteredQuery {
+        name: "DELETE_THIS_ACCOUNT_SECRET",
+        sql: DELETE_THIS_ACCOUNT_SECRET,
+        explainable: true,
+    },
+    RegisteredQuery {
         name: "INSERT_POLICY_IF_ABSENT",
         sql: INSERT_POLICY_IF_ABSENT,
         explainable: false,
@@ -715,6 +723,7 @@ pub fn audit_query_plans(conn: &Connection) -> Result<Vec<(String, Vec<String>)>
     for entry in REGISTERED_QUERIES
         .iter()
         .chain(super::queries_inbox::INBOX_QUERIES)
+        .chain(super::queries_custody::MOVE_QUERIES)
         .chain(super::browser::BROWSER_QUERIES)
         .chain(super::queries_browser::BROWSER_LEASE_QUERIES)
     {

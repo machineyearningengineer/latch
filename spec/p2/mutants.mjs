@@ -10,31 +10,34 @@ import { checkMutants } from '../tools/mutants.mjs'
 const here = dirname(fileURLToPath(import.meta.url))
 
 // [name, what it breaks, text in the model, replacement]
-const TODAY = [
-  ['activate-keeps', 'the destination keeps a token it already holds',
-    '...stored(s, "dst", s.sent), stage: "activated"',
-    '...stored(s, "dst", if (s.latch.holds.get("dst") == NONE) s.sent else s.latch.holds.get("dst")), stage: "activated"'],
-  ['ack-keeps', 'the source keeps its token after a confirmed move',
-    '...stored(s, "src", NONE), stage: "idle"',
-    '...s, stage: "idle"'],
-  ['ack-checks', 'the source deletes only the token it sent',
-    '...stored(s, "src", NONE), stage: "idle"',
-    '...(if (s.latch.holds.get("src") == s.sent) stored(s, "src", NONE) else s), stage: "idle"'],
-  ['lose-deletes', 'the source deletes its token although the reply was lost',
-    '...s, stage: "idle", lost: true',
-    '...stored(s, "src", NONE), stage: "idle", lost: true'],
-  ['drop-arrives', 'a lost request still reaches the destination',
-    "    s.stage == \"read\",\n    s' = { ...s, stage: \"idle\" },",
-    "    s.stage == \"read\",\n    s' = { ...stored(s, \"dst\", s.sent), stage: \"idle\" },"],
-  ['store-overwrites', 'a refresh stores its token although the stored one changed',
-    'if (r.got != NONE and not(r.changed)) r.got',
-    'if (r.got != NONE) r.got'],
-  ['refusal-deletes', 'a refused refresh deletes the stored token',
-    'if (r.got != NONE and not(r.changed)) r.got',
-    'if (not(r.changed)) r.got'],
-  ['no-rotation', 'the provider accepts a retired token',
-    'val good = s.latch.holds.get(h) == s.latch.newest',
-    'val good = s.latch.holds.get(h) != NONE'],
+const LATCH = [
+  ['no-fence', 'the source keeps its authority to refresh while it moves the token',
+    '...s.keeps(h, NONE, token, id),', '...s.keeps(h, token, token, id),'],
+  ['send-during-refresh', 'a move takes the token while a refresh is under way',
+    '    s.refresh.get(h) == NONE,\n    val again', '    val again'],
+  ['new-id', 'a repeated move offers the token under a new ID',
+    "    val again = s.latch.fenced.get(h) != NONE\n    val token = s.latch.holds.get(h)",
+    "    val again = false\n    val token = if (s.latch.fenced.get(h) != NONE) s.latch.fenced.get(h) else s.latch.holds.get(h)"],
+  ['takes-again', 'the destination takes an offer again that it had taken',
+    'if (t.decided == "open") decide(st.keeps(other', 'if (t.decided != "refused") decide(st.keeps(other'],
+  ['takes-refused', 'the destination takes an offer it has refused',
+    'if (t.decided == "open") decide(st.keeps(other', 'if (t.decided != "took") decide(st.keeps(other'],
+  ['took-unrecorded', 'the destination takes a token without recording it',
+    't.token, NONE, NONE), id, "took")', 't.token, NONE, NONE), id, "open")'],
+  ['keeps-own-fence', 'a token that comes back leaves the older fence in place',
+    'decide(st.keeps(other(t.from), t.token, NONE, NONE), id, "took")',
+    'decide(st.keeps(other(t.from), t.token, st.latch.fenced.get(other(t.from)), st.fence.get(other(t.from))), id, "took")'],
+  ['cancel-wins', 'the Hub refuses a transfer it had taken',
+    'if (open) decide(s, s.id, "refused") else s', 'decide(s, s.id, "refused")'],
+  ['cancel-unrecorded', 'the source gets its token back, and the Hub does not record that',
+    'if (open) decide(s, s.id, "refused") else s',
+    'if (open) s.keeps(s.transfers.get(s.id).from, s.latch.fenced.get(s.transfers.get(s.id).from), NONE, NONE) else s'],
+  ['give-up-unfences', 'the source that gets no answer uses its token again',
+    "    s' = { ...s, stage: \"idle\" },\n  }\n\n  action arriveR",
+    "    s' = { ...s.keeps(s.transfers.get(s.id).from, s.latch.fenced.get(s.transfers.get(s.id).from), NONE, NONE), stage: \"idle\" },\n  }\n\n  action arriveR"],
+  ['give-up-deletes', 'the source that gets no answer deletes its token',
+    "    s' = { ...s, stage: \"idle\" },\n  }\n\n  action arriveR",
+    "    s' = { ...s.keeps(s.transfers.get(s.id).from, NONE, NONE, NONE), stage: \"idle\" },\n  }\n\n  action arriveR"],
 ]
 
 const FENCED = [
@@ -66,5 +69,5 @@ const FENCED = [
     '      copy.role == "fenced",\n      s\' = { ...s, copies'],
 ]
 
-checkMutants({ label: 'P2', path: join(here, 'p2.qnt'), mutants: TODAY })
+checkMutants({ label: 'P2', path: join(here, 'p2.qnt'), mutants: LATCH })
 checkMutants({ label: 'P2 fenced', path: join(here, 'p2_fenced.qnt'), mutants: FENCED })
