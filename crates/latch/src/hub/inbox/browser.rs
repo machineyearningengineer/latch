@@ -1,5 +1,5 @@
 //! Browser requests in the inbox (SEAM C3, C4): gates waiting on a person, human steps, and
-//! the standing grants past approvals left. Lane E2 owns the records and signs the answers
+//! the standing grants past approvals left. Lane E2 owns the records and the answers
 //! ([`crate::browser_policy`]); this lists them and carries the person's choice.
 //!
 //! Approving needs the operator's passkey, over a challenge that binds the whole recorded gate
@@ -13,7 +13,7 @@ use super::api::{Reply, fail, unavailable};
 use crate::action_card::escape_controls;
 use crate::browser_policy::{self, BrowserPolicyError};
 use crate::custody::oauth::now_unix_ms;
-use crate::hub::state::{BrowserAnswer, HubState};
+use crate::hub::state::HubState;
 use crate::store::{BrowserGate, BrowserGrant, Store, StoreError};
 
 /// Opens the store with E2's additive tables present.
@@ -202,18 +202,12 @@ fn refuse(error: &BrowserPolicyError) -> (StatusCode, Value) {
     }
 }
 
-/// Records a person's answer once and hands the signed approval to the provider channel. The
+/// Records a person's answer once. The provider channel sends it to the relay host. The
 /// caller has already authenticated the person: a passkey to approve, the device to refuse.
 pub(super) fn answer(state: &HubState, id: &str, approved: bool, remember: bool) -> Reply {
     let store = open(state).map_err(unavailable)?;
-    let key = &state.hub_identity;
-    let envelope = browser_policy::answer(&store, key, id, approved, remember, now_unix_ms())
+    browser_policy::answer(&store, id, approved, remember, now_unix_ms())
         .map_err(|e| refuse(&e))?;
-    // No receiver only means no relay host is connected; it asks again when it is.
-    let _ = state.browser_answers.send(BrowserAnswer {
-        request_id: id.to_owned(),
-        envelope,
-    });
     Ok(json!({ if approved { "approved" } else { "denied" }: id }))
 }
 
