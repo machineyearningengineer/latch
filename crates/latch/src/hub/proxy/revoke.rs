@@ -7,6 +7,7 @@ use hyper::body::Frame;
 use tokio::sync::{mpsc, watch};
 
 use crate::hub::state::HubState;
+use crate::pipe::http_proxy::helpers::{expired, wait_ended};
 use crate::pipe::http_proxy::{ProxyBody, RevokeCheck};
 
 pub(crate) async fn wait_hub_revoked(
@@ -28,17 +29,22 @@ pub(crate) async fn wait_hub_revoked(
     }
 }
 
-/// A stream body for a Hub lease, cut at its revoke whether or not the
-/// client is reading.
+/// A stream body for a Hub lease, cut at its revoke or at `expires` (Unix
+/// ms), whether or not the client is reading.
 pub(super) fn hub_body(
     state: &Arc<HubState>,
     root_id: [u8; 16],
     lineage: Vec<[u8; 16]>,
+    expires: u64,
     rx: mpsc::Receiver<Result<Frame<Bytes>, std::io::Error>>,
 ) -> ProxyBody {
-    let check = hub_revoke_check(state, root_id, lineage.clone());
+    let mut revoked = hub_revoke_check(state, root_id, lineage.clone());
+    let check = Box::new(move || revoked() || expired(expires));
     let (state, mut epoch) = (Arc::clone(state), state.revoke_epoch_tx.subscribe());
-    let wait = async move { wait_hub_revoked(&state, &mut epoch, root_id, &lineage).await };
+    let wait = async move {
+        let revoked = wait_hub_revoked(&state, &mut epoch, root_id, &lineage);
+        wait_ended(revoked, expires).await;
+    };
     ProxyBody::stream_until_revoked(rx, check, wait)
 }
 

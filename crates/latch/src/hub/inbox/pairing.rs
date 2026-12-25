@@ -16,9 +16,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
+use super::Host;
 use super::spake::{self, Fault, Point, Registration};
 use crate::custody::oauth::now_unix_ms;
-use crate::hub::state::HubState;
 use crate::store::Store;
 use crate::store::inbox::InboxDevice;
 
@@ -46,7 +46,7 @@ enum Stage {
 }
 
 /// Opens a pairing slot and returns what the operator shows the person.
-pub(super) fn open(state: &HubState, label: &str) -> Result<String, String> {
+pub(super) fn open(state: &dyn Host, label: &str) -> Result<String, String> {
     let label = label.trim();
     if label.is_empty() || label.chars().count() > MAX_LABEL || label.chars().any(char::is_control)
     {
@@ -54,8 +54,7 @@ pub(super) fn open(state: &HubState, label: &str) -> Result<String, String> {
             "label must be 1 to {MAX_LABEL} printable characters"
         ));
     }
-    let url = super::super::passkey::configured_origin(state)
-        .map_err(|_| "set hub.public_url to the HTTPS origin of the Hub".to_owned())?;
+    let url = state.origin()?;
     let code = crate::hub::spake2::generate_pairing_code().map_err(|e| e.to_string())?;
     let digits: String = code.chars().filter(char::is_ascii_digit).collect();
     let mut id = [0u8; 16];
@@ -81,9 +80,9 @@ pub(super) fn open(state: &HubState, label: &str) -> Result<String, String> {
     ))
 }
 
-fn lock(state: &HubState) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, Slot>> {
+fn lock(state: &dyn Host) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, Slot>> {
     state
-        .inbox
+        .runtime()
         .pairings
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -164,7 +163,7 @@ const ERROR_TAGS: &[&str] = &[
 ];
 
 /// Ends any open pairing: a request the Hub refused before reading it.
-pub(super) fn abort(state: &HubState) {
+pub(super) fn abort(state: &dyn Host) {
     lock(state).clear();
 }
 
@@ -175,7 +174,7 @@ fn error(tag: &str) -> (StatusCode, Value) {
 }
 
 /// One pairing step.
-pub(super) fn step(state: &HubState, body: &[u8]) -> Reply {
+pub(super) fn step(state: &dyn Host, body: &[u8]) -> Reply {
     if let Ok(start) = serde_json::from_slice::<Start>(body) {
         // A refused start is a reject like any other: it ends the open pairing.
         let reply = hello(state, &start);
@@ -223,7 +222,7 @@ pub(super) fn step(state: &HubState, body: &[u8]) -> Reply {
     result
 }
 
-fn hello(state: &HubState, start: &Start) -> Reply {
+fn hello(state: &dyn Host, start: &Start) -> Reply {
     if !start.start {
         return Err(error("schema.invalid"));
     }
@@ -259,7 +258,7 @@ fn hello(state: &HubState, start: &Start) -> Reply {
     }))
 }
 
-fn on_share(state: &HubState, slot: &mut Slot, frame: Frame) -> Reply {
+fn on_share(state: &dyn Host, slot: &mut Slot, frame: Frame) -> Reply {
     let Frame::PairShare {
         generation,
         tool,
@@ -312,7 +311,7 @@ fn on_share(state: &HubState, slot: &mut Slot, frame: Frame) -> Reply {
     let context = spake::context(GENERATION, &pairing_id, &[CAPABILITY], &caps);
     let mut y = zeroize::Zeroizing::new([0u8; 32]);
     getrandom::fill(y.as_mut()).map_err(|_| error("auth.bad_share"))?;
-    let hub_key = state.hub_pk();
+    let hub_key = state.public_key();
     let out = spake::reply(&y, &slot.reg, &context, &key, &hub_key, &share_p)
         .map_err(|f: Fault| error(f.tag()))?;
     let mut prover_key = [0u8; 32];
@@ -331,7 +330,7 @@ fn on_share(state: &HubState, slot: &mut Slot, frame: Frame) -> Reply {
     }))
 }
 
-fn on_confirm(state: &HubState, slot: Slot, confirm: &str) -> Reply {
+fn on_confirm(state: &dyn Host, slot: Slot, confirm: &str) -> Reply {
     let Stage::Replied {
         prover_key,
         share_v,
@@ -343,7 +342,7 @@ fn on_confirm(state: &HubState, slot: Slot, confirm: &str) -> Reply {
     let mac = canonical_b64(confirm, 32).ok_or_else(|| error("schema.invalid"))?;
     spake::check_confirmation(&k_confirm_p, &share_v, &mac).map_err(|f| error(f.tag()))?;
     let kid = key_id(&prover_key);
-    let store = Store::open(&state.db_path).map_err(|_| error("meaning.unknown_operation"))?;
+    let store = Store::open(state.db_path()).map_err(|_| error("meaning.unknown_operation"))?;
     if store.get_inbox_device(&kid).ok().flatten().is_some() {
         // A key pairs once; an unpaired key never comes back.
         return Err(error("meaning.replay"));

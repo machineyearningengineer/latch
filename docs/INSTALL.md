@@ -1,5 +1,72 @@
 # Install & Upgrade
 
+## Set up a machine
+
+Paste one line. It installs latch and sets the machine up:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/machineyearningengineer/latch/main/scripts/install.sh | sh && ~/.local/bin/latch up --setup
+```
+
+With latch already installed, `latch up --setup` is enough. It needs a release
+after v0.2.1. It does this, and says what it did:
+
+- runs latch as a service that starts with your session
+- gives Claude Code, Codex and Cursor one MCP server, `latch`, that holds every
+  tool latch serves. A `latch` server you already have is kept as it is
+- opens the approval inbox to your own devices with
+  [Tailscale Serve](https://tailscale.com/kb/1312/serve), at
+  `https://<machine>.<tailnet>.ts.net:4732`. It is never open to the internet,
+  and a route you made yourself is left alone
+- shows a code that pairs your phone
+
+Open the address on the phone and enter the code. Then tap **Create passkey**,
+keep the recovery code it shows somewhere other than the phone, and tap **Turn
+on notifications**.
+
+From then on an agent's risky step reaches the phone, and you approve it with
+the passkey. Until a passkey exists you approve with `latch gate`; after that,
+only the passkey approves.
+
+Run it again whenever you like: it changes nothing that is in place. If
+something is missing, such as Tailscale, it says what to do and finishes the
+rest. `latch doctor` names the same things later. To use an HTTPS address of
+your own instead of Tailscale, add `--inbox-url https://latch.example.com` and
+forward that address to the loopback port it names.
+
+| To | Run |
+| --- | --- |
+| Pair another device | `latch inbox pair` |
+| See paired devices | `latch inbox devices` |
+| Remove a lost device | `latch inbox unpair <ID>`, or **Unpair** on another paired device |
+| Get a new recovery code | **New recovery code** in the inbox, with the passkey |
+| Close the inbox | `latch inbox off` |
+
+If the lost phone was your only device, open the inbox on a new one, tap
+**Lost your paired device?** and enter the recovery code. It unpairs every other
+device, ends standing browser grants and lets the new device make its own
+passkey. The code works once, and a new one is shown. If the connection drops
+before you see it, enter the same code again on that phone within a day.
+
+A browser that syncs its logins to Browser Relay is a device of its own, with
+its own key. If you lost one, also run `latch browser` to find it, then
+`latch browser revoke device <ID>`.
+
+On Linux:
+
+- If Tailscale lets only root publish, run
+  `sudo tailscale set --operator=$USER` once. Setup says so when it is needed.
+- On a machine without a desktop, setup asks systemd to keep your services
+  running after you log out.
+- With systemd 256 or later and no TPM, a new home's master key is encrypted for
+  your user on this machine, in `~/.latch/master.key.cred`. A copy of `~/.latch`
+  then does not open on another machine or after a reinstall. To keep a key you
+  can back up, write one before you first run latch:
+  `(umask 077; mkdir -p ~/.latch; openssl rand -hex 32 > ~/.latch/master.key)`.
+
+One machine has one kind of approval. If `latch gate --enroll` set up Touch ID
+on this Mac, the phone cannot approve until `latch gate --unenroll`.
+
 ## Updating a running daemon
 
 Use the same installation method and executable path for upgrades. Run
@@ -180,15 +247,16 @@ npm install -g @machineyearningengineer/latch
 
 ## Container (Remote Hub, multi-arch `linux/amd64` + `linux/arm64`)
 
-Pull the minimal Alpine image from GitHub Container Registry and mount `hub.toml` + a persistent state volume (see [HUB.md](./HUB.md) for [Docker Compose](./hub/docker-compose.yml), container-cloud requirements, and `systemd` setup):
+Pull the minimal Alpine image from GitHub Container Registry and mount the folder that holds your `hub.toml` (here `./config`, writable) + a persistent state volume (see [HUB.md](./HUB.md) for [Docker Compose](./hub/docker-compose.yml), container-cloud requirements, and `systemd` setup). `.env.hub` holds the master key: keep it, because a new key cannot open the Hub's data. For a Hub you already run, follow [these steps](./HUB.md#already-running-a-hub-in-a-container) instead: these are for a new Hub only, and never replace an existing `.env.hub`.
 
 ```sh
 docker pull ghcr.io/machineyearningengineer/latch:latest
-docker run -d --name latch-hub -p 8443:8443 \
-  -e LATCH_MASTER_KEY="$(openssl rand -hex 32)" \
-  -v ./hub.toml:/var/lib/latch/hub.toml:ro \
+(umask 077; set -C; printf 'LATCH_MASTER_KEY=%s\n' "$(openssl rand -hex 32)" > .env.hub)
+docker run -d --name latch-hub -p 8443:8443 --stop-timeout 60 \
+  --env-file .env.hub \
+  -v ./config:/etc/latch \
   -v latch-state:/var/lib/latch \
-  ghcr.io/machineyearningengineer/latch:latest
+  ghcr.io/machineyearningengineer/latch:latest --config /etc/latch/hub.toml
 ```
 
 Or build locally:

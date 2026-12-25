@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -159,6 +160,8 @@ pub struct HubState {
     pub refresh: RefreshCoordinator,
     pub presets: PresetRegistry,
     pub client: crate::upstream::AuthorizedHttpClient,
+    /// Requests made for another user keep the 120 s limit, on the whole request.
+    pub acting_for_limit: Duration,
     pub ephemeral_tokens: Mutex<BTreeMap<String, MintedUpstreamToken>>,
     /// Cloud credentials from OIDC exchanges, one set per lease.
     pub oidc: crate::oidc::Exchanger,
@@ -205,9 +208,8 @@ impl HubState {
         }
 
         let presets = PresetRegistry::load(Some(&state_dir.join("presets")), None);
-        let client =
-            crate::upstream::AuthorizedHttpClient::new(std::time::Duration::from_secs(120))
-                .map_err(|e| e.to_string())?;
+        let client = crate::upstream::AuthorizedHttpClient::new(crate::upstream::UPSTREAM_SILENCE)
+            .map_err(|e| e.to_string())?;
         let (revoke_epoch_tx, _) = watch::channel(0u64);
         let (revocation_bus, _) = broadcast::channel(256);
         let (shutdown_tx, _) = watch::channel(false);
@@ -241,6 +243,7 @@ impl HubState {
             refresh,
             presets,
             client,
+            acting_for_limit: Duration::from_secs(120),
             ephemeral_tokens: Mutex::new(BTreeMap::new()),
             shutdown_tx,
             _store: Mutex::new(store),

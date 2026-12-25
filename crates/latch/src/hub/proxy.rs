@@ -29,6 +29,7 @@ use crate::hub::dpop::VerifiedDpop;
 use crate::hub::obo::{resolve_account_for_identity, resolve_obo_identity};
 use crate::hub::state::HubState;
 use crate::pipe::http_proxy::ProxyBody;
+use crate::pipe::http_proxy::helpers::{expired, wait_ended};
 use crate::presets::{TokenUsage, extract_usage};
 use crate::store::m2::BudgetScopeKind;
 use crate::store::{NewEvent, Store};
@@ -496,11 +497,11 @@ pub async fn handle_hub_upstream_proxy(
     let lease_ctx = crate::oidc::lease_context(&caller.lease, &caller.lineage, hop.lease_id().0);
     // Refused because the lease was revoked meanwhile: answered as every
     // revoked request is, not as an upstream failure (#74).
-    let root = caller.lease.root_lease_id().0;
+    let root_id = caller.lease.root_lease_id().0;
     let refused = |status: StatusCode, e: &str| match caller
         .lineage
         .iter()
-        .any(|id| state.is_lease_revoked(root, *id))
+        .any(|id| state.is_lease_revoked(root_id, *id))
     {
         true => json_error(StatusCode::FORBIDDEN, "lease revoked"),
         false => json_error(status, e),
@@ -566,29 +567,30 @@ pub async fn handle_hub_upstream_proxy(
     if !forward_body.is_empty() {
         builder = builder.body(forward_body.clone());
     }
+    if resolved.obo_user.is_some() {
+        builder = builder.timeout(state.acting_for_limit);
+    }
 
-    let root_id = caller.lease.root_lease_id().0;
     let lease_jti = hop.lease_id().0;
     let lineage = caller.lineage;
     let lineage_body = lineage.clone();
     let mut revoke_rx = state.revoke_epoch_tx.subscribe();
 
-    if caller.lease.expires_at_ms() <= u64::try_from(now_unix_ms()).unwrap_or(u64::MAX) {
+    let expires = caller.lease.expires_at_ms();
+    if expired(expires) {
         return json_error(StatusCode::FORBIDDEN, "lease expired");
     }
     let send_res = tokio::select! {
         biased;
-        _ = wait_hub_revoked(&state, &mut revoke_rx, root_id, &lineage) => {
-            return json_error(StatusCode::FORBIDDEN, "lease revoked");
+        why = wait_ended(wait_hub_revoked(&state, &mut revoke_rx, root_id, &lineage), expires) => {
+            return json_error(StatusCode::FORBIDDEN, why);
         }
         res = BudgetReservation::send(reservation.as_mut(), builder) => res,
     };
 
     let mut upstream_resp = match send_res {
         Ok(r) => r,
-        Err(e) => {
-            return json_error(StatusCode::BAD_GATEWAY, &format!("upstream error: {e}"));
-        }
+        Err(e) => return json_error(StatusCode::BAD_GATEWAY, &format!("upstream error: {e}")),
     };
 
     let status = upstream_resp.status();
@@ -644,11 +646,12 @@ pub async fn handle_hub_upstream_proxy(
         let (mut aborted, mut complete, mut last) = (false, false, None);
 
         let revoked = wait_hub_revoked(&state_bg, &mut revoke_rx, root_id, &lineage);
-        tokio::pin!(revoked);
+        let ended = wait_ended(revoked, expires);
+        tokio::pin!(ended);
         loop {
             let next_chunk = tokio::select! {
                 biased;
-                _ = &mut revoked => {
+                _ = &mut ended => {
                     aborted = true;
                     break;
                 }
@@ -670,10 +673,10 @@ pub async fn handle_hub_upstream_proxy(
                         json_buf.extend_from_slice(&chunk);
                     }
                     // A client that is not reading leaves this waiting;
-                    // the revoke still ends it.
+                    // the lease's end still ends it.
                     let sent = tokio::select! {
                         biased;
-                        _ = &mut revoked => {
+                        _ = &mut ended => {
                             aborted = true;
                             break;
                         }
@@ -694,7 +697,7 @@ pub async fn handle_hub_upstream_proxy(
             }
         }
 
-        let sent = crate::pipe::http_proxy::helpers::send_last(&mut revoked, &tx, last).await;
+        let sent = crate::pipe::http_proxy::helpers::send_last(&mut ended, &tx, last).await;
         if !sent || aborted {
             aborted = true;
             // The body ends with the cut by itself (#77); this wakes it.
@@ -723,7 +726,8 @@ pub async fn handle_hub_upstream_proxy(
             .await;
         }
         // The audit only: usage and settlement keep what the worker saw.
-        let cut = revoke::audit_as_revoked(&state_bg, root_id, &lineage, aborted);
+        let cut =
+            revoke::audit_as_revoked(&state_bg, root_id, &lineage, aborted || expired(expires));
         record_hub_event(
             &state_bg,
             lease_jti,
@@ -739,9 +743,9 @@ pub async fn handle_hub_upstream_proxy(
         );
     });
 
-    // Frames already queued when the revoke lands are never written (P1 #77).
+    // Frames already queued when the lease ends are never written (P1 #77).
     resp_builder
-        .body(revoke::hub_body(&state, root_id, lineage_body, rx))
+        .body(revoke::hub_body(&state, root_id, lineage_body, expires, rx))
         .unwrap_or_else(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "response build error"))
 }
 

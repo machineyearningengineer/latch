@@ -144,6 +144,126 @@ pub(crate) async fn comes_up(child: &mut Child, data_sock: &Path) -> bool {
     }
 }
 
+/// The `PATH` the service gets: the caller's, so MCP servers such as `npx` start as they do from
+/// the person's shell. A service manager's own has only the system directories.
+pub(crate) fn caller_path() -> String {
+    let path = std::env::var("PATH").unwrap_or_default();
+    let usable = |dir: &&str| dir.starts_with('/') && !dir.contains(char::is_control);
+    path.split(':').filter(usable).collect::<Vec<_>>().join(":")
+}
+
+/// `text` with its `PATH` left out: a shell with another `PATH` does not change the service, but
+/// a service written before latch kept the `PATH` is written again.
+pub(crate) fn without_path(text: &str) -> String {
+    text.lines()
+        .map(|l| {
+            let path = l.contains("<key>PATH</key>") || l.starts_with("Environment=\"PATH=");
+            if path { "PATH" } else { l }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Renders a macOS `LaunchAgent` plist for explicit opt-in daemon persistence.
+#[must_use]
+pub fn render_launch_agent_plist(binary_path: &Path, state_root: &Path, path: &str) -> String {
+    let path = path
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let label = format!("dev.{}.daemon", brand::APP_NAME);
+    let bin = binary_path.display();
+    let log_dir = state_root.display();
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>{label}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{bin}</string>
+    <string>up</string>
+    <string>--foreground</string>
+  </array>
+  <key>EnvironmentVariables</key><dict><key>PATH</key><string>{path}</string></dict>
+  <key>WorkingDirectory</key>
+  <string>{log_dir}</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>{log_dir}/daemon.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>{log_dir}/daemon.err.log</string>
+</dict>
+</plist>
+"#
+    )
+}
+
+/// Renders a Linux `systemd --user` unit file for explicit opt-in local daemon persistence.
+#[must_use]
+pub fn render_systemd_user_unit(binary_path: &Path, path: &str) -> String {
+    let path = path
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%");
+    let app = brand::APP_NAME;
+    let bin = binary_path.display();
+    format!(
+        "[Unit]\n\
+         Description={app} local credential and MCP boundary daemon\n\
+         After=network-online.target\n\
+         \n\
+         [Service]\n\
+         Type=simple\n\
+         Environment=\"PATH={path}\"\n\
+         ExecStart={bin} up --foreground\n\
+         Restart=on-failure\n\
+         RestartSec=2\n\
+         UMask=0077\n\
+         NoNewPrivileges=yes\n\
+         \n\
+         [Install]\n\
+         WantedBy=default.target\n"
+    )
+}
+
+/// Renders a hardened Linux `systemd` system unit for headless `latch hub serve`.
+#[must_use]
+pub fn render_hub_systemd_unit(binary_path: &Path, state_dir: &Path, config_path: &Path) -> String {
+    let app = brand::APP_NAME;
+    let bin = binary_path.display();
+    let state = state_dir.display();
+    let cfg = config_path.display();
+    format!(
+        "[Unit]\n\
+         Description={app} remote team Hub\n\
+         After=network-online.target\n\
+         Wants=network-online.target\n\
+         \n\
+         [Service]\n\
+         Type=simple\n\
+         ExecStart={bin} hub serve --state-dir {state} --config {cfg}\n\
+         Restart=always\n\
+         RestartSec=3\n\
+         UMask=0077\n\
+         NoNewPrivileges=yes\n\
+         ProtectSystem=strict\n\
+         ProtectHome=yes\n\
+         PrivateTmp=yes\n\
+         ReadWritePaths={state}\n\
+         # Optional systemd-creds master wrapping key:\n\
+         # LoadCredentialEncrypted={app}-master-key:/etc/{app}/master-key.cred\n\
+         \n\
+         [Install]\n\
+         WantedBy=multi-user.target\n"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,6 +311,28 @@ mod tests {
             None
         );
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_service_keeps_the_path_it_was_made_with() {
+        let bin = Path::new("/opt/latch");
+        let unit = |path: &str| render_systemd_user_unit(bin, path);
+        let odd = unit("/a%b:/c\"d");
+        assert!(
+            odd.contains("Environment=\"PATH=/a%%b:/c\\\"d\"\n"),
+            "{odd}"
+        );
+        assert_eq!(without_path(&odd), without_path(&unit("/usr/bin")));
+        let plist = |path: &str| render_launch_agent_plist(bin, Path::new("/s"), path);
+        assert!(plist("/a&b").contains("<string>/a&amp;b</string>"));
+        assert_eq!(
+            without_path(&plist("/a&b")),
+            without_path(&plist("/usr/bin"))
+        );
+        assert_ne!(plist("/a"), without_path(&plist("/a")));
+        // A service written before latch kept the path gets one.
+        let bare = unit("").replace("Environment=\"PATH=\"\n", "");
+        assert_ne!(without_path(&bare), without_path(&unit("/usr/bin")));
     }
 
     #[test]

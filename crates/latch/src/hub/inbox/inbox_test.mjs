@@ -50,12 +50,12 @@ const key = await crypto.subtle.generateKey({ name: 'Ed25519' }, false, ['sign',
 let loads = 0
 
 /** Loads a fresh page, paired, over a push manager and a Hub the test controls. */
-async function open({ permission, push, ready = Promise.resolve() }) {
+async function open({ permission, push, ready = Promise.resolve(), paired = true }) {
   clock = 0
   timers = []
   const ids = {}
   for (const [tag, id] of html.matchAll(/<[^>]* id="([^"]+)"[^>]*>/g)) ids[id] = Object.assign(element(), { hidden: / hidden/.test(tag) })
-  const hub = { items: [], devices: [], push: false, ops: [], vapid: 'AQID', browser: [], viewer: null }
+  const hub = { keys: [], items: [], devices: [], push: false, ops: [], vapid: 'AQID', browser: [], viewer: null }
   set('window', globalThis)
   set('document', { getElementById: (id) => ids[id], createElement: element, addEventListener() {}, hidden: false })
   set('location', { origin: 'https://hub.test', host: 'hub.test', hash: '' })
@@ -63,12 +63,12 @@ async function open({ permission, push, ready = Promise.resolve() }) {
   set('PushManager', class {})
   set('Notification', { permission, async requestPermission() { this.permission = 'granted'; return 'granted' } })
   set('navigator', { userAgent: '', serviceWorker: { register: async () => ({ pushManager: push }), ready } })
-  const saved = { kid: 'k', key: key.privateKey }
+  const kept = { self: paired ? { kid: 'k', key: key.privateKey } : undefined }
   set('indexedDB', { open() {
     const request = {}
     queueMicrotask(() => {
       request.result = { transaction() {
-        const tx = { objectStore: () => ({ get: () => ({ result: saved }) }) }
+        const tx = { objectStore: () => ({ get: (name) => ({ result: kept[name] }), put: (value, name) => { kept[name] = value; return {} }, delete: (name) => { delete kept[name]; return {} } }) }
         queueMicrotask(() => tx.oncomplete())
         return tx
       } }
@@ -76,7 +76,15 @@ async function open({ permission, push, ready = Promise.resolve() }) {
     })
     return request
   } })
-  set('fetch', async (_path, { body }) => {
+  set('fetch', async (path, { body }) => {
+    if (path === '/v1/inbox/recover') {
+      hub.recover = JSON.parse(body)
+      hub.keys.push(hub.recover.key)
+      if (hub.lose) throw new Error('the connection was lost')
+      const right = hub.recover.code === 'RIGHT'
+      const data = right ? { paired: 'new', key: 'AQID', recovery: 'NEXT-CODE' } : { error: 'this recovery code does not work' }
+      return { ok: right, status: right ? 200 : 403, json: async () => data }
+    }
     const { op } = JSON.parse(body)
     hub.ops.push(op)
     let data = {}
@@ -89,9 +97,9 @@ async function open({ permission, push, ready = Promise.resolve() }) {
   })
   loads += 1
   await import(`./inbox.js?${loads}`)
-  await until('the first list', () => ids.items.children.length > 0)
+  await until('the first list', () => (paired ? ids.items.children.length > 0 : !ids.pairing.hidden))
   const page = {
-    ids, hub,
+    ids, hub, kept,
     shows: (text) => all(ids.items).some((n) => n.textContent === text),
     button: (text) => all(ids.items).find((n) => n.textContent === text),
     sent: (type) => hub.ops.filter((o) => o.type === type).length,
@@ -200,4 +208,37 @@ for (const viewer of ['https://relay.test/view', 'https://relay.test/view#old'])
   assert.equal(page.button('Open the browser'), undefined)
 }
 
-console.log('the inbox page keeps working while a push service hangs, unpairs on two taps, and links each step')
+// A recovery code pairs a device that has none, and the next code is shown until it is saved.
+{
+  const page = await open({ permission: 'default', push: {}, paired: false })
+  const { ids, hub, kept } = page
+  ids['recovery-input'].value = 'WRONG'
+  ids.recover.onclick()
+  await until('the wrong code is refused', () => /does not work/.test(ids.status.textContent))
+  assert.equal(kept.self, undefined)
+  assert.equal(ids.recovery.hidden, true)
+
+  // The answer is lost after latch took the code: the next try is the same device.
+  hub.lose = true
+  ids['recovery-input'].value = 'RIGHT'
+  ids.recover.onclick()
+  await until('the lost answer is reported', () => /was lost/.test(ids.status.textContent))
+  assert.equal(kept.self, undefined)
+  hub.lose = false
+  ids.recover.onclick()
+  await until('the inbox opens', () => !ids.inbox.hidden && ids.pairing.hidden)
+  assert.equal(kept.self.kid, 'new')
+  assert.equal(new Set(hub.keys.slice(-2)).size, 1, 'both tries used one key')
+  await until('the spare key is dropped', () => !kept.recovering)
+  assert.equal(Buffer.from(hub.recover.key, 'base64url').length, 32)
+  assert.equal(ids['recovery-input'].value, '')
+  tick(15000)
+  await settle()
+  assert.equal(ids.recovery.hidden, false, 'a refresh keeps the code on the page')
+  assert.equal(ids['recovery-code'].textContent, 'NEXT-CODE')
+  ids['recovery-saved'].onclick()
+  assert.equal(ids.recovery.hidden, true)
+  assert.equal(ids['recovery-code'].textContent, '')
+}
+
+console.log('the inbox page keeps working while a push service hangs, unpairs on two taps, links each step, and recovers with a code')
