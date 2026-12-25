@@ -127,6 +127,82 @@ impl Store {
         Ok(revoked)
     }
 
+    /// Stores the hash of a recovery code. Without `replace`, an earlier code stays and this
+    /// returns `false`.
+    pub fn put_inbox_recovery(
+        &self,
+        hash: &[u8; 32],
+        now_ms: i64,
+        replace: bool,
+    ) -> Result<bool, StoreError> {
+        self.ensure_inbox_tables()?;
+        let sql = if replace {
+            q::REPLACE_INBOX_RECOVERY
+        } else {
+            q::INSERT_INBOX_RECOVERY
+        };
+        Ok(self.conn.execute(sql, params![hash.as_slice(), now_ms])? == 1)
+    }
+
+    /// Burns the recovery code hashed as `used` for `next`, unpairs every device, pairs
+    /// `device` and lets it replace the passkey, all or nothing. Returns the devices it
+    /// unpaired, or `None`, changing nothing, if the code is wrong or the key was paired before.
+    pub fn recover_inbox(
+        &self,
+        used: &[u8; 32],
+        next: &[u8; 32],
+        device: &InboxDevice,
+    ) -> Result<Option<Vec<String>>, StoreError> {
+        self.ensure_inbox_tables()?;
+        let now_ms = device.paired_at_ms;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let known = self.get_inbox_device(&device.kid)?.is_some();
+        let burned = tx.execute(
+            q::USE_INBOX_RECOVERY,
+            params![used.as_slice(), next.as_slice(), now_ms, device.kid],
+        )?;
+        if known || burned != 1 {
+            tx.rollback()?;
+            return Ok(None);
+        }
+        let mut gone = Vec::new();
+        loop {
+            // Each page is unpaired before the next is read, so the first page is always new.
+            let page = self.list_inbox_devices(&Cursor::START, 100)?;
+            if page.is_empty() {
+                break;
+            }
+            for old in page {
+                tx.execute(q::REVOKE_INBOX_DEVICE, params![old.kid, now_ms])?;
+                tx.execute(q::DELETE_INBOX_PUSH, params![old.kid])?;
+                gone.push(old.kid);
+            }
+        }
+        self.insert_inbox_device(device)?;
+        tx.commit()?;
+        Ok(Some(gone))
+    }
+
+    /// The recovered device that may still replace the operator's passkey.
+    pub fn inbox_passkey_replacer(&self) -> Result<Option<String>, StoreError> {
+        self.ensure_inbox_tables()?;
+        Ok(self
+            .conn
+            .query_row(q::SELECT_INBOX_PASSKEY_REPLACER, [], |row| row.get(0))
+            .optional()?
+            .flatten())
+    }
+
+    /// Ends that permission: the passkey was replaced.
+    pub fn clear_inbox_passkey_replacer(&self) -> Result<(), StoreError> {
+        self.ensure_inbox_tables()?;
+        self.conn.execute(q::CLEAR_INBOX_PASSKEY_REPLACER, [])?;
+        Ok(())
+    }
+
     /// Runs `f` only if the gate still waits, holding the database's writer lock from the
     /// check until `f` returns, so no decision can land in between. `None` when it does not
     /// wait (decided, expired out or gone).
@@ -264,6 +340,50 @@ fn map_push(row: &rusqlite::Row<'_>) -> rusqlite::Result<PushSubscription> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    fn device(n: u8, at: i64) -> InboxDevice {
+        InboxDevice {
+            kid: format!("kid-{n}"),
+            public_key: [n; 32],
+            label: "phone".into(),
+            paired_at_ms: at,
+            revoked_at_ms: None,
+        }
+    }
+
+    #[test]
+    fn a_recovery_code_works_once_and_leaves_one_device() {
+        let store = Store::open_in_memory().unwrap();
+        assert!(store.put_inbox_recovery(&[1; 32], 1, false).unwrap());
+        assert!(!store.put_inbox_recovery(&[9; 32], 1, false).unwrap());
+        // More than a page of them.
+        for n in 0..150 {
+            store.insert_inbox_device(&device(n, 1)).unwrap();
+        }
+        let new = device(200, 2);
+        let wrong = store.recover_inbox(&[9; 32], &[2; 32], &new).unwrap();
+        assert_eq!(wrong, None);
+        // A key that was paired before never comes back, and does not burn the code.
+        let known = store.recover_inbox(&[1; 32], &[2; 32], &device(3, 2));
+        assert_eq!(known.unwrap(), None);
+        assert_eq!(store.inbox_passkey_replacer().unwrap(), None);
+
+        let gone = store.recover_inbox(&[1; 32], &[2; 32], &new).unwrap();
+        assert_eq!(gone.unwrap().len(), 150);
+        assert_eq!(
+            store.list_inbox_devices(&Cursor::START, 10).unwrap(),
+            vec![new]
+        );
+        let replacer = store.inbox_passkey_replacer().unwrap();
+        assert_eq!(replacer.as_deref(), Some("kid-200"));
+        store.clear_inbox_passkey_replacer().unwrap();
+        assert_eq!(store.inbox_passkey_replacer().unwrap(), None);
+
+        let again = store.recover_inbox(&[1; 32], &[3; 32], &device(201, 3));
+        assert_eq!(again.unwrap(), None, "the code was burned");
+        let next = store.recover_inbox(&[2; 32], &[3; 32], &device(201, 3));
+        assert_eq!(next.unwrap(), Some(vec!["kid-200".to_owned()]));
+    }
 
     #[test]
     fn pages_list_every_device_once() {

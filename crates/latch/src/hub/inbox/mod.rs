@@ -15,18 +15,80 @@ mod device;
 mod listing;
 mod pairing;
 mod push;
+mod recovery;
 pub(crate) mod spake;
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use http::{Method, Request, Response, StatusCode};
 use hyper::body::Incoming;
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 
-use super::state::{HubCtlResponse, HubState};
+use super::state::HubState;
 use crate::custody::oauth::now_unix_ms;
+use crate::gate::GateBroker;
 use crate::pipe::http_proxy::ProxyBody;
+
+/// What an inbox is served from: a Hub's state, or the local daemon's.
+pub(crate) trait Host: Send + Sync {
+    fn state_dir(&self) -> &Path;
+    fn db_path(&self) -> &Path;
+    fn gates(&self) -> &GateBroker;
+    /// Who decides, as the store names them.
+    fn owner_id(&self) -> [u8; 16];
+    /// The Ed25519 key a device pins when it pairs.
+    fn public_key(&self) -> [u8; 32];
+    fn runtime(&self) -> &Runtime;
+    /// The exact HTTPS origin the page is opened at, or what to do to have one.
+    fn origin(&self) -> Result<String, &'static str>;
+    /// The relay viewer's address a person set.
+    fn viewer(&self) -> Option<String>;
+    /// Whether push subscriptions may name this machine. Tests only.
+    fn push_loopback(&self) -> bool;
+    fn stopping(&self) -> watch::Receiver<bool>;
+    /// The command that manages this inbox, as the page tells the person to type it.
+    fn command(&self) -> &'static str;
+}
+
+impl Host for HubState {
+    fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+    fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+    fn gates(&self) -> &GateBroker {
+        &self.gates
+    }
+    fn owner_id(&self) -> [u8; 16] {
+        self.hub_owner_id
+    }
+    fn public_key(&self) -> [u8; 32] {
+        self.hub_pk()
+    }
+    fn runtime(&self) -> &Runtime {
+        &self.inbox
+    }
+    fn origin(&self) -> Result<String, &'static str> {
+        super::passkey::configured_origin(self)
+            .map_err(|_| "set hub.public_url to the HTTPS origin of the Hub")
+    }
+    fn viewer(&self) -> Option<String> {
+        self.current_config().hub.browser_viewer_url
+    }
+    fn push_loopback(&self) -> bool {
+        self.current_config().hub.inbox_push_allow_loopback
+    }
+    fn stopping(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+    fn command(&self) -> &'static str {
+        "latch hub inbox"
+    }
+}
 
 /// Largest request body the inbox reads.
 const MAX_BODY: usize = 64 * 1024;
@@ -41,12 +103,12 @@ pub struct Runtime {
 }
 
 /// The Hub's push key and HTTP client, made once. `None` if either cannot be made.
-fn sender(state: &HubState) -> Option<Arc<push::Vapid>> {
+fn sender(state: &dyn Host) -> Option<Arc<push::Vapid>> {
     state
-        .inbox
+        .runtime()
         .sender
         .get_or_init(|| {
-            push::Vapid::load_or_create(&state.state_dir)
+            push::Vapid::load_or_create(state.state_dir())
                 .map_err(|e| tracing::warn!(error = %e, "inbox push is off"))
                 .ok()
                 .map(Arc::new)
@@ -55,22 +117,23 @@ fn sender(state: &HubState) -> Option<Arc<push::Vapid>> {
 }
 
 /// Starts the loop that announces new waiting items to subscribed devices.
-pub(super) fn spawn(state: Arc<HubState>) {
+pub(crate) fn spawn(state: Arc<dyn Host>) {
     tokio::spawn(async move {
-        let mut shutdown = state.shutdown_tx.subscribe();
+        let mut shutdown = state.stopping();
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 _ = shutdown.changed() => if *shutdown.borrow() { break },
-                _ = tick.tick() => push::announce_new(&state).await,
+                // Without an address there is no inbox, so nothing was announced yet.
+                _ = tick.tick() => if state.origin().is_ok() { push::announce_new(&*state).await },
             }
         }
     });
 }
 
-/// Operator requests on `hub-ctl.sock`.
-#[derive(Debug, Serialize, Deserialize)]
+/// Operator requests on `hub-ctl.sock` and the daemon's `ctl.sock`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum InboxCtl {
     /// Opens a pairing slot and returns its code.
@@ -81,22 +144,21 @@ pub enum InboxCtl {
     Unpair {
         kid: String,
     },
+    /// Makes a new recovery code in place of any earlier one.
+    Recovery,
 }
 
-pub(super) fn ctl(state: &HubState, request: InboxCtl) -> HubCtlResponse {
-    let result = match request {
+pub(crate) fn ctl(state: &dyn Host, request: InboxCtl) -> Result<String, String> {
+    match request {
         InboxCtl::Pair { label } => pairing::open(state, &label),
         InboxCtl::Devices => listing::devices_text(state),
         InboxCtl::Unpair { kid } => api::unpair(state, &kid).map(|()| format!("unpaired {kid}")),
-    };
-    match result {
-        Ok(message) => HubCtlResponse::Ok { message },
-        Err(message) => HubCtlResponse::Error { message },
+        InboxCtl::Recovery => recovery::renew(state),
     }
 }
 
 /// Serves `/v1/inbox` and everything under it.
-pub(super) async fn serve(req: Request<Incoming>, state: &HubState) -> Response<ProxyBody> {
+pub(crate) async fn serve(req: Request<Incoming>, state: &dyn Host) -> Response<ProxyBody> {
     let path = req.uri().path().to_owned();
     match (req.method().clone(), path.as_str()) {
         (Method::GET, "/v1/inbox") => {
@@ -110,7 +172,7 @@ pub(super) async fn serve(req: Request<Incoming>, state: &HubState) -> Response<
         (Method::GET, "/v1/inbox/") => respond(
             StatusCode::OK,
             "text/html; charset=utf-8",
-            include_str!("inbox.html"),
+            include_str!("inbox.html").replace("{{command}}", state.command()),
         ),
         (Method::GET, "/v1/inbox/inbox.js") => respond(
             StatusCode::OK,
@@ -148,6 +210,10 @@ pub(super) async fn serve(req: Request<Incoming>, state: &HubState) -> Response<
                 respond(status, "application/json", body)
             }
         },
+        (Method::POST, "/v1/inbox/recover") => match read(req, state).await {
+            Ok((_, body)) => json(recovery::recover(state, &body)),
+            Err(status) => respond(status, "application/json", "{}"),
+        },
         (Method::POST, "/v1/inbox/api") => {
             let signature = req
                 .headers()
@@ -174,7 +240,7 @@ pub(super) async fn serve(req: Request<Incoming>, state: &HubState) -> Response<
 }
 
 /// Reads a same-origin JSON POST: the `Origin` header must be the Hub's public URL.
-async fn read(req: Request<Incoming>, state: &HubState) -> Result<(String, Vec<u8>), StatusCode> {
+async fn read(req: Request<Incoming>, state: &dyn Host) -> Result<(String, Vec<u8>), StatusCode> {
     use http_body_util::{BodyExt, Limited};
     let (parts, body) = req.into_parts();
     let header = |name| {
@@ -184,7 +250,7 @@ async fn read(req: Request<Incoming>, state: &HubState) -> Result<(String, Vec<u
             .and_then(|v: &http::HeaderValue| v.to_str().ok())
     };
     let origin = header("origin").ok_or(StatusCode::FORBIDDEN)?.to_owned();
-    let configured = super::passkey::configured_origin(state).map_err(|_| StatusCode::FORBIDDEN)?;
+    let configured = state.origin().map_err(|_| StatusCode::FORBIDDEN)?;
     if origin != configured || header("content-type") != Some("application/json") {
         return Err(StatusCode::FORBIDDEN);
     }

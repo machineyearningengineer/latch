@@ -38,6 +38,8 @@ button.deny{color:var(--coral);border-color:var(--coral)}
 button:disabled{opacity:.6;cursor:wait}
 button:focus-visible,a.button:focus-visible,input:focus-visible,summary:focus-visible{outline:3px solid #fff;outline-offset:3px}
 input[type=text]{font:1.5rem ui-monospace,monospace;letter-spacing:.2em;width:9ch;padding:.5rem .75rem;background:#1c1c21;color:#fff;border:1px solid #4a4a52;border-radius:12px}
+#recovery-input{font-size:1rem;letter-spacing:0;width:100%;box-sizing:border-box}
+#recovery-code{font-size:1.05rem;color:#fff}
 #status{min-height:1.5rem;color:var(--muted)}
 #status.error{color:var(--coral)}
 [hidden]{display:none!important}
@@ -49,8 +51,20 @@ input[type=text]{font:1.5rem ui-monospace,monospace;letter-spacing:.2em;width:9c
 <section id="pairing" hidden>
 <h2>Pair this device</h2>
 <p id="homescreen" hidden>On an iPhone, add this page to the Home Screen first (Share, then Add to Home Screen) and pair from there, so notifications reach it.</p>
-<p>Enter the code from <code>latch hub inbox pair</code>.</p>
+<p>Enter the code from <code><span id="command">{{command}}</span> pair</code>.</p>
 <div class="row"><input id="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="7" aria-label="Pairing code"><button id="pair" class="primary">Pair</button></div>
+<details>
+<summary>Lost your paired device?</summary>
+<p>Your recovery code pairs this device and unpairs every other.</p>
+<div class="row"><input id="recovery-input" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="40" aria-label="Recovery code"><button id="recover">Use recovery code</button></div>
+</details>
+</section>
+
+<section id="recovery" hidden>
+<h2>Recovery code</h2>
+<p>If you lose this device, this code pairs a new one. It is shown only now. Keep it somewhere else.</p>
+<pre id="recovery-code"></pre>
+<div class="row"><button id="recovery-saved" class="primary">I saved it</button></div>
 </section>
 
 <section id="inbox" hidden>

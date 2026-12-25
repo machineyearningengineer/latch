@@ -1,5 +1,5 @@
-//! `latch doctor [--hubs] [--tools]`: local daemon, custody, route, Hub lease, and optional live
-//! Hub and upstream tool checks.
+//! `latch doctor [--hubs] [--tools]`: local daemon, custody, approval inbox, route, Hub lease, and
+//! optional live Hub and upstream tool checks.
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
@@ -106,6 +106,8 @@ pub async fn cmd_doctor(args: &[String]) -> ExitCode {
             None
         }
     };
+
+    issues += super::setup::doctor(&paths).await;
 
     match UserConfig::load(&paths.config_file) {
         Ok(cfg) => {
@@ -348,12 +350,5 @@ fn command_exists(cmd: &str) -> bool {
     if p.components().count() > 1 {
         return p.is_file();
     }
-    if let Some(path_env) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_env) {
-            if dir.join(cmd).is_file() {
-                return true;
-            }
-        }
-    }
-    false
+    crate::process::find_on_path(cmd).is_some()
 }

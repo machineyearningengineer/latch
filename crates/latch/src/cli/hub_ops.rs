@@ -248,44 +248,15 @@ fn first_positional_arg(args: &[String]) -> Option<String> {
 
 /// Handles `latch hub inbox pair|devices|unpair`.
 pub async fn cmd_hub_inbox(args: &[String]) -> ExitCode {
-    use crate::hub::inbox::InboxCtl;
-    let usage = || {
+    let Some(request) = super::inbox::parse(args) else {
         eprintln!(
-            "usage: {app} hub inbox pair [--label <name>] | devices | unpair <kid>",
-            app = brand::APP_NAME
+            "usage: {} hub inbox {}",
+            brand::APP_NAME,
+            super::inbox::ACTIONS
         );
-        ExitCode::from(2)
+        return ExitCode::from(2);
     };
-    let Some(action) = args.first() else {
-        return usage();
-    };
-    let rest = &args[1..];
-    // A device ID is base64url and may start with `-`, so only the known flags and their
-    // values are skipped; whatever else is given is the operand.
-    let mut operands = Vec::new();
-    let mut i = 0;
-    while i < rest.len() {
-        if matches!(rest[i].as_str(), "--state-dir" | "--config" | "--label") {
-            i += 2;
-        } else {
-            operands.push(rest[i].clone());
-            i += 1;
-        }
-    }
-    let arg = match operands.len() {
-        0 => None,
-        1 => operands.pop(),
-        _ => return usage(),
-    };
-    let request = match (action.as_str(), arg) {
-        ("pair", None) => InboxCtl::Pair {
-            label: flag_value(rest, "--label").unwrap_or_else(|| "phone".to_owned()),
-        },
-        ("devices", None) => InboxCtl::Devices,
-        ("unpair", Some(kid)) => InboxCtl::Unpair { kid },
-        _ => return usage(),
-    };
-    let ctl_sock = resolve_hub_state_dir(rest).join("hub-ctl.sock");
+    let ctl_sock = resolve_hub_state_dir(args).join("hub-ctl.sock");
     match send_hub_ctl(&ctl_sock, &HubCtlRequest::Inbox { request }).await {
         Ok(HubCtlResponse::Ok { message }) => {
             println!("{message}");

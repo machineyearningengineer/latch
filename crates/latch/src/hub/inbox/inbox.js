@@ -9,6 +9,8 @@ import {
 const enc = new TextEncoder()
 const el = (id) => document.getElementById(id)
 const CONTEXT = enc.encode('latch-inbox/v1/request\0')
+// How the person manages this inbox where it runs: a Hub, or their own machine.
+const COMMAND = el('command').textContent
 let device = null
 let busy = false
 let loaded = false
@@ -117,6 +119,7 @@ async function pair(code) {
     const { hubKey, confirmP } = await proverReply({ hello, sent, x, secrets }, reply)
     const done = await pairStep({ type: 'pair_confirm', pairing_id: hello.pairing_id, confirm: b64url(confirmP) })
     found = { key: keys.privateKey, kid: done.paired, hub: hubKey }
+    showRecovery(done.recovery)
   } catch (e) {
     // Any reject aborts the pairing: tell the Hub with SEAM's error frame, which burns the code.
     if (!e.hub) {
@@ -127,6 +130,24 @@ async function pair(code) {
   }
   device = found
   await stored(device)
+}
+
+// Pairs this device with the recovery code, which unpairs every other.
+async function recover(code) {
+  const keys = await crypto.subtle.generateKey({ name: 'Ed25519' }, false, ['sign', 'verify'])
+  const key = b64url(new Uint8Array(await crypto.subtle.exportKey('raw', keys.publicKey)))
+  const reply = await post('/v1/inbox/recover', JSON.stringify({ code, key }))
+  if (!reply.ok) throw new Error(reply.data.error || 'The Hub refused this request.')
+  showRecovery(reply.data.recovery)
+  device = { key: keys.privateKey, kid: reply.data.paired, hub: unb64url(reply.data.key) }
+  await stored(device)
+}
+
+// The host keeps only a hash, so this is the one time the code can be read.
+function showRecovery(code) {
+  if (!code) return
+  el('recovery-code').textContent = code
+  el('recovery').hidden = false
 }
 
 const ERROR_TAGS = new Set([
@@ -344,7 +365,7 @@ async function refreshOnce() {
         return
       }
       showPairing()
-      status('This device was unpaired. Run latch hub inbox pair and enter the new code to pair it again.', true)
+      status(`This device was unpaired. Run ${COMMAND} pair and enter the new code to pair it again.`, true)
       return
     }
     status(error.message, true)
@@ -486,11 +507,20 @@ el('pair').onclick = () => {
       await pair(code)
     } catch (error) {
       throw new Error(error.message === 'meaning.unknown_operation'
-        ? 'No pairing is open. Run latch hub inbox pair again.'
-        : 'Pairing failed. The code is used up; run latch hub inbox pair again.')
+        ? `No pairing is open. Run ${COMMAND} pair again.`
+        : `Pairing failed. The code is used up; run ${COMMAND} pair again.`)
     }
     status('Paired.')
   })
+}
+el('recover').onclick = () => act(el('recover'), async () => {
+  await recover(el('recovery-input').value)
+  el('recovery-input').value = ''
+  status('Paired. Every other device was unpaired.')
+})
+el('recovery-saved').onclick = () => {
+  el('recovery').hidden = true
+  el('recovery-code').textContent = ''
 }
 el('enroll-button').onclick = () => act(el('enroll-button'), async () => {
   const start = await api({ type: 'enroll_start' })

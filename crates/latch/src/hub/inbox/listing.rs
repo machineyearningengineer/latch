@@ -6,10 +6,10 @@ use http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::Host;
 use crate::action_card::ActionCard;
 use crate::custody::oauth::now_unix_ms;
 use crate::gate::format_gate_id;
-use crate::hub::state::HubState;
 use crate::presence;
 use crate::store::Store;
 use crate::store::inbox::Cursor;
@@ -88,7 +88,7 @@ fn page(
 }
 
 /// The first page of every list, with a cursor for each that has more.
-pub(super) fn list(state: &HubState, kid: &str) -> Reply {
+pub(super) fn list(state: &dyn Host, kid: &str) -> Reply {
     let store = super::browser::open(state).map_err(unavailable)?;
     let now = now_unix_ms();
     let (items, next_items) =
@@ -102,9 +102,14 @@ pub(super) fn list(state: &HubState, kid: &str) -> Reply {
         .map_err(unavailable)?
         .is_some();
     let vapid = super::sender(state).map(|s| s.public_b64());
-    let passkey = presence::load(&state.db_path)
-        .map_err(unavailable)?
-        .is_some();
+    let passkey = match presence::load(state.db_path()).map_err(unavailable)? {
+        None => false,
+        Some(presence::Enrollment::Mac { .. }) => true,
+        // The lost device may have held the only one, so a recovered device is offered another.
+        Some(presence::Enrollment::Hub { .. }) => {
+            !super::recovery::replaces_passkey(state, kid).map_err(unavailable)?
+        }
+    };
     Ok(json!({
         "items": items,
         "browser": browser,
@@ -120,24 +125,24 @@ pub(super) fn list(state: &HubState, kid: &str) -> Reply {
 }
 
 /// The relay viewer's address, if one is set and is a plain `https` URL.
-fn viewer(state: &HubState) -> Option<String> {
-    let url = url::Url::parse(&state.current_config().hub.browser_viewer_url?).ok()?;
+fn viewer(state: &dyn Host) -> Option<String> {
+    let url = url::Url::parse(&state.viewer()?).ok()?;
     let plain = url.scheme() == "https" && url.username().is_empty() && url.password().is_none();
     plain.then(|| url.into())
 }
 
 /// The page of `of` after `after`.
-pub(super) fn more(state: &HubState, kid: &str, of: Of, after: &str) -> Reply {
+pub(super) fn more(state: &dyn Host, kid: &str, of: Of, after: &str) -> Reply {
     let after = Cursor::decode(after)
         .ok_or_else(|| (StatusCode::BAD_REQUEST, json!({"error": "bad cursor"})))?;
-    let store = Store::open(&state.db_path).map_err(unavailable)?;
+    let store = Store::open(state.db_path()).map_err(unavailable)?;
     let (entries, next) = page(&store, of, kid, now_unix_ms(), &after).map_err(unavailable)?;
     Ok(json!({ "entries": entries, "next": next }))
 }
 
 /// Every page of `of`, for the CLI.
-fn all(state: &HubState, of: Of) -> Result<Vec<Value>, String> {
-    let store = Store::open(&state.db_path).map_err(|e| e.to_string())?;
+fn all(state: &dyn Host, of: Of) -> Result<Vec<Value>, String> {
+    let store = Store::open(state.db_path()).map_err(|e| e.to_string())?;
     let now = now_unix_ms();
     let mut after = Cursor::START;
     let mut out = Vec::new();
@@ -151,7 +156,7 @@ fn all(state: &HubState, of: Of) -> Result<Vec<Value>, String> {
     }
 }
 
-pub(super) fn devices_text(state: &HubState) -> Result<String, String> {
+pub(super) fn devices_text(state: &dyn Host) -> Result<String, String> {
     let devices = all(state, Of::Devices)?;
     if devices.is_empty() {
         return Ok("No paired devices".into());

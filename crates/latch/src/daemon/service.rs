@@ -144,6 +144,96 @@ pub(crate) async fn comes_up(child: &mut Child, data_sock: &Path) -> bool {
     }
 }
 
+/// Renders a macOS `LaunchAgent` plist for explicit opt-in daemon persistence.
+#[must_use]
+pub fn render_launch_agent_plist(binary_path: &Path, state_root: &Path) -> String {
+    let label = format!("dev.{}.daemon", brand::APP_NAME);
+    let bin = binary_path.display();
+    let log_dir = state_root.display();
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>{label}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{bin}</string>
+    <string>up</string>
+    <string>--foreground</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>{log_dir}</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>{log_dir}/daemon.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>{log_dir}/daemon.err.log</string>
+</dict>
+</plist>
+"#
+    )
+}
+
+/// Renders a Linux `systemd --user` unit file for explicit opt-in local daemon persistence.
+#[must_use]
+pub fn render_systemd_user_unit(binary_path: &Path) -> String {
+    let app = brand::APP_NAME;
+    let bin = binary_path.display();
+    format!(
+        "[Unit]\n\
+         Description={app} local credential and MCP boundary daemon\n\
+         After=network-online.target\n\
+         \n\
+         [Service]\n\
+         Type=simple\n\
+         ExecStart={bin} up --foreground\n\
+         Restart=on-failure\n\
+         RestartSec=2\n\
+         UMask=0077\n\
+         NoNewPrivileges=yes\n\
+         \n\
+         [Install]\n\
+         WantedBy=default.target\n"
+    )
+}
+
+/// Renders a hardened Linux `systemd` system unit for headless `latch hub serve`.
+#[must_use]
+pub fn render_hub_systemd_unit(binary_path: &Path, state_dir: &Path, config_path: &Path) -> String {
+    let app = brand::APP_NAME;
+    let bin = binary_path.display();
+    let state = state_dir.display();
+    let cfg = config_path.display();
+    format!(
+        "[Unit]\n\
+         Description={app} remote team Hub\n\
+         After=network-online.target\n\
+         Wants=network-online.target\n\
+         \n\
+         [Service]\n\
+         Type=simple\n\
+         ExecStart={bin} hub serve --state-dir {state} --config {cfg}\n\
+         Restart=always\n\
+         RestartSec=3\n\
+         UMask=0077\n\
+         NoNewPrivileges=yes\n\
+         ProtectSystem=strict\n\
+         ProtectHome=yes\n\
+         PrivateTmp=yes\n\
+         ReadWritePaths={state}\n\
+         # Optional systemd-creds master wrapping key:\n\
+         # LoadCredentialEncrypted={app}-master-key:/etc/{app}/master-key.cred\n\
+         \n\
+         [Install]\n\
+         WantedBy=multi-user.target\n"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

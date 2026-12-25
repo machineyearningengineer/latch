@@ -262,3 +262,75 @@ async fn paired_device_lists_and_approves_with_one_passkey_ceremony() {
     assert!(ok, "{text}");
     assert_eq!(api(&mut hub, &device, list_op).await.0, StatusCode::GONE);
 }
+
+/// A lost only device: the code from its pairing lets a new one in, once, and shuts it out. The
+/// new device then makes its own passkey, and what the old one approved is void.
+#[tokio::test]
+async fn a_recovery_code_replaces_a_lost_device_and_its_passkey() {
+    let mut hub = start_hub("").await;
+    let code = open_pairing(&hub.home.clone());
+    let key = SigningKey::from_bytes(&[1; 32]);
+    let (kid, recovery) = pair_for_code(&mut hub, &code, &key).await;
+    let recovery = recovery.expect("the first pairing shows a recovery code");
+    let lost = Device { key, kid };
+    enroll(&mut hub, &lost).await;
+    let store = Store::open(&hub.home.join("state.db")).unwrap();
+    let gate = pending(&store, 1, 300_000);
+    let (_, start) = approve_start(&mut hub, &lost, &gate).await;
+    assert_eq!(
+        approve_finish(&mut hub, &lost, &start, &start).await.0,
+        StatusCode::OK
+    );
+    let (_, open) = approve_start(&mut hub, &lost, &pending(&store, 2, 300_000)).await;
+
+    // A second pairing shows no code: the first one still works.
+    let code = open_pairing(&hub.home.clone());
+    let second = SigningKey::from_bytes(&[2; 32]);
+    assert_eq!(pair_for_code(&mut hub, &code, &second).await.1, None);
+
+    let new = SigningKey::from_bytes(&[3; 32]);
+    let ask = |code: &str| {
+        json!({"code": code, "key": B64.encode(new.verifying_key().to_bytes())}).to_string()
+    };
+    let wrong = ask("00000-00000-00000-00000-00000");
+    let recover = "/v1/inbox/recover";
+    let (status, _) = post(&mut hub, recover, wrong.as_bytes(), HeaderMap::new()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let right = ask(&recovery.to_lowercase());
+    let (status, done) = post(&mut hub, recover, right.as_bytes(), HeaderMap::new()).await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_ne!(done["recovery"], recovery.as_str());
+    let (status, _) = post(&mut hub, recover, right.as_bytes(), HeaderMap::new()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "the code works once");
+    let new = Device {
+        key: new,
+        kid: done["paired"].as_str().unwrap().to_owned(),
+    };
+
+    // The lost device is out, with the approval it had open.
+    let list = json!({"type": "list"});
+    assert_eq!(api(&mut hub, &lost, list.clone()).await.0, StatusCode::GONE);
+    let late = approve_finish(&mut hub, &lost, &open, &open).await.0;
+    assert_eq!(late, StatusCode::GONE);
+    let (_, seen) = api(&mut hub, &new, list.clone()).await;
+    assert_eq!(seen["devices"].as_array().unwrap().len(), 1);
+    assert_eq!(seen["passkey"], false, "it may make a new passkey");
+    enroll(&mut hub, &new).await;
+    assert_eq!(api(&mut hub, &new, list).await.1["passkey"], true);
+    // Only once.
+    let again = api(&mut hub, &new, json!({"type": "enroll_start"})).await;
+    assert_eq!(again.0, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn only_the_recovered_device_may_replace_the_passkey() {
+    let mut hub = start_hub("").await;
+    let first = paired(&mut hub, [1; 32]).await;
+    enroll(&mut hub, &first).await;
+    let second = paired(&mut hub, [2; 32]).await;
+    let start = json!({"type": "enroll_start"});
+    assert_eq!(api(&mut hub, &second, start).await.0, StatusCode::CONFLICT);
+    // The host can always make a new code.
+    let (ok, text) = cli(&hub.home, &["recovery"]);
+    assert!(ok && text.contains("Recovery code: "), "{text}");
+}

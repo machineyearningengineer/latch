@@ -86,6 +86,10 @@ pub enum CtlRequest {
         /// Also allow this agent the same action there for 30 days.
         remember: bool,
     },
+    /// Manages this machine's approval inbox.
+    Inbox {
+        request: crate::hub::inbox::InboxCtl,
+    },
     Shutdown,
 }
 

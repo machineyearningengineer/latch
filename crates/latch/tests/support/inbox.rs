@@ -150,6 +150,27 @@ pub(crate) async fn pair(
     device: &SigningKey,
     finish: Finish,
 ) -> Result<String, Value> {
+    let done = pair_reply(hub, code, device, finish).await?;
+    Ok(done["paired"].as_str().unwrap().to_owned())
+}
+
+/// Pairs a device and returns its key ID and the recovery code, if one was shown.
+pub(crate) async fn pair_for_code(
+    hub: &mut Hub,
+    code: &str,
+    device: &SigningKey,
+) -> (String, Option<String>) {
+    let done = pair_reply(hub, code, device, Finish::Honest).await.unwrap();
+    let text = |key: &str| done[key].as_str().map(str::to_owned);
+    (text("paired").unwrap(), text("recovery"))
+}
+
+async fn pair_reply(
+    hub: &mut Hub,
+    code: &str,
+    device: &SigningKey,
+    finish: Finish,
+) -> Result<Value, Value> {
     let (status, hello) = pair_step(hub, json!({"start": true})).await;
     if status != StatusCode::OK {
         return Err(hello);
@@ -211,7 +232,7 @@ pub(crate) async fn pair(
     if status != StatusCode::OK {
         return Err(done);
     }
-    Ok(done["paired"].as_str().unwrap().to_owned())
+    Ok(done)
 }
 
 pub(crate) struct Device {
