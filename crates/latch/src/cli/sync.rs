@@ -255,6 +255,7 @@ pub async fn cmd_login_to_hub(
     route: &str,
     hub_alias: &str,
     url_override: Option<&str>,
+    client_secret: Option<Zeroizing<String>>,
 ) -> ExitCode {
     let (paths, mk) = match resolve_local_paths_and_key() {
         Ok(v) => v,
@@ -331,6 +332,7 @@ pub async fn cmd_login_to_hub(
             &account,
             &url_str,
             &static_cfg,
+            client_secret,
             &prompt,
             tmp_route.allows_loopback(),
         )

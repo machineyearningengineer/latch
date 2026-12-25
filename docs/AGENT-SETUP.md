@@ -70,6 +70,39 @@ latch mcp list
 latch login <server>        # interactive OAuth sign-in when required
 ```
 
+Some providers, such as Google and Slack, only accept an OAuth client you
+registered with them. Put its ID on the route:
+
+```toml
+[routes.search-console]
+kind = "oauth2"
+url = "https://<the provider's MCP server>/mcp"
+
+[routes.search-console.oauth]
+client_id = "<client id>"
+requested_scope = "https://www.googleapis.com/auth/webmasters.readonly"
+```
+
+Then enter its secret at sign-in. It is asked for with the input hidden, or read
+from a pipe, and never goes in the config or an argument:
+
+```sh
+latch login search-console --client-secret-stdin
+```
+
+- latch seals the secret with the sign-in and sends it with every refresh. A
+  later `latch login` reuses it while the client and provider stay the same; use
+  the flag again after replacing the secret.
+- The secret moves with the sign-in. After `latch push`, or `latch send` and
+  `latch backup` with `--move-oauth`, this machine no longer has it. Without
+  `--move-oauth` neither is copied.
+- Without `requested_scope`, latch asks for every scope the server lists.
+- For Google, create a "Desktop app" client: it accepts latch's callback on any
+  local port. For a provider that wants an exact callback, register it and set
+  the same `redirect_url`, for example `http://localhost:58744/callback`.
+- latch sends the secret the way the provider's metadata asks for. To choose, set
+  `token_endpoint_auth_method` to `client_secret_post` or `client_secret_basic`.
+
 To expose a filtered MCP server to an agent client over stdio:
 
 ```sh

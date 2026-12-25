@@ -1,14 +1,17 @@
 //! Secret custody, AEAD sealing, and single-writer OAuth 2.1 lifecycle.
 
+pub(crate) mod client_auth;
 pub mod crypto;
 pub mod http;
 pub mod oauth;
 pub mod refresh;
 
-use std::io::Write;
+use std::fmt;
+use std::io::{IsTerminal, Write};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 use crate::process::scrubbed_command;
 use crate::store::StoreError;
@@ -41,6 +44,7 @@ pub enum CustodyError {
 }
 
 /// Optional static OAuth 2.1 client overrides (e.g., `porkbun` static client + redirect URI).
+/// It is written to the config, so a client secret never goes here: see `client_auth`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OAuthStaticConfig {
     pub client_id: Option<String>,
@@ -51,7 +55,7 @@ pub struct OAuthStaticConfig {
 }
 
 /// Sealed OAuth 2.1 token payload persisted inside `account_secrets.ciphertext`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct OAuthTokenSet {
     pub access_token: String,
     pub refresh_token: Option<String>,
@@ -65,9 +69,30 @@ pub struct OAuthTokenSet {
     pub issuer: String,
 }
 
+/// Names the client and provider; never prints a token or the client secret.
+impl fmt::Debug for OAuthTokenSet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OAuthTokenSet")
+            .field("client_id", &self.client_id)
+            .field("issuer", &self.issuer)
+            .field("token_endpoint", &self.token_endpoint)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Cycle-free UI/CLI prompt boundary for interactive OAuth authorization.
 pub trait AuthPrompt: Send + Sync {
     fn present_auth_url(&self, route_key: &str, url: &str) -> Result<(), CustodyError>;
+
+    /// Asks for the client secret of a static client whose config says it has one, when none
+    /// was entered or stored.
+    fn client_secret(&self, route_key: &str) -> Result<Zeroizing<String>, CustodyError> {
+        Err(CustodyError::OAuth(format!(
+            "'{route_key}' needs its client secret; run: {} login {route_key} --client-secret-stdin",
+            latch_kernel::brand::APP_NAME
+        )))
+    }
 }
 
 /// Fail-closed prompt used by non-interactive CLI commands (`latch mcp list`, `latch mcp call`).
@@ -103,5 +128,17 @@ impl AuthPrompt for InteractiveBrowserPrompt {
             }
         }
         Ok(())
+    }
+
+    fn client_secret(&self, route_key: &str) -> Result<Zeroizing<String>, CustodyError> {
+        if !std::io::stdin().is_terminal() {
+            return NonInteractivePrompt.client_secret(route_key);
+        }
+        let raw = crate::add::read_hidden_tty(&format!("Client secret for {route_key}"))?;
+        let secret = Zeroizing::new(raw.trim().to_owned());
+        if secret.is_empty() {
+            return Err(CustodyError::OAuth("empty client secret".to_owned()));
+        }
+        Ok(secret)
     }
 }

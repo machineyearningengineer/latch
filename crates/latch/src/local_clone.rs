@@ -36,7 +36,7 @@ const MAX_PRESETS: usize = 32;
 const MAX_PRESET_BYTES: usize = 64 * 1024;
 
 /// Portable secret entry inside a [`LocalCloneBundle`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ClonedSecretEntry {
     pub route_key: String,
     pub kind: String,
@@ -47,6 +47,15 @@ pub struct ClonedSecretEntry {
     pub token_origin: Option<String>,
     pub config_json: String,
     pub secret_value: String,
+}
+
+impl std::fmt::Debug for ClonedSecretEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClonedSecretEntry")
+            .field("route_key", &self.route_key)
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Self-contained encrypted-in-transit local vault clone bundle (schema v1).

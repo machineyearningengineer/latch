@@ -211,6 +211,11 @@ pub fn add_api_key_route(
 /// Prompts for an API key on an interactive TTY with terminal echo disabled,
 /// unconditionally restoring echo on drop/error and zeroizing the read buffer.
 pub fn read_hidden_tty_secret(route_name: &str) -> std::io::Result<Zeroizing<String>> {
+    read_hidden_tty(&format!("API key for {route_name}"))
+}
+
+/// As [`read_hidden_tty_secret`], for any secret `label` names.
+pub(crate) fn read_hidden_tty(label: &str) -> std::io::Result<Zeroizing<String>> {
     struct EchoGuard {
         disabled: bool,
     }
@@ -224,7 +229,7 @@ pub fn read_hidden_tty_secret(route_name: &str) -> std::io::Result<Zeroizing<Str
     }
 
     let mut stderr = std::io::stderr();
-    write!(stderr, "API key for {route_name} (input hidden): ")?;
+    write!(stderr, "{label} (input hidden): ")?;
     stderr.flush()?;
 
     let disabled = set_tty_echo(false).is_ok();

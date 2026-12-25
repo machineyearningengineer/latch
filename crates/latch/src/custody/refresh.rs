@@ -10,6 +10,7 @@ use serde::Deserialize;
 use url::Url;
 use zeroize::Zeroizing;
 
+use crate::custody::client_auth::{TokenError, token_request};
 use crate::custody::crypto::MasterKey;
 use crate::custody::http::{build_safe_client, validate_outbound_url};
 use crate::custody::oauth::now_unix_ms;
@@ -30,7 +31,7 @@ const LOCK_RETRY: Duration = Duration::from_millis(25);
 /// timeout, with room for the address check before it and the store after it.
 pub const REFRESH_DRAIN: Duration = Duration::from_secs(45);
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct RefreshResponse {
     access_token: String,
     refresh_token: Option<String>,
@@ -209,21 +210,22 @@ async fn refresh_locked(
     // Execute single upstream refresh request.
     // If refresh token itself is rejected (400/401 invalid_grant), surface AuthRequired cleanly.
     // `_sent` holds a stopping process until the new token is stored.
-    let (refreshed, _sent) = match execute_refresh(&current_tokens, refresh_token, allow_loopback)
-        .await
-    {
-        Ok(t) => t,
-        Err(CustodyError::OAuth(msg)) if msg.contains("HTTP 400") || msg.contains("HTTP 401") => {
-            drop(lock_file);
-            return Err(CustodyError::AuthRequired {
-                route_key: route_key.clone(),
-            });
-        }
-        Err(err) => {
-            drop(lock_file);
-            return Err(err);
-        }
-    };
+    let (refreshed, _sent) =
+        match execute_refresh(&current_tokens, refresh_token, &route_key, allow_loopback).await {
+            Ok(t) => t,
+            Err(CustodyError::OAuth(msg))
+                if msg.contains("HTTP 400") || msg.contains("HTTP 401") =>
+            {
+                drop(lock_file);
+                return Err(CustodyError::AuthRequired {
+                    route_key: route_key.clone(),
+                });
+            }
+            Err(err) => {
+                drop(lock_file);
+                return Err(err);
+            }
+        };
     let access_bytes = refreshed.access_token.as_bytes().to_vec();
 
     let serialized = Zeroizing::new(
@@ -343,6 +345,7 @@ fn decode_tokens(
 async fn execute_refresh(
     current: &OAuthTokenSet,
     refresh_token: &str,
+    route_key: &str,
     allow_loopback: bool,
 ) -> Result<(OAuthTokenSet, Sent), CustodyError> {
     let url = Url::parse(&current.token_endpoint)
@@ -356,20 +359,18 @@ async fn execute_refresh(
     })?;
 
     let client = build_safe_client(REFRESH_TIMEOUT)?;
-    let mut form = vec![
-        ("grant_type", "refresh_token"),
-        ("refresh_token", refresh_token),
-        ("client_id", current.client_id.as_str()),
-    ];
-    if let Some(secret) = current.client_secret.as_deref()
-        && current.token_endpoint_auth_method != "none"
-    {
-        form.push(("client_secret", secret));
-    }
+    let request = token_request(
+        client.post(url),
+        vec![
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token),
+        ],
+        &current.client_id,
+        current.client_secret.as_deref(),
+        &current.token_endpoint_auth_method,
+    );
 
-    let resp = client
-        .post(url)
-        .form(&form)
+    let resp = request
         .send()
         .await
         .map_err(|e| CustodyError::Http(format!("token refresh failed: {e}")))?;
@@ -386,6 +387,21 @@ async fn execute_refresh(
             .await
             .map_err(|e| CustodyError::Http(format!("refresh body read failed: {e}")))?,
     );
+    if let Some(refusal) = TokenError::parse(&raw_body) {
+        if refusal.needs_login() {
+            return Err(CustodyError::AuthRequired {
+                route_key: route_key.to_owned(),
+            });
+        }
+        let sent = [
+            current.client_secret.as_deref().unwrap_or_default(),
+            refresh_token,
+        ];
+        return Err(CustodyError::OAuth(format!(
+            "token refresh refused: {}",
+            refusal.describe(&sent)
+        )));
+    }
     let parsed: RefreshResponse = serde_json::from_str(&raw_body)
         .map_err(|e| CustodyError::OAuth(format!("refresh JSON decode failed: {e}")))?;
 

@@ -94,7 +94,7 @@ impl std::fmt::Display for CredentialKind {
 }
 
 /// Single route + optional sealed-in-TLS credential pushed to `POST /v1/custody/push`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct PushRouteSpec {
     pub key: String,
     #[serde(default = "default_http_kind")]
@@ -122,6 +122,16 @@ pub struct PushRouteSpec {
     pub token_origin: Option<String>,
     #[serde(default = "default_empty_json")]
     pub config_json: String,
+}
+
+impl std::fmt::Debug for PushRouteSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PushRouteSpec")
+            .field("key", &self.key)
+            .field("url", &self.url)
+            .field("credential_kind", &self.credential_kind)
+            .finish_non_exhaustive()
+    }
 }
 
 fn default_http_kind() -> String {

@@ -12,6 +12,7 @@ use tokio::net::TcpListener;
 use url::Url;
 use zeroize::Zeroizing;
 
+use crate::custody::client_auth::{self, TokenError, static_client_auth, token_request};
 use crate::custody::crypto::MasterKey;
 use crate::custody::http::{build_safe_client, validate_outbound_url};
 use crate::custody::{AuthPrompt, CustodyError, OAuthStaticConfig, OAuthTokenSet};
@@ -28,6 +29,8 @@ pub struct DiscoveredOAuth {
     pub registration_endpoint: Option<String>,
     pub scopes_supported: Vec<String>,
     pub client_id_metadata_document_supported: bool,
+    #[serde(default)]
+    pub token_endpoint_auth_methods_supported: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -45,15 +48,16 @@ struct AuthServerMeta {
     scopes_supported: Option<Vec<String>>,
     #[serde(default)]
     client_id_metadata_document_supported: bool,
+    token_endpoint_auth_methods_supported: Option<Vec<String>>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct DcrResponse {
     client_id: String,
     client_secret: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct TokenEndpointResponse {
     access_token: String,
     refresh_token: Option<String>,
@@ -155,6 +159,7 @@ pub async fn discover_oauth(
                 registration_endpoint: meta.registration_endpoint,
                 scopes_supported: scopes,
                 client_id_metadata_document_supported: meta.client_id_metadata_document_supported,
+                token_endpoint_auth_methods_supported: meta.token_endpoint_auth_methods_supported,
             });
         }
     }
@@ -220,6 +225,7 @@ fn extract_auth_param(header: &str, key: &str) -> Option<String> {
 }
 
 /// Runs an interactive OAuth 2.1 PKCE login flow for `account` and seals the resulting tokens.
+/// `client_secret` is the one just entered for a static client, sealed with them.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_interactive_login(
     store: &mut Store,
@@ -227,9 +233,16 @@ pub async fn run_interactive_login(
     account: &AccountRow,
     resource_url: &str,
     static_cfg: &OAuthStaticConfig,
+    client_secret: Option<Zeroizing<String>>,
     prompt: &dyn AuthPrompt,
     allow_loopback: bool,
 ) -> Result<OAuthTokenSet, CustodyError> {
+    if client_secret.is_some() && static_cfg.client_id.is_none() {
+        return Err(CustodyError::OAuth(format!(
+            "a client secret needs its client_id: set it under [routes.{}.oauth]",
+            account.route_key
+        )));
+    }
     let (www_prm, www_scope) = probe_www_authenticate(resource_url, allow_loopback).await;
     let discovered = discover_oauth(resource_url, www_prm.as_deref(), allow_loopback).await?;
 
@@ -237,20 +250,36 @@ pub async fn run_interactive_login(
     let (listener, redirect_uri, expected_path) =
         bind_callback_listener(static_cfg.redirect_url.as_deref()).await?;
 
-    let auth_method = static_cfg
+    let mut auth_method = static_cfg
         .token_endpoint_auth_method
         .clone()
-        .unwrap_or_else(|| "none".to_owned());
+        .unwrap_or_else(|| client_auth::NONE.to_owned());
+    let mut static_auth = None;
 
     // Resolve client_id: static override -> CIMD -> RFC 7591 Dynamic Client Registration.
     let (client_id, client_secret) = if let Some(static_id) = &static_cfg.client_id {
-        (static_id.clone(), None)
+        let auth = static_client_auth(
+            store,
+            master_key,
+            account,
+            static_id,
+            static_cfg,
+            &discovered,
+            client_secret,
+            prompt,
+        )?;
+        auth_method.clone_from(&auth.method);
+        let secret = auth.secret.clone();
+        static_auth = Some(auth);
+        (static_id.clone(), secret)
     } else if let Some(cimd) = &static_cfg.cimd_url
         && discovered.client_id_metadata_document_supported
     {
         (cimd.clone(), None)
     } else if let Some(reg_url) = &discovered.registration_endpoint {
-        register_dynamic_client(reg_url, &redirect_uri, &auth_method, allow_loopback).await?
+        let (id, secret) =
+            register_dynamic_client(reg_url, &redirect_uri, &auth_method, allow_loopback).await?;
+        (id, secret.map(Zeroizing::new))
     } else {
         return Err(CustodyError::OAuth(
             "OAuth server has no registration_endpoint and no static client_id was configured"
@@ -315,7 +344,7 @@ pub async fn run_interactive_login(
     let token_set = exchange_authorization_code(
         &discovered.token_endpoint,
         &client_id,
-        client_secret.as_deref(),
+        client_secret.as_ref().map(|s| s.as_str()),
         &auth_method,
         &redirect_uri,
         &code,
@@ -324,7 +353,11 @@ pub async fn run_interactive_login(
         &discovered.issuer,
         allow_loopback,
     )
-    .await?;
+    .await
+    .map_err(|e| match &static_auth {
+        Some(auth) => auth.explain(&account.route_key, e),
+        None => e,
+    })?;
 
     let serialized = Zeroizing::new(
         serde_json::to_vec(&token_set)
@@ -407,39 +440,39 @@ async fn exchange_authorization_code(
     validate_outbound_url(&url, allow_loopback).await?;
 
     let client = build_safe_client(Duration::from_secs(20))?;
-    let mut form = vec![
+    let form = vec![
         ("grant_type", "authorization_code"),
         ("code", code),
         ("redirect_uri", redirect_uri),
         ("code_verifier", code_verifier),
-        ("client_id", client_id),
         ("resource", resource_url),
     ];
-    if let Some(secret) = client_secret
-        && auth_method != "none"
-    {
-        form.push(("client_secret", secret));
-    }
+    let request = token_request(
+        client.post(url),
+        form,
+        client_id,
+        client_secret,
+        auth_method,
+    );
 
-    let resp = client
-        .post(url)
-        .form(&form)
+    let resp = request
         .send()
         .await
         .map_err(|e| CustodyError::Http(format!("token exchange failed: {e}")))?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        return Err(CustodyError::OAuth(format!(
-            "token exchange failed (HTTP {status}): {text}"
-        )));
-    }
-
+    let status = resp.status();
     let raw_body = Zeroizing::new(
         resp.text()
             .await
             .map_err(|e| CustodyError::Http(format!("token body read failed: {e}")))?,
     );
+    let refusal = TokenError::parse(&raw_body);
+    if !status.is_success() || refusal.is_some() {
+        let sent = [client_secret.unwrap_or_default(), code, code_verifier];
+        let detail = refusal.map_or_else(String::new, |e| format!(": {}", e.describe(&sent)));
+        return Err(CustodyError::OAuth(format!(
+            "token exchange failed (HTTP {status}){detail}"
+        )));
+    }
     let parsed: TokenEndpointResponse = serde_json::from_str(&raw_body)
         .map_err(|e| CustodyError::OAuth(format!("token JSON parse failed: {e}")))?;
 
@@ -473,7 +506,12 @@ async fn bind_callback_listener(
         let bind_addr = SocketAddr::from(([127, 0, 0, 1], port));
         let listener = TcpListener::bind(bind_addr).await?;
         let actual_port = listener.local_addr()?.port();
-        let uri = format!("http://127.0.0.1:{actual_port}{path}");
+        // A provider compares this with the URL registered for the client, so keep its host.
+        let host = match parsed.host_str() {
+            Some("localhost") => "localhost",
+            _ => "127.0.0.1",
+        };
+        let uri = format!("http://{host}:{actual_port}{path}");
         Ok((listener, uri, path))
     } else {
         let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
