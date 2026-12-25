@@ -499,6 +499,10 @@ pub async fn cmd_run(args: &[String]) -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => {
+                super::print_usage();
+                return ExitCode::SUCCESS;
+            }
             "--" => {
                 opts.command = args[i + 1..].to_vec();
                 break;

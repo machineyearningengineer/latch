@@ -45,6 +45,19 @@ pub async fn cmd_hub(args: &[String]) -> ExitCode {
     let rest = &args[1..];
 
     match sub {
+        "-h" | "--help" | "help" => {
+            print_hub_usage();
+            ExitCode::SUCCESS
+        }
+        // Most subcommands ignore a flag they do not know, so none may run.
+        _ if super::asks_for_help(rest) => {
+            if HUB_COMMANDS.contains(&sub) {
+                print_hub_usage();
+                ExitCode::SUCCESS
+            } else {
+                unknown_hub_command(sub)
+            }
+        }
         "browser" => super::browser::command(rest, true),
         "spend" => super::spend::command(rest, true).await,
         "init" => cmd_hub_init(rest),
@@ -62,16 +75,35 @@ pub async fn cmd_hub(args: &[String]) -> ExitCode {
         "inbox" => super::hub_ops::cmd_hub_inbox(rest).await,
         "backup" => cmd_hub_backup(rest),
         "restore" => cmd_hub_restore(rest),
-        "-h" | "--help" | "help" => {
-            print_hub_usage();
-            ExitCode::SUCCESS
-        }
-        other => {
-            eprintln!("error: unknown hub subcommand '{other}'");
-            print_hub_usage();
-            ExitCode::from(2)
-        }
+        other => unknown_hub_command(other),
     }
+}
+
+/// As `COMMANDS` in `cli/mod.rs`, for `latch hub`.
+const HUB_COMMANDS: &[&str] = &[
+    "browser",
+    "spend",
+    "init",
+    "install-service",
+    "serve",
+    "pair",
+    "pull",
+    "push",
+    "status",
+    "reload",
+    "sync-vault",
+    "stop",
+    "revoke",
+    "gate",
+    "inbox",
+    "backup",
+    "restore",
+];
+
+fn unknown_hub_command(sub: &str) -> ExitCode {
+    eprintln!("error: unknown hub subcommand '{sub}'");
+    print_hub_usage();
+    ExitCode::from(2)
 }
 
 /// Handles `latch up <code>@<host>` SPAKE2+ pairing.

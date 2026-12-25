@@ -28,7 +28,9 @@ type CliResult = Result<(), Box<dyn std::error::Error>>;
 const MAX_JWKS_BYTES: usize = 64 * 1024;
 
 pub(super) async fn cmd_oidc(args: &[String]) -> ExitCode {
-    let result = match args.first().map(String::as_str) {
+    // Refused, not answered with success: a script may read what `trust` prints.
+    let action = args.first().filter(|_| !super::asks_for_help(args));
+    let result = match action.map(String::as_str) {
         Some("init") => init(args),
         Some("publish") => publish(args),
         Some("rotate") => rotate(args).await,

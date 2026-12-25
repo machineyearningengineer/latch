@@ -72,6 +72,7 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - `latch top` answers while a keep-alive MCP server is in a call. Before, it waited until the call ended.
 - A stdio MCP server that logs a line that is not UTF-8 keeps its log, and `latch logs` keeps showing it. Before, latch closed the pipe the server logs to, and a server that wrote to it again could die during a call.
 - `latch run` revokes its lease when Ctrl-C, a SIGTERM or a closed terminal ends it, and when its command could not start. Before, it left a leftover lease for up to four hours. After Ctrl-C it now waits for the command to end first, as a shell does. A command that another signal ended now gives exit code 128 plus the signal's number, not 1.
+- `latch up --help` prints the usage. Before, it started the daemon. `--help` or `-h` after any other command prints the usage too: many ignored it and did their work, such as `latch hub stop --help`, which stopped the Hub. Once `latch run` has its command, the flag goes to that command. `latch oidc` still refuses it, with its usage and exit code 2, and so does a command latch does not know.
 
 ### Security
 - A gate on a path (`latch run --gate`, or `gate_paths` in a repo) also covers that path written with percent-escapes. Before, `DELETE /b/%61dmin` skipped a gate on `DELETE /b/admin`, although an upstream reads both as the same path.

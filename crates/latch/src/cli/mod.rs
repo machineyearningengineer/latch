@@ -57,6 +57,19 @@ pub async fn dispatch(args: Vec<String>) -> ExitCode {
             print_usage();
             ExitCode::SUCCESS
         }
+        // These answer `--help` themselves: `run` may pass it on to its command.
+        "run" => cmd_run(&args[1..]).await,
+        "hub" => cmd_hub(&args[1..]).await,
+        "oidc" => oidc::cmd_oidc(&args[1..]).await,
+        // Most commands below ignore a flag they do not know, so none may run.
+        _ if asks_for_help(&args[1..]) => {
+            if COMMANDS.contains(&cmd) {
+                print_usage();
+                ExitCode::SUCCESS
+            } else {
+                unknown_command(cmd)
+            }
+        }
         "up" => cmd_up(&args[1..]).await,
         "import" => cmd_import(&args[1..]).await,
         "mcp" => cmd_mcp(&args[1..]).await,
@@ -73,7 +86,6 @@ pub async fn dispatch(args: Vec<String>) -> ExitCode {
         "add" => cmd_add(&args[1..]).await,
         "gate" => cmd_gate(&args[1..]).await,
         "approve" => cmd_approve(&args[1..]).await,
-        "run" => cmd_run(&args[1..]).await,
         "grant" => cmd_grant(&args[1..]).await,
         "pull" => sync::cmd_hub_pull(&args[1..]).await,
         "push" => sync::cmd_hub_push(&args[1..]).await,
@@ -81,14 +93,26 @@ pub async fn dispatch(args: Vec<String>) -> ExitCode {
         "restore" => sync::cmd_local_restore(&args[1..]),
         "send" => sync::cmd_send(&args[1..]).await,
         "receive" => sync::cmd_receive(&args[1..]).await,
-        "hub" => cmd_hub(&args[1..]).await,
-        "oidc" => oidc::cmd_oidc(&args[1..]).await,
-        other => {
-            eprintln!("{}: unknown command '{other}'", brand::APP_NAME);
-            print_usage();
-            ExitCode::from(2)
-        }
+        other => unknown_command(other),
     }
+}
+
+/// The commands that print the usage when asked for help. One missing here answers
+/// `--help` as an unknown command does; it still does not run.
+const COMMANDS: &[&str] = &[
+    "up", "import", "mcp", "login", "doctor", "logs", "log", "browser", "inbox", "spend", "top",
+    "revoke", "custody", "trust", "add", "gate", "approve", "grant", "pull", "push", "backup",
+    "restore", "send", "receive",
+];
+
+fn unknown_command(cmd: &str) -> ExitCode {
+    eprintln!("{}: unknown command '{cmd}'", brand::APP_NAME);
+    print_usage();
+    ExitCode::from(2)
+}
+
+fn asks_for_help(args: &[String]) -> bool {
+    args.iter().any(|a| a == "-h" || a == "--help")
 }
 
 async fn cmd_up(args: &[String]) -> ExitCode {
