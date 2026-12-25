@@ -7,70 +7,45 @@ in PLAN L7.
 
 | Model | What it is | Replayed against latch |
 |---|---|---|
-| [p2.qnt](p2.qnt) | What latch does today | Yes, both `latch hub push` and `latch send --move-oauth` |
-| [p2_fenced.qnt](p2_fenced.qnt) | A design with fencing and durable transfer IDs | **No. It is not built** |
+| [p2.qnt](p2.qnt) | latch's commands: `latch hub push`, and `latch send --move-oauth` either way | Yes, both |
+| [p2_fenced.qnt](p2_fenced.qnt) | The same protocol, message by message, on a network that may lose, repeat, delay and reorder all of them | No |
 
-**A move whose reply is lost can leave two machines refreshing one token, and
-repeating it can leave no machine with a token that works.** The replay
-reproduces both against latch's own code (#183). The design has neither
-problem, in any state within its bounds.
+**At most one machine may refresh the token, and a move that breaks at any
+point can be settled without losing it.** Both hold in every state of both
+models within their bounds.
 
-- **Owner:** lane M. **Version:** 1.
+- **Owner:** lane M. **Version:** 2.
 - **Rule:** a pull request that changes modelled behaviour updates the model,
   this file and the driver [`spec/connect/tests/p2.rs`](../connect/tests/p2.rs)
   together.
 - **Whose code:** lane M owns `hub/custody_sync*.rs`, `local_clone.rs`,
-  `peer_transfer.rs` and `custody/moving.rs`, and builds the design. It does
-  not govern F1 or F2: they move login jars, which is P5.
+  `peer_transfer.rs`, `custody/moving.rs` and `store/custody_moves.rs`. P2
+  does not govern F1 or F2: they move login jars, which is P5.
 
-## What latch does today
+## What latch does
 
-From `hub/custody_sync.rs`, `hub/custody_sync_client.rs`, `local_clone.rs`,
-`peer_transfer.rs`, `custody/moving.rs` and `custody/refresh.rs`:
+- **Fence.** The source takes the account's refresh lock, waiting for a
+  refresh under way. In one transaction it moves its token out of
+  `account_secrets`, where every refresh reads it, into `custody_fences`, with
+  a new transfer ID and the destination. Only then does it send the token.
+- **Decide.** The destination decides each ID once. It stores the token and
+  records `took` in one transaction. For an ID it knows it changes nothing,
+  and answers with what it recorded.
+- **Settle.** On `took` the source deletes its token. On `refused` it may use
+  it again. With no answer it stays fenced, over restarts too. The same
+  command offers the same ID again.
+- **Call off.** After a failed push the source asks the Hub to refuse the
+  transfer, once. The Hub refuses an ID it does not know, for good, so a push
+  that arrives later does nothing. Two laptops have no such step.
 
-- **Read.** The source takes the account's refresh lock, waiting for a refresh
-  under way, and reads its stored token. It holds the lock until the move
-  ends, so no refresh starts meanwhile. `latch send` reads once a receiver has
-  paired.
-- **Activate.** The destination stores what it was sent over whatever it
-  holds, and may refresh it from then on.
-- **Confirm.** The source reads the reply and deletes the token it sent.
-- **Lost reply.** The source reports an error and keeps its token.
-- **Refresh.** The provider retires the old token as it issues the new one.
-  The new one replaces the stored token only if that has not changed.
-
-`SAFETY` holds in every state of `p2.qnt`:
-
-| Property | Meaning |
-|---|---|
-| `cleanMove` | While no reply has been lost, at most one side holds a token outside a move, somebody has one that works, and the provider has refused nothing. |
-| `storedExists` | Nobody holds a token the provider has not issued. |
-
-Two properties custody needs do **not** hold:
-
-| Property | Broken by | Issue |
-|---|---|---|
-| `possession`: somebody has a token that works, or a refresh is about to store one | a move repeated after a lost reply | #183 |
-| `oneAuthority`: outside a move, at most one side holds a token it will refresh | a lost reply | #183 |
-
-## The design
-
-`p2_fenced.qnt` separates holding the token from being allowed to refresh
-it. The source fences its token under a new transfer ID before it offers it.
-The destination decides each ID once and answers a repeat with the same
-decision. The source deletes its token only on `took`, and refreshes again only
-on `refused`. Until it has an answer it stays fenced and asks again, or asks
-to cancel. Messages may be lost, repeated, delayed and reordered, and custody
-may come back the other way.
-
-`SAFETY` holds in every state:
+`SAFETY` holds in every state of both models:
 
 | Property | Meaning |
 |---|---|
 | `oneAuthority` | At most one host may refresh, at every step. |
 | `possession` | Some host holds the newest token, or its refresh is about to store it. |
 | `neverRetired` | The provider is never sent a retired token. |
-| `resolvable` | A fenced source's transfer is undecided, or decided so that exactly one side has the token to use. |
+| `resolvable` | A fenced source's transfer is undecided or refused, and it has the newest token; or it was taken, and the other host has the family. |
 
 ## Checks
 
@@ -82,32 +57,31 @@ quint run spec/p2/p2.qnt --invariant SAFETY --max-steps 30 --max-samples 100000
 quint verify spec/p2/p2.qnt --invariant SAFETY --backend tlc
 node spec/p2/mutants.mjs
 cargo test -p latch-connect --test p2
-QUINT_VERBOSE=1 cargo test -p latch-connect --test p2 -- --ignored --exact p2_hub_pinned_traces --nocapture > pinned.log 2>&1
-node spec/p2/replay-check.mjs pinned.log 100 --cover
+QUINT_VERBOSE=1 cargo test -p latch-connect --test p2 -- --ignored --exact p2_pinned_traces --nocapture > pinned.log 2>&1
+node spec/p2/replay-check.mjs pinned.log 200 --cover
 ```
 
 CI (`.github/workflows/p2.yml`) runs all of them, for both models, on pull
 requests that change the models, the driver or the code they model.
 
 - **Every state.** `quint verify` with TLC visits every state within the
-  bounds: 2,736 for `p2.qnt` and 8,659 for `p2_fenced.qnt`. The number of
+  bounds: 22,908 for `p2.qnt` and 8,659 for `p2_fenced.qnt`. The number of
   steps is not bounded.
-- **Observations.** States that some trace must reach: for `p2.qnt` the two
-  known bugs, a finished move, and a refresh after it; for the design an
-  undecided transfer, a taken one the source has not read, a cancel that
-  worked, one that came too late, and custody that came back.
-- **Mutants.** `mutants.mjs` breaks one rule at a time. All 18 are caught, 16
-  by a scenario and 2 (`give-up`, `any-answer`) by the random `SAFETY` run.
-- **Replay (Quint Connect).** For each way of moving a token, 100 traces of up
-  to 16 steps from a pinned seed and 100 random ones, comparing `s.latch`
-  after every step. The pinned traces must reach every path in
-  `replay-check.mjs`, the known bugs included.
+- **Observations.** States that some trace must reach: a finished move, a
+  source behind a destination that has refreshed, a token given back, a
+  call-off that came too late, a late offer of a refused transfer, and a token
+  that came back; and their like in `p2_fenced.qnt`.
+- **Mutants.** `mutants.mjs` breaks one rule at a time. All 20 are caught, 16
+  by a scenario and 4 by the random `SAFETY` run.
+- **Replay (Quint Connect).** 200 traces of up to 20 steps from a pinned seed
+  and 200 random ones, comparing `s.latch` after every step. Each trace picks
+  a Hub or a second laptop. The pinned traces must reach every path in
+  `replay-check.mjs`.
 - **Scenarios against latch.** The scenarios of `p2.qnt` also run as ordinary
-  tests, without Quint. Those named `known_bug` **record what latch does
-  wrong**, each with its trace. They fail once latch is fixed, and the fix
-  replaces them with tests of the correct result.
-- **Waiting.** Four more tests check that a request needing a refresh waits
-  while the token moves, and that a move waits for a refresh under way.
+  tests, without Quint. Others stop a push before and after the Hub has the
+  token, as a killed process would, or cut the connection to a second laptop
+  then, and check that a request needing a refresh
+  waits while the token moves, and that a move waits for a refresh.
 
 ### The driver
 
@@ -117,32 +91,59 @@ running Hub, or a second laptop's state.
 
 | Action | Driver call |
 |---|---|
-| `read` | `push_routes_to_hub`, until it connects; or `start_peer_transfer_server` and `receive_peer_transfer`, until the bundle is sent, which the relay holds |
-| `activate` | the relay passes the request and holds the reply, until the Hub's database has the token, or the receiver reports it and the relay holds its acknowledgement |
-| `ack` | the relay passes the reply; the source must report the move |
-| `lose` | the relay closes both connections; the source must report an error |
-| `drop` | the relay closes before passing the token |
+| `send(h)` | `push_routes_to_hub`, or `start_peer_transfer_server` and `receive_peer_transfer`, until the relay holds the offer |
+| `deliver` | the relay passes the offer and holds the answer, until the destination's database has a decision |
+| `reply`, `calledOff` | the relay passes the answer; the source must report as moved what the other side took |
+| `cut`, `loseReply` | the relay closes both connections; a push then connects again |
+| `delay` | the relay closes the source's connection and keeps the offer |
+| `arrive(id)` | the relay passes the offer it kept |
+| `callOff` | the relay passes the second request, until the Hub has a decision |
+| `giveUp` | the relay closes that too; the source must name the command that settles the move |
 | `ask(h)` | `RefreshCoordinator::get_or_refresh_bearer`, until the provider has decided; the Hub's own coordinator on the Hub |
 | `store(h)` | the provider's answer arrives and the call ends |
 
 | Field of `s.latch` | Observed as |
 |---|---|
-| `holds` | the refresh token in each side's database, unsealed with its key |
+| `holds`, `fenced` | the refresh token in each side's `account_secrets` and `custody_fences`, unsealed with its key |
 | `newest`, `refused` | what the provider issued, and whether it refused a token |
+
+## Tested, not modelled
+
+- A login while the older token is fenced or moving: the new token stays, and
+  the old transfer's answer does not touch it (`custody/moving_tests.rs`).
+- An older version on either side: no login moves, and the older side keeps
+  its own (`peer_transfer_tests.rs`, `sync_e2e.rs`). An older build that opens
+  a newer database finds no token for a fenced account
+  (`custody_moves_tests.rs`).
+- A push the Hub can't save to `hub.toml`, and one it refuses: the Hub stores
+  nothing, and the source gets its token back (`push_e2e.rs`).
+- A second laptop that can't apply what it was sent refuses the transfer
+  itself, and the source gets its token back (`peer_transfer_tests.rs`). In
+  the model only a Hub refuses.
+- A transfer already decided, repeated after the destination's account got
+  another credential: that one stays (`push_e2e.rs`).
+- `latch custody take-back`, which a person uses to end a fence without an
+  answer. It gives up `oneAuthority` if the other machine has the token, and
+  says so (`custody_hold_e2e.rs`).
 
 ## Known gaps
 
-- **Not replayed:** the design.
-- **Not modelled, tested in `custody/moving.rs`:** a login on the source while
-  its token moves, whose new token stays; and a source that can't delete its
-  token, which is reported as not moved.
-- **Not modelled:** an archive from `latch backup --move-oauth`, which can be
-  restored on two machines (#183); `latch login --hub`, which keeps the
-  token only in a temporary database on the laptop; a provider that revokes the whole session when a
-  retired token is used; a process killed between the provider's answer and
-  the store, which loses the token under any protocol.
-- **Assumed by the design:** the destination comes back. If it never does, a
-  person logs in again.
-- **Bounds.** One token family and two hosts. `p2.qnt`: 5 rotations and 3
-  moves, one way. `p2_fenced.qnt`: 4 rotations and 3 transfers, either way.
-- **Liveness** (every transfer is settled in the end) is not checked.
+- **Archives.** One from `latch backup --move-oauth` can be restored on two
+  machines (#189).
+- **A Hub restored from a backup** has forgotten later decisions. A repeated
+  push then stores a token that the Hub had already taken and refreshed. The
+  same holds for a Hub that goes back to a build without transfer IDs, if a
+  push from before that arrives late.
+- **`--keep-oauth`** copies the token on purpose, and warns about it.
+- **A sending laptop killed during `latch send`** is not tested: its sender runs
+  on after the driver stops waiting for it. Its fence is on disk by then, and
+  `moving_tests.rs` checks that a fence outlives its process.
+- **Not modelled:** a provider that revokes the whole session when a retired
+  token is used; a process killed between the provider's answer and the store,
+  which loses the token under any protocol; one command that begins on each
+  side at the same time, which `p2_fenced.qnt` does cover.
+- **Bounds.** One token family and two hosts. `p2.qnt`: 3 rotations, 3
+  transfers and 5 commands. `p2_fenced.qnt`: 4 rotations and 3 transfers.
+- **Liveness** (every transfer is settled in the end) is not checked. A
+  destination that is gone for good leaves the source fenced until a person
+  ends it.

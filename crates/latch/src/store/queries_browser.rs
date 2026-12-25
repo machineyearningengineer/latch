@@ -15,7 +15,7 @@ CREATE TABLE IF NOT EXISTS browser_agent_grants (
   expires_at_ms INTEGER NOT NULL,
   revoked_at_ms INTEGER
 ) STRICT;
-CREATE INDEX IF NOT EXISTS idx_browser_agent_grants_agent ON browser_agent_grants(agent, created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_browser_agent_grants_agent ON browser_agent_grants(agent);
 CREATE INDEX IF NOT EXISTS idx_browser_agent_grants_live ON browser_agent_grants(expires_at_ms) WHERE revoked_at_ms IS NULL;
 CREATE TABLE IF NOT EXISTS browser_leases (
   id            TEXT PRIMARY KEY,
@@ -41,11 +41,45 @@ CREATE TABLE IF NOT EXISTS browser_revocations (
   target TEXT NOT NULL,
   at_ms  INTEGER NOT NULL
 ) STRICT;
+CREATE TABLE IF NOT EXISTS browser_relay_hosts (
+  kid         TEXT PRIMARY KEY,
+  public_key  BLOB NOT NULL CHECK (length(public_key) = 32),
+  added_at_ms INTEGER NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS browser_decisions (
+  decision_id  TEXT PRIMARY KEY,
+  host_kid     TEXT NOT NULL,
+  operation_id TEXT NOT NULL,
+  lease_id     TEXT,
+  agent        TEXT,
+  identity     TEXT NOT NULL,
+  page         INTEGER NOT NULL CHECK (page IN (0, 1)),
+  op           TEXT NOT NULL,
+  class        TEXT NOT NULL,
+  origin       TEXT NOT NULL,
+  verdict      TEXT NOT NULL CHECK (verdict IN ('allow', 'gate', 'deny', 'reported')),
+  detail       TEXT,
+  request_id   TEXT UNIQUE REFERENCES browser_gates(request_id),
+  at_ms        INTEGER NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_browser_decisions_operation ON browser_decisions(host_kid, operation_id) WHERE request_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS browser_receipts (
+  host_kid       TEXT NOT NULL,
+  operation_id   TEXT NOT NULL,
+  seq            INTEGER NOT NULL,
+  epoch          INTEGER NOT NULL,
+  outcome        TEXT NOT NULL CHECK (outcome IN ('done', 'refused', 'unknown')),
+  reason         TEXT,
+  approval_id    TEXT,
+  at_ms          INTEGER NOT NULL,
+  received_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (host_kid, operation_id)
+) STRICT;
 ";
 
 pub const INSERT_AGENT_GRANT: &str = "INSERT INTO browser_agent_grants (id, agent, identities, scopes, direct, created_at_ms, expires_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
-/// The agent's newest grant, live or not.
-pub const SELECT_AGENT_GRANT: &str = "SELECT id, agent, identities, scopes, direct, created_at_ms, expires_at_ms, revoked_at_ms FROM browser_agent_grants WHERE agent = ?1 ORDER BY created_at_ms DESC LIMIT 1";
+/// The agent's newest grant, live or not. By insertion, since a clock can go back.
+pub const SELECT_AGENT_GRANT: &str = "SELECT id, agent, identities, scopes, direct, created_at_ms, expires_at_ms, revoked_at_ms FROM browser_agent_grants WHERE agent = ?1 ORDER BY rowid DESC LIMIT 1";
 pub const SELECT_AGENT_GRANT_BY_ID: &str = "SELECT id, agent, identities, scopes, direct, created_at_ms, expires_at_ms, revoked_at_ms FROM browser_agent_grants WHERE id = ?1";
 pub const LIST_AGENT_GRANTS: &str = "SELECT id, agent, identities, scopes, direct, created_at_ms, expires_at_ms, revoked_at_ms FROM browser_agent_grants WHERE revoked_at_ms IS NULL AND expires_at_ms > ?1 ORDER BY expires_at_ms";
 pub const REVOKE_AGENT_GRANT: &str =
@@ -69,6 +103,27 @@ pub const LIST_BROWSER_REVOCATIONS: &str =
 pub const LATEST_BROWSER_REVOCATION: &str =
     "SELECT seq FROM browser_revocations ORDER BY seq DESC LIMIT 1";
 
+pub const INSERT_RELAY_HOST: &str = "INSERT INTO browser_relay_hosts (kid, public_key, added_at_ms) VALUES (?1, ?2, ?3) ON CONFLICT(kid) DO NOTHING";
+pub const SELECT_RELAY_HOST: &str =
+    "SELECT kid, public_key, added_at_ms FROM browser_relay_hosts WHERE kid = ?1";
+pub const LIST_RELAY_HOSTS: &str =
+    "SELECT kid, public_key, added_at_ms FROM browser_relay_hosts ORDER BY kid";
+pub const DELETE_RELAY_HOST: &str = "DELETE FROM browser_relay_hosts WHERE kid = ?1";
+
+pub const INSERT_BROWSER_DECISION: &str = "INSERT INTO browser_decisions (decision_id, host_kid, operation_id, lease_id, agent, identity, page, op, class, origin, verdict, detail, request_id, at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)";
+pub const SELECT_BROWSER_DECISION: &str = "SELECT decision_id, host_kid, operation_id, lease_id, agent, identity, page, op, class, origin, verdict, detail, request_id, at_ms FROM browser_decisions WHERE decision_id = ?1";
+/// The newest gate a relay host's operation opened.
+pub const SELECT_OPERATION_GATE: &str = "SELECT g.request_id, g.decision_id, g.operation_id, g.lease_id, g.agent, g.identity, g.origin, g.class, g.epoch, g.ticket, g.evidence, g.kind, g.grants_standing, g.created_at_ms, g.expires_at_ms, g.outcome, g.approval_id, g.decided_at_ms FROM browser_decisions d JOIN browser_gates g ON g.request_id = d.request_id WHERE d.host_kid = ?1 AND d.operation_id = ?2 AND d.request_id IS NOT NULL ORDER BY d.rowid DESC LIMIT 1";
+/// Gates of a relay host that a person answered, whose lease nothing has revoked since. `CROSS`
+/// starts from the few gates that have not expired: this runs four times a second.
+pub const LIST_ANSWERED_GATES: &str = "SELECT g.request_id, g.decision_id, g.operation_id, g.lease_id, g.agent, g.identity, g.origin, g.class, g.epoch, g.ticket, g.evidence, g.kind, g.grants_standing, g.created_at_ms, g.expires_at_ms, g.outcome, g.approval_id, g.decided_at_ms FROM browser_gates g CROSS JOIN browser_decisions d ON d.request_id = g.request_id CROSS JOIN browser_leases l ON l.id = g.lease_id WHERE g.expires_at_ms > ?2 AND g.outcome IN ('approved', 'denied') AND d.host_kid = ?1 AND l.revoked_at_ms IS NULL";
+pub const DROP_BROWSER_GATE: &str = "UPDATE browser_gates SET outcome = 'revoked', decided_at_ms = ?2 WHERE request_id = ?1 AND outcome IS NULL";
+
+pub const INSERT_BROWSER_RECEIPT: &str = "INSERT INTO browser_receipts (host_kid, operation_id, seq, epoch, outcome, reason, approval_id, at_ms, received_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(host_kid, operation_id) DO NOTHING";
+pub const SELECT_BROWSER_RECEIPT: &str = "SELECT host_kid, operation_id, seq, epoch, outcome, reason, approval_id, at_ms, received_at_ms FROM browser_receipts WHERE host_kid = ?1 AND operation_id = ?2";
+/// An operation asked about again may have had several gates.
+pub const SELECT_ISSUED_APPROVAL: &str = "SELECT 1 FROM browser_decisions d JOIN browser_gates g ON g.request_id = d.request_id WHERE d.host_kid = ?1 AND d.operation_id = ?2 AND d.request_id IS NOT NULL AND g.approval_id = ?3";
+
 const fn q(name: &'static str, sql: &'static str, explainable: bool) -> RegisteredQuery {
     RegisteredQuery {
         name,
@@ -77,8 +132,8 @@ const fn q(name: &'static str, sql: &'static str, explainable: bool) -> Register
     }
 }
 
-/// Every statement above, for the query-plan audit. The newest log entry is one step
-/// along its primary key, which the audit would call a scan.
+/// Every statement above, for the query-plan audit. The newest log entry is one step along its
+/// primary key, and every relay host is a few rows: the audit would call both scans.
 pub const BROWSER_LEASE_QUERIES: &[RegisteredQuery] = &[
     q("INSERT_AGENT_GRANT", INSERT_AGENT_GRANT, false),
     q("SELECT_AGENT_GRANT", SELECT_AGENT_GRANT, true),
@@ -103,4 +158,16 @@ pub const BROWSER_LEASE_QUERIES: &[RegisteredQuery] = &[
         LATEST_BROWSER_REVOCATION,
         false,
     ),
+    q("INSERT_RELAY_HOST", INSERT_RELAY_HOST, false),
+    q("SELECT_RELAY_HOST", SELECT_RELAY_HOST, true),
+    q("LIST_RELAY_HOSTS", LIST_RELAY_HOSTS, false),
+    q("DELETE_RELAY_HOST", DELETE_RELAY_HOST, true),
+    q("INSERT_BROWSER_DECISION", INSERT_BROWSER_DECISION, false),
+    q("SELECT_BROWSER_DECISION", SELECT_BROWSER_DECISION, true),
+    q("SELECT_OPERATION_GATE", SELECT_OPERATION_GATE, true),
+    q("LIST_ANSWERED_GATES", LIST_ANSWERED_GATES, true),
+    q("DROP_BROWSER_GATE", DROP_BROWSER_GATE, true),
+    q("INSERT_BROWSER_RECEIPT", INSERT_BROWSER_RECEIPT, false),
+    q("SELECT_BROWSER_RECEIPT", SELECT_BROWSER_RECEIPT, true),
+    q("SELECT_ISSUED_APPROVAL", SELECT_ISSUED_APPROVAL, true),
 ];

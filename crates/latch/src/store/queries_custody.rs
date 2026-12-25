@@ -1,0 +1,80 @@
+//! Registered queries and tables for OAuth tokens moving between machines (`custody_moves.rs`).
+
+use super::queries::RegisteredQuery;
+
+pub const MOVES_DDL: &str = r"
+CREATE TABLE IF NOT EXISTS custody_fences (
+  account_id    BLOB PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+  transfer_id   BLOB NOT NULL,
+  destination   TEXT NOT NULL,
+  hub_alias     TEXT,
+  ciphertext    BLOB NOT NULL,
+  created_at_ms INTEGER NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS custody_decisions (
+  transfer_id   BLOB PRIMARY KEY,
+  took          INTEGER NOT NULL,
+  decided_at_ms INTEGER NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS custody_machine (
+  one INTEGER PRIMARY KEY CHECK (one = 1),
+  id  BLOB NOT NULL
+) STRICT;
+";
+
+pub const INSERT_FENCE: &str = "INSERT INTO custody_fences (account_id, transfer_id, destination, hub_alias, ciphertext, created_at_ms) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+pub const SELECT_FENCE: &str = "SELECT account_id, transfer_id, destination, hub_alias, ciphertext, created_at_ms \
+     FROM custody_fences WHERE account_id = ?1";
+pub const LIST_FENCES: &str = "SELECT f.account_id, f.transfer_id, f.destination, f.hub_alias, f.ciphertext, f.created_at_ms, a.route_key \
+     FROM accounts a JOIN custody_fences f ON f.account_id = a.id WHERE a.owner_id = ?1 \
+     AND NOT EXISTS (SELECT 1 FROM account_secrets s WHERE s.account_id = a.id) ORDER BY a.route_key";
+pub const DELETE_FENCE: &str = "DELETE FROM custody_fences WHERE account_id = ?1";
+pub const SELECT_DECISION: &str = "SELECT took FROM custody_decisions WHERE transfer_id = ?1";
+pub const INSERT_DECISION: &str =
+    "INSERT INTO custody_decisions (transfer_id, took, decided_at_ms) VALUES (?1, ?2, ?3)";
+pub const INSERT_MACHINE: &str = "INSERT OR IGNORE INTO custody_machine (one, id) VALUES (1, ?1)";
+pub const SELECT_MACHINE: &str = "SELECT id FROM custody_machine WHERE one = 1";
+
+pub const MOVE_QUERIES: &[RegisteredQuery] = &[
+    RegisteredQuery {
+        name: "INSERT_FENCE",
+        sql: INSERT_FENCE,
+        explainable: false,
+    },
+    RegisteredQuery {
+        name: "SELECT_FENCE",
+        sql: SELECT_FENCE,
+        explainable: true,
+    },
+    RegisteredQuery {
+        name: "LIST_FENCES",
+        sql: LIST_FENCES,
+        explainable: true,
+    },
+    RegisteredQuery {
+        name: "DELETE_FENCE",
+        sql: DELETE_FENCE,
+        explainable: true,
+    },
+    RegisteredQuery {
+        name: "SELECT_DECISION",
+        sql: SELECT_DECISION,
+        explainable: true,
+    },
+    RegisteredQuery {
+        name: "INSERT_DECISION",
+        sql: INSERT_DECISION,
+        explainable: false,
+    },
+    RegisteredQuery {
+        name: "INSERT_MACHINE",
+        sql: INSERT_MACHINE,
+        explainable: false,
+    },
+    RegisteredQuery {
+        name: "SELECT_MACHINE",
+        sql: SELECT_MACHINE,
+        explainable: true,
+    },
+];

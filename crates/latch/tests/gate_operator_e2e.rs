@@ -188,6 +188,11 @@ fn gated_agent_cannot_approve_its_own_gate_but_the_operator_can() {
     assert!(refusal.contains("must come from the operator"), "{refusal}");
     assert!(env.pending().contains(&id), "gate must stay pending");
 
+    // Only a browser request can leave a standing grant.
+    let remembered = env.latch(&["approve", &id, "--yes", "--remember"]);
+    assert!(!remembered.status.success(), "{remembered:?}");
+    assert!(env.pending().contains(&id), "gate must stay pending");
+
     // The operator, outside the agent's process tree, approves it.
     assert_ok(&env.latch(&["approve", &id, "--yes"]), "operator approve");
     assert!(agent.wait().unwrap().success());

@@ -20,6 +20,7 @@ use crate::pipe::mcp::protocol::{
     fail_closed_server_request_reply, initialize_params,
 };
 use crate::process::disclaimed_command;
+use crate::provider::{lease_wire::Asker, leases::LeaseIssuer};
 
 mod aside;
 mod cache;
@@ -57,6 +58,7 @@ impl StdioProcess {
     async fn spawn_and_init(
         route_key: &str,
         cfg: &RouteConfig,
+        leases: Asker,
         stderr_ring: Arc<Mutex<VecDeque<String>>>,
     ) -> Result<Self, McpError> {
         let program = cfg.command.as_deref().ok_or_else(|| {
@@ -73,7 +75,7 @@ impl StdioProcess {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let _lease = match cfg.lease_channel {
-            true => Some(lease::LeaseChannel::give(&mut std_cmd)?),
+            true => Some(lease::LeaseChannel::give(&mut std_cmd, leases)?),
             false => None,
         };
 
@@ -433,16 +435,31 @@ pub struct StdioMcpPool {
     stderr_logs: Mutex<HashMap<String, Arc<Mutex<VecDeque<String>>>>>,
     /// Where `on-demand` tool lists are cached so listing never launches the server.
     tool_cache_dir: PathBuf,
+    /// Answers the lease channels.
+    issuer: Arc<LeaseIssuer>,
 }
 
 impl StdioMcpPool {
     #[must_use]
-    pub fn new(tool_cache_dir: PathBuf) -> Self {
+    pub fn new(tool_cache_dir: PathBuf, issuer: LeaseIssuer) -> Self {
         Self {
             processes: Mutex::default(),
             stderr_logs: Mutex::default(),
             tool_cache_dir,
+            issuer: Arc::new(issuer),
         }
+    }
+
+    /// Starts a route's server for `session`.
+    async fn start(
+        &self,
+        route_key: &str,
+        session: Option<[u8; 16]>,
+        cfg: &RouteConfig,
+        ring: &Arc<Mutex<VecDeque<String>>>,
+    ) -> Result<StdioProcess, McpError> {
+        let asker = Asker::Fronted(Arc::clone(&self.issuer), session);
+        StdioProcess::spawn_and_init(route_key, cfg, asker, Arc::clone(ring)).await
     }
 
     async fn ring_for(&self, route_key: &str) -> Arc<Mutex<VecDeque<String>>> {
@@ -520,15 +537,23 @@ impl StdioMcpPool {
             .retain(|(_, owner), _| *owner != Some(session));
     }
 
-    /// Lists all tools exposed by a `stdio` MCP server (follows `nextCursor` pagination).
+    /// Lists all tools exposed by a `stdio` MCP server (follows `nextCursor` pagination), by the
+    /// process of `session` if one is given.
     pub async fn list_tools(
         &self,
         route_key: &str,
+        session: Option<[u8; 16]>,
         cfg: &RouteConfig,
     ) -> Result<Vec<McpToolDef>, McpError> {
         let ring = self.ring_for(route_key).await;
         if cfg.is_keep_alive() {
-            let slot = self.slot_for(route_key, None, cfg).await;
+            let slot = self.slot_for(route_key, session, cfg).await;
+            // A session's process may be in a call that lasts minutes, as a wait for a person.
+            if session.is_some()
+                && let Some(listed) = slot.list_beside(cfg.silence()).await
+            {
+                return listed;
+            }
             let mut guard = slot.lock().await;
             for attempt in 0..2 {
                 let need_spawn = match guard.as_mut() {
@@ -536,8 +561,7 @@ impl StdioMcpPool {
                     None => true,
                 };
                 if need_spawn {
-                    let fresh =
-                        StdioProcess::spawn_and_init(route_key, cfg, Arc::clone(&ring)).await?;
+                    let fresh = self.start(route_key, session, cfg, &ring).await?;
                     slot.put(&mut guard, fresh);
                 }
                 let Some(proc) = guard.as_mut() else {
@@ -566,7 +590,7 @@ impl StdioMcpPool {
             if let Some(tools) = read_tool_cache(&cache_file, &fingerprint) {
                 return Ok(tools);
             }
-            let mut proc = StdioProcess::spawn_and_init(route_key, cfg, ring).await?;
+            let mut proc = self.start(route_key, None, cfg, &ring).await?;
             let tools = fetch_all_tools(&mut proc).await;
             let _ = proc.child.kill().await;
             let tools = tools?;
@@ -621,9 +645,7 @@ impl StdioMcpPool {
                     };
                     let process = match unused {
                         Some(process) => process,
-                        None => {
-                            StdioProcess::spawn_and_init(route_key, cfg, Arc::clone(&ring)).await?
-                        }
+                        None => self.start(route_key, session, cfg, &ring).await?,
                     };
                     slot.put(&mut guard, process);
                 }
@@ -670,7 +692,7 @@ impl StdioMcpPool {
                 }
             }
         } else {
-            let mut proc = StdioProcess::spawn_and_init(route_key, cfg, ring).await?;
+            let mut proc = self.start(route_key, None, cfg, &ring).await?;
             if let Err(err) = super::mark_dispatch() {
                 let _ = proc.child.kill().await;
                 return Err(err);

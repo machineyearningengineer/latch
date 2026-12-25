@@ -23,7 +23,7 @@ fn grant(id: &str, agent: &str, identities: &[&str]) -> AgentGrant {
         agent: agent.into(),
         identities: strings(identities),
         scopes: strings(&["act", "observe"]),
-        direct: false,
+        direct: true,
         created_at_ms: NOW,
         expires_at_ms: NOW + 24 * HOUR,
         revoked_at_ms: None,
@@ -59,7 +59,7 @@ fn two_agents() -> Store {
         lease("a-home", &a, &["home"]),
         lease("b-work", &b, &["work"]),
     ] {
-        assert!(store.issue_browser_lease(&l).unwrap());
+        assert!(store.issue_browser_lease(&l, NOW).unwrap().is_some());
     }
     store
 }
@@ -100,12 +100,24 @@ fn a_lease_is_never_wider_or_longer_than_its_live_grant() {
             "expiry",
             with(|l| l.expires_at_ms = l.parent_expires_at_ms + 1),
         ),
-        ("late", with(|l| l.issued_at_ms = l.parent_expires_at_ms)),
+        ("older", with(|l| l.issued_at_ms = NOW - 1)),
     ] {
-        assert!(!store.issue_browser_lease(&bad).unwrap(), "{why}");
+        assert!(
+            store.issue_browser_lease(&bad, NOW).unwrap().is_none(),
+            "{why}"
+        );
         assert_eq!(store.browser_lease("bad").unwrap(), None, "{why}");
     }
-    assert!(store.issue_browser_lease(&good).unwrap());
+    let fronted = AgentGrant {
+        direct: false,
+        ..grant("g-f", "codex", &["work"])
+    };
+    assert!(store.insert_agent_grant(&fronted).unwrap());
+    let direct = lease("bad", &fronted, &["work"]);
+    assert_eq!(store.issue_browser_lease(&direct, NOW).unwrap(), None);
+    let late = g.expires_at_ms;
+    assert!(store.issue_browser_lease(&good, late).unwrap().is_none());
+    assert!(store.issue_browser_lease(&good, NOW).unwrap().is_some());
     assert_eq!(store.browser_lease("ok").unwrap(), Some(good));
 }
 
@@ -155,7 +167,10 @@ fn nothing_is_issued_after_its_grant_is_revoked() {
         let store = two_agents();
         store.revoke_browser(target, NOW).unwrap();
         let late = lease("late", &grant("g-a", "claude-code", &["work"]), &["work"]);
-        assert!(!store.issue_browser_lease(&late).unwrap(), "{target:?}");
+        assert!(
+            store.issue_browser_lease(&late, NOW).unwrap().is_none(),
+            "{target:?}"
+        );
     }
 }
 
@@ -172,8 +187,9 @@ fn revoking_an_identity_leaves_the_grants_other_identities() {
     );
     assert!(
         store
-            .issue_browser_lease(&lease("again", &a, &["home"]))
+            .issue_browser_lease(&lease("again", &a, &["home"]), NOW)
             .unwrap()
+            .is_some()
     );
     assert!(!store.agent_grant("codex").unwrap().unwrap().live(NOW));
 }
@@ -227,7 +243,7 @@ fn sessions() -> (Store, [u8; 16], [SessionLinks; 2]) {
             session,
             ..lease(id, g, &["work"])
         };
-        assert!(store.issue_browser_lease(&lease).unwrap());
+        assert!(store.issue_browser_lease(&lease, NOW).unwrap().is_some());
         assert_eq!(store.browser_lease(id).unwrap(), Some(lease));
     }
     (store, owner, links)
@@ -289,7 +305,7 @@ fn an_on_behalf_of_revoke_cuts_the_sessions_leases() {
         session: Some(session(&store, owner, 3, Some(owner))),
         ..lease("theirs", &g, &["work"])
     };
-    assert!(store.issue_browser_lease(&theirs).unwrap());
+    assert!(store.issue_browser_lease(&theirs, NOW).unwrap().is_some());
     assert_eq!(store.revoke_leases_by_obo(owner, NOW).unwrap(), 2);
     assert_eq!(live(&store), ["first", "none", "second"]);
 }
@@ -309,7 +325,12 @@ fn a_revoked_or_unknown_session_gets_no_lease() {
         link: [7; 16],
     };
     for session in [links[0], links[1], unknown] {
-        assert!(!store.issue_browser_lease(&late(session)).unwrap());
+        assert!(
+            store
+                .issue_browser_lease(&late(session), NOW)
+                .unwrap()
+                .is_none()
+        );
     }
 }
 
@@ -356,6 +377,7 @@ fn a_revoke_closes_the_gates_of_the_leases_it_cuts() {
                 expires_at_ms: NOW + 600_000,
                 outcome: None,
                 approval_id: None,
+                decided_at_ms: None,
             })
             .unwrap();
     }

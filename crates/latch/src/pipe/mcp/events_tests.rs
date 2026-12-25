@@ -293,7 +293,7 @@ async fn a_session_goes_on_past_its_first_lease() {
 async fn policy_decides_which_events_are_heard() {
     let fix = Fixture::new("blocked_tools = [\"private_notes\"]\ngate_tools = [\"gated_one\"]\n");
     let session = fix.session();
-    let listed = fix.router.list_events("browser").await;
+    let listed = fix.router.list_events("browser", None).await;
     let names: Vec<_> = listed.iter().map(|e| e["name"].clone()).collect();
     assert_eq!(names, ["browser.control"]);
     for (event, code) in [

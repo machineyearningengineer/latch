@@ -116,6 +116,23 @@ pub struct Revocation {
     pub at_ms: i64,
 }
 
+/// A relay host whose key a person pinned: it may connect as this latch's browser host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayHost {
+    /// Its key ID.
+    pub kid: String,
+    pub public_key: [u8; 32],
+    pub added_at_ms: i64,
+}
+
+fn host_row(r: &Row<'_>) -> rusqlite::Result<RelayHost> {
+    Ok(RelayHost {
+        kid: r.get(0)?,
+        public_key: r.get(1)?,
+        added_at_ms: r.get(2)?,
+    })
+}
+
 fn list(text: &str, column: usize) -> rusqlite::Result<Vec<String>> {
     serde_json::from_str(text).map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(column, rusqlite::types::Type::Text, Box::new(e))
@@ -163,7 +180,7 @@ fn covers(have: &[String], want: &[String]) -> bool {
 
 impl Store {
     /// Starts a transaction that holds the write lock from here, and is durable once committed.
-    fn browser_write(&self) -> Result<Transaction<'_>, StoreError> {
+    pub(crate) fn browser_write(&self) -> Result<Transaction<'_>, StoreError> {
         self.conn.pragma_update(None, "synchronous", "FULL")?;
         Ok(Transaction::new_unchecked(
             &self.conn,
@@ -212,9 +229,15 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Records a lease before it is signed. Returns false, recording nothing, unless its grant
-    /// is live and at least as wide and as long, and the agent session it is for is unrevoked.
-    pub fn issue_browser_lease(&self, lease: &BrowserLease) -> Result<bool, StoreError> {
+    /// Records a lease before it is signed, and returns the newest revocation log entry then:
+    /// an agent or Identity revoke cuts the leases from before it. Returns `None`, recording
+    /// nothing, unless its grant is live and at least as wide, as long and as old, and the agent
+    /// session it is for is unrevoked. One for no session needs a direct grant.
+    pub fn issue_browser_lease(
+        &self,
+        lease: &BrowserLease,
+        now_ms: i64,
+    ) -> Result<Option<i64>, StoreError> {
         let tx = self.browser_write()?;
         let grant = tx
             .query_row(
@@ -224,7 +247,9 @@ impl Store {
             )
             .optional()?;
         let within = grant.is_some_and(|g| {
-            g.live(lease.issued_at_ms)
+            g.live(now_ms)
+                && g.created_at_ms <= lease.issued_at_ms
+                && (g.direct || lease.session.is_some())
                 && g.agent == lease.agent
                 && covers(&g.identities, &lease.identities)
                 && covers(&g.scopes, &lease.scopes)
@@ -232,7 +257,7 @@ impl Store {
                 && lease.parent_expires_at_ms <= g.expires_at_ms
         });
         if !within || !self.session_live(lease.session)? {
-            return Ok(false);
+            return Ok(None);
         }
         tx.execute(
             q::INSERT_BROWSER_LEASE,
@@ -248,8 +273,9 @@ impl Store {
                 lease.parent_expires_at_ms
             ],
         )?;
+        let revocation_seq = self.latest_browser_revocation()?;
         tx.commit()?;
-        Ok(true)
+        Ok(Some(revocation_seq))
     }
 
     /// A lease latch issued, revoked or not.
@@ -260,8 +286,30 @@ impl Store {
             .optional()?)
     }
 
-    /// Logs a revoke and cuts what it covers: grants, issued leases and their open gates.
-    /// Returns the entry and how many grants and leases it cut. Logged even when that is none,
+    /// Pins a relay host's key. Returns false if it already was.
+    pub fn trust_relay_host(&self, host: &RelayHost) -> Result<bool, StoreError> {
+        let tx = self.browser_write()?;
+        let row = params![host.kid, host.public_key.as_slice(), host.added_at_ms];
+        let added = tx.execute(q::INSERT_RELAY_HOST, row)? > 0;
+        tx.commit()?;
+        Ok(added)
+    }
+
+    pub fn relay_host(&self, kid: &str) -> Result<Option<RelayHost>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(q::SELECT_RELAY_HOST, params![kid], host_row)
+            .optional()?)
+    }
+
+    pub fn relay_hosts(&self) -> Result<Vec<RelayHost>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(q::LIST_RELAY_HOSTS)?;
+        let rows = stmt.query_map([], host_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Logs a revoke and cuts what it covers: grants, issued leases and their open gates, or a
+    /// relay host's pinned key. Returns the entry and how many of those it cut. Logged even when that is none,
     /// since a relay host may hold a lease this store no longer knows.
     pub fn revoke_browser(
         &self,
@@ -271,7 +319,10 @@ impl Store {
         let tx = self.browser_write()?;
         let (kind, name) = target.parts();
         let entry = log(&tx, kind, name, now_ms)?;
-        let mut cut = 0;
+        let mut cut = match target {
+            BrowserRevoke::Device(kid) => tx.execute(q::DELETE_RELAY_HOST, params![kid])?,
+            _ => 0,
+        };
         for grant in self.list_agent_grants(now_ms)? {
             let hit = match target {
                 BrowserRevoke::Lease(id) => grant.id == id,
@@ -344,7 +395,7 @@ impl Store {
 
     /// Whether both of a session's stored links are there and unrevoked. An expired one still
     /// counts: it is renewed only when the session uses it.
-    fn session_live(&self, session: Option<SessionLinks>) -> Result<bool, StoreError> {
+    pub(crate) fn session_live(&self, session: Option<SessionLinks>) -> Result<bool, StoreError> {
         let Some(SessionLinks { root, link }) = session else {
             return Ok(true);
         };

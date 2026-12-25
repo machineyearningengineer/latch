@@ -82,6 +82,10 @@ started without a name gets no browser. The name is what the client's own
 config says: it tells your agents apart, and does not prove which one is
 running.
 
+An agent that starts its browser adapter itself, not through latch, needs a
+grant made with `--direct`. Any program running as you can then use that
+agent's name to get a browser lease.
+
 For Nanocode, generate a scoped entry with `latch mcp nanocode --servers github,linear`. See [compact discovery and parallel Luau examples](NANOCODE.md). Use `latch mcp list github --refresh` when upstream tools change. Operators can inspect delegated budgets with [the spend report](HUB.md#spend-and-recovery).
 
 For a dispatcher that selects exactly one operation via a top-level string,
@@ -180,5 +184,7 @@ latch run --hub team --route openai --budget 1.00 -- pnpm dev
 ```sh
 latch gate
 ```
+
+Requests from a trusted Browser Relay host wait in the same list; answering one needs the running daemon. A step only you can do, such as signing in, can only be dismissed (`--deny`): do it in the browser.
 
 An MCP client speaking protocol 2026-07-28 that declares the Tasks extension gets a task for a gated call instead of a held request, while the daemon is running. The task waits for your decision and survives a daemon restart. Answers the client sends in `tasks/update` never decide a gate.

@@ -128,6 +128,22 @@ pub async fn cmd_doctor(args: &[String]) -> ExitCode {
                 .as_ref()
                 .and_then(|s| s.ensure_local_owner(now_unix_ms()).ok());
 
+            let held = match store.as_ref().map(super::custody::held) {
+                Some(Ok(held)) => held,
+                Some(Err(e)) => {
+                    println!("custody: error ({e})");
+                    issues += 1;
+                    Vec::new()
+                }
+                None => Vec::new(),
+            };
+            for (route, command) in &held {
+                println!(
+                    "  {route}: login held, as a move to another machine was not confirmed (settle with {command})"
+                );
+                issues += 1;
+            }
+
             for (name, route) in &cfg.routes {
                 match route.parsed_kind() {
                     Some(crate::config::RouteKind::Stdio) => {
@@ -163,7 +179,7 @@ pub async fn cmd_doctor(args: &[String]) -> ExitCode {
                                 .flatten()
                                 .and_then(|a| s.get_secret(a.id).ok().flatten())
                                 .is_some();
-                            if !has_tok {
+                            if !has_tok && !held.iter().any(|(r, _)| r == name) {
                                 println!(
                                     "  {name}: auth required (run: {} login {name})",
                                     brand::APP_NAME

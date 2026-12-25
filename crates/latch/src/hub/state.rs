@@ -134,15 +134,6 @@ pub struct RevocationNotice {
     pub revoked_at_ms: i64,
 }
 
-/// A person's signed answer to a browser gate, for the provider channel (lane D1) to send to
-/// the relay host. It is valid for two minutes and used once.
-#[derive(Debug, Clone)]
-pub struct BrowserAnswer {
-    pub request_id: String,
-    /// The signed seam `approval` envelope.
-    pub envelope: serde_json::Value,
-}
-
 /// Runtime state shared across all Hub HTTP/2 handlers and background watchers.
 pub struct HubState {
     pub state_dir: PathBuf,
@@ -153,14 +144,14 @@ pub struct HubState {
     pub hub_owner_id: [u8; 16],
     pub config: RwLock<HubConfig>,
     pub config_digest: RwLock<[u8; 32]>,
+    /// Held from reading the config to replacing it, so that no change is lost to another.
+    pub(super) config_change: Mutex<()>,
     pub pairings: Mutex<PairingRegistry>,
     pub dpop: DpopVerifier,
     pub events: HubEventBus,
     pub revoked_roots: RwLock<BTreeSet<[u8; 16]>>,
     pub revoke_epoch_tx: watch::Sender<u64>,
     pub revocation_bus: broadcast::Sender<RevocationNotice>,
-    /// Answers from the approval inbox, as they are given.
-    pub browser_answers: broadcast::Sender<BrowserAnswer>,
     pub budgets: BudgetManager,
     pub gates: GateBroker,
     pub(super) ceremonies: super::passkey::Sessions,
@@ -236,13 +227,13 @@ impl HubState {
             hub_owner_id,
             config: RwLock::new(cfg),
             config_digest: RwLock::new(digest),
+            config_change: Mutex::new(()),
             pairings: Mutex::new(PairingRegistry::default()),
             dpop: DpopVerifier::default(),
             events: HubEventBus::default(),
             revoked_roots: RwLock::new(BTreeSet::new()),
             revoke_epoch_tx,
             revocation_bus,
-            browser_answers: broadcast::channel(256).0,
             budgets,
             gates,
             ceremonies: Default::default(),
@@ -342,6 +333,15 @@ impl HubState {
     /// Checks `hub.toml` BLAKE3 digest and hot-reloads if changed, immediately revoking
     /// active leases for any principals removed from GitOps config.
     pub fn hot_reload_if_changed(&self) -> Result<bool, String> {
+        let _changing = self
+            .config_change
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.reload_if_changed()
+    }
+
+    /// The caller holds `config_change`.
+    pub(super) fn reload_if_changed(&self) -> Result<bool, String> {
         let (new_cfg, new_digest) = HubConfig::load(&self.config_path)
             .map_err(|e| format!("hot-reload parse failed: {e}"))?;
         let current_digest = *self

@@ -27,6 +27,10 @@ pub enum CustodyError {
     AuthRequired { route_key: String },
     #[error("the token for '{route_key}' is being refreshed or moved; try again")]
     Busy { route_key: String },
+    #[error(
+        "the token for '{route_key}' is held: its move to another machine was not confirmed. Settle it with {settle}"
+    )]
+    Held { route_key: String, settle: String },
     #[error("store error: {0}")]
     Store(#[from] StoreError),
     #[error("io error: {0}")]

@@ -81,8 +81,17 @@ browser, which reaches the many sites that have no API.
 - A route with `lease_channel = true` starts its command, Browser Relay's
   adapter, with the lease channel on fd 3 and `--lease-fd 3` (SEAM C1). Each
   agent session's adapter has a channel of its own, and no other child gets
-  one. latch reads and negotiates requests and refuses each as `unavailable`
-  until lane D1 can sign leases.
+  one. The adapter cannot start without its session's lease, so each session
+  also lists the route's tools and events from its own adapter, and the route
+  must be `keep-alive`. A caller outside a session (`latch mcp list`, `latch
+  mcp call`, a gated task resumed after the daemon restarted) has no agent to
+  be granted a browser, so it gets none. A request gets a
+  signed lease of up to an hour if a person granted the session's agent a
+  browser (`latch browser grant`). The signing key comes from the master key.
+  Revoking the session, or the grant, cuts the leases already issued. An
+  adapter latch did not start asks the daemon on `lease.sock`, and gets one
+  only from a grant made with `--direct`. Relay cannot use a lease until it is
+  paired with latch.
 - The README comparison with Cloudflare `federated_credentials` is in #36.
 - Each agent session has its own upstream connections: a keep-alive stdio
   process of its own, and an HTTP `Mcp-Session-Id` pinned under its lease,
@@ -288,17 +297,18 @@ Implements SEAM.md C3.
   grants (30 days, per agent, Identity, origin and class), a person's
   expiring relaxations by Identity or route, each Identity's base level,
   and gates. `decide` returns the signed seam `decision` and records any
-  gate first; `answer` signs a single-use `approval` (binding epoch,
-  ticket, expiry and adapter evidence) at most once per gate, never for a
+  gate first; `answer` settles a gate at most once, never approving a
   human step, and records the grant in the same transaction when the
   person keeps "remember", deriving it from the approved gate row. Gates
   record their session lease, and revoking a lease closes its gates.
+  `approval` signs the recorded answer, single-use, binding epoch, ticket,
+  expiry and adapter evidence.
   `latch-seam` stays a test-only dependency, so every decision and
-  approval the tests produce is opened and checked with it. D1 carries the
-  messages and closes a revoked lease's gates; N lists and revokes grants.
-  D1 must hold one lock across the lease check and `decide`, and across the
-  revoke and `close_browser_gates_for_lease`; otherwise a gate recorded just
-  after the revoke stays answerable until it expires.
+  approval the tests produce is opened and checked with it. N lists and
+  revokes grants. D1 carries the messages: `provider/decisions.rs` holds one
+  write transaction across the lease check, `decide` and the entry in
+  `browser_decisions`, and a revoke closes a lease's gates in another, so no
+  gate is recorded after the revoke that should have closed it.
 
 ### L5. One approval inbox (lane N)
 
@@ -308,9 +318,9 @@ permission requests, and approves with one passkey ceremony bound to the
 gate's digest ([HUB.md](HUB.md#approval-inbox)), and gets one encrypted Web
 Push per new request that carries only its ID. Lane E2's browser gates and
 human steps join the list, approved by a passkey challenge over the whole
-gate, and standing grants are listed and revoked there. Signed answers go out
-on `HubState::browser_answers`, which D1 sends to the relay host. Still to
-come: agent-passkey items, which lane I2 adds with SEAM.md's `passkey_request` and
+gate, and standing grants are listed and revoked there. Answers are recorded
+in the store, and D1 signs and sends them to the relay host that asked. Still
+to come: agent-passkey items, which lane I2 adds with SEAM.md's `passkey_request` and
 `passkey_approval`. Touch ID enrollment still needs the Xcode Command Line Tools.
 Target: a paired phone gets a notification and approves with a passkey in one
 tap, no app install; permission requests and human steps in one list;
