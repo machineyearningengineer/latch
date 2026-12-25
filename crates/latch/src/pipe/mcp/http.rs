@@ -29,7 +29,9 @@ use crate::upstream::{AuthorizedHttpClient, McpControl};
 
 mod body;
 mod cancel;
-pub(crate) use cancel::{CANCEL_WAIT, Pending, drain_cancels, note_route_revoked, watch_route};
+pub(crate) use cancel::{
+    CANCEL_WAIT, Pending, drain_cancels, note_route_revoked, route_revokes, watch_route,
+};
 mod reply;
 mod secrets;
 use reply::{answer_to_call, build_mcp_headers, names_dead_session};

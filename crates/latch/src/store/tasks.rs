@@ -2,7 +2,7 @@
 
 use rusqlite::{OptionalExtension, params};
 
-use crate::store::{Store, StoreError, decode_uuid, queries};
+use crate::store::{Store, StoreError, decode_uuid, queries, schema};
 
 /// One `mcp_tasks` row. `status` holds the wire name (`working`, `completed`, ...).
 /// `legacy` marks a working task stored by a daemon that did not claim before it dispatched.
@@ -150,6 +150,20 @@ impl Store {
             expired > 0 && tx.execute(queries::CANCEL_TASK, params![id.as_slice(), now_ms])? == 1;
         if cancelled {
             tx.commit()?;
+        }
+        Ok(cancelled)
+    }
+
+    /// Cancels every task on `route` that still waits for the operator, and ends its gate. Returns
+    /// how many.
+    pub(crate) fn cancel_route_tasks(&self, route: &str, now_ms: i64) -> Result<usize, StoreError> {
+        // No daemon may have started on this store yet.
+        schema::add_tasks_table(&self.conn)?;
+        let mut cancelled = 0;
+        for task in self.list_working_tasks()? {
+            if task.route == route && self.cancel_task(task.id, now_ms)? {
+                cancelled += 1;
+            }
         }
         Ok(cancelled)
     }

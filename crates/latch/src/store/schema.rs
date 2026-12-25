@@ -196,8 +196,8 @@ fn backup(path: &Path, old: i64) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Durable MCP Tasks, created by the daemon at start. Kept out of [`SCHEMA_DDL`]
-/// so adding it needs no version bump: older binaries ignore an extra table.
+/// Durable MCP Tasks, created by the daemon at start, or by revoking a route before that. Kept
+/// out of [`SCHEMA_DDL`] so adding it needs no version bump: older binaries ignore an extra table.
 pub(crate) const TASKS_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS mcp_tasks (
   id                  BLOB PRIMARY KEY,
@@ -243,8 +243,7 @@ pub(super) fn initialize_file(
 ) -> Result<(), StoreError> {
     migrate(conn, path, daemon_start)?;
     if daemon_start {
-        conn.execute_batch(TASKS_DDL)?;
-        add_task_selection(conn)?;
+        add_tasks_table(conn)?;
         add_browser_tables(conn)?;
     }
     Ok(())
@@ -277,10 +276,11 @@ pub(super) fn add_browser_tables(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Adds `selection` to a task table an older binary created. It holds the tool selection a task
-/// was started under, rechecked when it resumes, so `outcome` stays empty until the task is
-/// claimed or settled. Older binaries ignore it.
-fn add_task_selection(conn: &Connection) -> Result<(), StoreError> {
+/// Creates the task table if it is missing, and adds `selection` to one an older binary created.
+/// It holds the tool selection a task was started under, rechecked when it resumes, so `outcome`
+/// stays empty until the task is claimed or settled. Older binaries ignore it.
+pub(super) fn add_tasks_table(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute_batch(TASKS_DDL)?;
     let present: bool = conn.query_row(
         "SELECT COUNT(*) > 0 FROM pragma_table_info('mcp_tasks') WHERE name = 'selection'",
         [],
@@ -550,8 +550,8 @@ mod task_selection_tests {
             [],
         )
         .unwrap();
-        add_task_selection(&conn).unwrap();
-        add_task_selection(&conn).unwrap();
+        add_tasks_table(&conn).unwrap();
+        add_tasks_table(&conn).unwrap();
         let selection: Option<String> = conn
             .query_row("SELECT selection FROM mcp_tasks", [], |r| r.get(0))
             .unwrap();

@@ -87,7 +87,7 @@ pub(super) struct Abandoned {
 static ROUTE_REVOKES: Mutex<Option<HashMap<String, watch::Sender<u64>>>> = Mutex::new(None);
 
 /// How many times `route` was revoked in this process.
-pub(super) fn route_revokes(route: &str) -> u64 {
+pub(crate) fn route_revokes(route: &str) -> u64 {
     lock(&ROUTE_REVOKES)
         .as_ref()
         .and_then(|revokes| revokes.get(route).map(|count| *count.borrow()))

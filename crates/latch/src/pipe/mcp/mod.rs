@@ -115,6 +115,8 @@ pub struct NamespacedTool {
 type CatalogSlot = Arc<tokio::sync::Mutex<Option<(Instant, Arc<Vec<McpToolDef>>)>>>;
 /// A route, and the session its tools are listed for ([`RouteConfig::listed_for`]).
 type CatalogKey = (String, Option<[u8; 16]>);
+/// Changes once a route is revoked after it was taken.
+type Revoked = tokio::sync::watch::Receiver<u64>;
 const CATALOG_TTL: Duration = Duration::from_secs(60);
 
 /// Core local MCP router holding pooled `stdio` servers, HTTP client, and kernel lease key.
@@ -187,10 +189,7 @@ pub(crate) fn check_route() -> Result<(), McpError> {
 }
 
 /// Runs `work` until it ends or the watched route is revoked, which drops it there: `None`.
-async fn unless_revoked<T>(
-    mut route: tokio::sync::watch::Receiver<u64>,
-    work: impl Future<Output = T>,
-) -> Option<T> {
+async fn unless_revoked<T>(mut route: Revoked, work: impl Future<Output = T>) -> Option<T> {
     tokio::select! {
         biased;
         _ = route.changed() => None,
@@ -267,7 +266,7 @@ tokio::task_local! {
     /// The agent session the running call belongs to, checked again by [`mark_dispatch`].
     static SESSION: Option<session::SessionCheck>;
     /// Changes once the running call's route is revoked, checked by [`check_route`].
-    static REVOKED: tokio::sync::watch::Receiver<u64>;
+    static REVOKED: Revoked;
 }
 
 impl McpRouter {
@@ -429,12 +428,12 @@ impl McpRouter {
     ) -> Result<Vec<NamespacedTool>, McpError> {
         let route_key =
             RouteKey::parse(route).map_err(|e| McpError::Config(format!("invalid route: {e}")))?;
-        let (route_cfg, slot) = self.route_snapshot(route, session).await?;
+        let (route_cfg, slot, revoked) = self.route_snapshot(route, session).await?;
         let policy = route_cfg.to_kernel_policy(&route_key);
         let ctx = current_env_context(&route_cfg);
 
         let raw_tools = self
-            .catalog_tools(route, session, &route_cfg, &slot)
+            .catalog_tools(route, session, &route_cfg, &slot, &revoked)
             .await?;
         self.visible_tools(route, route_key, policy, ctx, raw_tools.as_ref())
     }
@@ -445,10 +444,10 @@ impl McpRouter {
         session: Option<[u8; 16]>,
         route_cfg: &RouteConfig,
         slot: &CatalogSlot,
+        revoked: &Revoked,
     ) -> Result<Arc<Vec<McpToolDef>>, McpError> {
-        let revoked = http::watch_route(route);
         let fetched = self.fetch_catalog(route, session, route_cfg, slot);
-        unless_revoked(revoked, fetched)
+        unless_revoked(revoked.clone(), fetched)
             .await
             .unwrap_or(Err(McpError::RouteRevoked))
     }
@@ -632,6 +631,11 @@ impl McpRouter {
         // Again, for what started meanwhile with the login just cleared.
         let (cut_again, started) = self.cut_route(route).await;
         processes.extend(started);
+        // A call cut only now may have pinned a session since. A login made since stays.
+        let cleared = cleared.and_then(|cleared| {
+            let store = Store::open(&self.paths.db_file)?;
+            Ok(store.delete_route_upstream_sessions(route)? > 0 || cleared)
+        });
         // Waited for last, and even if the store failed.
         let killed = self.stdio_pool.kill(processes).await;
         Ok(cleared? || cut || cut_again || killed)
@@ -652,13 +656,18 @@ impl McpRouter {
         let store = Store::open(&self.paths.db_file)?;
         // Every session's pin on the route, not only the shared one.
         let cleared_session = store.delete_route_upstream_sessions(route)? > 0;
+        // A restarted daemon would wait for their approval again.
+        let cancelled = store.cancel_route_tasks(route, now_unix_ms())? > 0;
+        if cancelled {
+            self.gates.notify_update();
+        }
         let cleared_secret = match store.get_account(self.owner_id, route)? {
             Some(account) => {
                 crate::custody::revoke_login(&store, &account, || Ok(self.master_key.clone()))?
             }
             None => false,
         };
-        Ok(cleared_session || cleared_secret)
+        Ok(cleared_session || cancelled || cleared_secret)
     }
 
     /// Reaps all pooled child processes cleanly, once every credential refresh running in this
@@ -677,17 +686,20 @@ impl McpRouter {
         crate::mcp_serve::catalog::compact_definitions()
     }
 
+    /// A route's settings, its catalog entry, and what changes once it is revoked after this.
     async fn route_snapshot(
         &self,
         route: &str,
         session: Option<[u8; 16]>,
-    ) -> Result<(RouteConfig, CatalogSlot), McpError> {
+    ) -> Result<(RouteConfig, CatalogSlot, Revoked), McpError> {
         let cfg = self.config.read().await;
         let route_cfg = cfg
             .routes
             .get(route)
             .cloned()
             .ok_or_else(|| McpError::UnknownRoute(route.to_owned()))?;
+        // Watched before the entry is taken: a revoke drops the entry, then changes this.
+        let revoked = http::watch_route(route);
         let slot = self
             .catalog
             .lock()
@@ -695,7 +707,7 @@ impl McpRouter {
             .entry((route.to_owned(), route_cfg.listed_for(session)))
             .or_default()
             .clone();
-        Ok((route_cfg, slot))
+        Ok((route_cfg, slot, revoked))
     }
 
     pub(crate) async fn refresh_catalog(&self, route: &str) {

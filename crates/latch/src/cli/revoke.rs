@@ -114,6 +114,7 @@ fn revoke_in_store(paths: &StatePaths, target: &str) -> Result<String, CustodyEr
     let owner = store.ensure_local_owner(now)?;
     let leases = store.revoke_leases_by_principal(owner, now)?;
     let sessions = store.delete_route_upstream_sessions(target)?;
+    let tasks = store.cancel_route_tasks(target, now)?;
     let token = match store.get_account(owner, target)? {
         Some(account) => revoke_login(&store, &account, || {
             load_or_create_master_key(&paths.root, paths.master_key_override.as_deref())
@@ -122,7 +123,7 @@ fn revoke_in_store(paths: &StatePaths, target: &str) -> Result<String, CustodyEr
     };
     Ok(if leases > 0 {
         format!("revoked '{target}' and every local lease ({leases}); no daemon is running")
-    } else if sessions > 0 || token {
+    } else if sessions > 0 || tasks > 0 || token {
         format!("revoked '{target}'")
     } else {
         format!("no active session or token for '{target}'")

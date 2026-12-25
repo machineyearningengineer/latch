@@ -117,7 +117,7 @@ impl McpRouter {
         let tool_name =
             ToolName::parse(tool).map_err(|e| McpError::Config(format!("invalid tool: {e}")))?;
         let session_id = session.map(SessionGrant::lease_id);
-        let (route_cfg, slot) = self.route_snapshot(route, session_id).await?;
+        let (route_cfg, slot, revoked) = self.route_snapshot(route, session_id).await?;
 
         let now_ms = u64::try_from(now_unix_ms()).unwrap_or(0);
         let pk = PublicKeyBytes(self.local_root_key.verifying_key().to_bytes());
@@ -186,7 +186,7 @@ impl McpRouter {
             Err(why)
         };
         let catalog = match self
-            .catalog_tools(route, session_id, &route_cfg, &slot)
+            .catalog_tools(route, session_id, &route_cfg, &slot, &revoked)
             .await
         {
             Ok(catalog) => catalog,
@@ -267,9 +267,17 @@ impl McpRouter {
                 let summary = card.encode_storage();
                 let waited = match on_gate {
                     OnGate::Wait => {
-                        self.gates
-                            .wait_for_mcp_approval(lease_id.0, route, request_digest, &summary)
-                            .await
+                        let asked = self.gates.wait_for_mcp_approval(
+                            lease_id.0,
+                            route,
+                            request_digest,
+                            &summary,
+                        );
+                        // A revoke ends the wait, and its gate with it.
+                        match super::unless_revoked(revoked.clone(), asked).await {
+                            Some(waited) => waited,
+                            None => return refused(McpError::RouteRevoked),
+                        }
                     }
                     OnGate::Open(_) => {
                         return match self.gates.open_gate(
@@ -312,7 +320,7 @@ impl McpRouter {
                         // The approval may have taken long: it stands only for the tool as it
                         // was when it was asked for.
                         let now = match self
-                            .catalog_tools(route, session_id, &route_cfg, &slot)
+                            .catalog_tools(route, session_id, &route_cfg, &slot, &revoked)
                             .await
                         {
                             Ok(now) => now,
@@ -396,8 +404,7 @@ impl McpRouter {
             }
         };
 
-        // Watched before the check: a revoke after it cuts the call.
-        let revoked = super::http::watch_route(route);
+        // A revoke from here on cuts the call.
         if !self
             .catalog
             .lock()

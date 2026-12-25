@@ -328,3 +328,32 @@ async fn a_call_after_the_revoke_starts_the_server_again() {
     answered(fix.call(&session, "second")).await;
     assert_eq!(fix.logged("start"), 2);
 }
+
+/// A call that waits for approval is refused by the revoke itself. An approval given after it
+/// neither starts the server nor sends the call.
+#[tokio::test]
+async fn an_approval_after_the_revoke_starts_nothing() {
+    let fix = Fixture::stdio(
+        DIRECT,
+        "lifecycle = \"keep-alive\"\ngate_tools = [\"ping\"]\n",
+    );
+    let waiting = fix.call(&fix.session(), "waiting");
+    let store = Store::open(&fix.root.join("state.db")).unwrap();
+    let gate = soon(async {
+        loop {
+            if let Some(gate) = store.list_pending_gates(now_unix_ms(), 9).unwrap().pop() {
+                return gate.id;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(fix.revoke().await, "revoke said it changed nothing");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let owner = fix.router.owner_id;
+    let decided = store.decide_gate(gate, true, owner, now_unix_ms()).unwrap();
+    not_sent(waiting).await;
+    assert_eq!(fix.logged("start"), 1, "the server was started again");
+    assert_eq!(fix.logged("call waiting"), 0);
+    assert!(!decided, "the revoked call could still be approved");
+}

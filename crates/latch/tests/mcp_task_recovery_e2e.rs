@@ -269,3 +269,39 @@ fn a_task_never_takes_an_approval_the_daemon_did_not_check() {
     );
     serve.close();
 }
+
+/// Revoking a route ends a task that waits for approval, whether a daemon runs or not. After a
+/// restart, an approval of its gate runs nothing.
+#[test]
+fn a_revoked_task_stays_revoked_after_a_restart() {
+    for daemon in [true, false] {
+        let env = Env::new();
+        env.up_with_gated_tool();
+        let mut serve = Serve::spawn(&env, "");
+        let call = serve.modern(
+            "tools/call",
+            serde_json::json!({"name": "mock__write_thing", "arguments": {"x": 1}}),
+        );
+        let task_id = call["result"]["taskId"].as_str().unwrap().to_owned();
+        let gate = env.wait_pending(1).remove(0);
+        serve.close();
+        let steps = if daemon {
+            [&["revoke", "mock"][..], &["up", "--stop"], &["up"]]
+        } else {
+            [&["up", "--stop"][..], &["revoke", "mock"], &["up"]]
+        };
+        for args in steps {
+            let out = env.run(args);
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{args:?}: {said}");
+        }
+        let gate = uuid::Uuid::from_bytes(gate.id).to_string();
+        let _ = env.run(&["approve", &gate, "--yes"]);
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(env.upstream_count(), 0, "daemon={daemon}: the task ran");
+        let mut serve = Serve::spawn(&env, "");
+        let done = serve.task(&task_id);
+        assert_eq!(done["status"], "cancelled", "daemon={daemon}: {done}");
+        serve.close();
+    }
+}
