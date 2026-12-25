@@ -1,0 +1,65 @@
+name: Setup
+
+# A new Linux user sets up latch and Browser Relay together with one pasted line,
+# pairs a phone, signs in once and approves one risky step. Anything more fails.
+# CI runs the same test for latch alone.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - .github/workflows/setup.yml
+      - scripts/test-setup.sh
+      - scripts/fresh/**
+      - scripts/install.sh
+      - docs/INSTALL.md
+      - crates/latch/src/cli/**
+      - crates/latch/src/daemon/**
+      - crates/latch/src/hub/inbox/**
+      - crates/latch/src/provider/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: setup-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  latch-and-relay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # Relay's main, so a change on either side that breaks setup shows here.
+      - uses: actions/checkout@v4
+        with:
+          repository: machineyearningengineer/browser-relay
+          path: relay
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@stable
+      - run: scripts/ci/native-deps.sh
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            relay
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo build --locked -p latch-cli
+      - name: Build the archive a Relay release would ship
+        working-directory: relay
+        run: |
+          npm ci
+          npm run build
+          cargo build --locked
+          PROFILE=debug scripts/archive.sh host out
+          npm run browsers
+      - name: Set up a fresh machine with latch and Browser Relay
+        timeout-minutes: 6
+        run: sudo BROWSER_RELAY_FULL="$(realpath relay/bin/chrome)" scripts/test-setup.sh target/debug/latch relay
