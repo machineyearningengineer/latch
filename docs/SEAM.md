@@ -795,20 +795,19 @@ names, reads `events/stream` (359-395) and applies its own
 verification-handoff policy (290-300). It stays on the direct topology (C1).
 
 **Tool names.** Relay serves these names (`tools.ts` on Relay `main`, since
-Relay #59): `get_status`, `inspect_page` and `capture_screenshot`
-(observe); `open_url`, `go_back`, `switch_tab` and `close_tab` (navigate);
+Relay #59): `get_status`, `inspect_page` and `capture_screenshot` (observe);
+`open_url`, `go_back`, `switch_tab` and `close_tab` (navigate);
 `click_element`, `click_point`, `scroll_page`, `press_key`, `type_text`,
-`fill_form` and `upload_file` (interact); `hand_off` (control);
-`run_workflow` (workflow). Relay #59 replaced the earlier `browser_*`
-names (`browser_status`, `browser_run` and the rest) without an alias,
-which broke the bare names Job Harness used. A Job Harness change that
-accepts both sets is in progress (job-harness `ddccd7c`, not yet on its
-`main`). From now on a rename keeps working for one supported window
-(Wire, Versioning: the current and previous release): Relay still accepts
-the old name in `tools/call` and in a configured tool allowlist
-(`BROWSER_RELAY_MCP_TOOLS`) without listing it in `tools/list`, names the
-rename in its release notes, and lane S updates this list in the same
-change.
+`fill_form`, `fill_password` and `upload_file` (interact); `hand_off`
+(control); `run_workflow` (workflow). Relay #59 replaced the earlier
+`browser_*` names (`browser_status`, `browser_run` and the rest) without an
+alias, which broke the bare names Job Harness used. Job Harness `main`
+accepts both sets since job-harness #80. From now on a rename keeps working
+for one supported window (Wire, Versioning: the current and previous
+release): Relay still accepts the old name in `tools/call` and in a
+configured tool allowlist (`BROWSER_RELAY_MCP_TOOLS`) without listing it in
+`tools/list`, names the rename in its release notes, and lane S updates this
+list in the same change.
 
 Both tools must:
 - keep its launcher, host pin, bare names (as above), event shape and
