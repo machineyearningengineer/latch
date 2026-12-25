@@ -17,6 +17,7 @@ on:
       - crates/latch/src/pipe/tunnel.rs
       - crates/latch/src/config.rs
       - Cargo.lock
+  workflow_call: # weekly.yml, on main
   workflow_dispatch:
 permissions:
   contents: read
@@ -102,7 +103,6 @@ jobs:
           key: formal-${{ runner.os }}-${{ hashFiles('scripts/formal-tools.sh', 'spec/tools/package-lock.json') }}
       - run: sh scripts/formal-tools.sh quint
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
       # The pinned seed's traces reach every path, so coverage is required of
       # them; the random traces explore and their coverage is reported.
       - name: Replay 200 traces from the pinned seed, and 200 random ones

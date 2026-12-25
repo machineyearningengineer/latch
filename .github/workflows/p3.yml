@@ -98,7 +98,6 @@ jobs:
           key: formal-${{ runner.os }}-${{ hashFiles('scripts/formal-tools.sh', 'spec/tools/package-lock.json') }}
       - run: sh scripts/formal-tools.sh quint
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
       # The pinned seed's traces reach every path, so coverage is required of
       # them; the random traces explore and their coverage is reported.
       - name: Replay 100 traces from the pinned seed, then 100 random ones
