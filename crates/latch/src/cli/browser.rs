@@ -14,12 +14,12 @@ use crate::custody::oauth::now_unix_ms;
 use crate::pipe::mcp::session::valid_agent;
 use crate::process::ensure_not_inside_lease;
 use crate::provider::{ProviderKey, hosts::relay_host};
-use crate::store::{AgentGrant, BrowserRevoke, Store};
+use crate::store::{AgentGrant, BrowserRevoke, Store, identity_prefix};
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
 const DEFAULT_DAYS: i64 = 30;
 const MAX_DAYS: i64 = 365;
-/// The most Identities a signed lease can name (`seam/v1`).
+/// The most Identities a signed lease can name (`seam/v1`), so the most a grant does.
 const MAX_IDENTITIES: usize = 64;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -64,6 +64,9 @@ fn run(args: &[String], hub: bool) -> Result<()> {
                 .into());
             }
             println!("granted {}", grant.id);
+            if grant.identities.iter().any(|i| identity_prefix(i).is_some()) {
+                println!("{agent} may use {}", identities(&grant));
+            }
             Ok(())
         }
         ["revoke", kind, name] => {
@@ -77,8 +80,17 @@ fn run(args: &[String], hub: bool) -> Result<()> {
             if matches!(target, BrowserRevoke::Lease(_)) && !valid_id(name) {
                 return Err(format!("invalid lease or grant ID '{name}'").into());
             }
-            let (_, cut) = open(db)?.revoke_browser(target, now)?;
-            println!("revoked {kind} {name}: {cut} live grants and leases");
+            let revoked = open(db)?.revoke_browser(target, now)?;
+            println!(
+                "revoked {kind} {name}: {} live grants and leases",
+                revoked.cut
+            );
+            for (agent, prefix) in revoked.prefixes {
+                println!(
+                    "removed {prefix} from {agent}'s grant; its leases for other Identities it \
+                     covered can last up to an hour"
+                );
+            }
             Ok(())
         }
         // A Hub does not answer relay hosts yet.
@@ -111,7 +123,7 @@ fn run(args: &[String], hub: bool) -> Result<()> {
             Ok(())
         }
         _ => Err(
-            "usage: browser [grant <agent> --identity <a,b> [--observe] [--direct] [--days <n>] \
+            "usage: browser [grant <agent> --identity <a,b,prefix*> [--observe] [--direct] [--days <n>] \
              | revoke <lease|agent|identity> <name> | key | trust <relay host public key> \
              | untrust <key ID>]"
                 .into(),
@@ -135,7 +147,7 @@ fn list(store: &Store, now: i64) -> Result<()> {
             "{}  {}  identities {}  {}{}  expires in {} days",
             g.id,
             g.agent,
-            g.identities.join(","),
+            identities(&g),
             g.scopes.join(","),
             if g.direct { "  direct" } else { "" },
             (g.expires_at_ms - now + DAY_MS - 1) / DAY_MS,
@@ -145,6 +157,20 @@ fn list(store: &Store, now: i64) -> Result<()> {
         println!("relay host {}", host.kid);
     }
     Ok(())
+}
+
+/// The exact names, then each prefix in words.
+fn identities(grant: &AgentGrant) -> String {
+    let exact = grant.exact_identities();
+    let mut parts = Vec::new();
+    if !exact.is_empty() {
+        parts.push(exact.join(","));
+    }
+    let prefixes = grant.identities.iter().filter_map(|i| identity_prefix(i));
+    parts.extend(
+        prefixes.map(|p| format!("every Identity starting with {p}, including later ones")),
+    );
+    parts.join(" and ")
 }
 
 fn parse_grant(agent: &str, options: &[&str], now: i64) -> Result<AgentGrant> {
@@ -158,7 +184,14 @@ fn parse_grant(agent: &str, options: &[&str], now: i64) -> Result<AgentGrant> {
         match *option {
             "--identity" => {
                 for name in it.next().ok_or("missing Identity")?.split(',') {
-                    if !valid_identity(name) {
+                    if name.contains('*') && !identity_prefix(name).is_some_and(valid_identity) {
+                        return Err(format!(
+                            "invalid Identity prefix '{name}': '*' goes only at the end, after at \
+                             least one character"
+                        )
+                        .into());
+                    }
+                    if !valid_identity(identity_prefix(name).unwrap_or(name)) {
                         return Err(format!("invalid Identity name '{name}'").into());
                     }
                     if !identities.iter().any(|i| i == name) {
