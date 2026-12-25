@@ -161,6 +161,10 @@ if [ -n "$relay" ]; then
     as env PKG="$home/.local/share/browser-relay/current" ORIGIN=https://fresh.tail.ts.net \
       PORT="$viewer_port" "$work/node" "$work/fresh-device.mjs" "$@"
   }
+  # Relay's service starts its viewer a moment after setup returns, sooner than a
+  # person could tap the link, but not always sooner than this test does.
+  for _ in $(seq 150); do (: < "/dev/tcp/127.0.0.1/$viewer_port") 2>/dev/null && break; sleep 0.2; done
+  (: < "/dev/tcp/127.0.0.1/$viewer_port") 2>/dev/null || fail "the viewer is not listening 30 seconds after setup"
   # The phone's one tap on the link the inbox gave it.
   around phone "$phone" viewer "$work/state/invite"
   device pair "$work/state/invite" "$work/state/viewer-key" >/dev/null
