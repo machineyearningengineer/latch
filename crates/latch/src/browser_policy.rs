@@ -193,7 +193,9 @@ pub fn decide(
     let (level, relaxation) = level_for(store, op.identity, now_ms)?;
     drop(snapshot);
     let facts = Facts {
-        site_granted: !granted.is_empty(),
+        // At `strict` any grant marks the site as granted. At `default` a grant covers only its
+        // own class, so leave to open pages on a site is not leave to type there.
+        site_granted: level == Level::Strict && !granted.is_empty(),
         standing_grant: granted.iter().any(|c| c == class_name),
         adapter: op.evidence.is_some(),
         password_field: op.password_field,

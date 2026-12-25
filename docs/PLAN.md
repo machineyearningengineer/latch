@@ -281,7 +281,9 @@ Implements SEAM.md C3.
 
   As built, the decision itself: `latch_kernel::browser::decide` (pure,
   no I/O) passes all of S2's `policy-matrix.json` vectors. A class grant
-  counts only at `default`; at `strict` only a granted site opens anything.
+  counts only at `default`, and covers only its own class: leave to open
+  pages on a site is not leave to type there. At `strict` only a site with a
+  grant, of any class, opens anything.
   Latch's side is `browser_policy.rs` over `store/browser.rs`: standing
   grants (30 days, per agent, Identity, origin and class), a person's
   expiring relaxations by Identity or route, each Identity's base level,
