@@ -22,6 +22,9 @@ CREATE TABLE IF NOT EXISTS custody_machine (
 ) STRICT;
 ";
 
+pub const REPLACE_ACCOUNT_SECRET: &str = "INSERT INTO account_secrets (account_id, generation, ciphertext, rotated_at_ms) \
+     VALUES (?1, 1, ?2, ?3) ON CONFLICT (account_id) DO UPDATE \
+     SET generation = generation + 1, ciphertext = excluded.ciphertext, rotated_at_ms = excluded.rotated_at_ms";
 pub const INSERT_FENCE: &str = "INSERT INTO custody_fences (account_id, transfer_id, destination, hub_alias, ciphertext, created_at_ms) \
      VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
 pub const SELECT_FENCE: &str = "SELECT account_id, transfer_id, destination, hub_alias, ciphertext, created_at_ms \
@@ -37,6 +40,11 @@ pub const INSERT_MACHINE: &str = "INSERT OR IGNORE INTO custody_machine (one, id
 pub const SELECT_MACHINE: &str = "SELECT id FROM custody_machine WHERE one = 1";
 
 pub const MOVE_QUERIES: &[RegisteredQuery] = &[
+    RegisteredQuery {
+        name: "REPLACE_ACCOUNT_SECRET",
+        sql: REPLACE_ACCOUNT_SECRET,
+        explainable: false,
+    },
     RegisteredQuery {
         name: "INSERT_FENCE",
         sql: INSERT_FENCE,

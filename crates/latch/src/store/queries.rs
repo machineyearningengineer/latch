@@ -85,7 +85,7 @@ pub const INSERT_ACCOUNT_SECRET: &str = "INSERT INTO account_secrets (account_id
 
 pub const CAS_UPDATE_ACCOUNT_SECRET: &str = "UPDATE account_secrets \
      SET generation = generation + 1, ciphertext = ?2, rotated_at_ms = ?3 \
-     WHERE account_id = ?1 AND generation = ?4";
+     WHERE account_id = ?1 AND generation = ?4 AND ciphertext = ?5";
 
 pub const DELETE_ACCOUNT_SECRET: &str = "DELETE FROM account_secrets WHERE account_id = ?1";
 

@@ -49,6 +49,13 @@ pub struct ApiKeySecret {
     pub header_prefix: String,
 }
 
+impl ApiKeySecret {
+    /// Whether an unsealed secret is an API key as `latch add` stores it.
+    pub(crate) fn is_in(secret: &[u8]) -> bool {
+        serde_json::from_slice::<Self>(secret).is_ok()
+    }
+}
+
 /// Options for adding a single API-key HTTP route.
 #[derive(Debug, Clone)]
 pub struct AddApiKeySpec {

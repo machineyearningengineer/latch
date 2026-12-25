@@ -354,7 +354,7 @@ impl Drop for Forget {
 mod tests {
     use super::*;
     use crate::custody::oauth::now_unix_ms;
-    use crate::store::{CasOutcome, UpsertAccount};
+    use crate::store::UpsertAccount;
 
     /// A cancel holds while its route is unrevoked and its credential is the one the call
     /// carried, not one logged in again.
@@ -378,15 +378,12 @@ mod tests {
                 now_ms: now_unix_ms(),
             })
             .unwrap();
-        let first = store
+        store
             .put_or_cas_secret(account.id, None, b"sealed-1", now_unix_ms())
+            .unwrap()
+            .stored()
             .unwrap();
-        let CasOutcome::Updated {
-            new_generation: generation,
-        } = first
-        else {
-            return assert!(matches!(first, CasOutcome::Updated { .. }));
-        };
+        let first = store.get_secret(account.id).unwrap().unwrap();
         let carried = |secret: &[u8]| Standing {
             db: db.clone(),
             owner,
@@ -401,7 +398,7 @@ mod tests {
 
         // Revoked, then logged in again: the cancel's credential is gone.
         store
-            .put_or_cas_secret(account.id, Some(generation), b"sealed-2", now_unix_ms())
+            .put_or_cas_secret(account.id, Some(&first), b"sealed-2", now_unix_ms())
             .unwrap()
             .stored()
             .unwrap();

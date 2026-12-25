@@ -22,11 +22,13 @@ use latch_kernel::brand::APP_NAME;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::add::ApiKeySecret;
 use crate::config::{RouteKind, StatePaths};
+use crate::custody::crypto::MasterKey;
 use crate::custody::oauth::now_unix_ms;
 use crate::custody::refresh::{AccountLock, RefreshCoordinator};
 use crate::store::custody_moves::{Decision, Destination, Fence};
-use crate::store::{Store, StoreError};
+use crate::store::{AccountRow, Store, StoreError};
 
 /// How long a move waits, over all its accounts, for refreshes under way: long enough for a
 /// provider to answer, and shorter than a receiver waits for its bundle.
@@ -50,6 +52,14 @@ pub(crate) fn settle_command(destination: &Destination, route: &str) -> String {
             "`{APP_NAME} send --move-oauth --route {route}`, received by the same machine as before"
         ),
     }
+}
+
+/// Why a key does not move as a login: the other machine could not use it, and this one would
+/// delete its copy.
+pub(crate) fn key_on_oauth_route(route: &str) -> String {
+    format!(
+        "'{route}' is an oauth2 route but has an API key, which can't move as a login. Change its kind back in the config and let the daemon load it, then try again"
+    )
 }
 
 fn earlier_move(destination: &Destination, route: &str) -> String {
@@ -77,7 +87,11 @@ pub(crate) fn failed(error: &str, moved: &[String], not_moved: &[NotMoved]) -> S
 /// Ends the route's fence without an answer: its token may be used here again, though the other
 /// machine may have it. False if it isn't fenced.
 pub(crate) async fn take_back(paths: &StatePaths, route: &String) -> Result<bool, String> {
-    let moving = Moving::lock(paths, [route]).await?;
+    // Any fence counts, whatever kind its route has now.
+    let held = accounts(paths, [route], |store, account| {
+        Ok(store.fence_of(account.id)?.is_some() && store.get_secret(account.id)?.is_none())
+    })?;
+    let moving = Moving::lock_accounts(paths, held).await?;
     let Some(token) = moving.tokens.first() else {
         return Ok(false);
     };
@@ -115,7 +129,18 @@ impl Moving {
         paths: &StatePaths,
         routes: impl IntoIterator<Item = &'a String>,
     ) -> Result<Self, String> {
-        let accounts = oauth_accounts(paths, routes)?;
+        let oauth = accounts(paths, routes, |store, account| {
+            Ok(account.parsed_kind() == Some(RouteKind::Oauth2)
+                && (store.get_secret(account.id)?.is_some()
+                    || store.fence_of(account.id)?.is_some()))
+        })?;
+        Self::lock_accounts(paths, oauth).await
+    }
+
+    async fn lock_accounts(
+        paths: &StatePaths,
+        accounts: Vec<(String, [u8; 16])>,
+    ) -> Result<Self, String> {
         if accounts.is_empty() {
             return Ok(Self::default());
         }
@@ -144,6 +169,29 @@ impl Moving {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.tokens.is_empty()
+    }
+
+    /// Fails if one of them is an API key, before anything is held or sent. What can't be opened
+    /// is reported when it is read to be sent.
+    pub(crate) fn refuse_keys(
+        &self,
+        paths: &StatePaths,
+        master_key: &MasterKey,
+    ) -> Result<(), String> {
+        if self.tokens.is_empty() {
+            return Ok(());
+        }
+        let store = Store::open(&paths.db_file).map_err(|e| e.to_string())?;
+        for token in &self.tokens {
+            let stored = store.get_secret(token.account_id);
+            if let Some(row) = stored.map_err(|e| e.to_string())?
+                && let Ok(secret) = master_key.unseal(&token.account_id, &row.ciphertext)
+                && ApiKeySecret::is_in(secret.as_slice())
+            {
+                return Err(key_on_oauth_route(&token.route));
+            }
+        }
+        Ok(())
     }
 
     /// Moves none of the tokens, for one reason.
@@ -329,9 +377,11 @@ impl Moving {
     }
 }
 
-fn oauth_accounts<'a>(
+/// The accounts of those of `routes` that `chosen` picks.
+fn accounts<'a>(
     paths: &StatePaths,
     routes: impl IntoIterator<Item = &'a String>,
+    chosen: impl Fn(&Store, &AccountRow) -> Result<bool, StoreError>,
 ) -> Result<Vec<(String, [u8; 16])>, String> {
     if !paths.db_file.is_file() {
         return Ok(Vec::new());
@@ -342,9 +392,7 @@ fn oauth_accounts<'a>(
         let mut accounts = Vec::new();
         for route in routes {
             if let Some(account) = store.get_account(owner, route)?
-                && account.parsed_kind() == Some(RouteKind::Oauth2)
-                && (store.get_secret(account.id)?.is_some()
-                    || store.fence_of(account.id)?.is_some())
+                && chosen(&store, &account)?
             {
                 accounts.push((route.clone(), account.id));
             }

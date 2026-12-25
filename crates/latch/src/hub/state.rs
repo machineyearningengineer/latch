@@ -20,6 +20,7 @@ use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
 use crate::budget::BudgetManager;
+use crate::custody::OAuthTokenSet;
 use crate::custody::crypto::{MasterKey, load_hub_master_key};
 use crate::custody::oauth::now_unix_ms;
 use crate::custody::refresh::RefreshCoordinator;
@@ -595,6 +596,13 @@ impl HubState {
                     .map_err(|_| "invalid api-key header value".to_owned())?;
                     val.set_sensitive(true);
                     return Ok(Some((name, val)));
+                }
+                // An older version could store one as a key.
+                if OAuthTokenSet::is_in(raw.as_slice()) {
+                    return Err(format!(
+                        "what is stored for '{}' is a login, not a key; push the route again",
+                        route_cfg.key
+                    ));
                 }
                 let secret_str = std::str::from_utf8(raw.as_slice())
                     .map_err(|_| "non-utf8 secret".to_owned())?;

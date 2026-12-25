@@ -375,28 +375,25 @@ impl Store {
             .map_err(StoreError::from)
     }
 
-    /// Stores initial secret or atomically rotates via `BEGIN IMMEDIATE` + `generation` CAS.
+    /// Stores an initial secret, or atomically replaces the one the caller read. Its generation
+    /// alone does not name it: a secret deleted and entered again starts at 1.
     pub fn put_or_cas_secret(
         &mut self,
         account_id: [u8; 16],
-        expected_generation: Option<i64>,
+        expected: Option<&SealedSecretRow>,
         ciphertext: &[u8],
         now_ms: i64,
     ) -> Result<CasOutcome, StoreError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let outcome = match expected_generation {
+        let outcome = match expected {
             None => {
                 // Replace if absent; if already present, caller had a stale None view -> Conflict.
-                let existing: Option<i64> = tx
-                    .query_row(
-                        queries::SELECT_ACCOUNT_SECRET,
-                        params![account_id.as_slice()],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                if existing.is_some() {
+                let existing = tx
+                    .prepare(queries::SELECT_ACCOUNT_SECRET)?
+                    .exists([account_id.as_slice()])?;
+                if existing {
                     CasOutcome::Conflict
                 } else {
                     tx.execute(
@@ -406,14 +403,20 @@ impl Store {
                     CasOutcome::Updated { new_generation: 1 }
                 }
             }
-            Some(expected_gen) => {
+            Some(old) => {
                 let updated = tx.execute(
                     queries::CAS_UPDATE_ACCOUNT_SECRET,
-                    params![account_id.as_slice(), ciphertext, now_ms, expected_gen],
+                    params![
+                        account_id.as_slice(),
+                        ciphertext,
+                        now_ms,
+                        old.generation,
+                        old.ciphertext
+                    ],
                 )?;
                 if updated == 1 {
                     CasOutcome::Updated {
-                        new_generation: expected_gen + 1,
+                        new_generation: old.generation + 1,
                     }
                 } else {
                     CasOutcome::Conflict
@@ -634,33 +637,6 @@ fn get_account(
     .transpose()
 }
 
-/// Stores the secret over whatever the account has.
-fn put_secret(
-    tx: &rusqlite::Transaction<'_>,
-    account_id: [u8; 16],
-    ciphertext: &[u8],
-    now_ms: i64,
-) -> rusqlite::Result<()> {
-    let generation: Option<i64> = tx
-        .query_row(
-            queries::SELECT_ACCOUNT_SECRET,
-            params![account_id.as_slice()],
-            |row| row.get(0),
-        )
-        .optional()?;
-    match generation {
-        None => tx.execute(
-            queries::INSERT_ACCOUNT_SECRET,
-            params![account_id.as_slice(), ciphertext, now_ms],
-        )?,
-        Some(generation) => tx.execute(
-            queries::CAS_UPDATE_ACCOUNT_SECRET,
-            params![account_id.as_slice(), ciphertext, now_ms, generation],
-        )?,
-    };
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -695,17 +671,18 @@ mod tests {
                 .unwrap(),
             CasOutcome::Conflict
         );
+        let first = store.get_secret(acct.id).unwrap().unwrap();
         // Valid CAS rotation advances generation 1 -> 2.
         assert_eq!(
             store
-                .put_or_cas_secret(acct.id, Some(1), b"ct-v2", 1_003)
+                .put_or_cas_secret(acct.id, Some(&first), b"ct-v2", 1_003)
                 .unwrap(),
             CasOutcome::Updated { new_generation: 2 }
         );
         // Stale generation 1 now conflicts.
         assert_eq!(
             store
-                .put_or_cas_secret(acct.id, Some(1), b"ct-stale", 1_004)
+                .put_or_cas_secret(acct.id, Some(&first), b"ct-stale", 1_004)
                 .unwrap(),
             CasOutcome::Conflict
         );

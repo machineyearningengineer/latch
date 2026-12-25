@@ -23,7 +23,9 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 use uuid::Uuid;
 
-use crate::custody::moving::NotMoved;
+use crate::add::ApiKeySecret;
+use crate::custody::OAuthTokenSet;
+use crate::custody::moving::{NotMoved, key_on_oauth_route};
 use crate::custody::oauth::now_unix_ms;
 use crate::hub::config::HubRouteConfig;
 use crate::hub::proxy::{authenticate_dpop_request, json_error};
@@ -622,6 +624,21 @@ fn validate_push_spec(spec: &PushRouteSpec) -> Result<(), String> {
             spec.key
         ));
     }
+    // An older laptop sends one so after its route's kind was changed. As a key it would go
+    // to the upstream whole, refresh token included.
+    if let Some(secret) = &spec.secret_value
+        && spec.credential_kind != CredentialKind::Oauth2
+        && OAuthTokenSet::is_in(secret.as_bytes())
+    {
+        return Err(format!("the key for '{}' is a login, not a key", spec.key));
+    }
+    // Taken as a login, it would work nowhere, and the laptop would delete its copy.
+    if let Some(secret) = &spec.secret_value
+        && spec.credential_kind == CredentialKind::Oauth2
+        && ApiKeySecret::is_in(secret.as_bytes())
+    {
+        return Err(key_on_oauth_route(&spec.key));
+    }
     Ok(())
 }
 
@@ -740,6 +757,26 @@ fn json_ok<T: Serialize>(val: &T) -> Response<ProxyBody> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_login_pushed_as_a_key_is_refused() {
+        let login = r#"{"access_token":"at","token_type":"Bearer","client_id":"c","token_endpoint":"https://mcp.example/token","token_endpoint_auth_method":"none","issuer":"https://mcp.example"}"#;
+        let check = |secret: &str| {
+            let spec = serde_json::json!({
+                "key": "linear",
+                "url": "https://mcp.example/mcp",
+                "credential_kind": "api-key",
+                "secret_value": secret,
+            });
+            validate_push_spec(&serde_json::from_value(spec).unwrap())
+        };
+        assert!(check(login).unwrap_err().contains("is a login"));
+        assert!(check("key-1").is_ok());
+        let unset = serde_json::json!({
+            "key": "linear", "url": "https://mcp.example/mcp", "secret_value": login,
+        });
+        assert!(validate_push_spec(&serde_json::from_value(unset).unwrap()).is_err());
+    }
 
     /// A laptop pushes no argument rules, so the Hub's own must survive a push.
     #[test]

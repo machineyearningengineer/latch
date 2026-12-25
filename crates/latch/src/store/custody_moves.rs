@@ -14,7 +14,7 @@ use uuid::Uuid;
 use super::queries as q;
 use super::queries_custody::{
     DELETE_FENCE, INSERT_DECISION, INSERT_FENCE, INSERT_MACHINE, LIST_FENCES, MOVES_DDL,
-    SELECT_DECISION, SELECT_FENCE, SELECT_MACHINE,
+    REPLACE_ACCOUNT_SECRET, SELECT_DECISION, SELECT_FENCE, SELECT_MACHINE,
 };
 use super::{AccountRow, Store, StoreError, UpsertAccount};
 
@@ -206,7 +206,7 @@ impl Store {
         receiving.commit()
     }
 
-    /// Deletes stored secret material for `account_id` (used on revoke/logout), a token fenced
+    /// Deletes whatever is stored for `account_id`, a key too, and a token fenced
     /// for a move included.
     pub fn delete_secret(&self, account_id: [u8; 16]) -> Result<bool, StoreError> {
         self.conn.execute_batch(MOVES_DDL)?;
@@ -218,15 +218,26 @@ impl Store {
         Ok(fenced + stored > 0)
     }
 
-    /// Deletes the account's login, stored or held for a move. An API key stays: revoking a route
-    /// ends what was signed in, not what a person entered. An earlier build could leave a held
-    /// login beside a key.
-    pub(crate) fn revoke_login(&self, account: &AccountRow) -> Result<bool, StoreError> {
-        if account.kind == "oauth2" {
-            return self.delete_secret(account.id);
-        }
+    /// Deletes a token held for a move, and what is stored too if that `is_login`. `seen` is what
+    /// the caller read. None if something else is stored by now, and nothing changed.
+    pub(crate) fn end_login(
+        &self,
+        account_id: [u8; 16],
+        seen: Option<&[u8]>,
+        is_login: bool,
+    ) -> Result<Option<bool>, StoreError> {
         self.conn.execute_batch(MOVES_DDL)?;
-        Ok(self.conn.execute(DELETE_FENCE, [account.id.as_slice()])? > 0)
+        // Its first statement writes, so no move can hold the token, or put it back, in between.
+        let tx = self.conn.unchecked_transaction()?;
+        let mut ended = tx.execute(DELETE_FENCE, [account_id.as_slice()])?;
+        if token(&tx, account_id)?.as_deref() != seen {
+            return Ok(None);
+        }
+        if is_login {
+            ended += tx.execute(q::DELETE_ACCOUNT_SECRET, [account_id.as_slice()])?;
+        }
+        tx.commit()?;
+        Ok(Some(ended > 0))
     }
 
     /// Starts taking what another machine sent. Nothing is stored until [`Receiving::commit`].
@@ -301,7 +312,10 @@ impl Receiving<'_> {
         ciphertext: &[u8],
         now_ms: i64,
     ) -> Result<(), StoreError> {
-        super::put_secret(&self.tx, account_id, ciphertext, now_ms)?;
+        self.tx.execute(
+            REPLACE_ACCOUNT_SECRET,
+            params![account_id.as_slice(), ciphertext, now_ms],
+        )?;
         self.tx.execute(DELETE_FENCE, [account_id.as_slice()])?;
         Ok(())
     }

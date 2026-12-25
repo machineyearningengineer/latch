@@ -9,6 +9,7 @@ pub mod refresh;
 #[cfg(not(target_os = "macos"))]
 mod service_key;
 
+use std::cell::LazyCell;
 use std::fmt;
 use std::io::{IsTerminal, Write};
 
@@ -16,8 +17,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
+use crate::add::ApiKeySecret;
 use crate::process::scrubbed_command;
-use crate::store::StoreError;
+use crate::store::{AccountRow, Store, StoreError};
 
 /// Distinct CLI exit code when a non-interactive call requires `latch login <server>`.
 pub const AUTH_REQUIRED_EXIT_CODE: u8 = 10;
@@ -76,6 +78,57 @@ pub struct OAuthTokenSet {
     pub token_endpoint: String,
     pub token_endpoint_auth_method: String,
     pub issuer: String,
+}
+
+impl OAuthTokenSet {
+    /// Whether an unsealed secret is a login and not an API key. What is stored says so: a
+    /// route's kind can be edited in the config while its login stays.
+    pub(crate) fn is_in(secret: &[u8]) -> bool {
+        serde_json::from_slice::<Self>(secret).is_ok()
+    }
+}
+
+/// Deletes the account's login, stored or held for a move. An API key stays: revoking a route
+/// ends what was signed in, not what a person entered. An earlier build could leave a held
+/// login beside a key.
+pub(crate) fn revoke_login(
+    store: &Store,
+    account: &AccountRow,
+    master_key: impl FnOnce() -> Result<crypto::MasterKey, CustodyError>,
+) -> Result<bool, CustodyError> {
+    let oauth = account.kind == "oauth2";
+    let master_key = LazyCell::new(master_key);
+    // Repeated if what is stored changed since it was read, as when a refresh ended or a move
+    // held it or put it back.
+    loop {
+        let Some(row) = store.get_secret(account.id)? else {
+            if let Some(ended) = store.end_login(account.id, None, false)? {
+                return Ok(ended);
+            }
+            continue;
+        };
+        let opened = match &*master_key {
+            Ok(key) => key
+                .unseal(&account.id, &row.ciphertext)
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        let is_login = match &opened {
+            Ok(secret) if oauth => !ApiKeySecret::is_in(secret.as_slice()),
+            Ok(secret) => OAuthTokenSet::is_in(secret.as_slice()),
+            // On an `oauth2` route, what can't be opened counts as a login.
+            Err(_) => oauth,
+        };
+        let ended = store.end_login(account.id, Some(&row.ciphertext), is_login)?;
+        let Some(ended) = ended else { continue };
+        return match opened {
+            Err(e) if !is_login => Err(CustodyError::Crypto(format!(
+                "could not tell whether what is stored for '{}' is a login, so it was kept; the route's leases and sessions were stopped: {e}",
+                account.route_key
+            ))),
+            _ => Ok(ended),
+        };
+    }
 }
 
 /// Names the client and provider; never prints a token or the client secret.
@@ -199,3 +252,7 @@ mod tests {
         assert!(!["", "\n", "n\n", "no", "yn", "ok"].into_iter().any(is_yes));
     }
 }
+
+#[cfg(test)]
+#[path = "revoke_tests.rs"]
+mod revoke_tests;

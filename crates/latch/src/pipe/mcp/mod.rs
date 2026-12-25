@@ -571,7 +571,9 @@ impl McpRouter {
         // Every session's pin on the route, not only the shared one.
         let cleared_session = store.delete_route_upstream_sessions(route)? > 0;
         let cleared_secret = match store.get_account(self.owner_id, route)? {
-            Some(account) => store.revoke_login(&account)?,
+            Some(account) => {
+                crate::custody::revoke_login(&store, &account, || Ok(self.master_key.clone()))?
+            }
             None => false,
         };
         Ok(killed || cleared_session || cleared_secret)
