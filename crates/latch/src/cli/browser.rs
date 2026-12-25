@@ -86,7 +86,10 @@ fn run(args: &[String], hub: bool) -> Result<()> {
                 revoked.cut
             );
             for (agent, prefix) in revoked.prefixes {
-                println!("{agent} can no longer get a new lease through {prefix}");
+                println!(
+                    "removed {prefix} from {agent}'s grant; its leases for other Identities it \
+                     covered can last up to an hour"
+                );
             }
             Ok(())
         }

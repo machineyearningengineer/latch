@@ -140,7 +140,8 @@ fn a_prefix_is_shown_in_words_and_goes_with_an_identity_it_covers() {
     assert_eq!(
         said,
         "revoked identity jobs-app-x: 1 live grants and leases\n\
-         jobs can no longer get a new lease through jobs-*\n"
+         removed jobs-* from jobs's grant; its leases for other Identities it covered can \
+         last up to an hour\n"
     );
     let left = home.store().agent_grant("jobs").unwrap().unwrap();
     assert_eq!(left.identities, ["work"]);
