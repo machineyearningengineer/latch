@@ -1,4 +1,5 @@
 use super::*;
+use crate::local_clone::{ExportTo, LocalExportOptions, prepare_local_bundle};
 use crate::store::UpsertAccount;
 
 /// A laptop with an OAuth account per route, each holding `sealed-1`.
@@ -162,5 +163,31 @@ async fn a_failed_delete_is_not_a_move() {
     let (moved, not_moved) = moving.delete_copied(&broken);
     assert!(moved.is_empty());
     assert!(not_moved[0].reason.contains("revoke linear"));
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+/// An API key on a route whose kind was changed to `oauth2` is not a login. It is refused before
+/// it is held, so it works here throughout.
+#[tokio::test]
+async fn an_api_key_does_not_move_as_a_login() {
+    let (paths, ids) = laptop(&["linear"]);
+    let config = "[routes.linear]\nkind = \"oauth2\"\nurl = \"https://mcp.example/mcp\"\n";
+    std::fs::write(&paths.config_file, config).unwrap();
+    let key = MasterKey::generate().unwrap();
+    let secret = br#"{"value":"k","header_name":"authorization","header_prefix":""}"#;
+    let sealed = key.seal(&ids[0], secret).unwrap();
+    let mut store = Store::open(&paths.db_file).unwrap();
+    store.replace_secret(ids[0], &sealed, 2).unwrap();
+
+    let opts = LocalExportOptions {
+        move_oauth: true,
+        ..Default::default()
+    };
+    for to in [ExportTo::Archive, ExportTo::Peer(Ok(&hub()))] {
+        let refused = prepare_local_bundle(&paths, &key, &opts, to).await;
+        assert!(refused.err().unwrap().contains("has an API key"));
+        assert!(store.fence_of(ids[0]).unwrap().is_none());
+        assert_eq!(held(&paths, ids[0]).as_ref(), Some(&sealed));
+    }
     let _ = std::fs::remove_dir_all(&paths.root);
 }

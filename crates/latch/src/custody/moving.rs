@@ -22,7 +22,9 @@ use latch_kernel::brand::APP_NAME;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::add::ApiKeySecret;
 use crate::config::{RouteKind, StatePaths};
+use crate::custody::crypto::MasterKey;
 use crate::custody::oauth::now_unix_ms;
 use crate::custody::refresh::{AccountLock, RefreshCoordinator};
 use crate::store::custody_moves::{Decision, Destination, Fence};
@@ -56,7 +58,7 @@ pub(crate) fn settle_command(destination: &Destination, route: &str) -> String {
 /// delete its copy.
 pub(crate) fn key_on_oauth_route(route: &str) -> String {
     format!(
-        "'{route}' is an oauth2 route but has an API key, which can't move as a login. Change its kind back in the config, then try again"
+        "'{route}' is an oauth2 route but has an API key, which can't move as a login. Change its kind back in the config and let the daemon load it, then try again"
     )
 }
 
@@ -167,6 +169,29 @@ impl Moving {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.tokens.is_empty()
+    }
+
+    /// Fails if one of them is an API key, before anything is held or sent. What can't be opened
+    /// is reported when it is read to be sent.
+    pub(crate) fn refuse_keys(
+        &self,
+        paths: &StatePaths,
+        master_key: &MasterKey,
+    ) -> Result<(), String> {
+        if self.tokens.is_empty() {
+            return Ok(());
+        }
+        let store = Store::open(&paths.db_file).map_err(|e| e.to_string())?;
+        for token in &self.tokens {
+            let stored = store.get_secret(token.account_id);
+            if let Some(row) = stored.map_err(|e| e.to_string())?
+                && let Ok(secret) = master_key.unseal(&token.account_id, &row.ciphertext)
+                && ApiKeySecret::is_in(secret.as_slice())
+            {
+                return Err(key_on_oauth_route(&token.route));
+            }
+        }
+        Ok(())
     }
 
     /// Moves none of the tokens, for one reason.
