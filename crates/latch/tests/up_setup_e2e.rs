@@ -68,6 +68,15 @@ esac
 /// The inbox's port is the machine's, so one test at a time.
 static PORT: Mutex<()> = Mutex::new(());
 
+/// Browser Relay: `$S/relay` holds its answer. An older one knows no `--latch`.
+const RELAY: &str = r#"#!/bin/sh
+S=${0%/bin/*}
+[ -f "$S/relay" ] || { echo "up takes only --session" >&2; exit 1; }
+[ "$1 $2" = "up --latch" ] && [ ${#3} = 43 ] || exit 1
+echo "the policy is on" >&2
+cat "$S/relay"
+"#;
+
 struct Machine {
     dir: tempfile::TempDir,
     _port: MutexGuard<'static, ()>,
@@ -336,6 +345,78 @@ fn what_is_missing_is_named() {
     let (ok, said) = machine.latch(&["doctor"]);
     assert!(!ok, "{said}");
     assert!(said.contains("no phone is paired"), "{said}");
+}
+
+/// Browser Relay goes behind latch's one server, and what the person took back stays so.
+#[test]
+fn the_browser_comes_with_it() {
+    use base64::Engine as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    let machine = Machine::new();
+    let program = machine.path("bin/browser-relay");
+    std::fs::write(&program, RELAY).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let config = "home/.latch/config.toml";
+    machine.write(config, "[defaults]\n");
+    let (ok, said) = machine.latch(&["up", "--setup"]);
+    assert!(!ok && said.contains("If it is an older version"), "{said}");
+    assert!(!machine.read(config).contains("routes"), "{said}");
+    let (ok, said) = machine.latch(&["doctor"]);
+    assert!(
+        !ok && said.contains("Browser Relay is installed, but"),
+        "{said}"
+    );
+
+    let host = ed25519_dalek::SigningKey::from_bytes(&[5; 32]);
+    let host =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(host.verifying_key().to_bytes());
+    let answer = |origin: &str, pair: &str, restart: bool| {
+        format!(r#"{{"host_key":"{host}","origin":"{origin}","pair":{pair},"restart":{restart}}}"#)
+    };
+    let viewer = "https://box.tail.ts.net";
+    machine.write(
+        "relay",
+        &answer(viewer, r#""https://box.tail.ts.net/#once""#, false),
+    );
+    let (ok, said) = machine.latch(&["up", "--setup"]);
+    assert!(ok, "{said}");
+    assert!(
+        said.contains("claude-code, codex, cursor may use it for 30 days"),
+        "{said}"
+    );
+    assert!(
+        !said.contains("#once"),
+        "the link goes to the phone only: {said}"
+    );
+    let routes = machine.read(config);
+    for part in ["lease_channel = true", &program.display().to_string()] {
+        assert!(routes.contains(part), "no '{part}' in: {routes}");
+    }
+    assert!(
+        machine
+            .read("home/.latch/inbox.json")
+            .contains(r#""viewer": "https://box.tail.ts.net""#)
+    );
+
+    // Again, once a phone is paired: nothing changes, and a revoked agent stays out.
+    pair_a_phone(&machine.path("home"));
+    let (ok, said) = machine.latch(&["browser", "revoke", "agent", "codex"]);
+    assert!(ok, "{said}");
+    machine.write("relay", &answer(viewer, "null", false));
+    let before = (machine.state(), machine.read(config));
+    let (ok, said) = machine.latch(&["up", "--setup"]);
+    assert!(ok, "{said}");
+    assert!(said.contains("codex may not use it any more"), "{said}");
+    assert!(!said.contains("for 30 days"), "{said}");
+    assert_eq!((machine.state(), machine.read(config)), before);
+
+    // An address that is not this machine's own is never taken from Relay.
+    machine.write("host", "new");
+    machine.write("relay", &answer("https://elsewhere.test", "null", true));
+    let (ok, said) = machine.latch(&["up", "--setup"]);
+    assert!(!ok && said.contains("restart it to finish"), "{said}");
+    assert!(said.contains("have no link"), "{said}");
+    assert!(!machine.read("home/.latch/inbox.json").contains("viewer"));
 }
 
 /// The address follows the machine: a new name, or one of the person's own.

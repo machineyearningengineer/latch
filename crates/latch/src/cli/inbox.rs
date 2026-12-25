@@ -33,6 +33,7 @@ pub(super) fn parse(args: &[String]) -> Option<InboxCtl> {
     match (action.as_str(), operands.as_slice()) {
         ("pair", []) => Some(InboxCtl::Pair {
             label: flag_value(rest, "--label").unwrap_or_else(|| "phone".to_owned()),
+            viewer: None,
         }),
         ("devices", []) => Some(InboxCtl::Devices),
         ("unpair", [kid]) => Some(InboxCtl::Unpair { kid: kid.clone() }),

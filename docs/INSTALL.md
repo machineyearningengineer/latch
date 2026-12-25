@@ -20,6 +20,15 @@ after v0.2.1. It does this, and says what it did:
   and a route you made yourself is left alone
 - shows a code that pairs your phone
 
+With [Browser Relay](https://github.com/machineyearningengineer/browser-relay)
+installed, the same command also gives your agents a browser:
+
+- the browser comes through the `latch` server, so agents get no second entry
+- the agents found here may use Relay's default browser for 30 days. Relay's
+  action policy is on, so opening a new site or submitting a form waits for you
+- a phone that pairs here gets a **Connect the browser** link to the viewer, for
+  steps only you can do, such as signing in
+
 Open the address on the phone and enter the code. Then tap **Create passkey**,
 keep the recovery code it shows somewhere other than the phone, and tap **Turn
 on notifications**.
@@ -40,6 +49,7 @@ forward that address to the loopback port it names.
 | See paired devices | `latch inbox devices` |
 | Remove a lost device | `latch inbox unpair <ID>`, or **Unpair** on another paired device |
 | Get a new recovery code | **New recovery code** in the inbox, with the passkey |
+| Stop an agent using the browser | `latch browser revoke agent <name>` |
 | Close the inbox | `latch inbox off` |
 
 If the lost phone was your only device, open the inbox on a new one, tap
