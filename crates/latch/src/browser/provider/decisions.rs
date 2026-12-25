@@ -1,5 +1,5 @@
 //! Decisions and approvals for a relay host (SEAM C3). latch takes the agent from its own record
-//! of the lease, never from the descriptor, and [`browser_policy`] decides.
+//! of the lease, never from the descriptor, and [`policy`] decides.
 //!
 //! The lease check, the decision, its gate and its log entry share one write transaction, and a
 //! revoke runs in another: a gate is recorded before the revoke that closes it, or never.
@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use super::ProviderKey;
 use super::describe::Asked;
-use crate::browser_policy::{self, BrowserPolicyError, Operation, Spend, class_name};
+use crate::browser::policy::{self, BrowserPolicyError, Operation, Spend, class_name};
 use crate::store::{BrowserDecision, BrowserGate, BrowserLease, Store, StoreError};
 
 /// An answer to a descriptor.
@@ -48,21 +48,21 @@ pub(super) fn decide(
     let (decision_id, decision, verdict, detail, request_id) = if let Some(reason) =
         refused(store, lease.as_ref(), &asked.identity, asked.page, now_ms)?
     {
-        let (id, envelope) = browser_policy::deny(key, &op, reason, now_ms);
+        let (id, envelope) = policy::deny(key, &op, reason, now_ms);
         (id, envelope, "deny", Some(reason.to_owned()), None)
     } else {
         if let Some(gate) = store.browser_gate_of(host_kid, &asked.operation_id)? {
             if same(&gate, &op) && usable(&gate, now_ms) {
                 return Ok(Answer {
-                    decision: browser_policy::gate_decision(key, &gate),
+                    decision: policy::gate_decision(key, &gate),
                     request_id: Some(gate.request_id),
                 });
             }
             store.drop_browser_gate(&gate.request_id, now_ms)?;
         }
         let agent = lease.as_ref().map_or("", |l| &l.agent);
-        let made = browser_policy::decide(store, key, agent, &op, Spend::default(), true, now_ms)?;
-        let (verdict, detail) = browser_policy::verdict_name(made.verdict);
+        let made = policy::decide(store, key, agent, &op, Spend::default(), true, now_ms)?;
+        let (verdict, detail) = policy::verdict_name(made.verdict);
         let request_id = made.gate.map(|g| g.request_id);
         let detail = detail.map(str::to_owned);
         (made.decision_id, made.envelope, verdict, detail, request_id)
@@ -89,14 +89,7 @@ pub(super) fn report(
 ) -> Result<String, StoreError> {
     let tx = store.browser_write()?;
     let lease = lease(store, asked)?;
-    let entry = entry(
-        host_kid,
-        asked,
-        lease,
-        browser_policy::new_id(),
-        "reported",
-        now_ms,
-    );
+    let entry = entry(host_kid, asked, lease, policy::new_id(), "reported", now_ms);
     store.log_browser_decision(&entry)?;
     tx.commit()?;
     Ok(entry.decision_id)
@@ -150,7 +143,7 @@ fn usable(gate: &BrowserGate, now_ms: i64) -> bool {
     match gate.outcome.as_deref() {
         None => now_ms < gate.expires_at_ms,
         Some("revoked") => false,
-        Some(_) => browser_policy::approval_ends(gate).is_some_and(|ends| now_ms < ends),
+        Some(_) => policy::approval_ends(gate).is_some_and(|ends| now_ms < ends),
     }
 }
 

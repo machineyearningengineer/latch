@@ -15,7 +15,7 @@
 use latch_kernel::browser::{self as kernel, BrowserVerdict, Class, Facts, GateKind, Level};
 use serde_json::{Value, json};
 
-use crate::provider::ProviderKey;
+use crate::browser::provider::ProviderKey;
 use crate::store::{BrowserGate, RelaxationScope, Store, StoreError};
 
 /// How long a standing grant lasts unless a person says otherwise.
@@ -425,5 +425,5 @@ fn needs_verification(gate: &BrowserGate) -> bool {
 }
 
 #[cfg(test)]
-#[path = "browser_policy_tests.rs"]
+#[path = "policy_tests.rs"]
 mod tests;

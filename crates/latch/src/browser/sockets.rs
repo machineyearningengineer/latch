@@ -14,11 +14,12 @@ use std::time::Duration;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{RwLock, watch};
 
+use crate::browser::provider::channel::Provider;
+use crate::browser::provider::lease_wire::{Asker, answer};
+use crate::browser::provider::{ProviderKey, leases::LeaseIssuer};
 use crate::config::StatePaths;
+use crate::daemon;
 use crate::gate::GateBroker;
-use crate::provider::channel::Provider;
-use crate::provider::lease_wire::{Asker, answer};
-use crate::provider::{ProviderKey, leases::LeaseIssuer};
 
 /// How long a caller may take over its one lease request.
 const WAIT: Duration = Duration::from_secs(30);
@@ -29,7 +30,7 @@ struct Listener(UnixListener, u32);
 impl Listener {
     /// Binds `path`. Without it Browser Relay cannot connect, and everything else still runs.
     fn bind(path: &Path) -> Option<Self> {
-        let bound = super::bind_private_socket(path).and_then(|listener| {
+        let bound = daemon::bind_private_socket(path).and_then(|listener| {
             let owner = path.metadata().map_err(|e| e.to_string())?.uid();
             Ok(Self(listener, owner))
         });
@@ -52,13 +53,13 @@ impl Listener {
 }
 
 /// Both sockets, bound.
-pub(super) struct Sockets {
+pub(crate) struct Sockets {
     lease: Option<Listener>,
     provider: Option<Listener>,
 }
 
 impl Sockets {
-    pub(super) fn bind(paths: &StatePaths) -> Self {
+    pub(crate) fn bind(paths: &StatePaths) -> Self {
         Self {
             lease: Listener::bind(&paths.lease_sock),
             provider: Listener::bind(&paths.provider_sock),
@@ -67,7 +68,7 @@ impl Sockets {
 
     /// Answers each connection until `stop`. A lease being written holds `replies`; a provider
     /// channel ends at once, and its relay host connects to the next daemon.
-    pub(super) async fn serve(
+    pub(crate) async fn serve(
         self,
         key: ProviderKey,
         db: std::path::PathBuf,
@@ -82,7 +83,7 @@ impl Sockets {
                 _ = stop.changed() => return,
                 (stream, owner) = Listener::next(self.lease.as_ref()) => {
                     // The agent that started this adapter may not approve what it asks for.
-                    if let Some(pid) = super::peer_pid(&stream) {
+                    if let Some(pid) = daemon::peer_pid(&stream) {
                         gates.note_tool_caller(pid);
                     }
                     let issuer = Arc::clone(&issuer);

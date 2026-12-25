@@ -1,6 +1,6 @@
 //! Browser requests in the inbox (SEAM C3, C4): gates waiting on a person, human steps, and
 //! the standing grants past approvals left. Lane E2 owns the records and the answers
-//! ([`crate::browser_policy`]); this lists them and carries the person's choice.
+//! ([`crate::browser::policy`]); this lists them and carries the person's choice.
 //!
 //! Approving needs the operator's passkey, over a challenge that binds the whole recorded gate
 //! and the "remember" choice. Denying, dismissing and revoking only take access away, so the
@@ -12,9 +12,9 @@ use serde_json::{Value, json};
 use super::Host;
 use super::api::{Reply, fail, unavailable};
 use crate::action_card::escape_controls;
-use crate::browser_card;
-pub(super) use crate::browser_card::challenge;
-use crate::browser_policy::{self, BrowserPolicyError, By};
+use crate::browser::card;
+pub(super) use crate::browser::card::challenge;
+use crate::browser::policy::{self, BrowserPolicyError, By};
 use crate::custody::oauth::now_unix_ms;
 use crate::store::{BrowserGate, BrowserGrant, Store, StoreError};
 
@@ -26,8 +26,8 @@ pub(super) fn open(state: &dyn Host) -> Result<Store, StoreError> {
 }
 
 fn item(gate: &BrowserGate) -> Value {
-    let card = browser_card::card(gate);
-    let said = |key: &str| browser_card::said(gate, key);
+    let card = card::card(gate);
+    let said = |key: &str| card::said(gate, key);
     let human = gate.kind != "ask";
     json!({
         "kind": if human { "human_step" } else { "browser" },
@@ -124,8 +124,7 @@ fn refuse(error: &BrowserPolicyError) -> (StatusCode, Value) {
 pub(super) fn answer(state: &dyn Host, id: &str, approved: bool, remember: bool) -> Reply {
     let store = open(state).map_err(unavailable)?;
     let by = if approved { By::Verified } else { By::Person };
-    browser_policy::answer_by(&store, id, approved, remember, by, now_unix_ms())
-        .map_err(|e| refuse(&e))?;
+    policy::answer_by(&store, id, approved, remember, by, now_unix_ms()).map_err(|e| refuse(&e))?;
     Ok(json!({ if approved { "approved" } else { "denied" }: id }))
 }
 

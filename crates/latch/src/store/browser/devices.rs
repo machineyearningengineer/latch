@@ -6,8 +6,8 @@
 
 use rusqlite::{OptionalExtension, Row, params};
 
-use super::queries_browser as q;
-use super::{Store, StoreError};
+use super::queries as q;
+use crate::store::{Store, StoreError};
 
 /// The most devices of one relay host that wait for a person at once. It asks again about any
 /// past that at its next sync.

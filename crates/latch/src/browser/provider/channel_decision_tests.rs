@@ -296,13 +296,13 @@ fn an_answer_is_sent_while_it_counts_and_the_key_is_pinned() {
         .browser_gate_of(&asking.host_kid, "op")
         .unwrap();
     let request_id = gate.unwrap().request_id;
-    browser_policy::answer(&latch.store(), &request_id, true, false, now).unwrap();
+    policy::answer(&latch.store(), &request_id, true, false, now).unwrap();
     let sent = |at| {
         let (frames, _) = latch.channel().look(false, at).unwrap();
         frames.iter().filter(|f| f["type"] == "approval").count()
     };
     assert_eq!(sent(now), 1);
-    assert_eq!(sent(now + browser_policy::APPROVAL_TTL_MS), 0);
+    assert_eq!(sent(now + policy::APPROVAL_TTL_MS), 0);
     latch.revoke(BrowserRevoke::Device(&asking.host_kid));
     assert_eq!(sent(now), 0);
 }
@@ -332,8 +332,8 @@ async fn a_relay_host_gets_a_passkey_approval_it_can_sign_with() {
         }
         tokio::time::sleep(FAST.look).await;
     };
-    let verified = browser_policy::By::Verified;
-    browser_policy::answer_by(&latch.store(), &id, true, false, verified, now_unix_ms()).unwrap();
+    let verified = policy::By::Verified;
+    policy::answer_by(&latch.store(), &id, true, false, verified, now_unix_ms()).unwrap();
 
     let mut approvals = Vec::new();
     for again in [false, true] {
