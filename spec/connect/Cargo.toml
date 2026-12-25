@@ -19,6 +19,7 @@ aws-lc-rs.workspace = true
 quint-connect = "=0.1.2"
 reqwest.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 socket2 = "0.6"
 tempfile = "3"
 tokio.workspace = true
