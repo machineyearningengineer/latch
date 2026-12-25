@@ -6,6 +6,14 @@ use std::collections::BTreeSet;
 use latch_kernel::{RouteKey, parse_money_micros};
 
 const DEFAULT_TTL_SECS: u64 = 3_600;
+const VALUES: [&str; 6] = [
+    "--hub",
+    "--route",
+    "--budget",
+    "--ttl",
+    "--holder-pk",
+    "--save-as",
+];
 
 #[derive(Debug, Default)]
 pub struct GrantArgs {
@@ -33,13 +41,9 @@ pub fn parse(args: &[String]) -> Result<GrantArgs, String> {
             "--budget" => "<amount>",
             "--ttl" => "<seconds>",
             "--holder-pk" => "<public key>",
-            other => return Err(unknown(other)),
+            other => return Err(unknown(other, &VALUES, "--read-only")),
         };
-        // A base64url key may start with a dash. No other value does.
-        let value = rest
-            .next()
-            .filter(|v| !v.is_empty() && (flag == "--holder-pk" || !v.starts_with('-')))
-            .ok_or_else(|| format!("{flag} needs a value: {flag} {placeholder}"))?;
+        let value = value(rest.next(), flag, placeholder)?;
         let invalid = |e: &dyn std::fmt::Display| format!("invalid {flag} '{value}': {e}");
         // Of a repeated flag, the first counts; `--route` adds up.
         match flag.as_str() {
@@ -75,10 +79,23 @@ pub fn parse(args: &[String]) -> Result<GrantArgs, String> {
     Ok(out)
 }
 
-fn unknown(arg: &str) -> String {
+/// The value after `flag`, or an error if there is none.
+pub fn value<'a>(
+    next: Option<&'a String>,
+    flag: &str,
+    placeholder: &str,
+) -> Result<&'a String, String> {
+    // A base64url key may start with a dash. No other value does.
+    next.filter(|v| !v.is_empty() && (flag == "--holder-pk" || !v.starts_with('-')))
+        .ok_or_else(|| format!("{flag} needs a value: {flag} {placeholder}"))
+}
+
+/// The error for `arg`, with a hint if it is a flag written with `=`. `values` are the flags
+/// that take a value, and `switch` is the one that does not.
+pub fn unknown(arg: &str, values: &[&str], switch: &str) -> String {
     match arg.split_once('=') {
-        Some(("--read-only", _)) => "--read-only takes no value".to_owned(),
-        Some((flag, value)) if flag.starts_with("--") => {
+        Some((flag, _)) if flag == switch => format!("{switch} takes no value"),
+        Some((flag, value)) if values.contains(&flag) => {
             format!("unknown argument '{arg}': write it as {flag} {value}")
         }
         _ => format!("unknown argument '{arg}'"),

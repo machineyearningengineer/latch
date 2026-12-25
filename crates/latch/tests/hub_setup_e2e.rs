@@ -175,7 +175,8 @@ fn grant_refuses_unknown_flags_and_invalid_values() {
     hub.pair(&["--subject", "bob"]);
     for (bad, why) in [
         (&["--readonly"][..], "--readonly"),
-        (&["--read-only=true"], "--read-only"),
+        (&["--read-only=true"], "--read-only takes no value"),
+        (&["--readonly=true"], "'--readonly=true'\n"),
         (&["--routes", "dev-api"], "--routes"),
         (&["dev-api"], "dev-api"),
         (&["--route"], "--route"),
