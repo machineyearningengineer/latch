@@ -59,8 +59,9 @@ struct Paired {
 
 impl Paired {
     async fn new(tag: &str) -> Self {
-        let tmp =
-            std::env::temp_dir().join(format!("lpush-{tag}-{}", uuid::Uuid::now_v7().simple()));
+        // Unix socket paths must stay short, and a Mac's temp folder is long.
+        let short_id = &uuid::Uuid::now_v7().simple().to_string()[24..];
+        let tmp = PathBuf::from(format!("/tmp/lpush-{tag}-{short_id}"));
         let hub_state = tmp.join("hub-state");
         std::fs::create_dir_all(&hub_state).unwrap();
         let hub_toml = tmp.join("hub.toml");
