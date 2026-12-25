@@ -260,15 +260,16 @@ for the properties and is not compared.
 WebAuthn): a passkey Relay holds for one Identity and site, which signs only
 for a ceremony a person approved, once per approval, strictly before the
 approval expires and never after a revoke. It states what lane I1's mechanism must
-achieve, not how. Its authenticator has two things CDP's virtual
-authenticator does not obviously have: a permit bound to one challenge, and
-a permit consumed by the assertion itself rather than by Relay after it
-sees `credentialAsserted`. Without the first (mutant `unbound-permit`) a
-page's ceremony for another challenge gets the one signature instead of
-the approved ceremony; without the second (`late-remove`) a page racing a
-second ceremony for the approved challenge gets a second signature. I1
-must show a mechanism with both, or the agent passkey stays off (SEAM.md's
-feasibility gate).
+achieve, not how. Its authenticator has two things: a permit bound to one
+challenge, and a permit consumed by the assertion itself rather than by
+Relay afterwards. Without the first (mutant `unbound-permit`) a page's
+ceremony for another challenge gets the one signature instead of the
+approved ceremony; without the second (`late-remove`) a page racing a second
+ceremony for the approved challenge gets a second signature. CDP's virtual
+authenticator has neither, and failed SEAM.md's feasibility gate. The
+mechanism that passed is a signer in Relay, outside Chrome: it checks the
+approval, durably marks it used and reserves the counter, then signs once,
+with nothing between the check and the signature.
 
 An approval authorizes one signature over its challenge, whichever live
 ceremony carries it: the page holds the challenge, so a second ceremony
@@ -276,6 +277,11 @@ with the same challenge is the same request, and it gets nothing once the
 first has signed (`secondCeremonyTest`). A page that cancels a ceremony
 with the armed challenge spends the approval; that costs the person a new
 approval, never an extra signature.
+
+The signer is stricter. An approval also binds the browser's request ID and
+the browser run, so a second ceremony with the same challenge is refused
+rather than served, and leaves the approval unused. Every signature it can
+make is still one the model allows.
 
 Processes: the person approves (C4); Relay arms one approval at a time,
 marking it consumed and reserving the next signature counter value durably
@@ -328,29 +334,34 @@ node spec/p5/passkey-mutants.mjs
 - **Bounds.** Two approvals, three ceremony slots, two challenges, an
   approval lifetime of two ticks and five ticks in all. A challenge stands
   for everything an approval binds (challenge, RP ID, origin, account,
-  agent, epoch).
+  agent, epoch), except the request ID and browser run above.
 - **Not modelled.** The private key's custody and encryption, the inbox
-  item's wording, receipts, and CDP itself. Whether a real mechanism has a
-  challenge-bound, self-consuming permit is I1's feasibility question; this
-  model says what follows if it does.
+  item's wording, receipts, and the browser extension that carries requests to
+  the signer.
 
-Driver (lane I1, when it builds the mechanism):
+Driver (lane I2, against the real signer, #97):
 
 | Action | Call |
 |---|---|
 | `approve(a, c)` | A person approves inbox item a for challenge c |
 | `startCeremony(i, c)`, `cancel(i)` | The test page calls `navigator.credentials.get` with challenge c, or aborts it |
-| `arm(a, i)` | Relay arms approval a: marks it consumed, reserves the counter, loads the credential |
-| `assertion(i)` | The authenticator signs ceremony i (observed, not called) |
-| `observe(a)` | Relay handles `credentialAsserted` for approval a |
+| `arm(a, i)` | The signer's first half: approval a fits open request i, then one durable write marks it used and reserves the counter |
+| `assertion(i)` | The signer's second half: it signs request i once. No key is ever loaded into a browser |
+| `observe(a)` | Relay has returned the assertion for approval a to its request |
 | `tick`, `revoke`, `crash` | The harness clock, a lease revoke, killing the browser |
 
 | Variable | Observed field |
 |---|---|
 | `s.ap` | Relay's approval records |
-| `s.loaded`, `s.permitCh`, `s.authCtr` | Whether the credential is in the authenticator, its permit and its counter |
+| `s.loaded`, `s.permitCh`, `s.authCtr` | Whether the signer is between its two halves, the challenge it will sign and the counter value it reserved |
 | `s.armedAp`, `s.stored`, `s.pending`, `s.revoked`, `s.now` | Relay's armed approval, stored counter, unseen events, revoke state and clock |
 | `s.cer` | The test page's live ceremonies |
 
 `asserts`, `nAsserts`, `lastCtr`, `ctrReused`, `afterRevoke` and `expAt` (each approval's expiry as approved) are ghosts. Not
-replayed yet: I1 has not built the mechanism.
+replayed yet: I1 made a test prototype only.
+
+`arm` and `assertion` are one uninterrupted step in the signer, so the driver
+needs a fault point between them for `crash`. The model also allows a tick, a
+cancel or a revoke there, and lets another ceremony with the same challenge
+take the signature. I2 says how the driver treats those traces, and counts
+any it skips.

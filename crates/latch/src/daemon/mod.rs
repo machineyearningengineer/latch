@@ -453,28 +453,29 @@ async fn handle_ctl_conn(
         },
         Ok(CtlRequest::Revoke { target }) => {
             if let Ok(lease_uuid) = uuid::Uuid::parse_str(target.trim()) {
-                let cut = http_state.revoke_lease(*lease_uuid.as_bytes());
-                CtlResponse::Ok {
-                    message: if cut {
-                        format!("revoked lease '{target}'")
-                    } else {
-                        format!("lease '{target}' not active")
+                match http_state.revoke_lease(*lease_uuid.as_bytes()) {
+                    Ok(cut) => CtlResponse::Ok {
+                        message: if cut {
+                            format!("revoked lease '{target}'")
+                        } else {
+                            format!("lease '{target}' not active")
+                        },
                     },
+                    Err(e) => revoke_failed(&e),
                 }
             } else {
                 let cut_leases = http_state.revoke_leases_for_route(&target);
-                match router.revoke_route(&target).await {
-                    Ok(changed) => CtlResponse::Ok {
+                let changed = router.revoke_route(&target).await;
+                match (cut_leases, changed) {
+                    (Ok(cut_leases), Ok(changed)) => CtlResponse::Ok {
                         message: if cut_leases > 0 || changed {
                             format!("revoked '{target}' ({cut_leases} active lease(s) cut)")
                         } else {
                             format!("no active lease or session for '{target}'")
                         },
                     },
-                    Err(e) => CtlResponse::Error {
-                        code: "revoke_failed".to_owned(),
-                        message: e.to_string(),
-                    },
+                    (Err(e), _) => revoke_failed(&e),
+                    (_, Err(e)) => revoke_failed(&e),
                 }
             }
         }
@@ -586,6 +587,13 @@ async fn handle_ctl_conn(
     };
 
     let _ = write_json_line(reader.into_inner(), &resp).await;
+}
+
+fn revoke_failed(e: &dyn std::fmt::Display) -> CtlResponse {
+    CtlResponse::Error {
+        code: "revoke_failed".to_owned(),
+        message: e.to_string(),
+    }
 }
 
 fn peer_pid(stream: &UnixStream) -> Option<u32> {

@@ -56,7 +56,7 @@ async fn endless() -> SocketAddr {
 }
 
 struct Laptop {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     state: Arc<HttpProxyState>,
     proxy: SocketAddr,
     _stop: watch::Sender<bool>,
@@ -82,7 +82,7 @@ impl Laptop {
             .await
             .unwrap();
         Self {
-            _dir: dir,
+            dir,
             state,
             proxy,
             _stop: stop,
@@ -138,7 +138,7 @@ async fn a_revoke_resets_only_its_own_stream_when_the_client_grants_no_window() 
     let mut kept = bodies.pop().unwrap();
     let mut cut = bodies.pop().unwrap();
 
-    assert!(laptop.state.revoke_lease(revoked));
+    assert!(laptop.state.revoke_lease(revoked).unwrap());
     let end = tokio::time::timeout(SOON, cut.frame())
         .await
         .expect("the revoked stream stayed open");
@@ -159,7 +159,7 @@ async fn a_revoke_closes_an_http1_connection_whose_client_never_reads() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     client.write_all(b"G").await.unwrap();
 
-    assert!(laptop.state.revoke_lease(lease));
+    assert!(laptop.state.revoke_lease(lease).unwrap());
     // Only a closed connection refuses what the client writes.
     let closed = async {
         while client.write_all(b"E").await.is_ok() {
@@ -285,4 +285,20 @@ async fn chunks_a_hub_sent_before_a_laptop_revoke_are_not_written_after_it() {
     revoke.send(true).unwrap();
     let next = tokio::time::timeout(SOON, response.frame()).await.unwrap();
     assert!(next.unwrap().is_err(), "a queued chunk went out");
+}
+
+/// Every matching lease here stops, though the store refuses to record it, and that is reported.
+#[tokio::test]
+async fn a_route_revoke_the_store_refuses_cuts_every_lease_and_is_an_error() {
+    let laptop = Laptop::start().await;
+    let _leases = [laptop.lease(), laptop.lease()];
+    let db = rusqlite::Connection::open(laptop.dir.path().join("s/state.db")).unwrap();
+    let refuse = "CREATE TRIGGER refuse BEFORE UPDATE ON leases
+        BEGIN SELECT RAISE(ABORT, 'the disk said no'); END";
+    db.execute_batch(refuse).unwrap();
+    assert_eq!(laptop.state.active_lease_summaries().len(), 2);
+
+    let failed = laptop.state.revoke_leases_for_route("api").unwrap_err();
+    assert!(failed.to_string().contains("the disk said no"), "{failed}");
+    assert!(laptop.state.active_lease_summaries().is_empty());
 }
