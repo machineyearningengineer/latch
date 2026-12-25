@@ -54,6 +54,11 @@ struct McporterServer {
     oauth_redirect_url: Option<String>,
     #[serde(rename = "oauthRequestedScope")]
     oauth_requested_scope: Option<String>,
+    /// Only whether there is one: latch never copies the secret into its config.
+    #[serde(rename = "oauthClientSecret")]
+    oauth_client_secret: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "oauthClientSecretEnv")]
+    oauth_client_secret_env: Option<serde::de::IgnoredAny>,
 }
 
 /// Summary returned after importing `mcporter.json`.
@@ -61,6 +66,8 @@ struct McporterServer {
 pub struct ImportReport {
     pub imported: Vec<String>,
     pub skipped: Vec<(String, String)>,
+    /// OAuth servers whose client secret must be entered at login.
+    pub needs_client_secret: Vec<String>,
 }
 
 /// Default path `~/.mcporter/mcporter.json`.
@@ -84,6 +91,7 @@ pub fn import_mcporter(
     let mut cfg = UserConfig::load(&paths.config_file)?;
     let mut imported = Vec::new();
     let mut skipped = Vec::new();
+    let mut needs_client_secret = Vec::new();
 
     for (name, srv) in parsed.mcp_servers {
         if let Err(err) = RouteKey::parse(&name) {
@@ -120,6 +128,21 @@ pub fn import_mcporter(
         } else {
             None
         };
+
+        // Login takes a secret only for a client with an ID and a method that sends one.
+        let secret_usable = oauth.as_ref().is_some_and(|o| {
+            o.client_id.is_some()
+                && matches!(
+                    o.token_endpoint_auth_method.as_deref(),
+                    None | Some("client_secret_post" | "client_secret_basic")
+                )
+        });
+        if kind == "oauth2"
+            && secret_usable
+            && (srv.oauth_client_secret.is_some() || srv.oauth_client_secret_env.is_some())
+        {
+            needs_client_secret.push(name.clone());
+        }
 
         let lifecycle = srv
             .lifecycle
@@ -176,7 +199,11 @@ pub fn import_mcporter(
         })?;
     }
 
-    Ok(ImportReport { imported, skipped })
+    Ok(ImportReport {
+        imported,
+        skipped,
+        needs_client_secret,
+    })
 }
 
 #[cfg(test)]
@@ -205,8 +232,22 @@ mod tests {
                   "auth": "oauth",
                   "oauthClientId": "cid-1",
                   "oauthTokenEndpointAuthMethod": "none",
+                  "oauthClientSecret": "hush-import",
                   "oauthRedirectUrl": "http://127.0.0.1:58744/callback",
                   "oauthRequestedScope": "api offline_access"
+                },
+                "search": {
+                  "baseUrl": "https://search.example.com/mcp",
+                  "auth": "oauth",
+                  "oauthClientId": "cid-2",
+                  "oauthClientSecret": "hush-import"
+                },
+                "signed": {
+                  "baseUrl": "https://signed.example.com/mcp",
+                  "auth": "oauth",
+                  "oauthClientId": "cid-3",
+                  "oauthTokenEndpointAuthMethod": "private_key_jwt",
+                  "oauthClientSecret": "hush-import"
                 }
               }
             }"#,
@@ -215,8 +256,11 @@ mod tests {
 
         let paths = StatePaths::from_root(dir.join("state"), None);
         let report = import_mcporter(&paths, &src).unwrap();
-        assert_eq!(report.imported.len(), 3);
+        assert_eq!(report.imported.len(), 5);
         assert!(report.skipped.is_empty());
+        assert_eq!(report.needs_client_secret, vec!["search"]);
+        let saved = std::fs::read_to_string(&paths.config_file).unwrap();
+        assert!(!saved.contains("hush-import"));
 
         let loaded = UserConfig::load(&paths.config_file).unwrap();
         assert_eq!(
