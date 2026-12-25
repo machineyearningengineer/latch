@@ -7,13 +7,10 @@ use latch_kernel::browser::{Class, LoginKind};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::shape::{digit, lower, name, opaque, present};
+use super::shape::{MAX_INT, digit, lower, name, opaque, present};
 use crate::browser_policy::class_name;
 
 const INVALID: &str = "schema.invalid";
-
-/// The largest `Uint53`.
-const MAX_INT: u64 = (1 << 53) - 1;
 
 const CLASSES: [Class; 9] = [
     Class::Read,
@@ -118,7 +115,7 @@ struct Target {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Evidence {
+pub(super) struct Evidence {
     adapter: String,
     amount: String,
     currency: String,
@@ -130,7 +127,7 @@ struct Evidence {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Caller {
+pub(super) struct Caller {
     #[serde(
         rename = "org.job-harness/acp-session",
         default,
@@ -321,7 +318,7 @@ impl Target {
 }
 
 impl Evidence {
-    fn valid(&self) -> bool {
+    pub(super) fn valid(&self) -> bool {
         let upper = |c: u8| c.is_ascii_uppercase();
         let party = |p: &Option<String>| p.as_ref().is_none_or(|p| p.chars().count() <= 256);
         name(
@@ -339,7 +336,7 @@ impl Evidence {
 }
 
 impl Caller {
-    fn valid(&self) -> bool {
+    pub(super) fn valid(&self) -> bool {
         let first = |c: u8| c.is_ascii_alphanumeric();
         self.session
             .as_ref()

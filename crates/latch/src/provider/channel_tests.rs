@@ -594,7 +594,16 @@ async fn what_latch_cannot_do_is_refused() {
                 let id = &frame["descriptor"]["operation_id"];
                 assert_eq!(&answer["operation_id"], id);
             }
-            assert_eq!(answer["tag"], "meaning.no_common_capability", "{frame}");
+            let why = match frame["type"].as_str() {
+                // latch issued none of the contract's approvals, asked for no receipt, and
+                // offers no `seam.caller_meta`, so none may name a caller.
+                Some("receipt") if frame["receipt"]["caller"].is_null() => {
+                    "meaning.approval_consumed"
+                }
+                Some("receipt_answer") => "meaning.unknown_operation",
+                _ => "meaning.no_common_capability",
+            };
+            assert_eq!(answer["tag"], why, "{frame}");
         }
         seen += 1;
     }
@@ -605,6 +614,8 @@ async fn what_latch_cannot_do_is_refused() {
         json!({"type": "revocation_sync", "after_seq": 1_i64 << 53}),
         json!({"type": "revocation_sync", "after_seq": 0, "x": 1}),
         json!({"type": "auth"}),
+        json!({"type": "receipt"}),
+        json!({"type": "receipt_answer"}),
         json!({"type": "describe"}),
         json!({"type": "describe", "descriptor": {"operation_id": "a b"}}),
         json!([]),

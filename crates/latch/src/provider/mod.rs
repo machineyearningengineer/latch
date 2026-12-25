@@ -9,6 +9,7 @@ mod describe;
 pub mod hosts;
 pub(crate) mod lease_wire;
 pub mod leases;
+mod receipt;
 mod shape;
 
 use base64::Engine as _;

@@ -1,4 +1,5 @@
 //! What latch answered relay hosts (SEAM C3): every decision, and the gates people answered.
+//! And what they reported back: how each operation ended.
 
 use rusqlite::{OptionalExtension, params};
 
@@ -32,7 +33,79 @@ pub struct BrowserDecision {
     pub at_ms: i64,
 }
 
+/// How one operation of a relay host ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserReceipt {
+    pub host_kid: String,
+    pub operation_id: String,
+    /// The relay host's own number for it.
+    pub seq: i64,
+    pub epoch: i64,
+    /// `done`, `refused` or `unknown`.
+    pub outcome: String,
+    /// Why it was refused.
+    pub reason: Option<String>,
+    /// The approval the relay host used for it.
+    pub approval_id: Option<String>,
+    /// When it ended, by the relay host's clock.
+    pub at_ms: i64,
+    pub received_at_ms: i64,
+}
+
 impl Store {
+    /// Records a receipt. The first for an operation stays: a later one is a copy.
+    pub(crate) fn record_browser_receipt(&self, r: &BrowserReceipt) -> Result<(), StoreError> {
+        let row = params![
+            r.host_kid,
+            r.operation_id,
+            r.seq,
+            r.epoch,
+            r.outcome,
+            r.reason,
+            r.approval_id,
+            r.at_ms,
+            r.received_at_ms
+        ];
+        self.conn.execute(q::INSERT_BROWSER_RECEIPT, row)?;
+        Ok(())
+    }
+
+    pub fn browser_receipt(
+        &self,
+        host_kid: &str,
+        operation_id: &str,
+    ) -> Result<Option<BrowserReceipt>, StoreError> {
+        let key = params![host_kid, operation_id];
+        Ok(self
+            .conn
+            .query_row(q::SELECT_BROWSER_RECEIPT, key, |r| {
+                Ok(BrowserReceipt {
+                    host_kid: r.get(0)?,
+                    operation_id: r.get(1)?,
+                    seq: r.get(2)?,
+                    epoch: r.get(3)?,
+                    outcome: r.get(4)?,
+                    reason: r.get(5)?,
+                    approval_id: r.get(6)?,
+                    at_ms: r.get(7)?,
+                    received_at_ms: r.get(8)?,
+                })
+            })
+            .optional()?)
+    }
+
+    /// Whether latch issued `approval_id` for this operation of this relay host.
+    pub(crate) fn approval_issued(
+        &self,
+        host_kid: &str,
+        operation_id: &str,
+        approval_id: &str,
+    ) -> Result<bool, StoreError> {
+        let key = params![host_kid, operation_id, approval_id];
+        let mut stmt = self.conn.prepare_cached(q::SELECT_ISSUED_APPROVAL)?;
+        Ok(stmt.exists(key)?)
+    }
+
     pub(crate) fn log_browser_decision(&self, d: &BrowserDecision) -> Result<(), StoreError> {
         self.conn.execute(
             q::INSERT_BROWSER_DECISION,

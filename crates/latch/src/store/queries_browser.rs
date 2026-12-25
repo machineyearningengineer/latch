@@ -63,6 +63,18 @@ CREATE TABLE IF NOT EXISTS browser_decisions (
   at_ms        INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_browser_decisions_operation ON browser_decisions(host_kid, operation_id) WHERE request_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS browser_receipts (
+  host_kid       TEXT NOT NULL,
+  operation_id   TEXT NOT NULL,
+  seq            INTEGER NOT NULL,
+  epoch          INTEGER NOT NULL,
+  outcome        TEXT NOT NULL CHECK (outcome IN ('done', 'refused', 'unknown')),
+  reason         TEXT,
+  approval_id    TEXT,
+  at_ms          INTEGER NOT NULL,
+  received_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (host_kid, operation_id)
+) STRICT;
 ";
 
 pub const INSERT_AGENT_GRANT: &str = "INSERT INTO browser_agent_grants (id, agent, identities, scopes, direct, created_at_ms, expires_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
@@ -107,6 +119,11 @@ pub const SELECT_OPERATION_GATE: &str = "SELECT g.request_id, g.decision_id, g.o
 pub const LIST_ANSWERED_GATES: &str = "SELECT g.request_id, g.decision_id, g.operation_id, g.lease_id, g.agent, g.identity, g.origin, g.class, g.epoch, g.ticket, g.evidence, g.kind, g.grants_standing, g.created_at_ms, g.expires_at_ms, g.outcome, g.approval_id, g.decided_at_ms FROM browser_gates g CROSS JOIN browser_decisions d ON d.request_id = g.request_id CROSS JOIN browser_leases l ON l.id = g.lease_id WHERE g.expires_at_ms > ?2 AND g.outcome IN ('approved', 'denied') AND d.host_kid = ?1 AND l.revoked_at_ms IS NULL";
 pub const DROP_BROWSER_GATE: &str = "UPDATE browser_gates SET outcome = 'revoked', decided_at_ms = ?2 WHERE request_id = ?1 AND outcome IS NULL";
 
+pub const INSERT_BROWSER_RECEIPT: &str = "INSERT INTO browser_receipts (host_kid, operation_id, seq, epoch, outcome, reason, approval_id, at_ms, received_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(host_kid, operation_id) DO NOTHING";
+pub const SELECT_BROWSER_RECEIPT: &str = "SELECT host_kid, operation_id, seq, epoch, outcome, reason, approval_id, at_ms, received_at_ms FROM browser_receipts WHERE host_kid = ?1 AND operation_id = ?2";
+/// An operation asked about again may have had several gates.
+pub const SELECT_ISSUED_APPROVAL: &str = "SELECT 1 FROM browser_decisions d JOIN browser_gates g ON g.request_id = d.request_id WHERE d.host_kid = ?1 AND d.operation_id = ?2 AND d.request_id IS NOT NULL AND g.approval_id = ?3";
+
 const fn q(name: &'static str, sql: &'static str, explainable: bool) -> RegisteredQuery {
     RegisteredQuery {
         name,
@@ -150,4 +167,7 @@ pub const BROWSER_LEASE_QUERIES: &[RegisteredQuery] = &[
     q("SELECT_OPERATION_GATE", SELECT_OPERATION_GATE, true),
     q("LIST_ANSWERED_GATES", LIST_ANSWERED_GATES, true),
     q("DROP_BROWSER_GATE", DROP_BROWSER_GATE, true),
+    q("INSERT_BROWSER_RECEIPT", INSERT_BROWSER_RECEIPT, false),
+    q("SELECT_BROWSER_RECEIPT", SELECT_BROWSER_RECEIPT, true),
+    q("SELECT_ISSUED_APPROVAL", SELECT_ISSUED_APPROVAL, true),
 ];
