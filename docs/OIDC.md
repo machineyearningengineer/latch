@@ -280,7 +280,9 @@ rest of the Hub, and `latch hub restore` writes it back, so a restored Hub
 keeps the grant names retired when the backup was taken. A restore cannot
 know about names retired after that, and the list of grants still signing
 that it prints comes from the backup, so it cannot name them: retire again
-every grant you retired since, before the Hub serves.
+every grant you retired since, before the Hub serves. The archive does not
+hold `hub.toml` or some other files a Hub needs: see
+[What a backup leaves out](HUB.md#what-a-backup-leaves-out).
 
 Restore refuses a state directory that already holds an issuer, unless it
 is the same one with the same keys, key states and grant history (a grant

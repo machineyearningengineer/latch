@@ -372,13 +372,27 @@ fn same_issuer(a: &Issuer, b: &Issuer) -> bool {
         && a.grants().eq(b.grants())
 }
 
+/// What a Hub needs that the archive does not hold, and what happens without it. `hub backup`
+/// and `hub restore` both print it.
+pub const NOT_IN_ARCHIVE: &str = "  hub.toml, and the files and environment variables it names: the Hub does not start without it
+  the login for an external vault, such as OP_SERVICE_ACCOUNT_TOKEN or BW_SESSION: the vault
+    does not sync
+  hub-tls.crt and hub-tls.key, if the Hub made its own: it makes new ones, and a laptop paired
+    with --ca-cert refuses them until it pairs again
+  presets/: routes lose the custom presets
+  inbox-vapid.p8: the Hub makes a new one, and each phone must turn notifications on again";
+
 /// What `hub restore` tells the operator after restoring into `dir`.
 #[must_use]
 pub fn restore_notes(rep: &BackupReport, dir: &Path) -> Vec<String> {
     let app = latch_kernel::brand::APP_NAME;
     let q = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
     let (dir_q, key_q) = (q(dir), q(&dir.join("master.key")));
-    let mut notes = Vec::new();
+    let mut notes = vec![format!(
+        "the archive does not hold these. Put your own copies back before `{app} hub serve`. Set \
+         the vault login in the Hub's environment; all the others but hub.toml and what it names \
+         go in {dir_q}:\n{NOT_IN_ARCHIVE}"
+    )];
     if cfg!(target_os = "macos") {
         notes.push(format!(
             "the restored master key is {key_q}; this Mac uses its Keychain key unless told \

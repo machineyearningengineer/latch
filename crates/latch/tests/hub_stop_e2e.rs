@@ -284,6 +284,45 @@ async fn a_second_sigterm_stops_the_hub_at_once() {
     assert!(start.elapsed() < REFRESH - Duration::from_secs(1));
 }
 
+/// Both commands name each file a Hub needs that the archive does not hold.
+#[test]
+fn backup_and_restore_say_what_the_archive_leaves_out() {
+    let hub = Hub::new();
+    hub.log_in("https://example.com");
+    let made = [
+        "hub.toml",
+        "hub-tls.crt",
+        "hub-tls.key",
+        "inbox-vapid.p8",
+        "presets/mine.toml",
+    ];
+    std::fs::create_dir(hub.state().join("presets")).unwrap();
+    for name in made {
+        std::fs::write(hub.state().join(name), "made-up").unwrap();
+    }
+    let out = hub.dir.join("hub.dr");
+    let backup = hub.backup(&out, None);
+    let into = hub.dir.join("r");
+    let restore = Command::new(env!("CARGO_BIN_EXE_latch"))
+        .args(["hub", "restore", "--passphrase-env", "BACKUP_PASS", "--in"])
+        .arg(&out)
+        .arg("--state-dir")
+        .arg(&into)
+        .env("BACKUP_PASS", "made-up-backup-passphrase")
+        .output()
+        .unwrap();
+    for done in [backup, restore] {
+        assert!(done.status.success(), "{done:?}");
+        let said = String::from_utf8(done.stdout).unwrap();
+        for name in made {
+            assert!(!into.join(name).exists(), "{name} was restored");
+            let name = name.trim_end_matches("mine.toml");
+            assert!(said.contains(name), "{name} is not in: {said}");
+        }
+        assert!(said.contains("external vault"), "{said}");
+    }
+}
+
 #[test]
 fn a_failed_backup_leaves_the_last_one_as_it_was() {
     let hub = Hub::new();
