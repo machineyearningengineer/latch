@@ -43,11 +43,19 @@ wording about order disagrees with this file, this file wins.
   is required (Owen, 2026-12-22, replacing the review rule of 2026-12-21).
   Stacked PRs merge bottom-up. Owen still merges anything that publishes or
   spends.
+- P2, P5 and P6 run on a PR only when it changes a path they list. If the PR
+  changes a listed path, wait for its check to appear and pass. If it does
+  not, a check that did not run does not hold up a merge. `weekly.yml` runs
+  all three on main.
 - Relay's #15 approval flake is fixed (Relay #40). Every CI failure blocks. A
   macOS job that GitHub cancels before it gets a runner has not passed: rerun
   it. latch's main reruns its own, up to ten attempts for its newest commit
-  (`retry-main-mac.yml`). latch pull requests run on an Intel Mac and main on Apple Silicon, so a
-  lane whose merge fails on main fixes it before anything else.
+  (`retry-main-mac.yml`). latch pull requests run only the tests on an Intel
+  Mac; main runs the whole gate on Apple Silicon, on its newest commit once
+  GitHub has a machine free, and `weekly.yml` runs clippy and the MSRV check
+  there. **A lane that changes macOS-only code runs `cargo xtask clippy` on a
+  Mac before it merges**, and a lane whose merge fails on main fixes it before
+  anything else.
 - Work outside the lanes that touches a running lane's files is agreed with
   that lane first. latch #56 landed in E1's files while #47 was open and left
   it in conflict; Relay #59 renamed tools that Job Harness calls by name.

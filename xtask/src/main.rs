@@ -118,19 +118,17 @@ fn run_all(root: &Path, locked: bool) -> Result<(), String> {
     run_msrv(root, locked)?;
     run_gate_repo(root)?;
     run_gate_types(root)?;
-    run_gate_sql(root, locked)?;
     seam::gate(root)?;
     run_optional_external_checks(root)?;
     run_tests(root, locked)?;
     Ok(())
 }
 
-/// Fast inner-loop gate: formatting, repo/type/SQL gates, and library unit tests only.
+/// Fast inner-loop gate: formatting, repo/type gates, and library unit tests (the SQL audit is one).
 fn run_quick(root: &Path, locked: bool) -> Result<(), String> {
     run_fmt(root)?;
     run_gate_repo(root)?;
     run_gate_types(root)?;
-    run_gate_sql(root, locked)?;
     let mut args = vec!["test", "--workspace", "--lib"];
     if locked {
         args.push("--locked");
@@ -176,6 +174,8 @@ fn run_optional_external_checks(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The SQL audit alone. The library tests run it too; CI also runs it this way, because this
+/// builds `latch-cli` without the features that the rest of the workspace turns on.
 fn run_gate_sql(root: &Path, locked: bool) -> Result<(), String> {
     let mut args = vec![
         "test",
@@ -572,5 +572,66 @@ mod tests {
             Some("1.90.1")
         );
         assert_eq!(msrv_toolchain("[package]"), None);
+    }
+
+    /// The repository paths under `spec/` and `scripts/` that `text` names, without documents and
+    /// what only a comment names.
+    fn named_paths(text: &str) -> Vec<&str> {
+        text.lines()
+            .filter(|line| !line.trim_start().starts_with(['#', '/']))
+            .flat_map(|line| ["spec/", "scripts/"].map(|dir| (line, dir)))
+            .flat_map(|(line, dir)| {
+                line.match_indices(dir)
+                    .map(move |(at, _)| (&line[at..], dir))
+            })
+            .filter_map(|(rest, dir)| {
+                let end = rest
+                    .find(|c: char| !c.is_ascii_alphanumeric() && !"/._-".contains(c))
+                    .unwrap_or(rest.len());
+                let path = rest[..end].trim_end_matches('.');
+                (path != dir && !path.ends_with(".md")).then_some(path)
+            })
+            .collect()
+    }
+
+    /// A workflow with a path filter that misses one of its inputs passes by not running. This
+    /// checks the `spec/` and `scripts/` files. It does not follow the Rust code P2 replays.
+    #[test]
+    fn workflow_filters_cover_inputs() {
+        let root = workspace_root().unwrap_or_default();
+        let read = |path: &str| fs::read_to_string(root.join(path)).unwrap_or_default();
+        let weekly = read(".github/workflows/weekly.yml");
+        for name in ["p2", "p5", "p6"] {
+            let file = format!(".github/workflows/{name}.yml");
+            let workflow = read(&file);
+            let (triggers, jobs) = workflow.split_once("\njobs:\n").unwrap_or_default();
+            let filter: Vec<&str> = triggers
+                .lines()
+                .filter_map(|line| line.strip_prefix("      - "))
+                .collect();
+            let covered = |path: &str| {
+                filter.iter().any(|entry| match entry.strip_suffix("**") {
+                    Some(dir) => format!("{path}/").starts_with(dir),
+                    None => *entry == path,
+                })
+            };
+            assert!(covered(&file), "{file} does not list itself");
+            let inputs = named_paths(jobs);
+            assert!(inputs.contains(&"scripts/formal-tools.sh"), "{inputs:?}");
+            for input in inputs {
+                assert!(covered(input), "{file} does not list {input}");
+                // What a script it runs reads in turn.
+                if input.ends_with(".sh") || input.ends_with(".mjs") {
+                    let script = read(input).replace("'../", "'spec/");
+                    for path in named_paths(&script) {
+                        assert!(covered(path), "{file} does not list {path}, for {input}");
+                    }
+                }
+            }
+            // Main runs it whatever changed.
+            assert!(weekly.contains(&format!("uses: ./{file}\n")), "{file}");
+        }
+        // The edge updater installs a commit once CI passed on its push to main.
+        assert!(!read(".github/workflows/ci.yml").contains("paths"));
     }
 }
