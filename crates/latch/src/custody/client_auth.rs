@@ -4,8 +4,11 @@
 //! A static client's secret is typed at `latch login` and kept only inside the sealed
 //! [`OAuthTokenSet`], next to the refresh token it is needed for. It is never in the config.
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use reqwest::RequestBuilder;
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 use zeroize::Zeroizing;
 
 use crate::custody::crypto::MasterKey;
@@ -37,7 +40,7 @@ pub(crate) struct StaticClientAuth {
 
 impl StaticClientAuth {
     /// Says what to do about the client's secret when the provider refused the client.
-    pub(crate) fn explain(&self, route_key: &str, err: CustodyError) -> CustodyError {
+    pub(crate) fn explain(&self, err: CustodyError) -> CustodyError {
         let CustodyError::OAuth(msg) = err else {
             return err;
         };
@@ -45,16 +48,13 @@ impl StaticClientAuth {
             return CustodyError::OAuth(msg);
         }
         let hint = match self.source {
-            SecretSource::Absent => "if this client has a secret, enter it with",
+            SecretSource::Absent => "if this client has a secret, repeat the login with",
             SecretSource::Stored => {
-                "the stored client secret was used; if it changed, enter the new one with"
+                "the stored client secret was used; if it changed, repeat the login with"
             }
             SecretSource::Entered => return CustodyError::OAuth(msg),
         };
-        CustodyError::OAuth(format!(
-            "{msg}; {hint}: {} login {route_key} --client-secret-stdin",
-            latch_kernel::brand::APP_NAME
-        ))
+        CustodyError::OAuth(format!("{msg}; {hint} --client-secret-stdin"))
     }
 }
 
@@ -126,8 +126,10 @@ fn stored_secret(
     let Some(row) = store.get_secret(account.id)? else {
         return Ok(None);
     };
-    let raw = master_key.unseal(&account.id, &row.ciphertext)?;
-    // An unreadable record is replaced by this login, as before.
+    // This login replaces a record that cannot be read, so it does not have to be readable.
+    let Ok(raw) = master_key.unseal(&account.id, &row.ciphertext) else {
+        return Ok(None);
+    };
     let Ok(tokens) = serde_json::from_slice::<OAuthTokenSet>(raw.as_slice()) else {
         return Ok(None);
     };
@@ -168,12 +170,9 @@ pub(crate) fn token_request<'a>(
     match client_secret {
         Some(secret) if method == BASIC => {
             // RFC 6749 section 2.3.1: each half is form-encoded first.
-            let encode = |raw: &str| {
-                url::form_urlencoded::byte_serialize(raw.as_bytes()).collect::<String>()
-            };
-            let secret = Zeroizing::new(encode(secret));
+            let secret = form_encode(secret);
             request
-                .basic_auth(encode(client_id), Some(secret.as_str()))
+                .basic_auth(form_encode(client_id).as_str(), Some(secret.as_str()))
                 .form(&form)
         }
         Some(secret) if method != NONE => {
@@ -188,17 +187,26 @@ pub(crate) fn token_request<'a>(
     }
 }
 
+fn form_encode(raw: &str) -> Zeroizing<String> {
+    Zeroizing::new(url::form_urlencoded::byte_serialize(raw.as_bytes()).collect())
+}
+
 /// An error a token endpoint gave as JSON (RFC 6749 section 5.2). Slack answers these with
 /// HTTP 200.
 #[derive(Deserialize)]
 pub(crate) struct TokenError {
     error: String,
     error_description: Option<String>,
+    access_token: Option<IgnoredAny>,
 }
 
 impl TokenError {
+    /// None for an answer with a token in it, whatever else it says: that token may be the
+    /// only one left that works.
     pub(crate) fn parse(body: &str) -> Option<Self> {
-        serde_json::from_str(body).ok()
+        serde_json::from_str::<Self>(body)
+            .ok()
+            .filter(|e| e.access_token.is_none())
     }
 
     /// Whether only a new login helps, not another try.
@@ -216,15 +224,32 @@ impl TokenError {
         )
     }
 
-    /// The provider's words, without any of `secrets` should it repeat what it was sent.
-    pub(crate) fn describe(&self, secrets: &[&str]) -> String {
+    /// The provider's words, without the client's secret or any of `others`, in any form they
+    /// were sent in, should it repeat its request.
+    pub(crate) fn describe(
+        &self,
+        client_id: &str,
+        client_secret: Option<&str>,
+        others: &[&str],
+    ) -> String {
         let mut text = self.error.clone();
         if let Some(detail) = &self.error_description {
             text.push_str(": ");
             text.push_str(detail);
         }
-        for secret in secrets.iter().filter(|s| !s.is_empty()) {
-            text = text.replace(secret, "[redacted]");
+        if let Some(secret) = client_secret {
+            let pair = Zeroizing::new(format!(
+                "{}:{}",
+                form_encode(client_id).as_str(),
+                form_encode(secret).as_str()
+            ));
+            let basic = Zeroizing::new(STANDARD.encode(pair.as_bytes()));
+            text = text.replace(basic.as_str(), "[redacted]");
+        }
+        for secret in client_secret.iter().chain(others).filter(|s| !s.is_empty()) {
+            text = text
+                .replace(form_encode(secret).as_str(), "[redacted]")
+                .replace(secret, "[redacted]");
         }
         text.chars()
             .filter(|c| !c.is_control())
@@ -262,9 +287,20 @@ mod tests {
         .unwrap();
         assert!(err.needs_login());
         assert_eq!(
-            err.describe(&["hush-1", ""]),
+            err.describe("id", Some("hush-1"), &[""]),
             "invalid_client: bad [31m[redacted]"
         );
+        // The secret as each way of sending it writes it.
+        let echo = STANDARD.encode("id+1:hush%3A1%2F");
+        let err = TokenError::parse(&format!(
+            r#"{{"error":"bad","error_description":"client_secret=hush%3A1%2F Basic {echo} code=c%2F1"}}"#
+        ))
+        .unwrap();
+        assert_eq!(
+            err.describe("id 1", Some("hush:1/"), &["c/1"]),
+            "bad: client_secret=[redacted] Basic [redacted] code=[redacted]"
+        );
+        assert!(TokenError::parse(r#"{"error":"","access_token":"at"}"#).is_none());
         assert!(TokenError::parse("<html>").is_none());
         let busy = TokenError::parse(r#"{"ok":false,"error":"ratelimited"}"#).unwrap();
         assert!(!busy.needs_login());

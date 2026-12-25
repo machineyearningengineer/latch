@@ -129,7 +129,12 @@ pub fn import_mcporter(
             None
         };
 
+        // Login takes a secret only for a client with an ID that does not say it has none.
+        let secret_usable = oauth.as_ref().is_some_and(|o| {
+            o.client_id.is_some() && o.token_endpoint_auth_method.as_deref() != Some("none")
+        });
         if kind == "oauth2"
+            && secret_usable
             && (srv.oauth_client_secret.is_some() || srv.oauth_client_secret_env.is_some())
         {
             needs_client_secret.push(name.clone());
@@ -226,6 +231,12 @@ mod tests {
                   "oauthClientSecret": "hush-import",
                   "oauthRedirectUrl": "http://127.0.0.1:58744/callback",
                   "oauthRequestedScope": "api offline_access"
+                },
+                "search": {
+                  "baseUrl": "https://search.example.com/mcp",
+                  "auth": "oauth",
+                  "oauthClientId": "cid-2",
+                  "oauthClientSecret": "hush-import"
                 }
               }
             }"#,
@@ -234,9 +245,9 @@ mod tests {
 
         let paths = StatePaths::from_root(dir.join("state"), None);
         let report = import_mcporter(&paths, &src).unwrap();
-        assert_eq!(report.imported.len(), 3);
+        assert_eq!(report.imported.len(), 4);
         assert!(report.skipped.is_empty());
-        assert_eq!(report.needs_client_secret, vec!["porkbun"]);
+        assert_eq!(report.needs_client_secret, vec!["search"]);
         let saved = std::fs::read_to_string(&paths.config_file).unwrap();
         assert!(!saved.contains("hush-import"));
 

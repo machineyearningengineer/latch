@@ -89,10 +89,12 @@ pub trait AuthPrompt: Send + Sync {
     /// was entered or stored.
     fn client_secret(&self, route_key: &str) -> Result<Zeroizing<String>, CustodyError> {
         Err(CustodyError::OAuth(format!(
-            "'{route_key}' needs its client secret; run: {} login {route_key} --client-secret-stdin",
-            latch_kernel::brand::APP_NAME
+            "'{route_key}' needs its client secret; repeat the login with --client-secret-stdin"
         )))
     }
+
+    /// Says where a secret just entered will be sent. The MCP server's metadata chose it.
+    fn present_secret_destination(&self, _route_key: &str, _origin: &str) {}
 }
 
 /// Fail-closed prompt used by non-interactive CLI commands (`latch mcp list`, `latch mcp call`).
@@ -113,6 +115,13 @@ impl AuthPrompt for NonInteractivePrompt {
 pub struct InteractiveBrowserPrompt;
 
 impl AuthPrompt for InteractiveBrowserPrompt {
+    fn present_secret_destination(&self, route_key: &str, origin: &str) {
+        let _ = writeln!(
+            std::io::stderr(),
+            "Approving sends the client secret for {route_key} to {origin}"
+        );
+    }
+
     fn present_auth_url(&self, route_key: &str, url: &str) -> Result<(), CustodyError> {
         let _ = writeln!(std::io::stderr(), "Sign in to {route_key}:\n  {url}");
         #[cfg(target_os = "macos")]

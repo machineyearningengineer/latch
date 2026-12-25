@@ -39,6 +39,10 @@ struct Rules {
     slack: bool,
     /// Offers dynamic registration, which hands out `CLIENT` and this secret.
     dcr_secret: Option<&'static str>,
+    /// Added to every token answer.
+    extra: Option<(&'static str, &'static str)>,
+    /// Sent with HTTP 200 instead of any token answer.
+    busy: Option<&'static str>,
 }
 
 /// What the provider saw at its token endpoint: the form, and the Authorization header.
@@ -141,7 +145,15 @@ async fn provider(rules: Rules) -> Provider {
                             && form["refresh_token"] != format!("rt-{issued}"));
                     let sent = form.get("client_secret").cloned().unwrap_or_default();
                     seen.lock().unwrap().push((form, auth));
-                    if refused {
+                    if let Some(detail) = rules.busy {
+                        (
+                            200,
+                            serde_json::json!({
+                                "error": "temporarily_unavailable",
+                                "error_description": detail,
+                            }),
+                        )
+                    } else if refused {
                         let status = if rules.slack { 200 } else { 401 };
                         (
                             status,
@@ -153,14 +165,15 @@ async fn provider(rules: Rules) -> Provider {
                         )
                     } else {
                         issued += 1;
-                        (
-                            200,
-                            serde_json::json!({
-                                "access_token": format!("at-{issued}"),
-                                "refresh_token": format!("rt-{issued}"),
-                                "expires_in": 3600,
-                            }),
-                        )
+                        let mut tokens = serde_json::json!({
+                            "access_token": format!("at-{issued}"),
+                            "refresh_token": format!("rt-{issued}"),
+                            "expires_in": 3600,
+                        });
+                        if let Some((key, value)) = rules.extra {
+                            tokens[key] = value.into();
+                        }
+                        (200, tokens)
                     }
                 }
                 _ => (404, serde_json::json!({})),
@@ -192,9 +205,14 @@ struct Approves {
     challenge: Arc<Mutex<String>>,
     redirect: Mutex<String>,
     asked: Option<&'static str>,
+    told: Mutex<Option<String>>,
 }
 
 impl AuthPrompt for Approves {
+    fn present_secret_destination(&self, _route: &str, origin: &str) {
+        *self.told.lock().unwrap() = Some(origin.to_owned());
+    }
+
     fn present_auth_url(&self, _route: &str, url: &str) -> Result<(), CustodyError> {
         assert!(!url.contains("hush"), "the secret is in the browser's URL");
         let url = url::Url::parse(url).unwrap();
@@ -280,6 +298,7 @@ impl Machine {
             challenge: Arc::clone(&provider.challenge),
             redirect: Mutex::default(),
             asked,
+            told: Mutex::default(),
         };
         let mut store = Store::open(&self.paths.db_file).unwrap();
         run_interactive_login(
@@ -293,6 +312,10 @@ impl Machine {
             true,
         )
         .await?;
+        // Told where the secret goes whenever one was just entered.
+        let told = prompt.told.lock().unwrap().clone();
+        let entered = secret.is_some() || asked.is_some();
+        assert_eq!(told, entered.then(|| provider.url.clone()));
         let redirect = prompt.redirect.lock().unwrap().clone();
         Ok(redirect)
     }
@@ -524,6 +547,35 @@ async fn an_error_sent_with_http_200_is_an_error() {
         Err(CustodyError::AuthRequired { .. })
     ));
     assert_eq!(m.tokens().unwrap().refresh_token.as_deref(), Some("rt-1"));
+}
+
+#[tokio::test]
+async fn a_login_replaces_a_record_this_key_cannot_open() {
+    let p = provider(Rules::default()).await;
+    let mut m = Machine::new(&resource(&p), static_client());
+    m.login(&p, None, None).await.unwrap();
+    m.key = MasterKey::generate().unwrap();
+    m.login(&p, None, None).await.unwrap();
+    assert_eq!(m.refresh().await.unwrap(), b"at-3");
+}
+
+#[tokio::test]
+async fn an_answer_with_http_200_is_judged_by_what_it_holds() {
+    let p = provider(Rules {
+        extra: Some(("error", "")),
+        ..Rules::default()
+    })
+    .await;
+    let m = Machine::new(&resource(&p), static_client());
+    m.login(&p, None, None).await.unwrap();
+    assert_eq!(m.refresh().await.unwrap(), b"at-2");
+
+    // The provider's words cannot turn a passing fault into a lost login.
+    p.rules.lock().unwrap().busy = Some("upstream gave HTTP 401");
+    let err = m.refresh().await.unwrap_err();
+    assert!(matches!(err, CustodyError::OAuth(_)), "{err}");
+    p.rules.lock().unwrap().busy = None;
+    assert_eq!(m.refresh().await.unwrap(), b"at-3");
 }
 
 #[tokio::test]

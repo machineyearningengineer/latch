@@ -208,19 +208,10 @@ async fn refresh_locked(
     };
 
     // Execute single upstream refresh request.
-    // If refresh token itself is rejected (400/401 invalid_grant), surface AuthRequired cleanly.
     // `_sent` holds a stopping process until the new token is stored.
     let (refreshed, _sent) =
         match execute_refresh(&current_tokens, refresh_token, &route_key, allow_loopback).await {
             Ok(t) => t,
-            Err(CustodyError::OAuth(msg))
-                if msg.contains("HTTP 400") || msg.contains("HTTP 401") =>
-            {
-                drop(lock_file);
-                return Err(CustodyError::AuthRequired {
-                    route_key: route_key.clone(),
-                });
-            }
             Err(err) => {
                 drop(lock_file);
                 return Err(err);
@@ -375,6 +366,12 @@ async fn execute_refresh(
         .await
         .map_err(|e| CustodyError::Http(format!("token refresh failed: {e}")))?;
 
+    // The refresh token itself was refused.
+    if matches!(resp.status().as_u16(), 400 | 401) {
+        return Err(CustodyError::AuthRequired {
+            route_key: route_key.to_owned(),
+        });
+    }
     if !resp.status().is_success() {
         return Err(CustodyError::OAuth(format!(
             "token refresh returned HTTP {}",
@@ -393,13 +390,13 @@ async fn execute_refresh(
                 route_key: route_key.to_owned(),
             });
         }
-        let sent = [
-            current.client_secret.as_deref().unwrap_or_default(),
-            refresh_token,
-        ];
         return Err(CustodyError::OAuth(format!(
             "token refresh refused: {}",
-            refusal.describe(&sent)
+            refusal.describe(
+                &current.client_id,
+                current.client_secret.as_deref(),
+                &[refresh_token]
+            )
         )));
     }
     let parsed: RefreshResponse = serde_json::from_str(&raw_body)

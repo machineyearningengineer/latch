@@ -14,9 +14,10 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - `latch login --client-secret-stdin` signs in with an OAuth client registered in advance that has a secret, as Google and Slack require. The secret is sealed with the sign-in and sent with every refresh. `latch import mcporter` names the servers whose secret must be entered this way. See [agent setup](docs/AGENT-SETUP.md#connect-mcp-servers).
 
 ### Changed
-- An OAuth client set to `client_secret_basic` sends its secret in the HTTP Basic header. Before, latch put it in the form body, as for `client_secret_post`.
-- An OAuth `redirect_url` on `localhost` is sent as written. Before, latch sent `127.0.0.1`, which a provider that compares the two refused. It still listens on `127.0.0.1` only.
+- An OAuth client set to `client_secret_basic` sends its secret in the HTTP Basic header. Before, latch put it in the form body, as for `client_secret_post`. A Hub or machine on an older build still does, so update it before moving such a login to it.
+- An OAuth `redirect_url` on `localhost` keeps that name. Before, latch sent `127.0.0.1`, which a provider that compares the two refused. It still listens on `127.0.0.1` only.
 - An OAuth provider that reports a refused refresh with HTTP 200, as Slack does, leads to a request to sign in again, not a decode error.
+- A failed OAuth code exchange shows the provider's error code and description only. Before, it printed the whole response.
 - `latch login` refuses an argument it does not know. Before, it ignored it.
 - The daemon switches to a newly installed build while agents keep calling tools. Before, it needed a moment with no request running.
 - An agent session stays open for as long as it is used. Its lease still lasts 24 hours, but using the session renews it under the same ID, even after the machine slept past its end. A revoked session is never renewed. Before, an agent left open for a day was refused.

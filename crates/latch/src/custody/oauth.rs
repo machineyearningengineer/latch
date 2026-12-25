@@ -12,7 +12,9 @@ use tokio::net::TcpListener;
 use url::Url;
 use zeroize::Zeroizing;
 
-use crate::custody::client_auth::{self, TokenError, static_client_auth, token_request};
+use crate::custody::client_auth::{
+    self, SecretSource, TokenError, static_client_auth, token_request,
+};
 use crate::custody::crypto::MasterKey;
 use crate::custody::http::{build_safe_client, validate_outbound_url};
 use crate::custody::{AuthPrompt, CustodyError, OAuthStaticConfig, OAuthTokenSet};
@@ -268,6 +270,12 @@ pub async fn run_interactive_login(
             client_secret,
             prompt,
         )?;
+        if auth.source == SecretSource::Entered {
+            let to = Url::parse(&discovered.token_endpoint)
+                .map_err(|e| CustodyError::OAuth(format!("invalid token_endpoint: {e}")))?;
+            prompt
+                .present_secret_destination(&account.route_key, &to.origin().ascii_serialization());
+        }
         auth_method.clone_from(&auth.method);
         let secret = auth.secret.clone();
         static_auth = Some(auth);
@@ -355,7 +363,7 @@ pub async fn run_interactive_login(
     )
     .await
     .map_err(|e| match &static_auth {
-        Some(auth) => auth.explain(&account.route_key, e),
+        Some(auth) => auth.explain(e),
         None => e,
     })?;
 
@@ -467,8 +475,10 @@ async fn exchange_authorization_code(
     );
     let refusal = TokenError::parse(&raw_body);
     if !status.is_success() || refusal.is_some() {
-        let sent = [client_secret.unwrap_or_default(), code, code_verifier];
-        let detail = refusal.map_or_else(String::new, |e| format!(": {}", e.describe(&sent)));
+        let detail = refusal.map_or_else(String::new, |e| {
+            let detail = e.describe(client_id, client_secret, &[code, code_verifier]);
+            format!(": {detail}")
+        });
         return Err(CustodyError::OAuth(format!(
             "token exchange failed (HTTP {status}){detail}"
         )));

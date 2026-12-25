@@ -195,7 +195,7 @@ latch push team                    # copies static API keys; hands off OAuth2 to
 # 2. Remote intake straight from your laptop's browser/CLI (zero local secret copy)
 latch add openai stripe --web --hub team
 latch login linear --hub team --url https://mcp.linear.app/mcp
-#    (add --client-secret-stdin for an OAuth client you registered yourself)
+#    (for an OAuth client with a secret: update the Hub first, and add --client-secret-stdin every time)
 
 # 3. Pull non-secret metadata (updated routes + custom presets) onto any paired machine
 latch pull team
