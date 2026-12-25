@@ -258,7 +258,8 @@ pub fn sync_config_principals(
     Ok(combined)
 }
 
-/// The role `subject` pairs with. `from_config` prefers the one in `hub.toml` over `asked`.
+/// The role `subject` pairs with. `from_config` prefers the one in `hub.toml` over `asked`:
+/// the lowest, if they are listed more than once, and never for a bot.
 ///
 /// A Hub that lists its members pairs nobody else: they would have no routes, and
 /// [`sync_config_principals`] would revoke them at the next change of `hub.toml`.
@@ -271,9 +272,15 @@ pub fn pairing_role(
     if PrincipalRole::parse(&asked).is_none() {
         return Err(format!("invalid role '{asked}'"));
     }
-    match cfg.member(subject) {
-        Some(member) if from_config => Ok(member.role.clone()),
-        None if !cfg.members.is_empty() && cfg.bot(subject).is_none() => Err(format!(
+    let is_bot = cfg.bot(subject).is_some();
+    let listed = cfg.members.iter().filter(|m| m.subject == subject);
+    // Owner sorts first, so the lowest role is the maximum.
+    let role = listed
+        .map(|m| PrincipalRole::parse(&m.role).unwrap_or(PrincipalRole::Member))
+        .max();
+    match role {
+        Some(role) if from_config && !is_bot => Ok(role.as_str().to_owned()),
+        None if !cfg.members.is_empty() && !is_bot => Err(format!(
             "'{subject}' is not in hub.toml. Add these lines with the routes they may use, then pair again:\n\n\
              [[members]]\nsubject = {}\nrole = \"{asked}\"\nroutes = [\"<route>\"]",
             toml::Value::from(subject)

@@ -161,6 +161,20 @@ fn a_person_not_in_hub_toml_is_refused_until_added() {
 }
 
 #[test]
+fn someone_listed_twice_pairs_with_the_lower_role() {
+    let entry = |role| format!("[[members]]\nsubject = \"bob\"\nrole = \"{role}\"\n");
+    let bot = "[[bots]]\nsubject = \"bob\"\nowner = \"alice\"\n".to_owned();
+    for twice in [
+        entry("admin") + &entry("member"),
+        entry("member") + &entry("admin"),
+        entry("admin") + &bot,
+    ] {
+        let hub = Hub::start(&format!("{ALICE}{twice}"));
+        assert_eq!(hub.pair(&["--subject", "bob"])["role"], "member", "{twice}");
+    }
+}
+
+#[test]
 fn pair_refuses_unknown_flags_and_missing_values() {
     let hub = Hub::start(ALICE);
     for (bad, why) in [
