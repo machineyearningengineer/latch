@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::net::SocketAddr;
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -18,7 +19,7 @@ use crate::daemon::ipc::{CtlRequest, CtlResponse, is_daemon_alive, send_ctl};
 use crate::pipe::http_proxy::{HttpProxyState, MintLeaseRequest, bind_http_proxy};
 use crate::pipe::tunnel::load_sealed_hub_session;
 use crate::presets::PresetRegistry;
-use crate::process::scoped_run_command;
+use crate::process::{scoped_run_command, wait_through_signals};
 use crate::store::Store;
 use crate::trust::{RepoManifest, compose_narrowing_scopes, verify_repo_if_present};
 
@@ -289,12 +290,12 @@ pub async fn execute_run(paths: &StatePaths, opts: RunOptions) -> Result<ExitCod
         scoped_run_command(&opts.command[0], &token, extra_env).map_err(|e| e.to_string())?;
     cmd.args(&opts.command[1..]);
 
-    let status = tokio::process::Command::from(cmd)
-        .status()
-        .await
-        .map_err(|e| format!("failed running '{}': {e}", opts.command[0]))?;
+    let status = match tokio::process::Command::from(cmd).spawn() {
+        Ok(mut child) => wait_through_signals(&mut child).await,
+        Err(e) => Err(e),
+    };
 
-    // 6. Auto-revoke lease / shut down ephemeral proxy on child exit.
+    // 6. Auto-revoke lease / shut down ephemeral proxy on child exit, or if it never started.
     if let Some((shutdown_tx, handle)) = ephemeral_guard {
         let _ = shutdown_tx.send(true);
         let _ = handle.await;
@@ -302,8 +303,11 @@ pub async fn execute_run(paths: &StatePaths, opts: RunOptions) -> Result<ExitCod
         let _ = send_ctl(&paths.ctl_sock, &CtlRequest::Revoke { target: lease_id }).await;
     }
 
+    let status = status.map_err(|e| format!("failed running '{}': {e}", opts.command[0]))?;
+    // A command that a signal ended reports 128 plus its number, as from a shell.
     let code = status
         .code()
+        .or_else(|| status.signal().map(|signal| 128 + signal))
         .and_then(|c| u8::try_from(c).ok())
         .unwrap_or(1);
     Ok(ExitCode::from(code))

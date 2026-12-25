@@ -3,11 +3,14 @@
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 use std::sync::OnceLock;
 
 use latch_kernel::brand;
+use rustix::process::{Pid, Signal, kill_process};
 use thiserror::Error;
+use tokio::process::Child;
+use tokio::signal::unix::{SignalKind, signal};
 
 /// Hidden first argument that turns the `latch` binary into a TCC-disclaiming exec trampoline.
 pub const EXEC_DISCLAIMED_ARG: &str = "__exec-disclaimed";
@@ -106,6 +109,32 @@ pub fn descends_from(pid: u32, roots: &BTreeSet<u32>) -> Option<bool> {
         current = parent_pid(current)?;
     }
     None
+}
+
+/// Waits for the command `latch run` started, as a shell does. Ctrl-C and Ctrl-\\ reach it from
+/// the terminal, and a SIGTERM or SIGHUP is passed on, so latch is still here when it ends.
+///
+/// For a command that has started: it inherits the signals latch was told to ignore, as by
+/// `nohup`, but would not once latch handles them.
+pub(crate) async fn wait_through_signals(child: &mut Child) -> std::io::Result<ExitStatus> {
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut quit = signal(SignalKind::quit())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut hangup = signal(SignalKind::hangup())?;
+    loop {
+        let passed = tokio::select! {
+            status = child.wait() => return status,
+            _ = interrupt.recv() => continue,
+            _ = quit.recv() => continue,
+            _ = terminate.recv() => Signal::TERM,
+            _ = hangup.recv() => Signal::HUP,
+        };
+        // `id` is `None` once it was waited for, so this never reaches another process.
+        let pid = child.id().and_then(|pid| i32::try_from(pid).ok());
+        if let Some(pid) = pid.and_then(Pid::from_raw) {
+            let _ = kill_process(pid, passed);
+        }
+    }
 }
 
 /// Records a local runner without relying on the child's environment.
