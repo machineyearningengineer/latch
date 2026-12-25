@@ -377,6 +377,7 @@ fn a_revoke_closes_the_gates_of_the_leases_it_cuts() {
                 expires_at_ms: NOW + 600_000,
                 outcome: None,
                 approval_id: None,
+                decided_at_ms: None,
             })
             .unwrap();
     }

@@ -1,6 +1,7 @@
 //! Local SQLite persistence layer backed by STRICT tables and centralized queries.
 
 mod browser;
+mod browser_decisions;
 mod browser_leases;
 mod calls;
 pub mod custody_moves;
@@ -19,6 +20,7 @@ mod upstream_sessions;
 pub use calls::CalledTool;
 
 pub use browser::{BrowserGate, BrowserGrant, BrowserRelaxation, RelaxationScope};
+pub use browser_decisions::{BrowserDecision, BrowserReceipt};
 pub use browser_leases::{
     AgentGrant, BrowserLease, BrowserRevoke, REVOCATION_PAGE, RelayHost, Revocation, SessionLinks,
 };

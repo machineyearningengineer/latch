@@ -4,9 +4,12 @@
 //! tests read them back with that crate.
 
 pub mod channel;
+mod decisions;
+mod describe;
 pub mod hosts;
 pub(crate) mod lease_wire;
 pub mod leases;
+mod receipt;
 mod shape;
 
 use base64::Engine as _;

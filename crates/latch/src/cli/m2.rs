@@ -472,6 +472,7 @@ pub async fn cmd_add(args: &[String]) -> ExitCode {
 }
 
 mod approvals;
+mod browser_gates;
 pub use approvals::{cmd_approve, cmd_gate};
 
 /// Handles `latch run [--budget <usd>] [--route <r>] [--need <env>] [--gate "<M> <path>"] [--allow-unpriced] -- <cmd> ...`.

@@ -1,0 +1,233 @@
+//! The channel once it is open: decisions, the answers that follow, and receipts.
+
+use super::*;
+
+/// The gate a decision opened.
+fn gate(decision: &Decision) -> String {
+    let verdict = serde_json::to_value(&decision.verdict).unwrap();
+    assert_eq!(verdict["type"], "gate", "{verdict}");
+    verdict["request_id"].as_str().unwrap().to_owned()
+}
+
+/// The relay host can act on what latch sends: the decision, then the person's answer, once.
+#[tokio::test]
+async fn a_relay_host_gets_its_decision_and_then_the_answer() {
+    let latch = Latch::new();
+    latch.lease();
+    let mut host = latch.open(QUIET).await;
+    assert_eq!(host.frame().await.unwrap()["type"], "heartbeat");
+    for approved in [true, false] {
+        let asked = descriptor(if approved { "yes" } else { "no" });
+        let decision = host.ask(&asked).await;
+        let request_id = gate(&decision);
+        let held = |request_id| meaning::Held {
+            operation_id: asked["operation_id"].as_str().unwrap(),
+            origin: "https://shop.example",
+            class: decision.class,
+            epoch: 4,
+            driver_since: None,
+            ticket: Some("t-1"),
+            request_id,
+            decision_id: request_id.map(|_| decision.decision_id.as_str()),
+            evidence: None,
+        };
+        let clock = meaning::Clock {
+            now_ms: now_unix_ms() as u64,
+            consumed: &[],
+        };
+        assert_eq!(serde_json::to_value(decision.class).unwrap(), "submit");
+        meaning::check_decision(&decision, &held(None), &clock).unwrap();
+        latch.person(&request_id, approved);
+        let answer = host.approval().await;
+        meaning::check_approval(&answer, &held(Some(&request_id)), &clock).unwrap();
+        let outcome = if approved { "approved" } else { "denied" };
+        assert_eq!(serde_json::to_value(answer.outcome).unwrap(), outcome);
+    }
+    // Neither answer comes twice, and what gets none does not hold up the next question.
+    tokio::time::sleep(FAST.look * 10).await;
+    let human =
+        json!({"type": "human", "identity": "work", "op": "takeover", "epoch": 4, "at_ms": 1});
+    let describe = json!({"type": "describe", "descriptor": human});
+    host.send(&describe).await;
+    let mut socket = descriptor("socket");
+    for (member, value) in [
+        ("type", json!("page")),
+        ("op", json!("websocket")),
+        ("reported_only", json!(true)),
+    ] {
+        socket[member] = value;
+    }
+    host.send(&json!({"type": "describe", "descriptor": socket}))
+        .await;
+    assert_eq!(*host.ask(&descriptor("next")).await.operation_id, *"next");
+}
+
+/// A relay host that comes back asks again, and gets the same gate and the answer it missed.
+/// Another relay host, or one that comes back after a revoke, gets no answer.
+#[tokio::test]
+async fn an_answer_waits_for_the_relay_host_that_asked() {
+    let latch = Latch::new();
+    latch.lease();
+    let mut host = latch.open(QUIET).await;
+    host.frame().await.unwrap();
+    let request_id = gate(&host.ask(&descriptor("op")).await);
+    drop(host);
+    latch.person(&request_id, true);
+
+    let mut host = latch.open(QUIET).await;
+    let first = host.approval().await;
+    assert_eq!(*first.request_id, *request_id);
+    assert_eq!(host.frame().await.unwrap()["type"], "heartbeat");
+    // It asked again before it read that one, so the answer follows its decision too.
+    assert_eq!(gate(&host.ask(&descriptor("op")).await), request_id);
+    assert_eq!(host.approval().await.approval_id, first.approval_id);
+    drop(host);
+
+    latch.revoke(BrowserRevoke::Agent("codex"));
+    let mut host = latch.open(QUIET).await;
+    assert_eq!(host.frame().await.unwrap()["type"], "heartbeat");
+    let decision = host.ask(&descriptor("op")).await;
+    let verdict = serde_json::to_value(&decision.verdict).unwrap();
+    assert_eq!(verdict, json!({"type": "deny", "reason": "revoked"}));
+}
+
+fn receipt(operation_id: &str, seq: u64, approval_id: Option<&str>) -> Value {
+    let mut receipt = json!({"operation_id": operation_id, "epoch": 4, "seq": seq,
+        "outcome": {"type": "done"}, "at_ms": 7});
+    if let Some(id) = approval_id {
+        receipt["approval_id"] = json!(id);
+    }
+    json!({"type": "receipt", "receipt": receipt})
+}
+
+impl Host {
+    /// Sends `frame`, a receipt, and checks that latch's answer is its acknowledgement.
+    async fn acked(&mut self, frame: &Value) {
+        self.send(frame).await;
+        let ack = self.frame().await.unwrap();
+        let receipt = &frame["receipt"];
+        let (id, seq) = (
+            receipt["operation_id"].as_str().unwrap(),
+            receipt["seq"].as_u64().unwrap(),
+        );
+        assert_eq!(ack["type"], "receipt_ack", "{ack}");
+        let named = (
+            ack["operation_id"].as_str().unwrap(),
+            ack["seq"].as_u64().unwrap(),
+        );
+        meaning::check_receipt_ack(named.0, named.1, &[(id, seq)]).unwrap();
+    }
+}
+
+/// Each copy of a receipt is acknowledged, on any channel and in any order, and latch keeps one
+/// record of the operation: what its first receipt said.
+#[tokio::test]
+async fn a_receipt_is_acknowledged_every_time_and_recorded_once() {
+    let latch = Latch::new();
+    let kid = sign::key_id(&host_key().verifying_key());
+    let mut host = latch.open(QUIET).await;
+    host.frame().await.unwrap();
+    let mut refused = receipt("no", 9, None);
+    refused["receipt"]["outcome"] = json!({"type": "refused", "reason": "takeover"});
+    host.acked(&refused).await;
+    host.acked(&receipt("op", 3, None)).await;
+    let store = latch.store();
+    let kept = store.browser_receipt(&kid, "op").unwrap().unwrap();
+    assert_eq!(
+        (kept.seq, kept.epoch, &*kept.outcome, kept.at_ms),
+        (3, 4, "done", 7)
+    );
+    let other = store.browser_receipt(&kid, "no").unwrap().unwrap();
+    assert_eq!(
+        (&*other.outcome, other.reason.as_deref()),
+        ("refused", Some("takeover"))
+    );
+    drop(host);
+
+    let mut host = latch.open(QUIET).await;
+    host.frame().await.unwrap();
+    host.acked(&receipt("op", 3, None)).await;
+    let mut later = receipt("op", 5, None);
+    later["receipt"]["outcome"] = json!({"type": "unknown"});
+    host.acked(&later).await;
+    assert_eq!(store.browser_receipt(&kid, "op").unwrap(), Some(kept));
+}
+
+/// A receipt may name only an approval latch issued for its own operation.
+#[tokio::test]
+async fn a_receipt_naming_another_operations_approval_is_refused() {
+    let latch = Latch::new();
+    latch.lease();
+    let kid = sign::key_id(&host_key().verifying_key());
+    let mut host = latch.open(QUIET).await;
+    host.frame().await.unwrap();
+    let request_id = gate(&host.ask(&descriptor("op")).await);
+    latch.person(&request_id, true);
+    let approval_id = host.approval().await.approval_id.to_string();
+    for (operation_id, approval) in [("other", &*approval_id), ("op", "unissued")] {
+        host.send(&receipt(operation_id, 1, Some(approval))).await;
+        assert_eq!(
+            host.frame().await.unwrap(),
+            json!({"type": "error", "tag": "meaning.approval_consumed",
+                "operation_id": operation_id})
+        );
+        let kept = latch.store().browser_receipt(&kid, operation_id).unwrap();
+        assert_eq!(kept, None);
+    }
+    host.acked(&receipt("op", 2, Some(&approval_id))).await;
+    let kept = latch.store().browser_receipt(&kid, "op").unwrap().unwrap();
+    assert_eq!(kept.approval_id, Some(approval_id.clone()));
+
+    // Another relay host's operation of the same name is another operation.
+    let issued = |kid: &str| latch.store().approval_issued(kid, "op", &approval_id);
+    assert!(issued(&kid).unwrap() && !issued("host-2").unwrap());
+}
+
+/// A key removed since the last look gets no decision, and its receipt no record.
+#[test]
+fn an_untrusted_relay_host_gets_no_answer() {
+    let latch = Latch::new();
+    latch.lease();
+    let mut channel = latch.channel();
+    let kid = channel.host_kid.clone();
+    let mut say = |frame: Value| {
+        let line = Line::Whole(format!("{frame}\n").into_bytes());
+        channel.answer(line, now_unix_ms()).unwrap().0.remove(0)
+    };
+    let ask = json!({"type": "describe", "descriptor": descriptor("op")});
+    assert_eq!(say(ask.clone())["type"], "decision");
+    latch.revoke(BrowserRevoke::Device(&kid));
+    for frame in [ask, receipt("op", 1, None)] {
+        assert_eq!(
+            say(frame),
+            json!({"type": "error", "tag": "auth.unknown_key", "operation_id": "op"})
+        );
+    }
+    assert_eq!(latch.store().browser_receipt(&kid, "op").unwrap(), None);
+}
+
+/// An answer that no longer counts is not sent, nor one to a relay host whose key is gone.
+#[test]
+fn an_answer_is_sent_while_it_counts_and_the_key_is_pinned() {
+    let latch = Latch::new();
+    latch.lease();
+    let now = now_unix_ms();
+    let frame = json!({"type": "describe", "descriptor": descriptor("op")});
+    let line = Line::Whole(format!("{frame}\n").into_bytes());
+    let mut asking = latch.channel();
+    asking.answer(line, now).unwrap();
+    let gate = latch
+        .store()
+        .browser_gate_of(&asking.host_kid, "op")
+        .unwrap();
+    let request_id = gate.unwrap().request_id;
+    browser_policy::answer(&latch.store(), &request_id, true, false, now).unwrap();
+    let sent = |at| {
+        let (frames, _) = latch.channel().look(false, at).unwrap();
+        frames.iter().filter(|f| f["type"] == "approval").count()
+    };
+    assert_eq!(sent(now), 1);
+    assert_eq!(sent(now + browser_policy::APPROVAL_TTL_MS), 0);
+    latch.revoke(BrowserRevoke::Device(&asking.host_kid));
+    assert_eq!(sent(now), 0);
+}

@@ -696,7 +696,7 @@ fn print_usage() {
            {app} mcp <list|call|serve|nanocode> [--servers <a,b>] [--profile <name>] [--compact] [--json]\n  \
            {app} login <server> [--hub <alias>] [--url <url>]\n  \
            {app} gate --enroll | --unenroll\n  \
-           {app} gate [gate-id] [--deny] [--yes] [-v] [--json]\n  \
+           {app} gate [gate-id] [--deny] [--yes] [--remember] [-v] [--json]\n  \
            {app} revoke <route|lease-id>\n  {app} browser [grant <agent> --identity <a,b> [--observe] [--direct] [--days <n>] | revoke <lease|agent|identity> <name> | key | trust <relay host public key> | untrust <key ID>]\n  \
            {app} trust [--revoke] [path]\n\n\
          Clone & Inspect:\n  \

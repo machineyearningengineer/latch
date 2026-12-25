@@ -1,10 +1,10 @@
 //! The provider channel (SEAM C1, C5): one relay host's authenticated connection. Both sides
 //! prove their pinned keys. Then latch sends a heartbeat every 5 seconds and each new entry of
-//! its revocation log, and answers with the entries the relay host missed.
-//!
-//! latch does not decide actions here yet: it refuses each descriptor, so the relay host has no
-//! verdict and does not act.
+//! its revocation log, and answers with the entries the relay host missed. It decides each
+//! action the relay host describes, and sends the person's answer to one that had to wait. It
+//! records how each one ended.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,8 +17,10 @@ use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::watch;
 
-use super::ProviderKey;
+use super::describe::{self, Described};
 use super::shape::{GENERATION, MAX_LINE, Tool, bytes, capabilities, generation, name, opaque};
+use super::{ProviderKey, decisions, receipt};
+use crate::browser_policy::{self, BrowserPolicyError};
 use crate::custody::oauth::now_unix_ms;
 use crate::pipe::mcp::stdio::io::{Line, read_line};
 use crate::store::{Revocation, Store, StoreError};
@@ -66,7 +68,8 @@ impl Provider {
     }
 
     /// Serves one relay host until it leaves, its key is no longer pinned, or `stop`.
-    pub(crate) async fn serve(self: Arc<Self>, stream: UnixStream, stop: watch::Receiver<bool>) {
+    #[doc(hidden)]
+    pub async fn serve(self: Arc<Self>, stream: UnixStream, stop: watch::Receiver<bool>) {
         self.serve_at(stream, stop, TIMES).await;
     }
 
@@ -98,8 +101,7 @@ impl Provider {
         let (mut channel, welcome) = match opened {
             Some(Ok(opened)) => opened,
             Some(Err(tag)) => {
-                let refused = json!({"type": "error", "tag": tag, "supported": [GENERATION]});
-                send(&mut write, &[refused], times.wait).await;
+                send(&mut write, &[unopened(tag)], times.wait).await;
                 return;
             }
             None => return,
@@ -123,7 +125,7 @@ impl Provider {
             let beat = line.is_none() && due;
             let done = blocking(move || {
                 let frames = match line {
-                    Some(line) => channel.answer(line),
+                    Some(line) => channel.answer(line, now_unix_ms()),
                     None => channel.look(beat, now_unix_ms()),
                 };
                 (channel, frames)
@@ -183,10 +185,67 @@ impl Provider {
             id,
             host_kid: auth.host_kid,
             sent,
+            answered: BTreeSet::new(),
             beats: 0,
         };
         Ok((channel, welcome))
     }
+}
+
+/// A channel without a socket or a clock, for the shared suite (`examples/provider.rs`).
+#[doc(hidden)]
+pub struct Driven {
+    provider: Arc<Provider>,
+    at: At,
+}
+
+enum At {
+    Hello(Hello),
+    Open(Box<Channel>),
+    Closed,
+}
+
+impl Driven {
+    /// A new channel, and latch's `hello`.
+    #[must_use]
+    pub fn new(provider: Arc<Provider>) -> Option<(Self, Value)> {
+        let hello = Hello::new()?;
+        let frame = hello.frame();
+        let at = At::Hello(hello);
+        Some((Self { provider, at }, frame))
+    }
+
+    /// Answers one line, given without its newline.
+    pub fn line(&mut self, line: &str, now_ms: i64) -> Result<Frames, StoreError> {
+        let line = Line::Whole(format!("{line}\n").into_bytes());
+        match &mut self.at {
+            At::Closed => Ok((Vec::new(), false)),
+            At::Open(channel) => channel.answer(line, now_ms),
+            At::Hello(hello) => match self.provider.open(hello, line) {
+                Ok((channel, welcome)) => {
+                    self.at = At::Open(Box::new(channel));
+                    Ok((vec![welcome], true))
+                }
+                Err(tag) => {
+                    self.at = At::Closed;
+                    Ok((vec![unopened(tag)], false))
+                }
+            },
+        }
+    }
+
+    /// What latch sends by itself: new revokes and answers, and a heartbeat if `beat`.
+    pub fn look(&mut self, beat: bool, now_ms: i64) -> Result<Frames, StoreError> {
+        match &mut self.at {
+            At::Open(channel) => channel.look(beat, now_ms),
+            _ => Ok((Vec::new(), true)),
+        }
+    }
+}
+
+/// The refusal that ends a handshake.
+fn unopened(tag: &str) -> Value {
+    json!({"type": "error", "tag": tag, "supported": [GENERATION]})
 }
 
 /// Runs `work`, which reads the store on disk, off the async threads.
@@ -327,6 +386,15 @@ struct Sync {
     after_seq: i64,
 }
 
+/// A refusal of a message about the operation `id`, which it names if that can be read.
+fn about(tag: &str, id: &Value) -> Value {
+    let mut error = json!({"type": "error", "tag": tag});
+    if id.as_str().is_some_and(describe::valid_id) {
+        error["operation_id"] = id.clone();
+    }
+    error
+}
+
 /// Frames to send, and whether the channel stays open after them.
 type Frames = (Vec<Value>, bool);
 
@@ -338,13 +406,15 @@ struct Channel {
     host_kid: String,
     /// The newest log entry this relay host has been told of.
     sent: i64,
+    /// The gates whose answers this relay host has been sent.
+    answered: BTreeSet<String>,
     beats: u64,
 }
 
 impl Channel {
-    /// Sends every revoke logged since the last look, then a heartbeat if one is due: it counts
-    /// only for a relay host that has applied them all. Ends the channel of a host whose key is
-    /// no longer pinned, after the revoke that says so.
+    /// Sends every revoke logged since the last look, each answer a person gave since, and then
+    /// a heartbeat if one is due: it counts only for a relay host that has applied every revoke.
+    /// Ends the channel of a host whose key is no longer pinned, after the revoke that says so.
     fn look(&mut self, beat: bool, now_ms: i64) -> Result<Frames, StoreError> {
         // Read first: whoever removes it logs the revoke in the same transaction.
         let pinned = self.store.relay_host(&self.host_kid)?.is_some();
@@ -360,6 +430,18 @@ impl Channel {
                     .map(|r| json!({"type": "revoke", "revoke": self.revoke(r)})),
             );
         }
+        if pinned {
+            let gates = self.store.answered_browser_gates(&self.host_kid, now_ms)?;
+            let new = gates
+                .iter()
+                .filter(|g| !self.answered.contains(&g.request_id));
+            frames.extend(
+                new.filter(|g| browser_policy::approval_ends(g).is_some_and(|ends| now_ms < ends))
+                    .filter_map(|g| browser_policy::approval(&self.key, g))
+                    .map(|approval| json!({"type": "approval", "approval": approval})),
+            );
+            self.answered = gates.into_iter().map(|g| g.request_id).collect();
+        }
         if beat && pinned {
             self.beats += 1;
             let payload = json!({"type": "heartbeat", "channel_id": self.id, "seq": self.beats,
@@ -372,7 +454,7 @@ impl Channel {
 
     /// Answers one line. A message latch refuses leaves the channel open, unless it was too long
     /// to find its end.
-    fn answer(&mut self, line: Line) -> Result<Frames, StoreError> {
+    fn answer(&mut self, line: Line, now_ms: i64) -> Result<Frames, StoreError> {
         let open = matches!(line, Line::Whole(_));
         let refuse = |tag| Ok((vec![json!({"type": "error", "tag": tag})], open));
         let (line, shape) = match object(line) {
@@ -392,11 +474,48 @@ impl Channel {
                 }
                 Ok((Vec::new(), true))
             }
-            Some(
-                "describe" | "dispatch_intent" | "receipt" | "receipt_answer" | "member_request"
-                | "passkey_request",
-            ) => refuse("meaning.no_common_capability"),
+            Some("describe") => self.describe(&line, &shape, now_ms),
+            Some("receipt") => {
+                let taken = receipt::take(&self.store, &self.host_kid, &line, &shape, now_ms)?;
+                let id = &shape["receipt"]["operation_id"];
+                Ok((vec![taken.unwrap_or_else(|tag| about(tag, id))], true))
+            }
+            Some("receipt_answer") => refuse(receipt::unasked(&line, &shape)),
+            Some("dispatch_intent" | "member_request" | "passkey_request") => {
+                refuse("meaning.no_common_capability")
+            }
             _ => refuse(INVALID),
+        }
+    }
+
+    /// Decides what the relay host described.
+    fn describe(&mut self, line: &[u8], shape: &Value, now_ms: i64) -> Result<Frames, StoreError> {
+        let id = &shape["descriptor"]["operation_id"];
+        let refuse = |tag| Ok((vec![about(tag, id)], true));
+        let asked = match describe::decode(line, shape) {
+            Ok(Described::Asked(asked)) => asked,
+            Ok(Described::Reported(asked)) => {
+                decisions::report(&self.store, &self.host_kid, &asked, now_ms)?;
+                return Ok((Vec::new(), true));
+            }
+            Ok(Described::Undecided) => return Ok((Vec::new(), true)),
+            Err(tag) => return refuse(tag),
+        };
+        // A key removed since the last look decides nothing more. The next look ends the channel.
+        if self.store.relay_host(&self.host_kid)?.is_none() {
+            return refuse("auth.unknown_key");
+        }
+        match decisions::decide(&self.store, &self.key, &self.host_kid, &asked, now_ms) {
+            Ok(answer) => {
+                // It asked again, so it may have lost the person's answer too.
+                if let Some(id) = &answer.request_id {
+                    self.answered.remove(id);
+                }
+                let frame = json!({"type": "decision", "decision": answer.decision});
+                Ok((vec![frame], true))
+            }
+            Err(BrowserPolicyError::Store(e)) => Err(e),
+            Err(_) => refuse(INVALID),
         }
     }
 
@@ -426,3 +545,5 @@ impl Channel {
 #[cfg(test)]
 #[path = "channel_tests.rs"]
 mod tests;
+#[cfg(test)]
+pub(super) use tests::testing;

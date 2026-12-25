@@ -297,17 +297,18 @@ Implements SEAM.md C3.
   grants (30 days, per agent, Identity, origin and class), a person's
   expiring relaxations by Identity or route, each Identity's base level,
   and gates. `decide` returns the signed seam `decision` and records any
-  gate first; `answer` signs a single-use `approval` (binding epoch,
-  ticket, expiry and adapter evidence) at most once per gate, never for a
+  gate first; `answer` settles a gate at most once, never approving a
   human step, and records the grant in the same transaction when the
   person keeps "remember", deriving it from the approved gate row. Gates
   record their session lease, and revoking a lease closes its gates.
+  `approval` signs the recorded answer, single-use, binding epoch, ticket,
+  expiry and adapter evidence.
   `latch-seam` stays a test-only dependency, so every decision and
-  approval the tests produce is opened and checked with it. D1 carries the
-  messages and closes a revoked lease's gates; N lists and revokes grants.
-  D1 must hold one lock across the lease check and `decide`, and across the
-  revoke and `close_browser_gates_for_lease`; otherwise a gate recorded just
-  after the revoke stays answerable until it expires.
+  approval the tests produce is opened and checked with it. N lists and
+  revokes grants. D1 carries the messages: `provider/decisions.rs` holds one
+  write transaction across the lease check, `decide` and the entry in
+  `browser_decisions`, and a revoke closes a lease's gates in another, so no
+  gate is recorded after the revoke that should have closed it.
 
 ### L5. One approval inbox (lane N)
 
@@ -317,9 +318,9 @@ permission requests, and approves with one passkey ceremony bound to the
 gate's digest ([HUB.md](HUB.md#approval-inbox)), and gets one encrypted Web
 Push per new request that carries only its ID. Lane E2's browser gates and
 human steps join the list, approved by a passkey challenge over the whole
-gate, and standing grants are listed and revoked there. Signed answers go out
-on `HubState::browser_answers`, which D1 sends to the relay host. Still to
-come: agent-passkey items, which lane I2 adds with SEAM.md's `passkey_request` and
+gate, and standing grants are listed and revoked there. Answers are recorded
+in the store, and D1 signs and sends them to the relay host that asked. Still
+to come: agent-passkey items, which lane I2 adds with SEAM.md's `passkey_request` and
 `passkey_approval`. Touch ID enrollment still needs the Xcode Command Line Tools.
 Target: a paired phone gets a notification and approves with a passkey in one
 tap, no app install; permission requests and human steps in one list;

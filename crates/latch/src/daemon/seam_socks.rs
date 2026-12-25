@@ -15,6 +15,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{RwLock, watch};
 
 use crate::config::StatePaths;
+use crate::gate::GateBroker;
 use crate::provider::channel::Provider;
 use crate::provider::lease_wire::{Asker, answer};
 use crate::provider::{ProviderKey, leases::LeaseIssuer};
@@ -70,6 +71,7 @@ impl Sockets {
         self,
         key: ProviderKey,
         db: std::path::PathBuf,
+        gates: GateBroker,
         mut stop: watch::Receiver<bool>,
         replies: Arc<RwLock<()>>,
     ) {
@@ -79,6 +81,10 @@ impl Sockets {
             tokio::select! {
                 _ = stop.changed() => return,
                 (stream, owner) = Listener::next(self.lease.as_ref()) => {
+                    // The agent that started this adapter may not approve what it asks for.
+                    if let Some(pid) = super::peer_pid(&stream) {
+                        gates.note_tool_caller(pid);
+                    }
                     let issuer = Arc::clone(&issuer);
                     let replying = Arc::clone(&replies).try_read_owned();
                     tokio::spawn(async move {

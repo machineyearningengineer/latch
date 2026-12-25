@@ -180,7 +180,7 @@ fn covers(have: &[String], want: &[String]) -> bool {
 
 impl Store {
     /// Starts a transaction that holds the write lock from here, and is durable once committed.
-    fn browser_write(&self) -> Result<Transaction<'_>, StoreError> {
+    pub(crate) fn browser_write(&self) -> Result<Transaction<'_>, StoreError> {
         self.conn.pragma_update(None, "synchronous", "FULL")?;
         Ok(Transaction::new_unchecked(
             &self.conn,

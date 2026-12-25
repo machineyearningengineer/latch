@@ -9,6 +9,9 @@ pub(super) const GENERATION: &str = "seam/v1";
 /// Longest line, without its newline (SEAM, Wire).
 pub(super) const MAX_LINE: usize = 1024 * 1024;
 
+/// The largest `Uint53`.
+pub(super) const MAX_INT: u64 = (1 << 53) - 1;
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Tool {

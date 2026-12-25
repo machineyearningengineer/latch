@@ -3,7 +3,7 @@ use crate::action_card::{ActionCard, stderr_supports_color};
 use crate::daemon::ipc::CtlResponse;
 use crate::gate::{LocalUserPresence, format_gate_id, parse_gate_id};
 
-/// Handles `latch gate [gate-id] [--deny] [--yes] [-v] [--json]`.
+/// Handles `latch gate [gate-id] [--deny] [--yes] [--remember] [-v] [--json]`.
 ///
 /// With no gate ID, lists pending approvals cleanly in Swiss 2-column alignment
 /// (quiet monochrome `no pending gates` when empty). With a gate ID, opens the
@@ -57,6 +57,14 @@ pub async fn cmd_gate(args: &[String]) -> ExitCode {
         }
     };
 
+    let browser = match browser_gates::pending(&store) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
     if as_json {
         let rows: Vec<serde_json::Value> = gates
             .iter()
@@ -69,6 +77,7 @@ pub async fn cmd_gate(args: &[String]) -> ExitCode {
                     "expires_at_ms": g.expires_at_ms,
                 })
             })
+            .chain(browser.iter().map(browser_gates::json))
             .collect();
         println!(
             "{}",
@@ -77,7 +86,7 @@ pub async fn cmd_gate(args: &[String]) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    if gates.is_empty() {
+    if gates.is_empty() && browser.is_empty() {
         println!("no pending gates");
         return ExitCode::SUCCESS;
     }
@@ -95,6 +104,13 @@ pub async fn cmd_gate(args: &[String]) -> ExitCode {
             print!("{}", card.render_details(&g.request_digest, color));
         }
     }
+    for g in browser {
+        let card = browser_gates::card(&g);
+        println!("{:<36}  {:<18}  {}", g.request_id, "browser", card.headline);
+        if verbose {
+            println!("{}", card.raw_detail.unwrap_or_default());
+        }
+    }
     ExitCode::SUCCESS
 }
 
@@ -106,7 +122,7 @@ pub async fn cmd_approve(args: &[String]) -> ExitCode {
     }
     let Some(raw_id) = args.iter().find(|a| !a.starts_with('-')) else {
         eprintln!(
-            "usage: {} approve <gate-id> [--deny] [--yes] [-v]",
+            "usage: {} approve <gate-id> [--deny] [--yes] [--remember] [-v]",
             brand::APP_NAME
         );
         return ExitCode::from(2);
@@ -139,10 +155,31 @@ pub async fn cmd_approve(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    let remember = args.iter().any(|a| a == "--remember");
     let Some(gate) = store.get_gate_by_id(gate_id).ok().flatten() else {
+        match browser_gates::find(&store, gate_id) {
+            Ok(None) => {}
+            Ok(Some(gate)) => {
+                let how = browser_gates::Answer {
+                    deny,
+                    remember,
+                    skip_prompt,
+                    verbose,
+                };
+                return browser_gates::answer(&paths, &gate, how).await;
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
         eprintln!("error: gate '{raw_id}' not found");
         return ExitCode::from(1);
     };
+    if remember {
+        eprintln!("error: only a browser request can be remembered");
+        return ExitCode::from(2);
+    }
     let card = ActionCard::decode_storage(&gate.display_summary);
     if verbose {
         eprint!(

@@ -8,14 +8,20 @@ use ed25519_dalek::SigningKey;
 use latch_seam::decode::{b64url_encode, decode_bytes, decode_value};
 use latch_seam::meaning::{self, RevocationLog, check_heartbeat, check_revocations, check_revoke};
 use latch_seam::sign::{self, ProviderTranscript, Role};
-use latch_seam::types::{Capability, ChannelBinding, Envelope, Heartbeat, PayloadType, Revoke};
+use latch_seam::types::{
+    Approval, Capability, ChannelBinding, Decision, Descriptor, Envelope, Heartbeat, PayloadType,
+    Revoke,
+};
 use latch_seam::validate::Target;
 use tokio::io::{AsyncBufReadExt as _, Lines as TokioLines};
 
 use super::*;
 use crate::custody::crypto::MasterKey;
 use crate::provider::hosts::relay_host;
-use crate::store::BrowserRevoke;
+use crate::store::{AgentGrant, BrowserLease, BrowserRevoke};
+
+#[path = "channel_decision_tests.rs"]
+mod decisions;
 
 const FAST: Times = Times {
     beat: Duration::from_millis(60),
@@ -28,6 +34,41 @@ const QUIET: Times = Times {
     beat: Duration::from_secs(3600),
     ..FAST
 };
+
+/// What the tests of the decisions need from the contract.
+pub(in crate::provider) mod testing {
+    use super::*;
+
+    /// The payload of a decision `key` signed, checked as the contract says.
+    pub fn open_decision(key: &ProviderKey, envelope: &Value) -> Value {
+        let envelope: Envelope = serde_json::from_value(envelope.clone()).unwrap();
+        let key = VerifyingKey::from_bytes(&key.public()).unwrap();
+        let opened: Decision =
+            sign::open_as(&envelope, &[key], PayloadType::Decision, Target::Decision).unwrap();
+        serde_json::to_value(opened).unwrap()
+    }
+
+    pub fn page_or_action(page: bool, lease: Option<&str>, identity: &str) -> Descriptor {
+        let mut d = descriptor("op");
+        d["identity"] = json!(identity);
+        if page {
+            d["type"] = json!("page");
+            d["op"] = json!("request");
+        }
+        match lease {
+            Some(id) => d["lease_id"] = json!(id),
+            None => drop(d.as_object_mut().unwrap().remove("lease_id")),
+        }
+        serde_json::from_value(d).unwrap()
+    }
+}
+
+/// A submit on the shop, under the lease [`Latch::lease`] issues.
+fn descriptor(operation_id: &str) -> Value {
+    json!({"type": "action", "operation_id": operation_id, "lease_id": "lease", "identity": "work",
+        "op": "click", "class": "submit", "origin": "https://shop.example",
+        "url": "https://shop.example/cart", "epoch": 4, "ticket": "t-1", "at_ms": now_unix_ms()})
+}
 
 struct Latch {
     _dir: tempfile::TempDir,
@@ -63,6 +104,59 @@ impl Latch {
 
     fn revoke(&self, target: BrowserRevoke<'_>) {
         self.store().revoke_browser(target, 5).unwrap();
+    }
+
+    /// Grants codex the Identity `work`, and issues `lease` under the grant.
+    fn lease(&self) {
+        let now = now_unix_ms();
+        let grant = AgentGrant {
+            id: "grant".into(),
+            agent: "codex".into(),
+            identities: vec!["work".into()],
+            scopes: vec!["act".into()],
+            direct: true,
+            created_at_ms: now,
+            expires_at_ms: now + 3_600_000,
+            revoked_at_ms: None,
+        };
+        let lease = BrowserLease {
+            id: "lease".into(),
+            grant_id: "grant".into(),
+            session: None,
+            agent: "codex".into(),
+            identities: grant.identities.clone(),
+            scopes: grant.scopes.clone(),
+            issued_at_ms: now,
+            expires_at_ms: grant.expires_at_ms,
+            parent_expires_at_ms: grant.expires_at_ms,
+            revoked_at_ms: None,
+        };
+        assert!(self.store().insert_agent_grant(&grant).unwrap());
+        assert!(
+            self.store()
+                .issue_browser_lease(&lease, now)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    /// A person's answer, as the inbox records it.
+    fn person(&self, request_id: &str, approved: bool) {
+        let now = now_unix_ms();
+        browser_policy::answer(&self.store(), request_id, approved, false, now).unwrap();
+    }
+
+    /// An open channel's own state, with nothing sent yet.
+    fn channel(&self) -> Channel {
+        Channel {
+            store: self.store(),
+            key: self.provider.key.clone(),
+            id: "c".into(),
+            host_kid: sign::key_id(&host_key().verifying_key()),
+            sent: 0,
+            answered: BTreeSet::new(),
+            beats: 0,
+        }
     }
 
     /// Connects, and reads latch's `hello`.
@@ -184,6 +278,21 @@ struct Host {
 impl Host {
     async fn send(&mut self, frame: &Value) {
         assert!(send(&mut self.write, std::slice::from_ref(frame), FAST.wait).await);
+    }
+
+    /// Asks about `descriptor`, and reads the decision.
+    async fn ask(&mut self, descriptor: &Value) -> Decision {
+        self.send(&json!({"type": "describe", "descriptor": descriptor}))
+            .await;
+        let frame = self.frame().await.unwrap();
+        assert_eq!(frame["type"], "decision", "{frame}");
+        self.opened(&frame["decision"], PayloadType::Decision, Target::Decision)
+    }
+
+    async fn approval(&mut self) -> Approval {
+        let frame = self.frame().await.unwrap();
+        assert_eq!(frame["type"], "approval", "{frame}");
+        self.opened(&frame["approval"], PayloadType::Approval, Target::Approval)
     }
 
     /// The next frame, or `None` once latch has hung up.
@@ -330,11 +439,12 @@ fn a_synced_entry_is_not_pushed_again() {
         id: "c".into(),
         host_kid: sign::key_id(&host_key().verifying_key()),
         sent: 0,
+        answered: BTreeSet::new(),
         beats: 0,
     };
     latch.revoke(BrowserRevoke::Agent("codex"));
     let ask = Line::Whole(b"{\"type\":\"revocation_sync\",\"after_seq\":0}\n".to_vec());
-    assert_eq!(channel.answer(ask).unwrap().0[0]["latest_seq"], 1);
+    assert_eq!(channel.answer(ask, 0).unwrap().0[0]["latest_seq"], 1);
     assert_eq!(channel.look(false, 0).unwrap(), (vec![], true));
 }
 
@@ -453,7 +563,7 @@ async fn a_channel_ends_with_its_daemon() {
     assert_eq!(host.next().await, None);
 }
 
-/// latch gives no verdict yet, so it refuses what asks for one, and the channel goes on.
+/// latch refuses what it does not offer or cannot read, and the channel goes on.
 #[tokio::test]
 async fn what_latch_cannot_do_is_refused() {
     let latch = Latch::new();
@@ -479,7 +589,21 @@ async fn what_latch_cannot_do_is_refused() {
         if frame["type"] == "revocation_sync" {
             assert_eq!(answer["type"], "revocations");
         } else {
-            assert_eq!(answer["tag"], "meaning.no_common_capability", "{frame}");
+            if frame["type"] == "describe" {
+                // A relay host tells its lost question by the operation.
+                let id = &frame["descriptor"]["operation_id"];
+                assert_eq!(&answer["operation_id"], id);
+            }
+            let why = match frame["type"].as_str() {
+                // latch issued none of the contract's approvals, asked for no receipt, and
+                // offers no `seam.caller_meta`, so none may name a caller.
+                Some("receipt") if frame["receipt"]["caller"].is_null() => {
+                    "meaning.approval_consumed"
+                }
+                Some("receipt_answer") => "meaning.unknown_operation",
+                _ => "meaning.no_common_capability",
+            };
+            assert_eq!(answer["tag"], why, "{frame}");
         }
         seen += 1;
     }
@@ -490,6 +614,10 @@ async fn what_latch_cannot_do_is_refused() {
         json!({"type": "revocation_sync", "after_seq": 1_i64 << 53}),
         json!({"type": "revocation_sync", "after_seq": 0, "x": 1}),
         json!({"type": "auth"}),
+        json!({"type": "receipt"}),
+        json!({"type": "receipt_answer"}),
+        json!({"type": "describe"}),
+        json!({"type": "describe", "descriptor": {"operation_id": "a b"}}),
         json!([]),
     ] {
         host.send(&bad).await;
