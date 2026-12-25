@@ -218,6 +218,11 @@ async fn handle_hub_ctl_conn(stream: UnixStream, state: Arc<HubState>) {
                 hub_pk_b64: state.hub_pk_b64(),
                 routes: cfg.routes.iter().map(|r| r.key.clone()).collect(),
                 active_revocations: rev_count,
+                pairing_stopped: state
+                    .pairings
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .stopped(),
             }
         }
         Ok(HubCtlRequest::Reload) => match state.hot_reload_if_changed() {

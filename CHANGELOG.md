@@ -71,6 +71,7 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - A request body has to arrive in time: within 10 s for pairing, `latch up --oidc`, the inbox and a passkey, 30 s for a webhook and 300 s through a proxy, or latch answers HTTP 408 (403 for a passkey). A proxied request still being sent when its lease ends is answered 403.
 - An event or revocation stream from a Hub now ends when its lease expires or is revoked. A revoked reader is sent the notice for its own lease first.
 - A lease may have 256 proxied requests open at a time, on a laptop and on a Hub, and 32 event or revocation streams on a Hub. The next one is answered HTTP 429 until another ends. Leases passed on from one count with it.
+- A Hub closes its open pairing codes after 1,000 wrong ones, and `latch hub status` prints `pairing=stopped` until `latch hub pair` makes a new one.
 
 ### Fixed
 - A push to a Hub changes only its own routes in `hub.toml`. Before, it wrote the whole file again, which removed every comment and every setting this version does not know. While `hub.toml` has a mistake in it, a push that adds or changes a route is refused. Before, it replaced the file.

@@ -153,6 +153,8 @@ latch up 849-201@hub.example.com:8443 --alias team
 latch doctor --hubs
 ```
 
+After 1,000 wrong codes the Hub closes every open one. `latch hub status` then prints `pairing=stopped`. Run `latch hub pair` again for a new code.
+
 **Run an agent or script against the Hub with a narrower child budget:**
 
 ```sh

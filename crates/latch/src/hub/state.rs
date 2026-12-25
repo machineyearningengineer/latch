@@ -95,6 +95,10 @@ pub enum HubCtlResponse {
         hub_pk_b64: String,
         routes: Vec<String>,
         active_revocations: usize,
+        /// Too many wrong pairing codes closed the open ones, and there is no new one yet.
+        /// An older Hub does not say.
+        #[serde(default)]
+        pairing_stopped: bool,
     },
     PairedSlot {
         pair_id: String,
