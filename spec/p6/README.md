@@ -57,7 +57,8 @@ quint verify spec/p6/p6.qnt --init initQuery --invariant SAFETY --max-steps 3
 node spec/p6/mutants.mjs
 ```
 
-CI (`.github/workflows/p6.yml`) runs all of them.
+CI (`.github/workflows/p6.yml`) runs all of them on pull requests that change
+the model or its tools, and weekly on main.
 
 - **Scenarios.** `quint test` runs 35 scripted runs. They cover:
   - revoke during a payment, and takeover during a pending gate;

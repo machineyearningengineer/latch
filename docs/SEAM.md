@@ -133,7 +133,9 @@ never sees, so latch cannot sign each one. Instead:
 - The request carries the adapter's generation, tool, capabilities, a
   `request_id`, its session public key, the scopes it wants and optionally
   the Identities; absent `identities` means every Identity the grant
-  covers. It never carries a grant or token.
+  names. A grant latch keeps may also cover Identities by a name prefix
+  (`jobs-*`), which reaches one only when the request names it. A lease
+  always names exact Identities. The request never carries a grant or token.
 - At most one request is outstanding on a channel. The adapter sends the
   next only after the reply, and replies come in request order.
 - Latch first negotiates the request: `meaning.version_mismatch`, then
@@ -376,9 +378,9 @@ what they mean (Formal models).
   `member_request` (`HostToProvider`) with the key and the device's label,
   again after every `welcome` until the provider grants or revokes it. The
   provider sends `member` (`ProviderToHost`), an envelope of payload type
-  `member` signed by the provider key, once the person grants it, and again
-  after every `welcome` for each granted key the host asked about that is
-  not revoked. A grant lost on the wire is recovered by revocation sync,
+  `member` signed by the provider key, once the person grants it. After a
+  `welcome` it sends `member` for a granted key that is not revoked once
+  the host asks about it on that channel, never unasked. A grant lost on the wire is recovered by revocation sync,
   without a reconnect: with each `revocation_sync` the host sends
   `member_request` again for every paired key it has neither a grant nor
   a revoke for, and the provider sends `member` for each of those it has
@@ -797,20 +799,19 @@ names, reads `events/stream` (359-395) and applies its own
 verification-handoff policy (290-300). It stays on the direct topology (C1).
 
 **Tool names.** Relay serves these names (`tools.ts` on Relay `main`, since
-Relay #59): `get_status`, `inspect_page` and `capture_screenshot`
-(observe); `open_url`, `go_back`, `switch_tab` and `close_tab` (navigate);
+Relay #59): `get_status`, `inspect_page` and `capture_screenshot` (observe);
+`open_url`, `go_back`, `switch_tab` and `close_tab` (navigate);
 `click_element`, `click_point`, `scroll_page`, `press_key`, `type_text`,
-`fill_form` and `upload_file` (interact); `hand_off` (control);
-`run_workflow` (workflow). Relay #59 replaced the earlier `browser_*`
-names (`browser_status`, `browser_run` and the rest) without an alias,
-which broke the bare names Job Harness used. A Job Harness change that
-accepts both sets is in progress (job-harness `ddccd7c`, not yet on its
-`main`). From now on a rename keeps working for one supported window
-(Wire, Versioning: the current and previous release): Relay still accepts
-the old name in `tools/call` and in a configured tool allowlist
-(`BROWSER_RELAY_MCP_TOOLS`) without listing it in `tools/list`, names the
-rename in its release notes, and lane S updates this list in the same
-change.
+`fill_form`, `fill_password` and `upload_file` (interact); `hand_off`
+(control); `run_workflow` (workflow). Relay #59 replaced the earlier
+`browser_*` names (`browser_status`, `browser_run` and the rest) without an
+alias, which broke the bare names Job Harness used. Job Harness `main`
+accepts both sets since job-harness #80. From now on a rename keeps working
+for one supported window (Wire, Versioning: the current and previous
+release): Relay still accepts the old name in `tools/call` and in a
+configured tool allowlist (`BROWSER_RELAY_MCP_TOOLS`) without listing it in
+`tools/list`, names the rename in its release notes, and lane S updates this
+list in the same change.
 
 Both tools must:
 - keep its launcher, host pin, bare names (as above), event shape and
@@ -1052,9 +1053,9 @@ Where the prose was silent, P6 decides:
   its `latest_seq` still raises the head (the validators do the same);
 - the heartbeat timeout counts from a heartbeat's issue time.
 
-P5 is in [spec/p5](../spec/p5/README.md) with its CI job. It has no driver
-yet: replay comes with lanes F1 and F2, and its README maps each model
-action to the sync channel (C2). Where the prose was silent, P5
+P5 is in [spec/p5](../spec/p5/README.md) with its CI job. Its
+README maps each model action to the sync channel (C2). latch replays its
+traces in `spec/connect/tests/p5.rs`, and Relay in its own repository. Where the prose was silent, P5
 decides:
 - sync frames go one way, extension to relay host; the host never sends a
   jar anywhere, and an extension learns the host's sync state (switch,

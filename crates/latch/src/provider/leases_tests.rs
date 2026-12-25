@@ -229,6 +229,53 @@ fn a_lease_says_what_was_granted_and_ends_with_its_grant() {
     assert_eq!(lease["parent_expires_at_ms"], NOW + 5);
 }
 
+/// A signed lease names exact Identities, whatever its grant holds.
+#[test]
+fn a_prefix_never_reaches_a_lease() {
+    let grant = |identities: &[&str]| {
+        let latch = Latch::new(Some("codex"));
+        let grant = AgentGrant {
+            id: "grant-1".into(),
+            agent: "codex".into(),
+            identities: identities.iter().map(|&i| i.to_owned()).collect(),
+            scopes: vec!["act".into()],
+            direct: true,
+            created_at_ms: NOW - DAY,
+            expires_at_ms: NOW + DAY,
+            revoked_at_ms: None,
+        };
+        assert!(latch.store().insert_agent_grant(&grant).unwrap());
+        latch
+    };
+    let named = wanted(Some("codex"), Some(&["jobs-app-x"]), &["act"]);
+    let unnamed = wanted(Some("codex"), None, &["act"]);
+    let identities = |latch: &Latch, issued: &Issued| {
+        serde_json::to_value(open(latch, issued)).unwrap()["identities"].clone()
+    };
+
+    let mixed = grant(&["jobs-*", "work"]);
+    let only = grant(&["jobs-*"]);
+    for issue in [
+        (|latch, wanted| latch.ask(wanted)) as fn(&Latch, &Wanted) -> Result<Issued, Refused>,
+        |latch, wanted| latch.issuer.issue_direct(wanted, NOW),
+    ] {
+        let issued = issue(&mixed, &unnamed).unwrap();
+        assert_eq!(identities(&mixed, &issued), json!(["work"]));
+        for latch in [&mixed, &only] {
+            let issued = issue(latch, &named).unwrap();
+            assert_eq!(identities(latch, &issued), json!(["jobs-app-x"]));
+        }
+        assert_eq!(issue(&only, &unnamed).unwrap_err(), Refused::NotGranted);
+        let other = wanted(Some("codex"), Some(&["jobs"]), &["act"]);
+        assert_eq!(issue(&mixed, &other).unwrap_err(), Refused::NotGranted);
+    }
+
+    let target = BrowserRevoke::Identity("jobs-app-x");
+    mixed.store().revoke_browser(target, NOW).unwrap();
+    assert_eq!(mixed.ask(&named).unwrap_err(), Refused::NotGranted);
+    assert!(mixed.ask(&unnamed).is_ok());
+}
+
 /// The relay host accepts the lease from the holder of its session key, and the adapter
 /// accepts the reply that carries it.
 #[test]
@@ -342,9 +389,10 @@ fn a_new_grant_outlives_the_revoke_before_it() {
 
     let earlier = NOW - 1_000;
     let store = latch.store();
-    let (entry, _) = store
+    let entry = store
         .revoke_browser(BrowserRevoke::Agent("codex"), earlier)
-        .unwrap();
+        .unwrap()
+        .entry;
     let again = AgentGrant {
         id: "grant-2".into(),
         created_at_ms: earlier,

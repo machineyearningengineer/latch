@@ -19,6 +19,7 @@ pub const REVOCATION_PAGE: usize = 256;
 pub struct AgentGrant {
     pub id: String,
     pub agent: String,
+    /// Exact names, and prefixes such as `jobs-*`: every Identity starting with `jobs-`.
     pub identities: Vec<String>,
     /// `act`, `observe` or both.
     pub scopes: Vec<String>,
@@ -33,6 +34,28 @@ impl AgentGrant {
     #[must_use]
     pub fn live(&self, now_ms: i64) -> bool {
         self.revoked_at_ms.is_none() && now_ms < self.expires_at_ms
+    }
+
+    /// The Identities it names exactly: all a lease can name without being asked for one.
+    #[must_use]
+    pub fn exact_identities(&self) -> Vec<String> {
+        let exact = |i: &&String| identity_prefix(i).is_none();
+        self.identities.iter().filter(exact).cloned().collect()
+    }
+}
+
+/// What `entry` of a grant's Identities starts with, if it is a prefix and not an exact name.
+#[must_use]
+pub fn identity_prefix(entry: &str) -> Option<&str> {
+    entry.strip_suffix('*')
+}
+
+/// Whether `entry` of a grant's Identities covers the Identity `name`. A lease never holds a
+/// prefix, so none covers another, and an empty one covers nothing.
+fn covers_identity(entry: &str, name: &str) -> bool {
+    match identity_prefix(entry) {
+        Some(prefix) => !prefix.is_empty() && !name.contains('*') && name.starts_with(prefix),
+        None => entry == name,
     }
 }
 
@@ -89,7 +112,8 @@ pub enum BrowserRevoke<'a> {
     /// A lease, or a grant and every lease issued from it.
     Lease(&'a str),
     Agent(&'a str),
-    /// Every agent on one Identity. Grants keep their other Identities.
+    /// Every agent on one Identity. Grants keep their other Identities, but lose each prefix
+    /// that covers it: a grant cannot say "all but this one".
     Identity(&'a str),
     /// A paired device or relay host, by its key ID.
     Device(&'a str),
@@ -114,6 +138,16 @@ pub struct Revocation {
     pub kind: String,
     pub target: String,
     pub at_ms: i64,
+}
+
+/// What a revoke did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Revoked {
+    pub entry: Revocation,
+    /// How many live grants, leases and pinned keys it cut or narrowed.
+    pub cut: usize,
+    /// Each agent whose grant lost a prefix, and the prefix.
+    pub prefixes: Vec<(String, String)>,
 }
 
 /// A relay host whose key a person pinned: it may connect as this latch's browser host.
@@ -251,7 +285,12 @@ impl Store {
                 && g.created_at_ms <= lease.issued_at_ms
                 && (g.direct || lease.session.is_some())
                 && g.agent == lease.agent
-                && covers(&g.identities, &lease.identities)
+                && !lease.identities.is_empty()
+                && (lease.identities.iter()).all(|name| {
+                    g.identities
+                        .iter()
+                        .any(|entry| covers_identity(entry, name))
+                })
                 && covers(&g.scopes, &lease.scopes)
                 && lease.expires_at_ms <= lease.parent_expires_at_ms
                 && lease.parent_expires_at_ms <= g.expires_at_ms
@@ -309,37 +348,49 @@ impl Store {
     }
 
     /// Logs a revoke and cuts what it covers: grants, issued leases and their open gates, or a
-    /// relay host's pinned key. Returns the entry and how many of those it cut. Logged even when that is none,
-    /// since a relay host may hold a lease this store no longer knows.
+    /// relay host's pinned key. Logged even when it cuts none, since a relay host may hold a
+    /// lease this store no longer knows.
     pub fn revoke_browser(
         &self,
         target: BrowserRevoke<'_>,
         now_ms: i64,
-    ) -> Result<(Revocation, usize), StoreError> {
+    ) -> Result<Revoked, StoreError> {
         let tx = self.browser_write()?;
         let (kind, name) = target.parts();
         let entry = log(&tx, kind, name, now_ms)?;
         let mut cut = match target {
-            BrowserRevoke::Device(kid) => tx.execute(q::DELETE_RELAY_HOST, params![kid])?,
+            BrowserRevoke::Device(kid) => {
+                tx.execute(q::DELETE_HOST_DEVICES, params![kid])?;
+                tx.execute(q::DELETE_RELAY_HOST, params![kid])?
+            }
             _ => 0,
         };
+        let mut prefixes = Vec::new();
         for grant in self.list_agent_grants(now_ms)? {
             let hit = match target {
                 BrowserRevoke::Lease(id) => grant.id == id,
                 BrowserRevoke::Agent(agent) => grant.agent == agent,
-                BrowserRevoke::Identity(id) => grant.identities.iter().any(|i| i == id),
+                BrowserRevoke::Identity(id) => {
+                    grant.identities.iter().any(|i| covers_identity(i, id))
+                }
                 BrowserRevoke::Device(_) => false,
             };
             if !hit {
                 continue;
             }
             cut += 1;
-            let mut left = grant.identities;
-            left.retain(|i| i != name);
-            if matches!(target, BrowserRevoke::Identity(_)) && !left.is_empty() {
-                tx.execute(q::NARROW_AGENT_GRANT, params![grant.id, text(&left)])?;
-            } else {
+            let mut left = Vec::new();
+            if let BrowserRevoke::Identity(id) = target {
+                let (lost, kept): (Vec<_>, _) =
+                    (grant.identities.into_iter()).partition(|i| covers_identity(i, id));
+                left = kept;
+                let lost = lost.into_iter().filter(|i| identity_prefix(i).is_some());
+                prefixes.extend(lost.map(|i| (grant.agent.clone(), i)));
+            }
+            if left.is_empty() {
                 tx.execute(q::REVOKE_AGENT_GRANT, params![grant.id, now_ms])?;
+            } else {
+                tx.execute(q::NARROW_AGENT_GRANT, params![grant.id, text(&left)])?;
             }
         }
         for lease in self.live_browser_leases(now_ms)? {
@@ -355,7 +406,11 @@ impl Store {
             }
         }
         tx.commit()?;
-        Ok((entry, cut))
+        Ok(Revoked {
+            entry,
+            cut,
+            prefixes,
+        })
     }
 
     /// Stores a new agent session's lease rows and, if its host named one, its agent: all or none.

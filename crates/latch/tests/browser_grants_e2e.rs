@@ -127,6 +127,28 @@ fn options_say_what_the_grant_covers() {
 }
 
 #[test]
+fn a_prefix_is_shown_in_words_and_goes_with_an_identity_it_covers() {
+    let home = Home::new();
+    let grant = ["browser", "grant", "jobs", "--identity", "work,jobs-*"];
+    let words = "work and every Identity starting with jobs-, including later ones";
+    let said = home.ok(&grant);
+    assert!(said.contains(&format!("jobs may use {words}\n")), "{said}");
+    let list = home.ok(&["browser"]);
+    assert!(list.contains(&format!("identities {words}  ")), "{list}");
+
+    let said = home.ok(&["browser", "revoke", "identity", "jobs-app-x"]);
+    assert_eq!(
+        said,
+        "revoked identity jobs-app-x: 1 live grants and leases\n\
+         removed jobs-* from jobs's grant; its leases for other Identities it covered can \
+         last up to an hour\n"
+    );
+    let left = home.store().agent_grant("jobs").unwrap().unwrap();
+    assert_eq!(left.identities, ["work"]);
+    assert!(home.ok(&["browser"]).contains("identities work  "));
+}
+
+#[test]
 fn bad_input_grants_and_revokes_nothing() {
     let home = Home::new();
     home.ok(&["browser"]);
@@ -135,6 +157,12 @@ fn bad_input_grants_and_revokes_nothing() {
         &["browser", "grant", "-codex", "--identity", "work"],
         &["browser", "grant", "codex", "--identity", "Work"],
         &["browser", "grant", "codex", "--identity", "work,"],
+        &["browser", "grant", "codex", "--identity", "*"],
+        &["browser", "grant", "codex", "--identity", "work,*"],
+        &["browser", "grant", "codex", "--identity", "*-jobs"],
+        &["browser", "grant", "codex", "--identity", "jobs-*-x"],
+        &["browser", "grant", "codex", "--identity", "jobs-**"],
+        &["browser", "grant", "codex", "--identity", "Jobs-*"],
         &[
             "browser",
             "grant",
@@ -156,6 +184,7 @@ fn bad_input_grants_and_revokes_nothing() {
         &["browser", "grant", "codex", "--identity", "work", "--act"],
         &["browser", "revoke", "agent", "a b"],
         &["browser", "revoke", "identity", "Work"],
+        &["browser", "revoke", "identity", "jobs-*"],
         &["browser", "revoke", "lease", "a/b"],
         &["browser", "revoke", "site", "work"],
     ] {
@@ -182,7 +211,7 @@ fn a_person_trusts_and_untrusts_a_relay_host() {
     let store = home.store();
     let host = store.relay_host(&kid).unwrap().unwrap();
     assert_eq!(&host.public_key, provider.as_bytes());
-    assert!(home.ok(&["browser"]).contains(&format!("relay host {kid}")));
+    assert!(home.ok(&["browser"]).contains(&format!("  {kid}\n")));
 
     assert!(
         home.ok(&["browser", "untrust", &kid])
@@ -202,6 +231,110 @@ fn a_person_trusts_and_untrusts_a_relay_host() {
     }
     assert_eq!(store.relay_hosts().unwrap(), []);
     assert_eq!(store.latest_browser_revocation().unwrap(), 1);
+}
+
+/// Any other valid Ed25519 public key: the first in RFC 8032's tests.
+const SECOND_HOST: &str = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo";
+
+/// A person allows a relay host's device to sync logins, then removes it for good.
+#[test]
+fn a_person_allows_and_removes_a_device() {
+    let home = Home::new();
+    let key = home.ok(&["browser", "key"]);
+    let host = latch_seam::sign::key_id(&latch_seam::sign::public_key(key.trim()).unwrap());
+    home.ok(&["browser", "trust", key.trim()]);
+    let store = home.store();
+    // Two key IDs that Relay would show as the same `00000000`, and one of its own.
+    let kid = |first: &str| format!("{first}{}", "A".repeat(43 - first.len()));
+    let (laptop, twin, other) = (kid("_-79AB"), kid("AAAAAAA"), kid("AAAAAAB"));
+    for (kid, label) in [(&laptop, "Work\u{202e}laptop"), (&twin, "b"), (&other, "c")] {
+        store.request_device(&host, kid, label, 1).unwrap();
+    }
+    let list = home.ok(&["browser"]);
+    let line = list.lines().find(|l| l.contains("Work")).unwrap();
+    assert!(
+        line.starts_with("device ffeefd00 \"Work\\u{202e}laptop\"  waiting for you to allow it"),
+        "{line}"
+    );
+    assert!(
+        home.ok(&["browser", "allow", "ffeefd00"])
+            .contains("allowed ffeefd00")
+    );
+    assert!(
+        home.ok(&["browser", "allow", &laptop])
+            .contains("already allowed")
+    );
+    assert!(home.ok(&["browser"]).contains("syncs logins"));
+
+    // Neither is guessed from a shared short ID, and an ID nobody asked about is an error.
+    let shared = home.refused(&["browser", "revoke", "device", "00000000"]);
+    assert!(
+        shared.contains(&twin) && shared.contains(&other),
+        "{shared}"
+    );
+    for command in [&["browser", "allow"][..], &["browser", "revoke", "device"]] {
+        home.refused(&[command, &["12345678"]].concat());
+    }
+    assert_eq!(store.latest_browser_revocation().unwrap(), 0);
+
+    let remove = ["browser", "revoke", "device", "FFEEFD00"];
+    assert!(home.ok(&remove).starts_with("removed ffeefd00"));
+    assert!(home.ok(&remove).starts_with("already removed"));
+    let log = store.browser_revocations_after(0).unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!((&*log[0].kind, &log[0].target), ("device", &laptop));
+    assert!(
+        home.refused(&["browser", "allow", "ffeefd00"])
+            .contains("was removed")
+    );
+    assert!(!home.ok(&["browser"]).contains("ffeefd00"));
+
+    // Two relay hosts ask about one device: a person says which of them may have its logins.
+    let second = latch_seam::sign::public_key(SECOND_HOST).unwrap();
+    let second = latch_seam::sign::key_id(&second);
+    home.ok(&["browser", "trust", SECOND_HOST]);
+    let phone = kid("BBBBBBB");
+    for host in [&host, &second] {
+        store.request_device(host, &phone, "Phone", 3).unwrap();
+    }
+    let refused = home.refused(&["browser", "allow", &phone]);
+    assert!(
+        refused.contains(&host) && refused.contains(&second),
+        "{refused}"
+    );
+    home.refused(&["browser", "allow", &phone, "12345678"]);
+    home.ok(&["browser", "allow", &phone, &second]);
+    let since = |host: &str| store.device(host, &phone).unwrap().unwrap().member_since();
+    assert!(since(&second).is_some() && since(&host).is_none());
+    // Asking for it again does not reach the other one.
+    home.refused(&["browser", "allow", &phone]);
+    assert!(since(&host).is_none());
+
+    // Untrusting a relay host forgets its devices, though it may still let one in. The key ID
+    // alone removes that one; the short ID no longer names it.
+    let tablet = kid("CCCCCCC");
+    store.request_device(&second, &tablet, "Tablet", 4).unwrap();
+    home.ok(&["browser", "allow", &tablet]);
+    home.ok(&["browser", "untrust", &second]);
+    home.refused(&["browser", "revoke", "device", "08208208"]);
+    home.ok(&["browser", "revoke", "device", &tablet]);
+    let last = store.browser_revocations_after(0).unwrap().pop().unwrap();
+    assert_eq!((&*last.kind, &last.target), ("device", &tablet));
+    store.request_device(&host, &tablet, "Tablet", 5).unwrap();
+    home.refused(&["browser", "allow", &tablet]);
+
+    // A relay host is not one of its own devices.
+    store.request_device(&host, &host, "itself", 6).unwrap();
+    let refused = home.refused(&["browser", "revoke", "device", &host]);
+    assert!(refused.contains("untrust"), "{refused}");
+    assert!(store.relay_host(&host).unwrap().is_some());
+
+    // A person sees when a relay host has too many waiting for another to show.
+    for i in 0..64 {
+        let kid = kid(&format!("D{i:02}"));
+        store.request_device(&host, &kid, "x", 6).unwrap();
+    }
+    assert!(home.ok(&["browser"]).contains("64 of its devices wait"));
 }
 
 #[test]
