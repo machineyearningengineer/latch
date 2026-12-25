@@ -10,6 +10,7 @@ use std::time::Duration;
 use latch_kernel::brand;
 use zeroize::Zeroizing;
 
+use super::revoke::HANDOFF_DIR;
 use crate::add::{ApiKeySecret, read_hidden_tty_secret};
 use crate::cli::hub::flag_value;
 use crate::config::{RouteConfig, StatePaths, UserConfig};
@@ -279,9 +280,10 @@ pub async fn cmd_login_to_hub(
     };
 
     // Perform OAuth PKCE in a temporary isolated scratch DB so zero OAuth token remains on the laptop.
+    super::revoke::sweep_handoffs(&paths.root);
     let scratch_dir = paths
         .root
-        .join(format!("oauth-hub-handoff-{}", uuid::Uuid::now_v7()));
+        .join(format!("{HANDOFF_DIR}{}", uuid::Uuid::now_v7()));
     let scratch_db = scratch_dir.join("tmp.db");
     let res = async {
         let mut store = Store::open(&scratch_db).map_err(|e| e.to_string())?;

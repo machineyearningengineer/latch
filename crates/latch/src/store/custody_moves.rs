@@ -194,9 +194,8 @@ impl Store {
         Ok(true)
     }
 
-    /// Stores a new login's token over whatever the account has. An older token held for a move
-    /// is of no more use, and goes with it, so a move that starts now finds one or the other.
-    pub(crate) fn log_in(
+    /// Stores a new login or key over whatever the account has, a token held for a move included.
+    pub(crate) fn replace_secret(
         &mut self,
         account_id: [u8; 16],
         ciphertext: &[u8],
@@ -204,9 +203,6 @@ impl Store {
     ) -> Result<(), StoreError> {
         let receiving = self.receive()?;
         receiving.put_secret(account_id, ciphertext, now_ms)?;
-        receiving
-            .tx
-            .execute(DELETE_FENCE, [account_id.as_slice()])?;
         receiving.commit()
     }
 
@@ -220,6 +216,17 @@ impl Store {
         let stored = tx.execute(q::DELETE_ACCOUNT_SECRET, [account_id.as_slice()])?;
         tx.commit()?;
         Ok(fenced + stored > 0)
+    }
+
+    /// Deletes the account's login, stored or held for a move. An API key stays: revoking a route
+    /// ends what was signed in, not what a person entered. An earlier build could leave a held
+    /// login beside a key.
+    pub(crate) fn revoke_login(&self, account: &AccountRow) -> Result<bool, StoreError> {
+        if account.kind == "oauth2" {
+            return self.delete_secret(account.id);
+        }
+        self.conn.execute_batch(MOVES_DDL)?;
+        Ok(self.conn.execute(DELETE_FENCE, [account.id.as_slice()])? > 0)
     }
 
     /// Starts taking what another machine sent. Nothing is stored until [`Receiving::commit`].
@@ -286,14 +293,17 @@ impl Receiving<'_> {
         super::upsert_account(&self.tx, input)
     }
 
-    /// Stores the secret over whatever its account has.
+    /// Stores the secret over whatever its account has. An older token held for a move is of no
+    /// more use, and goes with it, so a move that starts now finds one or the other.
     pub(crate) fn put_secret(
         &self,
         account_id: [u8; 16],
         ciphertext: &[u8],
         now_ms: i64,
     ) -> Result<(), StoreError> {
-        Ok(super::put_secret(&self.tx, account_id, ciphertext, now_ms)?)
+        super::put_secret(&self.tx, account_id, ciphertext, now_ms)?;
+        self.tx.execute(DELETE_FENCE, [account_id.as_slice()])?;
+        Ok(())
     }
 
     /// What was decided about a transfer, if anything was.
@@ -308,8 +318,6 @@ impl Receiving<'_> {
             return Ok(decision);
         }
         self.put_secret(offer.account_id, &offer.ciphertext, now_ms)?;
-        self.tx
-            .execute(DELETE_FENCE, [offer.account_id.as_slice()])?;
         self.tx.execute(
             INSERT_DECISION,
             params![offer.transfer_id.as_bytes(), true, now_ms],
