@@ -18,6 +18,7 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - `latch browser trust <key>` pins a Browser Relay host's public key and `latch browser untrust <key ID>` removes it. `latch browser key` prints latch's own, for the relay host to pin.
 - A Browser Relay host whose key you pinned keeps a channel to the daemon on `provider.sock`. latch sends it a heartbeat every 5 seconds and each revoke as it happens, and answers with the ones it missed. It decides each action the relay host asks about, from the browser policy and the lease, and sends your answer to one that had to wait for you. It records how each one ended.
 - `latch gate` lists and answers browser requests too. `--remember` also allows the same action there for 30 days.
+- An agent can sign in with a passkey that Browser Relay holds for it. latch asks you each time, in the inbox and `latch gate`, naming the agent, Identity, site and account, and each approval allows one sign-in. A site that asks for Touch ID or a passkey gets no approval given without one.
 
 ### Changed
 - The daemon switches to a newly installed build while agents keep calling tools. Before, it needed a moment with no request running.

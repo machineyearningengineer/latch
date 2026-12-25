@@ -70,6 +70,13 @@ pub(super) fn bytes<const N: usize>(text: &str) -> Option<[u8; N]> {
     URL_SAFE_NO_PAD.decode(text).ok()?.try_into().ok()
 }
 
+/// Whether `text` is canonical unpadded base64url of `min` to `max` bytes.
+pub(super) fn bytes_between(text: &str, min: usize, max: usize) -> bool {
+    URL_SAFE_NO_PAD
+        .decode(text)
+        .is_ok_and(|b| (min..=max).contains(&b.len()))
+}
+
 pub(super) fn capabilities(names: &[String]) -> bool {
     list(names, 0, 64, |c| {
         name(c, 64, lower, |c| {

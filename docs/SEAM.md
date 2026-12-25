@@ -1169,9 +1169,8 @@ each choice explicit (Relay R10).
   Raw CDP traffic never reaches receipts, diagnostics or recordings. While
   attached, the extension takes every WebAuthn request in that browser, so
   Relay answers or refuses each, and it is never attached where the person's
-  own passkeys are used. Off until lane I2 builds it and the
-  [passkey model](../spec/p5/README.md#agent-passkey) is replayed against it
-  (#97).
+  own passkeys are used. Off unless a person turns it on. Relay's CI replays
+  the [passkey model](../spec/p5/README.md#agent-passkey) against the signer.
 - **Export** (Bitwarden JSON or CLI, FIDO CXF files) discloses the private
   key. It is a one-off migration a person runs, never a routine signing path.
 - **Forwarding** to the person's own Chrome through `webAuthenticationProxy`
@@ -1228,8 +1227,7 @@ signer, no approval gave more than one in any adversarial test: racing
 ceremonies, cancellation, a crash mid-ceremony and revoke. A finite suite
 cannot prove that for every page; the argument is that only Relay can sign,
 and it signs once. The prototype neither bound the account nor tried several
-accounts on one site. Binding the account and the passkey is a requirement
-lane I2 must test, not something I1 proved. P5's [passkey model](../spec/p5/README.md#agent-passkey) states
+accounts on one site. Lane I2 binds and tests both. P5's [passkey model](../spec/p5/README.md#agent-passkey) states
 what the mechanism must achieve and shows, by its mutants, what fails
 without a permit bound to the approved challenge and consumed by the
 assertion.

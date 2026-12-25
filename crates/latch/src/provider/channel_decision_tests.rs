@@ -231,3 +231,77 @@ fn an_answer_is_sent_while_it_counts_and_the_key_is_pinned() {
     latch.revoke(BrowserRevoke::Device(&asking.host_kid));
     assert_eq!(sent(now), 0);
 }
+
+/// A sign-in with an agent passkey: a person is asked, and the relay host can sign with what
+/// latch sends back. A relay host that lost the channel gets the same answer again.
+#[tokio::test]
+async fn a_relay_host_gets_a_passkey_approval_it_can_sign_with() {
+    use latch_seam::passkey::{HeldCeremony, check_passkey_approval};
+    use latch_seam::types::{PasskeyApproval, PasskeyCeremony};
+
+    let latch = Latch::new();
+    latch.lease();
+    let ceremony = json!({"operation_id": "op", "identity": "work", "lease_id": "lease",
+        "epoch": 4, "browser_run": "run", "browser_request": 1,
+        "challenge": "AAAAAAAAAAAAAAAAAAAAAA", "rp_id": "shop.example",
+        "origin": "https://login.shop.example", "account": "agent@shop.example",
+        "credential": "pk-1", "verification_required": true});
+    let request = json!({"type": "passkey_request", "ceremony": ceremony});
+    let mut host = latch.open_with(QUIET, PASSKEYS_TOO).await;
+    host.frame().await.unwrap();
+    host.send(&request).await;
+    let id = loop {
+        let waiting = latch.store().list_pending_browser_gates(now_unix_ms());
+        if let Some(gate) = waiting.unwrap().pop() {
+            break gate.request_id;
+        }
+        tokio::time::sleep(FAST.look).await;
+    };
+    let verified = browser_policy::By::Verified;
+    browser_policy::answer_by(&latch.store(), &id, true, false, verified, now_unix_ms()).unwrap();
+
+    let mut approvals = Vec::new();
+    for again in [false, true] {
+        if again {
+            host = latch.open_with(QUIET, PASSKEYS_TOO).await;
+        }
+        let frame = host.frame().await.unwrap();
+        assert_eq!(frame["type"], "passkey_approval", "{frame}");
+        let kind = PayloadType::PasskeyApproval;
+        let said: PasskeyApproval = host.opened(&frame["approval"], kind, Target::PasskeyApproval);
+        let held: PasskeyCeremony = serde_json::from_value(ceremony.clone()).unwrap();
+        let held = HeldCeremony {
+            agent: "codex",
+            ceremony: &held,
+        };
+        let clock = meaning::Clock {
+            now_ms: u64::try_from(now_unix_ms()).unwrap(),
+            consumed: &[],
+        };
+        check_passkey_approval(&said, &held, &clock).unwrap();
+        assert!(*said.user_verified);
+        approvals.push(said.approval_id.to_string());
+        if again {
+            assert_eq!(host.frame().await.unwrap()["type"], "heartbeat");
+        }
+    }
+    assert_eq!(approvals[0], approvals[1]);
+    // Its receipt may name that approval, and then nothing is sent again.
+    host.acked(&receipt("op", 1, Some(&approvals[0]))).await;
+    let mut host = latch.open_with(QUIET, PASSKEYS_TOO).await;
+    assert_eq!(host.frame().await.unwrap()["type"], "heartbeat");
+
+    // A refusal names the operation, so the relay host can answer the page.
+    let mut elsewhere = request.clone();
+    elsewhere["ceremony"]["identity"] = json!("home");
+    host.send(&elsewhere).await;
+    let refused = host.frame().await.unwrap();
+    let said = (&refused["tag"], &refused["operation_id"]);
+    assert_eq!(said, (&json!("auth.scope"), &json!("op")));
+    // One that holds no passkeys has none to ask about.
+    let mut host = latch.open(QUIET).await;
+    host.frame().await.unwrap();
+    host.send(&request).await;
+    let refused = host.frame().await.unwrap();
+    assert_eq!(refused["tag"], "meaning.no_common_capability");
+}

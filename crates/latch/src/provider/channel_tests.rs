@@ -153,6 +153,7 @@ impl Latch {
             key: self.provider.key.clone(),
             id: "c".into(),
             host_kid: sign::key_id(&host_key().verifying_key()),
+            passkeys: false,
             sent: 0,
             answered: BTreeSet::new(),
             beats: 0,
@@ -185,8 +186,17 @@ impl Latch {
 
     /// An open channel, its `welcome` checked.
     async fn open(&self, times: Times) -> Host {
+        self.open_with(times, &["seam.money", "seam.provider"])
+            .await
+    }
+
+    /// The same, for a relay host that names `capabilities`.
+    async fn open_with(&self, times: Times, capabilities: &[&str]) -> Host {
         let (mut host, hello) = self.connect(times).await;
-        let proof = Proof::default();
+        let proof = Proof {
+            capabilities: names(capabilities),
+            ..Proof::default()
+        };
         host.send(&proof.auth(&hello)).await;
         let welcome = host.next().await.unwrap();
         let text = welcome.to_string();
@@ -205,6 +215,9 @@ impl Latch {
         host
     }
 }
+
+/// What a relay host that holds passkeys for agents names.
+const PASSKEYS_TOO: &[&str] = &["seam.provider", "seam.passkey"];
 
 fn host_key() -> SigningKey {
     SigningKey::from_bytes(&[9; 32])
@@ -440,6 +453,7 @@ fn a_synced_entry_is_not_pushed_again() {
         host_kid: sign::key_id(&host_key().verifying_key()),
         sent: 0,
         answered: BTreeSet::new(),
+        passkeys: false,
         beats: 0,
     };
     latch.revoke(BrowserRevoke::Agent("codex"));

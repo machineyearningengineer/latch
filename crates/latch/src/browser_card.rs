@@ -4,6 +4,7 @@
 use serde_json::Value;
 
 use crate::action_card::{ActionCard, escape_controls};
+use crate::browser_policy::PASSKEY;
 use crate::store::BrowserGate;
 
 /// The challenge for approving `gate`. It covers every recorded field the person was
@@ -50,6 +51,7 @@ fn action(class: &str) -> &'static str {
         "pay" => "pay",
         "send" => "send a message",
         "delete" => "delete something",
+        PASSKEY => "sign in with its passkey",
         _ => "do something latch cannot classify",
     }
 }
@@ -100,14 +102,25 @@ pub(crate) fn card(gate: &BrowserGate) -> ActionCard {
         field("Site", &gate.origin),
         field("Action", &gate.class),
     ];
-    fields.extend(said(gate, "destination").map(|v| ("Pays".to_owned(), v)));
-    fields.extend(said(gate, "account").map(|v| ("From".to_owned(), v)));
+    let passkey = gate.class == PASSKEY;
+    if passkey {
+        fields.truncate(3);
+        fields.extend(said(gate, "account").map(|v| ("Account".to_owned(), v)));
+        fields.push(field("Action", "sign in once"));
+    } else {
+        fields.extend(said(gate, "destination").map(|v| ("Pays".to_owned(), v)));
+        fields.extend(said(gate, "account").map(|v| ("From".to_owned(), v)));
+    }
     let mut details = format!(
         "request   {}\noperation {}\nlease     {}\nticket    {}\nepoch     {}",
         gate.request_id, gate.operation_id, gate.lease_id, gate.ticket, gate.epoch
     );
     if let Some(raw) = &gate.evidence {
-        details.push_str("\nevidence  ");
+        details.push_str(if passkey {
+            "\nceremony  "
+        } else {
+            "\nevidence  "
+        });
         details.push_str(raw);
     }
     let headline = if gate.kind == "ask" {

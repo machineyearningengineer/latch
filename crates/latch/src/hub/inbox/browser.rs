@@ -13,7 +13,7 @@ use super::api::{Reply, fail, unavailable};
 use crate::action_card::escape_controls;
 use crate::browser_card;
 pub(super) use crate::browser_card::challenge;
-use crate::browser_policy::{self, BrowserPolicyError};
+use crate::browser_policy::{self, BrowserPolicyError, By};
 use crate::custody::oauth::now_unix_ms;
 use crate::hub::state::HubState;
 use crate::store::{BrowserGate, BrowserGrant, Store, StoreError};
@@ -123,7 +123,8 @@ fn refuse(error: &BrowserPolicyError) -> (StatusCode, Value) {
 /// caller has already authenticated the person: a passkey to approve, the device to refuse.
 pub(super) fn answer(state: &HubState, id: &str, approved: bool, remember: bool) -> Reply {
     let store = open(state).map_err(unavailable)?;
-    browser_policy::answer(&store, id, approved, remember, now_unix_ms())
+    let by = if approved { By::Verified } else { By::Person };
+    browser_policy::answer_by(&store, id, approved, remember, by, now_unix_ms())
         .map_err(|e| refuse(&e))?;
     Ok(json!({ if approved { "approved" } else { "denied" }: id }))
 }

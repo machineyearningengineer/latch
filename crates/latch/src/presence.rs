@@ -113,14 +113,14 @@ fn verify(key: &Enrollment, gate: &GateRow, proof: &Proof) -> Result<(), StoreEr
 }
 
 /// Uses up the proof of `request_id`'s browser approval, which must sign `challenge`. Without an
-/// enrolled key there is none to check.
+/// enrolled key there is none to check, and it returns false.
 pub(crate) fn check_browser(
     db: &Path,
     request_id: uuid::Uuid,
     challenge: &[u8; 32],
-) -> Result<(), StoreError> {
+) -> Result<bool, StoreError> {
     let public = match load(db)? {
-        None => return Ok(()),
+        None => return Ok(false),
         Some(Enrollment::Mac { public, .. }) => public,
         Some(Enrollment::Hub { .. }) => return Err(StoreError::Presence),
     };
@@ -130,6 +130,7 @@ pub(crate) fn check_browser(
     match serde_json::from_slice(&bytes) {
         Ok(Proof::Mac(sig)) => UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, public)
             .verify(challenge, &sig)
+            .map(|()| true)
             .map_err(|_| StoreError::Presence),
         _ => Err(StoreError::Presence),
     }
