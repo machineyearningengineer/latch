@@ -142,6 +142,101 @@ mod tests {
         assert!(!other());
     }
 
+    const ALICE: &str =
+        "[hub]\nbind = \"127.0.0.1:0\"\n[[members]]\nsubject = \"alice\"\nrole = \"owner\"\n";
+    const BOB: &str = "[[members]]\nsubject = \"bob\"\nrole = \"member\"\n";
+
+    /// A Hub with Alice and Bob in `hub.toml`, and Bob's ID.
+    fn hub_with_bob(dir: &std::path::Path) -> (Arc<HubState>, [u8; 16]) {
+        let key_file = dir.join("master.key");
+        let master = MasterKey::generate().unwrap();
+        std::fs::write(&key_file, master.encode_hex().as_bytes()).unwrap();
+        let config = dir.join("hub.toml");
+        std::fs::write(&config, format!("{ALICE}{BOB}")).unwrap();
+        let state = HubState::init(dir.join("state"), config, Some(&key_file)).unwrap();
+        let store = crate::store::Store::open(&state.db_path).unwrap();
+        let bob = store.get_principal_by_subject("bob").unwrap().unwrap().id;
+        (state, bob)
+    }
+
+    /// Bob holds no lease. A user added back to `hub.toml` can be acted for again.
+    #[test]
+    fn a_body_stops_once_the_user_it_acts_for_is_revoked() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, bob) = hub_with_bob(dir.path());
+        let root = [0xAA; 16];
+        let check = || hub_revoke_check(&state, root, vec![root, bob]);
+
+        let mut revoked = check();
+        assert!(!revoked());
+        state.revoke_target("bob").unwrap();
+        assert!(revoked());
+        assert!(audit_as_revoked(&state, root, &[root, bob], false));
+
+        std::fs::write(&state.config_path, format!("{ALICE}{BOB}# edited\n")).unwrap();
+        assert!(state.hot_reload_if_changed().unwrap());
+        let mut back = check();
+        assert!(!back());
+        std::fs::write(&state.config_path, ALICE).unwrap();
+        assert!(state.hot_reload_if_changed().unwrap());
+        assert!(back());
+    }
+
+    #[test]
+    fn a_reload_that_revokes_nobody_wakes_no_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _) = hub_with_bob(dir.path());
+        let epoch = state.revoke_epoch_tx.subscribe();
+        std::fs::write(&state.config_path, format!("{ALICE}{BOB}# edited\n")).unwrap();
+        assert!(state.hot_reload_if_changed().unwrap());
+        assert!(!epoch.has_changed().unwrap(), "a reload that worked");
+
+        fail_updates(&state, "principals");
+        std::fs::write(&state.config_path, format!("{ALICE}{BOB}# again\n")).unwrap();
+        state.hot_reload_if_changed().unwrap_err();
+        assert!(!epoch.has_changed().unwrap(), "a reload that failed");
+    }
+
+    #[test]
+    fn a_revoke_that_fails_part_way_still_stops_the_body() {
+        for by_reload in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (state, bob) = hub_with_bob(dir.path());
+            let store = crate::store::Store::open(&state.db_path).unwrap();
+            let row = store.get_principal_by_id(bob).unwrap().unwrap();
+            let all = ["*".to_owned()];
+            state
+                .mint_root_lease(
+                    &store, &row, None, [1; 32], [2; 32], &all, None, false, 60_000,
+                )
+                .unwrap();
+            let root = [0xAA; 16];
+            let mut revoked = hub_revoke_check(&state, root, vec![root, bob]);
+            let mut other = hub_revoke_check(&state, [0xCC; 16], vec![[0xCC; 16]]);
+            assert!(!revoked() && !other());
+
+            // Bob is marked revoked, then ending his lease fails.
+            fail_updates(&state, "leases");
+            if by_reload {
+                std::fs::write(&state.config_path, ALICE).unwrap();
+                state.hot_reload_if_changed().unwrap_err();
+            } else {
+                state.revoke_target("bob").unwrap_err();
+            }
+            assert!(revoked(), "by reload: {by_reload}");
+            assert!(!other());
+        }
+    }
+
+    /// Makes every later update of `table` fail.
+    fn fail_updates(state: &HubState, table: &str) {
+        let db = rusqlite::Connection::open(&state.db_path).unwrap();
+        db.execute_batch(&format!(
+            "CREATE TRIGGER no_{table} BEFORE UPDATE ON {table} BEGIN SELECT RAISE(ABORT, 'full'); END;"
+        ))
+        .unwrap();
+    }
+
     #[test]
     fn a_stream_the_body_cut_is_audited_as_revoked() {
         let dir = tempfile::tempdir().unwrap();

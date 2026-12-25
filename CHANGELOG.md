@@ -41,7 +41,8 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - `latch mcp serve` switches to a newly installed build between requests, so agents no longer reconnect after an update.
 - An older GCP `oidc_exchange` route (`subject_token_env`) must point at `https://<service>.googleapis.com`, like the `grant` form, and its `token_endpoint` must be omitted, empty, or name `https://sts.googleapis.com/v1/token`; a regional STS endpoint is refused (a loopback test route may still name a local mock).
 - `latch mcp call` waits through the daemon for as long as the tool keeps working. Before, it gave up after 630 seconds, approval included, and reported the outcome as unknown.
-- A streamed response lasts for as long as the upstream keeps sending. latch ends it after 300 s without a byte. Before, it was cut after 300 s in all on a laptop and 120 s on a Hub, even in the middle of an answer. Requests made for another user keep the 120 s limit.
+- A streamed response lasts for as long as the upstream keeps sending. latch ends it after 300 s without a byte. Before, it was cut after 300 s in all on a laptop and 120 s on a Hub, even in the middle of an answer.
+- A Hub stream also ends when the user it acts for is revoked.
 - A streamed response ends when its lease expires, on the laptop and on a Hub, also when the client has stopped reading. A request still waiting for its response then answers 403 `lease expired`.
 - A laptop gives up on a Hub that does not accept a connection within 10 s. Before, latch set no limit of its own. A revoke, or the lease's expiry, also ends the wait for a Hub to connect or answer, with a 403.
 - An AWS `oidc_exchange` route needs a `grant` and a `role_arn`; `subject_token_env` is GCP only.

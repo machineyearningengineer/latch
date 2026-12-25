@@ -150,7 +150,8 @@ impl Laptop {
 
 /// A Hub's proxy over plain HTTP, with one lease that lasts `ttl_ms`. Returns the reply to `path`.
 async fn ask_hub(path: &str, ttl_ms: i64) -> (tempfile::TempDir, reqwest::Response) {
-    ask_hub_for(path, ttl_ms, None).await
+    let (dir, _state, reply) = ask_hub_for(path, ttl_ms, None).await;
+    (dir, reply)
 }
 
 /// Like [`ask_hub`], with the request made for `user`.
@@ -158,7 +159,7 @@ async fn ask_hub_for(
     path: &str,
     ttl_ms: i64,
     user: Option<&str>,
-) -> (tempfile::TempDir, reqwest::Response) {
+) -> (tempfile::TempDir, Arc<HubState>, reqwest::Response) {
     let dir = tempfile::tempdir().unwrap();
     let key_file = dir.path().join("hub.key");
     let master = MasterKey::generate().unwrap();
@@ -173,9 +174,7 @@ async fn ask_hub_for(
     );
     std::fs::write(&toml, config).unwrap();
     let mut state = HubState::init(dir.path().join("hub"), toml, Some(&key_file)).unwrap();
-    let limits = Arc::get_mut(&mut state).unwrap();
-    limits.client = AuthorizedHttpClient::new(SILENCE).unwrap();
-    limits.acting_for_limit = SILENCE;
+    Arc::get_mut(&mut state).unwrap().client = AuthorizedHttpClient::new(SILENCE).unwrap();
 
     let holder = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
     let pk = holder.verifying_key().to_bytes();
@@ -190,7 +189,7 @@ async fn ask_hub_for(
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}{path}", listener.local_addr().unwrap());
     let proof = create_dpop_proof(&holder, "GET", &url, &token, now_unix_ms() / 1_000, "one");
-    let (asked, path) = (url.clone(), path.to_owned());
+    let (asked, path, hub) = (url.clone(), path.to_owned(), Arc::clone(&state));
     tokio::spawn(async move {
         let (sock, _) = listener.accept().await.unwrap();
         let service = service_fn(move |req| {
@@ -211,7 +210,7 @@ async fn ask_hub_for(
     if let Some(user) = user {
         request = request.header("x-latch-obo-user", user);
     }
-    (dir, request.send().await.unwrap())
+    (dir, hub, request.send().await.unwrap())
 }
 
 /// Reads `reply` to its end: whether that was a clean end, and after how long.
@@ -262,13 +261,31 @@ async fn a_hub_stream_outlasts_the_limit() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_request_for_another_user_keeps_its_total_limit() {
-    let (_dir, reply) = ask_hub_for("/drip", HOUR_MS as i64, Some("bob")).await;
-    let (clean, took) = drain(reply).await;
-    assert!(!clean, "still sending after {took:?}");
-    let (_dir, reply) = ask_hub("/drip", HOUR_MS as i64).await;
+async fn a_request_for_another_user_outlasts_the_limit() {
+    let (_dir, _state, reply) = ask_hub_for("/drip", HOUR_MS as i64, Some("bob")).await;
     let (clean, took) = drain(reply).await;
     assert!(clean && took > SILENCE, "cut after {took:?}");
+}
+
+/// The user holds no lease of their own, so the revoke ends none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hub_stream_ends_when_the_user_it_acts_for_is_revoked() {
+    let (_dir, state, mut reply) = ask_hub_for("/forever", HOUR_MS as i64, Some("bob")).await;
+    assert!(reply.chunk().await.unwrap().is_some());
+    let mut notices = state.revocation_bus.subscribe();
+    state.revoke_target("bob").unwrap();
+    let (clean, took) = drain(reply).await;
+    assert!(!clean, "a cut is never a clean end");
+    assert!(took < Duration::from_secs(1), "{took:?}");
+    assert!(notices.try_recv().is_err(), "only leases are announced");
+    let store = Store::open(&state.db_path).unwrap();
+    for _ in 0..100 {
+        if !store.list_recent_events(1).unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(store.list_recent_events(1).unwrap()[0].status, 499);
 }
 
 #[tokio::test(flavor = "multi_thread")]
