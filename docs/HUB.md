@@ -246,6 +246,8 @@ latch send [--move-oauth]                               # ephemeral 1-shot SPAKE
 latch receive 482-910@192.168.1.5:54321                 # PAKE-authenticated AEAD, zero cloud relay
 ```
 
+A push edits only its own routes in `hub.toml`. Your comments, and settings a push does not carry, stay as they are. A list that a push replaces, such as `blocked_tools`, loses the comments inside it. If `hub.toml` is a symlink, a push puts a plain file in its place. While `hub.toml` has a mistake in it, a push that adds or changes a route is refused; run `latch hub reload` on the Hub to see the mistake.
+
 Only one machine may refresh an OAuth login, so a login that moves is held here first and deleted once the other machine confirms that it has it. If the connection breaks before that, `latch push` asks the Hub what became of the login and settles it. With no answer, or after `latch send`, the login stays held: requests that need it fail with the command to run, `latch doctor` and `latch custody` show it, and repeating the move settles it, whether or not the other machine had it. Nothing ends the hold by itself. If the other machine is gone for good, run `latch login <route>`.
 
 A Hub restored from a backup has forgotten the moves it confirmed since. Before you repeat an unconfirmed move to it, log in again instead.
@@ -260,7 +262,20 @@ Pass `--state-dir /var/lib/latch` (or export `LATCH_HUB_DIR=/var/lib/latch`) whe
 | Hot-reload `hub.toml` immediately | `latch hub reload` |
 | Revoke a user or lease (`<100 ms` cut) | `latch hub revoke <subject-or-lease-id>` |
 | Sync external custody (`sops`/`1password`/`bitwarden`) | `latch hub sync-vault` |
-| Encrypted backup & restore | `latch hub backup --out hub.bak --passphrase-env BACKUP_PASS` / `latch hub restore --in hub.bak --state-dir /var/lib/latch --passphrase-env BACKUP_PASS`. The archive includes the OIDC issuer and its retired grant names as of the backup, so a restored Hub never signs for a name retired by then. Retire again every grant retired after the backup: the list of grants still signing that `hub restore` prints comes from the backup, so it cannot name them. A binary older than this release refuses an archive that carries an issuer rather than restoring it without one. Restore refuses a state directory that already holds an issuer, unless it is the same one with the same keys, and a refused restore leaves the Hub's state as it was. A Secure Enclave issuer key signs only on the Mac that made it; elsewhere, rotate it as `hub restore` prints (`latch oidc rotate --prepare --hub`, with `--replace-next` when the pending key is the Enclave's). `hub backup` warns about an issuer key its master key cannot open. On a Mac, pass `--master-key-file <state-dir>/master.key` so the Hub uses the restored master key, not the Keychain's. |
+| Encrypted backup & restore | `latch hub backup --out hub.bak --passphrase-env BACKUP_PASS` / `latch hub restore --in hub.bak --state-dir /var/lib/latch --passphrase-env BACKUP_PASS`. The archive includes the OIDC issuer and its retired grant names as of the backup, so a restored Hub never signs for a name retired by then. Retire again every grant retired after the backup: the list of grants still signing that `hub restore` prints comes from the backup, so it cannot name them. A binary older than this release refuses an archive that carries an issuer rather than restoring it without one. Restore refuses a state directory that already holds an issuer, unless it is the same one with the same keys, and a refused restore leaves the Hub's state as it was. A Secure Enclave issuer key signs only on the Mac that made it; elsewhere, rotate it as `hub restore` prints (`latch oidc rotate --prepare --hub`, with `--replace-next` when the pending key is the Enclave's). `hub backup` warns about an issuer key its master key cannot open. On a Mac, pass `--master-key-file <state-dir>/master.key` so the Hub uses the restored master key, not the Keychain's. The archive leaves some files out: see [What a backup leaves out](#what-a-backup-leaves-out). |
+
+### What a backup leaves out
+
+`latch hub backup` stores the state database with its sealed credentials, the master key, the Hub's identity, the operator enrollment and the OIDC issuer. It does not store the files below, and prints this list each time. Copy them yourself, and put them back before `latch hub serve`. Keep the copies private: `hub.toml` can hold a webhook secret, and `hub-tls.key` and `inbox-vapid.p8` are private keys.
+
+| Not in the archive | Where it is | Without it |
+|---|---|---|
+| `hub.toml` | The state directory, or the path given to `--config` | The Hub does not start |
+| Files and environment variables that `hub.toml` names, such as `secret_env`, `private_key_pem_file`, `tls_cert`, `tls_key` or a SOPS file | Where you put them | Without the TLS files the Hub does not start; otherwise, what uses them fails |
+| The login for an external vault: `OP_SERVICE_ACCOUNT_TOKEN`, `BW_SESSION`, or what SOPS needs to decrypt | The Hub's environment | The vault does not sync |
+| `hub-tls.crt` and `hub-tls.key`, if the Hub made its own | The state directory | The Hub makes new ones, and a laptop paired with `--ca-cert` refuses them until it pairs again |
+| Custom presets | `presets/` in the state directory | Routes lose those presets |
+| `inbox-vapid.p8` | The state directory | The Hub makes a new one, and each phone must turn notifications on again |
 
 Roles follow strict non-cascading revocation for humans (`owner` / `admin` / `member`) and automatic cascade for owned bots: revoking a human cuts their leases and every `[[bots]]` principal with `owner = "<subject>"`, while leaving other team members they invited untouched. The last `owner` cannot be removed.
 

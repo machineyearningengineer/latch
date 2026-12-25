@@ -653,6 +653,11 @@ fn cmd_hub_backup(args: &[String]) -> ExitCode {
             if rep.oidc_issuer {
                 println!("included the OIDC issuer and its retired grant names");
             }
+            println!(
+                "not in this archive. Copy them yourself, and keep the copies private, as they \
+                 can hold secrets:\n{}",
+                crate::hub::backup::NOT_IN_ARCHIVE
+            );
             for kid in &rep.unusable_keys {
                 eprintln!(
                     "warning: issuer key {kid} does not open with this master key, so no restore \

@@ -126,8 +126,8 @@ impl Paired {
     }
 }
 
-/// A Hub that can't replace `hub.toml`, as when it is mounted into a container as a single file,
-/// stores nothing of a push that adds a route, and the laptop's login stays in use.
+/// A Hub that can't read or replace `hub.toml` stores nothing of a push that adds a route, and the
+/// laptop's login stays in use.
 #[tokio::test]
 async fn a_hub_that_cannot_save_the_route_takes_no_login() {
     let team = Paired::new("roconf").await;
@@ -141,7 +141,7 @@ async fn a_hub_that_cannot_save_the_route_takes_no_login() {
     let account = log_in(paths, mk, "linear", "rt-1");
     let push = || push_routes_to_hub(paths, mk, "team", &[], false, false);
     let laptop = Store::open(&paths.db_file).unwrap();
-    // Nothing can be renamed over a directory, whoever runs this.
+    // A directory can't be read or replaced as a file, whoever runs this.
     let aside = tmp.join("aside.toml");
     std::fs::rename(hub_toml, &aside).unwrap();
     std::fs::create_dir(hub_toml).unwrap();
@@ -173,6 +173,61 @@ async fn a_hub_that_cannot_save_the_route_takes_no_login() {
     assert_eq!(push().await.unwrap().oauth_handed_off, ["linear"]);
     assert!(team.on_hub("linear").unwrap().1.contains("rt-2"));
     let _ = std::fs::remove_dir_all(tmp);
+}
+
+/// A push changes its own routes in `hub.toml` and nothing else an operator wrote there.
+#[tokio::test]
+async fn a_push_keeps_what_an_operator_wrote_in_hub_toml() {
+    let team = Paired::new("keeps").await;
+    let push = || push_routes_to_hub(&team.paths, &team.mk, "team", &[], false, false);
+    let on_disk = || std::fs::read_to_string(&team.hub_toml).unwrap();
+    let start = on_disk();
+    let written = format!(
+        "# Owned by the platform team.\n{start}note = \"on call: bob\"\n\n[[routes]]\nkey = \"linear\"\nurl = \"https://old.example\" # moves in May\nsecret_env = \"LINEAR\"\n\n[[routes.argument_rules]] # EU only\nname = \"region\"\nargument = \"region\"\nallow = [\"eu\"]\n"
+    );
+    std::fs::write(&team.hub_toml, &written).unwrap();
+
+    log_in(&team.paths, &team.mk, "linear", "rt-1");
+    push().await.unwrap();
+    let moved = written.replace("https://old.example", URL);
+    assert_eq!(on_disk(), moved);
+
+    log_in(&team.paths, &team.mk, "notion", "rt-2");
+    push().await.unwrap();
+    let both = on_disk();
+    assert!(both.starts_with(&moved), "{both}");
+    assert!(both.contains("key = \"notion\""), "{both}");
+    let routes = team.hub.state.current_config().routes;
+    assert_eq!(routes.len(), 2);
+    assert_eq!(routes[0].secret_env.as_deref(), Some("LINEAR"));
+    assert_eq!(routes[0].argument_rules.len(), 1);
+    assert!(routes[1].argument_rules.is_empty());
+    let _ = std::fs::remove_dir_all(&team.tmp);
+}
+
+/// While `hub.toml` has a mistake in it, a push that needs to change it stores nothing and leaves
+/// the operator's text alone.
+#[tokio::test]
+async fn a_push_does_not_replace_a_hub_toml_with_a_mistake_in_it() {
+    let team = Paired::new("mistake").await;
+    let push = || push_routes_to_hub(&team.paths, &team.mk, "team", &[], false, false);
+    let good = std::fs::read_to_string(&team.hub_toml).unwrap();
+    let broken = format!("{good}[[webhooks]]\nsecret_inline = \"made-up-value\" oops\n");
+    std::fs::write(&team.hub_toml, &broken).unwrap();
+
+    let account = log_in(&team.paths, &team.mk, "linear", "rt-1");
+    let err = push().await.unwrap_err();
+    assert!(err.contains("it stored nothing"), "{err}");
+    assert!(err.contains("hub reload"), "{err}");
+    assert!(!err.contains("made-up-value"), "{err}");
+    assert_eq!(std::fs::read_to_string(&team.hub_toml).unwrap(), broken);
+    assert!(team.on_hub("linear").is_none());
+    let laptop = Store::open(&team.paths.db_file).unwrap();
+    assert!(laptop.get_secret(account).unwrap().is_some());
+
+    std::fs::write(&team.hub_toml, &good).unwrap();
+    assert_eq!(push().await.unwrap().oauth_handed_off, ["linear"]);
+    let _ = std::fs::remove_dir_all(&team.tmp);
 }
 
 /// A transfer the Hub has already decided changes nothing when it comes again: by then the route

@@ -4,6 +4,7 @@
 
 pub mod backup;
 pub mod config;
+mod config_edit;
 pub mod custody_ext;
 pub mod custody_sync;
 pub mod custody_sync_client;
