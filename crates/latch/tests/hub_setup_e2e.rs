@@ -154,10 +154,35 @@ fn a_person_not_in_hub_toml_is_refused_until_added() {
 }
 
 #[test]
+fn pair_refuses_unknown_flags_and_missing_values() {
+    let hub = Hub::start(ALICE);
+    for (bad, why) in [
+        (
+            &["--subject", "alice", "--role=member"][..],
+            "--role member",
+        ),
+        (&["--subject", "alice", "--rol", "member"], "'--rol'"),
+        (&["--subject", "alice", "--role"], "--role needs a value"),
+        (
+            &["--subject", "alice", "--role", "--json"],
+            "--role needs a value",
+        ),
+        (&["--subject", "alice", "member"], "'member'"),
+        (&["--subject=alice"], "--subject alice"),
+        (&["alice"], "'alice'"),
+        (&[], "--subject <name> is required"),
+    ] {
+        let out = hub.latch(&[&["hub", "pair"], bad].concat());
+        assert_eq!(out.status.code(), Some(2), "{bad:?}: {out:?}");
+        assert!(stderr(&out).contains(why), "{bad:?}: {}", stderr(&out));
+        assert!(out.stdout.is_empty(), "{bad:?} printed a code");
+    }
+}
+
+#[test]
 fn a_hub_that_lists_nobody_pairs_anyone_and_a_bot_needs_no_member_entry() {
     let hub = Hub::start("");
     assert_eq!(hub.pair(&["--subject", "bob"])["role"], "member");
-    assert_eq!(hub.pair(&[])["subject"], "member");
     drop(hub);
 
     let bot = "[[bots]]\nsubject = \"ci-bot\"\nowner = \"alice\"\nroutes = [\"dev-api\"]\n";

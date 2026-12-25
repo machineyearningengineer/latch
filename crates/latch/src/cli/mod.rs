@@ -9,6 +9,7 @@ mod hub_ops;
 mod m2;
 mod mcp;
 mod oidc;
+mod pair_args;
 mod revoke;
 mod spend;
 mod sync;

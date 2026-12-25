@@ -481,8 +481,15 @@ async fn cmd_hub_serve(args: &[String]) -> ExitCode {
 }
 
 async fn cmd_hub_pair(args: &[String]) -> ExitCode {
+    if let Err(e) = super::pair_args::check(args) {
+        eprintln!(
+            "error: {e}\nusage: {} hub pair --subject <name> [--role owner|admin|member] [--code NNN-NNN] [--state-dir <dir>] [--json]",
+            brand::APP_NAME
+        );
+        return ExitCode::from(2);
+    }
     let state_dir = resolve_hub_state_dir(args);
-    let subject = flag_value(args, "--subject").unwrap_or_else(|| "member".to_owned());
+    let subject = flag_value(args, "--subject").unwrap_or_default();
     let role = flag_value(args, "--role");
     let code = flag_value(args, "--code");
     let ctl_sock = state_dir.join("hub-ctl.sock");
