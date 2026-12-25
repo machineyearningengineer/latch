@@ -496,7 +496,8 @@ pub async fn handle_custody_push(
     }
 
     let mut cancelled = HashMap::new();
-    if let Some(receiving) = receiving {
+    // Moved whole, so the store is free again after this.
+    if let Some(receiving) = { receiving } {
         for id in &parsed.cancel {
             match receiving.refuse(*id, now) {
                 Ok(decision) => cancelled.insert(*id, decision),
@@ -517,6 +518,8 @@ pub async fn handle_custody_push(
             }
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
         }
+    }
+    if !parsed.dry_run {
         for spec in &parsed.routes {
             let _ = store.record_event(&NewEvent {
                 lease_id: caller.lease.jti().0,
