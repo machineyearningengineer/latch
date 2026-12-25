@@ -46,6 +46,7 @@ use crate::pipe::mcp::extensions::{McpExtensions, SkillEntry, load_lease_filtere
 use crate::pipe::mcp::http::HttpMcpClient;
 use crate::pipe::mcp::protocol::{McpCallResult, McpToolDef};
 use crate::pipe::mcp::stdio::StdioMcpPool;
+use crate::provider::{ProviderKey, leases::LeaseIssuer};
 use crate::store::{NewEvent, Store, StoreError, UpsertAccount};
 
 /// Errors produced by the MCP router and transports.
@@ -264,7 +265,10 @@ impl McpRouter {
         getrandom::fill(&mut key_seed)
             .map_err(|e| McpError::Custody(CustodyError::Crypto(format!("rng failed: {e}"))))?;
 
-        let stdio_pool = StdioMcpPool::new(paths.stdio_tool_cache_dir());
+        let stdio_pool = StdioMcpPool::new(
+            paths.stdio_tool_cache_dir(),
+            LeaseIssuer::new(paths.db_file.clone(), ProviderKey::from_master(&master_key)),
+        );
         let router = Arc::new(Self {
             paths,
             master_key,
