@@ -10,6 +10,7 @@
 //! restore. A Secure Enclave issuer key cannot leave the Mac that made it: on
 //! any other machine it refuses to sign until `oidc rotate` replaces it.
 
+use std::io::ErrorKind;
 use std::num::NonZeroU32;
 use std::path::Path;
 
@@ -17,12 +18,14 @@ use aws_lc_rs::pbkdf2;
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
 use ed25519_dalek::SigningKey;
+use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
 use crate::custody::crypto::MasterKey;
-use crate::oidc::{Issuer, IssuerKey, KeyBackend, KeyState};
+use crate::oidc::store::write_atomic;
+use crate::oidc::{Issuer, IssuerKey, KeyBackend, KeyState, OidcError};
 use crate::store::Store;
 
 const DR_MAGIC: &[u8; 16] = b"LATCH-HUB-DR-V1\0";
@@ -142,9 +145,12 @@ pub fn create_hub_backup(
 
     // Online SQLite backup into a temp snapshot file.
     let tmp_snap = state_dir.join(format!("dr-snap-{}.db", uuid::Uuid::now_v7()));
-    store.backup_to_file(&tmp_snap)?;
-    let sqlite_db_bytes = std::fs::read(&tmp_snap)?;
+    let snapshot = store
+        .backup_to_file(&tmp_snap)
+        .map_err(BackupError::from)
+        .and_then(|()| Ok(std::fs::read(&tmp_snap)?));
     let _ = std::fs::remove_file(&tmp_snap);
+    let sqlite_db_bytes = snapshot?;
 
     let seed = Zeroizing::new(hub_identity.to_bytes());
     let oidc_issuer = Issuer::load(state_dir)?;
@@ -167,12 +173,7 @@ pub fn create_hub_backup(
     if let Some(parent) = out_file.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(out_file, &archive)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(out_file, std::fs::Permissions::from_mode(0o600));
-    }
+    write_archive(out_file, &archive)?;
 
     Ok(BackupReport {
         archive_bytes: archive.len(),
@@ -184,6 +185,40 @@ pub fn create_hub_backup(
         pending_key: pending_key(payload.oidc_issuer.as_ref()),
         unusable_keys: unusable_keys(payload.oidc_issuer.as_ref(), master_key),
     })
+}
+
+/// Puts the finished archive in place of the last one, which a failed write leaves as it was.
+fn write_archive(out_file: &Path, archive: &[u8]) -> Result<(), BackupError> {
+    // A link stays; the file it names is replaced.
+    let target = std::fs::canonicalize(out_file).or_else(|_| std::path::absolute(out_file))?;
+    if std::fs::symlink_metadata(&target).map_or(true, |m| m.is_file()) {
+        match write_atomic(&target, archive, 0o600) {
+            Err(OidcError::Io(e)) if must_write_in_place(&e) => {}
+            Err(OidcError::Io(e)) => return Err(e.into()),
+            done => return Ok(done?),
+        }
+    }
+    std::fs::write(&target, archive)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+/// True for a file mounted on its own, a directory closed to us, or a share that cannot sync.
+fn must_write_in_place(e: &std::io::Error) -> bool {
+    // macOS says ENOTSUP for a share that cannot sync. Older Rust has no `ErrorKind` for it.
+    Errno::from_io_error(e) == Some(Errno::NOTSUP)
+        || matches!(
+            e.kind(),
+            ErrorKind::ResourceBusy
+                | ErrorKind::PermissionDenied
+                | ErrorKind::ReadOnlyFilesystem
+                | ErrorKind::InvalidInput
+                | ErrorKind::Unsupported
+        )
 }
 
 /// Decrypts and restores a Hub DR archive into `target_state_dir`, verifying DB + key integrity.

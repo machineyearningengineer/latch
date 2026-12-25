@@ -31,9 +31,15 @@ latch --version
 ## 2. Start the Local Daemon
 
 ```sh
-latch up --install-agent
+latch up --setup
 latch doctor
 ```
+
+This also gives Claude Code, Codex and Cursor one `latch` MCP server and opens
+the approval inbox to the user's phone, so ask first. It prints a pairing code:
+the user enters it on the phone. See [Set up a machine](INSTALL.md#set-up-a-machine).
+`--setup` needs a release after v0.2.1. For the service alone, or before that
+release, run `latch up --install-agent`.
 
 On macOS this installs a `LaunchAgent`; on Linux it installs a `systemd --user` service.
 
@@ -75,6 +81,45 @@ To expose a filtered MCP server to an agent client over stdio:
 ```sh
 latch mcp serve --servers github,linear --compact
 ```
+
+Add `--agent <name>` to say which agent the client is. What a person lets an
+agent do in browsers (`latch browser grant <name>`) is per agent, so a client
+started without a name gets no browser. The name is what the client's own
+config says: it tells your agents apart, and does not prove which one is
+running.
+
+For a program that makes a new browser Identity each time, such as one per job
+application, grant a name prefix:
+
+```sh
+latch browser grant job-harness --identity 'jobs-*'
+```
+
+This covers every Identity starting with `jobs-`, including later ones. `*`
+goes only at the end, after at least one character, so no grant covers all
+Identities. The browser adapter must name the Identity it wants, since a lease
+never holds a prefix. `latch browser revoke identity jobs-app-1` also takes
+`jobs-*` out of every grant that has it, and says so. Leases already issued for
+other `jobs-` Identities run until they expire, an hour at most.
+
+An agent that starts its browser adapter itself, not through latch, needs a
+grant made with `--direct`. Any program running as you can then use that
+agent's name to get a browser lease.
+
+A device paired with a trusted Browser Relay host syncs logins only once you
+allow it. `latch browser` lists the ones waiting, with the ID Relay shows:
+
+```sh
+latch browser allow 1f2e3d4c
+latch browser revoke device 1f2e3d4c
+```
+
+If several relay hosts have asked about the same device, name one after its ID.
+
+Removing one is final for that pairing, on every relay host. Each deletes the
+logins it synced, at once or when it next connects. `latch browser untrust`
+also forgets what you allowed for that relay host. To remove a device latch no
+longer lists, give its full key ID.
 
 For Nanocode, generate a scoped entry with `latch mcp nanocode --servers github,linear`. See [compact discovery and parallel Luau examples](NANOCODE.md). Use `latch mcp list github --refresh` when upstream tools change. Operators can inspect delegated budgets with [the spend report](HUB.md#spend-and-recovery).
 
@@ -174,5 +219,7 @@ latch run --hub team --route openai --budget 1.00 -- pnpm dev
 ```sh
 latch gate
 ```
+
+Requests from a trusted Browser Relay host wait in the same list; answering one needs the running daemon. A step only you can do, such as signing in, can only be dismissed (`--deny`): do it in the browser.
 
 An MCP client speaking protocol 2026-07-28 that declares the Tasks extension gets a task for a gated call instead of a held request, while the daemon is running. The task waits for your decision and survives a daemon restart. Answers the client sends in `tasks/update` never decide a gate.

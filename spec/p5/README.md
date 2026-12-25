@@ -10,12 +10,12 @@ the revocation log and never receives a jar. It is P5 in SEAM.md.
 - **Owner:** lane S3. **Version:** 1.
 - **Rule:** a pull request that changes modelled behaviour updates `p5.qnt`,
   this file and, once they exist, the drivers that replay it, together.
-- **Not yet replayed.** Nothing implements P5 yet. The model is checked on
-  its own and constrains the seam contract and the prose, not code. Replay
-  of its traces comes with Relay's extension and host import (lane F1) and
-  latch's membership and revoke (lane F2); [Driver](#driver) gives the
-  mapping they implement. Until then, nothing here shows that code does what
-  the model does.
+- **Replayed against latch** by
+  [spec/connect/tests/p5.rs](../connect/tests/p5.rs): which devices may sync,
+  removal, and what the relay host hears of either
+  ([latch's driver](#latchs-driver)). Relay replays the extension and the
+  host's import in its own repository. The [agent passkey](#agent-passkey)
+  model is not replayed yet.
 - The agent passkey's one-assertion window is the second part of P5, in its
   own model, [passkey.qnt](passkey.qnt): see [Agent passkey](#agent-passkey).
 
@@ -29,13 +29,13 @@ Each topic SEAM.md lists for P5, and what checks it. A property is in
 |---|---|---|---|
 | Pairing | `grantedOnly`, `noLoggedOutSession` | `repairTest`, `lostGrantTest`, `pendingLogoutTest`, `logoutOtherDeviceTest` | `no-grant`, `no-pull-grants`, `pending-logout`, `pending-seq` |
 | Membership epochs | `removalHeard`, `memberFrames` | `removalHeartbeatTest`, `otherKeyBehindTest`, `reconnectTest`, `oldHeartbeatTest`, `unavailableTest`, `staleSelectTest` | `no-sync`, `no-welcome`, `old-heartbeat`, `select-stale` |
-| Device removal | `removalBound`, `removalHeard`, `memberFrames`, `logoutOwnKeys`, `removedWiped` | `removalTest`, `revokedKeyTest`, `removedSelectTest`, `removalBoundTest`, `lateHeartbeatTest`, `lateGrantTest`, `lostDeviceConsentTest`, `lostDeviceOldTokenTest`, `removedKeyLogoutTest`; window `initRemoval` | `no-fresh`, `heartbeat-arrival`, `unrevoke`, `revoked-lastseq`, `revoke-jar-only`, `logout-any-key`, `removed-keeps-queue` |
-| Key rotation (host sealing key, device key) | `currentKey`, `grantedOnly`, `logoutOwnKeys` | `hostKeyRotationTest`, `hostKeyRotationReplyTest`, `repairTest`, `removedKeyLogoutTest`, `newKeyLogoutTest` | `old-key`, `no-grant`, `logout-any-key` |
+| Device removal | `removalBound`, `removalHeard`, `memberFrames`, `logoutOwnKeys`, `removedWiped`, `removedGone`, `removalOwnKeys` | `removalTest`, `offlineRemovalTest`, `restartRemovalTest`, `lostDeviceCleanedTest`, `removalOtherDeviceTest`, `removalDuringImportTest`, `removalPreviousCopyTest`, `removalWhileOffTest`, `revokedKeyTest`, `removedSelectTest`, `removalBoundTest`, `lateHeartbeatTest`, `lateGrantTest`, `lostDeviceConsentTest`, `lostDeviceOldTokenTest`, `removedKeyLogoutTest`; window `initRemoval` | `no-fresh`, `heartbeat-arrival`, `unrevoke`, `revoked-lastseq`, `revoke-jar-only`, `logout-any-key`, `removed-keeps-queue`, `removal-keeps-session`, `removal-keeps-jar`, `removal-keeps-copy`, `late-removal-keeps`, `live-removal-keeps`, `removal-any-key`, `removal-clears-live` |
+| Key rotation (host sealing key, device key) | `currentKey`, `grantedOnly`, `logoutOwnKeys` | `hostKeyRotationTest`, `hostKeyRotationReplyTest`, `repairTest`, `removedKeyLogoutTest` | `old-key`, `no-grant`, `logout-any-key` |
 | Stale offline copies | `importFresh`, `recipeOnly`, `noDeletedSession` | `staleCopyTest`, `dropOldTest`, `expiredTest`, `unknownRecipeTest`, `tombstoneTest`, `freshExportTest`; window `initStale` | `no-expiry`, `no-recipe`, `no-epoch` |
 | Replay | `noReplay`, `noLoggedOutSession`, `effectsApplied` | `replayTest`, `logoutOvertakesJarTest`, `noJarRetryTest`, `pendingJarReplayTest`, `overtakenSelectTest`, `offReplayTest`, `copyLogoutTest` | `no-replay`, `logout-no-seq`, `unknown-key-seq`, `off-no-seq`, `jar-below-logout` |
 | Deletion tombstones | `noDeletedSession`, `deletionHolds`, `selectedOnly`, `memberFrames`, `deleteHeard` | `tombstoneTest`, `deleteTest`, `deleteKeepsLiveTest`, `overtakenDeleteTest`, `deleteRetryTest`, `busyDeleteRetryTest`, `lostReplyDeleteTest`, `staleDeleteReplayTest`, `reselectTest`, `removedSelectTest` | `no-epoch`, `stale-select`, `delete-keeps-session`, `delete-by-seq`, `delete-any-epoch`, `no-not-selected`, `reselect-stuck`, `no-busy-retry`, `lost-reply-undone`, `lost-logout-undone`, `revoke-jar-only` |
 | Concurrent session rotation | `validKept`, `storedChecked`, `backupsCleared` | `keepValidTest`, `rotationRollbackTest`, `deadImportTest`, `sameJarRecheckTest`, `candidateInBrowserTest`, `rollbackCandidateTest`, `busyTest`, `restartTest`, `restoreKeepsLiveTest`; window `initImporting` | `clobber`, `concurrent-import`, `commit-always`, `check-same-token`, `import-keeps-browser`, `rollback-candidate`, `keep-backup`, `restart-keeps`, `restore-over-live` |
-| Logout propagation | `noLoggedOutSession`, `logoutOwnKeys` | `logoutTest`, `logoutOtherDeviceTest`, `logoutOvertakesJarTest`, `overtakenLogoutTest`, `pendingLogoutTest`, `logoutEndsImportTest`, `lostReplyLogoutTest`, `staleLogoutReplayTest`, `noJarRetryTest`, `logoutDropsQueueTest`, `syncOffLogoutTest`, `removedKeyLogoutTest`, `newKeyLogoutTest`, `copyLogoutTest`; window `initImporting` | `logout-noclear`, `logout-keeps-copy`, `logout-by-seq`, `logout-le`, `logout-any-key`, `pending-logout`, `logout-keeps-queue`, `lost-reply-undone`, `lost-logout-undone` |
+| Logout propagation | `noLoggedOutSession`, `logoutOwnKeys` | `logoutTest`, `logoutOtherDeviceTest`, `logoutOvertakesJarTest`, `overtakenLogoutTest`, `pendingLogoutTest`, `logoutEndsImportTest`, `lostReplyLogoutTest`, `staleLogoutReplayTest`, `noJarRetryTest`, `logoutDropsQueueTest`, `syncOffLogoutTest`, `removedKeyLogoutTest`, `copyLogoutTest`; window `initImporting` | `logout-noclear`, `logout-keeps-copy`, `logout-by-seq`, `logout-le`, `logout-any-key`, `pending-logout`, `logout-keeps-queue`, `lost-reply-undone`, `lost-logout-undone` |
 | The strict sync-off switch | `offNoLoad`, `lockHolds`, `offQueueEmpty` | `syncOffTest`, `offReplyTest`, `syncOffRestoreTest`, `offDuringImportTest`, `lockDuringImportTest`, `offNoRetryTest`, `offDropsSelectTest`, `offSelectTest`, `lockTest` | `off-jar`, `select-off`, `off-restore`, `off-mid-import`, `lock-mid-import`, `unlock`, `off-keeps-queue`, `off-keeps-select`, `off-reply-ignored`, `retry-jar` |
 | Offline devices | `offQueueEmpty`, `removedWiped`, `importFresh` | `tombstoneTest`, `staleCopyTest`, `deleteRetryTest`, `lostReplyTest`, `offlineReplyTest`, `offNoRetryTest`, `inflightSelectTest`, `overtakenSelectTest`; window `initStale` | `off-keeps-queue`, `removed-keeps-queue`, `retry-jar`, `retry-no-reply`, `inflight-select`, `no-expiry` |
 | Agent passkey, one assertion per approval | `oneAssertion`, `approvedOnly`, `challengeBound`, `withinWindow`, `noAssertAfterRevoke`, `counterIncreases` (in `passkey.qnt`) | `assertOnceTest`, `secondCeremonyTest`, `racingChallengeTest`, `crashAfterAssertTest`, `noRearmAfterCrashTest`, `crashUnloadsTest`, `expiryTest`, `lateArmTest`, `lastTickTest`, `expiryInstantTest`, `armAtExpiryTest`, `armNoCeremonyTest`, `armOtherChallengeTest`, `lateEventTest`, `crashKeepsExpiryTest`, `crashSpendsArmedTest`, `identicalSignaturesTest`, `noCrashRevokeTest`, `noCrashExpiryTest`, `revokeTest`, `cancelTest`, `serialTest`; every trace of up to 8 steps from `init` | `unbound-permit`, `late-remove`, `rearm-after-crash`, `counter-not-reserved`, `arm-expired`, `tick-no-disarm`, `revoke-keeps-loaded`, `crash-keeps-loaded`, `cancel-keeps-loaded`, `two-armed`, `arm-at-expiry`, `tick-late-disarm`, `arm-no-ceremony`, `arm-other-challenge`, `event-unloads-any`, `crash-renews`, `crash-reopens` (in `passkey-mutants.mjs`) |
@@ -65,6 +65,8 @@ evidence the property checks.
 | `noLoggedOutSession` | Once the host has a logout from a device's key, no copy holds a session made before it that the device sent with that key or an earlier one, however the logout was ordered and whether or not the key's grant had arrived. It speaks of honest frames: a lost device can put back a session it holds within `removalBound` (`lostDeviceOldTokenTest`). |
 | `logoutOwnKeys` | A logout deletes nothing else: not another device's session, a later one, or one a newer key of the device sent (compared before and after each logout). |
 | `effectsApplied` | Each decision took effect in the state its step left, whether or not the reply arrived: the outcome the host reports (the step's label) and its state agree. A logout has deleted what it covers, a delete moved the epoch on, a select opened the site and an import is being checked with its candidate in the browser. It reads the step's label, so a change that drops a decision's effects and its ghost evidence together is still caught. |
+| `removedGone` | A host that has applied a revocation log position holds no session sent by a key removed at or before it, in any copy, whether the person's extension or a copy of the key sent it. It reads the provider's log, not the host's own record of removed keys. |
+| `removalOwnKeys` | Applying a removal deletes nothing else: not another device's session, nor a live sign-in (compared before and after). |
 | `validKept` | An import never replaces a valid browser session unless a member's frame says the person asked. A lost device is a member until the host hears of its removal, so its consent counts only within `removalBound`. |
 | `storedChecked` | Outside an import, the stored jar is one the site accepted when it was committed, with the candidate itself in the browser (a ghost set of checked imports, each with its own ID, kept apart from rollback's choice), or none. |
 | `backupsCleared` | Outside an import, there is no previous jar or session. |
@@ -90,13 +92,14 @@ quint verify spec/p5/p5.qnt --init initRemoval --step stepDevice1 --invariant SA
 node spec/p5/mutants.mjs
 ```
 
-CI (`.github/workflows/p5.yml`) runs all of them. On a machine where
+CI (`.github/workflows/p5.yml`) runs all of them on pull requests that change
+the models or their tools, and weekly on main. On a machine where
 another checkout may run `quint verify` at the same time, pass
 `--server-endpoint localhost:PORT` (and `QUINT_SERVER=localhost:PORT` to
 `mutants.mjs`) with a port of your own: by default every run uses the
 Apalache server on port 8822, whichever checkout started it.
 
-- **Scenarios.** `quint test` runs 77 scripted runs: those listed by topic
+- **Scenarios.** `quint test` runs 83 scripted runs: those listed by topic
   above (including each trace from the reviews of this model), a few
   more (a plain sync, a restore after the browser lost its session), and one
   for each bounded window and its shared starting state that reaches that
@@ -110,11 +113,12 @@ Apalache server on port 8822, whichever checkout started it.
   deletion (`reselected`), a logout that deleted a session (`logoutCleared`,
   recorded when it did) and an import under a rotated host key
   (`rotatedImport`). Reaching each once does not mean the traces cover every
-  way into it.
-- **Mutants.** `mutants.mjs` removes one guard or rule at a time, 59 in
+  way into it. `removalCleared`, a removal that left nothing synced on the
+  host, is reached by `removalTest`, not asked of the random traces.
+- **Mutants.** `mutants.mjs` removes one guard or rule at a time, 66 in
   all, through the shared runner in `spec/tools/mutants.mjs` (the same rules
   as P6's: only an assertion failure, a SAFETY violation or an Apalache
-  counterexample counts as a catch). Every one is caught by a scenario; five
+  counterexample counts as a catch). Every one is caught by a scenario; seven
   are also caught inside their bounded window on its own. The mutants show
   that these guards are checked, not that every guard is.
 - **Fault budget.** A random trace spends at most `MAX_FAULTS` (4) steps that
@@ -217,7 +221,7 @@ scenario that reaches it from `init` gives the harness its setup.
 | `restore`, `loseSession`, `liveSignIn`, `hostRotate`, `hostSignOut` | Host browser: load the stored jar, clear the browser's cookies for the site, a person's live sign-in in the viewer, the site rotating or ending the host's session |
 | `deleteSite`, `setSync(on)`, `lock`, `rotateHostKey` | Host settings: delete the site, the sync switch, a strict install's lock, a new sealing key |
 | `grant(k)`, `removeDevice(d)`, `heartbeat` | Provider (latch in F2): the member grant, a `device` revoke, a heartbeat |
-| `hostProvider(p)`, `pull` | The host takes one provider frame; revocation sync, which re-requests each paired key with no grant or revoke and takes the provider's `member` answers before its `revocations` answer (SEAM.md C2, Membership) |
+| `hostProvider(p)`, `pull` | The host takes one provider frame, and deletes what a removed key sent as it applies the revoke; revocation sync, which re-requests each paired key with no grant or revoke and takes the provider's `member` answers before its `revocations` answer (SEAM.md C2, Membership) |
 | `lostKey(d, g, isLogout, tok, lo, replace)`, `lostKeyJar(d)` | A frame signed with device d's removed key of generation `g`, from a copy of that key outside the person's control: a jar carrying a session it chose (`tok` 0: a new one for its own account) or a logout, with the logout count it chose |
 | `goOnline(d)`, `goOffline(d)`, `connect`, `disconnect`, `drop`, `dropProvider`, `replay`, `hostRestart`, `tick` | Fault injection in the test harness; `connect` includes the welcome |
 
@@ -253,6 +257,32 @@ Every other field (`seen`, `dels`, `loSeen`, `delHeard`, `selDel`,
 `imports`, `admits`, `nImp`, `heard`, `reordered`, `checked`, a frame's and a
 slot's `fromCopy`, a slot's `id`, and the flags) is a ghost
 for the properties and is not compared.
+
+### latch's driver
+
+[spec/connect/tests/p5.rs](../connect/tests/p5.rs) takes the provider's side.
+latch's store and provider channel are real, without the socket. A stand-in
+relay host checks every frame with `latch-seam` and applies it by the model's
+rules. After each step it compares `s.provider`, `s.toHostP`, and the host's
+`up`, `known`, `head`, `revoked` and members (paired, granted and not
+revoked). The steps that involve neither latch nor this channel do nothing.
+
+The model puts provider frames on the wire while the host is down. Then the
+stand-in holds a second channel, as one relay host may, and latch's frames
+come from there. `connect` opens a new channel, on which latch must send
+nothing of what it said before: the host learns that from `pull`.
+
+```sh
+eval "$(sh scripts/formal-tools.sh env)"
+cargo test -p latch-connect --test p5 -- --ignored --nocapture
+```
+
+`p5_scenarios` replays every `run` in the model, `p5_removed_device` the two
+of an offline host and of pairing again, `p5_pinned_traces` 300 random traces
+that must have every step latch takes part in, and `p5_random_traces` 300 from
+a new seed, which it prints. A trace that does not match is kept, and the
+error names the file. Add its steps to `p5.qnt` as a `run`, so that it is
+replayed from then on.
 
 ## Agent passkey
 

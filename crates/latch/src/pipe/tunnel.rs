@@ -5,6 +5,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -30,8 +31,11 @@ use crate::hub::dpop::create_dpop_proof;
 use crate::hub::spake2::{SpakeClient, pairing_context, pairing_slot_id, parse_pair_target};
 use crate::hub::state::RevocationNotice;
 use crate::hub::tls::build_hub_client_config;
-use crate::pipe::http_proxy::helpers::unless_revoked;
+use crate::pipe::http_proxy::helpers::unless_ended;
 use crate::store::Store;
+
+/// How long a Hub has to accept a connection: TCP, TLS and HTTP/2.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Errors returned by the Edge <-> Hub tunnel client.
 #[derive(Debug, Error)]
@@ -90,6 +94,20 @@ pub struct HubH2Client {
 impl HubH2Client {
     /// Connects to `hub_url` (`https://host[:port]`) over TLS 1.3 (`X25519MLKEM768`) + HTTP/2.
     pub async fn connect(hub_url: &str, ca_cert_pem: Option<&[u8]>) -> Result<Self, TunnelError> {
+        Self::connect_within(hub_url, ca_cert_pem, CONNECT_TIMEOUT).await
+    }
+
+    async fn connect_within(
+        hub_url: &str,
+        ca_cert_pem: Option<&[u8]>,
+        limit: Duration,
+    ) -> Result<Self, TunnelError> {
+        tokio::time::timeout(limit, Self::open(hub_url, ca_cert_pem))
+            .await
+            .map_err(|_| TunnelError::Transport(format!("no connection within {limit:?}")))?
+    }
+
+    async fn open(hub_url: &str, ca_cert_pem: Option<&[u8]>) -> Result<Self, TunnelError> {
         let base_url =
             Url::parse(hub_url).map_err(|e| TunnelError::InvalidTarget(e.to_string()))?;
         let host = base_url
@@ -632,7 +650,7 @@ pub async fn forward_via_hub_session(
     };
     let parent_key = SigningKey::from_bytes(&seed);
 
-    let lease_chain_b64 = {
+    let (lease_chain_b64, expires) = {
         let Ok(chain_bytes) = URL_SAFE_NO_PAD.decode(&session.lease_chain_b64) else {
             return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "corrupted lease chain");
         };
@@ -657,12 +675,13 @@ pub async fn forward_via_hub_session(
                 latch_kernel::RouteScope::Only(a.intersection(b).cloned().collect())
             }
         };
+        let expires = eff_exp.min(run.expires);
         let Ok(attenuated) = chain.attenuate(
             &parent_key,
             latch_kernel::CaveatSpec {
                 jti: run.id,
                 next_holder_pk: child_pk,
-                expires_at_ms: eff_exp.min(run.expires),
+                expires_at_ms: expires,
                 budget_micros: effective_budget,
                 routes: effective_routes,
                 read_only_only: eff_ro,
@@ -671,7 +690,8 @@ pub async fn forward_via_hub_session(
         ) else {
             return err_resp(StatusCode::FORBIDDEN, "failed attenuating remote hub lease");
         };
-        URL_SAFE_NO_PAD.encode(latch_kernel::encode_lease_chain(&attenuated))
+        let encoded = latch_kernel::encode_lease_chain(&attenuated);
+        (URL_SAFE_NO_PAD.encode(encoded), expires)
     };
 
     let ca_pem = session
@@ -687,9 +707,11 @@ pub async fn forward_via_hub_session(
             .and_then(|p| std::fs::read(p).ok())
         });
 
-    let mut client = match HubH2Client::connect(&session.endpoint, ca_pem.as_deref()).await {
-        Ok(c) => c,
-        Err(e) => return err_resp(StatusCode::BAD_GATEWAY, &e.to_string()),
+    let connect = HubH2Client::connect(&session.endpoint, ca_pem.as_deref());
+    let mut client = match unless_ended(&mut revoke_rx, expires, connect).await {
+        Err(why) => return err_resp(StatusCode::FORBIDDEN, why),
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => return err_resp(StatusCode::BAD_GATEWAY, &e.to_string()),
     };
 
     let Ok(method) = Method::from_bytes(method_str.as_bytes()) else {
@@ -706,23 +728,18 @@ pub async fn forward_via_hub_session(
         return err_resp(StatusCode::BAD_REQUEST, "invalid request header");
     };
 
-    let resp = match client
-        .send_dpop_request(
-            &run.holder,
-            &lease_chain_b64,
-            method,
-            &path_and_query,
-            if body_bytes.is_empty() {
-                None
-            } else {
-                Some(body_bytes)
-            },
-            fwd_headers,
-        )
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => return err_resp(StatusCode::BAD_GATEWAY, &e.to_string()),
+    let send = client.send_dpop_request(
+        &run.holder,
+        &lease_chain_b64,
+        method,
+        &path_and_query,
+        (!body_bytes.is_empty()).then_some(body_bytes),
+        fwd_headers,
+    );
+    let resp = match unless_ended(&mut revoke_rx, expires, send).await {
+        Err(why) => return err_resp(StatusCode::FORBIDDEN, why),
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => return err_resp(StatusCode::BAD_GATEWAY, &e.to_string()),
     };
 
     let status = resp.status();
@@ -731,18 +748,18 @@ pub async fn forward_via_hub_session(
         builder = builder.header(k, v);
     }
     let (tx, rx) = tokio::sync::mpsc::channel(16);
-    let body = ProxyBody::stream_until_signalled(rx, revoke_rx.clone());
+    let body = ProxyBody::stream_until_signalled(rx, revoke_rx.clone(), expires);
     let mut incoming = resp.into_body();
     tokio::spawn(async move {
         // The body ends with the cut by itself; dropping `tx` wakes it.
-        while let Some(Some(next)) = unless_revoked(&mut revoke_rx, incoming.frame()).await {
+        while let Ok(Some(next)) = unless_ended(&mut revoke_rx, expires, incoming.frame()).await {
             let (frame, ended) = match next {
                 Ok(frame) => (Ok(frame), false),
                 Err(e) => (Err(std::io::Error::other(e.to_string())), true),
             };
-            // A client not reading leaves this waiting; a revoke ends it.
-            let sent = unless_revoked(&mut revoke_rx, tx.send(frame)).await;
-            if ended || !matches!(sent, Some(Ok(()))) {
+            // A client not reading leaves this waiting; the lease's end ends it.
+            let sent = unless_ended(&mut revoke_rx, expires, tx.send(frame)).await;
+            if ended || !matches!(sent, Ok(Ok(()))) {
                 break;
             }
         }
@@ -762,3 +779,6 @@ fn decode_b64_32(opt: Option<&str>) -> Result<[u8; 32], TunnelError> {
         .try_into()
         .map_err(|_| TunnelError::Pairing("field is not 32 bytes".to_owned()))
 }
+
+#[cfg(test)]
+mod tests;

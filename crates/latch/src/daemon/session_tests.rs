@@ -43,21 +43,12 @@ async fn an_open_stream_never_keeps_the_daemon_from_being_replaced() {
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
         reader.read_line(&mut line).await.unwrap();
-        let Ok(DataRequest::OpenSession {
-            presenter, events, ..
-        }) = serde_json::from_str(&line)
-        else {
+        let Ok(DataRequest::OpenSession(asked)) = serde_json::from_str(&line) else {
             panic!("{line}");
         };
         let opening = Opening {
-            presenter,
-            lease: None,
-            routes: None,
-            heartbeats: true,
-            cancels: true,
-            progress: true,
             returns: false,
-            events,
+            ..asked
         };
         let (_running, stop) = tokio::sync::watch::channel(false);
         let activity = Activity {
@@ -75,7 +66,7 @@ async fn an_open_stream_never_keeps_the_daemon_from_being_replaced() {
         })
         .await;
     });
-    let session = Arc::new(DaemonSession::open(sock, None).await.unwrap());
+    let session = Arc::new(DaemonSession::open(sock, None, None).await.unwrap());
     let (notes, mut heard) = mpsc::channel(8);
     let streaming = tokio::spawn({
         let session = Arc::clone(&session);
@@ -120,18 +111,13 @@ async fn a_relayed_waiting_note_is_stale_once_its_gate_is_decided() {
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
         reader.read_line(&mut line).await.unwrap();
-        let Ok(DataRequest::OpenSession { presenter, .. }) = serde_json::from_str(&line) else {
+        let Ok(DataRequest::OpenSession(asked)) = serde_json::from_str(&line) else {
             panic!("{line}");
         };
         let opening = Opening {
-            presenter,
-            lease: None,
-            routes: None,
-            heartbeats: true,
-            cancels: true,
-            progress: true,
             returns: false,
             events: false,
+            ..asked
         };
         let lock = Arc::new(tokio::sync::RwLock::new(()));
         let (_running, stop) = tokio::sync::watch::channel(false);
@@ -154,7 +140,7 @@ async fn a_relayed_waiting_note_is_stale_once_its_gate_is_decided() {
         })
         .await;
     });
-    let session = DaemonSession::open(sock, None).await.unwrap();
+    let session = DaemonSession::open(sock, None, None).await.unwrap();
     let (queue, mut queued) = mpsc::unbounded_channel::<Alive>();
     let reporter = Reporter::new(move |_, alive| queue.send(alive).unwrap());
     let calling = progress::scope(Some(reporter), session.request(DataRequest::ListRoutes));
@@ -203,7 +189,7 @@ async fn an_older_daemon_is_never_asked_for_events() {
         write_line(&mut write, &reply).await.unwrap();
         first
     });
-    let session = DaemonSession::open(sock.clone(), None).await.unwrap();
+    let session = DaemonSession::open(sock.clone(), None, None).await.unwrap();
     let (notes, _heard) = mpsc::channel(1);
     let reply = session.stream(stream(), notes).await.unwrap();
     assert!(
@@ -245,13 +231,8 @@ impl Raw {
         let key = crate::pipe::mcp::session::SessionKey::generate().unwrap();
         let opening = Opening {
             presenter: crate::pipe::mcp::session::encode_presenter(&key.public()),
-            lease: None,
-            routes: None,
-            heartbeats: false,
             cancels: true,
-            progress: false,
-            returns: false,
-            events: false,
+            ..Opening::default()
         };
         let lock = Arc::new(tokio::sync::RwLock::new(()));
         let (running, stop) = watch::channel(false);

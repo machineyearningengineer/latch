@@ -40,6 +40,7 @@ lifecycle="keep-alive"
     };
     let output = client()
         .args(["mcp", "nanocode", "--servers", "alpha"])
+        .args(["--agent", "nanocode"])
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -53,6 +54,10 @@ lifecycle="keep-alive"
         .unwrap()
         .iter()
         .map(|s| s.as_str().unwrap());
+    assert_eq!(
+        args.clone().skip(5).collect::<Vec<_>>(),
+        ["--agent", "nanocode"]
+    );
     let mut proc = client()
         .args(args)
         .stdin(Stdio::piped())

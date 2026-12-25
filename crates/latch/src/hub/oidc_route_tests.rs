@@ -145,6 +145,8 @@ async fn an_oidc_route_never_also_uses_a_stored_secret() {
         let sealed = state.master_key.seal(&acct.id, b"stored-key").unwrap();
         store
             .put_or_cas_secret(acct.id, None, &sealed, now_unix_ms())
+            .unwrap()
+            .stored()
             .unwrap();
         acct
     };

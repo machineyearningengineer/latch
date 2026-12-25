@@ -81,7 +81,7 @@ fn private_dir(dir: &Path) -> Result<(), OidcError> {
 
 /// Writes `bytes` to `path` through a uniquely named temporary file in the
 /// same directory, so a reader sees the old file or the new one, never part.
-pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), OidcError> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), OidcError> {
     let parent = path
         .parent()
         .ok_or_else(|| OidcError::Invalid(format!("{} has no directory", path.display())))?;

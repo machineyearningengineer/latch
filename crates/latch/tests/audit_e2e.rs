@@ -368,6 +368,8 @@ async fn http_proxy_oauth2_bearer_and_hub_gating_402_budget_attenuation_grant_e2
             .unwrap();
         store
             .put_or_cas_secret(acct.id, None, &sealed, now_unix_ms())
+            .unwrap()
+            .stored()
             .unwrap();
     }
 

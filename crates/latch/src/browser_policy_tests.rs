@@ -1,5 +1,6 @@
+use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::VerifyingKey;
 use latch_kernel::browser::{BrowserVerdict, Class, DenyReason, GateKind, LoginKind};
 use latch_seam::meaning::{Clock, Held, check_approval, check_decision};
 use latch_seam::sign::open_as;
@@ -16,16 +17,18 @@ const NOW: i64 = 1_800_000_000_000;
 const AGENT: &str = "agent-a";
 const ORIGIN: &str = "https://shop.example";
 
-fn setup() -> (Store, SigningKey) {
+fn setup() -> (Store, ProviderKey) {
     let store = Store::open_in_memory().unwrap();
     store.ensure_browser_tables().unwrap();
-    (store, SigningKey::from_bytes(&[7; 32]))
+    let master = crate::custody::crypto::MasterKey::generate().unwrap();
+    (store, ProviderKey::from_master(&master))
 }
 
 fn op(class: Class) -> Operation<'static> {
     Operation {
         operation_id: "op-1",
         lease_id: "lease-1",
+        lease_ends_at_ms: i64::MAX,
         identity: "mac-chrome",
         origin: ORIGIN,
         class,
@@ -89,7 +92,7 @@ fn envelope(value: &Value) -> Envelope {
 /// its signed verdict compared with the one returned.
 fn decide(
     store: &Store,
-    key: &SigningKey,
+    key: &ProviderKey,
     agent: &str,
     op: &Operation<'_>,
     spend: Spend,
@@ -99,7 +102,7 @@ fn decide(
     let decided = super::decide(store, key, agent, op, spend, type_switch, now)?;
     let decision: Decision = open_as(
         &envelope(&decided.envelope),
-        &[key.verifying_key()],
+        &[VerifyingKey::from_bytes(&key.public()).unwrap()],
         PayloadType::Decision,
         Target::Decision,
     )
@@ -132,15 +135,16 @@ fn decide(
 /// gate as stored.
 fn answer(
     store: &Store,
-    key: &SigningKey,
+    key: &ProviderKey,
     request_id: &str,
     approved: bool,
     remember: bool,
     now: i64,
 ) -> Result<Value, BrowserPolicyError> {
-    let env = super::answer(store, key, request_id, approved, remember, now)?;
-    open_approval(key, &env);
+    super::answer(store, request_id, approved, remember, now)?;
     let gate = store.browser_gate(request_id).unwrap().unwrap();
+    let env = approval(key, &gate).unwrap();
+    open_approval(key, &env);
     let outcome = if approved { "approved" } else { "denied" };
     assert_eq!(gate.outcome.as_deref(), Some(outcome));
     let mut expected = serde_json::json!({
@@ -163,7 +167,7 @@ fn answer(
     Ok(env)
 }
 
-fn decide_now(store: &Store, key: &SigningKey, op: &Operation<'_>, now: i64) -> Decided {
+fn decide_now(store: &Store, key: &ProviderKey, op: &Operation<'_>, now: i64) -> Decided {
     decide(store, key, AGENT, op, Spend::default(), true, now).unwrap()
 }
 
@@ -185,10 +189,10 @@ fn held<'a>(
     }
 }
 
-fn open_approval(key: &SigningKey, env: &Value) -> Approval {
+fn open_approval(key: &ProviderKey, env: &Value) -> Approval {
     open_as(
         &envelope(env),
-        &[key.verifying_key()],
+        &[VerifyingKey::from_bytes(&key.public()).unwrap()],
         PayloadType::Approval,
         Target::Approval,
     )
@@ -206,7 +210,7 @@ fn a_new_site_asks_once_then_the_approval_leaves_a_standing_grant() {
 
     let decision: Decision = open_as(
         &envelope(&first.envelope),
-        &[key.verifying_key()],
+        &[VerifyingKey::from_bytes(&key.public()).unwrap()],
         PayloadType::Decision,
         Target::Decision,
     )
@@ -474,6 +478,35 @@ fn a_revoked_grant_stops_covering_the_site() {
         decide_now(&store, &key, &input, NOW + 2).verdict,
         BrowserVerdict::Gate(GateKind::Ask)
     );
+}
+
+#[test]
+fn a_grant_covers_only_its_class_except_at_strict() {
+    for (granted, other) in [
+        (Class::Navigate, Class::Input),
+        (Class::Input, Class::Navigate),
+    ] {
+        let (store, key) = setup();
+        let gate = decide_now(&store, &key, &op(granted), NOW).gate.unwrap();
+        answer(&store, &key, &gate.request_id, true, true, NOW).unwrap();
+        let same = decide_now(&store, &key, &op(granted), NOW + 1);
+        assert_eq!(same.verdict, BrowserVerdict::Allow);
+        // The other class asks once more, and can be remembered too.
+        let asked = decide_now(&store, &key, &op(other), NOW + 1);
+        assert_eq!(asked.verdict, BrowserVerdict::Gate(GateKind::Ask));
+        assert!(asked.gate.unwrap().grants_standing);
+
+        // At strict, any grant marks the site as granted.
+        store
+            .set_browser_level("mac-chrome", "strict", NOW)
+            .unwrap();
+        for class in [Class::Read, granted, other] {
+            let strict = decide_now(&store, &key, &op(class), NOW + 2);
+            assert_eq!(strict.verdict, BrowserVerdict::Allow, "{class:?}");
+        }
+        let submit = decide_now(&store, &key, &op(Class::Submit), NOW + 2);
+        assert_eq!(submit.verdict, BrowserVerdict::Gate(GateKind::Ask));
+    }
 }
 
 #[test]

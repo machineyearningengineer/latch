@@ -13,6 +13,7 @@ use super::{Serve, is_repo_blocked_tool, modern};
 use crate::config::UserConfig;
 use crate::daemon::ipc::{DataRequest, DataResponse, IpcError};
 use crate::pipe::mcp::events::{EventNote, Refused, policy_name};
+use crate::pipe::mcp::session::SessionGrant;
 use crate::pipe::mcp::stdio::SUBSCRIPTION_KEY;
 
 /// Events waiting for this client's stdout, one stream's.
@@ -139,7 +140,10 @@ impl Serve {
     async fn route_events(&self, route: &str) -> Vec<Value> {
         let session = match (&self.link, &self.local_router) {
             (SessionLink::Daemon(session), _) => session,
-            (_, Some(router)) => return router.list_events(route).await,
+            (link, Some(router)) => {
+                let session = link.grant().map(SessionGrant::lease_id);
+                return router.list_events(route, session).await;
+            }
             _ => return Vec::new(),
         };
         let request = DataRequest::ListEvents {

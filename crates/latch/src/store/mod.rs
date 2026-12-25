@@ -1,14 +1,18 @@
 //! Local SQLite persistence layer backed by STRICT tables and centralized queries.
 
 mod browser;
+mod browser_decisions;
+mod browser_devices;
 mod browser_leases;
 mod calls;
+pub mod custody_moves;
 pub mod inbox;
 pub mod ledger;
 pub mod m2;
 pub mod m4;
 pub mod queries;
 pub mod queries_browser;
+pub mod queries_custody;
 pub mod queries_inbox;
 pub mod schema;
 pub mod tasks;
@@ -17,8 +21,11 @@ mod upstream_sessions;
 pub use calls::CalledTool;
 
 pub use browser::{BrowserGate, BrowserGrant, BrowserRelaxation, RelaxationScope};
+pub use browser_decisions::{BrowserDecision, BrowserReceipt};
+pub use browser_devices::{Device, MAX_WAITING_DEVICES};
 pub use browser_leases::{
-    AgentGrant, BrowserLease, BrowserRevoke, REVOCATION_PAGE, Revocation, SessionLinks,
+    AgentGrant, BrowserLease, BrowserRevoke, REVOCATION_PAGE, RelayHost, Revocation, Revoked,
+    SessionLinks, identity_prefix,
 };
 
 use std::path::Path;
@@ -33,6 +40,10 @@ pub const LOCAL_OWNER_SUBJECT: &str = "local-owner";
 /// Errors returned by the SQLite store.
 #[derive(Debug, Error)]
 pub enum StoreError {
+    #[error(
+        "another process changed this credential at the same time; nothing was stored, try again"
+    )]
+    SecretChanged,
     #[error("gate requires valid operator presence for this request (Hub operators use --passkey)")]
     Presence,
     #[error("delegated lease identity conflicts with stored lineage")]
@@ -106,9 +117,20 @@ pub struct SealedSecretRow {
 
 /// Result of an atomic `BEGIN IMMEDIATE` generation CAS rotation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "a conflict stored nothing"]
 pub enum CasOutcome {
     Updated { new_generation: i64 },
     Conflict,
+}
+
+impl CasOutcome {
+    /// The new generation, or an error if nothing was stored.
+    pub fn stored(self) -> Result<i64, StoreError> {
+        match self {
+            Self::Updated { new_generation } => Ok(new_generation),
+            Self::Conflict => Err(StoreError::SecretChanged),
+        }
+    }
 }
 
 /// Pinned upstream MCP session record (`Mcp-Session-Id`).
@@ -250,15 +272,7 @@ impl Store {
 
         // No canary yet: if the DB already holds sealed secrets for local-owner, verify the key
         // decrypts at least one row before seeding so a wrong key never poisons the canary.
-        let owner_opt: Option<Vec<u8>> = self
-            .conn
-            .query_row(
-                queries::SELECT_PRINCIPAL_BY_SUBJECT,
-                [LOCAL_OWNER_SUBJECT],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(owner_raw) = owner_opt
+        if let Some(owner_raw) = self.local_owner()?
             && let Ok(owner_id) = <[u8; 16]>::try_from(owner_raw.as_slice())
         {
             for acct in self.list_accounts(owner_id)? {
@@ -279,17 +293,17 @@ impl Store {
         Ok(())
     }
 
+    /// The local human owner's stored ID, if there is one yet.
+    fn local_owner(&self) -> Result<Option<Vec<u8>>, StoreError> {
+        let mut owner = self.conn.prepare(queries::SELECT_PRINCIPAL_BY_SUBJECT)?;
+        Ok(owner
+            .query_row([LOCAL_OWNER_SUBJECT], |row| row.get(0))
+            .optional()?)
+    }
+
     /// Ensures the local human owner principal exists and returns its 16-byte UUIDv7 ID.
     pub fn ensure_local_owner(&self, now_ms: i64) -> Result<[u8; 16], StoreError> {
-        let existing: Option<Vec<u8>> = self
-            .conn
-            .query_row(
-                queries::SELECT_PRINCIPAL_BY_SUBJECT,
-                [LOCAL_OWNER_SUBJECT],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(bytes) = existing {
+        if let Some(bytes) = self.local_owner()? {
             return decode_uuid(&bytes, "principals.id");
         }
 
@@ -313,23 +327,7 @@ impl Store {
 
     /// Inserts or updates an account for `(owner_id, route_key)` and returns the current row.
     pub fn upsert_account(&self, input: &UpsertAccount<'_>) -> Result<AccountRow, StoreError> {
-        let new_id = *Uuid::now_v7().as_bytes();
-        self.conn.execute(
-            queries::UPSERT_ACCOUNT,
-            params![
-                new_id.as_slice(),
-                input.owner_id.as_slice(),
-                input.route_key,
-                input.kind,
-                input.destination_origin,
-                input.issuer,
-                input.token_origin,
-                input.config_json,
-                input.now_ms,
-            ],
-        )?;
-        self.get_account(input.owner_id, input.route_key)?
-            .ok_or_else(|| StoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows))
+        upsert_account(&self.conn, input)
     }
 
     /// Fetches an account by `(owner_id, route_key)`.
@@ -338,14 +336,7 @@ impl Store {
         owner_id: [u8; 16],
         route_key: &str,
     ) -> Result<Option<AccountRow>, StoreError> {
-        self.conn
-            .query_row(
-                queries::SELECT_ACCOUNT_BY_OWNER_ROUTE,
-                params![owner_id.as_slice(), route_key],
-                map_account_row,
-            )
-            .optional()?
-            .transpose()
+        get_account(&self.conn, owner_id, route_key)
     }
 
     /// Lists all accounts belonging to `owner_id`, ordered by `route_key`.
@@ -435,11 +426,16 @@ impl Store {
         Ok(outcome)
     }
 
-    /// Deletes stored secret material for `account_id` (used on revoke/logout).
-    pub fn delete_secret(&self, account_id: [u8; 16]) -> Result<bool, StoreError> {
+    /// Deletes the account's secret only if it is still `ciphertext`. A login or refresh since
+    /// then has sealed another, which stays.
+    pub(crate) fn delete_secret_if(
+        &self,
+        account_id: [u8; 16],
+        ciphertext: &[u8],
+    ) -> Result<bool, StoreError> {
         let affected = self.conn.execute(
-            queries::DELETE_ACCOUNT_SECRET,
-            params![account_id.as_slice()],
+            queries::DELETE_THIS_ACCOUNT_SECRET,
+            params![account_id.as_slice(), ciphertext],
         )?;
         Ok(affected > 0)
     }
@@ -606,6 +602,67 @@ pub(crate) fn decode_uuid(bytes: &[u8], col: &'static str) -> Result<[u8; 16], S
     bytes.try_into().map_err(|_| StoreError::InvalidUuid(col))
 }
 
+fn upsert_account(conn: &Connection, input: &UpsertAccount<'_>) -> Result<AccountRow, StoreError> {
+    let new_id = *Uuid::now_v7().as_bytes();
+    conn.execute(
+        queries::UPSERT_ACCOUNT,
+        params![
+            new_id.as_slice(),
+            input.owner_id.as_slice(),
+            input.route_key,
+            input.kind,
+            input.destination_origin,
+            input.issuer,
+            input.token_origin,
+            input.config_json,
+            input.now_ms,
+        ],
+    )?;
+    get_account(conn, input.owner_id, input.route_key)?
+        .ok_or_else(|| StoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows))
+}
+
+fn get_account(
+    conn: &Connection,
+    owner_id: [u8; 16],
+    route_key: &str,
+) -> Result<Option<AccountRow>, StoreError> {
+    conn.query_row(
+        queries::SELECT_ACCOUNT_BY_OWNER_ROUTE,
+        params![owner_id.as_slice(), route_key],
+        map_account_row,
+    )
+    .optional()?
+    .transpose()
+}
+
+/// Stores the secret over whatever the account has.
+fn put_secret(
+    tx: &rusqlite::Transaction<'_>,
+    account_id: [u8; 16],
+    ciphertext: &[u8],
+    now_ms: i64,
+) -> rusqlite::Result<()> {
+    let generation: Option<i64> = tx
+        .query_row(
+            queries::SELECT_ACCOUNT_SECRET,
+            params![account_id.as_slice()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match generation {
+        None => tx.execute(
+            queries::INSERT_ACCOUNT_SECRET,
+            params![account_id.as_slice(), ciphertext, now_ms],
+        )?,
+        Some(generation) => tx.execute(
+            queries::CAS_UPDATE_ACCOUNT_SECRET,
+            params![account_id.as_slice(), ciphertext, now_ms, generation],
+        )?,
+    };
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -712,7 +769,11 @@ mod tests {
             })
             .unwrap();
         let ct = key_a.seal(&acct.id, b"secret").unwrap();
-        store.put_or_cas_secret(acct.id, None, &ct, 1_001).unwrap();
+        store
+            .put_or_cas_secret(acct.id, None, &ct, 1_001)
+            .unwrap()
+            .stored()
+            .unwrap();
 
         // Wrong key must fail loudly before seeding a bad canary.
         assert!(matches!(

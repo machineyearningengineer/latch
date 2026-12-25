@@ -88,6 +88,8 @@ async fn m4_real_binary_hub_swap_pake_dpop_oidc_webhooks_remote_kill_and_dr() {
         let sealed = hub_mk.seal(&acct.id, b"sk-hub-only-secret-999").unwrap();
         store
             .put_or_cas_secret(acct.id, None, &sealed, now_unix_ms())
+            .unwrap()
+            .stored()
             .unwrap();
     }
 

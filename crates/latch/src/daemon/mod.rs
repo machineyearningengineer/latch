@@ -1,7 +1,9 @@
 //! Local daemon holding split `0600` Unix sockets (`ctl.sock` / `data.sock`) and authenticated HTTP/2 proxy.
 
 mod data;
+pub mod inbox;
 pub mod ipc;
+mod seam_socks;
 pub mod service;
 pub(crate) mod session;
 pub mod session_client;
@@ -23,12 +25,15 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 
+pub use service::{render_hub_systemd_unit, render_launch_agent_plist, render_systemd_user_unit};
+
 use crate::config::StatePaths;
 use crate::custody::crypto::load_or_create_master_key;
 use crate::daemon::ipc::{CtlRequest, CtlResponse, DataRequest};
 use crate::gate::parse_gate_id;
 use crate::pipe::http_proxy::{HttpProxyState, MintLeaseRequest, bind_http_proxy};
 use crate::pipe::mcp::McpRouter;
+use crate::provider::ProviderKey;
 use crate::run::build_http_policy;
 use crate::store::Store;
 
@@ -51,23 +56,28 @@ async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String
     crate::custody::refresh::reopen_refreshes();
     let master_key = load_or_create_master_key(&paths.root, paths.master_key_override.as_deref())
         .map_err(|e| e.to_string())?;
-    {
-        let store = Store::open_at_daemon_start(&paths.db_file).map_err(|e| e.to_string())?;
-        store
-            .verify_or_seed_master_key(&master_key)
-            .map_err(|e| e.to_string())?;
-    }
+    // Kept open while the daemon serves: closing a store's last connection syncs it to disk with
+    // every other opener locked out, and a slow disk can outlast how long they wait.
+    let store = Store::open_at_daemon_start(&paths.db_file).map_err(|e| e.to_string())?;
+    store
+        .verify_or_seed_master_key(&master_key)
+        .map_err(|e| e.to_string())?;
     let http_state = HttpProxyState::new(paths.clone(), master_key.clone())?;
     http_state.gates.note_server(std::process::id());
+    let provider = ProviderKey::from_master(&master_key);
+    let provider_key = provider.public();
     let router = McpRouter::new_with_gates(paths.clone(), master_key, http_state.gates.clone())
         .map_err(|e| e.to_string())?;
     router.resume_tasks().map_err(|e| e.to_string())?;
 
     let ctl_listener = bind_private_socket(&paths.ctl_sock)?;
     let data_listener = bind_private_socket(&paths.data_sock)?;
+    let seam_socks = seam_socks::Sockets::bind(paths);
     let owned_sockets = [
         (&paths.ctl_sock, socket_identity(&paths.ctl_sock)),
         (&paths.data_sock, socket_identity(&paths.data_sock)),
+        (&paths.lease_sock, socket_identity(&paths.lease_sock)),
+        (&paths.provider_sock, socket_identity(&paths.provider_sock)),
     ];
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -95,6 +105,19 @@ async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String
 
     // Held for each reply due, so a daemon being replaced writes them all first.
     let replies: Arc<tokio::sync::RwLock<()>> = Arc::default();
+    let (stop, held) = (shutdown_rx.clone(), Arc::clone(&replies));
+    let seam_task = tokio::spawn(seam_socks.serve(
+        provider,
+        paths.db_file.clone(),
+        http_state.gates.clone(),
+        stop,
+        held,
+    ));
+    let inbox = inbox::Inbox::new(&http_state, provider_key, shutdown_rx.clone());
+    let inbox_task = tokio::spawn(Arc::clone(&inbox).serve(Arc::clone(&replies)));
+    if let Err(e) = inbox.reload().await {
+        eprintln!("warning: {e}");
+    }
     let ctl_replies = Arc::clone(&replies);
     let data_replies = Arc::clone(&replies);
     let ctl_router = Arc::clone(&router);
@@ -114,13 +137,14 @@ async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String
                     if let Ok((stream, _)) = accepted {
                         let r = Arc::clone(&ctl_router);
                         let hs = Arc::clone(&ctl_http);
+                        let ib = Arc::clone(&inbox);
                         let ha = ctl_http_addr.clone();
                         let tx = ctl_shutdown.clone();
                         let mut stop = ctl_rx.clone();
                         let replying = ctl_replies.clone().try_read_owned();
                         tokio::spawn(async move {
                             let _replying = replying;
-                            handle_ctl_conn(stream, r, hs, ha, tx, &mut stop).await;
+                            handle_ctl_conn(stream, r, hs, ib, ha, tx, &mut stop).await;
                         });
                     }
                 }
@@ -188,6 +212,8 @@ async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String
 
     let _ = ctl_task.await;
     let _ = data_task.await;
+    let _ = seam_task.await;
+    let _ = inbox_task.await;
     if let Some(ht) = http_task {
         let _ = ht.await;
     }
@@ -315,100 +341,11 @@ fn resolve_http_port() -> u16 {
         .unwrap_or(brand::LOOPBACK_PORT)
 }
 
-/// Renders a macOS `LaunchAgent` plist for explicit opt-in daemon persistence.
-#[must_use]
-pub fn render_launch_agent_plist(binary_path: &Path, state_root: &Path) -> String {
-    let label = format!("dev.{}.daemon", brand::APP_NAME);
-    let bin = binary_path.display();
-    let log_dir = state_root.display();
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>{label}</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>{bin}</string>
-    <string>up</string>
-    <string>--foreground</string>
-  </array>
-  <key>WorkingDirectory</key>
-  <string>{log_dir}</string>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>StandardOutPath</key>
-  <string>{log_dir}/daemon.out.log</string>
-  <key>StandardErrorPath</key>
-  <string>{log_dir}/daemon.err.log</string>
-</dict>
-</plist>
-"#
-    )
-}
-
-/// Renders a Linux `systemd --user` unit file for explicit opt-in local daemon persistence.
-#[must_use]
-pub fn render_systemd_user_unit(binary_path: &Path) -> String {
-    let app = brand::APP_NAME;
-    let bin = binary_path.display();
-    format!(
-        "[Unit]\n\
-         Description={app} local credential and MCP boundary daemon\n\
-         After=network-online.target\n\
-         \n\
-         [Service]\n\
-         Type=simple\n\
-         ExecStart={bin} up --foreground\n\
-         Restart=on-failure\n\
-         RestartSec=2\n\
-         UMask=0077\n\
-         NoNewPrivileges=yes\n\
-         \n\
-         [Install]\n\
-         WantedBy=default.target\n"
-    )
-}
-
-/// Renders a hardened Linux `systemd` system unit for headless `latch hub serve`.
-#[must_use]
-pub fn render_hub_systemd_unit(binary_path: &Path, state_dir: &Path, config_path: &Path) -> String {
-    let app = brand::APP_NAME;
-    let bin = binary_path.display();
-    let state = state_dir.display();
-    let cfg = config_path.display();
-    format!(
-        "[Unit]\n\
-         Description={app} remote team Hub\n\
-         After=network-online.target\n\
-         Wants=network-online.target\n\
-         \n\
-         [Service]\n\
-         Type=simple\n\
-         ExecStart={bin} hub serve --state-dir {state} --config {cfg}\n\
-         Restart=always\n\
-         RestartSec=3\n\
-         UMask=0077\n\
-         NoNewPrivileges=yes\n\
-         ProtectSystem=strict\n\
-         ProtectHome=yes\n\
-         PrivateTmp=yes\n\
-         ReadWritePaths={state}\n\
-         # Optional systemd-creds master wrapping key:\n\
-         # LoadCredentialEncrypted={app}-master-key:/etc/{app}/master-key.cred\n\
-         \n\
-         [Install]\n\
-         WantedBy=multi-user.target\n"
-    )
-}
-
 async fn handle_ctl_conn(
     stream: UnixStream,
     router: Arc<McpRouter>,
     http_state: Arc<HttpProxyState>,
+    inbox: Arc<inbox::Inbox>,
     http_addr: Option<String>,
     shutdown_tx: watch::Sender<bool>,
     stop: &mut watch::Receiver<bool>,
@@ -423,7 +360,9 @@ async fn handle_ctl_conn(
     // would end. Both are stored, so they hold in the next daemon too.
     let at_once = matches!(
         request,
-        Ok(CtlRequest::Revoke { .. } | CtlRequest::DecideGate { .. })
+        Ok(CtlRequest::Revoke { .. }
+            | CtlRequest::DecideGate { .. }
+            | CtlRequest::AnswerBrowser { .. })
     ) && !*stop.borrow();
     let _active = if at_once {
         None
@@ -442,13 +381,23 @@ async fn handle_ctl_conn(
             version: Some(crate::compat::current_version().to_owned()),
             ipc_protocol: Some(crate::compat::IPC_PROTOCOL_VERSION),
         },
-        Ok(CtlRequest::Reload) => match router.reload_config().await {
-            Ok(()) => CtlResponse::Ok {
-                message: "configuration reloaded".to_owned(),
-            },
-            Err(e) => CtlResponse::Error {
-                code: "reload_failed".to_owned(),
-                message: e.to_string(),
+        Ok(CtlRequest::Reload) => {
+            let routes = router.reload_config().await.map_err(|e| e.to_string());
+            match routes.and(inbox.reload().await) {
+                Ok(()) => CtlResponse::Ok {
+                    message: "configuration reloaded".to_owned(),
+                },
+                Err(message) => CtlResponse::Error {
+                    code: "reload_failed".to_owned(),
+                    message,
+                },
+            }
+        }
+        Ok(CtlRequest::Inbox { request }) => match inbox.ctl(peer, request) {
+            Ok(message) => CtlResponse::Ok { message },
+            Err(message) => CtlResponse::Error {
+                code: "inbox".to_owned(),
+                message,
             },
         },
         Ok(CtlRequest::Revoke { target }) => {
@@ -550,25 +499,28 @@ async fn handle_ctl_conn(
             })
             .and_then(|()| http_state.gates.decide(id, approve, http_state.owner_id))
             {
-                Ok(true) => CtlResponse::Ok {
-                    message: format!(
-                        "{} gate {gate_id}",
-                        if approve { "approved" } else { "denied" }
-                    ),
-                },
+                Ok(true) => CtlResponse::answered(&gate_id, approve),
                 Ok(false) => CtlResponse::Error {
                     code: "gate_not_pending".to_owned(),
                     message: format!("gate '{gate_id}' is not pending or has expired"),
                 },
-                Err(e) => CtlResponse::Error {
-                    code: "gate_error".to_owned(),
-                    message: e.to_string(),
-                },
+                Err(e) => CtlResponse::gate_error(&e),
             },
             Err(e) => CtlResponse::Error {
                 code: "invalid_gate_id".to_owned(),
                 message: e.to_string(),
             },
+        },
+        Ok(CtlRequest::AnswerBrowser {
+            request_id,
+            approve,
+            remember,
+        }) => match http_state
+            .gates
+            .answer_browser(peer, &request_id, approve, remember)
+        {
+            Ok(()) => CtlResponse::answered(&request_id, approve),
+            Err(e) => CtlResponse::gate_error(&e),
         },
         Ok(CtlRequest::Shutdown) => {
             let _ = shutdown_tx.send(true);
@@ -624,27 +576,7 @@ async fn handle_data_conn(
         http_addr,
         peer,
     });
-    if let Ok(DataRequest::OpenSession {
-        presenter,
-        lease,
-        routes,
-        heartbeats,
-        cancels,
-        progress,
-        returns,
-        events,
-    }) = request
-    {
-        let opening = session::Opening {
-            presenter,
-            lease,
-            routes,
-            heartbeats,
-            cancels,
-            progress,
-            returns,
-            events,
-        };
+    if let Ok(DataRequest::OpenSession(opening)) = request {
         let router = Arc::clone(&ctx.router);
         // From here each of the session's requests holds its own.
         drop(replying);

@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -10,22 +11,30 @@ use bytes::Bytes;
 use ed25519_dalek::SigningKey;
 use http::{HeaderMap, Method};
 use http_body_util::BodyExt;
+use latch_kernel::brand::APP_NAME;
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::config::{RouteKind, StatePaths, UserConfig};
 use crate::custody::crypto::MasterKey;
+use crate::custody::moving::{Decisions, Moving, failed};
 use crate::custody::oauth::now_unix_ms;
 use crate::hub::custody_sync::{
     CredentialKind, HubCustodyPushRequest, HubCustodyPushResponse, HubMetaPullResponse,
-    LocalPullReport, LocalPushReport, PushRouteSpec, is_safe_preset_filename,
+    LocalPullReport, LocalPushReport, MAX_PUSH_ROUTES, PushRouteSpec, is_safe_preset_filename,
 };
 use crate::pipe::tunnel::{
     HubH2Client, PairedHubSession, load_sealed_hub_session, save_sealed_hub_session,
 };
 use crate::presets::PresetRegistry;
 use crate::store::Store;
+use crate::store::custody_moves::Destination;
 
 const MAX_SYNC_PRESETS: usize = 32;
+/// How long a push may take, from connecting to the Hub's answer.
+const PUSH_TIMEOUT: Duration = Duration::from_secs(25);
+/// How long the Hub has to say what became of a push that failed.
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_PRESET_FILE_BYTES: usize = 64 * 1024;
 
 /// Client helper: pulls non-secret metadata & custom presets from paired Hub `hub_alias`.
@@ -35,8 +44,31 @@ pub async fn pull_hub_metadata(
     hub_alias: &str,
 ) -> Result<LocalPullReport, String> {
     let mut sess = load_paired_session_or_err(paths, master_key, hub_alias)?;
-    let (signing_key, mut client) = connect_hub_for_session(&sess).await?;
+    let pulled = fetch_metadata(&sess).await?;
 
+    let old_set: BTreeSet<String> = sess.routes.iter().cloned().collect();
+    let new_routes: Vec<String> = pulled.routes.iter().map(|r| r.key.clone()).collect();
+    let new_set: BTreeSet<String> = new_routes.iter().cloned().collect();
+    let added_routes: Vec<String> = new_set.difference(&old_set).cloned().collect();
+    let removed_routes: Vec<String> = old_set.difference(&new_set).cloned().collect();
+
+    sess.routes = new_routes;
+    save_sealed_hub_session(&paths.root, master_key, &sess).map_err(|e| e.to_string())?;
+
+    let presets_synced = write_synced_presets(&paths.root.join("presets"), &pulled.presets)?;
+    Ok(LocalPullReport {
+        alias: hub_alias.to_owned(),
+        endpoint: sess.endpoint,
+        hub_version: pulled.version,
+        added_routes,
+        removed_routes,
+        routes: pulled.routes,
+        presets_synced,
+    })
+}
+
+async fn fetch_metadata(sess: &PairedHubSession) -> Result<HubMetaPullResponse, String> {
+    let (signing_key, mut client) = connect_hub_for_session(sess).await?;
     let resp = client
         .send_dpop_request(
             &signing_key,
@@ -62,34 +94,14 @@ pub async fn pull_hub_metadata(
         ));
     }
 
-    let pulled: HubMetaPullResponse =
-        serde_json::from_slice(&body).map_err(|e| format!("invalid /v1/meta/pull JSON: {e}"))?;
-
-    let old_set: BTreeSet<String> = sess.routes.iter().cloned().collect();
-    let new_routes: Vec<String> = pulled.routes.iter().map(|r| r.key.clone()).collect();
-    let new_set: BTreeSet<String> = new_routes.iter().cloned().collect();
-    let added_routes: Vec<String> = new_set.difference(&old_set).cloned().collect();
-    let removed_routes: Vec<String> = old_set.difference(&new_set).cloned().collect();
-
-    sess.routes = new_routes;
-    save_sealed_hub_session(&paths.root, master_key, &sess).map_err(|e| e.to_string())?;
-
-    let presets_synced = write_synced_presets(&paths.root.join("presets"), &pulled.presets)?;
-    Ok(LocalPullReport {
-        alias: hub_alias.to_owned(),
-        endpoint: sess.endpoint,
-        hub_version: pulled.version,
-        added_routes,
-        removed_routes,
-        routes: pulled.routes,
-        presets_synced,
-    })
+    serde_json::from_slice(&body).map_err(|e| format!("invalid /v1/meta/pull JSON: {e}"))
 }
 
 /// Client helper: pushes local routes (and credentials) up to paired Hub `hub_alias`.
 ///
-/// For `oauth2` routes, hands off custody by deleting the local refresh token once the Hub
-/// confirms receipt (unless `keep_oauth == true`).
+/// For `oauth2` routes, hands off custody (`custody/moving.rs`): each token is fenced here before
+/// the Hub sees it, and deleted once the Hub says it took it. With `keep_oauth` it is copied, and
+/// stays in use here too.
 pub async fn push_routes_to_hub(
     paths: &StatePaths,
     master_key: &MasterKey,
@@ -100,22 +112,152 @@ pub async fn push_routes_to_hub(
 ) -> Result<LocalPushReport, String> {
     let mut sess = load_paired_session_or_err(paths, master_key, hub_alias)?;
     let cfg = UserConfig::load(&paths.config_file).map_err(|e| e.to_string())?;
+    let filter_set: BTreeSet<&str> = route_filter.iter().map(String::as_str).collect();
+    let chosen = |key: &str| filter_set.is_empty() || filter_set.contains(key);
+    let mut moving = if dry_run {
+        Moving::default()
+    } else {
+        // A route with no URL is only pushed by name, which fails and settles an earlier move.
+        let pushed = cfg.routes.iter().filter(|(key, route)| {
+            chosen(key) && (route.url.is_some() || !route_filter.is_empty())
+        });
+        Moving::lock(paths, pushed.map(|(key, _)| key)).await?
+    };
+    if keep_oauth {
+        moving.skip_fenced(paths)?;
+    } else if !moving.is_empty() {
+        // Asked before anything is fenced: an older Hub would store a repeated token again.
+        let hub = tokio::time::timeout(CANCEL_TIMEOUT, fetch_metadata(&sess))
+            .await
+            .map_err(|_| "the hub did not answer in time, and nothing was sent".to_owned())??;
+        match destination(&hub, hub_alias)? {
+            Some(hub) => moving.fence(paths, &hub)?,
+            None => moving.decline(&format!(
+                "hub '{hub_alias}' runs {APP_NAME} {}, which can't move a login safely. Update {APP_NAME} there, then push again",
+                hub.version
+            )),
+        }
+    }
+    let read = push_specs(
+        paths,
+        master_key,
+        &cfg,
+        route_filter,
+        dry_run,
+        keep_oauth,
+        &mut moving,
+    );
+    // What this move fenced works here again if nothing was sent, whatever the Hub answers.
+    let unsent = match &read {
+        Ok(routes) if !routes.is_empty() => Decisions::new(),
+        _ => moving.unsent(),
+    };
+    let sent = match read {
+        Ok(routes) if routes.is_empty() => {
+            Err("no pushable HTTP/MCP routes matched locally".to_owned())
+        }
+        Ok(routes) => {
+            let request = HubCustodyPushRequest {
+                dry_run,
+                routes,
+                cancel: Vec::new(),
+            };
+            send_custody_push(&sess, &request, PUSH_TIMEOUT).await
+        }
+        Err(e) => Err(e),
+    };
+    let response = match sent {
+        Ok(response) => response,
+        Err(e) => {
+            let mut decisions = call_off(&sess, moving.transfers()).await;
+            decisions.extend(unsent);
+            let (moved, not_moved) = moving.settle(paths, &decisions);
+            return Err(failed(&e, &moved, &not_moved));
+        }
+    };
+
+    let mut oauth_handed_off = Vec::new();
+    let mut oauth_not_moved = Vec::new();
+    let mut oauth_kept_local = Vec::new();
+    if !dry_run {
+        if keep_oauth {
+            oauth_kept_local = moving.copied();
+            oauth_not_moved = moving.not_moved();
+        } else {
+            let decided = |route: &str| {
+                let result = response.results.iter().find(|r| r.key == route);
+                result.and_then(|r| r.decided)
+            };
+            let decisions = moving.decided(decided);
+            (oauth_handed_off, oauth_not_moved) = moving.settle(paths, &decisions);
+        }
+        sess.routes = response.routes.clone();
+        save_sealed_hub_session(&paths.root, master_key, &sess).map_err(|e| e.to_string())?;
+    }
+
+    Ok(LocalPushReport {
+        alias: hub_alias.to_owned(),
+        dry_run,
+        response,
+        oauth_handed_off,
+        oauth_not_moved,
+        oauth_kept_local,
+    })
+}
+
+/// The Hub as a token's destination, or None if it is too old to be one.
+fn destination(hub: &HubMetaPullResponse, alias: &str) -> Result<Option<Destination>, String> {
+    if hub.role != "owner" {
+        return Err("custody push requires owner role on this hub".to_owned());
+    }
+    Ok(hub.custody_transfers.then(|| Destination {
+        id: hub.hub_pk_b64.clone(),
+        hub_alias: Some(alias.to_owned()),
+    }))
+}
+
+/// Asks the Hub to refuse the transfers of a push that failed. Its answer says which it had
+/// taken. None from where it stops answering.
+async fn call_off(sess: &PairedHubSession, transfers: Vec<Uuid>) -> Decisions {
+    let mut decisions = Decisions::new();
+    for some in transfers.chunks(MAX_PUSH_ROUTES) {
+        let request = HubCustodyPushRequest {
+            dry_run: false,
+            routes: Vec::new(),
+            cancel: some.to_vec(),
+        };
+        match send_custody_push(sess, &request, CANCEL_TIMEOUT).await {
+            Ok(answer) => decisions.extend(answer.cancelled),
+            Err(_) => break,
+        }
+    }
+    decisions
+}
+
+/// The chosen routes with their credentials, as the Hub takes them. `moving` learns which OAuth
+/// tokens these are.
+fn push_specs(
+    paths: &StatePaths,
+    master_key: &MasterKey,
+    cfg: &UserConfig,
+    route_filter: &[String],
+    dry_run: bool,
+    keep_oauth: bool,
+    moving: &mut Moving,
+) -> Result<Vec<PushRouteSpec>, String> {
     let store = Store::open(&paths.db_file).map_err(|e| e.to_string())?;
     let owner_id = store
         .ensure_local_owner(now_unix_ms())
         .map_err(|e| e.to_string())?;
     let presets = PresetRegistry::load(Some(&paths.root.join("presets")), None);
-
-    let filter_set: BTreeSet<&str> = route_filter.iter().map(String::as_str).collect();
     let mut specs = Vec::new();
-    let mut oauth_account_ids: Vec<(String, [u8; 16])> = Vec::new();
 
     for (route_key, route_cfg) in &cfg.routes {
-        if !filter_set.is_empty() && !filter_set.contains(route_key.as_str()) {
+        if !route_filter.is_empty() && !route_filter.contains(route_key) {
             continue;
         }
         let Some(url) = route_cfg.url.as_deref() else {
-            if !filter_set.is_empty() {
+            if !route_filter.is_empty() {
                 return Err(format!(
                     "route '{route_key}' is a local stdio server with no HTTP url and cannot be pushed to a remote Hub"
                 ));
@@ -129,23 +271,40 @@ pub async fn push_routes_to_hub(
         let preset = presets.provider(route_key);
         let mut auth_header = preset.map(|p| p.auth_header.clone());
         let mut auth_prefix = preset.map(|p| p.auth_prefix.clone());
+        let mut transfer_id = None;
 
         let (cred_kind, secret_value, issuer, token_origin, config_json) = if let Some(a) = acct {
-            let unsealed: Option<Zeroizing<String>> = match store.get_secret(a.id) {
-                Ok(Some(row)) => {
+            // An OAuth token is sent from its fence, or if it is only copied.
+            let oauth = a.parsed_kind() == Some(RouteKind::Oauth2);
+            if oauth && let Some(fence) = moving.offered(a.id) {
+                transfer_id = Some(fence.transfer_id);
+            } else if oauth && !dry_run {
+                transfer_id = keep_oauth.then(Uuid::now_v7);
+            }
+            let stored = match moving.offered(a.id) {
+                Some(fence) => Some(fence.ciphertext.clone()),
+                None if oauth && !dry_run && !keep_oauth => None,
+                None => {
+                    let row = store.get_secret(a.id).map_err(|e| e.to_string())?;
+                    row.map(|r| r.ciphertext)
+                }
+            };
+            let unsealed: Option<Zeroizing<String>> = match stored {
+                Some(ciphertext) => {
+                    if oauth && keep_oauth && !dry_run && !moving.copies(a.id, &ciphertext) {
+                        return Err(format!(
+                            "a login for '{route_key}' was stored just now; push again"
+                        ));
+                    }
                     let plain = master_key
-                        .unseal(&a.id, &row.ciphertext)
+                        .unseal(&a.id, &ciphertext)
                         .map_err(|e| format!("failed unsealing '{route_key}': {e}"))?;
                     let txt = String::from_utf8(plain.as_slice().to_vec())
                         .map_err(|_| format!("non-UTF8 secret for '{route_key}'"))?;
                     Some(Zeroizing::new(txt))
                 }
-                Ok(None) => None,
-                Err(e) => return Err(e.to_string()),
+                None => None,
             };
-            if a.parsed_kind() == Some(RouteKind::Oauth2) && unsealed.is_some() {
-                oauth_account_ids.push((route_key.clone(), a.id));
-            }
             if let Some(ref txt) = unsealed
                 && a.parsed_kind() == Some(RouteKind::ApiKey)
                 && let Ok(parsed_key) = serde_json::from_str::<crate::add::ApiKeySecret>(txt)
@@ -192,44 +351,11 @@ pub async fn push_routes_to_hub(
             issuer,
             token_origin,
             config_json,
+            transfer_id,
         });
     }
 
-    if specs.is_empty() {
-        return Err("no pushable HTTP/MCP routes matched locally".to_owned());
-    }
-
-    let response = send_custody_push(
-        &sess,
-        &HubCustodyPushRequest {
-            dry_run,
-            routes: specs,
-        },
-    )
-    .await?;
-
-    let mut oauth_handed_off = Vec::new();
-    let mut oauth_kept_local = Vec::new();
-    if !dry_run {
-        for (rk, acct_id) in oauth_account_ids {
-            if keep_oauth {
-                oauth_kept_local.push(rk);
-            } else {
-                let _ = store.delete_secret(acct_id);
-                oauth_handed_off.push(rk);
-            }
-        }
-        sess.routes = response.routes.clone();
-        save_sealed_hub_session(&paths.root, master_key, &sess).map_err(|e| e.to_string())?;
-    }
-
-    Ok(LocalPushReport {
-        alias: hub_alias.to_owned(),
-        dry_run,
-        response,
-        oauth_handed_off,
-        oauth_kept_local,
-    })
+    Ok(specs)
 }
 
 /// Client helper: pushes a single route/credential directly to a Hub (remote intake — never writes
@@ -238,23 +364,35 @@ pub async fn push_single_route_to_hub(
     paths: &StatePaths,
     master_key: &MasterKey,
     hub_alias: &str,
-    spec: PushRouteSpec,
+    mut spec: PushRouteSpec,
 ) -> Result<HubCustodyPushResponse, String> {
     let mut sess = load_paired_session_or_err(paths, master_key, hub_alias)?;
-    let resp = send_custody_push(
-        &sess,
-        &HubCustodyPushRequest {
-            dry_run: false,
-            routes: vec![spec],
-        },
-    )
-    .await?;
+    if spec.credential_kind == CredentialKind::Oauth2 && spec.transfer_id.is_none() {
+        spec.transfer_id = Some(Uuid::now_v7());
+    }
+    let request = HubCustodyPushRequest {
+        dry_run: false,
+        routes: vec![spec],
+        cancel: Vec::new(),
+    };
+    let resp = send_custody_push(&sess, &request, PUSH_TIMEOUT).await?;
     sess.routes = resp.routes.clone();
     save_sealed_hub_session(&paths.root, master_key, &sess).map_err(|e| e.to_string())?;
     Ok(resp)
 }
 
+/// Bounded, as the tokens in `req` can't be refreshed until this returns.
 async fn send_custody_push(
+    sess: &PairedHubSession,
+    req: &HubCustodyPushRequest,
+    wait: Duration,
+) -> Result<HubCustodyPushResponse, String> {
+    tokio::time::timeout(wait, send_push(sess, req))
+        .await
+        .unwrap_or_else(|_| Err("the hub did not answer the custody push in time".to_owned()))
+}
+
+async fn send_push(
     sess: &PairedHubSession,
     req: &HubCustodyPushRequest,
 ) -> Result<HubCustodyPushResponse, String> {
@@ -354,4 +492,23 @@ fn write_synced_presets(dir: &Path, presets: &BTreeMap<String, String>) -> Resul
         written += 1;
     }
     Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A Hub from before transfer IDs says nothing about them, and gets no login.
+    #[test]
+    fn an_older_hub_is_no_destination() {
+        let reply = |more: &str| {
+            let json = format!(
+                r#"{{"version":"0.2.0","protocol":1,"hub_pk_b64":"pk","subject":"a","role":"owner","routes":[]{more}}}"#
+            );
+            serde_json::from_str::<HubMetaPullResponse>(&json).unwrap()
+        };
+        assert_eq!(destination(&reply(""), "team").unwrap(), None);
+        let hub = destination(&reply(r#","custody_transfers":true"#), "team").unwrap();
+        assert_eq!(hub.unwrap().id, "pk");
+    }
 }

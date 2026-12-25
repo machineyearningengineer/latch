@@ -88,12 +88,13 @@ latch/
 │   ├── presets/               # Compiled-in TOML provider presets & pricing.toml
 │   └── src/
 │       ├── custody/           # OS Keychain AEAD sealing, OAuth 2.1 single-writer refresh, SSRF-safe HTTP
-│       ├── daemon/            # Split ctl.sock / data.sock IPC & local daemon supervisor
+│       ├── daemon/            # Split ctl.sock / data.sock IPC, browser leases on lease.sock, relay hosts on provider.sock & local daemon supervisor, this machine's approval inbox
 │       ├── hub/               # PQC TLS 1.3 Hub, SPAKE2+ pairing, DPoP, CI OIDC, OBO, webhooks, vault sync, approval inbox (`hub/inbox/`)
 │       ├── pipe/              # Loopback HTTP/2 proxy, MCP router (+ sandboxed Luau eval), Hub tunnel
 │       ├── store/             # STRICT SQLite schema + centralized indexed query registry
-│       ├── cli/               # Subcommand dispatch, doctor, hub admin, MCP CLI
+│       ├── cli/               # Subcommand dispatch, one-command setup, doctor, hub admin, MCP CLI
 │       ├── compat.rs          # Protocol headers, /v1/health capabilities, semver & unknown-key checks
+│       ├── tailscale.rs       # Publishes the approval inbox on the tailnet with Tailscale Serve
 │       ├── trust.rs           # 3-layer monotonic scoping ([scopes], --profile, .config/latch.toml TOFU)
 │       ├── add.rs             # CLI/stdin/.env secret ingestion & targeted --shred
 │       ├── web_intake.rs      # One-shot loopback browser card for single & batch secret sealing

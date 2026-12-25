@@ -133,7 +133,9 @@ never sees, so latch cannot sign each one. Instead:
 - The request carries the adapter's generation, tool, capabilities, a
   `request_id`, its session public key, the scopes it wants and optionally
   the Identities; absent `identities` means every Identity the grant
-  covers. It never carries a grant or token.
+  names. A grant latch keeps may also cover Identities by a name prefix
+  (`jobs-*`), which reaches one only when the request names it. A lease
+  always names exact Identities. The request never carries a grant or token.
 - At most one request is outstanding on a channel. The adapter sends the
   next only after the reply, and replies come in request order.
 - Latch first negotiates the request: `meaning.version_mismatch`, then
@@ -376,16 +378,22 @@ what they mean (Formal models).
   `member_request` (`HostToProvider`) with the key and the device's label,
   again after every `welcome` until the provider grants or revokes it. The
   provider sends `member` (`ProviderToHost`), an envelope of payload type
-  `member` signed by the provider key, once the person grants it, and again
-  after every `welcome` for each granted key the host asked about that is
-  not revoked. A grant lost on the wire is recovered by revocation sync,
+  `member` signed by the provider key, once the person grants it. After a
+  `welcome` it sends `member` for a granted key that is not revoked once
+  the host asks about it on that channel, never unasked. A grant lost on the wire is recovered by revocation sync,
   without a reconnect: with each `revocation_sync` the host sends
   `member_request` again for every paired key it has neither a grant nor
   a revoke for, and the provider sends `member` for each of those it has
   granted before it sends the `revocations` answer, so a sync that
   completes has every grant made before it (P5's `pull`). The host
   accepts a grant only for a key it asked about
-  (`meaning.unknown_operation`). Removal is a `device` revoke (C5).
+  (`meaning.unknown_operation`). A grant holds only between the provider
+  key and the host key it was made under. When either is another one at a
+  session's start, or the host does not know which host key it was, the
+  host drops every grant and asks about each device again; a removed
+  device stays removed. A `device` revoke of the host's own key does not
+  drop them by itself: it blocks agents and new logins on that host until
+  a new key replaces it. Removal is a `device` revoke (C5).
 - `fixtures/{accept,reject}/sync-*` pin each outcome, each pair of
   outcomes next to each other in that order, and each reject; both
   runners decide each frame against the host state its context gives. A
@@ -756,6 +764,8 @@ operation the person's relaxation does not name is decided as at
   lets new ones through. On one machine the two clocks are the same; across
   machines the bound grows by how far the provider's clock runs ahead of
   the relay host's. P1 states this bound.
+- A `device` revoke also deletes the logins that device synced to the relay
+  host (C2; Formal models, P5).
 - Revoking a parent lease revokes its children. Revoking one agent cuts only
   that agent's connections; other agents on the same Identity carry on.
   Revoking an Identity or a device cuts all of them.
@@ -795,20 +805,19 @@ names, reads `events/stream` (359-395) and applies its own
 verification-handoff policy (290-300). It stays on the direct topology (C1).
 
 **Tool names.** Relay serves these names (`tools.ts` on Relay `main`, since
-Relay #59): `get_status`, `inspect_page` and `capture_screenshot`
-(observe); `open_url`, `go_back`, `switch_tab` and `close_tab` (navigate);
+Relay #59): `get_status`, `inspect_page` and `capture_screenshot` (observe);
+`open_url`, `go_back`, `switch_tab` and `close_tab` (navigate);
 `click_element`, `click_point`, `scroll_page`, `press_key`, `type_text`,
-`fill_form` and `upload_file` (interact); `hand_off` (control);
-`run_workflow` (workflow). Relay #59 replaced the earlier `browser_*`
-names (`browser_status`, `browser_run` and the rest) without an alias,
-which broke the bare names Job Harness used. A Job Harness change that
-accepts both sets is in progress (job-harness `ddccd7c`, not yet on its
-`main`). From now on a rename keeps working for one supported window
-(Wire, Versioning: the current and previous release): Relay still accepts
-the old name in `tools/call` and in a configured tool allowlist
-(`BROWSER_RELAY_MCP_TOOLS`) without listing it in `tools/list`, names the
-rename in its release notes, and lane S updates this list in the same
-change.
+`fill_form`, `fill_password` and `upload_file` (interact); `hand_off`
+(control); `run_workflow` (workflow). Relay #59 replaced the earlier
+`browser_*` names (`browser_status`, `browser_run` and the rest) without an
+alias, which broke the bare names Job Harness used. Job Harness `main`
+accepts both sets since job-harness #80. From now on a rename keeps working
+for one supported window (Wire, Versioning: the current and previous
+release): Relay still accepts the old name in `tools/call` and in a
+configured tool allowlist (`BROWSER_RELAY_MCP_TOOLS`) without listing it in
+`tools/list`, names the rename in its release notes, and lane S updates this
+list in the same change.
 
 Both tools must:
 - keep its launcher, host pin, bare names (as above), event shape and
@@ -980,7 +989,7 @@ contract opens both PRs: latch first, then Relay's pin bump.
 **Pinned is not compatible.** The hash proves Relay's copy is the one it
 chose, not that it matches latch today. So a nightly job in each repository
 runs Relay's shared suite against latch `main` and latch's last release,
-and latch's provider tests against Relay `main` and Relay's last release. A
+and the suites of Relay `main` and Relay's last release against latch's provider. A
 failure opens an issue for lane S.
 
 **Packaging.** Relay's `scripts/package.sh` includes the generated
@@ -1024,6 +1033,9 @@ when they change behaviour. P6 is in [spec/p6](../spec/p6/README.md) with its
 CI job; it has no driver yet, so replay comes with lanes G and D1. P1 is in
 [spec/p1](../spec/p1/README.md) with its CI job; its latch half is replayed
 against the laptop proxy by `spec/connect`, and its relay half waits for D1.
+P2 is in [spec/p2](../spec/p2/README.md) with its CI job. Its model of how latch
+moves a token is replayed against `latch hub push` and `latch send`. A second
+model checks the same protocol message by message, and is not replayed.
 Where the prose was silent, P6 decides:
 - moving to `dispatching` needs the same freshness as admission: control,
   the operation's epoch, a synced revocation log, a recent heartbeat and a
@@ -1047,9 +1059,9 @@ Where the prose was silent, P6 decides:
   its `latest_seq` still raises the head (the validators do the same);
 - the heartbeat timeout counts from a heartbeat's issue time.
 
-P5 is in [spec/p5](../spec/p5/README.md) with its CI job. It has no driver
-yet: replay comes with lanes F1 and F2, and its README maps each model
-action to the sync channel (C2). Where the prose was silent, P5
+P5 is in [spec/p5](../spec/p5/README.md) with its CI job. Its
+README maps each model action to the sync channel (C2). latch replays its
+traces in `spec/connect/tests/p5.rs`, and Relay in its own repository. Where the prose was silent, P5
 decides:
 - sync frames go one way, extension to relay host; the host never sends a
   jar anywhere, and an extension learns the host's sync state (switch,
@@ -1067,8 +1079,15 @@ decides:
   timeout after the removal (P1's bound). Until then a lost device is a
   member: its consent to replace a session counts like any member's, and it
   can put back any session it holds, even one its person logged out of;
-  removal does not delete what it put there in time;
-  the provider channel's welcome and heartbeats raise the head as in P6;
+- applying a removal deletes every session the removed key sent, however it
+  arrived: the stored jar, the session in the browser and the previous
+  copies of an import in progress, whether sync is on or off (Owen,
+  2026-12-22, #95). A relay host that was offline at the removal does it
+  when it catches up on the revocation log, before it admits anything the
+  provider decides. A live sign-in on the host and other devices' sessions
+  stay. The session may still be valid at the site: ending it there is
+  "sign out everywhere", a separate action;
+- the provider channel's welcome and heartbeats raise the head as in P6;
 - every frame carries a per-key sequence number; the host keeps the highest
   it has seen from each key and refuses a jar or select not above it. An
   extension signs each send afresh and never resends a refused jar or

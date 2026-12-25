@@ -81,8 +81,18 @@ browser, which reaches the many sites that have no API.
 - A route with `lease_channel = true` starts its command, Browser Relay's
   adapter, with the lease channel on fd 3 and `--lease-fd 3` (SEAM C1). Each
   agent session's adapter has a channel of its own, and no other child gets
-  one. latch reads and negotiates requests and refuses each as `unavailable`
-  until lane D1 can sign leases.
+  one. The adapter cannot start without its session's lease, so each session
+  also lists the route's tools and events from its own adapter, and the route
+  must be `keep-alive`. A caller outside a session (`latch mcp list`, `latch
+  mcp call`, a gated task resumed after the daemon restarted) has no agent to
+  be granted a browser, so it gets none. A request gets a
+  signed lease of up to an hour if a person granted the session's agent a
+  browser (`latch browser grant`). A grant may cover Identities by a name
+  prefix (`jobs-*`); a lease names exact ones. The signing key comes from the master key.
+  Revoking the session, or the grant, cuts the leases already issued. An
+  adapter latch did not start asks the daemon on `lease.sock`, and gets one
+  only from a grant made with `--direct`. Relay cannot use a lease until it is
+  paired with latch.
 - The README comparison with Cloudflare `federated_credentials` is in #36.
 - Each agent session has its own upstream connections: a keep-alive stdio
   process of its own, and an HTTP `Mcp-Session-Id` pinned under its lease,
@@ -209,9 +219,14 @@ recorded real-AWS smoke test.
 Implements SEAM.md C1, C2, C5 and the latch side of the Action lifecycle:
 the provider channel, session leases for both topologies, signed decisions,
 revoke push with heartbeat and revocation-log sync, dispatch-intent acks,
-receipt intake with de-duplication and `receipt/query`. Policy and revoke
-for login jars and generated passwords per Identity (F2). Jars stay on the
+receipt intake with de-duplication and `receipt/query`. Jars stay on the
 relay host (decision D2); the Hub never exports secrets.
+
+Login sync (F2): a person allows each device a relay host has paired before
+that host takes its logins, and removes it with `latch browser revoke
+device`. The removal is an entry in the revocation log, so a relay host that
+was offline deletes the device's logins when it is back. P5 traces replay
+against this (`spec/connect/tests/p5.rs`).
 
 ### L3. Agent sessions and safe MCP passthrough (lane E1)
 
@@ -281,22 +296,25 @@ Implements SEAM.md C3.
 
   As built, the decision itself: `latch_kernel::browser::decide` (pure,
   no I/O) passes all of S2's `policy-matrix.json` vectors. A class grant
-  counts only at `default`; at `strict` only a granted site opens anything.
+  counts only at `default`, and covers only its own class: leave to open
+  pages on a site is not leave to type there. At `strict` only a site with a
+  grant, of any class, opens anything.
   Latch's side is `browser_policy.rs` over `store/browser.rs`: standing
   grants (30 days, per agent, Identity, origin and class), a person's
   expiring relaxations by Identity or route, each Identity's base level,
   and gates. `decide` returns the signed seam `decision` and records any
-  gate first; `answer` signs a single-use `approval` (binding epoch,
-  ticket, expiry and adapter evidence) at most once per gate, never for a
+  gate first; `answer` settles a gate at most once, never approving a
   human step, and records the grant in the same transaction when the
   person keeps "remember", deriving it from the approved gate row. Gates
   record their session lease, and revoking a lease closes its gates.
+  `approval` signs the recorded answer, single-use, binding epoch, ticket,
+  expiry and adapter evidence.
   `latch-seam` stays a test-only dependency, so every decision and
-  approval the tests produce is opened and checked with it. D1 carries the
-  messages and closes a revoked lease's gates; N lists and revokes grants.
-  D1 must hold one lock across the lease check and `decide`, and across the
-  revoke and `close_browser_gates_for_lease`; otherwise a gate recorded just
-  after the revoke stays answerable until it expires.
+  approval the tests produce is opened and checked with it. N lists and
+  revokes grants. D1 carries the messages: `provider/decisions.rs` holds one
+  write transaction across the lease check, `decide` and the entry in
+  `browser_decisions`, and a revoke closes a lease's gates in another, so no
+  gate is recorded after the revoke that should have closed it.
 
 ### L5. One approval inbox (lane N)
 
@@ -306,11 +324,9 @@ permission requests, and approves with one passkey ceremony bound to the
 gate's digest ([HUB.md](HUB.md#approval-inbox)), and gets one encrypted Web
 Push per new request that carries only its ID. Lane E2's browser gates and
 human steps join the list, approved by a passkey challenge over the whole
-gate, and standing grants are listed and revoked there. Signed answers go out
-on `HubState::browser_answers`, which D1 sends to the relay host. Still to
-come: opening live sign-in for one specific login, which needs D1 and D2 to
-say where it is (until then `hub.browser_viewer_url` opens the viewer), and
-agent-passkey items, which lane I2 adds with SEAM.md's `passkey_request` and
+gate, and standing grants are listed and revoked there. Answers are recorded
+in the store, and D1 signs and sends them to the relay host that asked. Still
+to come: agent-passkey items, which lane I2 adds with SEAM.md's `passkey_request` and
 `passkey_approval`. Touch ID enrollment still needs the Xcode Command Line Tools.
 Target: a paired phone gets a notification and approves with a passkey in one
 tap, no app install; permission requests and human steps in one list;
@@ -321,6 +337,13 @@ inbox item naming agent, Identity, origin and action; approving it allows
 exactly one assertion.
 
 ### L6. Setup: nothing to configure (lane U)
+
+Built for latch alone: `latch up --setup` ([INSTALL.md](INSTALL.md#set-up-a-machine))
+installs the service, gives each agent one MCP server, serves the inbox from
+the daemon through Tailscale Serve and pairs a phone; `latch doctor` names what
+is missing; a recovery code replaces a lost phone; and `scripts/test-setup.sh`
+runs it on a fresh machine and fails on a fifth decision. Still to come: Browser
+Relay in the same command and the same test.
 
 - `latch up` detects Browser Relay and offers one MCP entry that includes the
   browser. Running it twice changes nothing.
@@ -334,7 +357,7 @@ exactly one assertion.
 - Headless Linux has no Keychain: secrets are encrypted at rest with a key
   from the service manager's credential store, or held by the Hub.
 - Lost-device recovery: revoke the device from any other paired device, or
-  with a recovery code shown at first pairing.
+  with a recovery code shown when the passkey is created.
 - Fresh-VM CI jobs for latch alone and both together (Relay alone is lane
   B2). Each fails if a human decision is added beyond: paste one line, pair
   a phone, sign in once, approve the first risky step. CI uses a software

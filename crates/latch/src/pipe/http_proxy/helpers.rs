@@ -3,7 +3,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::header::CONTENT_TYPE;
@@ -16,6 +16,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::add::ApiKeySecret;
 use crate::config::RouteConfig;
+use crate::custody::oauth::now_unix_ms;
 use crate::pipe::http_proxy::HttpProxyState;
 use crate::pipe::mcp::protocol::parse_sse_events;
 use crate::presets::{ProviderPreset, TokenUsage, extract_usage};
@@ -86,21 +87,26 @@ impl ProxyBody {
         }
     }
 
-    /// [`Self::stream_until_revoked`] for a laptop lease's revoke signal.
+    /// [`Self::stream_until_revoked`] for a laptop lease's revoke signal, and
+    /// for its expiry at `expires` (Unix ms).
     pub(crate) fn stream_until_signalled(
         rx: mpsc::Receiver<Result<Frame<Bytes>, std::io::Error>>,
         revoke: watch::Receiver<bool>,
+        expires: u64,
     ) -> Self {
         let mut signal = revoke.clone();
-        let wait = async move { wait_revoked(&mut signal).await };
-        Self::stream_until_revoked(rx, Box::new(move || *revoke.borrow()), wait)
+        let wait = async move {
+            wait_ended(wait_revoked(&mut signal), expires).await;
+        };
+        let ended = move || *revoke.borrow() || expired(expires);
+        Self::stream_until_revoked(rx, Box::new(ended), wait)
     }
 }
 
 fn cut_error() -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::ConnectionAborted,
-        "lease revoked mid-stream",
+        "lease revoked or expired mid-stream",
     )
 }
 
@@ -292,16 +298,40 @@ pub(crate) async fn wait_revoked(rx: &mut watch::Receiver<bool>) {
     }
 }
 
-/// `next`'s output, or `None` once the lease is revoked. A revoke ready at
-/// the same moment as `next` wins, so nothing is taken after it (#73).
-pub(crate) async fn unless_revoked<F: std::future::Future>(
-    rx: &mut watch::Receiver<bool>,
-    next: F,
-) -> Option<F::Output> {
+/// Whether a lease that lasts until `expires` (Unix ms) is over.
+pub(crate) fn expired(expires: u64) -> bool {
+    expires <= u64::try_from(now_unix_ms()).unwrap_or(u64::MAX)
+}
+
+/// Resolves once a lease is over, with why: `revoked` finished, or the time
+/// is `expires`. Timers stop while a laptop sleeps, so this reads the clock
+/// again at least once a second.
+pub(crate) async fn wait_ended<R: Future>(revoked: R, expires: u64) -> &'static str {
+    let expiry = async {
+        while !expired(expires) {
+            let now = u64::try_from(now_unix_ms()).unwrap_or(u64::MAX);
+            let left = expires.saturating_sub(now).min(1_000);
+            tokio::time::sleep(Duration::from_millis(left)).await;
+        }
+    };
     tokio::select! {
         biased;
-        () = wait_revoked(rx) => None,
-        out = next => Some(out),
+        _ = revoked => "lease revoked",
+        () = expiry => "lease expired",
+    }
+}
+
+/// `next`'s output, or why the lease ended first. An end ready at the same
+/// moment as `next` wins, so nothing is taken after it (#73).
+pub(crate) async fn unless_ended<F: Future>(
+    rx: &mut watch::Receiver<bool>,
+    expires: u64,
+    next: F,
+) -> Result<F::Output, &'static str> {
+    tokio::select! {
+        biased;
+        why = wait_ended(wait_revoked(rx), expires) => Err(why),
+        out = next => Ok(out),
     }
 }
 
@@ -393,8 +423,8 @@ mod tests {
         tx.send(true).unwrap();
         // An unbiased choice would take the chunk about half the time.
         for _ in 0..200 {
-            let next = unless_revoked(&mut rx, std::future::ready("chunk")).await;
-            assert_eq!(next, None);
+            let next = unless_ended(&mut rx, u64::MAX, std::future::ready("chunk")).await;
+            assert_eq!(next, Err("lease revoked"));
         }
     }
 
@@ -408,7 +438,7 @@ mod tests {
                 .unwrap();
         }
         let (revoke, seen) = watch::channel(false);
-        let mut body = ProxyBody::stream_until_signalled(queue, seen);
+        let mut body = ProxyBody::stream_until_signalled(queue, seen, u64::MAX);
 
         let first = next(&mut body).await.unwrap().unwrap();
         assert_eq!(first.into_data().unwrap(), Bytes::from("c0"));

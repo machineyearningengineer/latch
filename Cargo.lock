@@ -1811,11 +1811,16 @@ version = "0.2.1"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
+ "ed25519-dalek 2.2.0",
+ "itf",
  "latch-cli",
  "latch-kernel",
+ "latch-seam",
  "quint-connect",
  "reqwest",
+ "rusqlite",
  "serde",
+ "serde_json",
  "socket2",
  "tempfile",
  "tokio",
@@ -3826,6 +3831,7 @@ checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
  "getrandom 0.4.4",
  "js-sys",
+ "serde_core",
  "wasm-bindgen",
 ]
 

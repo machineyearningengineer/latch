@@ -372,6 +372,12 @@ pub async fn cmd_add(args: &[String]) -> ExitCode {
                     res.imported.len(),
                     res.imported.join(", ")
                 );
+                for var in &res.partly_read {
+                    let kept = if shred { " Its line was kept." } else { "" };
+                    eprintln!(
+                        "warning: {var} may be incomplete: its line has a ` #`, or quotes that do not match.{kept} If the key is longer, quote all of it and import again."
+                    );
+                }
                 match res.scrub_outcome {
                     DotenvScrubOutcome::Unchanged => {}
                     DotenvScrubOutcome::Scrubbed {
@@ -472,6 +478,7 @@ pub async fn cmd_add(args: &[String]) -> ExitCode {
 }
 
 mod approvals;
+mod browser_gates;
 pub use approvals::{cmd_approve, cmd_gate};
 
 /// Handles `latch run [--budget <usd>] [--route <r>] [--need <env>] [--gate "<M> <path>"] [--allow-unpriced] -- <cmd> ...`.

@@ -248,7 +248,7 @@ const CONCURRENT_PUSHES: usize = 8;
 /// Announces each new waiting item once to every subscribed device, at most
 /// [`CONCURRENT_PUSHES`] at a time; the next tick waits for this one. A push that fails is not
 /// retried; the item waits in the inbox regardless.
-pub(super) async fn announce_new(state: &std::sync::Arc<crate::hub::state::HubState>) {
+pub(super) async fn announce_new(state: &dyn super::Host) {
     use crate::custody::oauth::now_unix_ms;
     use crate::store::inbox::Cursor;
     use futures_util::StreamExt as _;
@@ -288,26 +288,22 @@ pub(super) async fn announce_new(state: &std::sync::Arc<crate::hub::state::HubSt
     let (Ok(subs), Some(sender), Ok(subject)) = (
         store.list_push_subscriptions(),
         super::sender(state),
-        crate::hub::passkey::configured_origin(state),
+        state.origin(),
     ) else {
         return;
     };
-    let loopback = state.current_config().hub.inbox_push_allow_loopback;
+    let loopback = state.push_loopback();
     let jobs: Vec<(String, PushSubscription)> = fresh
         .iter()
         .flat_map(|item| subs.iter().map(move |sub| (item.clone(), sub.clone())))
         .collect();
     futures_util::stream::iter(jobs)
         .map(|(item, sub)| {
-            let (state, sender, subject) = (
-                std::sync::Arc::clone(state),
-                std::sync::Arc::clone(&sender),
-                subject.clone(),
-            );
+            let (sender, subject) = (std::sync::Arc::clone(&sender), subject.clone());
             async move {
                 let outcome = send(&sender, &subject, &sub, &item, loopback).await;
                 if matches!(outcome, Outcome::Gone)
-                    && let Ok(store) = crate::store::Store::open(&state.db_path)
+                    && let Ok(store) = crate::store::Store::open(state.db_path())
                 {
                     let _ = store.delete_push_subscription(&sub.kid, Some(&sub.endpoint));
                 }

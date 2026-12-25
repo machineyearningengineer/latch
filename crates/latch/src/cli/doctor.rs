@@ -1,5 +1,5 @@
-//! `latch doctor [--hubs] [--tools]`: local daemon, custody, route, Hub lease, and optional live
-//! Hub and upstream tool checks.
+//! `latch doctor [--hubs] [--tools]`: local daemon, custody, approval inbox, route, Hub lease, and
+//! optional live Hub and upstream tool checks.
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
@@ -107,6 +107,8 @@ pub async fn cmd_doctor(args: &[String]) -> ExitCode {
         }
     };
 
+    issues += super::setup::doctor(&paths).await;
+
     match UserConfig::load(&paths.config_file) {
         Ok(cfg) => {
             println!("routes:  {}", cfg.routes.len());
@@ -127,6 +129,22 @@ pub async fn cmd_doctor(args: &[String]) -> ExitCode {
             let owner_id = store
                 .as_ref()
                 .and_then(|s| s.ensure_local_owner(now_unix_ms()).ok());
+
+            let held = match store.as_ref().map(super::custody::held) {
+                Some(Ok(held)) => held,
+                Some(Err(e)) => {
+                    println!("custody: error ({e})");
+                    issues += 1;
+                    Vec::new()
+                }
+                None => Vec::new(),
+            };
+            for (route, command) in &held {
+                println!(
+                    "  {route}: login held, as a move to another machine was not confirmed (settle with {command})"
+                );
+                issues += 1;
+            }
 
             for (name, route) in &cfg.routes {
                 match route.parsed_kind() {
@@ -163,7 +181,7 @@ pub async fn cmd_doctor(args: &[String]) -> ExitCode {
                                 .flatten()
                                 .and_then(|a| s.get_secret(a.id).ok().flatten())
                                 .is_some();
-                            if !has_tok {
+                            if !has_tok && !held.iter().any(|(r, _)| r == name) {
                                 println!(
                                     "  {name}: auth required (run: {} login {name})",
                                     brand::APP_NAME
@@ -332,12 +350,5 @@ fn command_exists(cmd: &str) -> bool {
     if p.components().count() > 1 {
         return p.is_file();
     }
-    if let Some(path_env) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_env) {
-            if dir.join(cmd).is_file() {
-                return true;
-            }
-        }
-    }
-    false
+    crate::process::find_on_path(cmd).is_some()
 }

@@ -4,21 +4,18 @@
 //! ([`latch_kernel::browser::decide`]) and latch's records: standing grants,
 //! a person's trusted relaxations and each Identity's base level. It returns
 //! the signed decision the provider channel sends, and records any gate it
-//! opens. [`answer`] turns a person's answer to that gate into a signed,
-//! single-use approval; approving a gate the matrix marks as leaving a
-//! standing grant records the grant in the same transaction.
+//! opens. [`answer`] records a person's answer to that gate; approving a gate
+//! the matrix marks as leaving a standing grant records the grant in the same
+//! transaction. [`approval`] signs the recorded answer, single-use.
 //!
-//! The provider channel (lane D1) carries these messages; the inbox (lane N)
-//! lists and revokes grants. Neither may raise a level or add a grant from an
-//! agent's request.
+//! The provider channel (lane D1) asks and signs with its own key, the one a
+//! relay host pinned; the inbox (lane N) answers, lists and revokes grants.
+//! Neither may raise a level or add a grant from an agent's request.
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use ed25519_dalek::{Signer as _, SigningKey};
 use latch_kernel::browser::{self as kernel, BrowserVerdict, Class, Facts, GateKind, Level};
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
 
+use crate::provider::ProviderKey;
 use crate::store::{BrowserGate, RelaxationScope, Store, StoreError};
 
 /// How long a standing grant lasts unless a person says otherwise.
@@ -61,6 +58,8 @@ pub struct Operation<'a> {
     /// for a `page` descriptor the current driver's. Revoking it closes the
     /// operation's gate.
     pub lease_id: &'a str,
+    /// When a revoke stops looking for the lease: no gate outlives it.
+    pub lease_ends_at_ms: i64,
     pub identity: &'a str,
     /// WHATWG-serialized, exactly as the descriptor carried it.
     pub origin: &'a str,
@@ -86,6 +85,7 @@ pub struct Spend {
 /// The provider's answer for one operation.
 #[derive(Debug, Clone)]
 pub struct Decided {
+    pub decision_id: String,
     pub verdict: BrowserVerdict,
     /// The signed `decision` envelope, as seam/v1 JSON.
     pub envelope: Value,
@@ -109,36 +109,97 @@ pub const fn class_name(class: Class) -> &'static str {
     }
 }
 
-fn new_id() -> String {
+pub(crate) fn new_id() -> String {
     uuid::Uuid::now_v7().simple().to_string()
 }
 
-/// The context string every seam/v1 envelope signature starts with.
-const ENVELOPE_CONTEXT: &[u8] = b"latch-seam/v1/envelope\0";
+/// A verdict as the decision log names it, and which kind or why.
+pub(crate) const fn verdict_name(verdict: BrowserVerdict) -> (&'static str, Option<&'static str>) {
+    match verdict {
+        BrowserVerdict::Allow => ("allow", None),
+        BrowserVerdict::Gate(GateKind::Ask) => ("gate", Some("ask")),
+        BrowserVerdict::Gate(GateKind::HumanStep) => ("gate", Some("human_step")),
+        BrowserVerdict::Deny(kernel::DenyReason::Policy) => ("deny", Some("policy")),
+        BrowserVerdict::Deny(kernel::DenyReason::CapExceeded) => ("deny", Some("cap_exceeded")),
+    }
+}
 
-/// Signs `payload` as a seam/v1 envelope of `payload_type`: Ed25519 over the
-/// context, the type, a NUL and the exact payload bytes. `latch-seam` is not
-/// published, so this mirrors its `sign_envelope`; the tests open every
-/// envelope with `latch-seam` to keep the two in step.
-fn signed(
-    key: &SigningKey,
-    payload_type: &str,
-    payload: &Value,
-) -> Result<Value, BrowserPolicyError> {
-    let bytes = serde_json::to_vec(payload).map_err(|_| BrowserPolicyError::Contract)?;
-    let mut input =
-        Vec::with_capacity(ENVELOPE_CONTEXT.len() + payload_type.len() + 1 + bytes.len());
-    input.extend_from_slice(ENVELOPE_CONTEXT);
-    input.extend_from_slice(payload_type.as_bytes());
-    input.push(0);
-    input.extend_from_slice(&bytes);
-    let sig = key.sign(&input);
-    Ok(json!({
-        "payload_type": payload_type,
-        "kid": URL_SAFE_NO_PAD.encode(Sha256::digest(key.verifying_key().as_bytes())),
-        "payload": URL_SAFE_NO_PAD.encode(&bytes),
-        "sig": URL_SAFE_NO_PAD.encode(sig.to_bytes()),
-    }))
+/// The signed decision that denies `op` for its lease alone: `revoked` or `not_granted`.
+pub(crate) fn deny(
+    key: &ProviderKey,
+    op: &Operation<'_>,
+    reason: &str,
+    now_ms: i64,
+) -> (String, Value) {
+    let id = new_id();
+    let payload = json!({
+        "type": "decision",
+        "decision_id": id,
+        "operation_id": op.operation_id,
+        "origin": op.origin,
+        "class": class_name(op.class),
+        "epoch": op.epoch,
+        "ticket": op.ticket,
+        "verdict": {"type": "deny", "reason": reason},
+        "issued_at_ms": now_ms,
+        "expires_at_ms": now_ms.saturating_add(DECISION_TTL_MS),
+    });
+    let envelope = key.envelope("decision", &payload);
+    (id, envelope)
+}
+
+/// The signed decision that opened `gate`, as it was first sent.
+pub(crate) fn gate_decision(key: &ProviderKey, gate: &BrowserGate) -> Value {
+    let payload = json!({
+        "type": "decision",
+        "decision_id": gate.decision_id,
+        "operation_id": gate.operation_id,
+        "origin": gate.origin,
+        "class": gate.class,
+        "epoch": gate.epoch,
+        "ticket": gate.ticket,
+        "verdict": {"type": "gate", "request_id": gate.request_id, "kind": gate.kind},
+        "issued_at_ms": gate.created_at_ms,
+        "expires_at_ms": gate.expires_at_ms,
+    });
+    key.envelope("decision", &payload)
+}
+
+/// When the answer to `gate` stops counting, if a person gave one.
+pub(crate) fn approval_ends(gate: &BrowserGate) -> Option<i64> {
+    let decided = gate.decided_at_ms?;
+    Some(
+        decided
+            .saturating_add(APPROVAL_TTL_MS)
+            .min(gate.expires_at_ms),
+    )
+}
+
+/// The signed, single-use `approval` that carries a person's answer to `gate`. `None` unless a
+/// person answered it.
+#[must_use]
+pub fn approval(key: &ProviderKey, gate: &BrowserGate) -> Option<Value> {
+    let outcome = gate
+        .outcome
+        .as_deref()
+        .filter(|o| ["approved", "denied"].contains(o))?;
+    let mut payload = json!({
+        "type": "approval",
+        "approval_id": gate.approval_id.as_deref()?,
+        "request_id": gate.request_id,
+        "decision_id": gate.decision_id,
+        "operation_id": gate.operation_id,
+        "origin": gate.origin,
+        "epoch": gate.epoch,
+        "ticket": gate.ticket,
+        "outcome": outcome,
+        "issued_at_ms": gate.decided_at_ms?,
+        "expires_at_ms": approval_ends(gate)?,
+    });
+    if let Some(evidence) = &gate.evidence {
+        payload["evidence"] = serde_json::from_str(evidence).ok()?;
+    }
+    Some(key.envelope("approval", &payload))
 }
 
 /// The level and relaxation that apply to the Identity now.
@@ -170,14 +231,14 @@ fn level_for(
 /// today). A gate is recorded before the signed decision is returned, so an
 /// answer can never arrive for a gate latch does not hold.
 ///
-/// This does not check the lease. The caller must, and must keep a revoke of
-/// `op.lease_id` from landing between that check and the end of this call:
-/// hold one lock across both here, and across the revoke and
-/// [`Store::close_browser_gates_for_lease`] on the other side. Otherwise a
-/// gate recorded just after the revoke stays answerable until it expires.
+/// This does not check the lease. The caller must, and must hold the store's
+/// write transaction from that check to its commit after this call, as a
+/// revoke does. Then a gate is recorded before the revoke that closes it, or
+/// never, and every fact here is from one state: a person's change between
+/// two reads never mixes into a looser one.
 pub fn decide(
     store: &Store,
-    key: &SigningKey,
+    key: &ProviderKey,
     agent: &str,
     op: &Operation<'_>,
     spend: Spend,
@@ -186,14 +247,12 @@ pub fn decide(
 ) -> Result<Decided, BrowserPolicyError> {
     let class = op.class;
     let class_name = class_name(class);
-    // One snapshot for every fact, so a person's change between two reads
-    // (revoke a grant, then lower the level) never mixes into a looser state.
-    let snapshot = store.read_snapshot()?;
     let granted = store.browser_grant_classes(agent, op.identity, op.origin, now_ms)?;
     let (level, relaxation) = level_for(store, op.identity, now_ms)?;
-    drop(snapshot);
     let facts = Facts {
-        site_granted: !granted.is_empty(),
+        // At `strict` any grant marks the site as granted. At `default` a grant covers only its
+        // own class, so leave to open pages on a site is not leave to type there.
+        site_granted: level == Level::Strict && !granted.is_empty(),
         standing_grant: granted.iter().any(|c| c == class_name),
         adapter: op.evidence.is_some(),
         password_field: op.password_field,
@@ -235,9 +294,10 @@ pub fn decide(
                 kind: kind.to_owned(),
                 grants_standing: decision.approval_grants_standing,
                 created_at_ms: now_ms,
-                expires_at_ms: now_ms.saturating_add(GATE_TTL_MS),
+                expires_at_ms: now_ms.saturating_add(GATE_TTL_MS).min(op.lease_ends_at_ms),
                 outcome: None,
                 approval_id: None,
+                decided_at_ms: None,
             };
             (
                 json!({"type": "gate", "request_id": gate.request_id, "kind": kind}),
@@ -261,18 +321,20 @@ pub fn decide(
         "issued_at_ms": now_ms,
         "expires_at_ms": expires_at_ms,
     });
-    let envelope = signed(key, "decision", &payload)?;
+    let envelope = key.envelope("decision", &payload);
     if let Some(gate) = &gate {
         store.insert_browser_gate(gate)?;
     }
     Ok(Decided {
+        decision_id,
         verdict: decision.verdict,
         envelope,
         gate,
     })
 }
 
-/// A person's answer to a gate: a signed, single-use `approval` envelope.
+/// Records a person's answer to a gate. The provider channel then sends it, signed, to the relay
+/// host that asked ([`approval`]).
 ///
 /// `remember` is the person's "remember for 30 days" choice. Offer it only
 /// when `gate.grants_standing`; a `remember` on a gate that offers no grant
@@ -282,16 +344,15 @@ pub fn decide(
 /// Call it only from a path that authenticated the person (the inbox or the
 /// host's own prompt), never from an agent's request. Each gate is answered
 /// at most once: a second answer, or one after the gate expired, is refused
-/// and signs nothing. A human step cannot be approved for the agent; it can
+/// and changes nothing. A human step cannot be approved for the agent; it can
 /// only be dismissed.
 pub fn answer(
     store: &Store,
-    key: &SigningKey,
     request_id: &str,
     approved: bool,
     remember: bool,
     now_ms: i64,
-) -> Result<Value, BrowserPolicyError> {
+) -> Result<(), BrowserPolicyError> {
     let gate = store
         .browser_gate(request_id)?
         .ok_or_else(|| BrowserPolicyError::NoGate(request_id.to_owned()))?;
@@ -305,30 +366,6 @@ pub fn answer(
         return Err(BrowserPolicyError::AlreadySettled);
     }
     let approval_id = new_id();
-    let outcome = if approved { "approved" } else { "denied" };
-    let evidence: Option<Value> = gate
-        .evidence
-        .as_deref()
-        .map(serde_json::from_str)
-        .transpose()
-        .map_err(|_| BrowserPolicyError::Contract)?;
-    let mut payload = json!({
-        "type": "approval",
-        "approval_id": approval_id,
-        "request_id": gate.request_id,
-        "decision_id": gate.decision_id,
-        "operation_id": gate.operation_id,
-        "origin": gate.origin,
-        "epoch": gate.epoch,
-        "ticket": gate.ticket,
-        "outcome": outcome,
-        "issued_at_ms": now_ms,
-        "expires_at_ms": now_ms.saturating_add(APPROVAL_TTL_MS).min(gate.expires_at_ms),
-    });
-    if let (Some(evidence), Some(map)) = (evidence, payload.as_object_mut()) {
-        map.insert("evidence".into(), evidence);
-    }
-    let envelope = signed(key, "approval", &payload)?;
     let grant_id = new_id();
     let grant = (approved && remember).then(|| {
         (
@@ -339,7 +376,7 @@ pub fn answer(
     if !store.settle_browser_gate(request_id, approved, &approval_id, grant, now_ms)? {
         return Err(BrowserPolicyError::AlreadySettled);
     }
-    Ok(envelope)
+    Ok(())
 }
 
 #[cfg(test)]

@@ -55,6 +55,7 @@ pub(super) async fn answer(
     {
         http_state.gates.note_tool_caller(pid);
     }
+    let session_id = session.map(SessionGrant::lease_id);
     match request {
         Ok(DataRequest::Ping) => DataResponse::Pong {
             schema: Some(crate::store::schema::SCHEMA_VERSION),
@@ -79,7 +80,9 @@ pub(super) async fn answer(
             }
         }
         Ok(DataRequest::SearchTools { query, route }) => {
-            let (tools, unavailable) = router.discover(&query, route.as_deref(), None).await;
+            let (tools, unavailable) = router
+                .discover(&query, route.as_deref(), None, session_id)
+                .await;
             DataResponse::Tools {
                 tools,
                 unavailable: Some(unavailable),
@@ -204,7 +207,7 @@ pub(super) async fn answer(
             }
         }
         Ok(DataRequest::ListEvents { route }) => DataResponse::Events {
-            result: serde_json::json!({ "events": router.list_events(&route).await }),
+            result: serde_json::json!({ "events": router.list_events(&route, session_id).await }),
         },
         Ok(DataRequest::PollEvents {
             route,
@@ -227,7 +230,7 @@ pub(super) async fn answer(
                 brand::APP_NAME
             ),
         },
-        Ok(DataRequest::OpenSession { .. }) => DataResponse::Error {
+        Ok(DataRequest::OpenSession(_)) => DataResponse::Error {
             code: "bad_request".to_owned(),
             message: "a session opens only as a connection's first request".to_owned(),
         },

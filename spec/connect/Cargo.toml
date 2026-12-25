@@ -6,7 +6,7 @@ license = "AGPL-3.0-only"
 rust-version.workspace = true
 repository.workspace = true
 publish = false
-description = "Quint Connect drivers: replay the spec/p1..p3 models against latch"
+description = "Quint Connect drivers: replay the spec/p1, p2, p3 and p5 models against latch"
 
 [lints]
 workspace = true
@@ -14,11 +14,16 @@ workspace = true
 [dev-dependencies]
 latch-cli = { version = "0.2.1", path = "../../crates/latch" }
 latch-kernel = { version = "0.2.1", path = "../../crates/latch-kernel" }
+latch-seam = { path = "../../seam/v1/rust" }
 anyhow = "1.0"
 aws-lc-rs.workspace = true
+ed25519-dalek.workspace = true
+itf = "0.4"
 quint-connect = "=0.1.2"
 reqwest.workspace = true
+rusqlite.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 socket2 = "0.6"
 tempfile = "3"
 tokio.workspace = true

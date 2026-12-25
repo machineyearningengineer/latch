@@ -119,6 +119,15 @@ pub fn encode_presenter(key: &PublicKeyBytes) -> String {
     URL_SAFE_NO_PAD.encode(key.0)
 }
 
+/// Whether `name` may name an agent (`AgentName` of `seam/v1`).
+pub(crate) fn valid_agent(name: &str) -> bool {
+    name.len() <= 64
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+}
+
 /// Who a call comes from: the caller's ACP session tag (correlation only) and the agent
 /// session whose lease it runs under, if any.
 #[derive(Debug, Clone, Default)]
@@ -292,21 +301,27 @@ fn sign(
 }
 
 impl McpRouter {
-    /// Mints a lease for a new session whose key is `presenter`, limited to `routes`.
+    /// Mints a lease for a new session whose key is `presenter`, limited to `routes`. `agent` is
+    /// the name its host gave it, which decides the browser grant it may use and never changes.
     pub fn open_session(
         &self,
         presenter: PublicKeyBytes,
         routes: RouteScope,
+        agent: Option<&str>,
     ) -> Result<SessionGrant, McpError> {
-        self.open_session_for(presenter, routes, SESSION_TTL_MS)
+        self.open_session_for(presenter, routes, agent, SESSION_TTL_MS)
     }
 
     pub(crate) fn open_session_for(
         &self,
         presenter: PublicKeyBytes,
         routes: RouteScope,
+        agent: Option<&str>,
         ttl_ms: u64,
     ) -> Result<SessionGrant, McpError> {
+        if let Some(name) = agent.filter(|name| !valid_agent(name)) {
+            return Err(McpError::Config(format!("invalid agent name '{name}'")));
+        }
         let now = u64::try_from(now_unix_ms()).unwrap_or(0);
         let expires_at_ms = now.saturating_add(ttl_ms);
         let root_id = LeaseId(*uuid::Uuid::now_v7().as_bytes());
@@ -327,17 +342,16 @@ impl McpRouter {
         let policy_hash = Policy::deny_all().content_hash();
         store.put_policy(policy_hash, &policy_hash)?;
         let expires = i64::try_from(expires_at_ms).unwrap_or(i64::MAX);
-        for (id, parent_id) in [(root_id.0, None), (jti.0, Some(root_id.0))] {
-            store.insert_lease(&NewLease {
-                id,
-                root_lease_id: root_id.0,
-                parent_id,
-                principal_id: self.owner_id,
-                policy_hash,
-                budget_micros: None,
-                expires_at_ms: expires,
-            })?;
-        }
+        let row = |id, parent_id| NewLease {
+            id,
+            root_lease_id: root_id.0,
+            parent_id,
+            principal_id: self.owner_id,
+            policy_hash,
+            budget_micros: None,
+            expires_at_ms: expires,
+        };
+        store.insert_session_leases(&[row(root_id.0, None), row(jti.0, Some(root_id.0))], agent)?;
         Ok(SessionGrant::new(chain, presenter))
     }
 
@@ -356,6 +370,12 @@ impl McpRouter {
         let grant = SessionGrant::new(chain, presenter);
         self.verify_session(&grant)?;
         Ok(grant)
+    }
+
+    /// The agent `grant`'s session was opened for.
+    pub(crate) fn session_agent(&self, grant: &SessionGrant) -> Result<Option<String>, McpError> {
+        let stored = Store::open(&self.paths.db_file)?.session_agent(grant.lease_id())?;
+        Ok(stored.map(|(agent, _)| agent))
     }
 
     /// Checks `grant` now: signatures, its key, and both stored links unrevoked. Renews it if
@@ -456,5 +476,6 @@ impl McpRouter {
         // First, and at once: a process slow to end must not keep them.
         self.http_client.end_session(&self.paths.db_file, session);
         self.stdio_pool.end_session(session).await;
+        self.forget_listings(session).await;
     }
 }

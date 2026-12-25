@@ -15,7 +15,7 @@ mod local;
 pub(crate) use local::Signed;
 #[cfg(target_os = "macos")]
 pub(crate) use local::run_enclave_script;
-pub(crate) use local::{configure, sign};
+pub(crate) use local::{configure, sign, sign_browser};
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Enrollment {
@@ -76,6 +76,21 @@ pub(crate) fn enroll(db: &Path, enrollment: &Enrollment) -> Result<(), StoreErro
     write(&dir.join("operator"), enrollment)
 }
 
+/// Puts `enrollment` in place of the enrolled one. Every approval the old one signed and nobody
+/// used yet stops verifying.
+pub(crate) fn replace(db: &Path, enrollment: &Enrollment) -> Result<(), StoreError> {
+    let dir = directory(db);
+    let next = dir.join("operator.next");
+    match fs::remove_file(&next) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    write(&next, enrollment)?;
+    fs::rename(&next, dir.join("operator"))?;
+    fs::File::open(&dir)?.sync_all()?;
+    Ok(())
+}
+
 pub(crate) fn challenge(gate: &GateRow, nonce: &[u8], issued: u64) -> [u8; 32] {
     let mut hash = blake3::Hasher::new_derive_key("Latch approval v1");
     hash.update(&gate.id);
@@ -108,6 +123,29 @@ fn verify(key: &Enrollment, gate: &GateRow, proof: &Proof) -> Result<(), StoreEr
             *issued,
             response,
         ),
+        _ => Err(StoreError::Presence),
+    }
+}
+
+/// Uses up the proof of `request_id`'s browser approval, which must sign `challenge`. Without an
+/// enrolled key there is none to check.
+pub(crate) fn check_browser(
+    db: &Path,
+    request_id: uuid::Uuid,
+    challenge: &[u8; 32],
+) -> Result<(), StoreError> {
+    let public = match load(db)? {
+        None => return Ok(()),
+        Some(Enrollment::Mac { public, .. }) => public,
+        Some(Enrollment::Hub { .. }) => return Err(StoreError::Presence),
+    };
+    let path = directory(db).join(request_id.to_string());
+    let bytes = fs::read(&path).map_err(|_| StoreError::Presence)?;
+    fs::remove_file(path)?;
+    match serde_json::from_slice(&bytes) {
+        Ok(Proof::Mac(sig)) => UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, public)
+            .verify(challenge, &sig)
+            .map_err(|_| StoreError::Presence),
         _ => Err(StoreError::Presence),
     }
 }

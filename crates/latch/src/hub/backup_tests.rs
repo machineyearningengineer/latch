@@ -28,7 +28,11 @@ fn backup_restore_roundtrip_and_wrong_passphrase_fails() {
         })
         .unwrap();
     let ct = mk.seal(&acct.id, b"sk-dr-secret-value").unwrap();
-    store.put_or_cas_secret(acct.id, None, &ct, 1_001).unwrap();
+    store
+        .put_or_cas_secret(acct.id, None, &ct, 1_001)
+        .unwrap()
+        .stored()
+        .unwrap();
 
     let rep = create_hub_backup(&src, &mk, "correct-horse-battery-staple", &archive).unwrap();
     assert!(rep.archive_bytes > 64);
@@ -367,5 +371,36 @@ fn enclave_issuer_keys_are_reported_and_never_sign_elsewhere() {
         let (key, _) = issuer.keys().next().unwrap();
         let err = key.sign(&mk, b"probe").unwrap_err().to_string();
         assert!(err.contains("rotate the issuer key"), "{err}");
+    }
+}
+
+#[test]
+fn a_folder_closed_to_new_files_still_gets_its_backup() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = tempfile::tempdir().unwrap();
+    let folder = base.path().join("closed");
+    let archive = folder.join("hub.dr");
+    let mode = |path: &Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(&archive, b"last").unwrap();
+    mode(&folder, 0o500);
+    let written = super::write_archive(&archive, b"new");
+    mode(&folder, 0o700);
+    written.unwrap();
+    assert_eq!(std::fs::read(&archive).unwrap(), b"new");
+    let made = std::fs::metadata(&archive).unwrap().permissions().mode();
+    assert_eq!(made & 0o777, 0o600);
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+}
+
+#[test]
+fn a_share_that_cannot_sync_is_written_in_place_but_a_full_disk_is_not() {
+    for e in [Errno::NOTSUP, Errno::OPNOTSUPP, Errno::INVAL, Errno::BUSY] {
+        assert!(must_write_in_place(&e.into()), "{e:?}");
+    }
+    for e in [Errno::NOSPC, Errno::FBIG, Errno::IO] {
+        assert!(!must_write_in_place(&e.into()), "{e:?}");
     }
 }

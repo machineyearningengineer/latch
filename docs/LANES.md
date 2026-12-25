@@ -43,11 +43,19 @@ wording about order disagrees with this file, this file wins.
   is required (Owen, 2026-12-22, replacing the review rule of 2026-12-21).
   Stacked PRs merge bottom-up. Owen still merges anything that publishes or
   spends.
+- P2, P5 and P6 run on a PR only when it changes a path they list. If the PR
+  changes a listed path, wait for its check to appear and pass. If it does
+  not, a check that did not run does not hold up a merge. `weekly.yml` runs
+  all three on main.
 - Relay's #15 approval flake is fixed (Relay #40). Every CI failure blocks. A
   macOS job that GitHub cancels before it gets a runner has not passed: rerun
   it. latch's main reruns its own, up to ten attempts for its newest commit
-  (`retry-main-mac.yml`). latch pull requests run on an Intel Mac and main on Apple Silicon, so a
-  lane whose merge fails on main fixes it before anything else.
+  (`retry-main-mac.yml`). latch pull requests run only the tests on an Intel
+  Mac; main runs the whole gate on Apple Silicon, on its newest commit once
+  GitHub has a machine free, and `weekly.yml` runs clippy and the MSRV check
+  there. **A lane that changes macOS-only code runs `cargo xtask clippy` on a
+  Mac before it merges**, and a lane whose merge fails on main fixes it before
+  anything else.
 - Work outside the lanes that touches a running lane's files is agreed with
   that lane first. latch #56 landed in E1's files while #47 was open and left
   it in conflict; Relay #59 renamed tools that Job Harness calls by name.
@@ -91,7 +99,7 @@ Stage 6  Live checks
 | **X** Forwarding spike | browser-relay | Stage 0 | `docs/spikes/webauthn-forwarding.md` and a throwaway branch | Relay PLAN R10, forwarding | Written result from a disposable Linux Chrome with the policy file and a software authenticator, with its success criteria. A negative result is a valid finish |
 | **H1** Transport split | browser-relay | B1 | `pipe.ts`, new transport module | `pipe.ts` split into transport (pipe or WebSocket) and browser lifecycle; no behaviour change | All existing tests pass; the transport interface is documented |
 | **E1** Agent sessions | latch | S1 | `mcp_serve.rs`, `pipe/mcp/*`, `daemon/ipc.rs` | PLAN L3, including its extra paths and the metadata allowlist | L3's listed tests, including reply loss, restart and long approvals |
-| **M** Assurance | latch | S1 | `spec/p1..p3/`, Kani and Verus harnesses, project-playbook template | PLAN L7 and L8's playbook template | Bounded P1–P3 checks and Connect replay in CI; Kani proofs of the kernel laws, as far as PLAN L7 lists them |
+| **M** Assurance | latch | S1 | `spec/p1..p3/`; moving OAuth tokens between machines: `custody/moving.rs`, `store/custody_moves.rs`, `hub/custody_sync*.rs`, `local_clone.rs`, `peer_transfer.rs`; Kani harnesses, project-playbook template | PLAN L7 and L8's playbook template | Bounded P1–P3 checks and Connect replay in CI; Kani proofs of the kernel laws, as far as PLAN L7 lists them |
 | **G** Built-in provider | browser-relay | H1, S2, J | `cdp.ts`, Fetch interception module (sole owner), policy module, durable operation log, password store, built-in grants and handshake in `src/main.rs` | Relay PLAN R3 and R4's built-in half; SEAM C3 and lifecycle in built-in mode | S2's shared suite passes against the built-in provider; #33 synthetic signup and refill; leak checks on every output surface |
 | **E2** Browser policy and tool rules | latch | E1, A's request type | Kernel `policy.rs`, authorization in `hub/proxy.rs` and `pipe/http_proxy/mod.rs` | PLAN L4 and L9 | L9's done-when; S2's policy-matrix vectors pass |
 | **N** Approval inbox | latch | E1, S2 | Hub inbox, web push and approval page | PLAN L5 | Inbox end-to-end with a software authenticator and mock push; standing grants listed and revocable |

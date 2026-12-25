@@ -463,6 +463,7 @@ async fn handle_req(req: Request<Incoming>, state: Arc<SharedIntake>) -> Respons
                     issuer: None,
                     token_origin: None,
                     config_json: "{}".to_owned(),
+                    transfer_id: None,
                 };
                 if let Err(e) = crate::hub::custody_sync::push_single_route_to_hub(
                     &state.paths,

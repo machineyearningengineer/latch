@@ -12,6 +12,7 @@ use tokio::net::UnixStream;
 use super::session::Working;
 use super::session_client::SILENCE;
 use crate::custody::CustodyError;
+use crate::daemon::session::Opening;
 use crate::pipe::mcp::events::Refused;
 use crate::pipe::mcp::protocol::McpCallResult;
 use crate::pipe::mcp::{McpError, NamespacedTool, RouteSummary};
@@ -78,6 +79,17 @@ pub enum CtlRequest {
         gate_id: String,
         approve: bool,
     },
+    /// A person's answer to a browser request.
+    AnswerBrowser {
+        request_id: String,
+        approve: bool,
+        /// Also allow this agent the same action there for 30 days.
+        remember: bool,
+    },
+    /// Manages this machine's approval inbox.
+    Inbox {
+        request: crate::hub::inbox::InboxCtl,
+    },
     Shutdown,
 }
 
@@ -107,6 +119,23 @@ pub enum CtlResponse {
     },
 }
 
+impl CtlResponse {
+    /// The operator's answer to a gate was recorded.
+    pub(super) fn answered(id: &str, approve: bool) -> Self {
+        let answer = if approve { "approved" } else { "denied" };
+        Self::Ok {
+            message: format!("{answer} gate {id}"),
+        }
+    }
+
+    pub(super) fn gate_error(error: &dyn std::fmt::Display) -> Self {
+        Self::Error {
+            code: "gate_error".to_owned(),
+            message: error.to_string(),
+        }
+    }
+}
+
 pub(super) fn task_reply(task: Result<serde_json::Value, McpError>) -> DataResponse {
     task.map_or_else(map_mcp_err, |task| DataResponse::Task { task })
 }
@@ -133,31 +162,8 @@ pub(super) fn map_mcp_err(err: McpError) -> DataResponse {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum DataRequest {
     Ping,
-    /// Opens an agent session on this connection (`daemon::session`). `lease` is the one the
-    /// session already holds, after a reconnect; `routes` limits a new session's lease.
-    OpenSession {
-        presenter: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        lease: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        routes: Option<Vec<String>>,
-        /// The session reads `{"working": n}` heartbeats while its requests run.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        heartbeats: bool,
-        /// The session may send `{"cancel": id}` to stop a request it gave up on.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        cancels: bool,
-        /// The session reads `{"progress": id, "params": ...}` for requests that ask for it.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        progress: bool,
-        /// The session may say that it is about to reconnect.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        returns: bool,
-        /// The session reads `{"event": id, ...}` for streams it opens, and sends the
-        /// `*_events` requests only to a daemon that says it answers them.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        events: bool,
-    },
+    /// Opens an agent session on this connection (`daemon::session`).
+    OpenSession(Opening),
     /// The events `route`'s server offers (`events/list`), under their own names.
     ListEvents {
         route: String,
@@ -339,6 +345,9 @@ pub enum DataResponse {
         lease: String,
         lease_id: String,
         expires_at_ms: u64,
+        /// The agent the session was opened for, as the daemon stored it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
         /// The daemon will send heartbeats, as the session asked.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         heartbeats: bool,
