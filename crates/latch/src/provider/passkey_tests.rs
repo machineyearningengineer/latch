@@ -277,7 +277,7 @@ fn a_receipt_ends_the_operation() {
         let line = json!({"type": "receipt", "receipt": {"operation_id": operation, "epoch": 4,
             "seq": 1, "outcome": {"type": "refused", "reason": "takeover"}, "at_ms": 7}});
         let bytes = line.to_string().into_bytes();
-        super::super::receipt::take(&latch.store, HOST, &bytes, &line, NOW)
+        super::super::receipt::take(&latch.store, HOST, &bytes, &line, false, NOW)
             .unwrap()
             .unwrap();
     };
