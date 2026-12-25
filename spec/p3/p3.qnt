@@ -49,8 +49,7 @@
  *   - Costs are whole units 0..3. One tick is 12 hours, so a charge counts
  *     in the tick it settles in and the next (WINDOW).
  *   - The proxy's settle-or-retain rule is modelled as written in
- *     `BudgetReservation::finish`; the driver replays the ledger, not that
- *     rule (spec/p3/README.md).
+ *     `BudgetReservation::settles`, which the driver asks.
  *
  * Checks (spec/p3/README.md): `quint test`, `quint run --invariant SAFETY`,
  * observations, `quint verify`, mutants, and Quint Connect replay.
@@ -163,7 +162,7 @@ module p3 {
     { ...moved(st, ops, st.now), charges: st.charges.set(o, st.charges.get(o) + 1) }
   }
 
-  // The response ends. `BudgetReservation::finish` settles when the estimate
+  // The response ends. `BudgetReservation::settles`: it settles when the estimate
   // was zero, or the response completed and was metered or an error, and
   // otherwise keeps the hold for a person.
   action finishR(o: int, actual: int, complete: bool, metered: bool, error: bool): bool = all {
