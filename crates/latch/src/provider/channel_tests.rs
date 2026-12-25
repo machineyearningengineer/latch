@@ -438,6 +438,7 @@ async fn a_relay_host_catches_up_page_by_page() {
 fn a_synced_entry_is_not_pushed_again() {
     let latch = Latch::new();
     let mut channel = Channel {
+        callers: false,
         store: latch.store(),
         key: latch.provider.key.clone(),
         id: "c".into(),
