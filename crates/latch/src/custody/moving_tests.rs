@@ -187,7 +187,9 @@ async fn an_api_key_does_not_move_as_a_login() {
         let refused = prepare_local_bundle(&paths, &key, &opts, to).await;
         assert!(refused.err().unwrap().contains("has an API key"));
         assert!(store.fence_of(ids[0]).unwrap().is_none());
-        assert_eq!(held(&paths, ids[0]).as_ref(), Some(&sealed));
+        let row = store.get_secret(ids[0]).unwrap().unwrap();
+        // Held and put back, it would have a new time.
+        assert_eq!((row.ciphertext, row.rotated_at_ms), (sealed.clone(), 2));
     }
     let _ = std::fs::remove_dir_all(&paths.root);
 }

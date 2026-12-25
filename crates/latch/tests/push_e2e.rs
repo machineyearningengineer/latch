@@ -252,3 +252,26 @@ async fn a_refused_push_gives_every_login_back() {
     assert_eq!(stored(), 1);
     let _ = std::fs::remove_dir_all(&team.tmp);
 }
+
+/// An API key on a route whose kind was changed to `oauth2` is refused before it is held, so a
+/// revoke meanwhile finds it as a key. The Hub refuses one from a laptop that doesn't check.
+#[tokio::test]
+async fn an_api_key_is_not_pushed_as_a_login() {
+    let team = Paired::new("key").await;
+    let Paired { paths, mk, .. } = &team;
+    let key = r#"{"value":"k","header_name":"authorization","header_prefix":""}"#;
+    let account = log_in(paths, mk, "linear", key);
+    for keep in [false, true] {
+        let err = push_routes_to_hub(paths, mk, "team", &[], false, keep).await;
+        assert!(err.unwrap_err().contains("has an API key"));
+        let store = Store::open(&paths.db_file).unwrap();
+        // Held and put back, it would have a new time.
+        let row = store.get_secret(account).unwrap().unwrap();
+        assert_eq!(row.rotated_at_ms, 1);
+    }
+    // A dry run checks nothing here, so this is the Hub's answer.
+    let err = push_routes_to_hub(paths, mk, "team", &[], true, false).await;
+    assert!(err.unwrap_err().contains("has an API key"));
+    assert!(team.on_hub("linear").is_none());
+    let _ = std::fs::remove_dir_all(&team.tmp);
+}
