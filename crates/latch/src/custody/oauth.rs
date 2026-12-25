@@ -375,7 +375,7 @@ pub async fn run_interactive_login(
             .map_err(|e| CustodyError::OAuth(format!("token serialize failed: {e}")))?,
     );
     let sealed = master_key.seal(&account.id, &serialized)?;
-    store.log_in(account.id, &sealed, now_unix_ms())?;
+    store.replace_secret(account.id, &sealed, now_unix_ms())?;
 
     // Pin discovered RFC 9728 issuer + token_origin onto the account row.
     let token_origin = Url::parse(&discovered.token_endpoint)

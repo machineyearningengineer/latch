@@ -5,6 +5,7 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, SystemTime};
 
 use latch::config::StatePaths;
 use latch::custody::crypto::MasterKey;
@@ -224,4 +225,26 @@ async fn revoke_ends_a_login_left_beside_a_key() {
     assert!(router.unwrap().revoke_route("linear").await.unwrap());
     home.assert_nothing_held();
     assert!(home.has_key());
+}
+
+/// `latch login --hub` seals its login in a folder of its own. Stopped part way, it leaves it.
+#[test]
+fn revoke_deletes_what_a_stopped_sign_in_left() {
+    let home = Home::new();
+    let folder = |age: Duration| {
+        let made = (SystemTime::now() - age)
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        let made = uuid::Timestamp::from_unix(uuid::NoContext, made.as_secs(), 0);
+        let id = uuid::Uuid::new_v7(made);
+        let dir = home.state.join(format!("oauth-hub-handoff-{id}"));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("tmp.db"), b"sealed").unwrap();
+        dir
+    };
+    let left = folder(Duration::from_secs(2 * 60 * 60));
+    let running = folder(Duration::from_secs(5 * 60));
+    let (code, out) = latch(&home.state, &["revoke", "linear"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(!left.exists() && running.exists());
 }

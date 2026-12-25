@@ -1,6 +1,8 @@
 //! `latch revoke`: stops a lease, or everything a route is reached with.
 
+use std::path::Path;
 use std::process::ExitCode;
+use std::time::{Duration, SystemTime};
 
 use latch_kernel::brand;
 
@@ -26,6 +28,8 @@ pub(super) async fn cmd_revoke(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+
+    sweep_handoffs(&paths.root);
 
     if is_daemon_alive(&paths.data_sock).await {
         return match send_ctl(
@@ -64,6 +68,33 @@ pub(super) async fn cmd_revoke(args: &[String]) -> ExitCode {
     }
 }
 
+/// How the folder starts that `latch login --hub` keeps its sealed login in. An ID follows, which
+/// says when it was made.
+pub(super) const HANDOFF_DIR: &str = "oauth-hub-handoff-";
+/// Well over the five minutes a sign-in waits for the browser, so one under way keeps its folder.
+const HANDOFF_MAX: Duration = Duration::from_secs(60 * 60);
+
+/// Deletes the folders left by a `latch login --hub` that was stopped part way.
+pub(super) fn sweep_handoffs(root: &Path) {
+    let made = |entry: &std::fs::DirEntry| {
+        let name = entry.file_name();
+        let id = uuid::Uuid::parse_str(name.to_str()?.strip_prefix(HANDOFF_DIR)?).ok()?;
+        let (secs, nanos) = id.get_timestamp()?.to_unix();
+        Some(SystemTime::UNIX_EPOCH + Duration::new(secs, nanos))
+    };
+    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        let age = made(&entry).and_then(|made| made.elapsed().ok());
+        if age.is_some_and(|age| age > HANDOFF_MAX)
+            && let Err(e) = std::fs::remove_dir_all(entry.path())
+        {
+            eprintln!(
+                "warning: could not delete {}, left by a stopped sign-in: {e}",
+                entry.path().display()
+            );
+        }
+    }
+}
+
 /// `latch revoke` with no daemon running.
 fn revoke_in_store(paths: &StatePaths, target: &str) -> Result<String, StoreError> {
     let store = Store::open(&paths.db_file)?;
@@ -82,8 +113,8 @@ fn revoke_in_store(paths: &StatePaths, target: &str) -> Result<String, StoreErro
     let leases = store.revoke_leases_by_principal(owner, now)?;
     let sessions = store.delete_route_upstream_sessions(target)?;
     let token = match store.get_account(owner, target)? {
-        Some(account) if account.kind == "oauth2" => store.delete_secret(account.id)?,
-        _ => false,
+        Some(account) => store.revoke_login(&account)?,
+        None => false,
     };
     Ok(if leases > 0 {
         format!("revoked '{target}' and every local lease ({leases}); no daemon is running")

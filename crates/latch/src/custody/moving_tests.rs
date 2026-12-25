@@ -111,8 +111,11 @@ async fn a_login_replaces_a_fenced_token() {
     // An older build logs in: it knows no fence, and leaves it.
     let mut store = Store::open(&paths.db_file).unwrap();
     store
-        .take(&[], &[(ids[0], b"sealed-2".to_vec())], 2)
+        .put_or_cas_secret(ids[0], None, b"sealed-2", 2)
+        .unwrap()
+        .stored()
         .unwrap();
+    assert!(store.fence_of(ids[0]).unwrap().is_some());
     let refused = Decisions::from([(old, Decision::Refused)]);
     moving.settle(&paths, &refused);
     assert_eq!(held(&paths, ids[0]), Some(b"sealed-2".to_vec()));

@@ -77,6 +77,8 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - `ungated_listing` lets a gated dispatcher tool's bare `{}` call, which lists its operations, skip the gate. It is opt-in per tool and counts toward `ungated_limits`.
 
 ### Fixed
+- A login held after a move that was not confirmed ends when a key replaces it (`latch add`, `latch restore`). Before, it stayed sealed in the state database, where `latch custody` did not show it and `latch revoke` did not delete it. `latch revoke <route>` now also deletes one an earlier version left; the API key stays.
+- `latch revoke` and `latch login --hub` delete the folder, with its sealed login, that a `latch login --hub` stopped part way left more than an hour ago.
 - A call no longer fails with "database is locked" because the disk is slow: the daemon and the Hub keep their store open. Before, each request could be the last to close it, which locks out the others until the disk has caught up.
 - A newer CLI can no longer migrate an existing managed database ahead of the daemon. Migrations save a private SQLite snapshot first.
 
