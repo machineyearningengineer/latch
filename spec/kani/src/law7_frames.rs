@@ -2,19 +2,20 @@
 //! takes only an approval that carries the frame's own digest. These proofs
 //! show what a digest stands for: two frames for which
 //! `RequestFrame::canonical_digest` feeds BLAKE3 the same bytes are the same
-//! frame. With BLAKE3 free of collisions, an approval of one frame therefore
+//! frame, and what it returns is the hash, whole. With BLAKE3 free of collisions, an approval of one frame therefore
 //! never authorises another, such as one that differs only in its query, in a
 //! forwarded header, or in the user it acts for.
 //!
 //! The kernel's own code writes the bytes; `Hasher::update` is replaced by one
-//! that records them. Two HTTP frames may differ in everything at once:
+//! that records them. In each proof, two frames may differ in everything it
+//! names, at once:
 //!
-//! - `law7_frames_http_ends`: the query, payload and user, of up to 1 byte
-//!   each, and the query and user absent too.
-//! - `law7_frames_http_header`: no header or one, with a name of 1 byte and a
-//!   value of up to 1, and a query and payload as above.
+//! - `law7_frames_http_ends`: for `GET /` on one route, the query, payload and
+//!   user, of up to 1 byte each, and the query and user absent too.
+//! - `law7_frames_http_header`: for `GET /` on one route, no header or one, with
+//!   a name of 1 byte and a value of up to 1, and a query and payload as above.
 //! - `law7_frames_http_target`: any method, a one-letter route and one of
-//!   four paths, with a query and payload of up to 1 byte.
+//!   four paths, with a query and payload of up to 1 byte, no header and no user.
 //! - `law7_frames_tool`: one-letter route and tool, either hint, and a payload
 //!   and user of up to 2 bytes.
 //! - `law7_frames_kinds`: an HTTP frame and a tool frame never write the same
@@ -45,6 +46,9 @@ static mut STREAM: Stream = Stream {
     len: 0,
 };
 
+/// The last hash given out.
+static mut HASH: [u8; 32] = [0; 32];
+
 pub fn record<'a>(hasher: &'a mut Hasher, input: &[u8]) -> &'a mut Hasher {
     #[allow(static_mut_refs)]
     // SAFETY: Kani harnesses are single-threaded.
@@ -59,13 +63,20 @@ pub fn record<'a>(hasher: &'a mut Hasher, input: &[u8]) -> &'a mut Hasher {
     hasher
 }
 
+/// Any hash.
 pub fn finish(_: &Hasher) -> Hash {
-    Hash::from_bytes([0; 32])
+    let hash: [u8; 32] = kani::any();
+    // SAFETY: Kani harnesses are single-threaded.
+    unsafe { HASH = hash };
+    Hash::from_bytes(hash)
 }
 
-/// The bytes `frame`'s digest is of.
+/// The bytes `frame`'s digest is of. The proof fails unless the digest is their hash, unchanged.
 fn written(frame: &RequestFrame<'_>) -> Stream {
-    let _ = frame.canonical_digest();
+    let digest = frame.canonical_digest();
+    // SAFETY: Kani harnesses are single-threaded.
+    let hash = unsafe { HASH };
+    assert!(digest == hash);
     // SAFETY: Kani harnesses are single-threaded.
     unsafe {
         core::ptr::replace(
