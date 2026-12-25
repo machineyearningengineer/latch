@@ -15,8 +15,11 @@ use serde_json::Value;
 use url::Url;
 
 use crate::custody::CustodyError;
-use crate::custody::http::{build_safe_client, build_safe_client_without_deadline};
+use crate::custody::http::{build_safe_client_without_deadline, build_safe_streaming_client};
 use crate::pipe::mcp::protocol::{JsonRpcNotification, JsonRpcRequest};
+
+/// How long an upstream may send nothing before latch ends the request, on a laptop and on a Hub.
+pub(crate) const UPSTREAM_SILENCE: Duration = Duration::from_secs(300);
 
 /// An MCP message latch sends on its own account. None of them runs a tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,9 +51,10 @@ pub struct AuthorizedHttpClient {
 
 impl AuthorizedHttpClient {
     /// Builds an SSRF-hardened HTTP/2 client (no redirects, no ambient proxy, TLS 1.2+ rustls).
-    pub fn new(timeout: Duration) -> Result<Self, CustodyError> {
+    /// A request may last as long as its upstream is never silent for `silence`.
+    pub fn new(silence: Duration) -> Result<Self, CustodyError> {
         Ok(Self {
-            inner: build_safe_client(timeout)?,
+            inner: build_safe_streaming_client(silence)?,
         })
     }
 
