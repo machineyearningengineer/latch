@@ -129,6 +129,8 @@ fn log_in(env: &Env, origin: &str) -> impl Fn() -> String + use<> {
         .unwrap();
     store
         .put_or_cas_secret(account, None, &sealed, now_unix_ms())
+        .unwrap()
+        .stored()
         .unwrap();
     let db = env.state.join("state.db");
     move || stored_refresh_token(&key, &db, account)

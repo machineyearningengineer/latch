@@ -1,0 +1,111 @@
+//! `latch custody [take-back <route> [--yes]]`: logins held here because a move to another
+//! machine was not confirmed.
+
+use std::process::ExitCode;
+
+use latch_kernel::brand::APP_NAME;
+
+use crate::config::StatePaths;
+use crate::custody::moving::{settle_command, take_back};
+use crate::custody::oauth::now_unix_ms;
+use crate::process::ensure_not_inside_lease;
+use crate::store::{Store, StoreError};
+
+/// Each held route, with the command that settles it.
+pub(super) fn held(store: &Store) -> Result<Vec<(String, String)>, StoreError> {
+    let owner = store.ensure_local_owner(now_unix_ms())?;
+    let fences = store.fences(owner)?.into_iter();
+    Ok(fences
+        .map(|(route, fence)| {
+            let command = settle_command(&fence.destination, &route);
+            (route, command)
+        })
+        .collect())
+}
+
+pub(super) async fn command(args: &[String]) -> ExitCode {
+    if let Err(err) = ensure_not_inside_lease() {
+        eprintln!("error: {err}");
+        return ExitCode::from(2);
+    }
+    let yes = args.iter().any(|a| a == "--yes");
+    let words: Vec<&String> = args.iter().filter(|a| *a != "--yes").collect();
+    let paths = match StatePaths::resolve() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    match words.as_slice() {
+        [] => list(&paths),
+        [verb, route] if *verb == "take-back" => end_hold(&paths, route, yes).await,
+        _ => {
+            eprintln!("usage: {APP_NAME} custody [take-back <route> [--yes]]");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn list(paths: &StatePaths) -> ExitCode {
+    let held = if paths.db_file.is_file() {
+        Store::open(&paths.db_file).and_then(|store| held(&store))
+    } else {
+        Ok(Vec::new())
+    };
+    match held {
+        Ok(held) if held.is_empty() => println!("no login is held"),
+        Ok(held) => {
+            println!("held, as a move to another machine was not confirmed:");
+            for (route, command) in held {
+                println!("  {route}: settle with {command}");
+            }
+            println!(
+                "if the other machine is gone for good: {APP_NAME} login <route>, or {APP_NAME} custody take-back <route>"
+            );
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+async fn end_hold(paths: &StatePaths, route: &String, yes: bool) -> ExitCode {
+    let held = Store::open(&paths.db_file).and_then(|store| held(&store));
+    let command = match held {
+        Ok(held) => held.into_iter().find(|(r, _)| r == route).map(|(_, c)| c),
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let Some(command) = command else {
+        eprintln!("error: '{route}' is not held");
+        return ExitCode::from(1);
+    };
+    if !yes {
+        eprintln!(
+            "the other machine may have the login for '{route}'. If it does and you use it here too, both refresh the same token, and the provider may end the login on both.\n\
+             If that machine still works, settle the move with {command}.\n\
+             If it is gone for good, {APP_NAME} login {route} is the safe way.\n\
+             To use the held login here anyway: {APP_NAME} custody take-back {route} --yes"
+        );
+        return ExitCode::from(2);
+    }
+    match take_back(paths, route).await {
+        Ok(true) => {
+            println!("'{route}' may be used here again. Do not use it on the other machine");
+            ExitCode::SUCCESS
+        }
+        Ok(false) => {
+            eprintln!("error: '{route}' is not held");
+            ExitCode::from(1)
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        }
+    }
+}

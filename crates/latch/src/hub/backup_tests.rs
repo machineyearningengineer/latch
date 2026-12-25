@@ -28,7 +28,11 @@ fn backup_restore_roundtrip_and_wrong_passphrase_fails() {
         })
         .unwrap();
     let ct = mk.seal(&acct.id, b"sk-dr-secret-value").unwrap();
-    store.put_or_cas_secret(acct.id, None, &ct, 1_001).unwrap();
+    store
+        .put_or_cas_secret(acct.id, None, &ct, 1_001)
+        .unwrap()
+        .stored()
+        .unwrap();
 
     let rep = create_hub_backup(&src, &mk, "correct-horse-battery-staple", &archive).unwrap();
     assert!(rep.archive_bytes > 64);
