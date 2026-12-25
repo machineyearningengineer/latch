@@ -55,7 +55,7 @@ async function open({ permission, push, ready = Promise.resolve() }) {
   timers = []
   const ids = {}
   for (const [tag, id] of html.matchAll(/<[^>]* id="([^"]+)"[^>]*>/g)) ids[id] = Object.assign(element(), { hidden: / hidden/.test(tag) })
-  const hub = { items: [], devices: [], push: false, ops: [], vapid: 'AQID' }
+  const hub = { items: [], devices: [], push: false, ops: [], vapid: 'AQID', browser: [], viewer: null }
   set('window', globalThis)
   set('document', { getElementById: (id) => ids[id], createElement: element, addEventListener() {}, hidden: false })
   set('location', { origin: 'https://hub.test', host: 'hub.test', hash: '' })
@@ -81,7 +81,7 @@ async function open({ permission, push, ready = Promise.resolve() }) {
     hub.ops.push(op)
     let data = {}
     if (op.type === 'list') {
-      data = { items: hub.items, browser: [], grants: [], devices: hub.devices, next: {}, passkey: true, push: hub.push, vapid: hub.vapid, viewer: null, now_ms: 0 }
+      data = { items: hub.items, browser: hub.browser, grants: [], devices: hub.devices, next: {}, passkey: true, push: hub.push, vapid: hub.vapid, viewer: hub.viewer, now_ms: 0 }
     }
     if (op.type === 'deny') hub.items = hub.items.filter((i) => i.id !== op.gate)
     if (op.type === 'subscribe') hub.push = true
@@ -185,4 +185,19 @@ for (const stuck of [
   assert.equal(hub.ops.find((o) => o.type === 'unpair').kid, 'a')
 }
 
-console.log('the inbox page keeps working while a push service hangs, and unpairs on two taps')
+// A step only the person can do links to that step in the viewer, whatever the set address ends in.
+for (const viewer of ['https://relay.test/view', 'https://relay.test/view#old']) {
+  const page = await open({ permission: 'default', push: {} })
+  const step = { ...request, kind: 'human_step', id: 'step-1', headline: 'Sign in' }
+  Object.assign(page.hub, { browser: [step], viewer })
+  tick(15000)
+  await until('the step is shown', () => page.shows('Sign in'))
+  assert.equal(page.button('Open the browser').href, 'https://relay.test/view#step=step-1')
+
+  page.hub.viewer = null
+  tick(15000)
+  await until('there is no link', () => page.shows('Do this step in the relay viewer.'))
+  assert.equal(page.button('Open the browser'), undefined)
+}
+
+console.log('the inbox page keeps working while a push service hangs, unpairs on two taps, and links each step')

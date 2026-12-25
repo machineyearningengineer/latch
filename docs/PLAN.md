@@ -310,9 +310,7 @@ Push per new request that carries only its ID. Lane E2's browser gates and
 human steps join the list, approved by a passkey challenge over the whole
 gate, and standing grants are listed and revoked there. Signed answers go out
 on `HubState::browser_answers`, which D1 sends to the relay host. Still to
-come: opening live sign-in for one specific login, which needs D1 and D2 to
-say where it is (until then `hub.browser_viewer_url` opens the viewer), and
-agent-passkey items, which lane I2 adds with SEAM.md's `passkey_request` and
+come: agent-passkey items, which lane I2 adds with SEAM.md's `passkey_request` and
 `passkey_approval`. Touch ID enrollment still needs the Xcode Command Line Tools.
 Target: a paired phone gets a notification and approves with a passkey in one
 tap, no app install; permission requests and human steps in one list;
