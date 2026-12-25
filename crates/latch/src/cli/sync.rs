@@ -14,6 +14,7 @@ use crate::add::{ApiKeySecret, read_hidden_tty_secret};
 use crate::cli::hub::flag_value;
 use crate::config::{RouteConfig, StatePaths, UserConfig};
 use crate::custody::crypto::load_or_create_master_key;
+use crate::custody::moving::NotMoved;
 use crate::custody::oauth::{now_unix_ms, run_interactive_login};
 use crate::custody::{InteractiveBrowserPrompt, OAuthStaticConfig};
 use crate::grant_bundle::ensure_private_file_mode;
@@ -154,7 +155,7 @@ pub async fn cmd_hub_push(args: &[String]) -> ExitCode {
                     );
                 }
             }
-            ExitCode::SUCCESS
+            moved_or_not(&report.oauth_not_moved)
         }
         Err(e) => {
             eprintln!("error: {e}");
@@ -388,7 +389,7 @@ pub async fn cmd_login_to_hub(
 }
 
 /// Handles `latch backup <file> [--route <r>...] [--move-oauth] [--passphrase-file <path> | --passphrase-env <VAR>] [--json]`.
-pub fn cmd_local_backup(args: &[String]) -> ExitCode {
+pub async fn cmd_local_backup(args: &[String]) -> ExitCode {
     if let Err(err) = ensure_not_inside_lease() {
         eprintln!("error: {err}");
         return ExitCode::from(2);
@@ -428,7 +429,9 @@ pub fn cmd_local_backup(args: &[String]) -> ExitCode {
             route_filter,
             move_oauth,
         },
-    ) {
+    )
+    .await
+    {
         Ok(report) => {
             if as_json {
                 println!(
@@ -449,6 +452,9 @@ pub fn cmd_local_backup(args: &[String]) -> ExitCode {
                         "  moved OAuth custody (scrubbed locally): {}",
                         report.oauth_moved.join(", ")
                     );
+                    eprintln!(
+                        "warning: restore this archive on one machine only, then delete it. Two machines that restore it refresh the same token, and the provider may end the login on both"
+                    );
                 }
                 if !report.oauth_skipped.is_empty() {
                     println!(
@@ -458,7 +464,7 @@ pub fn cmd_local_backup(args: &[String]) -> ExitCode {
                     );
                 }
             }
-            ExitCode::SUCCESS
+            moved_or_not(&report.oauth_not_moved)
         }
         Err(e) => {
             eprintln!("error: {e}");
@@ -592,7 +598,7 @@ pub async fn cmd_send(args: &[String]) -> ExitCode {
                     );
                 }
             }
-            ExitCode::SUCCESS
+            moved_or_not(&report.oauth_not_moved)
         }
         Ok(Err(e)) => {
             eprintln!("error: {e}");
@@ -636,6 +642,18 @@ pub async fn cmd_receive(args: &[String]) -> ExitCode {
             eprintln!("error: {e}");
             ExitCode::from(1)
         }
+    }
+}
+
+/// Fails, naming each route, if a token was sent and is still stored here.
+fn moved_or_not(kept: &[NotMoved]) -> ExitCode {
+    for token in kept {
+        eprintln!("error: '{}' was not moved: {}", token.route, token.reason);
+    }
+    if kept.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
     }
 }
 

@@ -69,7 +69,7 @@ pub async fn dispatch(args: Vec<String>) -> ExitCode {
         "grant" => cmd_grant(&args[1..]).await,
         "pull" => sync::cmd_hub_pull(&args[1..]).await,
         "push" => sync::cmd_hub_push(&args[1..]).await,
-        "backup" => sync::cmd_local_backup(&args[1..]),
+        "backup" => sync::cmd_local_backup(&args[1..]).await,
         "restore" => sync::cmd_local_restore(&args[1..]),
         "send" => sync::cmd_send(&args[1..]).await,
         "receive" => sync::cmd_receive(&args[1..]).await,

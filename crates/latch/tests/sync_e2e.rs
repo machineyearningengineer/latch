@@ -135,7 +135,11 @@ fn seed_local_oauth_route(
     };
     let json = serde_json::to_vec(&token_set).unwrap();
     let ct = mk.seal(&acct.id, &json).unwrap();
-    store.put_or_cas_secret(acct.id, None, &ct, now).unwrap();
+    store
+        .put_or_cas_secret(acct.id, None, &ct, now)
+        .unwrap()
+        .stored()
+        .unwrap();
     acct.id
 }
 
@@ -463,6 +467,7 @@ async fn local_backup_restore_and_spake2_peer_transfer_oauth_guard_e2e() {
             &archive,
             &LocalExportOptions::default()
         )
+        .await
         .is_err()
     );
     let exp = create_local_backup(
@@ -472,6 +477,7 @@ async fn local_backup_restore_and_spake2_peer_transfer_oauth_guard_e2e() {
         &archive,
         &LocalExportOptions::default(),
     )
+    .await
     .unwrap();
     assert_eq!(exp.static_keys_exported, 1);
     assert!(exp.oauth_moved.is_empty());

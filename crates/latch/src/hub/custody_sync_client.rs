@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -14,6 +15,7 @@ use zeroize::Zeroizing;
 
 use crate::config::{RouteKind, StatePaths, UserConfig};
 use crate::custody::crypto::MasterKey;
+use crate::custody::moving::Moving;
 use crate::custody::oauth::now_unix_ms;
 use crate::hub::custody_sync::{
     CredentialKind, HubCustodyPushRequest, HubCustodyPushResponse, HubMetaPullResponse,
@@ -26,6 +28,8 @@ use crate::presets::PresetRegistry;
 use crate::store::Store;
 
 const MAX_SYNC_PRESETS: usize = 32;
+/// How long a push may take, from connecting to the Hub's answer.
+const PUSH_TIMEOUT: Duration = Duration::from_secs(25);
 const MAX_PRESET_FILE_BYTES: usize = 64 * 1024;
 
 /// Client helper: pulls non-secret metadata & custom presets from paired Hub `hub_alias`.
@@ -89,7 +93,7 @@ pub async fn pull_hub_metadata(
 /// Client helper: pushes local routes (and credentials) up to paired Hub `hub_alias`.
 ///
 /// For `oauth2` routes, hands off custody by deleting the local refresh token once the Hub
-/// confirms receipt (unless `keep_oauth == true`).
+/// confirms receipt (unless `keep_oauth == true`). No token is refreshed meanwhile.
 pub async fn push_routes_to_hub(
     paths: &StatePaths,
     master_key: &MasterKey,
@@ -100,22 +104,77 @@ pub async fn push_routes_to_hub(
 ) -> Result<LocalPushReport, String> {
     let mut sess = load_paired_session_or_err(paths, master_key, hub_alias)?;
     let cfg = UserConfig::load(&paths.config_file).map_err(|e| e.to_string())?;
+    let filter_set: BTreeSet<&str> = route_filter.iter().map(String::as_str).collect();
+    let chosen = |key: &str| filter_set.is_empty() || filter_set.contains(key);
+    let mut moving = if dry_run {
+        Moving::default()
+    } else {
+        Moving::lock(paths, cfg.routes.keys().filter(|k| chosen(k))).await?
+    };
+    let specs = push_specs(paths, master_key, &cfg, route_filter, dry_run, &mut moving)?;
+    if specs.is_empty() {
+        return Err("no pushable HTTP/MCP routes matched locally".to_owned());
+    }
+
+    let response = send_custody_push(
+        &sess,
+        &HubCustodyPushRequest {
+            dry_run,
+            routes: specs,
+        },
+    )
+    .await?;
+
+    let mut oauth_handed_off = Vec::new();
+    let mut oauth_not_moved = Vec::new();
+    let mut oauth_kept_local = Vec::new();
+    if !dry_run {
+        if keep_oauth {
+            oauth_kept_local = moving.sent();
+        } else {
+            let sealed = |route: &str| {
+                let mut results = response.results.iter();
+                results.any(|r| r.key == route && r.secret_sealed)
+            };
+            (oauth_handed_off, oauth_not_moved) = moving.settle(paths, sealed);
+        }
+        sess.routes = response.routes.clone();
+        save_sealed_hub_session(&paths.root, master_key, &sess).map_err(|e| e.to_string())?;
+    }
+
+    Ok(LocalPushReport {
+        alias: hub_alias.to_owned(),
+        dry_run,
+        response,
+        oauth_handed_off,
+        oauth_not_moved,
+        oauth_kept_local,
+    })
+}
+
+/// The chosen routes with their credentials, as the Hub takes them. `moving` learns which OAuth
+/// tokens these are.
+fn push_specs(
+    paths: &StatePaths,
+    master_key: &MasterKey,
+    cfg: &UserConfig,
+    route_filter: &[String],
+    dry_run: bool,
+    moving: &mut Moving,
+) -> Result<Vec<PushRouteSpec>, String> {
     let store = Store::open(&paths.db_file).map_err(|e| e.to_string())?;
     let owner_id = store
         .ensure_local_owner(now_unix_ms())
         .map_err(|e| e.to_string())?;
     let presets = PresetRegistry::load(Some(&paths.root.join("presets")), None);
-
-    let filter_set: BTreeSet<&str> = route_filter.iter().map(String::as_str).collect();
     let mut specs = Vec::new();
-    let mut oauth_account_ids: Vec<(String, [u8; 16])> = Vec::new();
 
     for (route_key, route_cfg) in &cfg.routes {
-        if !filter_set.is_empty() && !filter_set.contains(route_key.as_str()) {
+        if !route_filter.is_empty() && !route_filter.contains(route_key) {
             continue;
         }
         let Some(url) = route_cfg.url.as_deref() else {
-            if !filter_set.is_empty() {
+            if !route_filter.is_empty() {
                 return Err(format!(
                     "route '{route_key}' is a local stdio server with no HTTP url and cannot be pushed to a remote Hub"
                 ));
@@ -133,6 +192,14 @@ pub async fn push_routes_to_hub(
         let (cred_kind, secret_value, issuer, token_origin, config_json) = if let Some(a) = acct {
             let unsealed: Option<Zeroizing<String>> = match store.get_secret(a.id) {
                 Ok(Some(row)) => {
+                    if a.parsed_kind() == Some(RouteKind::Oauth2)
+                        && !dry_run
+                        && !moving.sends(a.id, &row.ciphertext)
+                    {
+                        return Err(format!(
+                            "a login for '{route_key}' was stored just now; push again"
+                        ));
+                    }
                     let plain = master_key
                         .unseal(&a.id, &row.ciphertext)
                         .map_err(|e| format!("failed unsealing '{route_key}': {e}"))?;
@@ -143,9 +210,6 @@ pub async fn push_routes_to_hub(
                 Ok(None) => None,
                 Err(e) => return Err(e.to_string()),
             };
-            if a.parsed_kind() == Some(RouteKind::Oauth2) && unsealed.is_some() {
-                oauth_account_ids.push((route_key.clone(), a.id));
-            }
             if let Some(ref txt) = unsealed
                 && a.parsed_kind() == Some(RouteKind::ApiKey)
                 && let Ok(parsed_key) = serde_json::from_str::<crate::add::ApiKeySecret>(txt)
@@ -195,41 +259,7 @@ pub async fn push_routes_to_hub(
         });
     }
 
-    if specs.is_empty() {
-        return Err("no pushable HTTP/MCP routes matched locally".to_owned());
-    }
-
-    let response = send_custody_push(
-        &sess,
-        &HubCustodyPushRequest {
-            dry_run,
-            routes: specs,
-        },
-    )
-    .await?;
-
-    let mut oauth_handed_off = Vec::new();
-    let mut oauth_kept_local = Vec::new();
-    if !dry_run {
-        for (rk, acct_id) in oauth_account_ids {
-            if keep_oauth {
-                oauth_kept_local.push(rk);
-            } else {
-                let _ = store.delete_secret(acct_id);
-                oauth_handed_off.push(rk);
-            }
-        }
-        sess.routes = response.routes.clone();
-        save_sealed_hub_session(&paths.root, master_key, &sess).map_err(|e| e.to_string())?;
-    }
-
-    Ok(LocalPushReport {
-        alias: hub_alias.to_owned(),
-        dry_run,
-        response,
-        oauth_handed_off,
-        oauth_kept_local,
-    })
+    Ok(specs)
 }
 
 /// Client helper: pushes a single route/credential directly to a Hub (remote intake — never writes
@@ -254,7 +284,17 @@ pub async fn push_single_route_to_hub(
     Ok(resp)
 }
 
+/// Bounded, as the tokens in `req` can't be refreshed until this returns.
 async fn send_custody_push(
+    sess: &PairedHubSession,
+    req: &HubCustodyPushRequest,
+) -> Result<HubCustodyPushResponse, String> {
+    tokio::time::timeout(PUSH_TIMEOUT, send_push(sess, req))
+        .await
+        .unwrap_or_else(|_| Err("the hub did not answer the custody push in time".to_owned()))
+}
+
+async fn send_push(
     sess: &PairedHubSession,
     req: &HubCustodyPushRequest,
 ) -> Result<HubCustodyPushResponse, String> {

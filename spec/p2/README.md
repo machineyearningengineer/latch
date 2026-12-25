@@ -10,28 +10,31 @@ in PLAN L7.
 | [p2.qnt](p2.qnt) | What latch does today | Yes, both `latch hub push` and `latch send --move-oauth` |
 | [p2_fenced.qnt](p2_fenced.qnt) | A design with fencing and durable transfer IDs | **No. It is not built** |
 
-**Today a move can leave two machines refreshing one token, or no machine
-with a token that works.** The replay reproduces both against latch's own code
-(#182, #183). The design has neither problem, in any state within its bounds.
+**A move whose reply is lost can leave two machines refreshing one token, and
+repeating it can leave no machine with a token that works.** The replay
+reproduces both against latch's own code (#183). The design has neither
+problem, in any state within its bounds.
 
 - **Owner:** lane M. **Version:** 1.
 - **Rule:** a pull request that changes modelled behaviour updates the model,
   this file and the driver [`spec/connect/tests/p2.rs`](../connect/tests/p2.rs)
   together.
-- **Whose code:** no lane in `docs/LANES.md` owns `hub/custody_sync*.rs`,
-  `local_clone.rs` or `peer_transfer.rs`, so the lane that takes #182 and
-  #183 takes the design. It does not govern F1 or F2: they move login jars,
-  which is P5.
+- **Whose code:** lane M owns `hub/custody_sync*.rs`, `local_clone.rs`,
+  `peer_transfer.rs` and `custody/moving.rs`, and builds the design. It does
+  not govern F1 or F2: they move login jars, which is P5.
 
 ## What latch does today
 
 From `hub/custody_sync.rs`, `hub/custody_sync_client.rs`, `local_clone.rs`,
-`peer_transfer.rs` and `custody/refresh.rs`:
+`peer_transfer.rs`, `custody/moving.rs` and `custody/refresh.rs`:
 
-- **Read.** The source reads its stored token, without the refresh lock.
+- **Read.** The source takes the account's refresh lock, waiting for a refresh
+  under way, and reads its stored token. It holds the lock until the move
+  ends, so no refresh starts meanwhile. `latch send` reads once a receiver has
+  paired.
 - **Activate.** The destination stores what it was sent over whatever it
   holds, and may refresh it from then on.
-- **Confirm.** The source reads the reply and deletes what it stores by then.
+- **Confirm.** The source reads the reply and deletes the token it sent.
 - **Lost reply.** The source reports an error and keeps its token.
 - **Refresh.** The provider retires the old token as it issues the new one.
   The new one replaces the stored token only if that has not changed.
@@ -40,14 +43,14 @@ From `hub/custody_sync.rs`, `hub/custody_sync_client.rs`, `local_clone.rs`,
 
 | Property | Meaning |
 |---|---|
-| `cleanMove` | While no reply has been lost and the source has not refreshed during a move, at most one side holds a token outside a move, somebody has one that works, and the provider has refused nothing. |
+| `cleanMove` | While no reply has been lost, at most one side holds a token outside a move, somebody has one that works, and the provider has refused nothing. |
 | `storedExists` | Nobody holds a token the provider has not issued. |
 
 Two properties custody needs do **not** hold:
 
 | Property | Broken by | Issue |
 |---|---|---|
-| `possession`: somebody has a token that works, or a refresh is about to store one | the source refreshing between the read and the delete; or a move repeated after a lost reply | #182, #183 |
+| `possession`: somebody has a token that works, or a refresh is about to store one | a move repeated after a lost reply | #183 |
 | `oneAuthority`: outside a move, at most one side holds a token it will refresh | a lost reply | #183 |
 
 ## The design
@@ -87,13 +90,13 @@ CI (`.github/workflows/p2.yml`) runs all of them, for both models, on pull
 requests that change the models, the driver or the code they model.
 
 - **Every state.** `quint verify` with TLC visits every state within the
-  bounds: 8,002 for `p2.qnt` and 8,659 for `p2_fenced.qnt`. The number of
+  bounds: 2,736 for `p2.qnt` and 8,659 for `p2_fenced.qnt`. The number of
   steps is not bounded.
 - **Observations.** States that some trace must reach: for `p2.qnt` the two
   known bugs, a finished move, and a refresh after it; for the design an
   undecided transfer, a taken one the source has not read, a cancel that
   worked, one that came too late, and custody that came back.
-- **Mutants.** `mutants.mjs` breaks one rule at a time. All 17 are caught, 15
+- **Mutants.** `mutants.mjs` breaks one rule at a time. All 18 are caught, 16
   by a scenario and 2 (`give-up`, `any-answer`) by the random `SAFETY` run.
 - **Replay (Quint Connect).** For each way of moving a token, 100 traces of up
   to 16 steps from a pinned seed and 100 random ones, comparing `s.latch`
@@ -103,6 +106,8 @@ requests that change the models, the driver or the code they model.
   tests, without Quint. Those named `known_bug` **record what latch does
   wrong**, each with its trace. They fail once latch is fixed, and the fix
   replaces them with tests of the correct result.
+- **Waiting.** Four more tests check that a request needing a refresh waits
+  while the token moves, and that a move waits for a refresh under way.
 
 ### The driver
 
@@ -112,11 +117,11 @@ running Hub, or a second laptop's state.
 
 | Action | Driver call |
 |---|---|
-| `read` | `push_routes_to_hub`, until it connects; or `start_peer_transfer_server` |
-| `activate` | the relay passes the request and holds the reply, until the Hub's database has the token; or `receive_peer_transfer`, whose acknowledgement the relay holds |
+| `read` | `push_routes_to_hub`, until it connects; or `start_peer_transfer_server` and `receive_peer_transfer`, until the bundle is sent, which the relay holds |
+| `activate` | the relay passes the request and holds the reply, until the Hub's database has the token, or the receiver reports it and the relay holds its acknowledgement |
 | `ack` | the relay passes the reply; the source must report the move |
 | `lose` | the relay closes both connections; the source must report an error |
-| `drop` | the relay closes before passing anything; for a laptop transfer, nobody pairs |
+| `drop` | the relay closes before passing the token |
 | `ask(h)` | `RefreshCoordinator::get_or_refresh_bearer`, until the provider has decided; the Hub's own coordinator on the Hub |
 | `store(h)` | the provider's answer arrives and the call ends |
 
@@ -128,9 +133,9 @@ running Hub, or a second laptop's state.
 ## Known gaps
 
 - **Not replayed:** the design.
-- **Not modelled, found by reading the code (#182):** a store that reports a
-  conflict is taken as done, and an error deleting the source's token is
-  ignored.
+- **Not modelled, tested in `custody/moving.rs`:** a login on the source while
+  its token moves, whose new token stays; and a source that can't delete its
+  token, which is reported as not moved.
 - **Not modelled:** an archive from `latch backup --move-oauth`, which can be
   restored on two machines (#183); `latch login --hub`, which keeps the
   token only in a temporary database on the laptop; a provider that revokes the whole session when a

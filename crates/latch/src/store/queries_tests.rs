@@ -163,5 +163,5 @@ fn gate_sql_all_registered_queries_indexed() {
         .chain(crate::store::queries_browser::BROWSER_LEASE_QUERIES)
         .filter(|q| q.explainable)
         .count();
-    assert_eq!(plans.len(), 61 + added + 13);
+    assert_eq!(plans.len(), 61 + added + 14);
 }
