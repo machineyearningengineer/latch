@@ -7,6 +7,7 @@ mod doctor;
 mod hub;
 mod hub_ops;
 mod inbox;
+mod login_args;
 mod m2;
 mod mcp;
 mod oidc;
@@ -250,6 +251,12 @@ async fn cmd_import(args: &[String]) -> ExitCode {
                 report.imported.len(),
                 src_path.display()
             );
+            for name in report.needs_client_secret {
+                eprintln!(
+                    "{name}: its client secret was not copied; enter it with: {} login {name} --client-secret-stdin",
+                    brand::APP_NAME
+                );
+            }
             for (name, reason) in report.skipped {
                 eprintln!("skipped {name}: {reason}");
             }
@@ -267,33 +274,28 @@ async fn cmd_login(args: &[String]) -> ExitCode {
         eprintln!("error: {err}");
         return ExitCode::from(2);
     }
-    let target_hub = crate::cli::hub::flag_value(args, "--hub");
-    let url_override = crate::cli::hub::flag_value(args, "--url");
-    let route = {
-        let mut i = 0;
-        let mut found = None;
-        while i < args.len() {
-            if matches!(args[i].as_str(), "--hub" | "--url") {
-                i += 2;
-                continue;
-            }
-            if !args[i].starts_with('-') {
-                found = Some(args[i].clone());
-                break;
-            }
-            i += 1;
+    let login = match login_args::parse(args) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
         }
-        found
     };
-    let Some(route) = route else {
-        eprintln!(
-            "usage: {} login <server> [--hub <alias>] [--url <https://...>]",
-            brand::APP_NAME
-        );
-        return ExitCode::from(2);
+    let client_secret = if login.client_secret_stdin {
+        match login_args::read_client_secret(&login.route) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        None
     };
-    if let Some(hub_alias) = target_hub {
-        return sync::cmd_login_to_hub(&route, &hub_alias, url_override.as_deref()).await;
+    let route = login.route;
+    if let Some(hub_alias) = login.hub {
+        return sync::cmd_login_to_hub(&route, &hub_alias, login.url.as_deref(), client_secret)
+            .await;
     }
     let route = &route;
     let paths = match StatePaths::resolve() {
@@ -392,6 +394,7 @@ async fn cmd_login(args: &[String]) -> ExitCode {
         &account,
         url,
         &static_cfg,
+        client_secret,
         &prompt,
         route_cfg.allows_loopback(),
     )
@@ -597,7 +600,7 @@ fn print_usage() {
            {app} add [routes...] --web [--hub <alias>] | <name> [--hub <alias>] [--api-key-stdin] | --from-env <.env>\n  \
            {app} run [--profile <name>] [--hub <alias>] [--budget <amount>] [--route <r>] -- <cmd>\n  \
            {app} mcp <list|call|serve|nanocode> [--servers <a,b>] [--profile <name>] [--compact] [--json]\n  \
-           {app} login <server> [--hub <alias>] [--url <url>]\n  \
+           {app} login <server> [--hub <alias>] [--url <url>] [--client-secret-stdin]\n  \
            {app} gate --enroll | --unenroll\n  \
            {app} inbox [pair | devices | unpair <kid> | off]\n  \
            {app} gate [gate-id] [--deny] [--yes] [--remember] [-v] [--json]\n  \
