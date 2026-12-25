@@ -21,7 +21,7 @@ use tokio::sync::watch;
 use super::describe::{self, Described};
 use super::hosts::relay_host;
 use super::shape::{GENERATION, MAX_LINE, Tool, bytes, capabilities, generation, name, opaque};
-use super::{ProviderKey, decisions, receipt};
+use super::{ProviderKey, decisions, passkey, receipt};
 use crate::browser_policy::{self, BrowserPolicyError};
 use crate::custody::oauth::now_unix_ms;
 use crate::pipe::mcp::stdio::io::{Line, read_line};
@@ -36,7 +36,10 @@ const SYNC: &str = "seam.sync";
 const CALLER_META: &str = "seam.caller_meta";
 
 /// What latch speaks here, in its order.
-const CAPABILITIES: [&str; 4] = ["seam.core", CAPABILITY, SYNC, CALLER_META];
+const CAPABILITIES: [&str; 5] = ["seam.core", CAPABILITY, SYNC, CALLER_META, PASSKEYS];
+
+/// What a relay host names if it holds passkeys for agents.
+const PASSKEYS: &str = "seam.passkey";
 
 /// The context both proofs start with (SEAM, Signatures).
 const CONTEXT: &[u8] = b"latch-seam/v1/provider\0";
@@ -194,6 +197,7 @@ impl Provider {
             id,
             syncs: agreed(SYNC),
             callers: agreed(CALLER_META),
+            passkeys: agreed(PASSKEYS),
             host_kid: auth.host_kid,
             sent,
             answered: BTreeSet::new(),
@@ -448,6 +452,8 @@ struct Channel {
     /// Whether both sides speak `seam.caller_meta`.
     callers: bool,
     host_kid: String,
+    /// Whether this relay host also speaks [`PASSKEYS`].
+    passkeys: bool,
     /// The newest log entry this relay host has been told of.
     sent: i64,
     /// The gates whose answers this relay host has been sent.
@@ -486,7 +492,20 @@ impl Channel {
                     .filter_map(|g| browser_policy::approval(&self.key, g))
                     .map(|approval| json!({"type": "approval", "approval": approval})),
             );
-            self.answered = gates.into_iter().map(|g| g.request_id).collect();
+            let mut answered: BTreeSet<_> = gates.into_iter().map(|g| g.request_id).collect();
+            if self.passkeys {
+                for (gate, verified) in self.store.answered_passkeys(&self.host_kid, now_ms)? {
+                    let ends = browser_policy::approval_ends(&gate);
+                    if !self.answered.contains(&gate.request_id)
+                        && ends.is_some_and(|ends| now_ms < ends)
+                        && let Some(approval) = passkey::approval(&self.key, &gate, verified)
+                    {
+                        frames.push(json!({"type": "passkey_approval", "approval": approval}));
+                    }
+                    answered.insert(gate.request_id);
+                }
+            }
+            self.answered = answered;
             frames.extend(self.granted()?);
         }
         if beat && pinned {
@@ -535,6 +554,7 @@ impl Channel {
                 Ok((vec![taken.unwrap_or_else(|tag| about(tag, id))], true))
             }
             Some("receipt_answer") => refuse(receipt::unasked(&line, &shape)),
+            Some("passkey_request") if self.passkeys => self.passkey(&line, &shape, now_ms),
             Some("member_request") if self.syncs => match MemberRequest::decode(&line) {
                 Ok((kid, label)) => self.member_request(kid, &label, now_ms),
                 Err(tag) => refuse(tag),
@@ -574,6 +594,23 @@ impl Channel {
             }
             Err(BrowserPolicyError::Store(e)) => Err(e),
             Err(_) => refuse(INVALID),
+        }
+    }
+
+    /// Asks a person about a sign-in with an agent passkey. Their answer follows from
+    /// [`Self::look`], so a request that gets no error gets no reply now.
+    fn passkey(&mut self, line: &[u8], shape: &Value, now_ms: i64) -> Result<Frames, StoreError> {
+        let refuse = |tag| Ok((vec![about(tag, &shape["ceremony"]["operation_id"])], true));
+        if self.store.relay_host(&self.host_kid)?.is_none() {
+            return refuse("auth.unknown_key");
+        }
+        match passkey::ask(&self.store, &self.host_kid, line, shape, now_ms)? {
+            Ok(id) => {
+                // It asked again, so it may have lost the person's answer too.
+                self.answered.remove(&id);
+                Ok((Vec::new(), true))
+            }
+            Err(tag) => refuse(tag),
         }
     }
 

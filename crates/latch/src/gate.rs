@@ -12,7 +12,7 @@ use tokio::sync::Notify;
 
 use crate::action_card::{ActionCard, stderr_supports_color};
 use crate::browser_card;
-use crate::browser_policy::{self, BrowserPolicyError};
+use crate::browser_policy::{self, BrowserPolicyError, By};
 use crate::custody::oauth::now_unix_ms;
 use crate::process::{command_line, descends_from, parent_pid};
 use crate::store::m2::GateStatus;
@@ -431,6 +431,7 @@ impl GateBroker {
         let store = Store::open(&self.db_path)?;
         store.ensure_browser_tables()?;
         let now = now_unix_ms();
+        let mut by = By::Person;
         if approve {
             self.ensure_operator(peer)?;
             let gate = store
@@ -438,9 +439,11 @@ impl GateBroker {
                 .ok_or(BrowserPolicyError::AlreadySettled)?;
             let challenge = browser_card::challenge(&gate, remember, &[], 0);
             let id = uuid::Uuid::parse_str(request_id)?;
-            crate::presence::check_browser(&self.db_path, id, &challenge)?;
+            if crate::presence::check_browser(&self.db_path, id, &challenge)? {
+                by = By::Verified;
+            }
         }
-        browser_policy::answer(&store, request_id, approve, remember, now)?;
+        browser_policy::answer_by(&store, request_id, approve, remember, by, now)?;
         Ok(())
     }
 

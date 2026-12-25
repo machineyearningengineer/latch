@@ -14,8 +14,8 @@ the revocation log and never receives a jar. It is P5 in SEAM.md.
   [spec/connect/tests/p5.rs](../connect/tests/p5.rs): which devices may sync,
   removal, and what the relay host hears of either
   ([latch's driver](#latchs-driver)). Relay replays the extension and the
-  host's import in its own repository. The [agent passkey](#agent-passkey)
-  model is not replayed yet.
+  host's import, and the [agent passkey](#agent-passkey) model, in its own
+  repository.
 - The agent passkey's one-assertion window is the second part of P5, in its
   own model, [passkey.qnt](passkey.qnt): see [Agent passkey](#agent-passkey).
 
@@ -93,7 +93,7 @@ node spec/p5/mutants.mjs
 ```
 
 CI (`.github/workflows/p5.yml`) runs all of them on pull requests that change
-the models or their tools, and weekly on main. On a machine where
+the models, their tools or the latch code they replay, and weekly on main. On a machine where
 another checkout may run `quint verify` at the same time, pass
 `--server-endpoint localhost:PORT` (and `QUINT_SERVER=localhost:PORT` to
 `mutants.mjs`) with a port of your own: by default every run uses the
@@ -369,7 +369,8 @@ node spec/p5/passkey-mutants.mjs
   item's wording, receipts, and the browser extension that carries requests to
   the signer.
 
-Driver (lane I2, against the real signer, #97):
+Relay's CI replays this model against its real signer: its `spec/p5` holds a copy of
+`passkey.qnt`, and its `src/passkey/p5.rs` is the driver.
 
 | Action | Call |
 |---|---|
@@ -387,11 +388,10 @@ Driver (lane I2, against the real signer, #97):
 | `s.armedAp`, `s.stored`, `s.pending`, `s.revoked`, `s.now` | Relay's armed approval, stored counter, unseen events, revoke state and clock |
 | `s.cer` | The test page's live ceremonies |
 
-`asserts`, `nAsserts`, `lastCtr`, `ctrReused`, `afterRevoke` and `expAt` (each approval's expiry as approved) are ghosts. Not
-replayed yet: I1 made a test prototype only.
+`asserts`, `nAsserts`, `lastCtr`, `ctrReused`, `afterRevoke` and `expAt` (each approval's expiry as approved) are ghosts.
 
-`arm` and `assertion` are one uninterrupted step in the signer, so the driver
-needs a fault point between them for `crash`. The model also allows a tick, a
-cancel or a revoke there, and lets another ceremony with the same challenge
-take the signature. I2 says how the driver treats those traces, and counts
-any it skips.
+`arm` and `assertion` are one uninterrupted step for Relay. The driver calls the signer's two
+halves apart, so a crash, a tick, a cancel or a revoke can fall between them as the model
+allows, and no trace is skipped. It gives two ceremonies with the same challenge the same
+request ID and browser run, so only the approval's one use keeps them apart. One scenario,
+which sets a state by hand to test a property, has nothing to replay.

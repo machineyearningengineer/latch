@@ -108,8 +108,49 @@ impl Store {
         approval_id: &str,
     ) -> Result<bool, StoreError> {
         let key = params![host_kid, operation_id, approval_id];
-        let mut stmt = self.conn.prepare_cached(q::SELECT_ISSUED_APPROVAL)?;
-        Ok(stmt.exists(key)?)
+        for sql in [q::SELECT_ISSUED_APPROVAL, q::SELECT_ISSUED_PASSKEY_APPROVAL] {
+            if self.conn.prepare_cached(sql)?.exists(key)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Ties a gate just recorded to the passkey sign-in of `host_kid` it asks about.
+    pub(crate) fn insert_passkey_gate(
+        &self,
+        request_id: &str,
+        host_kid: &str,
+        operation_id: &str,
+    ) -> Result<(), StoreError> {
+        let row = params![request_id, host_kid, operation_id];
+        self.conn.execute(q::INSERT_PASSKEY_GATE, row)?;
+        Ok(())
+    }
+
+    /// The gate this relay host's passkey sign-in opened, settled or not.
+    pub(crate) fn passkey_gate_of(
+        &self,
+        host_kid: &str,
+        operation_id: &str,
+    ) -> Result<Option<BrowserGate>, StoreError> {
+        let key = params![host_kid, operation_id];
+        let mut stmt = self.conn.prepare_cached(q::SELECT_PASSKEY_GATE)?;
+        Ok(stmt.query_row(key, gate_row).optional()?)
+    }
+
+    /// This relay host's unexpired passkey sign-ins that a person has answered and that have not
+    /// ended, except those of a lease revoked since. Each with whether the person was verified.
+    pub(crate) fn answered_passkeys(
+        &self,
+        host_kid: &str,
+        now_ms: i64,
+    ) -> Result<Vec<(BrowserGate, bool)>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(q::LIST_ANSWERED_PASSKEYS)?;
+        let rows = stmt.query_map(params![host_kid, now_ms], |r| {
+            Ok((gate_row(r)?, r.get(18)?))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     pub(crate) fn log_browser_decision(&self, d: &BrowserDecision) -> Result<(), StoreError> {
