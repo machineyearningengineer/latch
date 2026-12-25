@@ -58,6 +58,9 @@ jobs:
       - name: Test that a push service that never answers cannot freeze the inbox page
         run: node crates/latch/src/hub/inbox/inbox_test.mjs
 
+      - name: Test that the intake page reads .env values as the command line does
+        run: node crates/latch/src/web_intake_test.mjs
+
       - name: Run cargo xtask gate (locked)
         run: cargo xtask gate --locked
 
