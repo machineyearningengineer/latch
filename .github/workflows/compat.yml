@@ -56,7 +56,7 @@ jobs:
         if: steps.relay.outputs.run
         run: |
           scripts/ci/native-deps.sh
-          cargo build --locked -p latch --example provider
+          cargo build --locked -p latch-cli --example provider
       - name: Relay's shared suite against latch
         if: steps.relay.outputs.run
         working-directory: relay
