@@ -3,9 +3,11 @@
 //! `latch-seam` defines these messages and is not published, so latch writes them here and its
 //! tests read them back with that crate.
 
+pub mod channel;
 pub mod hosts;
 pub(crate) mod lease_wire;
 pub mod leases;
+mod shape;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -28,6 +30,7 @@ fn key_id(public: &[u8; 32]) -> String {
 }
 
 /// The provider's signing key. A relay host pins its public half at pairing.
+#[derive(Clone)]
 pub struct ProviderKey(SigningKey);
 
 impl ProviderKey {
@@ -49,6 +52,11 @@ impl ProviderKey {
         key_id(&self.public())
     }
 
+    /// Signs `message`, which starts with a context of its own (SEAM, Signatures).
+    fn sign(&self, message: &[u8]) -> String {
+        URL_SAFE_NO_PAD.encode(self.0.sign(message).to_bytes())
+    }
+
     /// Signs `payload` as an envelope that is good only as a `payload_type`.
     #[must_use]
     pub fn envelope(&self, payload_type: &str, payload: &Value) -> Value {
@@ -64,7 +72,7 @@ impl ProviderKey {
             "payload_type": payload_type,
             "kid": self.id(),
             "payload": URL_SAFE_NO_PAD.encode(&payload),
-            "sig": URL_SAFE_NO_PAD.encode(self.0.sign(&signed).to_bytes()),
+            "sig": self.sign(&signed),
         })
     }
 }
