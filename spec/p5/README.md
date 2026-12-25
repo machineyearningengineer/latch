@@ -93,7 +93,7 @@ node spec/p5/mutants.mjs
 ```
 
 CI (`.github/workflows/p5.yml`) runs all of them on pull requests that change
-the models or their tools, and weekly on main. On a machine where
+the models, their tools or the latch code they replay, and weekly on main. On a machine where
 another checkout may run `quint verify` at the same time, pass
 `--server-endpoint localhost:PORT` (and `QUINT_SERVER=localhost:PORT` to
 `mutants.mjs`) with a port of your own: by default every run uses the
