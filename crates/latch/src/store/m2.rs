@@ -158,19 +158,12 @@ impl Store {
         root_lease_id: [u8; 16],
         now_ms: i64,
     ) -> Result<usize, StoreError> {
-        let count = self.conn.execute(
-            queries::REVOKE_LEASE_BY_ROOT,
-            params![now_ms, root_lease_id.as_slice()],
-        )?;
-        Ok(count)
+        self.revoke_leases_and_browsers(queries::REVOKE_LEASE_BY_ROOT, root_lease_id, now_ms)
     }
 
     /// Revokes a single lease by ID.
     pub fn revoke_lease_by_id(&self, id: [u8; 16], now_ms: i64) -> Result<bool, StoreError> {
-        let count = self
-            .conn
-            .execute(queries::REVOKE_LEASE_BY_ID, params![now_ms, id.as_slice()])?;
-        Ok(count > 0)
+        Ok(self.revoke_leases_and_browsers(queries::REVOKE_LEASE_BY_ID, id, now_ms)? > 0)
     }
 
     /// Creates a pending gate for `(lease_id, request_digest)` if absent, returning the row.

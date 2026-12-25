@@ -21,8 +21,8 @@ use crate::custody::refresh::RefreshCoordinator;
 use crate::daemon::ipc::ActiveLeaseSummary;
 use crate::gate::GateBroker;
 use crate::presets::PresetRegistry;
-use crate::store::Store;
 use crate::store::m2::{BudgetScopeKind, NewLease};
+use crate::store::{Store, StoreError};
 use crate::upstream::AuthorizedHttpClient;
 
 const GATE_WAIT_TIMEOUT: Duration = Duration::from_secs(600);
@@ -275,7 +275,10 @@ impl HttpProxyState {
     }
 
     /// Revokes a lease immediately, firing its `tokio::sync::watch` abort channel (<100ms).
-    pub fn revoke_lease(&self, lease_id: [u8; 16]) -> bool {
+    ///
+    /// # Errors
+    /// Returns `StoreError` when the store did not record it. What this proxy holds is cut anyway.
+    pub fn revoke_lease(&self, lease_id: [u8; 16]) -> Result<bool, StoreError> {
         let token = self
             .token_by_lease_id
             .lock()
@@ -294,13 +297,9 @@ impl HttpProxyState {
         }
         // After the signal, so an exchange in flight sees it and caches nothing.
         self.oidc.purge(&[lease_id]);
-        if let Ok(store) = Store::open(&self.paths.db_file)
-            && let Ok(n) = store.revoke_lease_by_root(lease_id, now_unix_ms())
-            && n > 0
-        {
-            revoked = true;
-        }
-        revoked
+        let stored =
+            Store::open(&self.paths.db_file)?.revoke_lease_by_root(lease_id, now_unix_ms())?;
+        Ok(revoked || stored > 0)
     }
 
     /// Signals each lease here that the store records as revoked, until
@@ -340,16 +339,20 @@ impl HttpProxyState {
                 .await
                 .unwrap_or_default();
                 for id in revoked {
-                    state.revoke_lease(id);
+                    // The store has it already; this cuts what the proxy holds.
+                    let _ = state.revoke_lease(id);
                 }
             }
         });
     }
 
     /// Revokes every active lease whose route scope includes `route` (<100 ms stream kill).
-    pub fn revoke_leases_for_route(&self, route: &str) -> usize {
+    ///
+    /// # Errors
+    /// Returns the first `StoreError`, after cutting every matching lease here.
+    pub fn revoke_leases_for_route(&self, route: &str) -> Result<usize, StoreError> {
         let Ok(rk) = RouteKey::parse(route) else {
-            return 0;
+            return Ok(0);
         };
         let matching_ids: Vec<[u8; 16]> = {
             let map = self
@@ -364,13 +367,12 @@ impl HttpProxyState {
                 .map(|lease| lease.lease_id)
                 .collect()
         };
-        let mut count = 0usize;
-        for id in matching_ids {
-            if self.revoke_lease(id) {
-                count += 1;
-            }
-        }
-        count
+        let results: Vec<_> = matching_ids
+            .into_iter()
+            .map(|id| self.revoke_lease(id))
+            .collect();
+        let revoked: Vec<bool> = results.into_iter().collect::<Result<_, _>>()?;
+        Ok(revoked.into_iter().filter(|cut| *cut).count())
     }
 
     pub(super) fn lookup_lease(&self, token: &str) -> Option<ActiveLease> {

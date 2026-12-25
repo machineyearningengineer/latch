@@ -17,7 +17,9 @@ mod upstream_sessions;
 pub use calls::CalledTool;
 
 pub use browser::{BrowserGate, BrowserGrant, BrowserRelaxation, RelaxationScope};
-pub use browser_leases::{AgentGrant, BrowserLease, BrowserRevoke, REVOCATION_PAGE, Revocation};
+pub use browser_leases::{
+    AgentGrant, BrowserLease, BrowserRevoke, REVOCATION_PAGE, Revocation, SessionLinks,
+};
 
 use std::path::Path;
 

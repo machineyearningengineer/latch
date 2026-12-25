@@ -382,7 +382,7 @@ async fn m2_http_proxy_attacks_gate_replay_budget_burst_and_sub100ms_revoke() {
     assert!(String::from_utf8_lossy(&first_chunk).contains("\"chunk\":1"));
 
     let revoke_start = Instant::now();
-    assert!(state.revoke_lease(minted.lease_id));
+    assert!(state.revoke_lease(minted.lease_id).unwrap());
     // Stream must terminate with error/EOF in <100 ms (upstream would sleep 5s).
     let next = slow_resp.chunk().await;
     let elapsed = revoke_start.elapsed();

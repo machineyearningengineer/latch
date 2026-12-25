@@ -302,7 +302,7 @@ async fn p0_security_invariants_hub_pivot_empty_scope_child_attenuation_and_revo
     assert!(resp.text().await.unwrap().contains("hub target"));
 
     // 3. `revoke_leases_for_route("openai")` cuts the active lease while preserving the sealed API key.
-    assert_eq!(state.revoke_leases_for_route("openai"), 1);
+    assert_eq!(state.revoke_leases_for_route("openai").unwrap(), 1);
     let store = Store::open(&paths.db_file).unwrap();
     let owner = store.ensure_local_owner(1).unwrap();
     let acct = store.get_account(owner, "openai").unwrap().unwrap();
