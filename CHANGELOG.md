@@ -58,6 +58,9 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - `latch hub serve` stops cleanly on SIGTERM, as on Ctrl-C: it finishes and stores a login refresh that is under way. A second signal stops it at once. The Compose file and the documented `docker run` now allow 60 seconds for this, and mount the folder that holds `hub.toml`, so the Hub can save changes to it. A Hub you already run needs this change in your own file. Keep its master key, because a new one cannot open its data, and follow [these steps](docs/HUB.md#already-running-a-hub-in-a-container).
 - `latch hub backup` replaces the last archive only once the new one is complete. Before, a backup that failed part way, as on a full disk, left a broken file in its place. The disk now needs room for both. An archive mounted as a single file, in a folder latch can't write to, or on a network share that can't confirm a write is still overwritten in place.
 
+### Fixed
+- `latch top` answers while a keep-alive MCP server is in a call. Before, it waited until the call ended.
+
 ### Security
 - A gate on a path (`latch run --gate`, or `gate_paths` in a repo) also covers that path written with percent-escapes. Before, `DELETE /b/%61dmin` skipped a gate on `DELETE /b/admin`, although an upstream reads both as the same path.
 

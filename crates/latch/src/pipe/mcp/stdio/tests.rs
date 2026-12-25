@@ -3,6 +3,8 @@
 use std::time::Duration;
 
 use super::*;
+use crate::custody::crypto::MasterKey;
+use crate::provider::ProviderKey;
 
 /// A child that answers each request in order; it answers a request whose `size` argument is
 /// set with a reply that long, which it writes before reading anything more.
@@ -252,5 +254,24 @@ async fn a_child_that_stops_reading_fails_its_start() {
         "{:?}",
         res.err()
     );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The keep-alive count, which `latch top` shows, never waits for a call that is running.
+#[tokio::test]
+async fn a_running_call_does_not_hold_up_the_count() {
+    let (proc, dir) = sequential_child().await;
+    let key = ProviderKey::from_master(&MasterKey::generate().unwrap());
+    let pool = StdioMcpPool::new(dir.clone(), LeaseIssuer::new("/dev/null".into(), key));
+    let cfg: RouteConfig = serde_json::from_value(json!({"kind": "stdio"})).unwrap();
+    let slot = pool.slot_for("seq", None, &cfg).await;
+    let mut call = slot.lock().await;
+    slot.put(&mut call, proc);
+    let busy = tokio::time::timeout(Duration::from_secs(5), pool.active_keepalive_count());
+    assert_eq!(busy.await.expect("the count waited for the call"), 1);
+    drop(call);
+    assert_eq!(pool.active_keepalive_count().await, 1);
+    pool.shutdown_all().await;
+    assert_eq!(pool.active_keepalive_count().await, 0);
     let _ = std::fs::remove_dir_all(dir);
 }

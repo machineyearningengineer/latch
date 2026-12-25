@@ -714,22 +714,16 @@ impl StdioMcpPool {
         guard.iter().skip(skip).cloned().collect()
     }
 
-    /// Returns the number of currently alive `keep-alive` stdio child processes.
+    /// Returns the number of currently alive `keep-alive` stdio child processes, without waiting
+    /// for one in use, as by a call that takes minutes: it counts as alive.
     pub async fn active_keepalive_count(&self) -> usize {
-        let slots: Vec<Arc<Proc>> = {
-            let map = self.processes.lock().await;
-            map.values().map(|slot| slot.process.clone()).collect()
-        };
-        let mut count = 0;
-        for slot in slots {
-            let mut guard = slot.lock().await;
-            if let Some(proc) = guard.as_mut()
-                && proc.is_alive()
-            {
-                count += 1;
-            }
-        }
-        count
+        let map = self.processes.lock().await;
+        map.values()
+            .filter(|slot| match slot.process.try_lock() {
+                Some(mut guard) => guard.as_mut().is_some_and(StdioProcess::is_alive),
+                None => true,
+            })
+            .count()
     }
 
     /// Busy slots are skipped, never interrupted or waited on by the sweeper.
