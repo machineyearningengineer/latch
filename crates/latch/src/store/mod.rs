@@ -1,9 +1,6 @@
 //! Local SQLite persistence layer backed by STRICT tables and centralized queries.
 
 mod browser;
-mod browser_decisions;
-mod browser_devices;
-mod browser_leases;
 mod calls;
 pub mod custody_moves;
 pub mod inbox;
@@ -11,7 +8,6 @@ pub mod ledger;
 pub mod m2;
 pub mod m4;
 pub mod queries;
-pub mod queries_browser;
 pub mod queries_custody;
 pub mod queries_inbox;
 pub mod schema;
@@ -20,12 +16,10 @@ mod upstream_sessions;
 
 pub use calls::CalledTool;
 
-pub use browser::{BrowserGate, BrowserGrant, BrowserRelaxation, RelaxationScope};
-pub use browser_decisions::{BrowserDecision, BrowserReceipt};
-pub use browser_devices::{Device, MAX_WAITING_DEVICES};
-pub use browser_leases::{
-    AgentGrant, BrowserLease, BrowserRevoke, REVOCATION_PAGE, RelayHost, Revocation, Revoked,
-    SessionLinks, identity_prefix,
+pub use browser::{
+    AgentGrant, BrowserDecision, BrowserGate, BrowserGrant, BrowserLease, BrowserReceipt,
+    BrowserRelaxation, BrowserRevoke, Device, MAX_WAITING_DEVICES, REVOCATION_PAGE,
+    RelaxationScope, RelayHost, Revocation, Revoked, SessionLinks, identity_prefix,
 };
 
 use std::path::Path;
@@ -46,6 +40,10 @@ pub enum StoreError {
     SecretChanged,
     #[error("gate requires valid operator presence for this request (Hub operators use --passkey)")]
     Presence,
+    #[error(
+        "this key was removed, which is final. Give the relay host a new key, then trust that one"
+    )]
+    RelayHostRemoved,
     #[error("delegated lease identity conflicts with stored lineage")]
     LeaseConflict,
     #[error("delegated lease limit reached for this root")]

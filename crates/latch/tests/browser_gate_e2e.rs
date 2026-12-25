@@ -20,9 +20,20 @@ fn store(env: &Env) -> Store {
 
 /// A request of `kind` waiting on a person, as the provider channel records it.
 fn waiting(env: &Env, kind: &str, evidence: Option<Value>) -> String {
+    let class = if evidence.is_some() { "pay" } else { "submit" };
+    // The site of a payment gets no standing grant here.
+    waiting_for(env, class, kind, evidence, kind == "ask" && class != "pay")
+}
+
+fn waiting_for(
+    env: &Env,
+    class: &str,
+    kind: &str,
+    evidence: Option<Value>,
+    grants_standing: bool,
+) -> String {
     let id = uuid::Uuid::now_v7().simple().to_string();
     let now = now_unix_ms();
-    let class = if evidence.is_some() { "pay" } else { "submit" };
     let store = store(env);
     store.ensure_browser_tables().unwrap();
     let gate = BrowserGate {
@@ -38,8 +49,7 @@ fn waiting(env: &Env, kind: &str, evidence: Option<Value>) -> String {
         ticket: "ticket".into(),
         evidence: evidence.map(|e| e.to_string()),
         kind: kind.into(),
-        // The site of a payment gets no standing grant here.
-        grants_standing: kind == "ask" && class != "pay",
+        grants_standing,
         created_at_ms: now,
         expires_at_ms: now + 600_000,
         outcome: None,
@@ -107,6 +117,37 @@ fn a_person_answers_browser_requests_from_the_terminal() {
     assert!(env.run(&["gate", &step, "--deny"]).status.success());
     assert_eq!(outcome(&env, &step).as_deref(), Some("denied"));
 
+    assert!(env.run(&["up", "--stop"]).status.success());
+}
+
+/// A site that asks for Touch ID or a passkey gets no approval from a terminal without one. The
+/// card names the account, and saying no needs nothing.
+#[test]
+fn a_terminal_cannot_vouch_for_a_person_it_did_not_check() {
+    let env = Env::new();
+    assert!(env.run(&["up"]).status.success());
+    let passkey = |required: bool| {
+        let ceremony = json!({"account": "agent@shop.example", "verification_required": required});
+        waiting_for(&env, "passkey", "ask", Some(ceremony), false)
+    };
+    let strict = passkey(true);
+    let listed = env.run(&["gate"]);
+    let listed = String::from_utf8(listed.stdout).unwrap();
+    assert!(
+        listed.contains("codex wants to sign in with its passkey"),
+        "{listed}"
+    );
+    let refused = error(&env.run(&["gate", &strict, "--yes"]));
+    assert!(
+        refused.contains("asks for Touch ID or a passkey"),
+        "{refused}"
+    );
+    assert_eq!(outcome(&env, &strict), None);
+    assert!(env.run(&["gate", &strict, "--deny"]).status.success());
+    let plain = passkey(false);
+    let yes = env.run(&["gate", &plain, "--yes"]);
+    assert!(yes.status.success(), "{yes:?}");
+    assert_eq!(outcome(&env, &plain).as_deref(), Some("approved"));
     assert!(env.run(&["up", "--stop"]).status.success());
 }
 

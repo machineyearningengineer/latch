@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::action_card::ActionCard;
-use crate::browser_card;
+use crate::browser::card;
 use crate::daemon::ipc::CtlResponse;
 use crate::gate::{GateError, LocalUserPresence};
 use crate::store::{BrowserGate, StoreError};
@@ -23,9 +23,9 @@ pub(super) fn find(store: &Store, id: [u8; 16]) -> Result<Option<BrowserGate>, S
 
 /// The card with the payment's amount, which the inbox shows by itself.
 pub(super) fn card(gate: &BrowserGate) -> ActionCard {
-    let mut card = browser_card::card(gate);
+    let mut card = card::card(gate);
     card.fields
-        .extend(browser_card::amount(gate).map(|v| ("Amount".to_owned(), v)));
+        .extend(card::amount(gate).map(|v| ("Amount".to_owned(), v)));
     card
 }
 
@@ -100,7 +100,7 @@ async fn try_answer(
     let remember = approve && how.remember;
     if approve {
         let id = uuid::Uuid::parse_str(&gate.request_id)?;
-        let challenge = browser_card::challenge(gate, remember, &[], 0);
+        let challenge = card::challenge(gate, remember, &[], 0);
         crate::presence::sign_browser(&paths.db_file, id, &challenge)?;
     }
     let request = CtlRequest::AnswerBrowser {

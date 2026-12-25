@@ -1,7 +1,7 @@
 //! SQL for what browser agents may be granted, the session leases issued from it, and the
 //! revocation log (SEAM C1, C5).
 
-use super::queries::RegisteredQuery;
+use crate::store::queries::RegisteredQuery;
 
 /// Additive, like the browser policy tables: older binaries ignore them.
 pub const BROWSER_LEASE_DDL: &str = "
@@ -86,6 +86,13 @@ CREATE TABLE IF NOT EXISTS browser_receipts (
   acp_session    TEXT,
   PRIMARY KEY (host_kid, operation_id)
 ) STRICT;
+CREATE TABLE IF NOT EXISTS browser_passkeys (
+  request_id    TEXT PRIMARY KEY REFERENCES browser_gates(request_id),
+  host_kid      TEXT NOT NULL,
+  operation_id  TEXT NOT NULL,
+  user_verified INTEGER NOT NULL DEFAULT 0 CHECK (user_verified IN (0, 1)),
+  UNIQUE (host_kid, operation_id)
+) STRICT;
 ";
 
 pub const INSERT_AGENT_GRANT: &str = "INSERT INTO browser_agent_grants (id, agent, identities, scopes, direct, created_at_ms, expires_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
@@ -123,7 +130,7 @@ pub const SELECT_RELAY_HOST: &str =
 pub const LIST_RELAY_HOSTS: &str =
     "SELECT kid, public_key, added_at_ms FROM browser_relay_hosts ORDER BY kid";
 pub const DELETE_RELAY_HOST: &str = "DELETE FROM browser_relay_hosts WHERE kid = ?1";
-/// What a person allowed ends with the relay host, so trusting its key again starts with none.
+/// What a person allowed ends with the relay host.
 pub const DELETE_HOST_DEVICES: &str = "DELETE FROM browser_devices WHERE host_kid = ?1";
 
 pub const UPSERT_DEVICE: &str = "INSERT INTO browser_devices (host_kid, kid, label, requested_at_ms) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(host_kid, kid) DO UPDATE SET label = excluded.label";
@@ -148,6 +155,17 @@ pub const INSERT_BROWSER_RECEIPT: &str = "INSERT INTO browser_receipts (host_kid
 pub const SELECT_BROWSER_RECEIPT: &str = "SELECT host_kid, operation_id, seq, epoch, outcome, reason, approval_id, at_ms, received_at_ms, acp_session FROM browser_receipts WHERE host_kid = ?1 AND operation_id = ?2";
 /// An operation asked about again may have had several gates.
 pub const SELECT_ISSUED_APPROVAL: &str = "SELECT 1 FROM browser_decisions d JOIN browser_gates g ON g.request_id = d.request_id WHERE d.host_kid = ?1 AND d.operation_id = ?2 AND d.request_id IS NOT NULL AND g.approval_id = ?3";
+
+pub const INSERT_PASSKEY_GATE: &str =
+    "INSERT INTO browser_passkeys (request_id, host_kid, operation_id) VALUES (?1, ?2, ?3)";
+/// The one gate a relay host's passkey sign-in opened.
+pub const SELECT_PASSKEY_GATE: &str = "SELECT g.request_id, g.decision_id, g.operation_id, g.lease_id, g.agent, g.identity, g.origin, g.class, g.epoch, g.ticket, g.evidence, g.kind, g.grants_standing, g.created_at_ms, g.expires_at_ms, g.outcome, g.approval_id, g.decided_at_ms FROM browser_passkeys p JOIN browser_gates g ON g.request_id = p.request_id WHERE p.host_kid = ?1 AND p.operation_id = ?2";
+/// Changes nothing for a gate that asks about anything else.
+pub const VERIFY_PASSKEY_GATE: &str =
+    "UPDATE browser_passkeys SET user_verified = ?2 WHERE request_id = ?1";
+/// As [`LIST_ANSWERED_GATES`], but not once the sign-in has ended.
+pub const LIST_ANSWERED_PASSKEYS: &str = "SELECT g.request_id, g.decision_id, g.operation_id, g.lease_id, g.agent, g.identity, g.origin, g.class, g.epoch, g.ticket, g.evidence, g.kind, g.grants_standing, g.created_at_ms, g.expires_at_ms, g.outcome, g.approval_id, g.decided_at_ms, p.user_verified FROM browser_gates g CROSS JOIN browser_passkeys p ON p.request_id = g.request_id CROSS JOIN browser_leases l ON l.id = g.lease_id WHERE g.expires_at_ms > ?2 AND g.outcome IN ('approved', 'denied') AND p.host_kid = ?1 AND l.revoked_at_ms IS NULL AND NOT EXISTS (SELECT 1 FROM browser_receipts r WHERE r.host_kid = p.host_kid AND r.operation_id = p.operation_id)";
+pub const SELECT_ISSUED_PASSKEY_APPROVAL: &str = "SELECT 1 FROM browser_passkeys p JOIN browser_gates g ON g.request_id = p.request_id WHERE p.host_kid = ?1 AND p.operation_id = ?2 AND g.approval_id = ?3";
 
 const fn q(name: &'static str, sql: &'static str, explainable: bool) -> RegisteredQuery {
     RegisteredQuery {
@@ -203,4 +221,13 @@ pub const BROWSER_LEASE_QUERIES: &[RegisteredQuery] = &[
     q("INSERT_BROWSER_RECEIPT", INSERT_BROWSER_RECEIPT, false),
     q("SELECT_BROWSER_RECEIPT", SELECT_BROWSER_RECEIPT, true),
     q("SELECT_ISSUED_APPROVAL", SELECT_ISSUED_APPROVAL, true),
+    q("INSERT_PASSKEY_GATE", INSERT_PASSKEY_GATE, false),
+    q("SELECT_PASSKEY_GATE", SELECT_PASSKEY_GATE, true),
+    q("VERIFY_PASSKEY_GATE", VERIFY_PASSKEY_GATE, true),
+    q("LIST_ANSWERED_PASSKEYS", LIST_ANSWERED_PASSKEYS, true),
+    q(
+        "SELECT_ISSUED_PASSKEY_APPROVAL",
+        SELECT_ISSUED_PASSKEY_APPROVAL,
+        true,
+    ),
 ];

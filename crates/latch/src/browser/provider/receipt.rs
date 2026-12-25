@@ -175,9 +175,10 @@ pub(super) fn take(
     let number = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
     let ack = json!({"type": "receipt_ack", "operation_id": receipt.operation_id,
         "seq": receipt.seq});
+    let operation = &receipt.operation_id;
     store.record_browser_receipt(&BrowserReceipt {
         host_kid: host_kid.to_owned(),
-        operation_id: receipt.operation_id,
+        operation_id: operation.clone(),
         seq: number(receipt.seq),
         epoch: number(receipt.epoch),
         outcome: receipt.outcome.r#type,
@@ -187,6 +188,10 @@ pub(super) fn take(
         at_ms: number(receipt.at_ms),
         received_at_ms: now_ms,
     })?;
+    // Nothing is left to approve once the sign-in it asked about has ended.
+    if let Some(gate) = store.passkey_gate_of(host_kid, operation)? {
+        store.drop_browser_gate(&gate.request_id, now_ms)?;
+    }
     tx.commit()?;
     Ok(Ok(ack))
 }

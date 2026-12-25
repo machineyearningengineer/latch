@@ -3,7 +3,6 @@
 mod data;
 pub mod inbox;
 pub mod ipc;
-mod seam_socks;
 pub mod service;
 pub(crate) mod session;
 pub mod session_client;
@@ -27,13 +26,14 @@ use tokio::sync::watch;
 
 pub use service::{render_hub_systemd_unit, render_launch_agent_plist, render_systemd_user_unit};
 
+use crate::browser::provider::ProviderKey;
+use crate::browser::sockets;
 use crate::config::StatePaths;
 use crate::custody::crypto::load_or_create_master_key;
 use crate::daemon::ipc::{CtlRequest, CtlResponse, DataRequest};
 use crate::gate::parse_gate_id;
 use crate::pipe::http_proxy::{HttpProxyState, MintLeaseRequest, bind_http_proxy};
 use crate::pipe::mcp::McpRouter;
-use crate::provider::ProviderKey;
 use crate::run::build_http_policy;
 use crate::store::Store;
 
@@ -72,7 +72,7 @@ async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String
 
     let ctl_listener = bind_private_socket(&paths.ctl_sock)?;
     let data_listener = bind_private_socket(&paths.data_sock)?;
-    let seam_socks = seam_socks::Sockets::bind(paths);
+    let browser_socks = sockets::Sockets::bind(paths);
     let owned_sockets = [
         (&paths.ctl_sock, socket_identity(&paths.ctl_sock)),
         (&paths.data_sock, socket_identity(&paths.data_sock)),
@@ -106,7 +106,7 @@ async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String
     // Held for each reply due, so a daemon being replaced writes them all first.
     let replies: Arc<tokio::sync::RwLock<()>> = Arc::default();
     let (stop, held) = (shutdown_rx.clone(), Arc::clone(&replies));
-    let seam_task = tokio::spawn(seam_socks.serve(
+    let seam_task = tokio::spawn(browser_socks.serve(
         provider,
         paths.db_file.clone(),
         http_state.gates.clone(),
@@ -548,7 +548,7 @@ fn revoke_failed(e: &dyn std::fmt::Display) -> CtlResponse {
     }
 }
 
-fn peer_pid(stream: &UnixStream) -> Option<u32> {
+pub(crate) fn peer_pid(stream: &UnixStream) -> Option<u32> {
     let pid = stream.peer_cred().ok()?.pid()?;
     u32::try_from(pid).ok()
 }
@@ -618,7 +618,7 @@ async fn refuse_conn<T: Serialize>(stream: UnixStream, refusal: &T) {
     let _ = write_json_line(reader.into_inner(), refusal).await;
 }
 
-fn bind_private_socket(path: &Path) -> Result<UnixListener, String> {
+pub(crate) fn bind_private_socket(path: &Path) -> Result<UnixListener, String> {
     if path.exists() {
         let _ = std::fs::remove_file(path);
     }

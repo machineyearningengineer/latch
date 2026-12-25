@@ -4,9 +4,21 @@
 //! The tables are additive, like `mcp_tasks`: older binaries ignore them, so
 //! adding them needs no schema version.
 
+mod decisions;
+mod devices;
+mod leases;
+pub(super) mod queries;
+
+pub use decisions::{BrowserDecision, BrowserReceipt};
+pub use devices::{Device, MAX_WAITING_DEVICES};
+pub use leases::{
+    AgentGrant, BrowserLease, BrowserRevoke, REVOCATION_PAGE, RelayHost, Revocation, Revoked,
+    SessionLinks, identity_prefix,
+};
+
 use rusqlite::{OptionalExtension, params};
 
-use super::queries::{self, RegisteredQuery};
+use super::queries::{self as shared, RegisteredQuery};
 use super::{Store, StoreError};
 
 pub(crate) const BROWSER_DDL: &str = r#"
@@ -67,82 +79,82 @@ CREATE INDEX IF NOT EXISTS idx_browser_gates_lease ON browser_gates(lease_id);
 pub(crate) const BROWSER_QUERIES: &[RegisteredQuery] = &[
     RegisteredQuery {
         name: "BROWSER_GRANT_FROM_GATE",
-        sql: queries::BROWSER_GRANT_FROM_GATE,
+        sql: shared::BROWSER_GRANT_FROM_GATE,
         explainable: true,
     },
     RegisteredQuery {
         name: "BROWSER_SITE_GRANT_CLASSES",
-        sql: queries::BROWSER_SITE_GRANT_CLASSES,
+        sql: shared::BROWSER_SITE_GRANT_CLASSES,
         explainable: true,
     },
     RegisteredQuery {
         name: "BROWSER_LIST_GRANTS",
-        sql: queries::BROWSER_LIST_GRANTS,
+        sql: shared::BROWSER_LIST_GRANTS,
         explainable: true,
     },
     RegisteredQuery {
         name: "BROWSER_REVOKE_GRANT",
-        sql: queries::BROWSER_REVOKE_GRANT,
+        sql: shared::BROWSER_REVOKE_GRANT,
         explainable: true,
     },
     RegisteredQuery {
         name: "BROWSER_INSERT_RELAXATION",
-        sql: queries::BROWSER_INSERT_RELAXATION,
+        sql: shared::BROWSER_INSERT_RELAXATION,
         explainable: false,
     },
     RegisteredQuery {
         name: "BROWSER_LIVE_RELAXATION",
-        sql: queries::BROWSER_LIVE_RELAXATION,
+        sql: shared::BROWSER_LIVE_RELAXATION,
         explainable: true,
     },
     RegisteredQuery {
         name: "BROWSER_LIST_RELAXATIONS",
-        sql: queries::BROWSER_LIST_RELAXATIONS,
+        sql: shared::BROWSER_LIST_RELAXATIONS,
         explainable: true,
     },
     RegisteredQuery {
         name: "BROWSER_REVOKE_RELAXATION",
-        sql: queries::BROWSER_REVOKE_RELAXATION,
+        sql: shared::BROWSER_REVOKE_RELAXATION,
         explainable: true,
     },
     RegisteredQuery {
         name: "BROWSER_SELECT_LEVEL",
-        sql: queries::BROWSER_SELECT_LEVEL,
+        sql: shared::BROWSER_SELECT_LEVEL,
         explainable: true,
     },
     RegisteredQuery {
         name: "BROWSER_UPSERT_LEVEL",
-        sql: queries::BROWSER_UPSERT_LEVEL,
+        sql: shared::BROWSER_UPSERT_LEVEL,
         explainable: false,
     },
     RegisteredQuery {
         name: "BROWSER_INSERT_GATE",
-        sql: queries::BROWSER_INSERT_GATE,
+        sql: shared::BROWSER_INSERT_GATE,
         explainable: false,
     },
     RegisteredQuery {
         name: "BROWSER_SELECT_GATE",
-        sql: queries::BROWSER_SELECT_GATE,
+        sql: shared::BROWSER_SELECT_GATE,
         explainable: true,
     },
     RegisteredQuery {
         name: "BROWSER_SELECT_PENDING_GATE",
-        sql: queries::BROWSER_SELECT_PENDING_GATE,
+        sql: shared::BROWSER_SELECT_PENDING_GATE,
         explainable: true,
     },
     RegisteredQuery {
         name: "BROWSER_LIST_PENDING_GATES",
-        sql: queries::BROWSER_LIST_PENDING_GATES,
+        sql: shared::BROWSER_LIST_PENDING_GATES,
         explainable: true,
     },
     RegisteredQuery {
         name: "BROWSER_CLOSE_LEASE_GATES",
-        sql: queries::BROWSER_CLOSE_LEASE_GATES,
+        sql: shared::BROWSER_CLOSE_LEASE_GATES,
         explainable: true,
     },
     RegisteredQuery {
         name: "BROWSER_SETTLE_GATE",
-        sql: queries::BROWSER_SETTLE_GATE,
+        sql: shared::BROWSER_SETTLE_GATE,
         explainable: true,
     },
 ];
@@ -255,7 +267,7 @@ impl Store {
     ) -> Result<Vec<String>, StoreError> {
         let mut stmt = self
             .conn
-            .prepare_cached(queries::BROWSER_SITE_GRANT_CLASSES)?;
+            .prepare_cached(shared::BROWSER_SITE_GRANT_CLASSES)?;
         let rows = stmt.query_map(params![agent, identity, origin, now_ms], |r| r.get(0))?;
         rows.collect::<Result<_, _>>().map_err(StoreError::from)
     }
@@ -263,7 +275,7 @@ impl Store {
     /// Every live standing grant, soonest to expire first. Unbounded:
     /// nothing live is ever left out.
     pub fn list_browser_grants(&self, now_ms: i64) -> Result<Vec<BrowserGrant>, StoreError> {
-        let mut stmt = self.conn.prepare_cached(queries::BROWSER_LIST_GRANTS)?;
+        let mut stmt = self.conn.prepare_cached(shared::BROWSER_LIST_GRANTS)?;
         let rows = stmt.query_map(params![now_ms], |r| {
             Ok(BrowserGrant {
                 id: r.get(0)?,
@@ -283,7 +295,7 @@ impl Store {
     pub fn revoke_browser_grant(&self, id: &str, now_ms: i64) -> Result<bool, StoreError> {
         Ok(self
             .conn
-            .execute(queries::BROWSER_REVOKE_GRANT, params![id, now_ms])?
+            .execute(shared::BROWSER_REVOKE_GRANT, params![id, now_ms])?
             > 0)
     }
 
@@ -298,7 +310,7 @@ impl Store {
     ) -> Result<(), StoreError> {
         let (kind, name) = scope.parts();
         self.conn.execute(
-            queries::BROWSER_INSERT_RELAXATION,
+            shared::BROWSER_INSERT_RELAXATION,
             params![id, kind, name, caps_lifted, created_at_ms, expires_at_ms],
         )?;
         Ok(())
@@ -313,7 +325,7 @@ impl Store {
     ) -> Result<Option<bool>, StoreError> {
         let (kind, name) = scope.parts();
         let lifted: Option<bool> = self.conn.query_row(
-            queries::BROWSER_LIVE_RELAXATION,
+            shared::BROWSER_LIVE_RELAXATION,
             params![kind, name, now_ms],
             |r| r.get(0),
         )?;
@@ -325,9 +337,7 @@ impl Store {
         &self,
         now_ms: i64,
     ) -> Result<Vec<BrowserRelaxation>, StoreError> {
-        let mut stmt = self
-            .conn
-            .prepare_cached(queries::BROWSER_LIST_RELAXATIONS)?;
+        let mut stmt = self.conn.prepare_cached(shared::BROWSER_LIST_RELAXATIONS)?;
         let rows = stmt.query_map(params![now_ms], |r| {
             Ok(BrowserRelaxation {
                 id: r.get(0)?,
@@ -345,14 +355,14 @@ impl Store {
     pub fn revoke_browser_relaxation(&self, id: &str, now_ms: i64) -> Result<bool, StoreError> {
         Ok(self
             .conn
-            .execute(queries::BROWSER_REVOKE_RELAXATION, params![id, now_ms])?
+            .execute(shared::BROWSER_REVOKE_RELAXATION, params![id, now_ms])?
             > 0)
     }
 
     /// The Identity's base level (`strict` or `default`), if a person set one.
     pub fn browser_level(&self, identity: &str) -> Result<Option<String>, StoreError> {
         self.conn
-            .query_row(queries::BROWSER_SELECT_LEVEL, params![identity], |r| {
+            .query_row(shared::BROWSER_SELECT_LEVEL, params![identity], |r| {
                 r.get(0)
             })
             .optional()
@@ -367,7 +377,7 @@ impl Store {
         now_ms: i64,
     ) -> Result<(), StoreError> {
         self.conn.execute(
-            queries::BROWSER_UPSERT_LEVEL,
+            shared::BROWSER_UPSERT_LEVEL,
             params![identity, level, now_ms],
         )?;
         Ok(())
@@ -376,7 +386,7 @@ impl Store {
     /// Records a gate the decision opened.
     pub fn insert_browser_gate(&self, gate: &BrowserGate) -> Result<(), StoreError> {
         self.conn.execute(
-            queries::BROWSER_INSERT_GATE,
+            shared::BROWSER_INSERT_GATE,
             params![
                 gate.request_id,
                 gate.decision_id,
@@ -401,7 +411,7 @@ impl Store {
     /// Reads a gate.
     pub fn browser_gate(&self, request_id: &str) -> Result<Option<BrowserGate>, StoreError> {
         self.conn
-            .query_row(queries::BROWSER_SELECT_GATE, params![request_id], gate_row)
+            .query_row(shared::BROWSER_SELECT_GATE, params![request_id], gate_row)
             .optional()
             .map_err(StoreError::from)
     }
@@ -416,7 +426,7 @@ impl Store {
     ) -> Result<Option<BrowserGate>, StoreError> {
         self.conn
             .query_row(
-                queries::BROWSER_SELECT_PENDING_GATE,
+                shared::BROWSER_SELECT_PENDING_GATE,
                 params![request_id, now_ms],
                 gate_row,
             )
@@ -429,7 +439,7 @@ impl Store {
     pub fn list_pending_browser_gates(&self, now_ms: i64) -> Result<Vec<BrowserGate>, StoreError> {
         let mut stmt = self
             .conn
-            .prepare_cached(queries::BROWSER_LIST_PENDING_GATES)?;
+            .prepare_cached(shared::BROWSER_LIST_PENDING_GATES)?;
         let rows = stmt.query_map(params![now_ms], gate_row)?;
         rows.collect::<Result<_, _>>().map_err(StoreError::from)
     }
@@ -438,13 +448,15 @@ impl Store {
     /// `grant` is given records the standing grant the approved gate offered,
     /// in the same transaction. The grant's agent, Identity, origin and class
     /// come from the gate row itself, and only an approved gate that offered
-    /// one yields it. Returns false, changing nothing, if the gate was
+    /// one yields it. A gate for an agent passkey also keeps whether the person
+    /// was `verified`. Returns false, changing nothing, if the gate was
     /// already settled, has expired, does not exist, or offered no grant
     /// when one was asked for.
     pub(crate) fn settle_browser_gate(
         &self,
         request_id: &str,
         approved: bool,
+        verified: bool,
         approval_id: &str,
         grant: Option<(&str, i64)>,
         now_ms: i64,
@@ -455,15 +467,19 @@ impl Store {
         let tx = self.conn.unchecked_transaction()?;
         let outcome = if approved { "approved" } else { "denied" };
         if tx.execute(
-            queries::BROWSER_SETTLE_GATE,
+            shared::BROWSER_SETTLE_GATE,
             params![request_id, outcome, approval_id, now_ms],
         )? == 0
         {
             return Ok(false);
         }
+        tx.execute(
+            super::browser::queries::VERIFY_PASSKEY_GATE,
+            params![request_id, verified],
+        )?;
         if let Some((id, expires_at_ms)) = grant
             && tx.execute(
-                queries::BROWSER_GRANT_FROM_GATE,
+                shared::BROWSER_GRANT_FROM_GATE,
                 params![request_id, id, now_ms, expires_at_ms],
             )? != 1
         {
@@ -479,15 +495,14 @@ impl Store {
     /// by then is left as it is.
     ///
     /// It closes only the gates recorded so far, so the caller must hold the
-    /// write transaction that revokes the lease: see `browser_policy::decide`.
+    /// write transaction that revokes the lease: see `policy::decide`.
     pub fn close_browser_gates_for_lease(
         &self,
         lease_id: &str,
         now_ms: i64,
     ) -> Result<usize, StoreError> {
-        Ok(self.conn.execute(
-            queries::BROWSER_CLOSE_LEASE_GATES,
-            params![lease_id, now_ms],
-        )?)
+        Ok(self
+            .conn
+            .execute(shared::BROWSER_CLOSE_LEASE_GATES, params![lease_id, now_ms])?)
     }
 }

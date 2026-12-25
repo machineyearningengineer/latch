@@ -20,11 +20,11 @@ use serde_json::json;
 
 use super::doctor::command_exists;
 use super::{agents, browser};
+use crate::browser::provider::hosts::relay_host;
 use crate::config::{RouteConfig, StatePaths, UserConfig};
 use crate::custody::oauth::now_unix_ms;
 use crate::daemon::inbox::{PORT, Settings};
 use crate::process::{find_on_path, scrubbed_command};
-use crate::provider::hosts::relay_host;
 use crate::store::Store;
 
 const COMMAND: &str = "browser-relay";
@@ -131,7 +131,7 @@ impl Now {
         if let Some(host) = relay.host_key.as_deref().and_then(|k| relay_host(k, 0)) {
             let known = store.relay_host(&host.kid).map_err(|e| e.to_string())?;
             trusted = known.is_some();
-            if !trusted && store.device_revoked(&host.kid).map_err(|e| e.to_string())? {
+            if store.device_revoked(&host.kid).map_err(|e| e.to_string())? {
                 return Err(format!(
                     "this machine's Browser Relay was untrusted, and its key {} stays so. To use it again, give it a new key: {COMMAND} down, rm ~/.browser-relay/host.key, then: latch up --setup",
                     host.kid
