@@ -2,6 +2,7 @@
 
 mod browser;
 mod browser_decisions;
+mod browser_devices;
 mod browser_leases;
 mod calls;
 pub mod custody_moves;
@@ -21,6 +22,7 @@ pub use calls::CalledTool;
 
 pub use browser::{BrowserGate, BrowserGrant, BrowserRelaxation, RelaxationScope};
 pub use browser_decisions::{BrowserDecision, BrowserReceipt};
+pub use browser_devices::{Device, MAX_WAITING_DEVICES};
 pub use browser_leases::{
     AgentGrant, BrowserLease, BrowserRevoke, REVOCATION_PAGE, RelayHost, Revocation, Revoked,
     SessionLinks, identity_prefix,
@@ -270,15 +272,7 @@ impl Store {
 
         // No canary yet: if the DB already holds sealed secrets for local-owner, verify the key
         // decrypts at least one row before seeding so a wrong key never poisons the canary.
-        let owner_opt: Option<Vec<u8>> = self
-            .conn
-            .query_row(
-                queries::SELECT_PRINCIPAL_BY_SUBJECT,
-                [LOCAL_OWNER_SUBJECT],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(owner_raw) = owner_opt
+        if let Some(owner_raw) = self.local_owner()?
             && let Ok(owner_id) = <[u8; 16]>::try_from(owner_raw.as_slice())
         {
             for acct in self.list_accounts(owner_id)? {
@@ -299,17 +293,17 @@ impl Store {
         Ok(())
     }
 
+    /// The local human owner's stored ID, if there is one yet.
+    fn local_owner(&self) -> Result<Option<Vec<u8>>, StoreError> {
+        let mut owner = self.conn.prepare(queries::SELECT_PRINCIPAL_BY_SUBJECT)?;
+        Ok(owner
+            .query_row([LOCAL_OWNER_SUBJECT], |row| row.get(0))
+            .optional()?)
+    }
+
     /// Ensures the local human owner principal exists and returns its 16-byte UUIDv7 ID.
     pub fn ensure_local_owner(&self, now_ms: i64) -> Result<[u8; 16], StoreError> {
-        let existing: Option<Vec<u8>> = self
-            .conn
-            .query_row(
-                queries::SELECT_PRINCIPAL_BY_SUBJECT,
-                [LOCAL_OWNER_SUBJECT],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(bytes) = existing {
+        if let Some(bytes) = self.local_owner()? {
             return decode_uuid(&bytes, "principals.id");
         }
 

@@ -22,6 +22,8 @@ use crate::store::{AgentGrant, BrowserLease, BrowserRevoke};
 
 #[path = "channel_decision_tests.rs"]
 mod decisions;
+#[path = "channel_member_tests.rs"]
+mod members;
 
 const FAST: Times = Times {
     beat: Duration::from_millis(60),
@@ -152,10 +154,12 @@ impl Latch {
             store: self.store(),
             key: self.provider.key.clone(),
             id: "c".into(),
+            syncs: true,
             callers: false,
             host_kid: sign::key_id(&host_key().verifying_key()),
             sent: 0,
             answered: BTreeSet::new(),
+            waiting: BTreeSet::new(),
             beats: 0,
         }
     }
@@ -437,16 +441,7 @@ async fn a_relay_host_catches_up_page_by_page() {
 #[test]
 fn a_synced_entry_is_not_pushed_again() {
     let latch = Latch::new();
-    let mut channel = Channel {
-        callers: false,
-        store: latch.store(),
-        key: latch.provider.key.clone(),
-        id: "c".into(),
-        host_kid: sign::key_id(&host_key().verifying_key()),
-        sent: 0,
-        answered: BTreeSet::new(),
-        beats: 0,
-    };
+    let mut channel = latch.channel();
     latch.revoke(BrowserRevoke::Agent("codex"));
     let ask = Line::Whole(b"{\"type\":\"revocation_sync\",\"after_seq\":0}\n".to_vec());
     assert_eq!(channel.answer(ask, 0).unwrap().0[0]["latest_seq"], 1);
