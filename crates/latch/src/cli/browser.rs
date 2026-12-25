@@ -1,20 +1,25 @@
-//! `latch browser`: what a person lets an agent do in browsers, and cutting it off.
+//! `latch browser`: what a person lets an agent do in browsers, which relay hosts may ask latch,
+//! and cutting either off.
 
 use std::process::ExitCode;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use uuid::Uuid;
 
 use super::hub::resolve_hub_state_dir;
 use crate::config::StatePaths;
+use crate::custody::crypto::load_or_create_master_key;
 use crate::custody::oauth::now_unix_ms;
 use crate::pipe::mcp::session::valid_agent;
 use crate::process::ensure_not_inside_lease;
-use crate::store::{AgentGrant, BrowserRevoke, Store};
+use crate::provider::{ProviderKey, hosts::relay_host};
+use crate::store::{AgentGrant, BrowserRevoke, Store, identity_prefix};
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
 const DEFAULT_DAYS: i64 = 30;
 const MAX_DAYS: i64 = 365;
-/// The most Identities a signed lease can name (`seam/v1`).
+/// The most Identities a signed lease can name (`seam/v1`), so the most a grant does.
 const MAX_IDENTITIES: usize = 64;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -31,11 +36,12 @@ pub(super) fn command(args: &[String], hub: bool) -> ExitCode {
 
 fn run(args: &[String], hub: bool) -> Result<()> {
     ensure_not_inside_lease()?;
-    let db = if hub {
-        resolve_hub_state_dir(args).join("state.db")
+    let paths = if hub {
+        StatePaths::from_root(resolve_hub_state_dir(args), None)
     } else {
-        StatePaths::resolve()?.db_file
+        StatePaths::resolve()?
     };
+    let db = &paths.db_file;
     let mut rest: Vec<&str> = Vec::new();
     let mut it = args.iter().map(String::as_str);
     while let Some(arg) = it.next() {
@@ -47,10 +53,10 @@ fn run(args: &[String], hub: bool) -> Result<()> {
     }
     let now = now_unix_ms();
     match rest.as_slice() {
-        [] => list(&open(&db)?, now),
+        [] => list(&open(db)?, now),
         ["grant", agent, options @ ..] => {
             let grant = parse_grant(agent, options, now)?;
-            if !open(&db)?.insert_agent_grant(&grant)? {
+            if !open(db)?.insert_agent_grant(&grant)? {
                 return Err(format!(
                     "{agent} already has a grant. Revoke it first: latch{} browser revoke agent {agent}",
                     if hub { " hub" } else { "" }
@@ -58,6 +64,9 @@ fn run(args: &[String], hub: bool) -> Result<()> {
                 .into());
             }
             println!("granted {}", grant.id);
+            if grant.identities.iter().any(|i| identity_prefix(i).is_some()) {
+                println!("{agent} may use {}", identities(&grant));
+            }
             Ok(())
         }
         ["revoke", kind, name] => {
@@ -71,13 +80,52 @@ fn run(args: &[String], hub: bool) -> Result<()> {
             if matches!(target, BrowserRevoke::Lease(_)) && !valid_id(name) {
                 return Err(format!("invalid lease or grant ID '{name}'").into());
             }
-            let (_, cut) = open(&db)?.revoke_browser(target, now)?;
-            println!("revoked {kind} {name}: {cut} live grants and leases");
+            let revoked = open(db)?.revoke_browser(target, now)?;
+            println!(
+                "revoked {kind} {name}: {} live grants and leases",
+                revoked.cut
+            );
+            for (agent, prefix) in revoked.prefixes {
+                println!(
+                    "removed {prefix} from {agent}'s grant; its leases for other Identities it \
+                     covered can last up to an hour"
+                );
+            }
+            Ok(())
+        }
+        // A Hub does not answer relay hosts yet.
+        ["key"] if !hub => {
+            let store = open(db)?;
+            let key_file = paths.master_key_override.as_deref();
+            let master = load_or_create_master_key(&paths.root, key_file)?;
+            store.verify_or_seed_master_key(&master)?;
+            let key = ProviderKey::from_master(&master).public();
+            println!("{}", URL_SAFE_NO_PAD.encode(key));
+            Ok(())
+        }
+        ["trust", key] if !hub => {
+            let host = relay_host(key, now).ok_or("not a relay host's public key")?;
+            let added = open(db)?.trust_relay_host(&host)?;
+            println!(
+                "{} {}",
+                if added { "trusted" } else { "already trusted" },
+                host.kid
+            );
+            Ok(())
+        }
+        ["untrust", kid] if !hub => {
+            let store = open(db)?;
+            if store.relay_host(kid)?.is_none() {
+                return Err(format!("no trusted relay host has key ID '{kid}'").into());
+            }
+            store.revoke_browser(BrowserRevoke::Device(kid), now)?;
+            println!("no longer trusted: {kid}");
             Ok(())
         }
         _ => Err(
-            "usage: browser [grant <agent> --identity <a,b> [--observe] [--direct] [--days <n>] \
-             | revoke <lease|agent|identity> <name>]"
+            "usage: browser [grant <agent> --identity <a,b,prefix*> [--observe] [--direct] [--days <n>] \
+             | revoke <lease|agent|identity> <name> | key | trust <relay host public key> \
+             | untrust <key ID>]"
                 .into(),
         ),
     }
@@ -99,13 +147,30 @@ fn list(store: &Store, now: i64) -> Result<()> {
             "{}  {}  identities {}  {}{}  expires in {} days",
             g.id,
             g.agent,
-            g.identities.join(","),
+            identities(&g),
             g.scopes.join(","),
             if g.direct { "  direct" } else { "" },
             (g.expires_at_ms - now + DAY_MS - 1) / DAY_MS,
         );
     }
+    for host in store.relay_hosts()? {
+        println!("relay host {}", host.kid);
+    }
     Ok(())
+}
+
+/// The exact names, then each prefix in words.
+fn identities(grant: &AgentGrant) -> String {
+    let exact = grant.exact_identities();
+    let mut parts = Vec::new();
+    if !exact.is_empty() {
+        parts.push(exact.join(","));
+    }
+    let prefixes = grant.identities.iter().filter_map(|i| identity_prefix(i));
+    parts.extend(
+        prefixes.map(|p| format!("every Identity starting with {p}, including later ones")),
+    );
+    parts.join(" and ")
 }
 
 fn parse_grant(agent: &str, options: &[&str], now: i64) -> Result<AgentGrant> {
@@ -119,7 +184,14 @@ fn parse_grant(agent: &str, options: &[&str], now: i64) -> Result<AgentGrant> {
         match *option {
             "--identity" => {
                 for name in it.next().ok_or("missing Identity")?.split(',') {
-                    if !valid_identity(name) {
+                    if name.contains('*') && !identity_prefix(name).is_some_and(valid_identity) {
+                        return Err(format!(
+                            "invalid Identity prefix '{name}': '*' goes only at the end, after at \
+                             least one character"
+                        )
+                        .into());
+                    }
+                    if !valid_identity(identity_prefix(name).unwrap_or(name)) {
                         return Err(format!("invalid Identity name '{name}'").into());
                     }
                     if !identities.iter().any(|i| i == name) {

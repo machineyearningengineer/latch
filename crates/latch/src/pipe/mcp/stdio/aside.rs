@@ -8,13 +8,15 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdGuard, PoisonError};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, MutexGuard, mpsc, watch};
 
 use super::{StdioProcess, io};
 use crate::pipe::mcp::McpError;
-use crate::pipe::mcp::protocol::{JsonRpcNotification, JsonRpcRequest};
+use crate::pipe::mcp::listing::ToolPages;
+use crate::pipe::mcp::protocol::{JsonRpcNotification, JsonRpcRequest, McpToolDef};
 
 /// Names the stream a notification belongs to.
 pub(crate) const SUBSCRIPTION_KEY: &str = "io.modelcontextprotocol/subscriptionId";
@@ -280,6 +282,38 @@ impl Proc {
         let mut aside = self.aside.subscribe();
         let live = |a: &Option<Aside>| a.as_ref().is_some_and(Aside::live);
         aside.wait_for(live).await.ok().and_then(|a| a.clone())
+    }
+
+    /// Lists the running process's tools beside its calls. `None` if none runs, it stops, or it
+    /// says nothing for `wait`, as one that answers in turn during a call: ask it on its own then.
+    pub(super) async fn list_beside(
+        self: &Arc<Self>,
+        wait: Duration,
+    ) -> Option<Result<Vec<McpToolDef>, McpError>> {
+        let aside = self.aside.borrow().clone().filter(Aside::live)?;
+        let mut pages = ToolPages::default();
+        loop {
+            let params = match pages.next() {
+                Ok(Some(params)) => params,
+                Ok(None) => return Some(Ok(pages.into_tools())),
+                Err(e) => return Some(Err(e)),
+            };
+            let page = async {
+                let mut asked = self.ask(&aside, "tools/list", params, None).await.ok()?;
+                asked.reply().await
+            };
+            match tokio::time::timeout(wait, page).await.ok()?? {
+                Ok(page) => {
+                    if let Err(e) = pages.add(&page) {
+                        return Some(Err(e));
+                    }
+                }
+                Err(error) => {
+                    let why = error["message"].as_str().unwrap_or("tools/list failed");
+                    return Some(Err(McpError::Upstream(why.to_owned())));
+                }
+            }
+        }
     }
 
     /// Sends a request beside the calls and keeps the process read while it waits.

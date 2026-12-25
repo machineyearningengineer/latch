@@ -46,6 +46,7 @@ use crate::pipe::mcp::extensions::{McpExtensions, SkillEntry, load_lease_filtere
 use crate::pipe::mcp::http::HttpMcpClient;
 use crate::pipe::mcp::protocol::{McpCallResult, McpToolDef};
 use crate::pipe::mcp::stdio::StdioMcpPool;
+use crate::provider::{ProviderKey, leases::LeaseIssuer};
 use crate::store::{NewEvent, Store, StoreError, UpsertAccount};
 
 /// Errors produced by the MCP router and transports.
@@ -107,6 +108,8 @@ pub struct NamespacedTool {
 }
 
 type CatalogSlot = Arc<tokio::sync::Mutex<Option<(Instant, Arc<Vec<McpToolDef>>)>>>;
+/// A route, and the session its tools are listed for ([`RouteConfig::listed_for`]).
+type CatalogKey = (String, Option<[u8; 16]>);
 const CATALOG_TTL: Duration = Duration::from_secs(60);
 
 /// Core local MCP router holding pooled `stdio` servers, HTTP client, and kernel lease key.
@@ -121,7 +124,7 @@ pub struct McpRouter {
     extensions: McpExtensions,
     eval_pool: EvalPool,
     gates: GateBroker,
-    catalog: tokio::sync::Mutex<HashMap<String, CatalogSlot>>,
+    catalog: tokio::sync::Mutex<HashMap<CatalogKey, CatalogSlot>>,
     slow_routes: discovery::SlowRoutes,
     ungated_calls: ungated::UngatedCalls,
     /// Open daemon connections per agent session: its upstream connections go once none is.
@@ -262,7 +265,10 @@ impl McpRouter {
         getrandom::fill(&mut key_seed)
             .map_err(|e| McpError::Custody(CustodyError::Crypto(format!("rng failed: {e}"))))?;
 
-        let stdio_pool = StdioMcpPool::new(paths.stdio_tool_cache_dir());
+        let stdio_pool = StdioMcpPool::new(
+            paths.stdio_tool_cache_dir(),
+            LeaseIssuer::new(paths.db_file.clone(), ProviderKey::from_master(&master_key)),
+        );
         let router = Arc::new(Self {
             paths,
             master_key,
@@ -364,19 +370,31 @@ impl McpRouter {
 
     /// Lists visible tools for a route, filtering out every tool whose verdict is `Verdict::Hide`.
     pub async fn list_tools(&self, route: &str) -> Result<Vec<NamespacedTool>, McpError> {
+        self.list_tools_for(route, None).await
+    }
+
+    /// [`Self::list_tools`] for an agent session, if any.
+    pub(crate) async fn list_tools_for(
+        &self,
+        route: &str,
+        session: Option<[u8; 16]>,
+    ) -> Result<Vec<NamespacedTool>, McpError> {
         let route_key =
             RouteKey::parse(route).map_err(|e| McpError::Config(format!("invalid route: {e}")))?;
-        let (route_cfg, slot) = self.route_snapshot(route).await?;
+        let (route_cfg, slot) = self.route_snapshot(route, session).await?;
         let policy = route_cfg.to_kernel_policy(&route_key);
         let ctx = current_env_context(&route_cfg);
 
-        let raw_tools = self.catalog_tools(route, &route_cfg, &slot).await?;
+        let raw_tools = self
+            .catalog_tools(route, session, &route_cfg, &slot)
+            .await?;
         self.visible_tools(route, route_key, policy, ctx, raw_tools.as_ref())
     }
 
     async fn catalog_tools(
         &self,
         route: &str,
+        session: Option<[u8; 16]>,
         route_cfg: &RouteConfig,
         slot: &CatalogSlot,
     ) -> Result<Arc<Vec<McpToolDef>>, McpError> {
@@ -388,7 +406,12 @@ impl McpRouter {
             return Ok(Arc::clone(tools));
         }
         let raw_tools = match route_cfg.kind.as_str() {
-            "stdio" => self.stdio_pool.list_tools(route, route_cfg).await?,
+            "stdio" => {
+                let session = route_cfg.listed_for(session);
+                self.stdio_pool
+                    .list_tools(route, session, route_cfg)
+                    .await?
+            }
             "http" | "oauth2" => {
                 match self
                     .http_client
@@ -542,7 +565,7 @@ impl McpRouter {
     /// cached OAuth session tokens while preserving operator-sealed `api-key` secrets.
     pub async fn revoke_route(&self, route: &str) -> Result<bool, McpError> {
         http::note_route_revoked(route);
-        self.catalog.lock().await.remove(route);
+        self.catalog.lock().await.retain(|(r, _), _| r != route);
         let killed = self.stdio_pool.kill_route(route).await;
         let store = Store::open(&self.paths.db_file)?;
         // Every session's pin on the route, not only the shared one.
@@ -570,7 +593,11 @@ impl McpRouter {
         crate::mcp_serve::catalog::compact_definitions()
     }
 
-    async fn route_snapshot(&self, route: &str) -> Result<(RouteConfig, CatalogSlot), McpError> {
+    async fn route_snapshot(
+        &self,
+        route: &str,
+        session: Option<[u8; 16]>,
+    ) -> Result<(RouteConfig, CatalogSlot), McpError> {
         let cfg = self.config.read().await;
         let route_cfg = cfg
             .routes
@@ -581,15 +608,19 @@ impl McpRouter {
             .catalog
             .lock()
             .await
-            .entry(route.to_owned())
+            .entry((route.to_owned(), route_cfg.listed_for(session)))
             .or_default()
             .clone();
         Ok((route_cfg, slot))
     }
 
     pub(crate) async fn refresh_catalog(&self, route: &str) {
-        let entry = self.catalog.lock().await.get(route).cloned();
-        if let Some(entry) = entry {
+        let entries: Vec<_> = {
+            let catalog = self.catalog.lock().await;
+            let of_route = catalog.iter().filter(|((r, _), _)| r == route);
+            of_route.map(|(_, entry)| entry.clone()).collect()
+        };
+        for entry in entries {
             *entry.lock().await = None;
         }
     }

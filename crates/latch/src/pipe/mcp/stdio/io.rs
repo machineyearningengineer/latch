@@ -290,7 +290,7 @@ async fn write_rest<W: AsyncWrite + Unpin>(
 
 /// What [`read_line`] found.
 #[derive(Debug)]
-pub(super) enum Line {
+pub(crate) enum Line {
     /// A whole line, its newline included.
     Whole(Vec<u8>),
     /// The child closed stdout.
@@ -301,7 +301,7 @@ pub(super) enum Line {
 
 /// Reads the next line into `partial`, which keeps what was read of it if this is dropped
 /// before the newline, so the next read goes on from there.
-pub(super) async fn read_line<R: AsyncBufRead + Unpin>(
+pub(crate) async fn read_line<R: AsyncBufRead + Unpin>(
     r: &mut R,
     partial: &mut Vec<u8>,
     max: usize,

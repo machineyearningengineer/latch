@@ -13,6 +13,12 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - `latch doctor` shows the scheduled update channel, and reports when another install replaced the binary and stopped updates. `auto-update.py enable --adopt` resumes them.
 - The Hub's inbox opens a step only you can do, such as signing in, at that step in the relay viewer.
 - `latch mcp serve --agent <name>` says which agent the session is for. Browser grants are per agent, so a session without a name gets no browser.
+- latch signs browser leases for MCP servers on the lease channel (`lease_channel`): up to an hour each, only for an agent you granted a browser. Revoking the session or the grant cuts the leases already issued.
+- A browser adapter that latch did not start can ask the daemon for a lease on `lease.sock`, for an agent granted with `latch browser grant --direct`.
+- `latch browser grant <agent> --identity 'jobs-*'` covers every browser Identity whose name starts with `jobs-`, including later ones. Revoking one of them takes the prefix out of the grant. See [agent setup](docs/AGENT-SETUP.md).
+- `latch browser trust <key>` pins a Browser Relay host's public key and `latch browser untrust <key ID>` removes it. `latch browser key` prints latch's own, for the relay host to pin.
+- A Browser Relay host whose key you pinned keeps a channel to the daemon on `provider.sock`. latch sends it a heartbeat every 5 seconds and each revoke as it happens, and answers with the ones it missed. It decides each action the relay host asks about, from the browser policy and the lease, and sends your answer to one that had to wait for you. It records how each one ended, with the Job Harness session it was for when the relay host says so.
+- `latch gate` lists and answers browser requests too. `--remember` also allows the same action there for 30 days.
 
 ### Changed
 - The daemon switches to a newly installed build while agents keep calling tools. Before, it needed a moment with no request running.
@@ -36,6 +42,9 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - Edge installs the newest commit on `main` that passed CI. Before, it waited for the very latest commit, so a busy `main` could hold updates back for hours. Re-run `auto-update.py enable` to get this.
 - At the default level, a remembered browser approval covers only what was approved: allowing an agent to open pages on a site no longer lets it type there, or the reverse. At `strict`, any grant for a site still counts.
 - `latch up` waits up to 15 s for a daemon that is still starting, as on a busy machine. Before, it reported an error after 2 s although the daemon then came up.
+- `latch add --from-env <file> --shred` keeps the line of a key it may not have read in full, and names the key: an unquoted value with a ` #` in it, or quotes that do not match. If a later line for the same key was read in full, that value is the one stored, and the earlier line stays in the file without being named. A byte-order mark at the start of the file no longer hides its first key. The comment after a value is no longer imported as part of it. The intake page reads values the same way and names those keys too.
+- `latch hub serve` stops cleanly on SIGTERM, as on Ctrl-C: it finishes and stores a login refresh that is under way. A second signal stops it at once. The Compose file and the documented `docker run` now allow 60 seconds for this, and mount the folder that holds `hub.toml`, so the Hub can save changes to it. A Hub you already run needs this change in your own file. Keep its master key, because a new one cannot open its data, and follow [these steps](docs/HUB.md#already-running-a-hub-in-a-container).
+- `latch hub backup` replaces the last archive only once the new one is complete. Before, a backup that failed part way, as on a full disk, left a broken file in its place. The disk now needs room for both. An archive mounted as a single file, in a folder latch can't write to, or on a network share that can't confirm a write is still overwritten in place.
 
 ### Security
 - A gate on a path (`latch run --gate`, or `gate_paths` in a repo) also covers that path written with percent-escapes. Before, `DELETE /b/%61dmin` skipped a gate on `DELETE /b/admin`, although an upstream reads both as the same path.

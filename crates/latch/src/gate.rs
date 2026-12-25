@@ -11,6 +11,8 @@ use thiserror::Error;
 use tokio::sync::Notify;
 
 use crate::action_card::{ActionCard, stderr_supports_color};
+use crate::browser_card;
+use crate::browser_policy::{self, BrowserPolicyError};
 use crate::custody::oauth::now_unix_ms;
 use crate::process::{command_line, descends_from, parent_pid};
 use crate::store::m2::GateStatus;
@@ -415,6 +417,31 @@ impl GateBroker {
             self.notify.notify_waiters();
         }
         Ok(changed)
+    }
+
+    /// Records a person's answer to browser request `request_id`. As for any gate, an approval is
+    /// taken only from the operator, and from an enrolled one only with their signature.
+    pub(crate) fn answer_browser(
+        &self,
+        peer: Option<u32>,
+        request_id: &str,
+        approve: bool,
+        remember: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let store = Store::open(&self.db_path)?;
+        store.ensure_browser_tables()?;
+        let now = now_unix_ms();
+        if approve {
+            self.ensure_operator(peer)?;
+            let gate = store
+                .pending_browser_gate(request_id, now)?
+                .ok_or(BrowserPolicyError::AlreadySettled)?;
+            let challenge = browser_card::challenge(&gate, remember, &[], 0);
+            let id = uuid::Uuid::parse_str(request_id)?;
+            crate::presence::check_browser(&self.db_path, id, &challenge)?;
+        }
+        browser_policy::answer(&store, request_id, approve, remember, now)?;
+        Ok(())
     }
 
     /// Wakes waiters after an external SQLite approval (e.g., direct CLI approve).

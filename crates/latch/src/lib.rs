@@ -3,6 +3,7 @@
 pub mod action_card;
 pub mod add;
 pub mod argument_config;
+pub(crate) mod browser_card;
 pub mod browser_policy;
 pub mod budget;
 pub mod cli;
@@ -23,6 +24,7 @@ pub mod pipe;
 mod presence;
 pub mod presets;
 pub mod process;
+pub mod provider;
 pub mod run;
 pub mod secret;
 pub mod store;

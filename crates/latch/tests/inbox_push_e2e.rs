@@ -134,6 +134,7 @@ fn browser_gate(n: &str) -> latch::store::BrowserGate {
         expires_at_ms: now + 600_000 + n.parse::<i64>().unwrap(),
         outcome: None,
         approval_id: None,
+        decided_at_ms: None,
     }
 }
 

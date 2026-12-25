@@ -86,6 +86,8 @@ pub enum DotenvScrubOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DotenvImportResult {
     pub imported: Vec<String>,
+    /// Variables whose stored value may be incomplete. Lines not read in full are never scrubbed.
+    pub partly_read: Vec<String>,
     pub scrub_outcome: DotenvScrubOutcome,
 }
 
@@ -272,8 +274,8 @@ fn set_tty_echo(_enable: bool) -> std::io::Result<()> {
 ///
 /// When `spec.route_filter` is set, only that route is imported (matching `--env-var` or the
 /// preset's `api_key_env`). When `spec.shred` is true, unrelated variables (such as
-/// `DATABASE_URL` or `SESSION_SECRET`) and comments are preserved; the `.env` file is deleted
-/// only when zero non-comment variable lines remain.
+/// `DATABASE_URL` or `SESSION_SECRET`), comments and lines not read in full are preserved; the
+/// `.env` file is deleted only when zero non-comment variable lines remain.
 pub fn import_from_dotenv(
     paths: &StatePaths,
     master_key: &MasterKey,
@@ -286,6 +288,7 @@ pub fn import_from_dotenv(
     let had_trailing_newline = raw.ends_with('\n');
 
     let mut imported = Vec::new();
+    let mut partly_read = Vec::new();
     let mut matched_indices: HashSet<usize> = HashSet::new();
 
     if let Some(target_route) = spec.route_filter {
@@ -305,11 +308,16 @@ pub fn import_from_dotenv(
 
         let mut last_value: Option<String> = None;
         for (idx, raw_line) in lines.iter().enumerate() {
-            if let Some((key, val)) = parse_dotenv_line(raw_line)
+            if let Some((key, val, whole)) = parse_dotenv_line(raw_line)
                 && key == target_env_var
                 && !val.is_empty()
             {
-                matched_indices.insert(idx);
+                partly_read.retain(|k| k != key);
+                if whole {
+                    matched_indices.insert(idx);
+                } else {
+                    partly_read.push(key.to_owned());
+                }
                 last_value = Some(val);
             }
         }
@@ -339,7 +347,7 @@ pub fn import_from_dotenv(
         imported.push(target_route.to_owned());
     } else {
         for (idx, raw_line) in lines.iter().enumerate() {
-            let Some((key, val)) = parse_dotenv_line(raw_line) else {
+            let Some((key, val, whole)) = parse_dotenv_line(raw_line) else {
                 continue;
             };
             if val.is_empty() {
@@ -367,7 +375,12 @@ pub fn import_from_dotenv(
                     },
                     Zeroizing::new(val),
                 )?;
-                matched_indices.insert(idx);
+                partly_read.retain(|k| k != key);
+                if whole {
+                    matched_indices.insert(idx);
+                } else {
+                    partly_read.push(key.to_owned());
+                }
                 if !imported.contains(provider_name) {
                     imported.push(provider_name.clone());
                 }
@@ -383,12 +396,15 @@ pub fn import_from_dotenv(
 
     Ok(DotenvImportResult {
         imported,
+        partly_read,
         scrub_outcome,
     })
 }
 
-fn parse_dotenv_line(raw_line: &str) -> Option<(&str, String)> {
-    let line = raw_line.trim();
+/// The variable, its value, and whether that value is all the line holds.
+fn parse_dotenv_line(raw_line: &str) -> Option<(&str, String, bool)> {
+    // Some editors start a file with a byte-order mark.
+    let line = raw_line.trim_start_matches('\u{feff}').trim();
     if line.is_empty() || line.starts_with('#') {
         return None;
     }
@@ -398,17 +414,31 @@ fn parse_dotenv_line(raw_line: &str) -> Option<(&str, String)> {
     if key.is_empty() {
         return None;
     }
-    Some((key, unquote_env_value(v_raw.trim())))
+    let (value, whole) = read_env_value(v_raw.trim());
+    Some((key, value.to_owned(), whole))
 }
 
-fn unquote_env_value(raw: &str) -> String {
-    if raw.len() >= 2
-        && ((raw.starts_with('"') && raw.ends_with('"'))
-            || (raw.starts_with('\'') && raw.ends_with('\'')))
-    {
-        raw[1..raw.len() - 1].to_owned()
-    } else {
-        raw.to_owned()
+/// Reads a value without its quotes and trailing comment. False if part of the value may be
+/// missing: ` #` can also belong to an unquoted secret, and quotes may not pair up.
+/// `web_intake.html` has the same rule; `env_values.json` holds the cases for both.
+fn read_env_value(raw: &str) -> (&str, bool) {
+    if let Some(quote @ ('"' | '\'')) = raw.chars().next() {
+        if let Some((value, rest)) = raw[1..].split_once(quote)
+            && (rest.is_empty()
+                || rest.starts_with(char::is_whitespace) && rest.trim_start().starts_with('#'))
+        {
+            return (value, !rest.contains(quote) && value == value.trim());
+        }
+        let inner = raw[1..].strip_suffix(quote);
+        return (inner.unwrap_or(raw), false);
+    }
+    let comment = raw.match_indices('#').map(|(at, _)| at).find(|&at| {
+        let before = raw[..at].chars().next_back();
+        before.is_none_or(char::is_whitespace)
+    });
+    match comment {
+        Some(at) => (raw[..at].trim_end(), false),
+        None => (raw, true),
     }
 }
 
@@ -628,5 +658,77 @@ mod tests {
         assert!(store.get_account(owner, "anthropic").unwrap().is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `env_values.json` is also run through the page's reader by `web_intake_test.mjs`.
+    #[test]
+    fn shred_keeps_a_line_that_was_not_read_in_full() {
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("env_values.json")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let dotenv = dir.path().join(".env");
+        let paths = StatePaths::from_root(dir.path().join("state"), None);
+        let key = MasterKey::generate().unwrap();
+        let mut wrong = Vec::new();
+        for case in &cases {
+            let (raw, value) = (case["raw"].as_str().unwrap(), case["value"].as_str());
+            let line = format!("OPENAI_API_KEY={raw}\n");
+            for route_filter in [None, Some("openai")] {
+                std::fs::write(&dotenv, format!("{line}OTHER=1\n")).unwrap();
+                let spec = ImportDotenvSpec {
+                    route_filter,
+                    shred: true,
+                    ..Default::default()
+                };
+                let imported = import_from_dotenv(&paths, &key, &dotenv, &spec)
+                    .is_ok_and(|res| res.imported == ["openai"]);
+                let stored = imported.then(|| stored_openai_key(&paths, &key));
+                let kept = std::fs::read_to_string(&dotenv).unwrap().contains(&line);
+                if stored.as_deref() != value || kept == case["whole"].as_bool().unwrap() {
+                    wrong.push(format!("{raw:?}: stored {stored:?}, line kept: {kept}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn a_repeated_key_is_named_only_if_its_last_value_was_not_read_in_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let dotenv = dir.path().join(".env");
+        let paths = StatePaths::from_root(dir.path().join("state"), None);
+        let key = MasterKey::generate().unwrap();
+        let (part, whole) = ("OPENAI_API_KEY=pass #word\n", "OPENAI_API_KEY=new-one\n");
+        for route_filter in [None, Some("openai")] {
+            let spec = ImportDotenvSpec {
+                route_filter,
+                ..Default::default()
+            };
+            for (text, stored, named) in [
+                (format!("{part}{whole}"), "new-one", 0),
+                (format!("{part}{part}"), "pass", 1),
+            ] {
+                std::fs::write(&dotenv, &text).unwrap();
+                let res = import_from_dotenv(&paths, &key, &dotenv, &spec).unwrap();
+                assert_eq!(stored_openai_key(&paths, &key), stored);
+                assert_eq!(res.partly_read.len(), named, "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_byte_order_mark_does_not_hide_the_first_key() {
+        let line = parse_dotenv_line("\u{feff}OPENAI_API_KEY=sk-1");
+        assert_eq!(line, Some(("OPENAI_API_KEY", "sk-1".to_owned(), true)));
+    }
+
+    fn stored_openai_key(paths: &StatePaths, key: &MasterKey) -> String {
+        let store = Store::open(&paths.db_file).unwrap();
+        let owner = store.ensure_local_owner(now_unix_ms()).unwrap();
+        let acct = store.get_account(owner, "openai").unwrap().unwrap();
+        let sealed = store.get_secret(acct.id).unwrap().unwrap();
+        let plain = key.unseal(&acct.id, &sealed.ciphertext).unwrap();
+        let parsed: ApiKeySecret = serde_json::from_slice(plain.as_slice()).unwrap();
+        parsed.value
     }
 }

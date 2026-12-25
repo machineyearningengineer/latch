@@ -1,13 +1,19 @@
+# Already running a Hub? Keep its .env.hub: a new key cannot open its data. See docs/HUB.md,
+# "Already running a Hub in a container".
 services:
   latch-hub:
     image: ghcr.io/machineyearningengineer/latch:latest
     container_name: latch-hub
     restart: unless-stopped
+    command: ["--config", "/etc/latch/hub.toml"]
+    # A login refresh under way is finished and stored first, which can take 45 seconds.
+    stop_grace_period: 60s
     ports:
       - "8443:8443"
     volumes:
       - latch-state:/var/lib/latch
-      - ./hub.toml:/var/lib/latch/hub.toml:ro
+      # The folder, writable, not the file: the Hub replaces hub.toml when it saves a change to it.
+      - ./config:/etc/latch
     env_file:
       # Holds LATCH_MASTER_KEY (64-char hex) and any route secret_env vars (e.g. OPENAI_API_KEY).
       # Keep chmod 0600 and outside git.

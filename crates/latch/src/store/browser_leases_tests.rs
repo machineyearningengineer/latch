@@ -23,7 +23,7 @@ fn grant(id: &str, agent: &str, identities: &[&str]) -> AgentGrant {
         agent: agent.into(),
         identities: strings(identities),
         scopes: strings(&["act", "observe"]),
-        direct: false,
+        direct: true,
         created_at_ms: NOW,
         expires_at_ms: NOW + 24 * HOUR,
         revoked_at_ms: None,
@@ -59,7 +59,7 @@ fn two_agents() -> Store {
         lease("a-home", &a, &["home"]),
         lease("b-work", &b, &["work"]),
     ] {
-        assert!(store.issue_browser_lease(&l).unwrap());
+        assert!(store.issue_browser_lease(&l, NOW).unwrap().is_some());
     }
     store
 }
@@ -100,12 +100,24 @@ fn a_lease_is_never_wider_or_longer_than_its_live_grant() {
             "expiry",
             with(|l| l.expires_at_ms = l.parent_expires_at_ms + 1),
         ),
-        ("late", with(|l| l.issued_at_ms = l.parent_expires_at_ms)),
+        ("older", with(|l| l.issued_at_ms = NOW - 1)),
     ] {
-        assert!(!store.issue_browser_lease(&bad).unwrap(), "{why}");
+        assert!(
+            store.issue_browser_lease(&bad, NOW).unwrap().is_none(),
+            "{why}"
+        );
         assert_eq!(store.browser_lease("bad").unwrap(), None, "{why}");
     }
-    assert!(store.issue_browser_lease(&good).unwrap());
+    let fronted = AgentGrant {
+        direct: false,
+        ..grant("g-f", "codex", &["work"])
+    };
+    assert!(store.insert_agent_grant(&fronted).unwrap());
+    let direct = lease("bad", &fronted, &["work"]);
+    assert_eq!(store.issue_browser_lease(&direct, NOW).unwrap(), None);
+    let late = g.expires_at_ms;
+    assert!(store.issue_browser_lease(&good, late).unwrap().is_none());
+    assert!(store.issue_browser_lease(&good, NOW).unwrap().is_some());
     assert_eq!(store.browser_lease("ok").unwrap(), Some(good));
 }
 
@@ -155,7 +167,10 @@ fn nothing_is_issued_after_its_grant_is_revoked() {
         let store = two_agents();
         store.revoke_browser(target, NOW).unwrap();
         let late = lease("late", &grant("g-a", "claude-code", &["work"]), &["work"]);
-        assert!(!store.issue_browser_lease(&late).unwrap(), "{target:?}");
+        assert!(
+            store.issue_browser_lease(&late, NOW).unwrap().is_none(),
+            "{target:?}"
+        );
     }
 }
 
@@ -172,10 +187,109 @@ fn revoking_an_identity_leaves_the_grants_other_identities() {
     );
     assert!(
         store
-            .issue_browser_lease(&lease("again", &a, &["home"]))
+            .issue_browser_lease(&lease("again", &a, &["home"]), NOW)
             .unwrap()
+            .is_some()
     );
     assert!(!store.agent_grant("codex").unwrap().unwrap().live(NOW));
+}
+
+#[test]
+fn a_prefix_covers_the_identities_that_start_with_it() {
+    let store = store();
+    let g = grant("g", "codex", &["jobs-*", "home", "*"]);
+    assert!(store.insert_agent_grant(&g).unwrap());
+    for (n, (names, issued)) in [
+        (&["jobs-app-x"][..], true),
+        (&["jobs-app-x", "home"], true),
+        (&["jobs"], false),
+        (&["work"], false),
+        (&["my-jobs-x"], false),
+        (&["jobs-app-x", "work"], false),
+        // A lease holds exact names only.
+        (&["jobs-*"], false),
+        (&["jobs-app-*"], false),
+        (&["*"], false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let lease = lease(&format!("l-{n}"), &g, names);
+        let got = store.issue_browser_lease(&lease, NOW).unwrap();
+        assert_eq!(got.is_some(), issued, "{names:?}");
+    }
+    // Only an Identity can be a prefix.
+    let mut wide = lease("scope", &g, &["home"]);
+    wide.scopes = strings(&["a*"]);
+    assert_eq!(store.issue_browser_lease(&wide, NOW).unwrap(), None);
+}
+
+#[test]
+fn revoking_an_identity_takes_every_prefix_that_covers_it() {
+    let store = store();
+    let a = grant(
+        "g-a",
+        "claude-code",
+        &["jobs-*", "jobs-app-*", "jobs-app-x", "jobs-run", "home"],
+    );
+    let b = grant("g-b", "codex", &["jobs-*"]);
+    for g in [&a, &b] {
+        assert!(store.insert_agent_grant(g).unwrap());
+    }
+    for l in [
+        lease("a-x", &a, &["jobs-app-x"]),
+        lease("a-y", &a, &["jobs-app-y"]),
+        lease("b-x", &b, &["jobs-app-x"]),
+    ] {
+        assert!(store.issue_browser_lease(&l, NOW).unwrap().is_some());
+    }
+
+    let revoked = store
+        .revoke_browser(BrowserRevoke::Identity("jobs-app-x"), NOW)
+        .unwrap();
+    let entry = (&*revoked.entry.kind, &*revoked.entry.target);
+    assert_eq!(entry, ("identity", "jobs-app-x"));
+    assert_eq!(revoked.cut, 4);
+    let mut lost = revoked.prefixes;
+    lost.sort();
+    let want = [
+        ("claude-code", "jobs-*"),
+        ("claude-code", "jobs-app-*"),
+        ("codex", "jobs-*"),
+    ];
+    assert_eq!(lost, want.map(|(a, p)| (a.to_owned(), p.to_owned())));
+
+    // Leases already issued for other Identities run on; none is issued through the prefix.
+    assert_eq!(live(&store), ["a-y"]);
+    let left = store.agent_grant("claude-code").unwrap().unwrap();
+    assert_eq!(left.identities, ["jobs-run", "home"]);
+    assert!(!store.agent_grant("codex").unwrap().unwrap().live(NOW));
+    for (g, name, issued) in [
+        (&a, "jobs-app-x", false),
+        (&a, "jobs-app-y", false),
+        (&a, "jobs-run", true),
+        (&b, "jobs-app-x", false),
+    ] {
+        let again = lease(&format!("again-{}-{name}", g.id), g, &[name]);
+        let got = store.issue_browser_lease(&again, NOW).unwrap();
+        assert_eq!(got.is_some(), issued, "{} {name}", g.agent);
+    }
+}
+
+#[test]
+fn a_revoke_that_no_prefix_covers_leaves_them() {
+    let store = store();
+    let g = grant("g", "codex", &["jobs-*", "work"]);
+    assert!(store.insert_agent_grant(&g).unwrap());
+    for name in ["work", "jobs"] {
+        let revoked = store
+            .revoke_browser(BrowserRevoke::Identity(name), NOW)
+            .unwrap();
+        assert_eq!(revoked.prefixes, []);
+    }
+    let left = store.agent_grant("codex").unwrap().unwrap();
+    assert_eq!(left.identities, ["jobs-*"]);
+    assert!(left.live(NOW));
 }
 
 /// An agent session of `owner`'s, as the router stores one. Its rows have already lapsed.
@@ -227,7 +341,7 @@ fn sessions() -> (Store, [u8; 16], [SessionLinks; 2]) {
             session,
             ..lease(id, g, &["work"])
         };
-        assert!(store.issue_browser_lease(&lease).unwrap());
+        assert!(store.issue_browser_lease(&lease, NOW).unwrap().is_some());
         assert_eq!(store.browser_lease(id).unwrap(), Some(lease));
     }
     (store, owner, links)
@@ -289,7 +403,7 @@ fn an_on_behalf_of_revoke_cuts_the_sessions_leases() {
         session: Some(session(&store, owner, 3, Some(owner))),
         ..lease("theirs", &g, &["work"])
     };
-    assert!(store.issue_browser_lease(&theirs).unwrap());
+    assert!(store.issue_browser_lease(&theirs, NOW).unwrap().is_some());
     assert_eq!(store.revoke_leases_by_obo(owner, NOW).unwrap(), 2);
     assert_eq!(live(&store), ["first", "none", "second"]);
 }
@@ -309,7 +423,12 @@ fn a_revoked_or_unknown_session_gets_no_lease() {
         link: [7; 16],
     };
     for session in [links[0], links[1], unknown] {
-        assert!(!store.issue_browser_lease(&late(session)).unwrap());
+        assert!(
+            store
+                .issue_browser_lease(&late(session), NOW)
+                .unwrap()
+                .is_none()
+        );
     }
 }
 
@@ -356,6 +475,7 @@ fn a_revoke_closes_the_gates_of_the_leases_it_cuts() {
                 expires_at_ms: NOW + 600_000,
                 outcome: None,
                 approval_id: None,
+                decided_at_ms: None,
             })
             .unwrap();
     }
@@ -372,7 +492,7 @@ fn the_log_has_no_gaps_and_pages() {
     let store = store();
     assert_eq!(store.latest_browser_revocation().unwrap(), 0);
     for n in 1..=REVOCATION_PAGE as i64 + 2 {
-        let (entry, cut) = store
+        let Revoked { entry, cut, .. } = store
             .revoke_browser(BrowserRevoke::Device("kid"), NOW + n)
             .unwrap();
         assert_eq!((entry.seq, cut), (n, 0));
@@ -393,7 +513,7 @@ fn an_unfinished_issue_leaves_no_gap_in_the_log() {
     let tx = store.browser_write().unwrap();
     log(&tx, "device", "kid", NOW).unwrap();
     drop(tx);
-    let (entry, _) = store
+    let Revoked { entry, .. } = store
         .revoke_browser(BrowserRevoke::Device("kid"), NOW)
         .unwrap();
     assert_eq!(entry.seq, 1);

@@ -15,7 +15,7 @@ mod local;
 pub(crate) use local::Signed;
 #[cfg(target_os = "macos")]
 pub(crate) use local::run_enclave_script;
-pub(crate) use local::{configure, sign};
+pub(crate) use local::{configure, sign, sign_browser};
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Enrollment {
@@ -108,6 +108,29 @@ fn verify(key: &Enrollment, gate: &GateRow, proof: &Proof) -> Result<(), StoreEr
             *issued,
             response,
         ),
+        _ => Err(StoreError::Presence),
+    }
+}
+
+/// Uses up the proof of `request_id`'s browser approval, which must sign `challenge`. Without an
+/// enrolled key there is none to check.
+pub(crate) fn check_browser(
+    db: &Path,
+    request_id: uuid::Uuid,
+    challenge: &[u8; 32],
+) -> Result<(), StoreError> {
+    let public = match load(db)? {
+        None => return Ok(()),
+        Some(Enrollment::Mac { public, .. }) => public,
+        Some(Enrollment::Hub { .. }) => return Err(StoreError::Presence),
+    };
+    let path = directory(db).join(request_id.to_string());
+    let bytes = fs::read(&path).map_err(|_| StoreError::Presence)?;
+    fs::remove_file(path)?;
+    match serde_json::from_slice(&bytes) {
+        Ok(Proof::Mac(sig)) => UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, public)
+            .verify(challenge, &sig)
+            .map_err(|_| StoreError::Presence),
         _ => Err(StoreError::Presence),
     }
 }
