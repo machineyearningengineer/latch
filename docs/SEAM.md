@@ -378,9 +378,9 @@ what they mean (Formal models).
   `member_request` (`HostToProvider`) with the key and the device's label,
   again after every `welcome` until the provider grants or revokes it. The
   provider sends `member` (`ProviderToHost`), an envelope of payload type
-  `member` signed by the provider key, once the person grants it, and again
-  after every `welcome` for each granted key the host asked about that is
-  not revoked. A grant lost on the wire is recovered by revocation sync,
+  `member` signed by the provider key, once the person grants it. After a
+  `welcome` it sends `member` for a granted key that is not revoked once
+  the host asks about it on that channel, never unasked. A grant lost on the wire is recovered by revocation sync,
   without a reconnect: with each `revocation_sync` the host sends
   `member_request` again for every paired key it has neither a grant nor
   a revoke for, and the provider sends `member` for each of those it has
@@ -1053,9 +1053,9 @@ Where the prose was silent, P6 decides:
   its `latest_seq` still raises the head (the validators do the same);
 - the heartbeat timeout counts from a heartbeat's issue time.
 
-P5 is in [spec/p5](../spec/p5/README.md) with its CI job. It has no driver
-yet: replay comes with lanes F1 and F2, and its README maps each model
-action to the sync channel (C2). Where the prose was silent, P5
+P5 is in [spec/p5](../spec/p5/README.md) with its CI job. Its
+README maps each model action to the sync channel (C2). latch replays its
+traces in `spec/connect/tests/p5.rs`, and Relay in its own repository. Where the prose was silent, P5
 decides:
 - sync frames go one way, extension to relay host; the host never sends a
   jar anywhere, and an extension learns the host's sync state (switch,

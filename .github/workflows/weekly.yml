@@ -1,0 +1,59 @@
+name: Weekly checks
+
+# A pull request runs P2, P5 and P6 only when it changes a path they list. This runs
+# them on main whatever changed, so a path missing from a list is found within a week.
+# Pull requests also skip clippy and the MSRV check on a Mac, and main's Mac gate often
+# gets no machine, so both run here too.
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  p2:
+    uses: ./.github/workflows/p2.yml
+  p5:
+    uses: ./.github/workflows/p5.yml
+  p6:
+    uses: ./.github/workflows/p6.yml
+
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo xtask clippy --locked
+      - if: "!cancelled()"
+        run: cargo xtask msrv --locked
+
+  report:
+    needs: [p2, p5, p6, mac]
+    # GitHub cancels a job whose runner it takes away, so that counts too. Not for
+    # the Mac: a job GitHub found no Mac for also ends as cancelled, and says
+    # nothing about the code.
+    if: >-
+      always() && github.event_name == 'schedule' && (contains(needs.*.result, 'failure')
+      || needs.p2.result == 'cancelled' || needs.p5.result == 'cancelled' || needs.p6.result == 'cancelled')
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the weekly failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Weekly checks failed"
+          n=$(gh issue list --label nightly --state open --search "\"$title\" in:title" --json number,title -q "[.[] | select(.title == \"$title\")][0].number // empty")
+          if [ -n "$n" ]; then
+            gh issue comment "$n" --body "Failed again: $RUN_URL"
+          else
+            gh issue create --label nightly --title "$title" --body "$RUN_URL"
+          fi

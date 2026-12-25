@@ -10,12 +10,12 @@ the revocation log and never receives a jar. It is P5 in SEAM.md.
 - **Owner:** lane S3. **Version:** 1.
 - **Rule:** a pull request that changes modelled behaviour updates `p5.qnt`,
   this file and, once they exist, the drivers that replay it, together.
-- **Not yet replayed.** Nothing implements P5 yet. The model is checked on
-  its own and constrains the seam contract and the prose, not code. Replay
-  of its traces comes with Relay's extension and host import (lane F1) and
-  latch's membership and revoke (lane F2); [Driver](#driver) gives the
-  mapping they implement. Until then, nothing here shows that code does what
-  the model does.
+- **Replayed against latch** by
+  [spec/connect/tests/p5.rs](../connect/tests/p5.rs): which devices may sync,
+  removal, and what the relay host hears of either
+  ([latch's driver](#latchs-driver)). Relay replays the extension and the
+  host's import, and the [agent passkey](#agent-passkey) model, in its own
+  repository.
 - The agent passkey's one-assertion window is the second part of P5, in its
   own model, [passkey.qnt](passkey.qnt): see [Agent passkey](#agent-passkey).
 
@@ -92,7 +92,8 @@ quint verify spec/p5/p5.qnt --init initRemoval --step stepDevice1 --invariant SA
 node spec/p5/mutants.mjs
 ```
 
-CI (`.github/workflows/p5.yml`) runs all of them. On a machine where
+CI (`.github/workflows/p5.yml`) runs all of them on pull requests that change
+the models or their tools, and weekly on main. On a machine where
 another checkout may run `quint verify` at the same time, pass
 `--server-endpoint localhost:PORT` (and `QUINT_SERVER=localhost:PORT` to
 `mutants.mjs`) with a port of your own: by default every run uses the
@@ -256,6 +257,32 @@ Every other field (`seen`, `dels`, `loSeen`, `delHeard`, `selDel`,
 `imports`, `admits`, `nImp`, `heard`, `reordered`, `checked`, a frame's and a
 slot's `fromCopy`, a slot's `id`, and the flags) is a ghost
 for the properties and is not compared.
+
+### latch's driver
+
+[spec/connect/tests/p5.rs](../connect/tests/p5.rs) takes the provider's side.
+latch's store and provider channel are real, without the socket. A stand-in
+relay host checks every frame with `latch-seam` and applies it by the model's
+rules. After each step it compares `s.provider`, `s.toHostP`, and the host's
+`up`, `known`, `head`, `revoked` and members (paired, granted and not
+revoked). The steps that involve neither latch nor this channel do nothing.
+
+The model puts provider frames on the wire while the host is down. Then the
+stand-in holds a second channel, as one relay host may, and latch's frames
+come from there. `connect` opens a new channel, on which latch must send
+nothing of what it said before: the host learns that from `pull`.
+
+```sh
+eval "$(sh scripts/formal-tools.sh env)"
+cargo test -p latch-connect --test p5 -- --ignored --nocapture
+```
+
+`p5_scenarios` replays every `run` in the model, `p5_removed_device` the two
+of an offline host and of pairing again, `p5_pinned_traces` 300 random traces
+that must have every step latch takes part in, and `p5_random_traces` 300 from
+a new seed, which it prints. A trace that does not match is kept, and the
+error names the file. Add its steps to `p5.qnt` as a `run`, so that it is
+replayed from then on.
 
 ## Agent passkey
 

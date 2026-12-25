@@ -35,7 +35,11 @@ jobs:
         if: runner.os == 'Linux'
         run: scripts/ci/native-deps.sh
 
+      # Only main saves caches, and pull requests read them. Copies of their own
+      # kept the store over its limit. An Intel Mac finds none and starts cold.
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Lint shell scripts
         if: runner.os == 'Linux'
@@ -58,8 +62,22 @@ jobs:
       - name: Test that a push service that never answers cannot freeze the inbox page
         run: node crates/latch/src/hub/inbox/inbox_test.mjs
 
+      # A pull request's Intel Mac has no cache to start from, so it only runs the
+      # tests. Linux runs the whole gate on the pull request, and main's Mac on the
+      # newest commit once GitHub has one free.
+      - name: Run cargo xtask test (locked)
+        if: runner.os == 'macOS' && github.event_name == 'pull_request'
+        run: cargo xtask test --locked
+
       - name: Run cargo xtask gate (locked)
+        if: runner.os != 'macOS' || github.event_name != 'pull_request'
         run: cargo xtask gate --locked
+
+      # The only step that builds latch-cli without the other workspace members'
+      # features. Dev-dependencies can still hide a missing one.
+      - name: Run cargo xtask gate-sql (locked)
+        if: runner.os != 'macOS' || github.event_name != 'pull_request'
+        run: cargo xtask gate-sql --locked
 
   msrv:
     runs-on: ubuntu-latest
@@ -74,6 +92,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: msrv-1.89
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check MSRV (1.89.0)
         run: cargo check --workspace --all-targets --locked
@@ -98,7 +117,7 @@ jobs:
           platforms: linux/amd64
           push: false
           cache-from: type=gha,scope=docker-amd64
-          cache-to: type=gha,mode=max,scope=docker-amd64
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=docker-amd64' || '' }}
 
   wasm:
     runs-on: ubuntu-latest
@@ -113,6 +132,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: wasm
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo install --locked wasm-bindgen-cli --version 0.2.130
       - run: scripts/wasm/check.sh
       - run: cargo test --locked -p latch-wasm

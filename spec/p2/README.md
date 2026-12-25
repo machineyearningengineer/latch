@@ -62,7 +62,8 @@ node spec/p2/replay-check.mjs pinned.log 200 --cover
 ```
 
 CI (`.github/workflows/p2.yml`) runs all of them, for both models, on pull
-requests that change the models, the driver or the code they model.
+requests that change the models, the driver or the code they model, and weekly
+on main.
 
 - **Every state.** `quint verify` with TLC visits every state within the
   bounds: 22,908 for `p2.qnt` and 8,659 for `p2_fenced.qnt`. The number of
