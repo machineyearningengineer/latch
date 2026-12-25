@@ -147,10 +147,17 @@ fn a_person_not_in_hub_toml_is_refused_until_added() {
     let bob = hub.pair(&["--subject", "bob"]);
     assert_eq!(bob["routes"], serde_json::json!(["dev-api"]));
 
-    // A mistake in the edit is named, instead of the person it hides.
+    // A mistake in the edit is named, and nobody pairs until it is put right.
     hub.add("[[members]]\nsubject = \n");
-    let broken = hub.latch(&["hub", "pair", "--subject", "carol"]);
-    assert!(stderr(&broken).contains("parse"), "{}", stderr(&broken));
+    for args in [
+        &["--subject", "carol"][..],
+        &["--subject", "alice"],
+        &["--subject", "alice", "--role", "member"],
+    ] {
+        let broken = hub.latch(&[&["hub", "pair"], args].concat());
+        assert_eq!(broken.status.code(), Some(1), "{args:?}: {broken:?}");
+        assert!(stderr(&broken).contains("parse"), "{}", stderr(&broken));
+    }
 }
 
 #[test]
