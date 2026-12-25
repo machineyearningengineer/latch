@@ -34,5 +34,7 @@ mod law3_path;
 mod law4_traversal;
 mod law5_tool_wire;
 mod law6_attenuation;
+#[allow(dead_code)]
+mod law7_frames;
 mod law7_witness;
 mod law8_money;

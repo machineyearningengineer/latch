@@ -121,7 +121,7 @@ fn generated(description: &str) -> bool {
 }
 
 /// Checks the jobs of a CI run (`gh api --paginate --slurp` of its
-/// `jobs?filter=all`, every attempt) against the harnesses it was to prove:
+/// `jobs?filter=latest`, each job once) against the harnesses it was to prove:
 /// each harness's job `kani (<harness>)` must have succeeded in its latest
 /// attempt. A job without a whole attempt number cannot be ordered against
 /// its retries, so it fails the check instead of letting an older attempt
