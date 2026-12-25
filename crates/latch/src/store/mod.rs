@@ -20,7 +20,8 @@ pub use calls::CalledTool;
 pub use browser::{BrowserGate, BrowserGrant, BrowserRelaxation, RelaxationScope};
 pub use browser_decisions::{BrowserDecision, BrowserReceipt};
 pub use browser_leases::{
-    AgentGrant, BrowserLease, BrowserRevoke, REVOCATION_PAGE, RelayHost, Revocation, SessionLinks,
+    AgentGrant, BrowserLease, BrowserRevoke, REVOCATION_PAGE, RelayHost, Revocation, Revoked,
+    SessionLinks, identity_prefix,
 };
 
 use std::path::Path;

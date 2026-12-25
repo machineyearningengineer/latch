@@ -133,7 +133,9 @@ never sees, so latch cannot sign each one. Instead:
 - The request carries the adapter's generation, tool, capabilities, a
   `request_id`, its session public key, the scopes it wants and optionally
   the Identities; absent `identities` means every Identity the grant
-  covers. It never carries a grant or token.
+  names. A grant latch keeps may also cover Identities by a name prefix
+  (`jobs-*`), which reaches one only when the request names it. A lease
+  always names exact Identities. The request never carries a grant or token.
 - At most one request is outstanding on a channel. The adapter sends the
   next only after the reply, and replies come in request order.
 - Latch first negotiates the request: `meaning.version_mismatch`, then

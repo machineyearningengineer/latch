@@ -87,7 +87,8 @@ browser, which reaches the many sites that have no API.
   mcp call`, a gated task resumed after the daemon restarted) has no agent to
   be granted a browser, so it gets none. A request gets a
   signed lease of up to an hour if a person granted the session's agent a
-  browser (`latch browser grant`). The signing key comes from the master key.
+  browser (`latch browser grant`). A grant may cover Identities by a name
+  prefix (`jobs-*`); a lease names exact ones. The signing key comes from the master key.
   Revoking the session, or the grant, cuts the leases already issued. An
   adapter latch did not start asks the daemon on `lease.sock`, and gets one
   only from a grant made with `--direct`. Relay cannot use a lease until it is

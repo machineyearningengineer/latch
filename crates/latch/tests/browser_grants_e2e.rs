@@ -127,6 +127,27 @@ fn options_say_what_the_grant_covers() {
 }
 
 #[test]
+fn a_prefix_is_shown_in_words_and_goes_with_an_identity_it_covers() {
+    let home = Home::new();
+    let grant = ["browser", "grant", "jobs", "--identity", "work,jobs-*"];
+    let words = "work and every Identity starting with jobs-, including later ones";
+    let said = home.ok(&grant);
+    assert!(said.contains(&format!("jobs may use {words}\n")), "{said}");
+    let list = home.ok(&["browser"]);
+    assert!(list.contains(&format!("identities {words}  ")), "{list}");
+
+    let said = home.ok(&["browser", "revoke", "identity", "jobs-app-x"]);
+    assert_eq!(
+        said,
+        "revoked identity jobs-app-x: 1 live grants and leases\n\
+         jobs can no longer get a new lease through jobs-*\n"
+    );
+    let left = home.store().agent_grant("jobs").unwrap().unwrap();
+    assert_eq!(left.identities, ["work"]);
+    assert!(home.ok(&["browser"]).contains("identities work  "));
+}
+
+#[test]
 fn bad_input_grants_and_revokes_nothing() {
     let home = Home::new();
     home.ok(&["browser"]);
@@ -135,6 +156,12 @@ fn bad_input_grants_and_revokes_nothing() {
         &["browser", "grant", "-codex", "--identity", "work"],
         &["browser", "grant", "codex", "--identity", "Work"],
         &["browser", "grant", "codex", "--identity", "work,"],
+        &["browser", "grant", "codex", "--identity", "*"],
+        &["browser", "grant", "codex", "--identity", "work,*"],
+        &["browser", "grant", "codex", "--identity", "*-jobs"],
+        &["browser", "grant", "codex", "--identity", "jobs-*-x"],
+        &["browser", "grant", "codex", "--identity", "jobs-**"],
+        &["browser", "grant", "codex", "--identity", "Jobs-*"],
         &[
             "browser",
             "grant",
@@ -156,6 +183,7 @@ fn bad_input_grants_and_revokes_nothing() {
         &["browser", "grant", "codex", "--identity", "work", "--act"],
         &["browser", "revoke", "agent", "a b"],
         &["browser", "revoke", "identity", "Work"],
+        &["browser", "revoke", "identity", "jobs-*"],
         &["browser", "revoke", "lease", "a/b"],
         &["browser", "revoke", "site", "work"],
     ] {
