@@ -9,6 +9,8 @@ import {
 const enc = new TextEncoder()
 const el = (id) => document.getElementById(id)
 const CONTEXT = enc.encode('latch-inbox/v1/request\0')
+// How the person manages this inbox where it runs: a Hub, or their own machine.
+const COMMAND = el('command').textContent
 let device = null
 let busy = false
 let loaded = false
@@ -29,12 +31,12 @@ function db() {
   })
 }
 
-async function stored(value) {
+async function stored(value, name = 'self') {
   const conn = await db()
   return new Promise((resolve, reject) => {
     const tx = conn.transaction('device', value === undefined ? 'readonly' : 'readwrite')
     const store = tx.objectStore('device')
-    const req = value === undefined ? store.get('self') : value === null ? store.delete('self') : store.put(value, 'self')
+    const req = value === undefined ? store.get(name) : value === null ? store.delete(name) : store.put(value, name)
     tx.oncomplete = () => resolve(req.result)
     tx.onerror = () => reject(tx.error)
   })
@@ -56,7 +58,7 @@ async function post(path, body, headers = {}) {
     }
     return { ok: reply.ok, status: reply.status, data }
   } catch (error) {
-    throw signal.aborted ? new Error('The Hub did not answer. Check the connection, then try again.') : error
+    throw signal.aborted ? new Error('Latch did not answer. Check the connection, then try again.') : error
   }
 }
 
@@ -86,9 +88,9 @@ async function api(op) {
   if (reply.status === 410 && reply.data.unpaired === true) throw new Unpaired()
   if (reply.status === 401) {
     // Unpaired, or this device's clock is off by minutes.
-    throw new Error('This device is not paired with the Hub, or its clock is wrong.')
+    throw new Error('This device is not paired, or its clock is wrong.')
   }
-  if (!reply.ok) throw new Error(reply.data.error || 'The Hub refused this request.')
+  if (!reply.ok) throw new Error(reply.data.error || 'Latch refused this request.')
   return reply.data
 }
 
@@ -127,6 +129,31 @@ async function pair(code) {
   }
   device = found
   await stored(device)
+}
+
+// Pairs this device with the recovery code, which unpairs every other. The code works once, so
+// the key is kept first: if the answer is lost, the same code and key may ask again for a day.
+const RECOVERY_REPEAT = 24 * 3600000
+async function recover(code) {
+  const last = await stored(undefined, 'recovering')
+  const keys = last && Date.now() - last.at < RECOVERY_REPEAT
+    ? last.keys
+    : await crypto.subtle.generateKey({ name: 'Ed25519' }, false, ['sign', 'verify'])
+  await stored({ keys, at: Date.now() }, 'recovering')
+  const key = b64url(new Uint8Array(await crypto.subtle.exportKey('raw', keys.publicKey)))
+  const reply = await post('/v1/inbox/recover', JSON.stringify({ code, key }))
+  if (!reply.ok) throw new Error(reply.data.error || 'Latch refused this request.')
+  showRecovery(reply.data.recovery)
+  device = { key: keys.privateKey, kid: reply.data.paired, hub: unb64url(reply.data.key) }
+  await stored(device)
+  await stored(null, 'recovering')
+}
+
+// The host keeps only a hash, so this is the one time the code can be read.
+function showRecovery(code) {
+  if (!code) return
+  el('recovery-code').textContent = code
+  el('recovery').hidden = false
 }
 
 const ERROR_TAGS = new Set([
@@ -344,7 +371,7 @@ async function refreshOnce() {
         return
       }
       showPairing()
-      status('This device was unpaired. Run latch hub inbox pair and enter the new code to pair it again.', true)
+      status(`This device was unpaired. Run ${COMMAND} pair and enter the new code to pair it again.`, true)
       return
     }
     status(error.message, true)
@@ -354,6 +381,7 @@ async function refreshOnce() {
   el('pairing').hidden = true
   el('inbox').hidden = false
   el('enroll').hidden = data.passkey
+  el('renew').hidden = !data.new_recovery
   lastVapid = data.vapid
   syncPush(data)
   if (!loaded) {
@@ -486,16 +514,34 @@ el('pair').onclick = () => {
       await pair(code)
     } catch (error) {
       throw new Error(error.message === 'meaning.unknown_operation'
-        ? 'No pairing is open. Run latch hub inbox pair again.'
-        : 'Pairing failed. The code is used up; run latch hub inbox pair again.')
+        ? `No pairing is open. Run ${COMMAND} pair again.`
+        : `Pairing failed. The code is used up; run ${COMMAND} pair again.`)
     }
     status('Paired.')
   })
 }
+el('recover').onclick = () => act(el('recover'), async () => {
+  await recover(el('recovery-input').value)
+  el('recovery-input').value = ''
+  status('Paired. Every other device was unpaired.')
+})
+el('recovery-saved').onclick = () => {
+  el('recovery').hidden = true
+  el('recovery-code').textContent = ''
+}
+el('renew-button').onclick = () => act(el('renew-button'), async () => {
+  const start = await api({ type: 'recovery_start' })
+  const credential = await navigator.credentials.get({ publicKey: publicKeyOptions(start.get) })
+  const done = await api({ type: 'recovery_finish', ticket: start.ticket, response: credentialJson(credential) })
+  showRecovery(done.recovery)
+  el('recovery').scrollIntoView()
+  status('The last recovery code no longer works.')
+})
 el('enroll-button').onclick = () => act(el('enroll-button'), async () => {
   const start = await api({ type: 'enroll_start' })
   const credential = await navigator.credentials.create({ publicKey: publicKeyOptions(start.create) })
-  await api({ type: 'enroll_finish', ticket: start.ticket, response: credentialJson(credential) })
+  const done = await api({ type: 'enroll_finish', ticket: start.ticket, response: credentialJson(credential) })
+  if (done.recovery) showRecovery(done.recovery)
   status('Passkey created.')
 })
 el('notify-button').onclick = turnOnNotifications

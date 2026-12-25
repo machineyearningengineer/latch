@@ -9,18 +9,18 @@
 use http::StatusCode;
 use serde_json::{Value, json};
 
+use super::Host;
 use super::api::{Reply, fail, unavailable};
 use crate::action_card::escape_controls;
 use crate::browser_card;
 pub(super) use crate::browser_card::challenge;
 use crate::browser_policy::{self, BrowserPolicyError};
 use crate::custody::oauth::now_unix_ms;
-use crate::hub::state::HubState;
 use crate::store::{BrowserGate, BrowserGrant, Store, StoreError};
 
 /// Opens the store with E2's additive tables present.
-pub(super) fn open(state: &HubState) -> Result<Store, StoreError> {
-    let store = Store::open(&state.db_path)?;
+pub(super) fn open(state: &dyn Host) -> Result<Store, StoreError> {
+    let store = Store::open(state.db_path())?;
     store.ensure_browser_tables()?;
     Ok(store)
 }
@@ -89,7 +89,7 @@ pub(super) fn to_announce(gates: Vec<BrowserGate>) -> Vec<String> {
 
 /// The waiting request `id`, if a person may approve it (and, with `remember`, leave a grant).
 pub(super) fn approvable(
-    state: &HubState,
+    state: &dyn Host,
     id: &str,
     remember: bool,
 ) -> Result<BrowserGate, (StatusCode, Value)> {
@@ -121,14 +121,14 @@ fn refuse(error: &BrowserPolicyError) -> (StatusCode, Value) {
 
 /// Records a person's answer once. The provider channel sends it to the relay host. The
 /// caller has already authenticated the person: a passkey to approve, the device to refuse.
-pub(super) fn answer(state: &HubState, id: &str, approved: bool, remember: bool) -> Reply {
+pub(super) fn answer(state: &dyn Host, id: &str, approved: bool, remember: bool) -> Reply {
     let store = open(state).map_err(unavailable)?;
     browser_policy::answer(&store, id, approved, remember, now_unix_ms())
         .map_err(|e| refuse(&e))?;
     Ok(json!({ if approved { "approved" } else { "denied" }: id }))
 }
 
-pub(super) fn revoke(state: &HubState, grant: &str) -> Reply {
+pub(super) fn revoke(state: &dyn Host, grant: &str) -> Reply {
     match open(state).and_then(|s| s.revoke_browser_grant(grant, now_unix_ms())) {
         Ok(true) => Ok(json!({ "revoked": grant })),
         Ok(false) => Err(fail(StatusCode::CONFLICT, "already revoked or expired")),
