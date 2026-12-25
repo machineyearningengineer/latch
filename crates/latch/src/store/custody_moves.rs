@@ -206,7 +206,7 @@ impl Store {
         receiving.commit()
     }
 
-    /// Deletes stored secret material for `account_id` (used on revoke/logout), a token fenced
+    /// Deletes whatever is stored for `account_id`, a key too, and a token fenced
     /// for a move included.
     pub fn delete_secret(&self, account_id: [u8; 16]) -> Result<bool, StoreError> {
         self.conn.execute_batch(MOVES_DDL)?;
@@ -218,10 +218,26 @@ impl Store {
         Ok(fenced + stored > 0)
     }
 
-    /// Deletes a token held for a move, and leaves what is stored.
-    pub(crate) fn delete_held(&self, account_id: [u8; 16]) -> Result<bool, StoreError> {
+    /// Deletes a token held for a move, and what is stored too if that `is_login`. `seen` is what
+    /// the caller read. None if something else is stored by now, and nothing changed.
+    pub(crate) fn end_login(
+        &self,
+        account_id: [u8; 16],
+        seen: Option<&[u8]>,
+        is_login: bool,
+    ) -> Result<Option<bool>, StoreError> {
         self.conn.execute_batch(MOVES_DDL)?;
-        Ok(self.conn.execute(DELETE_FENCE, [account_id.as_slice()])? > 0)
+        // Its first statement writes, so no move can hold the token, or put it back, in between.
+        let tx = self.conn.unchecked_transaction()?;
+        let mut ended = tx.execute(DELETE_FENCE, [account_id.as_slice()])?;
+        if token(&tx, account_id)?.as_deref() != seen {
+            return Ok(None);
+        }
+        if is_login {
+            ended += tx.execute(q::DELETE_ACCOUNT_SECRET, [account_id.as_slice()])?;
+        }
+        tx.commit()?;
+        Ok(Some(ended > 0))
     }
 
     /// Starts taking what another machine sent. Nothing is stored until [`Receiving::commit`].

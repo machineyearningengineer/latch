@@ -52,6 +52,14 @@ pub(crate) fn settle_command(destination: &Destination, route: &str) -> String {
     }
 }
 
+/// Why a key does not move as a login: the other machine could not use it, and this one would
+/// delete its copy.
+pub(crate) fn key_on_oauth_route(route: &str) -> String {
+    format!(
+        "'{route}' is an oauth2 route but has an API key, which can't move as a login. Change its kind back in the config, then try again"
+    )
+}
+
 fn earlier_move(destination: &Destination, route: &str) -> String {
     format!(
         "an earlier move to another machine was not confirmed. Settle that first with {}",

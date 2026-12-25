@@ -9,6 +9,7 @@ pub mod refresh;
 #[cfg(not(target_os = "macos"))]
 mod service_key;
 
+use std::cell::LazyCell;
 use std::fmt;
 use std::io::{IsTerminal, Write};
 
@@ -16,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
+use crate::add::ApiKeySecret;
 use crate::process::scrubbed_command;
 use crate::store::{AccountRow, Store, StoreError};
 
@@ -94,50 +96,38 @@ pub(crate) fn revoke_login(
     account: &AccountRow,
     master_key: impl FnOnce() -> Result<crypto::MasterKey, CustodyError>,
 ) -> Result<bool, CustodyError> {
-    // The held one goes first: taken back in between, it would be stored after the check.
-    let held = store.delete_held(account.id)?;
-    let stored = match delete_stored_login(store, account, master_key) {
-        // On an `oauth2` route, what can't be opened counts as a login.
-        Err(_) if account.kind == "oauth2" => store.delete_secret(account.id)?,
-        Err(e) => {
-            return Err(CustodyError::Crypto(format!(
+    let oauth = account.kind == "oauth2";
+    let master_key = LazyCell::new(master_key);
+    // Repeated if what is stored changed since it was read, as when a refresh ended or a move
+    // held it or put it back.
+    loop {
+        let Some(row) = store.get_secret(account.id)? else {
+            if let Some(ended) = store.end_login(account.id, None, false)? {
+                return Ok(ended);
+            }
+            continue;
+        };
+        let opened = match &*master_key {
+            Ok(key) => key
+                .unseal(&account.id, &row.ciphertext)
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        let is_login = match &opened {
+            Ok(secret) if oauth => !ApiKeySecret::is_in(secret.as_slice()),
+            Ok(secret) => OAuthTokenSet::is_in(secret.as_slice()),
+            // On an `oauth2` route, what can't be opened counts as a login.
+            Err(_) => oauth,
+        };
+        let ended = store.end_login(account.id, Some(&row.ciphertext), is_login)?;
+        let Some(ended) = ended else { continue };
+        return match opened {
+            Err(e) if !is_login => Err(CustodyError::Crypto(format!(
                 "could not tell whether what is stored for '{}' is a login, so it was kept; the route's leases and sessions were stopped: {e}",
                 account.route_key
-            )));
-        }
-        Ok(deleted) => deleted,
-    };
-    Ok(stored || held)
-}
-
-fn delete_stored_login(
-    store: &Store,
-    account: &AccountRow,
-    master_key: impl FnOnce() -> Result<crypto::MasterKey, CustodyError>,
-) -> Result<bool, CustodyError> {
-    let account_id = account.id;
-    let Some(mut row) = store.get_secret(account_id)? else {
-        return Ok(false);
-    };
-    let master_key = master_key()?;
-    loop {
-        let secret = master_key.unseal(&account_id, &row.ciphertext)?;
-        let is_login = if account.kind == "oauth2" {
-            serde_json::from_slice::<crate::add::ApiKeySecret>(secret.as_slice()).is_err()
-        } else {
-            OAuthTokenSet::is_in(secret.as_slice())
+            ))),
+            _ => Ok(ended),
         };
-        if !is_login {
-            return Ok(false);
-        }
-        if store.delete_secret_if(account_id, &row.ciphertext)? {
-            return Ok(true);
-        }
-        // It changed since it was read, as when a refresh ended.
-        match store.get_secret(account_id)? {
-            Some(next) => row = next,
-            None => return Ok(true),
-        }
     }
 }
 
@@ -262,3 +252,7 @@ mod tests {
         assert!(!["", "\n", "n\n", "no", "yn", "ok"].into_iter().any(is_yes));
     }
 }
+
+#[cfg(test)]
+#[path = "revoke_tests.rs"]
+mod revoke_tests;

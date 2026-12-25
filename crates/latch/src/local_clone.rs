@@ -21,10 +21,11 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::add::ApiKeySecret;
 use crate::config::{RouteKind, StatePaths, UserConfig};
 use crate::custody::OAuthTokenSet;
 use crate::custody::crypto::MasterKey;
-use crate::custody::moving::{Decisions, Moving, NotMoved, failed};
+use crate::custody::moving::{Decisions, Moving, NotMoved, failed, key_on_oauth_route};
 use crate::custody::oauth::now_unix_ms;
 use crate::store::custody_moves::{Decision, Destination, Offered, Receiving};
 use crate::store::{Store, UpsertAccount};
@@ -252,10 +253,14 @@ fn read_local_bundle(
                 if !oauth_routes.contains(route_key) {
                     oauth_routes.push(route_key.clone());
                 }
+                let moves = fence.is_some() || moving.copies(acct.id, &sealed);
+                if moves && ApiKeySecret::is_in(secret_str.as_bytes()) {
+                    return Err(key_on_oauth_route(route_key));
+                }
                 if let Some(fence) = fence {
                     transfers.insert(route_key.clone(), fence.transfer_id);
                     oauth_secrets.push(entry);
-                } else if moving.copies(acct.id, &sealed) {
+                } else if moves {
                     oauth_secrets.push(entry);
                 } else {
                     oauth_skipped.push(route_key.clone());

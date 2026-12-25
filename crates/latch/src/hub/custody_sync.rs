@@ -23,8 +23,9 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 use uuid::Uuid;
 
+use crate::add::ApiKeySecret;
 use crate::custody::OAuthTokenSet;
-use crate::custody::moving::NotMoved;
+use crate::custody::moving::{NotMoved, key_on_oauth_route};
 use crate::custody::oauth::now_unix_ms;
 use crate::hub::config::HubRouteConfig;
 use crate::hub::proxy::{authenticate_dpop_request, json_error};
@@ -630,6 +631,13 @@ fn validate_push_spec(spec: &PushRouteSpec) -> Result<(), String> {
         && OAuthTokenSet::is_in(secret.as_bytes())
     {
         return Err(format!("the key for '{}' is a login, not a key", spec.key));
+    }
+    // Taken as a login, it would work nowhere, and the laptop would delete its copy.
+    if let Some(secret) = &spec.secret_value
+        && spec.credential_kind == CredentialKind::Oauth2
+        && ApiKeySecret::is_in(secret.as_bytes())
+    {
+        return Err(key_on_oauth_route(&spec.key));
     }
     Ok(())
 }

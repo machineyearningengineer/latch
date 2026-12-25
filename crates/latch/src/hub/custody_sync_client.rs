@@ -15,10 +15,11 @@ use latch_kernel::brand::APP_NAME;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::add::ApiKeySecret;
 use crate::config::{RouteKind, StatePaths, UserConfig};
 use crate::custody::OAuthTokenSet;
 use crate::custody::crypto::MasterKey;
-use crate::custody::moving::{Decisions, Moving, failed};
+use crate::custody::moving::{Decisions, Moving, failed, key_on_oauth_route};
 use crate::custody::oauth::now_unix_ms;
 use crate::hub::custody_sync::{
     CredentialKind, HubCustodyPushRequest, HubCustodyPushResponse, HubMetaPullResponse,
@@ -309,13 +310,16 @@ fn push_specs(
                             latch_kernel::brand::APP_NAME
                         ));
                     }
+                    if oauth && ApiKeySecret::is_in(txt.as_bytes()) {
+                        return Err(key_on_oauth_route(route_key));
+                    }
                     Some(txt)
                 }
                 None => None,
             };
             if let Some(ref txt) = unsealed
                 && a.parsed_kind() == Some(RouteKind::ApiKey)
-                && let Ok(parsed_key) = serde_json::from_str::<crate::add::ApiKeySecret>(txt)
+                && let Ok(parsed_key) = serde_json::from_str::<ApiKeySecret>(txt)
             {
                 auth_header = Some(parsed_key.header_name);
                 auth_prefix = Some(parsed_key.header_prefix);
@@ -520,44 +524,56 @@ mod tests {
         assert_eq!(hub.unwrap().id, "pk");
     }
 
-    /// A login is never sent as a key, even when its route's kind was changed since.
+    /// A login is never sent as a key, nor a key as a login, when their route's kind was changed.
     #[test]
-    fn a_login_whose_route_changed_kind_is_not_pushed() {
-        let root = std::env::temp_dir().join(format!("latch-push-{}", Uuid::now_v7()));
-        let paths = StatePaths::from_root(root, None);
-        paths.ensure_dirs().unwrap();
-        let mut store = Store::open(&paths.db_file).unwrap();
-        let account = store
-            .upsert_account(&crate::store::UpsertAccount {
-                owner_id: store.ensure_local_owner(1).unwrap(),
-                route_key: "linear",
-                kind: "mcp",
-                destination_origin: "https://mcp.example",
-                issuer: None,
-                token_origin: None,
-                config_json: "{}",
-                now_ms: 1,
-            })
-            .unwrap();
+    fn what_a_changed_kind_misnames_is_not_pushed() {
         let login = r#"{"access_token":"at","refresh_token":null,"expires_at_ms":null,"token_type":"Bearer","scope":null,"client_id":"c","client_secret":null,"token_endpoint":"https://mcp.example/token","token_endpoint_auth_method":"none","issuer":"https://mcp.example"}"#;
-        let key = MasterKey::generate().unwrap();
-        let sealed = key.seal(&account.id, login.as_bytes()).unwrap();
-        let stored = store.put_or_cas_secret(account.id, None, &sealed, 1);
-        stored.unwrap().stored().unwrap();
-        let cfg: UserConfig =
-            toml::from_str("[routes.linear]\nkind = \"mcp\"\nurl = \"https://mcp.example/mcp\"\n")
+        let api_key = r#"{"value":"k","header_name":"authorization","header_prefix":""}"#;
+        for (kind, secret, why) in [
+            ("mcp", login, "revoke linear"),
+            ("oauth2", api_key, "has an API key"),
+        ] {
+            let root = std::env::temp_dir().join(format!("latch-push-{}", Uuid::now_v7()));
+            let paths = StatePaths::from_root(root, None);
+            paths.ensure_dirs().unwrap();
+            let mut store = Store::open(&paths.db_file).unwrap();
+            let account = store
+                .upsert_account(&crate::store::UpsertAccount {
+                    owner_id: store.ensure_local_owner(1).unwrap(),
+                    route_key: "linear",
+                    kind,
+                    destination_origin: "https://mcp.example",
+                    issuer: None,
+                    token_origin: None,
+                    config_json: "{}",
+                    now_ms: 1,
+                })
                 .unwrap();
+            let key = MasterKey::generate().unwrap();
+            let sealed = key.seal(&account.id, secret.as_bytes()).unwrap();
+            store.replace_secret(account.id, &sealed, 1).unwrap();
+            let cfg: UserConfig = toml::from_str(&format!(
+                "[routes.linear]\nkind = \"{kind}\"\nurl = \"https://mcp.example/mcp\"\n"
+            ))
+            .unwrap();
+            let to = Destination {
+                id: "hub-key".to_owned(),
+                hub_alias: None,
+            };
+            let mut moving = tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(Moving::lock(&paths, cfg.routes.keys()))
+                .unwrap();
+            moving.fence(&paths, &to).unwrap();
 
-        let specs = push_specs(
-            &paths,
-            &key,
-            &cfg,
-            &[],
-            false,
-            false,
-            &mut Moving::default(),
-        );
-        assert!(specs.unwrap_err().contains("revoke linear"));
-        let _ = std::fs::remove_dir_all(&paths.root);
+            let specs = push_specs(&paths, &key, &cfg, &[], false, false, &mut moving);
+            assert!(specs.unwrap_err().contains(why));
+            // As after any push that sent nothing.
+            let unsent = moving.unsent();
+            moving.settle(&paths, &unsent);
+            let stored = store.get_secret(account.id).unwrap();
+            assert_eq!(stored.unwrap().ciphertext, sealed);
+            let _ = std::fs::remove_dir_all(&paths.root);
+        }
     }
 }
