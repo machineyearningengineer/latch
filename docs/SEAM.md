@@ -378,9 +378,9 @@ what they mean (Formal models).
   `member_request` (`HostToProvider`) with the key and the device's label,
   again after every `welcome` until the provider grants or revokes it. The
   provider sends `member` (`ProviderToHost`), an envelope of payload type
-  `member` signed by the provider key, once the person grants it, and again
-  after every `welcome` for each granted key the host asked about that is
-  not revoked. A grant lost on the wire is recovered by revocation sync,
+  `member` signed by the provider key, once the person grants it. After a
+  `welcome` it sends `member` for a granted key that is not revoked once
+  the host asks about it on that channel, never unasked. A grant lost on the wire is recovered by revocation sync,
   without a reconnect: with each `revocation_sync` the host sends
   `member_request` again for every paired key it has neither a grant nor
   a revoke for, and the provider sends `member` for each of those it has
