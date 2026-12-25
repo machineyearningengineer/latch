@@ -116,12 +116,12 @@ running Hub, or a second laptop's state.
   a newer database finds no token for a fenced account
   (`custody_moves_tests.rs`).
 - A push the Hub can't save to `hub.toml`, and one it refuses: the Hub stores
-  nothing, and the source gets its token back (`sync_e2e.rs`).
+  nothing, and the source gets its token back (`push_e2e.rs`).
 - A second laptop that can't apply what it was sent refuses the transfer
   itself, and the source gets its token back (`peer_transfer_tests.rs`). In
   the model only a Hub refuses.
 - A transfer already decided, repeated after the destination's account got
-  another credential: that one stays (`sync_e2e.rs`).
+  another credential: that one stays (`push_e2e.rs`).
 - `latch custody take-back`, which a person uses to end a fence without an
   answer. It gives up `oneAuthority` if the other machine has the token, and
   says so (`custody_hold_e2e.rs`).

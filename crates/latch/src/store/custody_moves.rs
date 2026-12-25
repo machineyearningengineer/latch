@@ -227,6 +227,19 @@ impl Store {
         Ok(Receiving { tx: self.moves()? })
     }
 
+    /// Refuses every transfer not decided yet, for good, and says what each is.
+    pub(crate) fn refuse(
+        &mut self,
+        transfers: &[Uuid],
+        now_ms: i64,
+    ) -> Result<Vec<Decision>, StoreError> {
+        let receiving = self.receive()?;
+        let decisions = transfers.iter().map(|id| receiving.refuse(*id, now_ms));
+        let decisions = decisions.collect::<Result<_, _>>()?;
+        receiving.commit()?;
+        Ok(decisions)
+    }
+
     /// Decides every offered transfer and stores `secrets`.
     #[cfg(test)]
     pub(crate) fn take(

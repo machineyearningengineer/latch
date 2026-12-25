@@ -342,12 +342,25 @@ pub async fn handle_custody_push(
         Ok(s) => s,
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
+    let _changing = state
+        .config_change
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // An operator's edit since the last reload stays. A file that can't be read is replaced.
+    if !parsed.dry_run
+        && let Err(e) = state.reload_if_changed()
+    {
+        tracing::warn!(error = %e, "hub.toml not reloaded before a custody push");
+    }
     // Everything the push stores is committed last, once hub.toml has its routes. After an error
-    // the Hub has none of it, so a sender can call every transfer off. The write lock also keeps
-    // another push from replacing hub.toml with one that lacks these routes.
-    let receiving = match store.receive() {
-        Ok(r) => r,
-        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    // the Hub has none of it, so a sender can call every transfer off.
+    let receiving = if parsed.dry_run {
+        None
+    } else {
+        match store.receive() {
+            Ok(r) => Some(r),
+            Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        }
     };
     let before = state.current_config();
     let mut cfg = before.clone();
@@ -360,25 +373,26 @@ pub async fn handle_custody_push(
     let now = now_unix_ms();
 
     for spec in &parsed.routes {
-        // Its token is not stored again, nor its account changed: that may have another
-        // credential since. One that was refused leaves the route alone too.
-        let transfer_id = spec
-            .transfer_id
-            .filter(|_| !parsed.dry_run && moves_oauth(spec));
-        let earlier = match transfer_id.map(|id| receiving.decided(id)).transpose() {
-            Ok(earlier) => earlier.flatten(),
-            Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        let transfer_id = spec.transfer_id.filter(|_| moves_oauth(spec));
+        let earlier = match (&receiving, transfer_id) {
+            (Some(receiving), Some(id)) => receiving.decided(id),
+            _ => Ok(None),
         };
-        if earlier == Some(Decision::Refused) {
-            unchanged += 1;
-            results.push(PushRouteOutcome {
-                key: spec.key.clone(),
-                action: "unchanged".to_owned(),
-                credential_kind: spec.credential_kind,
-                secret_sealed: false,
-                decided: earlier,
-            });
-            continue;
+        match earlier {
+            Ok(None) => {}
+            // Nothing changes: the route may have another credential or URL since.
+            Ok(Some(decision)) => {
+                unchanged += 1;
+                results.push(PushRouteOutcome {
+                    key: spec.key.clone(),
+                    action: "unchanged".to_owned(),
+                    credential_kind: spec.credential_kind,
+                    secret_sealed: decision == Decision::Took,
+                    decided: Some(decision),
+                });
+                continue;
+            }
+            Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
         }
         let new_route_cfg = HubRouteConfig {
             key: spec.key.clone(),
@@ -424,10 +438,9 @@ pub async fn handle_custody_push(
             }
         };
 
-        let mut secret_sealed = earlier.is_some();
-        let mut decided = earlier;
-        if !parsed.dry_run
-            && earlier.is_none()
+        let mut secret_sealed = false;
+        let mut decided = None;
+        if let Some(receiving) = &receiving
             && has_secret_input
             && let Some(secret_val) = spec.secret_value.as_deref()
         {
@@ -483,7 +496,7 @@ pub async fn handle_custody_push(
     }
 
     let mut cancelled = HashMap::new();
-    if !parsed.dry_run {
+    if let Some(receiving) = receiving {
         for id in &parsed.cancel {
             match receiving.refuse(*id, now) {
                 Ok(decision) => cancelled.insert(*id, decision),
@@ -640,7 +653,7 @@ fn route_cfg_differs(a: &HubRouteConfig, b: &HubRouteConfig) -> bool {
         || a.allow_loopback != b.allow_loopback
 }
 
-/// Replaces `hub.toml`, on disk for good and then in memory, or changes neither.
+/// Replaces `hub.toml`, on disk for good and then in memory. The caller holds `config_change`.
 fn replace_hub_config(state: &HubState, cfg: crate::hub::config::HubConfig) -> Result<(), String> {
     cfg.validate().map_err(|e| e.to_string())?;
     let toml_text = toml::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
