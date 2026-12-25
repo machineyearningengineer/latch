@@ -42,7 +42,8 @@ case "$*" in
     echo "$*" >> "$S/log"
     [ ! -f "$S/active" ] || exit 0
     : > "$S/active"
-    "$LATCH_BIN" up --foreground >/dev/null 2>&1 & echo $! > "$S/pid" ;;
+    # A session of its own: the daemon outlives the terminal, as a service does.
+    setsid "$LATCH_BIN" up --foreground >/dev/null 2>&1 & echo $! > "$S/pid" ;;
   *stop*|unload*)
     echo "$*" >> "$S/log"; rm -f "$S/active"
     [ -f "$S/slow-stop" ] || { kill "$(cat "$S/pid")"; exit; }
