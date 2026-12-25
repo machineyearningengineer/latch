@@ -24,10 +24,17 @@ for line in sys.stdin:
 "#;
 
 async fn sequential_child() -> (StdioProcess, std::path::PathBuf) {
+    child(SEQUENTIAL, &Arc::default()).await
+}
+
+async fn child(
+    program: &str,
+    ring: &Arc<Mutex<VecDeque<String>>>,
+) -> (StdioProcess, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("latch-stdio-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir_all(&dir).unwrap();
     let script = dir.join("seq.py");
-    std::fs::write(&script, SEQUENTIAL).unwrap();
+    std::fs::write(&script, program).unwrap();
     let cfg: RouteConfig = serde_json::from_value(json!({
         "kind": "stdio",
         "command": "python3",
@@ -35,8 +42,7 @@ async fn sequential_child() -> (StdioProcess, std::path::PathBuf) {
         "silence_secs": 20,
     }))
     .unwrap();
-    let ring = Arc::new(Mutex::new(VecDeque::new()));
-    let proc = StdioProcess::spawn_and_init("seq", &cfg, Asker::nobody(), ring)
+    let proc = StdioProcess::spawn_and_init("seq", &cfg, Asker::nobody(), Arc::clone(ring))
         .await
         .unwrap();
     (proc, dir)
@@ -273,5 +279,51 @@ async fn a_running_call_does_not_hold_up_the_count() {
     assert_eq!(pool.active_keepalive_count().await, 1);
     pool.shutdown_all().await;
     assert_eq!(pool.active_keepalive_count().await, 0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A server that logs a line that is not UTF-8 as it starts, then, in each call, a line longer
+/// than is kept whole and an unfinished one.
+const NOISY: &str = r#"
+import json, sys
+def log(raw):
+    sys.stderr.buffer.write(raw)
+    sys.stderr.buffer.flush()
+log(b"caf\xe9 open\r\n")
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("id") is None:
+        continue
+    if msg["method"] == "tools/call":
+        log(b"y" * 70000 + b"\n")
+        log(b"called")
+    res = {"protocolVersion": "2025-11-25", "capabilities": {}, "serverInfo": {"name": "s", "version": "1"}}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": res}) + "\n")
+    sys.stdout.flush()
+"#;
+
+/// Log lines that are not UTF-8 or are very long neither end the log nor close the pipe the
+/// server writes it to.
+#[tokio::test]
+async fn a_log_line_that_is_not_text_does_not_end_the_log() {
+    let ring = Arc::new(Mutex::new(VecDeque::new()));
+    let (mut proc, dir) = child(NOISY, &ring).await;
+    let call = proc.call_once("tools/call", Some(json!({"name": "t"})), None);
+    call.await.expect("the call failed after the log line");
+    drop(proc);
+    for _ in 0..100 {
+        if ring.lock().await.len() >= 4 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let kept: Vec<String> = ring.lock().await.iter().cloned().collect();
+    assert_eq!(kept.len(), 4, "{} lines kept", kept.len());
+    assert_eq!(kept[0], "caf\u{fffd} open");
+    assert_eq!(
+        (kept[1].len(), kept[2].len()),
+        (64 * 1024, 70000 - 64 * 1024)
+    );
+    assert_eq!(kept[3], "called");
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -60,6 +60,7 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ### Fixed
 - `latch top` answers while a keep-alive MCP server is in a call. Before, it waited until the call ended.
+- A stdio MCP server that logs a line that is not UTF-8 keeps its log, and `latch logs` keeps showing it. Before, latch closed the pipe the server logs to, and a server that wrote to it again could die during a call.
 
 ### Security
 - A gate on a path (`latch run --gate`, or `gate_paths` in a repo) also covers that path written with percent-escapes. Before, `DELETE /b/%61dmin` skipped a gate on `DELETE /b/admin`, although an upstream reads both as the same path.
