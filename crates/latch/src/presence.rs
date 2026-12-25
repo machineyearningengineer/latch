@@ -76,6 +76,21 @@ pub(crate) fn enroll(db: &Path, enrollment: &Enrollment) -> Result<(), StoreErro
     write(&dir.join("operator"), enrollment)
 }
 
+/// Puts `enrollment` in place of the enrolled one. Every approval the old one signed and nobody
+/// used yet stops verifying.
+pub(crate) fn replace(db: &Path, enrollment: &Enrollment) -> Result<(), StoreError> {
+    let dir = directory(db);
+    let next = dir.join("operator.next");
+    match fs::remove_file(&next) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    write(&next, enrollment)?;
+    fs::rename(&next, dir.join("operator"))?;
+    fs::File::open(&dir)?.sync_all()?;
+    Ok(())
+}
+
 pub(crate) fn challenge(gate: &GateRow, nonce: &[u8], issued: u64) -> [u8; 32] {
     let mut hash = blake3::Hasher::new_derive_key("Latch approval v1");
     hash.update(&gate.id);

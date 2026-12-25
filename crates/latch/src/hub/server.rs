@@ -104,7 +104,7 @@ pub async fn start_hub_server(
     let mut reload_shutdown = state.shutdown_tx.subscribe();
 
     // Announces new inbox items to subscribed devices.
-    super::inbox::spawn(Arc::clone(&state));
+    super::inbox::spawn(Arc::<HubState>::clone(&state));
 
     // 1. Background GitOps `hub.toml` hot-reload loop.
     let state_reload = Arc::clone(&state);
@@ -244,34 +244,33 @@ async fn handle_hub_ctl_conn(stream: UnixStream, state: Arc<HubState>) {
             code,
         }) => {
             // hub.toml decides who can pair, so it must be up to date and readable.
-            let role = state.hot_reload_if_changed().and_then(|_| {
-                let cfg = state.current_config();
-                super::roles::pairing_role(&cfg, &subject, role, role_from_config)
-            });
-            match role {
-                Err(message) => HubCtlResponse::Error { message },
-                Ok(role) => {
-                    let mut reg = state
+            let slot = state
+                .hot_reload_if_changed()
+                .and_then(|_| {
+                    let cfg = state.current_config();
+                    super::roles::pairing_role(&cfg, &subject, role, role_from_config)
+                })
+                .and_then(|role| {
+                    state
                         .pairings
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    match reg.create_slot(
-                        subject,
-                        role,
-                        &state.hub_pk(),
-                        now_unix_ms(),
-                        code.as_deref(),
-                    ) {
-                        Ok((pair_id, code)) => HubCtlResponse::PairedSlot {
-                            pair_id,
-                            code,
-                            expires_in_secs: 300,
-                        },
-                        Err(e) => HubCtlResponse::Error {
-                            message: e.to_string(),
-                        },
-                    }
-                }
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .create_slot(
+                            subject,
+                            role,
+                            &state.hub_pk(),
+                            now_unix_ms(),
+                            code.as_deref(),
+                        )
+                        .map_err(|e| e.to_string())
+                });
+            match slot {
+                Ok((pair_id, code)) => HubCtlResponse::PairedSlot {
+                    pair_id,
+                    code,
+                    expires_in_secs: 300,
+                },
+                Err(message) => HubCtlResponse::Error { message },
             }
         }
         Ok(HubCtlRequest::Revoke { target }) => match state.revoke_target(&target) {
@@ -280,7 +279,10 @@ async fn handle_hub_ctl_conn(stream: UnixStream, state: Arc<HubState>) {
         },
         Ok(HubCtlRequest::Passkey { gate_id }) => super::passkey::start(&state, gate_id),
         Ok(HubCtlRequest::ListGates) => state.list_pending_gates_ctl(),
-        Ok(HubCtlRequest::Inbox { request }) => super::inbox::ctl(&state, request),
+        Ok(HubCtlRequest::Inbox { request }) => match super::inbox::ctl(&*state, request) {
+            Ok(message) => HubCtlResponse::Ok { message },
+            Err(message) => HubCtlResponse::Error { message },
+        },
         Ok(HubCtlRequest::DecideGate { gate_id, approve }) => {
             state.decide_gate_ctl(&gate_id, approve)
         }
@@ -359,7 +361,7 @@ async fn handle_hub_http(
         match (method, path.as_str()) {
             (_, "/v1/passkey") => super::passkey::serve(req, &state).await,
             (_, p) if p == "/v1/inbox" || p.starts_with("/v1/inbox/") => {
-                super::inbox::serve(req, &state).await
+                super::inbox::serve(req, &*state).await
             }
             (Method::GET, "/v1/health") => {
                 let cfg = state.current_config();

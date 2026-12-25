@@ -103,7 +103,7 @@ impl std::fmt::Display for CredentialKind {
 }
 
 /// Single route + optional sealed-in-TLS credential pushed to `POST /v1/custody/push`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct PushRouteSpec {
     pub key: String,
     #[serde(default = "default_http_kind")]
@@ -134,6 +134,16 @@ pub struct PushRouteSpec {
     /// Names the transfer of an OAuth token, for the Hub to decide once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transfer_id: Option<Uuid>,
+}
+
+impl std::fmt::Debug for PushRouteSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PushRouteSpec")
+            .field("key", &self.key)
+            .field("url", &self.url)
+            .field("credential_kind", &self.credential_kind)
+            .finish_non_exhaustive()
+    }
 }
 
 fn default_http_kind() -> String {

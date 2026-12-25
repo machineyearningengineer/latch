@@ -62,6 +62,9 @@ jobs:
       - name: Test that a push service that never answers cannot freeze the inbox page
         run: node crates/latch/src/hub/inbox/inbox_test.mjs
 
+      - name: Test that the intake page reads .env values as the command line does
+        run: node crates/latch/src/web_intake_test.mjs
+
       # A pull request's Intel Mac has no cache to start from, so it only runs the
       # tests. Linux runs the whole gate on the pull request, and main's Mac on the
       # newest commit once GitHub has one free.
@@ -72,6 +75,13 @@ jobs:
       - name: Run cargo xtask gate (locked)
         if: runner.os != 'macOS' || github.event_name != 'pull_request'
         run: cargo xtask gate --locked
+
+      # A new Linux user pastes one line, pairs a phone, signs in once and approves
+      # one risky step. Anything more fails. It uses the binary the gate built, so it
+      # comes before the next step builds one with fewer features.
+      - name: Set up a fresh machine with latch alone
+        if: runner.os == 'Linux'
+        run: sudo scripts/test-setup.sh target/debug/latch
 
       # The only step that builds latch-cli without the other workspace members'
       # features. Dev-dependencies can still hide a missing one.

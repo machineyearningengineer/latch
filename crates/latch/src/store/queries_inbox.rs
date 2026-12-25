@@ -6,8 +6,8 @@
 
 use super::queries::RegisteredQuery;
 
-/// Paired inbox devices, their push subscriptions, items already announced, and an index to
-/// page through waiting gates. Idempotent.
+/// Paired inbox devices, their push subscriptions, items already announced, the hash of the
+/// recovery code, and an index to page through waiting gates. Idempotent.
 pub const INBOX_DDL: &str = r"
 CREATE TABLE IF NOT EXISTS inbox_devices (
   kid           TEXT PRIMARY KEY,
@@ -29,6 +29,14 @@ CREATE TABLE IF NOT EXISTS inbox_notified (
   at_ms INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_inbox_notified_at ON inbox_notified(at_ms);
+CREATE TABLE IF NOT EXISTS inbox_recovery (
+  id                 INTEGER PRIMARY KEY CHECK (id = 1),
+  hash               BLOB NOT NULL,
+  made_at_ms         INTEGER NOT NULL,
+  used               BLOB,
+  used_by            TEXT,
+  replace_passkey_by TEXT
+) STRICT;
 CREATE INDEX IF NOT EXISTS idx_gates_inbox ON gates(expires_at_ms, id) WHERE status = 0;
 ";
 
@@ -57,6 +65,22 @@ pub const DELETE_INBOX_PUSH_ENDPOINT: &str =
 pub const INSERT_INBOX_NOTIFIED: &str =
     "INSERT OR IGNORE INTO inbox_notified (item, at_ms) VALUES (?1, ?2)";
 pub const PRUNE_INBOX_NOTIFIED: &str = "DELETE FROM inbox_notified WHERE at_ms < ?1";
+
+/// The new code of whoever holds the passkey, so it is not lost and nobody need replace it.
+pub const REPLACE_INBOX_RECOVERY: &str = "INSERT INTO inbox_recovery (id, hash, made_at_ms) VALUES (1, ?1, ?2) \
+     ON CONFLICT(id) DO UPDATE SET hash = excluded.hash, made_at_ms = excluded.made_at_ms, used = NULL, used_by = NULL, replace_passkey_by = NULL";
+/// Burns the code `?1` for the next one. `?5` lets the recovered device replace the passkey.
+pub const USE_INBOX_RECOVERY: &str = "UPDATE inbox_recovery SET hash = ?2, made_at_ms = ?3, used = ?1, used_by = ?4, \
+     replace_passkey_by = CASE WHEN ?5 THEN ?4 END WHERE id = 1 AND hash = ?1";
+/// A new next code for the device that just used `?1` and may not have heard the answer.
+pub const REPEAT_INBOX_RECOVERY: &str = "UPDATE inbox_recovery SET hash = ?2 WHERE id = 1 AND used = ?1 AND used_by = ?3 AND made_at_ms > ?4 \
+     AND EXISTS (SELECT 1 FROM inbox_devices WHERE kid = ?3 AND revoked_at_ms IS NULL)";
+/// Every standing browser grant ends with a recovery.
+pub const REVOKE_BROWSER_GRANTS: &str = "UPDATE browser_grants SET revoked_at_ms = ?1 WHERE revoked_at_ms IS NULL AND expires_at_ms > ?1";
+pub const SELECT_INBOX_PASSKEY_REPLACER: &str =
+    "SELECT replace_passkey_by FROM inbox_recovery WHERE id = 1";
+pub const CLEAR_INBOX_PASSKEY_REPLACER: &str =
+    "UPDATE inbox_recovery SET replace_passkey_by = NULL WHERE id = 1";
 
 /// Waiting gates a page at a time, soonest expiry first.
 pub const LIST_INBOX_GATES: &str = "SELECT id, lease_id, route, request_digest, display_summary, status, expires_at_ms, decided_by, decided_at_ms, consumed_at_ms \
@@ -87,4 +111,19 @@ pub const INBOX_QUERIES: &[RegisteredQuery] = &[
     ),
     q("INSERT_INBOX_NOTIFIED", INSERT_INBOX_NOTIFIED, false),
     q("PRUNE_INBOX_NOTIFIED", PRUNE_INBOX_NOTIFIED, true),
+    q("REPLACE_INBOX_RECOVERY", REPLACE_INBOX_RECOVERY, false),
+    q("USE_INBOX_RECOVERY", USE_INBOX_RECOVERY, true),
+    q("REPEAT_INBOX_RECOVERY", REPEAT_INBOX_RECOVERY, true),
+    // The browser tables are made when first used, so the audit's database has none.
+    q("REVOKE_BROWSER_GRANTS", REVOKE_BROWSER_GRANTS, false),
+    q(
+        "SELECT_INBOX_PASSKEY_REPLACER",
+        SELECT_INBOX_PASSKEY_REPLACER,
+        true,
+    ),
+    q(
+        "CLEAR_INBOX_PASSKEY_REPLACER",
+        CLEAR_INBOX_PASSKEY_REPLACER,
+        true,
+    ),
 ];

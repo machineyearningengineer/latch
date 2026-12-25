@@ -15,7 +15,9 @@ use latch_kernel::{
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::cli::hub_ops::{cmd_hub_gate, cmd_hub_init, cmd_hub_install_service, print_hub_usage};
+use crate::cli::hub_ops::{
+    StopSignals, cmd_hub_gate, cmd_hub_init, cmd_hub_install_service, print_hub_usage,
+};
 use crate::config::StatePaths;
 use crate::custody::crypto::{load_hub_master_key, load_or_create_master_key};
 use crate::custody::oauth::now_unix_ms;
@@ -443,6 +445,14 @@ async fn cmd_hub_serve(args: &[String]) -> ExitCode {
     };
     let key_override = flag_value(args, "--master-key-file").map(PathBuf::from);
 
+    // Before the start, so a stop that comes during it is not missed.
+    let mut stop = match StopSignals::catch() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
     let running = match start_hub_server(
         state_dir.clone(),
         config_path,
@@ -465,18 +475,24 @@ async fn cmd_hub_serve(args: &[String]) -> ExitCode {
     let mut shutdown_rx = running.state.shutdown_tx.subscribe();
     let shutdown_tx = running.state.shutdown_tx.clone();
     tokio::select! {
-        _ = tokio::signal::ctrl_c() => {
+        () = stop.first() => {
             let _ = shutdown_tx.send(true);
         }
         _ = wait_shutdown(&mut shutdown_rx) => {}
     }
-    let _ = running.handle.await;
-    // A rotated refresh token is stored before the Hub exits.
+    // A rotated refresh token is stored before the Hub exits, unless a second signal comes.
     use crate::custody::refresh::{REFRESH_DRAIN, close_refreshes};
-    if !close_refreshes(REFRESH_DRAIN).await {
-        eprintln!("warning: a token refresh was still running when the hub stopped");
-    }
+    let drained = async {
+        let _ = running.handle.await;
+        if !close_refreshes(REFRESH_DRAIN).await {
+            eprintln!("warning: a token refresh was still running when the hub stopped");
+        }
+    };
+    let finished = stop.finish(drained).await;
     let _ = std::fs::remove_file(&running.ctl_sock);
+    if !finished {
+        std::process::exit(1);
+    }
     ExitCode::SUCCESS
 }
 

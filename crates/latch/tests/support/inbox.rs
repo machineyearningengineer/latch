@@ -318,12 +318,14 @@ pub(crate) async fn paired(hub: &mut Hub, seed: [u8; 32]) -> Device {
     Device { key, kid }
 }
 
-/// Enrolls the operator's passkey from `device`.
-pub(crate) async fn enroll(hub: &mut Hub, device: &Device) {
+/// Enrolls the operator's passkey from `device`, and returns the recovery code that shows.
+pub(crate) async fn enroll(hub: &mut Hub, device: &Device) -> Option<String> {
     let (_, start) = api(hub, device, json!({"type": "enroll_start"})).await;
     let created = authenticator(&hub.origin, &start["create"]["challenge"], true);
     let finish = json!({"type": "enroll_finish", "ticket": start["ticket"], "response": created});
-    assert_eq!(api(hub, device, finish).await.0, StatusCode::OK);
+    let (status, done) = api(hub, device, finish).await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    done["recovery"].as_str().map(str::to_owned)
 }
 
 /// Starts an approval ceremony for `gate`.

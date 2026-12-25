@@ -338,6 +338,14 @@ exactly one assertion.
 
 ### L6. Setup: nothing to configure (lane U)
 
+Built: `latch up --setup` ([INSTALL.md](INSTALL.md#set-up-a-machine))
+installs the service, gives each agent one MCP server, serves the inbox from
+the daemon through Tailscale Serve and pairs a phone; `latch doctor` names what
+is missing; a recovery code replaces a lost phone; and `scripts/test-setup.sh`
+runs it on a fresh machine and fails on a fifth decision. With Browser Relay
+installed the same command puts it behind latch (`cli/relay.rs`), through
+`browser-relay up --latch`.
+
 - `latch up` detects Browser Relay and offers one MCP entry that includes the
   browser. Running it twice changes nothing.
 - Consequence-based default policy, so a new user writes no config.
@@ -350,7 +358,7 @@ exactly one assertion.
 - Headless Linux has no Keychain: secrets are encrypted at rest with a key
   from the service manager's credential store, or held by the Hub.
 - Lost-device recovery: revoke the device from any other paired device, or
-  with a recovery code shown at first pairing.
+  with a recovery code shown when the passkey is created.
 - Fresh-VM CI jobs for latch alone and both together (Relay alone is lane
   B2). Each fails if a human decision is added beyond: paste one line, pair
   a phone, sign in once, approve the first risky step. CI uses a software

@@ -11,16 +11,16 @@ use passkey_auth::{Challenge, PasskeyCredential, RegistrationState};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::Host;
 use super::browser;
 use super::device::Call;
 use crate::custody::oauth::now_unix_ms;
 use crate::gate::{format_gate_id, parse_gate_id};
-use crate::hub::passkey::{configured_origin, relying_party};
-use crate::hub::state::HubState;
+use crate::hub::passkey::relying_party;
 use crate::presence::{self, Enrollment, Proof};
 use crate::store::inbox::PushSubscription;
 use crate::store::m2::{GateRow, GateStatus};
-use crate::store::{BrowserGate, Store};
+use crate::store::{BrowserGate, Store, StoreError};
 
 /// How long a started ceremony may take.
 const CEREMONY_SECS: u64 = 180;
@@ -64,6 +64,12 @@ pub(super) enum Op {
     Unpair {
         kid: String,
     },
+    /// A new recovery code in place of the last. It can replace the passkey, so it needs it.
+    RecoveryStart,
+    RecoveryFinish {
+        ticket: String,
+        response: Value,
+    },
     /// Stores this device's Web Push subscription (`PushSubscription.toJSON()`'s fields).
     Subscribe {
         endpoint: String,
@@ -93,6 +99,11 @@ enum Pending {
         issued: u64,
     },
     Enroll(RegistrationState),
+    Recovery {
+        credential: Box<PasskeyCredential>,
+        digest: [u8; 32],
+        issued: u64,
+    },
 }
 
 pub(super) type Reply = Result<Value, (StatusCode, Value)>;
@@ -104,11 +115,11 @@ pub(super) fn fail(status: StatusCode, message: &str) -> (StatusCode, Value) {
 pub(super) fn unavailable<E>(_: E) -> (StatusCode, Value) {
     fail(
         StatusCode::SERVICE_UNAVAILABLE,
-        "the Hub could not answer; try again",
+        "latch could not answer; try again",
     )
 }
 
-pub(super) async fn handle(state: &HubState, call: Call) -> Reply {
+pub(super) async fn handle(state: &dyn Host, call: Call) -> Reply {
     match call.op {
         Op::List => super::listing::list(state, &call.kid),
         Op::More { of, after } => super::listing::more(state, &call.kid, of, &after),
@@ -118,7 +129,7 @@ pub(super) async fn handle(state: &HubState, call: Call) -> Reply {
         }
         Op::Deny { gate } => {
             let id = parse_gate_id(&gate).map_err(|_| fail(StatusCode::BAD_REQUEST, "bad id"))?;
-            match state.gates.decide(id, false, state.hub_owner_id) {
+            match state.gates().decide(id, false, state.owner_id()) {
                 Ok(true) => Ok(json!({ "denied": gate })),
                 Ok(false) => Err(fail(StatusCode::CONFLICT, "already decided or expired")),
                 Err(e) => Err(unavailable(e)),
@@ -136,15 +147,19 @@ pub(super) async fn handle(state: &HubState, call: Call) -> Reply {
             p256dh,
             auth,
         } => subscribe(state, call.kid, endpoint, &p256dh, &auth).await,
+        Op::RecoveryStart => recovery_start(state, &call.kid),
+        Op::RecoveryFinish { ticket, response } => {
+            recovery_finish(state, &call.kid, &ticket, &response)
+        }
         Op::Unpair { kid } => unpair(state, &kid)
             .map(|()| json!({ "unpaired": kid }))
             .map_err(|m| fail(StatusCode::CONFLICT, &m)),
     }
 }
 
-fn store_ceremony(state: &HubState, ceremony: Ceremony) -> Result<String, (StatusCode, Value)> {
+fn store_ceremony(state: &dyn Host, ceremony: Ceremony) -> Result<String, (StatusCode, Value)> {
     let mut all = state
-        .inbox
+        .runtime()
         .ceremonies
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -163,12 +178,12 @@ fn store_ceremony(state: &HubState, ceremony: Ceremony) -> Result<String, (Statu
 /// Takes the ceremony `ticket` if this device started it and it is still fresh. A ticket is
 /// used once, whether the ceremony then succeeds or not.
 fn take_ceremony(
-    state: &HubState,
+    state: &dyn Host,
     kid: &str,
     ticket: &str,
 ) -> Result<Ceremony, (StatusCode, Value)> {
     let mut all = state
-        .inbox
+        .runtime()
         .ceremonies
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -183,27 +198,36 @@ fn take_ceremony(
     Ok(ceremony)
 }
 
+/// Forgets every ceremony these devices started.
+pub(super) fn end_ceremonies(state: &dyn Host, kids: &[String]) {
+    state
+        .runtime()
+        .ceremonies
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|_, c| !kids.contains(&c.kid));
+}
+
 /// The Hub's address and the operator's passkey for it.
-fn operator_passkey(state: &HubState) -> Result<(String, PasskeyCredential), (StatusCode, Value)> {
-    let origin =
-        configured_origin(state).map_err(|_| fail(StatusCode::CONFLICT, "set hub.public_url"))?;
+fn operator_passkey(state: &dyn Host) -> Result<(String, PasskeyCredential), (StatusCode, Value)> {
+    let origin = state.origin().map_err(|m| fail(StatusCode::CONFLICT, m))?;
     let Some(Enrollment::Hub {
         origin: pinned,
         credential,
-    }) = presence::load(&state.db_path).map_err(unavailable)?
+    }) = presence::load(state.db_path()).map_err(unavailable)?
     else {
         return Err(fail(StatusCode::CONFLICT, "enroll a passkey first"));
     };
     if pinned != origin {
         return Err(fail(
             StatusCode::CONFLICT,
-            "the passkey belongs to another Hub address",
+            "the passkey belongs to another address",
         ));
     }
     Ok((origin, credential))
 }
 
-fn browser_approve_start(state: &HubState, kid: &str, request: &str, remember: bool) -> Reply {
+fn browser_approve_start(state: &dyn Host, kid: &str, request: &str, remember: bool) -> Reply {
     let (origin, credential) = operator_passkey(state)?;
     let gate = browser::approvable(state, request, remember)?;
     let rp = relying_party(&origin).map_err(unavailable)?;
@@ -229,10 +253,10 @@ fn browser_approve_start(state: &HubState, kid: &str, request: &str, remember: b
     Ok(json!({ "ticket": ticket, "get": options }))
 }
 
-fn approve_start(state: &HubState, kid: &str, gate: &str) -> Reply {
+fn approve_start(state: &dyn Host, kid: &str, gate: &str) -> Reply {
     let (origin, credential) = operator_passkey(state)?;
     let id = parse_gate_id(gate).map_err(|_| fail(StatusCode::BAD_REQUEST, "bad id"))?;
-    let store = Store::open(&state.db_path).map_err(unavailable)?;
+    let store = Store::open(state.db_path()).map_err(unavailable)?;
     let gate = store
         .get_gate_by_id(id)
         .map_err(unavailable)?
@@ -260,12 +284,70 @@ fn approve_start(state: &HubState, kid: &str, gate: &str) -> Reply {
     Ok(json!({ "ticket": ticket, "get": options }))
 }
 
-fn approve_finish(state: &HubState, kid: &str, ticket: &str, response: Value) -> Reply {
+fn recovery_start(state: &dyn Host, kid: &str) -> Reply {
+    let (origin, credential) = operator_passkey(state)?;
+    let rp = relying_party(&origin).map_err(unavailable)?;
+    let (mut options, session) = rp.start_authentication(std::slice::from_ref(&credential.id));
+    // Bound to this purpose, so an approval's assertion is never one for a new code.
+    let digest: [u8; 32] = blake3::Hasher::new_derive_key("Latch recovery code v1")
+        .update(&session.challenge.0)
+        .finalize()
+        .into();
+    options.challenge = URL_SAFE_NO_PAD.encode(digest);
+    let ticket = store_ceremony(
+        state,
+        Ceremony {
+            kid: kid.to_owned(),
+            started: Instant::now(),
+            origin,
+            pending: Pending::Recovery {
+                credential: Box::new(credential),
+                digest,
+                issued: session.created_at,
+            },
+        },
+    )?;
+    Ok(json!({ "ticket": ticket, "get": options }))
+}
+
+fn recovery_finish(state: &dyn Host, kid: &str, ticket: &str, response: &Value) -> Reply {
+    let _settling = state.runtime().settle();
     let ceremony = take_ceremony(state, kid, ticket)?;
-    if configured_origin(state).ok().as_deref() != Some(ceremony.origin.as_str()) {
+    let Pending::Recovery {
+        credential,
+        digest,
+        issued,
+    } = ceremony.pending
+    else {
+        return Err(fail(StatusCode::GONE, "this has ended; start again"));
+    };
+    crate::hub::passkey::verify(&ceremony.origin, &credential, digest, issued, response)
+        .map_err(|_| fail(StatusCode::FORBIDDEN, "the passkey did not confirm this"))?;
+    let code = super::recovery::replace(state).map_err(unavailable)?;
+    Ok(json!({ "recovery": code }))
+}
+
+/// From here on no device may replace the passkey.
+fn keep_passkey(state: &dyn Host) -> Result<(), StoreError> {
+    Store::open(state.db_path())?.clear_inbox_passkey_replacer()
+}
+
+fn approve_finish(state: &dyn Host, kid: &str, ticket: &str, response: Value) -> Reply {
+    let _settling = state.runtime().settle();
+    let done = approve(state, kid, ticket, response)?;
+    // Whoever approves has the passkey, so it is not lost.
+    if let Err(error) = keep_passkey(state) {
+        tracing::warn!(%error, "a recovered device may still replace the passkey");
+    }
+    Ok(done)
+}
+
+fn approve(state: &dyn Host, kid: &str, ticket: &str, response: Value) -> Reply {
+    let ceremony = take_ceremony(state, kid, ticket)?;
+    if state.origin().ok().as_deref() != Some(ceremony.origin.as_str()) {
         return Err(fail(
             StatusCode::CONFLICT,
-            "the Hub address changed; start again",
+            "the address changed; start again",
         ));
     }
     let refused = || {
@@ -293,7 +375,7 @@ fn approve_finish(state: &HubState, kid: &str, ticket: &str, response: Value) ->
             // A gate row never changes except to settle it, so this answers what was signed.
             return browser::answer(state, &gate.request_id, true, remember);
         }
-        Pending::Enroll(_) => {
+        Pending::Enroll(_) | Pending::Recovery { .. } => {
             return Err(fail(
                 StatusCode::GONE,
                 "this approval has ended; start again",
@@ -305,15 +387,15 @@ fn approve_finish(state: &HubState, kid: &str, ticket: &str, response: Value) ->
         issued,
         response,
     };
-    presence::save(&state.db_path, &gate, &proof).map_err(|_| refused())?;
-    match state.gates.decide(gate.id, true, state.hub_owner_id) {
+    presence::save(state.db_path(), &gate, &proof).map_err(|_| refused())?;
+    match state.gates().decide(gate.id, true, state.owner_id()) {
         Ok(true) => Ok(json!({ "approved": format_gate_id(gate.id) })),
         Ok(false) => Err(fail(StatusCode::CONFLICT, "already decided or expired")),
         Err(e) => {
             // Withdraw the proof only while the gate still waits, under the writer lock so no
             // other path can approve it in between: that approval's consumption needs the proof.
-            let withdrawn = Store::open(&state.db_path).and_then(|s| {
-                s.while_gate_pending(gate.id, || presence::discard(&state.db_path, &gate))
+            let withdrawn = Store::open(state.db_path()).and_then(|s| {
+                s.while_gate_pending(gate.id, || presence::discard(state.db_path(), &gate))
             });
             if let Ok(Some(Err(error))) | Err(error) = withdrawn {
                 tracing::warn!(%error, "could not withdraw the proof of an approval that failed");
@@ -323,18 +405,26 @@ fn approve_finish(state: &HubState, kid: &str, ticket: &str, response: Value) ->
     }
 }
 
-fn enroll_start(state: &HubState, kid: &str) -> Reply {
-    let origin =
-        configured_origin(state).map_err(|_| fail(StatusCode::CONFLICT, "set hub.public_url"))?;
-    if presence::load(&state.db_path)
-        .map_err(unavailable)?
-        .is_some()
-    {
-        return Err(fail(StatusCode::CONFLICT, "a passkey is already enrolled"));
+/// Whether `kid` may create the operator's passkey, and whether that replaces one: only the
+/// device that recovered the inbox may, and never a Touch ID enrollment.
+fn may_enroll(state: &dyn Host, kid: &str) -> Result<bool, (StatusCode, Value)> {
+    match presence::load(state.db_path()).map_err(unavailable)? {
+        None => Ok(false),
+        Some(Enrollment::Hub { .. })
+            if super::recovery::replaces_passkey(state, kid).map_err(unavailable)? =>
+        {
+            Ok(true)
+        }
+        Some(_) => Err(fail(StatusCode::CONFLICT, "a passkey is already enrolled")),
     }
+}
+
+fn enroll_start(state: &dyn Host, kid: &str) -> Reply {
+    let origin = state.origin().map_err(|m| fail(StatusCode::CONFLICT, m))?;
+    may_enroll(state, kid)?;
     let rp = relying_party(&origin).map_err(unavailable)?;
     let (options, session) =
-        rp.start_registration(&state.hub_owner_id, "operator", "Latch operator", &[]);
+        rp.start_registration(&state.owner_id(), "operator", "Latch operator", &[]);
     let ticket = store_ceremony(
         state,
         Ceremony {
@@ -347,7 +437,8 @@ fn enroll_start(state: &HubState, kid: &str) -> Reply {
     Ok(json!({ "ticket": ticket, "create": options }))
 }
 
-fn enroll_finish(state: &HubState, kid: &str, ticket: &str, response: Value) -> Reply {
+fn enroll_finish(state: &dyn Host, kid: &str, ticket: &str, response: Value) -> Reply {
+    let _settling = state.runtime().settle();
     let ceremony = take_ceremony(state, kid, ticket)?;
     let Pending::Enroll(session) = ceremony.pending else {
         return Err(fail(
@@ -361,19 +452,24 @@ fn enroll_finish(state: &HubState, kid: &str, ticket: &str, response: Value) -> 
         .map_err(unavailable)?
         .finish_registration(&session, &data)
         .map_err(|_| refused())?;
-    presence::enroll(
-        &state.db_path,
-        &Enrollment::Hub {
-            origin: ceremony.origin,
-            credential,
-        },
-    )
-    .map_err(|_| fail(StatusCode::CONFLICT, "a passkey is already enrolled"))?;
-    Ok(json!({ "enrolled": true }))
+    let enrollment = Enrollment::Hub {
+        origin: ceremony.origin,
+        credential,
+    };
+    if may_enroll(state, kid)? {
+        presence::replace(state.db_path(), &enrollment).map_err(unavailable)?;
+        // The code this device was shown when it recovered still stands.
+        keep_passkey(state).map_err(unavailable)?;
+        return Ok(json!({ "enrolled": true }));
+    }
+    presence::enroll(state.db_path(), &enrollment)
+        .map_err(|_| fail(StatusCode::CONFLICT, "a passkey is already enrolled"))?;
+    let code = super::recovery::replace(state).map_err(unavailable)?;
+    Ok(json!({ "enrolled": true, "recovery": code }))
 }
 
 async fn subscribe(
-    state: &HubState,
+    state: &dyn Host,
     kid: String,
     endpoint: String,
     p256dh: &str,
@@ -395,11 +491,11 @@ async fn subscribe(
             .decode(auth.trim_end_matches('='))
             .map_err(|_| bad())?,
     };
-    let loopback = state.current_config().hub.inbox_push_allow_loopback;
+    let loopback = state.push_loopback();
     if !super::push::valid_subscription(&sub, loopback).await {
         return Err(bad());
     }
-    let stored = Store::open(&state.db_path)
+    let stored = Store::open(state.db_path())
         .and_then(|s| s.put_push_subscription(&sub, now_unix_ms()))
         .map_err(unavailable)?;
     if !stored {
@@ -411,10 +507,14 @@ async fn subscribe(
     Ok(json!({ "subscribed": true }))
 }
 
-pub(super) fn unpair(state: &HubState, kid: &str) -> Result<(), String> {
-    let store = Store::open(&state.db_path).map_err(|e| e.to_string())?;
+pub(super) fn unpair(state: &dyn Host, kid: &str) -> Result<(), String> {
+    let _settling = state.runtime().settle();
+    let store = Store::open(state.db_path()).map_err(|e| e.to_string())?;
     match store.revoke_inbox_device(kid, now_unix_ms()) {
-        Ok(true) => Ok(()),
+        Ok(true) => {
+            super::recovery::removed(state, &[kid.to_owned()]);
+            Ok(())
+        }
         Ok(false) => Err(format!("no paired device {kid}")),
         Err(e) => Err(e.to_string()),
     }

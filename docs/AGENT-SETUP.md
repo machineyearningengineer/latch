@@ -31,9 +31,15 @@ latch --version
 ## 2. Start the Local Daemon
 
 ```sh
-latch up --install-agent
+latch up --setup
 latch doctor
 ```
+
+This also gives Claude Code, Codex and Cursor one `latch` MCP server and opens
+the approval inbox to the user's phone, so ask first. It prints a pairing code:
+the user enters it on the phone. See [Set up a machine](INSTALL.md#set-up-a-machine).
+`--setup` needs a release after v0.2.1. For the service alone, or before that
+release, run `latch up --install-agent`.
 
 On macOS this installs a `LaunchAgent`; on Linux it installs a `systemd --user` service.
 
@@ -69,6 +75,47 @@ latch import mcporter       # optional: migrate an existing mcporter registry
 latch mcp list
 latch login <server>        # interactive OAuth sign-in when required
 ```
+
+Some providers, such as Google and Slack, only accept an OAuth client you
+registered with them. Put its ID on the route:
+
+```toml
+[routes.search-console]
+kind = "oauth2"
+url = "https://<the provider's MCP server>/mcp"
+
+[routes.search-console.oauth]
+client_id = "<client id>"
+requested_scope = "https://www.googleapis.com/auth/webmasters.readonly"
+```
+
+Then enter its secret at sign-in. It is asked for with the input hidden, or read
+from a pipe, and never goes in the config or an argument:
+
+```sh
+latch login search-console --client-secret-stdin
+```
+
+- latch seals the secret with the sign-in and sends it with every refresh. A
+  later `latch login` reuses it while the client and provider stay the same; use
+  the flag again after replacing the secret, and for every `--hub` login, which
+  keeps nothing here.
+- Before the browser opens, latch prints where the secret will be sent and asks
+  whether to continue. The MCP server chooses that address, so check that it is
+  your provider's. A piped secret is sent without asking.
+- Update a Hub or another machine before moving such a login to it. An older
+  latch cannot refresh one whose provider wants `client_secret_basic`.
+- The secret moves with the sign-in. `latch push`, and `latch send` with
+  `--move-oauth`, delete it here once the other machine confirms that it has it;
+  `latch backup --move-oauth` deletes it once the archive is written. Without
+  `--move-oauth`, a send or backup leaves both out. `latch push --keep-oauth`
+  copies them and keeps them here.
+- Without `requested_scope`, latch asks for every scope the server lists.
+- For Google, create a "Desktop app" client: it accepts latch's callback on any
+  local port. For a provider that wants an exact callback, register it and set
+  the same `redirect_url`, for example `http://localhost:58744/callback`.
+- latch sends the secret the way the provider's metadata asks for. To choose, set
+  `token_endpoint_auth_method` to `client_secret_post` or `client_secret_basic`.
 
 To expose a filtered MCP server to an agent client over stdio:
 

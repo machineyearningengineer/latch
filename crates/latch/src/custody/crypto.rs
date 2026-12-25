@@ -138,7 +138,7 @@ impl MasterKey {
         self.to_hex()
     }
 
-    fn to_hex(&self) -> Zeroizing<String> {
+    pub(super) fn to_hex(&self) -> Zeroizing<String> {
         let mut out = String::with_capacity(KEY_LEN * 2);
         for b in self.0.iter() {
             out.push_str(&format!("{b:02x}"));
@@ -247,7 +247,7 @@ pub fn load_hub_master_key_with_backend(
         });
     }
 
-    load_or_create_master_key_with_backend(state_dir, None)
+    load_or_create(state_dir, None, false)
 }
 
 /// Loads or initializes the Hub master wrapping key for headless Linux / server custody.
@@ -264,10 +264,22 @@ pub fn load_hub_master_key(
 /// 1. Explicit key file in `key_file_override` (tests, CI, or `LATCH_MASTER_KEY_FILE`).
 /// 2. On macOS: Login Keychain (`brand::KEYCHAIN_SERVICE`), failing loudly on Keychain errors
 ///    instead of silently downgrading to a plaintext `master.key` file.
-/// 3. On non-macOS: `0600` file inside `state_dir/master.key`.
+/// 3. On non-macOS: the key `state_dir` has in systemd's credential store, else
+///    `state_dir/master.key` (`0600`), else a new one in the store, else a new file. The store
+///    comes first: an older latch that finds no `master.key` writes one that opens nothing.
 pub fn load_or_create_master_key_with_backend(
     state_dir: &Path,
     key_file_override: Option<&Path>,
+) -> Result<LoadedMasterKey, CustodyError> {
+    load_or_create(state_dir, key_file_override, true)
+}
+
+/// `service`: whether a new key may go to systemd's credential store. A Hub's may not: it can
+/// run without a user, and names a credential in its own unit.
+fn load_or_create(
+    state_dir: &Path,
+    key_file_override: Option<&Path>,
+    service: bool,
 ) -> Result<LoadedMasterKey, CustodyError> {
     if let Some(path) = key_file_override {
         return Ok(LoadedMasterKey {
@@ -289,7 +301,7 @@ pub fn load_or_create_master_key_with_backend(
 
     #[cfg(target_os = "macos")]
     {
-        let _ = state_dir;
+        let _ = (state_dir, service);
         let key = load_or_create_macos_keychain_key()?;
         Ok(LoadedMasterKey {
             key,
@@ -300,6 +312,16 @@ pub fn load_or_create_master_key_with_backend(
     #[cfg(not(target_os = "macos"))]
     {
         let path = state_dir.join("master.key");
+        // Asked again without making one: another process may just have.
+        for make in [service && !path.exists(), false] {
+            let found = super::service_key::load_or_create("systemd-creds", state_dir, make)?;
+            if let Some((key, path)) = found {
+                return Ok(LoadedMasterKey {
+                    key,
+                    backend: CustodyBackend::SystemdCreds(path),
+                });
+            }
+        }
         let key = load_or_create_file_key(&path)?;
         Ok(LoadedMasterKey {
             key,

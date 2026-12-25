@@ -158,6 +158,13 @@ impl Drop for RunnerLock {
     }
 }
 
+/// The first file named `program` on `PATH`.
+pub(crate) fn find_on_path(program: &str) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join(program))
+        .find(|path| path.is_file())
+}
+
 /// Builds a child [`Command`] with a cleared environment, inheriting only a minimal
 /// baseline and stripping every key in [`brand::SCRUBBED_ENV_KEYS`].
 pub fn scrubbed_command<S, K, V>(

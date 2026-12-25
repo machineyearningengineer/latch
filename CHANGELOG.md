@@ -5,6 +5,12 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 ## [Unreleased]
 
 ### Added
+- `latch up --setup` sets a machine up in one command: the service, one MCP server for Claude Code, Codex and Cursor, the approval inbox on your tailnet through Tailscale Serve, and a code that pairs your phone. Running it again changes nothing, and it names what is missing. See [Set up a machine](docs/INSTALL.md#set-up-a-machine).
+- With Browser Relay installed, `latch up --setup` puts its browser behind the same MCP server: latch decides, each agent gets a 30-day grant, and the phone that pairs also gets the viewer.
+- This machine's own requests, browser requests included, can be approved from a paired phone without a Hub. `latch inbox` pairs and removes devices.
+- A recovery code replaces a lost phone, on a Hub or a laptop: it unpairs every other device, ends standing browser grants and lets the new device make its own passkey.
+- `latch doctor` says what keeps the phone from approving.
+- On Linux with systemd 256 or later and no TPM, a new home keeps its master key encrypted by systemd's credential store. An existing `master.key` stays as it is.
 - Cloud routes with no stored key: latch is an OIDC issuer and exchanges its own token with AWS STS (S3 requests signed with SigV4) or Google STS, per lease, on a laptop or a Hub. See [OIDC.md](docs/OIDC.md).
 - `latch hub backup` includes the OIDC issuer and its retired grant names.
 - Argument rules limit an MCP tool's argument, or a query parameter, to allowed values or patterns: `[[routes.<route>.argument_rules]]` on a laptop, `[[routes.argument_rules]]` on a Hub (query parameters only). A call that breaks one is refused before any approval. See [agent setup](docs/AGENT-SETUP.md) and [HUB.md](docs/HUB.md#argument-rules).
@@ -20,14 +26,23 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - A Browser Relay host asks latch which of its paired devices may sync logins. `latch browser` lists them, `latch browser allow <device ID>` lets one in (add the relay host if several asked), and `latch browser revoke device <device ID>` removes it for good. The relay host deletes the logins a removed device synced, at once or when it next connects.
 - A Browser Relay host whose key you pinned keeps a channel to the daemon on `provider.sock`. latch sends it a heartbeat every 5 seconds and each revoke as it happens, and answers with the ones it missed. It decides each action the relay host asks about, from the browser policy and the lease, and sends your answer to one that had to wait for you. It records how each one ended, with the Job Harness session it was for when the relay host says so.
 - `latch gate` lists and answers browser requests too. `--remember` also allows the same action there for 30 days.
+- `latch login --client-secret-stdin` signs in with an OAuth client registered in advance that has a secret, as Google and Slack require. The secret is sealed with the sign-in and sent with every refresh. `latch import mcporter` names the servers whose secret must be entered this way. See [agent setup](docs/AGENT-SETUP.md#connect-mcp-servers).
 
 ### Changed
+- An OAuth client set to `client_secret_basic` sends its secret in the HTTP Basic header. Before, latch put it in the form body, as for `client_secret_post`. A Hub or machine on an older build still does, so update it before moving such a login to it.
+- An OAuth `redirect_url` on `localhost` keeps that name. Before, latch sent `127.0.0.1`, which a provider that compares the two refused. It still listens on `127.0.0.1` only.
+- An OAuth provider that reports a refused refresh with HTTP 200, as Slack does, leads to a request to sign in again, not a decode error.
+- A failed OAuth code exchange shows the provider's error code and description only. Before, it printed the whole response.
+- `latch login` refuses an argument it does not know. Before, it ignored it.
 - The daemon switches to a newly installed build while agents keep calling tools. Before, it needed a moment with no request running.
 - An agent session stays open for as long as it is used. Its lease still lasts 24 hours, but using the session renews it under the same ID, even after the machine slept past its end. A revoked session is never renewed. Before, an agent left open for a day was refused.
 - `latch revoke` reports an error when the state database refuses the change. Before, it said the lease was not active.
 - `latch mcp serve` switches to a newly installed build between requests, so agents no longer reconnect after an update.
 - An older GCP `oidc_exchange` route (`subject_token_env`) must point at `https://<service>.googleapis.com`, like the `grant` form, and its `token_endpoint` must be omitted, empty, or name `https://sts.googleapis.com/v1/token`; a regional STS endpoint is refused (a loopback test route may still name a local mock).
 - `latch mcp call` waits through the daemon for as long as the tool keeps working. Before, it gave up after 630 seconds, approval included, and reported the outcome as unknown.
+- A streamed response lasts for as long as the upstream keeps sending. latch ends it after 300 s without a byte. Before, it was cut after 300 s in all on a laptop and 120 s on a Hub, even in the middle of an answer. Requests made for another user keep the 120 s limit.
+- A streamed response ends when its lease expires, on the laptop and on a Hub, also when the client has stopped reading. A request still waiting for its response then answers 403 `lease expired`.
+- A laptop gives up on a Hub that does not accept a connection within 10 s. Before, latch set no limit of its own. A revoke, or the lease's expiry, also ends the wait for a Hub to connect or answer, with a 403.
 - An AWS `oidc_exchange` route needs a `grant` and a `role_arn`; `subject_token_env` is GCP only.
 - `latch oidc retire-grant` also stops credentials already exchanged for the grant.
 - An MCP tool list of more than 32 pages is refused, not cut off: a tool listed again on a later page looked unique. A call refused because of its tool list, or because its tool changed, is in the audit log as a 403.
@@ -45,6 +60,9 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - `latch hub pair` needs `--subject`, and refuses unknown flags and missing values, with exit code 2. Before, it ignored them, and with no `--subject` it paired someone called `member`.
 - `latch grant` refuses unknown flags and invalid values, with exit code 2. Before, it ignored them, so `--readonly`, `--budget` with no amount or `--ttl 60s` gave a wider or longer grant than was asked for. `--ttl` takes seconds: write `--ttl 60`.
 - `latch trust --revoke` works from any folder in the repository. Before, from a subfolder, it revoked nothing.
+- `latch add --from-env <file> --shred` keeps the line of a key it may not have read in full, and names the key: an unquoted value with a ` #` in it, or quotes that do not match. If a later line for the same key was read in full, that value is the one stored, and the earlier line stays in the file without being named. A byte-order mark at the start of the file no longer hides its first key. The comment after a value is no longer imported as part of it. The intake page reads values the same way and names those keys too.
+- `latch hub serve` stops cleanly on SIGTERM, as on Ctrl-C: it finishes and stores a login refresh that is under way. A second signal stops it at once. The Compose file and the documented `docker run` now allow 60 seconds for this, and mount the folder that holds `hub.toml`, so the Hub can save changes to it. A Hub you already run needs this change in your own file. Keep its master key, because a new one cannot open its data, and follow [these steps](docs/HUB.md#already-running-a-hub-in-a-container).
+- `latch hub backup` replaces the last archive only once the new one is complete. Before, a backup that failed part way, as on a full disk, left a broken file in its place. The disk now needs room for both. An archive mounted as a single file, in a folder latch can't write to, or on a network share that can't confirm a write is still overwritten in place.
 
 ### Security
 - A gate on a path (`latch run --gate`, or `gate_paths` in a repo) also covers that path written with percent-escapes. Before, `DELETE /b/%61dmin` skipped a gate on `DELETE /b/admin`, although an upstream reads both as the same path.
