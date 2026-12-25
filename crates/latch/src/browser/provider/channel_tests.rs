@@ -16,8 +16,8 @@ use latch_seam::validate::Target;
 use tokio::io::{AsyncBufReadExt as _, Lines as TokioLines};
 
 use super::*;
+use crate::browser::provider::hosts::relay_host;
 use crate::custody::crypto::MasterKey;
-use crate::provider::hosts::relay_host;
 use crate::store::{AgentGrant, BrowserLease, BrowserRevoke};
 
 #[path = "channel_decision_tests.rs"]
@@ -38,7 +38,7 @@ const QUIET: Times = Times {
 };
 
 /// What the tests of the decisions need from the contract.
-pub(in crate::provider) mod testing {
+pub(in crate::browser::provider) mod testing {
     use super::*;
 
     /// The payload of a decision `key` signed, checked as the contract says.
@@ -145,7 +145,7 @@ impl Latch {
     /// A person's answer, as the inbox records it.
     fn person(&self, request_id: &str, approved: bool) {
         let now = now_unix_ms();
-        browser_policy::answer(&self.store(), request_id, approved, false, now).unwrap();
+        policy::answer(&self.store(), request_id, approved, false, now).unwrap();
     }
 
     /// An open channel's own state, with nothing sent yet.
@@ -157,6 +157,7 @@ impl Latch {
             syncs: true,
             callers: false,
             host_kid: sign::key_id(&host_key().verifying_key()),
+            passkeys: false,
             sent: 0,
             answered: BTreeSet::new(),
             waiting: BTreeSet::new(),
@@ -193,6 +194,15 @@ impl Latch {
         self.open_as(&Proof::default(), times).await
     }
 
+    /// The same, for a relay host that names `capabilities`.
+    async fn open_with(&self, times: Times, capabilities: &[&str]) -> Host {
+        let proof = Proof {
+            capabilities: names(capabilities),
+            ..Proof::default()
+        };
+        self.open_as(&proof, times).await
+    }
+
     async fn open_as(&self, proof: &Proof, times: Times) -> Host {
         let (mut host, hello) = self.connect(times).await;
         host.send(&proof.auth(&hello)).await;
@@ -213,6 +223,9 @@ impl Latch {
         host
     }
 }
+
+/// What a relay host that holds passkeys for agents names.
+const PASSKEYS_TOO: &[&str] = &["seam.provider", "seam.passkey"];
 
 fn host_key() -> SigningKey {
     SigningKey::from_bytes(&[9; 32])

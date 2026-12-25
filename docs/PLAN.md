@@ -299,7 +299,7 @@ Implements SEAM.md C3.
   counts only at `default`, and covers only its own class: leave to open
   pages on a site is not leave to type there. At `strict` only a site with a
   grant, of any class, opens anything.
-  Latch's side is `browser_policy.rs` over `store/browser.rs`: standing
+  Latch's side is `browser/policy.rs` over `store/browser.rs`: standing
   grants (30 days, per agent, Identity, origin and class), a person's
   expiring relaxations by Identity or route, each Identity's base level,
   and gates. `decide` returns the signed seam `decision` and records any
@@ -311,7 +311,7 @@ Implements SEAM.md C3.
   expiry and adapter evidence.
   `latch-seam` stays a test-only dependency, so every decision and
   approval the tests produce is opened and checked with it. N lists and
-  revokes grants. D1 carries the messages: `provider/decisions.rs` holds one
+  revokes grants. D1 carries the messages: `browser/provider/decisions.rs` holds one
   write transaction across the lease check, `decide` and the entry in
   `browser_decisions`, and a revoke closes a lease's gates in another, so no
   gate is recorded after the revoke that should have closed it.
@@ -325,9 +325,10 @@ gate's digest ([HUB.md](HUB.md#approval-inbox)), and gets one encrypted Web
 Push per new request that carries only its ID. Lane E2's browser gates and
 human steps join the list, approved by a passkey challenge over the whole
 gate, and standing grants are listed and revoked there. Answers are recorded
-in the store, and D1 signs and sends them to the relay host that asked. Still
-to come: agent-passkey items, which lane I2 adds with SEAM.md's `passkey_request` and
-`passkey_approval`. Touch ID enrollment still needs the Xcode Command Line Tools.
+in the store, and D1 signs and sends them to the relay host that asked. An
+agent-passkey sign-in (I2) is an item too: `browser/provider/passkey.rs` takes
+`passkey_request`, asks every time and answers with `passkey_approval`, which
+says whether the person passed Touch ID or a passkey. Touch ID enrollment still needs the Xcode Command Line Tools.
 Target: a paired phone gets a notification and approves with a passkey in one
 tap, no app install; permission requests and human steps in one list;
 standing grants visible and revocable there. A missing login follows one

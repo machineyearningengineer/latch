@@ -6,10 +6,10 @@
 
 use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
-use super::m2::NewLease;
-use super::queries::BROWSER_CLOSE_LEASE_GATES;
-use super::queries_browser as q;
-use super::{Store, StoreError};
+use super::queries as q;
+use crate::store::m2::NewLease;
+use crate::store::queries::BROWSER_CLOSE_LEASE_GATES;
+use crate::store::{Store, StoreError};
 
 /// How many log entries one `revocations` answer may carry (SEAM C5).
 pub const REVOCATION_PAGE: usize = 256;
@@ -331,9 +331,12 @@ impl Store {
             .optional()?)
     }
 
-    /// Pins a relay host's key. Returns false if it already was.
+    /// Pins a relay host's key. Returns false if it already was. A key that was removed stays out.
     pub fn trust_relay_host(&self, host: &RelayHost) -> Result<bool, StoreError> {
         let tx = self.browser_write()?;
+        if self.device_revoked(&host.kid)? {
+            return Err(StoreError::RelayHostRemoved);
+        }
         let row = params![host.kid, host.public_key.as_slice(), host.added_at_ms];
         let added = tx.execute(q::INSERT_RELAY_HOST, row)? > 0;
         tx.commit()?;
@@ -474,7 +477,7 @@ impl Store {
     /// Runs `revoke`, one of the statements that revoke rows of `leases`, and in the same
     /// transaction cuts every browser lease whose agent session it ended. Each is logged on its
     /// own, since the log cannot name a session. The agent's grant stays.
-    pub(super) fn revoke_leases_and_browsers(
+    pub(in crate::store) fn revoke_leases_and_browsers(
         &self,
         revoke: &str,
         id: [u8; 16],
@@ -549,5 +552,5 @@ fn log(
 }
 
 #[cfg(test)]
-#[path = "browser_leases_tests.rs"]
+#[path = "leases_tests.rs"]
 mod tests;

@@ -5,9 +5,9 @@
 
 #[path = "support/inbox.rs"]
 mod support;
-use latch::browser_policy::{self, Operation, Spend};
+use latch::browser::policy::{self, Operation, Spend};
+use latch::browser::provider::ProviderKey;
 use latch::custody::crypto::MasterKey;
-use latch::provider::ProviderKey;
 use latch::store::BrowserGate;
 use latch_kernel::browser::{Class, LoginKind};
 use support::*;
@@ -31,7 +31,7 @@ fn ask(store: &Store, class: Class, evidence: Option<&Value>) -> Option<BrowserG
     };
     let key = ProviderKey::from_master(&MasterKey::generate().unwrap());
     let now = now_unix_ms();
-    browser_policy::decide(store, &key, "agent-a", &op, Spend::default(), true, now)
+    policy::decide(store, &key, "agent-a", &op, Spend::default(), true, now)
         .unwrap()
         .gate
 }
@@ -149,4 +149,72 @@ async fn browser_requests_are_approved_and_their_grants_listed_and_revoked() {
     assert_eq!(item["fields"][4], json!(["Pays", "Shop Ltd"]));
     assert_eq!(item["remember"], false);
     assert_eq!(start(&mut hub, &device, &pay, true).await.0, conflict);
+}
+
+/// A sign-in with an agent passkey is an item like any other: who, where and as whom. Approving
+/// it takes the person's own passkey, and it is never remembered.
+#[tokio::test]
+async fn an_agent_passkey_sign_in_is_approved_once() {
+    let mut hub = start_hub("").await;
+    let device = paired(&mut hub, [2; 32]).await;
+    enroll(&mut hub, &device).await;
+    let store = Store::open(&hub.home.join("state.db")).unwrap();
+    store.ensure_browser_tables().unwrap();
+    let now = now_unix_ms();
+    let waiting = |id: &str| {
+        let ceremony = json!({"rp_id": "shop.example", "account": "agent@shop.example",
+            "verification_required": true});
+        let gate = BrowserGate {
+            request_id: id.into(),
+            decision_id: id.into(),
+            operation_id: id.into(),
+            lease_id: "lease-1".into(),
+            agent: "agent-a".into(),
+            identity: "mac-chrome".into(),
+            origin: "https://login.shop.example".into(),
+            class: "passkey".into(),
+            epoch: 3,
+            ticket: String::new(),
+            evidence: Some(ceremony.to_string()),
+            kind: "ask".into(),
+            grants_standing: false,
+            created_at_ms: now,
+            expires_at_ms: now + 60_000,
+            outcome: None,
+            approval_id: None,
+            decided_at_ms: None,
+        };
+        store.insert_browser_gate(&gate).unwrap();
+    };
+    waiting("yes");
+    let item = list(&mut hub, &device).await["browser"][0].clone();
+    assert_eq!(
+        item["headline"],
+        "agent-a wants to sign in with its passkey"
+    );
+    assert_eq!(
+        item["fields"],
+        json!([
+            ["Agent", "agent-a"],
+            ["Identity", "mac-chrome"],
+            ["Site", "https://login.shop.example"],
+            ["Account", "agent@shop.example"],
+            ["Action", "sign in once"]
+        ])
+    );
+    assert_eq!(
+        (&item["remember"], &item["amount"]),
+        (&json!(false), &json!(null))
+    );
+    let (status, _) = start(&mut hub, &device, "yes", true).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (_, open) = start(&mut hub, &device, "yes", false).await;
+    let (status, _) = approve_finish(&mut hub, &device, &open, &open).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(outcome(&store, "yes").as_deref(), Some("approved"));
+
+    waiting("no");
+    let deny = json!({"type": "browser_deny", "request": "no"});
+    assert_eq!(api(&mut hub, &device, deny).await.0, StatusCode::OK);
+    assert_eq!(outcome(&store, "no").as_deref(), Some("denied"));
 }
