@@ -322,8 +322,17 @@ impl BudgetReservation {
         self.resolve(Some((actual_micros, is_error, now_ms)));
     }
 
+    /// Whether a dispatched operation settles when its response ends, rather
+    /// than keeping its hold for a person. It settles if nothing was
+    /// reserved, or if the response completed and was metered or an error.
+    /// Asking changes nothing.
+    #[must_use]
+    pub fn settles(&self, error: bool, complete: bool, metered: bool) -> bool {
+        self.estimate == 0 || (complete && (metered || error))
+    }
+
     pub(crate) async fn finish(self, actual: u64, error: bool, complete: bool, metered: bool) {
-        if self.estimate != 0 && !(complete && (metered || error)) {
+        if !self.settles(error, complete, metered) {
             return;
         }
         if let Err(e) = tokio::task::spawn_blocking(move || {

@@ -386,3 +386,34 @@ fn a_request_past_the_line_limit_ends_the_session() {
     let read = raw.read.read_line(&mut line);
     assert!(sent.is_err() || matches!(read, Ok(0) | Err(_)), "{line}");
 }
+
+/// A revoke the store refuses is an error, never "not active": the session still runs.
+#[test]
+fn a_revoke_the_store_refuses_is_an_error() {
+    let env = Env::new();
+    env.write_gated_tool("");
+    let mut one = serve(&env, "one.pid");
+    send_call(&mut one.0, 1, 1);
+    let lease = uuid(session_of(&env, &env.wait_pending(1).remove(0)));
+    let db = rusqlite::Connection::open(env.state.join("state.db")).unwrap();
+    let refuse = "CREATE TRIGGER refuse BEFORE UPDATE ON leases
+        BEGIN SELECT RAISE(ABORT, 'the disk said no'); END";
+    db.execute_batch(refuse).unwrap();
+    let failed = |target: &str| {
+        let out = env.run(&["revoke", target]);
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(1), "{target}: {out:?}");
+        assert!(said.contains("the disk said no"), "{target}: {said}");
+    };
+    failed(&lease);
+    // With no daemon, a route's name stops every local lease.
+    assert!(env.run(&["up", "--stop"]).status.success());
+    failed(&lease);
+    failed("mock");
+
+    db.execute_batch("DROP TRIGGER refuse").unwrap();
+    let done = env.run(&["revoke", &lease]);
+    let said = String::from_utf8_lossy(&done.stdout).into_owned();
+    assert_eq!(said, format!("revoked lease '{lease}'\n"));
+    stop(one);
+}

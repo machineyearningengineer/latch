@@ -189,10 +189,14 @@ never sees, so latch cannot sign each one. Instead:
   soon as the relay host applies it (C5), whatever `parent_expires_at_ms`
   says. An expired parent sends no revoke, which is why the lease says when
   that is.
-- A revoke (C5) applies to every lease issued for its target, whenever it
-  was issued. Latch logs the revoke before it refuses further requests,
-  so a lease issued after the revoke is logged never exists, and one
-  issued before it is cut with the rest.
+- A revoke (C5) applies to every lease issued for its target before the
+  revoke was logged. The provider issues nothing more on the authority it
+  ended, so a later lease comes only from a new grant. A signed lease says
+  how far the log had got (`revocation_seq`), read in the same transaction
+  that records the lease. An `agent` or `identity` revoke cuts a matching
+  lease from an earlier position, or with none; a `lease` revoke always cuts.
+  Times are never compared, since a clock can go back (`revoke_cuts` /
+  `revokeCuts`).
 
 `fixtures/{accept,reject}/lease-*` pin each check and each refusal in
 order; both runners check them.
@@ -212,6 +216,16 @@ approvals, dispatch acks, revokes, revocation log answers, heartbeats,
 receipt acks and queries). [`seam/README.md`](../seam/README.md) gives the
 transcript.
 
+- On one machine the relay host connects to `provider.sock` in latch's state
+  directory, under the same rules as `lease.sock`: JSON lines, the same OS
+  user by peer credentials, binding `unix`, and it fails closed.
+- One relay host key may hold several channels at once, as when each browser
+  session opens its own. The provider answers a descriptor on the channel
+  that sent it, and sends heartbeats, revokes and approvals on all of them.
+  An `operation_id` is therefore unique across that key's sessions and
+  restarts, and a relay host ignores an approval for an operation it does not
+  hold. Any one of them may answer `receipt_query` for all, but only if it can
+  read every session's operation log; otherwise it does not answer.
 - Built-in mode: the same handshake, with relay's own grants and its own key
   as the provider key.
 - Grants never appear in `get_status`, argv, environment variables or
@@ -417,8 +431,7 @@ what they mean (Formal models).
     lease expires these are all that is left, on the connections C1 keeps
     open.
   - `page`: requests and navigations the page makes by itself, and its
-    WebSockets, which may already be connected if the browser cannot block
-    them first.
+    WebSockets, with `reported_only` on one the host could not stop first.
     Its origin is the destination's; `initiator` is the origin that made it.
     A WebSocket is reported by its handshake URL, `wss` as `https` and `ws`
     as `http`, so standing grants by origin apply unchanged. It carries the
@@ -448,6 +461,8 @@ what they mean (Formal models).
 - Latch returns `allow`, `gate`, `deny` or `hide`, using standing grants and
   consequence defaults (latch PLAN L4). Built-in mode applies the same
   defaults in relay.
+- A `gate` decision expires when its gate does, so the relay host waits as
+  long as the inbox shows the question.
 - A `gate` approval is single-use and signed. It always binds the epoch,
   ticket and an expiry, and binds operation, origin, account, amount and
   destination when a **site adapter** can read them. Relay revalidates it
@@ -504,7 +519,8 @@ what they mean (Formal models).
   and returns or discards that capture. It never captures again on the same
   `allow`. A gate discards the capture and the read fails: no page content
   is kept while a person decides. A capture whose frames changed while it
-  was taken, or with a frame that does not answer, is refused too.
+  was taken is refused too, and so is one whose top-level page does not
+  answer.
 - **What approving a read covers.** One later read with the same `op` by the
   same lease at the same Identity and origin, before the approval expires;
   otherwise an agent at `strict` would be asked about for ever. The host
@@ -514,8 +530,11 @@ what they mean (Formal models).
   read without another question.
 - **What must be allowed.** The tab's top-level origin always. A snapshot
   may leave out a cross-site frame that is not allowed, and must say that it
-  did. A screenshot needs every origin in it; a host that cannot tell which
-  frames are visible counts every frame in the page.
+  did. It leaves out any frame that does not answer in the same way, since
+  none of that frame's content is returned. A screenshot shows such a frame's
+  pixels, so it needs every visible origin decided, whether the frame answers
+  or not; a host that cannot tell which frames are visible counts every frame
+  in the page.
 - A frame with no web origin of its own (`about:blank`, `srcdoc`, `data:`)
   counts as the frame that holds it. A blank tab holds no site's content and
   needs no verdict. Any other page a descriptor cannot name, such as
@@ -620,19 +639,28 @@ approval client.
   origin and class, the host refuses that agent's further page requests that
   match all four and asks nothing, so a page that polls cannot flood the
   inbox.
+- **WebSockets.** A host that can stop a new WebSocket before it connects
+  judges it like any other page request: it refuses the socket until its
+  origin is allowed, so a page's first attempt can fail while the host asks,
+  and its retry connects on that `allow`. On Linux Chromium's per-URL offline
+  rule does this (`Network.emulateNetworkConditionsByRule`, an experimental
+  CDP call).
+  - The host asks for the capability `seam.websocket` only if it does this for
+    every browser it runs. Without it in common, any WebSocket may already be
+    connected, and latch says so where it shows this protection.
+  - A socket the host did not stop, or found already open, carries
+    `reported_only: true`, with the capability or without it. The provider
+    records it and sends no decision, since none could stop it. Nothing may
+    say it was blocked or refused.
 - `page_outcome` / `pageOutcome` is the host's whole decision as one
   function, and the `page-*` fixtures pin each rule.
 
 What this does not catch:
-- **WebSockets.** The host refuses a WebSocket until its origin is allowed,
-  so a page's first attempt can fail while the host asks, and its retry
-  connects on that `allow`. This needs a browser that can block them before
-  they connect (`Network.emulateNetworkConditionsByRule`, an experimental CDP
-  call). It is tested for `ws` in headless Chromium on Linux, from pages,
-  frames, dedicated and shared workers. `wss`, service workers and macOS are
-  not tested, nor is whether a later refusal cuts an open socket. Where the
-  host cannot block one, it reports the WebSocket when it sees it, perhaps
-  already connected, and nothing may claim it was refused.
+- **WebSockets** in a browser that cannot stop them, and any that was open
+  before the host attached: see above. Blocking is tested for `ws` in
+  headless Chromium on Linux, from pages, frames, dedicated and shared
+  workers. `wss`, service workers and macOS are not tested, nor is whether a
+  later refusal cuts an open socket.
 - Once a person takes over, a request an agent planted earlier (a timer, a
   service worker, a script it ran) cannot be told apart from the person's own
   browsing, and goes through. A person who does not trust what the agent left
@@ -937,7 +965,7 @@ previous release of each tool. A capability is retired only when no
 release in that window needs it. A capability's messages freeze when the
 first release offering it ships. Until then they may still change without
 a new capability, and Relay's pin bump carries the change. `seam.provider`,
-`seam.lease` and `seam.sync` have not shipped (latch's latest release,
+`seam.lease`, `seam.sync`, `seam.passkey` and `seam.websocket` have not shipped (latch's latest release,
 v0.2.1, predates them), which is how `receipt_answer` gained `pending` and
 the provider channel gained `member_request` and `member`.
 
@@ -1130,38 +1158,81 @@ each choice explicit (Relay R10).
   for that Identity. The vault signs; no key is exported. Relay profiles
   start with no extensions (`HANDOFF.md:83`), so this is a deliberate step.
 - **Agent passkey (experimental, opt-in):** a separate passkey per Identity
-  and site, created by Relay through CDP's virtual authenticator and added to
-  the person's account once. Its private key is custody like a password
+  and site, added to the person's account once. Relay creates the key, holds
+  it and signs with it outside Chrome, which never has it: a Relay extension
+  hands each WebAuthn request to Relay through `webAuthenticationProxy` and
+  returns one finished assertion. The key is custody like a password
   (C2): encrypted on the relay host, never sent to the agent, the Hub or a
   third-party browser. Each use is a C4 inbox item naming agent, Identity,
-  origin and action. Receipts record only an opaque credential reference,
-  RP ID, approval ID and outcome: CDP's `credentialAsserted` event carries
-  the private key, so raw CDP traffic never reaches receipts, diagnostics or
-  recordings. Off until it passes the feasibility gate below.
+  origin and action. Receipts record only the approval ID and outcome; the
+  request they answer names an opaque credential reference and the RP ID.
+  Raw CDP traffic never reaches receipts, diagnostics or recordings. While
+  attached, the extension takes every WebAuthn request in that browser, so
+  Relay answers or refuses each, and it is never attached where the person's
+  own passkeys are used. Off until lane I2 builds it and the
+  [passkey model](../spec/p5/README.md#agent-passkey) is replayed against it
+  (#97).
 - **Export** (Bitwarden JSON or CLI, FIDO CXF files) discloses the private
   key. It is a one-off migration a person runs, never a routine signing path.
 - **Forwarding** to the person's own Chrome through `webAuthenticationProxy`
   and `remoteDesktopClientOverride`: a separate spike, its own switch.
 
-Approval for any agent assertion binds the challenge, RP ID, origin,
-account, agent, epoch and expiry. Ceremonies are serialized and the
-signature counter persisted.
+**Approving an agent passkey** (capability `seam.passkey`). Approval for any
+agent assertion binds the challenge, RP ID, origin, account, agent, epoch
+and expiry, the browser's request ID and the browser run.
+- Relay sends `passkey_request` with a `PasskeyCeremony`: those fields, the
+  Identity, the lease, an `operation_id` and an opaque name for the passkey.
+  `browser_request` is the ID Chrome gave the request, `browser_run` a new
+  ID Relay makes each time it starts the browser, and `origin` the one
+  Chrome filled in. An origin outside the RP ID is `schema.invalid`.
+- The ceremony names the one passkey Relay will sign with (`credential`) and
+  its account. If several match the page's request, a person says which before
+  the request is sent, or Relay refuses the page. The approval names the one
+  that will be used, and the signer refuses any other; it never picks one
+  itself.
+- The provider takes the agent from its own record of the lease. If that
+  lease is unknown, expired, revoked or does not cover the Identity, it
+  answers `error` with `auth.scope` and the `operation_id`. Otherwise it asks
+  a person, every time: no level, standing grant or earlier approval answers
+  instead. Until it can ask, it does not offer `seam.passkey`.
+- It answers with a signed `passkey_approval`: an approval ID, the agent, the
+  whole ceremony the person was shown, `approved` or `denied`, an expiry, and
+  `user_verified`, whether that person passed Touch ID, a passkey or an equal
+  check. Relay sets the assertion's user-verified flag only if it is true.
+  When the site requires verification (`verification_required`), an approval
+  without it is refused before it is used, and nothing is signed.
+- Immediately before signing, Relay compares the approval with the request
+  the browser holds open now (`check_passkey_approval`). Then, in one durable
+  write, it marks the approval used and reserves the next signature counter
+  value, and signs once. One approval gives at most one assertion. A crash
+  after that write leaves the approval used and nothing more is signed.
+- An approval that does not match signs nothing and is not used up. A denial,
+  an error, an expiry, a revoke, a takeover or a lost provider channel
+  refuses the page's request.
+- Relay resends an unanswered request after every `welcome`; the provider
+  keeps one item per `operation_id` and never changes what it shows. Relay
+  sends one receipt for the operation: `done` once the assertion is returned,
+  `refused` if nothing was signed, `unknown` if it cannot tell. A receipt
+  closes an item still waiting, such as when the page cancels.
+- Built-in mode asks in the viewer and applies the same check.
 
-**Agent-passkey feasibility gate (lane I1).** CDP's virtual authenticator
-has presence controls and reports an assertion only after it happened. It
-has no single-use transaction bound to an approved challenge, and
-serializing Relay's own requests does not stop a page starting another
-ceremony in the same window. So before any production custody, I1 must show
-a mechanism that makes one assertion per approval hold by construction (for
-example: the credential is added to the authenticator only for the approved
-ceremony and removed on its first assertion, with presence simulation off),
-then pass adversarial tests: a page racing a second ceremony, concurrent
-requests, cancellation, a crash mid-ceremony and revoke. A finite suite
-cannot prove the property for every page; it checks the mechanism. If no
-mechanism works, the agent passkey stays off, and that is a valid finish.
-P5's [passkey model](../spec/p5/README.md#agent-passkey) states what the
-mechanism must achieve and shows, by its mutants, what fails without a
-permit bound to the approved challenge and consumed by the assertion.
+Ceremonies are serialized and the signature counter persisted.
+
+**Agent-passkey feasibility gate (lane I1): passed, 2026-12-23**, with the
+signer outside Chrome. The write-up is browser-relay's
+`docs/spikes/agent-passkey.md`. CDP's virtual authenticator fails it: a page
+got more than one assertion from 87 to 99 of every 100 approvals even when
+the credential was loaded for one ceremony and removed on its first
+assertion, and it signed a challenge other than the approved one. With the
+signer, no approval gave more than one in any adversarial test: racing
+ceremonies, cancellation, a crash mid-ceremony and revoke. A finite suite
+cannot prove that for every page; the argument is that only Relay can sign,
+and it signs once. The prototype neither bound the account nor tried several
+accounts on one site. Binding the account and the passkey is a requirement
+lane I2 must test, not something I1 proved. P5's [passkey model](../spec/p5/README.md#agent-passkey) states
+what the mechanism must achieve and shows, by its mutants, what fails
+without a permit bound to the approved challenge and consumed by the
+assertion.
 We do not fork Chromium for WebAuthn, as Executor Browse does.
 
 ## Decisions (Owen, 2026-12-20)
