@@ -31,6 +31,7 @@ const MAX_LABEL: usize = 64;
 pub(super) struct Slot {
     reg: Registration,
     label: String,
+    viewer: Option<String>,
     opened: Instant,
     stage: Stage,
 }
@@ -46,7 +47,11 @@ enum Stage {
 }
 
 /// Opens a pairing slot and returns what the operator shows the person.
-pub(super) fn open(state: &dyn Host, label: &str) -> Result<String, String> {
+pub(super) fn open(
+    state: &dyn Host,
+    label: &str,
+    viewer: Option<String>,
+) -> Result<String, String> {
     let label = label.trim();
     if label.is_empty() || label.chars().count() > MAX_LABEL || label.chars().any(char::is_control)
     {
@@ -68,6 +73,7 @@ pub(super) fn open(state: &dyn Host, label: &str) -> Result<String, String> {
         Slot {
             reg,
             label: label.to_owned(),
+            viewer,
             opened: Instant::now(),
             stage: Stage::Open,
         },
@@ -356,7 +362,11 @@ fn on_confirm(state: &dyn Host, slot: Slot, confirm: &str) -> Reply {
             revoked_at_ms: None,
         })
         .map_err(|_| error("meaning.unknown_operation"))?;
-    Ok(json!({"paired": kid}))
+    let mut done = json!({"paired": kid});
+    if let Some(link) = slot.viewer {
+        done["viewer"] = link.into();
+    }
+    Ok(done)
 }
 
 /// SEAM `KeyId`: unpadded base64url of SHA-256 over the raw key.

@@ -36,6 +36,12 @@ impl AgentGrant {
         self.revoked_at_ms.is_none() && now_ms < self.expires_at_ms
     }
 
+    /// Whether it covers the Identity `name`.
+    #[must_use]
+    pub fn covers(&self, name: &str) -> bool {
+        self.identities.iter().any(|i| covers_identity(i, name))
+    }
+
     /// The Identities it names exactly: all a lease can name without being asked for one.
     #[must_use]
     pub fn exact_identities(&self) -> Vec<String> {

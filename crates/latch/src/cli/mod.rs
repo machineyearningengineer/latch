@@ -10,6 +10,7 @@ mod inbox;
 mod m2;
 mod mcp;
 mod oidc;
+mod relay;
 mod revoke;
 mod setup;
 mod spend;

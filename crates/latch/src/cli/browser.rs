@@ -18,7 +18,7 @@ use crate::store::{
     AgentGrant, BrowserRevoke, Device, MAX_WAITING_DEVICES, Store, identity_prefix,
 };
 
-const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
+pub(super) const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
 const DEFAULT_DAYS: i64 = 30;
 const MAX_DAYS: i64 = 365;
 /// The most Identities a signed lease can name (`seam/v1`), so the most a grant does.
@@ -127,12 +127,7 @@ fn run(args: &[String], hub: bool) -> Result<()> {
         }
         // A Hub does not answer relay hosts yet.
         ["key"] if !hub => {
-            let store = open(db)?;
-            let key_file = paths.master_key_override.as_deref();
-            let master = load_or_create_master_key(&paths.root, key_file)?;
-            store.verify_or_seed_master_key(&master)?;
-            let key = ProviderKey::from_master(&master).public();
-            println!("{}", URL_SAFE_NO_PAD.encode(key));
+            println!("{}", key(&paths, &open(db)?)?);
             Ok(())
         }
         ["trust", key] if !hub => {
@@ -160,6 +155,28 @@ fn run(args: &[String], hub: bool) -> Result<()> {
              | untrust <key ID> | allow <device ID> [<relay host>] | revoke device <device ID>]"
                 .into(),
         ),
+    }
+}
+
+/// The key a relay host knows latch by.
+pub(super) fn key(paths: &StatePaths, store: &Store) -> Result<String> {
+    let key_file = paths.master_key_override.as_deref();
+    let master = load_or_create_master_key(&paths.root, key_file)?;
+    store.verify_or_seed_master_key(&master)?;
+    Ok(URL_SAFE_NO_PAD.encode(ProviderKey::from_master(&master).public()))
+}
+
+/// Acting and observing on one Identity, for an agent latch starts the browser for.
+pub(super) fn grant_for(agent: &str, identity: &str, days: i64, now: i64) -> AgentGrant {
+    AgentGrant {
+        id: Uuid::now_v7().simple().to_string(),
+        agent: agent.to_owned(),
+        identities: vec![identity.to_owned()],
+        scopes: vec!["act".to_owned(), "observe".to_owned()],
+        direct: false,
+        created_at_ms: now,
+        expires_at_ms: now + days * DAY_MS,
+        revoked_at_ms: None,
     }
 }
 
