@@ -16,8 +16,8 @@ use latch_seam::validate::Target;
 use tokio::io::{AsyncBufReadExt as _, Lines as TokioLines};
 
 use super::*;
+use crate::browser::provider::hosts::relay_host;
 use crate::custody::crypto::MasterKey;
-use crate::provider::hosts::relay_host;
 use crate::store::{AgentGrant, BrowserLease, BrowserRevoke};
 
 #[path = "channel_decision_tests.rs"]
@@ -38,7 +38,7 @@ const QUIET: Times = Times {
 };
 
 /// What the tests of the decisions need from the contract.
-pub(in crate::provider) mod testing {
+pub(in crate::browser::provider) mod testing {
     use super::*;
 
     /// The payload of a decision `key` signed, checked as the contract says.
@@ -145,7 +145,7 @@ impl Latch {
     /// A person's answer, as the inbox records it.
     fn person(&self, request_id: &str, approved: bool) {
         let now = now_unix_ms();
-        browser_policy::answer(&self.store(), request_id, approved, false, now).unwrap();
+        policy::answer(&self.store(), request_id, approved, false, now).unwrap();
     }
 
     /// An open channel's own state, with nothing sent yet.

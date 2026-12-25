@@ -5,9 +5,9 @@
 
 #[path = "support/inbox.rs"]
 mod support;
-use latch::browser_policy::{self, Operation, Spend};
+use latch::browser::policy::{self, Operation, Spend};
+use latch::browser::provider::ProviderKey;
 use latch::custody::crypto::MasterKey;
-use latch::provider::ProviderKey;
 use latch::store::BrowserGate;
 use latch_kernel::browser::{Class, LoginKind};
 use support::*;
@@ -31,7 +31,7 @@ fn ask(store: &Store, class: Class, evidence: Option<&Value>) -> Option<BrowserG
     };
     let key = ProviderKey::from_master(&MasterKey::generate().unwrap());
     let now = now_unix_ms();
-    browser_policy::decide(store, &key, "agent-a", &op, Spend::default(), true, now)
+    policy::decide(store, &key, "agent-a", &op, Spend::default(), true, now)
         .unwrap()
         .gate
 }

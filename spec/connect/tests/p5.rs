@@ -25,10 +25,10 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use ed25519_dalek::{SigningKey, VerifyingKey};
+use latch::browser::provider::ProviderKey;
+use latch::browser::provider::channel::{Driven, Provider as Latch};
+use latch::browser::provider::hosts::relay_host;
 use latch::custody::crypto::MasterKey;
-use latch::provider::ProviderKey;
-use latch::provider::channel::{Driven, Provider as Latch};
-use latch::provider::hosts::relay_host;
 use latch::store::{BrowserRevoke, Store};
 use latch_seam::decode::{b64url_decode, b64url_encode, decode_value};
 use latch_seam::meaning::{self, RevocationLog};

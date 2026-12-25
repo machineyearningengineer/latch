@@ -22,7 +22,7 @@ use super::describe::{self, Described};
 use super::hosts::relay_host;
 use super::shape::{GENERATION, MAX_LINE, Tool, bytes, capabilities, generation, name, opaque};
 use super::{ProviderKey, decisions, passkey, receipt};
-use crate::browser_policy::{self, BrowserPolicyError};
+use crate::browser::policy::{self, BrowserPolicyError};
 use crate::custody::oauth::now_unix_ms;
 use crate::pipe::mcp::stdio::io::{Line, read_line};
 use crate::store::{Revocation, Store, StoreError};
@@ -488,14 +488,14 @@ impl Channel {
                 .iter()
                 .filter(|g| !self.answered.contains(&g.request_id));
             frames.extend(
-                new.filter(|g| browser_policy::approval_ends(g).is_some_and(|ends| now_ms < ends))
-                    .filter_map(|g| browser_policy::approval(&self.key, g))
+                new.filter(|g| policy::approval_ends(g).is_some_and(|ends| now_ms < ends))
+                    .filter_map(|g| policy::approval(&self.key, g))
                     .map(|approval| json!({"type": "approval", "approval": approval})),
             );
             let mut answered: BTreeSet<_> = gates.into_iter().map(|g| g.request_id).collect();
             if self.passkeys {
                 for (gate, verified) in self.store.answered_passkeys(&self.host_kid, now_ms)? {
-                    let ends = browser_policy::approval_ends(&gate);
+                    let ends = policy::approval_ends(&gate);
                     if !self.answered.contains(&gate.request_id)
                         && ends.is_some_and(|ends| now_ms < ends)
                         && let Some(approval) = passkey::approval(&self.key, &gate, verified)

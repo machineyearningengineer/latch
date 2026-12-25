@@ -65,6 +65,29 @@ const BANNED_KERNEL_PATTERNS: &[&str] = &[
 
 const BANNED_RAW_ENV_LITERALS: &[&str] = &["\"LATCH_LEASE\"", "\"OSC7577_TOKEN\"", "\".latch\""];
 
+/// The files outside `crates/latch/src/browser/` that may use it. Browser Relay owns what a browser
+/// does; latch only says whether an agent may, so the rest of latch stays free of browsers.
+const BROWSER_USERS: &[&str] = &[
+    "crates/latch/src/cli/browser.rs",
+    "crates/latch/src/cli/m2/browser_gates.rs",
+    "crates/latch/src/cli/relay.rs",
+    "crates/latch/src/daemon/mod.rs",
+    "crates/latch/src/gate.rs",
+    "crates/latch/src/hub/inbox/browser.rs",
+    "crates/latch/src/pipe/mcp/mod.rs",
+    "crates/latch/src/pipe/mcp/stdio.rs",
+    "crates/latch/src/pipe/mcp/stdio/lease.rs",
+];
+
+/// How code outside `crates/latch/src/browser/` names something in it.
+const BROWSER_PATHS: &[&str] = &[
+    "crate::browser",
+    "browser::card",
+    "browser::policy",
+    "browser::provider",
+    "browser::sockets",
+];
+
 const SQL_DML_PATTERNS: &[&str] = &["SELECT ", "INSERT INTO ", "UPDATE ", "DELETE FROM "];
 
 fn main() -> ExitCode {
@@ -444,8 +467,14 @@ fn run_gate_types(root: &Path) -> Result<(), String> {
                     ));
                 }
             }
+            if crosses_browser_fence(&rel, line) {
+                violations.push(format!(
+                    "{rel}:{}: only the files in BROWSER_USERS may use crate::browser",
+                    idx + 1
+                ));
+            }
             if rel != "crates/latch/src/store/queries.rs"
-                && rel != "crates/latch/src/store/queries_browser.rs"
+                && rel != "crates/latch/src/store/browser/queries.rs"
                 && rel != "crates/latch/src/store/queries_custody.rs"
                 && rel != "crates/latch/src/store/queries_inbox.rs"
                 && rel != "crates/latch/src/store/schema.rs"
@@ -453,7 +482,7 @@ fn run_gate_types(root: &Path) -> Result<(), String> {
                 for &sql_pat in SQL_DML_PATTERNS {
                     if line.contains(sql_pat) {
                         violations.push(format!(
-                            "{rel}:{}: inline SQL '{sql_pat}' forbidden; register in crates/latch/src/store/queries.rs, queries_browser.rs, queries_custody.rs or queries_inbox.rs",
+                            "{rel}:{}: inline SQL '{sql_pat}' forbidden; register in crates/latch/src/store/queries.rs, browser/queries.rs, queries_custody.rs or queries_inbox.rs",
                             idx + 1
                         ));
                     }
@@ -499,6 +528,12 @@ fn run_gate_types(root: &Path) -> Result<(), String> {
             violations.join("\n  - ")
         ))
     }
+}
+
+fn crosses_browser_fence(rel: &str, line: &str) -> bool {
+    !rel.starts_with("crates/latch/src/browser/")
+        && !BROWSER_USERS.contains(&rel)
+        && BROWSER_PATHS.iter().any(|path| line.contains(path))
 }
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
@@ -633,5 +668,29 @@ mod tests {
         }
         // The edge updater installs a commit once CI passed on its push to main.
         assert!(!read(".github/workflows/ci.yml").contains("paths"));
+    }
+
+    #[test]
+    fn only_listed_files_reach_the_browser_module() {
+        let line = "use crate::browser::policy;";
+        assert!(crosses_browser_fence("crates/latch/src/budget.rs", line));
+        assert!(!crosses_browser_fence("crates/latch/src/gate.rs", line));
+        assert!(!crosses_browser_fence(
+            "crates/latch/src/browser/card.rs",
+            line
+        ));
+        // The command and the table module have names of their own.
+        let own = "super::browser::command(rest, true)";
+        assert!(!crosses_browser_fence("crates/latch/src/cli/hub.rs", own));
+        // A file that no longer needs it leaves the list.
+        let root = workspace_root().unwrap_or_default();
+        for user in BROWSER_USERS {
+            let text = fs::read_to_string(root.join(user)).unwrap_or_default();
+            let uses = |line: &str| BROWSER_PATHS.iter().any(|path| line.contains(path));
+            assert!(
+                text.lines().any(|line| uses(strip_line_comment(line))),
+                "{user}"
+            );
+        }
     }
 }
