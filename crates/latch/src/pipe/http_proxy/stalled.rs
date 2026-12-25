@@ -1,5 +1,5 @@
-//! Ends a revoked response whose client will not let it end (P1
-//! `cutAtRevoke`, #104).
+//! Ends a response whose lease was revoked or expired, and whose client will
+//! not let it end (P1 `cutAtRevoke`, #104).
 //!
 //! Hyper asks a body for its next frame only when it can write. A client that
 //! grants no window (HTTP/2) or never reads (HTTP/1.1) therefore never learns
@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::task::Poll;
 use std::time::Duration;
 
-/// How long a revoked response has to end by itself, so a client that is
+/// How long such a response has to end by itself, so a client that is
 /// reading sees the body's own cut.
 const GRACE: Duration = Duration::from_secs(1);
 
@@ -34,7 +34,7 @@ tokio::task_local! {
 }
 
 /// Registers a response body with the future driving it. `revoked` resolves
-/// once its lease is revoked. The body keeps the returned value.
+/// once its lease is revoked or expires. The body keeps the returned value.
 pub(super) fn register(revoked: impl Future<Output = ()> + Send + 'static) -> Arc<()> {
     let alive = Arc::new(());
     let open = Open {
@@ -50,7 +50,7 @@ pub(super) fn register(revoked: impl Future<Output = ()> + Send + 'static) -> Ar
 
 /// Drives `fut`, which serves one HTTP/1.1 connection or one HTTP/2 stream,
 /// and gives up on it (`None`) when a response it is writing is still open
-/// [`GRACE`] after its lease was revoked.
+/// [`GRACE`] after its lease ended.
 pub(crate) async fn until_stalled<F: Future>(fut: F) -> Option<F::Output> {
     let slot = Slot::default();
     let mut fut = pin!(OPEN.scope(Arc::clone(&slot), fut));

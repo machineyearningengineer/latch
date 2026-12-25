@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use latch_kernel::brand;
+use tokio::signal::unix::{Signal, SignalKind, signal};
 
 use crate::action_card::{ActionCard, stderr_supports_color};
 use crate::cli::hub::{flag_value, resolve_hub_state_dir};
@@ -11,6 +12,52 @@ use crate::daemon::render_hub_systemd_unit;
 use crate::gate::LocalUserPresence;
 use crate::hub::server::send_hub_ctl;
 use crate::hub::state::{HubCtlRequest, HubCtlResponse};
+
+/// SIGTERM and Ctrl-C, caught from the moment this is made.
+pub struct StopSignals {
+    term: Signal,
+    int: Signal,
+    seen: bool,
+}
+
+impl StopSignals {
+    pub fn catch() -> std::io::Result<Self> {
+        Ok(Self {
+            term: signal(SignalKind::terminate())?,
+            int: signal(SignalKind::interrupt())?,
+            seen: false,
+        })
+    }
+
+    pub async fn first(&mut self) {
+        if !self.seen {
+            self.next().await;
+            self.seen = true;
+        }
+    }
+
+    /// Runs `last` to its end, or until a second signal. False if that cut it short.
+    pub async fn finish(&mut self, last: impl Future<Output = ()>) -> bool {
+        let second = async {
+            self.first().await;
+            self.next().await;
+        };
+        tokio::select! {
+            () = last => true,
+            () = second => {
+                eprintln!("warning: stopped by a second signal, without finishing");
+                false
+            }
+        }
+    }
+
+    async fn next(&mut self) {
+        tokio::select! {
+            _ = self.term.recv() => {}
+            _ = self.int.recv() => {}
+        }
+    }
+}
 
 /// Handles `latch up --grant-stdin | --grant-file <path> [--holder-key-file <path>] [--alias <name>] [--shred-grant]`.
 pub async fn cmd_up_grant(args: &[String]) -> ExitCode {

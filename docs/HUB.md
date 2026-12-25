@@ -65,11 +65,10 @@ Pick whichever fits your host: all three run the exact same binary and persist s
 
 ### Option A: Docker Compose (VPS, Coolify, Dokploy, or any Docker host)
 
-Copy [docker-compose.yml](./hub/docker-compose.yml) next to your `hub.toml` and create a `0600` `.env.hub` file:
+Put your `hub.toml` in a folder named `config`, copy [docker-compose.yml](./hub/docker-compose.yml) next to that folder, and create `.env.hub`, which holds the master key. For a Hub you already run, follow [these steps](#already-running-a-hub-in-a-container) instead: these are for a new Hub only. The first command fails if `.env.hub` already exists, so it never replaces a key.
 
 ```sh
-printf 'LATCH_MASTER_KEY=%s\nOPENAI_API_KEY=%s\n' "$(openssl rand -hex 32)" "sk-..." > .env.hub
-chmod 600 .env.hub
+(umask 077; set -C; printf 'LATCH_MASTER_KEY=%s\nOPENAI_API_KEY=%s\n' "$(openssl rand -hex 32)" "sk-..." > .env.hub)
 docker compose up -d
 ```
 
@@ -79,6 +78,33 @@ Check health and run operator commands inside the container:
 docker exec latch-hub /latch hub status --state-dir /var/lib/latch
 ```
 
+### Already running a Hub in a container
+
+Older versions of these docs mounted `hub.toml` as a single file. To mount its folder instead, keep your master key and your data volume: **a new key cannot open the old data.** Work in the folder that holds `hub.toml`.
+
+With Compose, first run `mkdir -p config && { [ -e config/hub.toml ] || cp hub.toml config/; }`, which never replaces a `config/hub.toml` the Hub has saved to. Then edit your own Compose file, leaving `env_file` and the `latch-state` volume as they are:
+
+1. Add `command: ["--config", "/etc/latch/hub.toml"]` and `stop_grace_period: 60s`.
+2. Replace the `./hub.toml:/var/lib/latch/hub.toml:ro` volume with `./config:/etc/latch`.
+3. Run `docker compose pull && docker compose up -d`. Older images ignore the stop signal. If you pin a version, first change it to one newer than 0.2.1.
+
+With `docker run`, the key may exist only in the old container's settings. This gets the new image, saves those settings to `.env.hub`, stops at the first step that fails, and keeps the old container as `latch-hub-old`. If you already start it with `--env-file .env.hub`, leave out the `umask` line. Add any other options you started it with:
+
+```sh
+docker pull ghcr.io/machineyearningengineer/latch:latest &&
+mkdir -p config && { [ -e config/hub.toml ] || cp hub.toml config/; } &&
+(umask 077; set -C; docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' latch-hub | grep -v -e '^PATH=' -e '^$' > .env.hub) &&
+grep -q '^LATCH_MASTER_KEY=.' .env.hub &&
+docker rename latch-hub latch-hub-old && docker stop latch-hub-old &&
+docker run -d --name latch-hub -p 8443:8443 --stop-timeout 60 \
+  --env-file .env.hub \
+  -v ./config:/etc/latch \
+  -v latch-state:/var/lib/latch \
+  ghcr.io/machineyearningengineer/latch:latest --config /etc/latch/hub.toml
+```
+
+`docker exec latch-hub /latch hub status --state-dir /var/lib/latch` must show the same `hub_pk` as before. The Hub now reads `config/hub.toml`, so you can delete the old `hub.toml`, and `latch-hub-old` with `docker rm latch-hub-old`. Keep `.env.hub`.
+
 ### Option B: Any container cloud (Railway, Fly.io, DigitalOcean, Kubernetes, etc.)
 
 `latch hub` ships as a minimal Alpine image (~15-30 MB RAM at idle) and runs on any container host that provides four primitives:
@@ -87,6 +113,8 @@ docker exec latch-hub /latch hub status --state-dir /var/lib/latch
 - **Persistent volume:** mounted at `/var/lib/latch` (holds SQLite state + `hub.toml`)
 - **Raw TCP port `8443`:** expose TCP passthrough with no edge TLS termination (e.g. Railway TCP Proxy or Fly `handlers = []`) so end-to-end PQC TLS 1.3 (`X25519MLKEM768`) reaches `latch hub serve` directly
 - **Environment:** `LATCH_MASTER_KEY` (64-char hex) plus any route `secret_env` vars
+
+Give it at least 60 seconds to stop. On SIGTERM the Hub finishes and stores a login refresh that is under way, which can take 45 seconds. A second SIGTERM stops it at once.
 
 ### Option C: Bare-metal Linux (`systemd`)
 
@@ -167,7 +195,7 @@ latch hub spend --tree --json
 latch hub spend --pending
 ```
 
-An agent ID is a signed lease ID. The Hub records offline grants on first use and assigns each remote run a stable child identity. Revoking a child also stops its descendants. Siblings remain valid. A root can register up to 4,096 unrevoked child IDs, including expired children and nested grants. At that limit, new IDs receive HTTP 429. Existing grants still work until they expire. Issue a new root for further delegation. For example, two children with $0.75 caps share a parent with $1 left. If the first spends $0.60, the second can reserve at most $0.40. Other limits can reduce that amount further.
+An agent ID is a signed lease ID. The Hub records offline grants on first use and assigns each remote run a stable child identity. Revoking a child also stops its descendants. Siblings remain valid. A root can register up to 4,096 unrevoked child IDs, including expired children and nested grants. At that limit, new IDs receive HTTP 429. Existing grants still work until they expire. A response still streaming when its grant expires is ended then. Issue a new root for further delegation. For example, two children with $0.75 caps share a parent with $1 left. If the first spends $0.60, the second can reserve at most $0.40. Other limits can reduce that amount further.
 
 The Hub pools each principal's policy cap across that principal's leases. For requests on behalf of another user, both principals' limits apply. The signed lease and every ancestor limit also apply. Clients before v0.2 create a fresh ID per narrowed request. When the signed DPoP proof lacks the optional `latch_stable_lease` claim, the Hub also applies the narrowed cap to the root total and attributes one-off calls to the nearest registered parent. An HTTP version header cannot change this behavior.
 

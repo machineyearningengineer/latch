@@ -275,15 +275,16 @@ npm install -g @machineyearningengineer/latch
 
 ## Container (Remote Hub, multi-arch `linux/amd64` + `linux/arm64`)
 
-Pull the minimal Alpine image from GitHub Container Registry and mount `hub.toml` + a persistent state volume (see [HUB.md](./HUB.md) for [Docker Compose](./hub/docker-compose.yml), container-cloud requirements, and `systemd` setup):
+Pull the minimal Alpine image from GitHub Container Registry and mount the folder that holds your `hub.toml` (here `./config`, writable) + a persistent state volume (see [HUB.md](./HUB.md) for [Docker Compose](./hub/docker-compose.yml), container-cloud requirements, and `systemd` setup). `.env.hub` holds the master key: keep it, because a new key cannot open the Hub's data. For a Hub you already run, follow [these steps](./HUB.md#already-running-a-hub-in-a-container) instead: these are for a new Hub only, and never replace an existing `.env.hub`.
 
 ```sh
 docker pull ghcr.io/machineyearningengineer/latch:latest
-docker run -d --name latch-hub -p 8443:8443 \
-  -e LATCH_MASTER_KEY="$(openssl rand -hex 32)" \
-  -v ./hub.toml:/var/lib/latch/hub.toml:ro \
+(umask 077; set -C; printf 'LATCH_MASTER_KEY=%s\n' "$(openssl rand -hex 32)" > .env.hub)
+docker run -d --name latch-hub -p 8443:8443 --stop-timeout 60 \
+  --env-file .env.hub \
+  -v ./config:/etc/latch \
   -v latch-state:/var/lib/latch \
-  ghcr.io/machineyearningengineer/latch:latest
+  ghcr.io/machineyearningengineer/latch:latest --config /etc/latch/hub.toml
 ```
 
 Or build locally:
