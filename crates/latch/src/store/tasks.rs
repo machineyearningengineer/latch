@@ -108,7 +108,6 @@ impl Store {
         Ok(())
     }
 
-    /// Whether a gate of this lease is pending, or approved and not yet consumed.
     /// Whether a gate of this lease still waits for the operator.
     pub(crate) fn lease_has_pending_gate(
         &self,

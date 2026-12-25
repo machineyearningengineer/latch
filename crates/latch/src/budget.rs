@@ -1,9 +1,7 @@
-//! Hierarchical `min()` budgets with atomic SQLite pre-stream reservations and token buckets.
+//! Hierarchical `min()` budgets with atomic SQLite pre-stream reservations.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use thiserror::Error;
 
@@ -34,8 +32,6 @@ pub enum BudgetError {
         committed_micros: u64,
         requested_micros: u64,
     },
-    #[error("rate limit exceeded for route '{route}'")]
-    RateLimited { route: String },
     #[error(
         "unpriced model '{model}' blocked on budgeted lease (set allow_unpriced = true to override)"
     )]
@@ -46,7 +42,6 @@ impl BudgetError {
     pub(crate) fn status(&self) -> http::StatusCode {
         match self {
             Self::Storage(_) => http::StatusCode::SERVICE_UNAVAILABLE,
-            Self::RateLimited { .. } => http::StatusCode::TOO_MANY_REQUESTS,
             _ => http::StatusCode::PAYMENT_REQUIRED,
         }
     }
@@ -78,46 +73,12 @@ pub struct ScopeCap {
     pub cap_micros: u64,
 }
 
-#[derive(Debug)]
-struct TokenBucket {
-    capacity: f64,
-    tokens: f64,
-    refill_per_sec: f64,
-    last_refill: Instant,
-}
-
-impl TokenBucket {
-    fn new(calls_per_minute: u32) -> Self {
-        let cap = f64::from(calls_per_minute.max(1));
-        Self {
-            capacity: cap,
-            tokens: cap,
-            refill_per_sec: cap / 60.0,
-            last_refill: Instant::now(),
-        }
-    }
-
-    fn try_take(&mut self) -> bool {
-        let now = Instant::now();
-        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
-        self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.capacity);
-        self.last_refill = now;
-        if self.tokens >= 1.0 {
-            self.tokens -= 1.0;
-            true
-        } else {
-            false
-        }
-    }
-}
-
 /// Coordinates atomic pre-stream micro-dollar reservations across all budget scopes.
 #[derive(Clone)]
 pub struct BudgetManager {
     db_path: Option<PathBuf>,
     clock: Arc<dyn Clock>,
     connection: Arc<Mutex<Option<Store>>>,
-    buckets: Arc<Mutex<HashMap<String, TokenBucket>>>,
 }
 
 /// Pre-dispatch errors release the hold. After dispatch only explicit
@@ -172,7 +133,6 @@ impl BudgetManager {
             db_path,
             clock,
             connection: Arc::default(),
-            buckets: Arc::default(),
         }
     }
 
@@ -235,24 +195,6 @@ impl BudgetManager {
             .unwrap_or_default()
     }
 
-    /// Checks an in-memory sub-hour `calls_per_minute` token bucket for `route`.
-    pub fn check_rate_limit(&self, route: &str, calls_per_minute: u32) -> Result<(), BudgetError> {
-        let mut guard = self
-            .buckets
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let bucket = guard
-            .entry(route.to_owned())
-            .or_insert_with(|| TokenBucket::new(calls_per_minute));
-        if bucket.try_take() {
-            Ok(())
-        } else {
-            Err(BudgetError::RateLimited {
-                route: route.to_owned(),
-            })
-        }
-    }
-
     /// Atomically reserves `estimated_micros` across every scope in `scopes`.
     ///
     /// Succeeds only if every scope's `settled + in_flight + estimated <= cap` (`min()` semantics).
@@ -280,11 +222,6 @@ impl BudgetManager {
             estimate: estimated_micros,
             _lock: lock,
         })
-    }
-
-    #[must_use]
-    pub fn committed_micros(&self, scope_kind: BudgetScopeKind, scope_id: &[u8]) -> u64 {
-        self.spent_micros(scope_kind, scope_id)
     }
 }
 
@@ -414,7 +351,7 @@ mod tests {
             t.await.unwrap();
         }
         assert_eq!(admitted.load(Ordering::SeqCst), 2);
-        assert!(mgr.committed_micros(BudgetScopeKind::Route, b"openai") <= cap_micros);
+        assert!(mgr.spent_micros(BudgetScopeKind::Route, b"openai") <= cap_micros);
     }
 }
 
@@ -486,6 +423,13 @@ mod durable_tests {
         assert_eq!(third.spent_micros(Agent, &[3; 16]), 25);
         drop(third.reserve_now(scopes(4), 15).unwrap());
         assert!(store.pending_holds().unwrap().is_empty());
+        // The window adds up its hours: spend in the next hour joins the 60 above.
+        clock.advance_ms(3_600_000);
+        third
+            .reserve_now(scopes(4), 15)
+            .unwrap()
+            .settle(15, false, clock.now_ms());
+        assert_eq!(third.spent_micros(Worktree, &[1; 16]), 75);
         clock.advance_ms(24 * 3_600_000);
         assert_eq!(third.spent_micros(Worktree, &[1; 16]), 0);
         drop(store);

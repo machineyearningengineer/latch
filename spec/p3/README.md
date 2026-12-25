@@ -148,5 +148,5 @@ one unit is one dollar.
 
 ## Not modelled
 
-The rate limiter (`check_rate_limit`), Hub-side budgets, and currency.
+Hub-side budgets, and currency.
 Liveness (an unresolved hold is eventually reconciled) is not checked.

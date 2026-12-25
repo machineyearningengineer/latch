@@ -224,25 +224,7 @@ impl PairingRegistry {
             return Err(SpakeError::RateLimited);
         }
 
-        let p_a = CompressedRistretto(*share_a)
-            .decompress()
-            .ok_or(SpakeError::InvalidPoint)?;
-        let y = random_scalar()?;
-        let p_b = y * G + entry.verifier.w0 * generator_n();
-        let share_b = p_b.compress().to_bytes();
-
-        let unblinded_a = p_a - entry.verifier.w0 * generator_m();
-        let z = y * unblinded_a;
-        let v = y * entry.verifier.l_point;
-
-        let sess = derive_schedule(
-            &entry.context,
-            share_a,
-            &share_b,
-            &z.compress().to_bytes(),
-            &v.compress().to_bytes(),
-            &entry.verifier.w0.to_bytes(),
-        );
+        let (share_b, sess) = respond_spake_once(&entry.verifier, &entry.context, share_a)?;
         entry.in_flight_confirm_a = Some(sess.confirm_a);
         entry.in_flight_key = Some(sess.session_key);
         Ok((share_b, sess.confirm_b))

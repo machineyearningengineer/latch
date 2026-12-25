@@ -99,7 +99,7 @@ latch/
 │       ├── add.rs             # CLI/stdin/.env secret ingestion & targeted --shred
 │       ├── web_intake.rs      # One-shot loopback browser card for single & batch secret sealing
 │       ├── browser/           # Everything for Browser Relay: decisions, approval cards, provider channel, lease.sock & provider.sock
-│       ├── budget.rs          # Atomic pre-stream reservations & token buckets
+│       ├── budget.rs          # Atomic pre-stream reservations
 │       └── gate.rs            # Single-use BLAKE3 human approval broker
 └── xtask/                     # Mechanical workspace gate (`cargo xtask gate`)
 ```
