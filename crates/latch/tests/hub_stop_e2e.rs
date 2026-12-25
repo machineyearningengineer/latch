@@ -188,6 +188,7 @@ allow_loopback = true
         let pair = HubCtlRequest::Pair {
             subject: "alice".to_owned(),
             role: "owner".to_owned(),
+            role_from_config: false,
             code: None,
         };
         let HubCtlResponse::PairedSlot { code, .. } = send_hub_ctl(&sock, &pair).await.unwrap()

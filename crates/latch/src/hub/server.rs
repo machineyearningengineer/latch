@@ -240,33 +240,37 @@ async fn handle_hub_ctl_conn(stream: UnixStream, state: Arc<HubState>) {
         Ok(HubCtlRequest::Pair {
             subject,
             role,
+            role_from_config,
             code,
         }) => {
-            if PrincipalRole::parse(&role).is_none() {
-                HubCtlResponse::Error {
-                    message: format!("invalid role '{role}'"),
-                }
-            } else {
-                let mut reg = state
-                    .pairings
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                match reg.create_slot(
-                    subject,
-                    role,
-                    &state.hub_pk(),
-                    now_unix_ms(),
-                    code.as_deref(),
-                ) {
-                    Ok((pair_id, code)) => HubCtlResponse::PairedSlot {
-                        pair_id,
-                        code,
-                        expires_in_secs: 300,
-                    },
-                    Err(e) => HubCtlResponse::Error {
-                        message: e.to_string(),
-                    },
-                }
+            // hub.toml decides who can pair, so it must be up to date and readable.
+            let slot = state
+                .hot_reload_if_changed()
+                .and_then(|_| {
+                    let cfg = state.current_config();
+                    super::roles::pairing_role(&cfg, &subject, role, role_from_config)
+                })
+                .and_then(|role| {
+                    state
+                        .pairings
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .create_slot(
+                            subject,
+                            role,
+                            &state.hub_pk(),
+                            now_unix_ms(),
+                            code.as_deref(),
+                        )
+                        .map_err(|e| e.to_string())
+                });
+            match slot {
+                Ok((pair_id, code)) => HubCtlResponse::PairedSlot {
+                    pair_id,
+                    code,
+                    expires_in_secs: 300,
+                },
+                Err(message) => HubCtlResponse::Error { message },
             }
         }
         Ok(HubCtlRequest::Revoke { target }) => match state.revoke_target(&target) {

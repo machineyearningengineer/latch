@@ -44,6 +44,10 @@ pub enum HubCtlRequest {
     Pair {
         subject: String,
         role: String,
+        /// No role was asked for: use the one in `hub.toml`, and `role` only without one.
+        /// An older Hub ignores this and uses `role`.
+        #[serde(default)]
+        role_from_config: bool,
         code: Option<String>,
     },
     Revoke {
