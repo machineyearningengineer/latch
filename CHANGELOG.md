@@ -72,6 +72,7 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - An event or revocation stream from a Hub now ends when its lease expires or is revoked. A revoked reader is sent the notice for its own lease first.
 - A lease may have 256 proxied requests open at a time, on a laptop and on a Hub, and 32 event or revocation streams on a Hub. The next one is answered HTTP 429 until another ends. Leases passed on from one count with it.
 - A Hub closes its open pairing codes after 1,000 wrong ones, and `latch hub status` prints `pairing=stopped` until `latch hub pair` makes a new one.
+- A device pairs with a Hub by what `hub.toml` says when it finishes pairing. A role given with `--role` holds unless the listed one changes in between.
 
 ### Fixed
 - A push to a Hub changes only its own routes in `hub.toml`. Before, it wrote the whole file again, which removed every comment and every setting this version does not know. While `hub.toml` has a mistake in it, a push that adds or changes a route is refused. Before, it replaced the file.

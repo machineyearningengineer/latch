@@ -10,7 +10,9 @@ use uuid::Uuid;
 use crate::custody::oauth::now_unix_ms;
 use crate::hub::dpop::ed25519_jwk_thumbprint;
 use crate::hub::proxy::json_error;
+use crate::hub::roles::pairing_role;
 use crate::hub::server::json_ok;
+use crate::hub::spake2::PendingPairing;
 use crate::hub::state::HubState;
 use crate::pipe::http_proxy::ProxyBody;
 use crate::store::Store;
@@ -84,15 +86,37 @@ pub(super) async fn finish(req: Request<Incoming>, state: &HubState) -> Response
         return json_error(StatusCode::BAD_REQUEST, "device_pk must be 32 bytes");
     };
 
-    let (subject, role_str, _sess_key) = {
-        let mut reg = state
-            .pairings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match reg.verify_finish(&parsed.pair_id, &confirm_a, now_unix_ms()) {
-            Ok(ok) => ok,
-            Err(e) => return json_error(StatusCode::UNAUTHORIZED, &e.to_string()),
-        }
+    let done = state
+        .pairings
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .finish(&parsed.pair_id, &confirm_a, now_unix_ms());
+    match done {
+        Ok(pairing) => grant(state, pairing, device_pk),
+        Err(e) => json_error(StatusCode::UNAUTHORIZED, &e.to_string()),
+    }
+}
+
+/// Gives the device its lease by what `hub.toml` says now, which may have changed since the
+/// code was made. No change is applied until the lease is recorded, so the next one finds it.
+fn grant(state: &HubState, pairing: PendingPairing, device_pk: [u8; 32]) -> Response<ProxyBody> {
+    let _changing = state
+        .config_change
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Err(e) = state.reload_if_changed() {
+        tracing::warn!("no device can pair until hub.toml is readable: {e}");
+        let message = "the hub cannot read its configuration: ask for a new pairing code";
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, message);
+    }
+    let cfg = state.current_config();
+    let subject = pairing.subject;
+    let role_by = |from_config| pairing_role(&cfg, &subject, pairing.role.clone(), from_config);
+    // A role that was given holds until hub.toml lists another one.
+    let relisted = pairing.listed.is_some() && role_by(true).ok() != pairing.listed;
+    let Ok(role_str) = role_by(pairing.role_from_config || relisted) else {
+        let message = "this person is not in the hub's configuration";
+        return json_error(StatusCode::FORBIDDEN, message);
     };
 
     let role = PrincipalRole::parse(&role_str).unwrap_or(PrincipalRole::Member);
@@ -103,12 +127,14 @@ pub(super) async fn finish(req: Request<Incoming>, state: &HubState) -> Response
 
     let principal = match store.get_principal_by_subject(&subject) {
         Ok(Some(existing)) => {
-            let _ = store.update_principal_role_and_key(
+            if let Err(e) = store.update_principal_role_and_key(
                 existing.id,
                 role,
                 Some("ed25519"),
                 Some(&device_pk),
-            );
+            ) {
+                return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+            }
             match store.get_principal_by_id(existing.id) {
                 Ok(Some(p)) => p,
                 _ => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "principal load failed"),
@@ -135,7 +161,6 @@ pub(super) async fn finish(req: Request<Incoming>, state: &HubState) -> Response
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
 
-    let cfg = state.current_config();
     let (routes, budget, read_only) = cfg
         .member(&subject)
         .map(|m| (m.routes.clone(), m.budget_micros, m.read_only))

@@ -246,16 +246,16 @@ async fn handle_hub_ctl_conn(stream: UnixStream, state: Arc<HubState>) {
                 .hot_reload_if_changed()
                 .and_then(|_| {
                     let cfg = state.current_config();
-                    super::roles::pairing_role(&cfg, &subject, role, role_from_config)
+                    super::roles::pairing_role(&cfg, &subject, role.clone(), true)
                 })
-                .and_then(|role| {
+                .and_then(|listed| {
                     state
                         .pairings
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .create_slot(
+                        .create(
                             subject,
-                            role,
+                            (role, role_from_config, Some(listed)),
                             &state.hub_pk(),
                             now_unix_ms(),
                             code.as_deref(),

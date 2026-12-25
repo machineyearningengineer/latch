@@ -152,7 +152,11 @@ impl SpakeClient {
 pub struct PendingPairing {
     pub pair_id: String,
     pub subject: String,
+    /// As the operator asked: see `pairing_role`.
     pub role: String,
+    pub role_from_config: bool,
+    /// The role by `hub.toml` when the code was made, if that was looked up.
+    pub listed: Option<String>,
     pub context: Vec<u8>,
     pub verifier: SpakeVerifier,
     pub expires_at_ms: i64,
@@ -171,11 +175,24 @@ pub struct PairingRegistry {
 }
 
 impl PairingRegistry {
-    /// Registers a new pairing slot and returns `(pair_id, 6-digit code)`.
+    /// Registers a new pairing slot for a role that is given.
     pub fn create_slot(
         &mut self,
         subject: String,
         role: String,
+        hub_pk: &[u8; 32],
+        now_ms: i64,
+        explicit_code: Option<&str>,
+    ) -> Result<(String, String), SpakeError> {
+        self.create(subject, (role, false, None), hub_pk, now_ms, explicit_code)
+    }
+
+    /// Registers a new pairing slot and returns `(pair_id, 6-digit code)`. With the role go
+    /// whether the one in `hub.toml` is preferred when the device pairs, and that one as it is now.
+    pub(super) fn create(
+        &mut self,
+        subject: String,
+        (role, role_from_config, listed): (String, bool, Option<String>),
         hub_pk: &[u8; 32],
         now_ms: i64,
         explicit_code: Option<&str>,
@@ -204,6 +221,8 @@ impl PairingRegistry {
                 pair_id: pair_id.clone(),
                 subject,
                 role,
+                role_from_config,
+                listed,
                 context,
                 verifier,
                 expires_at_ms: now_ms + PAIRING_TTL_MS,
@@ -237,13 +256,25 @@ impl PairingRegistry {
         Ok((share_b, sess.confirm_b))
     }
 
-    /// Round 2 on Hub: verifies client's `confirm_a` and consumes the slot atomically.
+    /// Round 2 on Hub, as `(subject, role, session key)`.
     pub fn verify_finish(
         &mut self,
         pair_id: &str,
         client_confirm_a: &[u8; 32],
         now_ms: i64,
     ) -> Result<(String, String, Zeroizing<[u8; 32]>), SpakeError> {
+        let done = self.finish(pair_id, client_confirm_a, now_ms)?;
+        let key = done.in_flight_key.ok_or(SpakeError::ConfirmationFailed)?;
+        Ok((done.subject, done.role, key))
+    }
+
+    /// Round 2 on Hub: verifies client's `confirm_a` and consumes the slot atomically.
+    pub(super) fn finish(
+        &mut self,
+        pair_id: &str,
+        client_confirm_a: &[u8; 32],
+        now_ms: i64,
+    ) -> Result<PendingPairing, SpakeError> {
         self.prune_expired(now_ms);
         let Some(entry) = self.entries.get_mut(pair_id) else {
             return Err(self.unknown_code());
@@ -266,14 +297,9 @@ impl PairingRegistry {
             return Err(SpakeError::ConfirmationFailed);
         }
 
-        let removed = self
-            .entries
+        self.entries
             .remove(pair_id)
-            .ok_or(SpakeError::SessionUnavailable)?;
-        let key = removed
-            .in_flight_key
-            .ok_or(SpakeError::ConfirmationFailed)?;
-        Ok((removed.subject, removed.role, key))
+            .ok_or(SpakeError::SessionUnavailable)
     }
 
     /// Whether every open code was closed after [`MAX_UNKNOWN_CODES`] wrong ones, with no new
