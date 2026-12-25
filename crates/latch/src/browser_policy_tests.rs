@@ -481,6 +481,35 @@ fn a_revoked_grant_stops_covering_the_site() {
 }
 
 #[test]
+fn a_grant_covers_only_its_class_except_at_strict() {
+    for (granted, other) in [
+        (Class::Navigate, Class::Input),
+        (Class::Input, Class::Navigate),
+    ] {
+        let (store, key) = setup();
+        let gate = decide_now(&store, &key, &op(granted), NOW).gate.unwrap();
+        answer(&store, &key, &gate.request_id, true, true, NOW).unwrap();
+        let same = decide_now(&store, &key, &op(granted), NOW + 1);
+        assert_eq!(same.verdict, BrowserVerdict::Allow);
+        // The other class asks once more, and can be remembered too.
+        let asked = decide_now(&store, &key, &op(other), NOW + 1);
+        assert_eq!(asked.verdict, BrowserVerdict::Gate(GateKind::Ask));
+        assert!(asked.gate.unwrap().grants_standing);
+
+        // At strict, any grant marks the site as granted.
+        store
+            .set_browser_level("mac-chrome", "strict", NOW)
+            .unwrap();
+        for class in [Class::Read, granted, other] {
+            let strict = decide_now(&store, &key, &op(class), NOW + 2);
+            assert_eq!(strict.verdict, BrowserVerdict::Allow, "{class:?}");
+        }
+        let submit = decide_now(&store, &key, &op(Class::Submit), NOW + 2);
+        assert_eq!(submit.verdict, BrowserVerdict::Gate(GateKind::Ask));
+    }
+}
+
+#[test]
 fn a_grant_is_per_agent() {
     let (store, key) = setup();
     let navigate = op(Class::Navigate);
