@@ -387,7 +387,13 @@ what they mean (Formal models).
   granted before it sends the `revocations` answer, so a sync that
   completes has every grant made before it (P5's `pull`). The host
   accepts a grant only for a key it asked about
-  (`meaning.unknown_operation`). Removal is a `device` revoke (C5).
+  (`meaning.unknown_operation`). A grant holds only between the provider
+  key and the host key it was made under. When either is another one at a
+  session's start, or the host does not know which host key it was, the
+  host drops every grant and asks about each device again; a removed
+  device stays removed. A `device` revoke of the host's own key does not
+  drop them by itself: it blocks agents and new logins on that host until
+  a new key replaces it. Removal is a `device` revoke (C5).
 - `fixtures/{accept,reject}/sync-*` pin each outcome, each pair of
   outcomes next to each other in that order, and each reject; both
   runners decide each frame against the host state its context gives. A
