@@ -264,8 +264,9 @@ pub fn load_hub_master_key(
 /// 1. Explicit key file in `key_file_override` (tests, CI, or `LATCH_MASTER_KEY_FILE`).
 /// 2. On macOS: Login Keychain (`brand::KEYCHAIN_SERVICE`), failing loudly on Keychain errors
 ///    instead of silently downgrading to a plaintext `master.key` file.
-/// 3. On non-macOS: `state_dir/master.key` (`0600`) if it is there, else a key kept by systemd's
-///    credential store, else a new `state_dir/master.key`.
+/// 3. On non-macOS: the key `state_dir` has in systemd's credential store, else
+///    `state_dir/master.key` (`0600`), else a new one in the store, else a new file. The store
+///    comes first: an older latch that finds no `master.key` writes one that opens nothing.
 pub fn load_or_create_master_key_with_backend(
     state_dir: &Path,
     key_file_override: Option<&Path>,
@@ -311,9 +312,10 @@ fn load_or_create(
     #[cfg(not(target_os = "macos"))]
     {
         let path = state_dir.join("master.key");
-        if service && !path.exists() {
-            let made = super::service_key::load_or_create("systemd-creds", state_dir)?;
-            if let Some((key, path)) = made {
+        // Asked again without making one: another process may just have.
+        for make in [service && !path.exists(), false] {
+            let found = super::service_key::load_or_create("systemd-creds", state_dir, make)?;
+            if let Some((key, path)) = found {
                 return Ok(LoadedMasterKey {
                     key,
                     backend: CustodyBackend::SystemdCreds(path),

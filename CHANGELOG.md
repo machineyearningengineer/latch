@@ -9,7 +9,7 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - This machine's own requests, browser requests included, can be approved from a paired phone without a Hub. `latch inbox` pairs and removes devices.
 - A recovery code replaces a lost phone, on a Hub or a laptop: it unpairs every other device, ends standing browser grants and lets the new device make its own passkey.
 - `latch doctor` says what keeps the phone from approving.
-- On Linux with systemd 256 or later, a new home keeps its master key encrypted by systemd's credential store. An existing `master.key` stays as it is.
+- On Linux with systemd 256 or later and no TPM, a new home keeps its master key encrypted by systemd's credential store. An existing `master.key` stays as it is.
 - Cloud routes with no stored key: latch is an OIDC issuer and exchanges its own token with AWS STS (S3 requests signed with SigV4) or Google STS, per lease, on a laptop or a Hub. See [OIDC.md](docs/OIDC.md).
 - `latch hub backup` includes the OIDC issuer and its retired grant names.
 - Argument rules limit an MCP tool's argument, or a query parameter, to allowed values or patterns: `[[routes.<route>.argument_rules]]` on a laptop, `[[routes.argument_rules]]` on a Hub (query parameters only). A call that breaks one is refused before any approval. See [agent setup](docs/AGENT-SETUP.md) and [HUB.md](docs/HUB.md#argument-rules).

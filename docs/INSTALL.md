@@ -39,13 +39,26 @@ forward that address to the loopback port it names.
 | Pair another device | `latch inbox pair` |
 | See paired devices | `latch inbox devices` |
 | Remove a lost device | `latch inbox unpair <ID>`, or **Unpair** on another paired device |
-| Get a new recovery code | `latch inbox recovery` |
+| Get a new recovery code | **New recovery code** in the inbox, with the passkey (`latch inbox recovery` before a passkey exists) |
 | Close the inbox | `latch inbox off` |
 
 If the lost phone was your only device, open the inbox on a new one, tap
 **Lost your paired device?** and enter the recovery code. It unpairs every other
 device, ends standing browser grants and lets the new device make its own
-passkey. The code works once, and a new one is shown.
+passkey. The code works once, and a new one is shown. If the connection drops
+before you see it, enter the same code again on that phone within ten minutes.
+
+On Linux:
+
+- If Tailscale lets only root publish, run
+  `sudo tailscale set --operator=$USER` once. Setup says so when it is needed.
+- On a machine without a desktop, setup asks systemd to keep your services
+  running after you log out.
+- With systemd 256 or later and no TPM, a new home's master key is encrypted for
+  your user on this machine, in `~/.latch/master.key.cred`. A copy of `~/.latch`
+  then does not open on another machine or after a reinstall. To keep a key you
+  can back up, write one before you first run latch:
+  `(umask 077; mkdir -p ~/.latch; openssl rand -hex 32 > ~/.latch/master.key)`.
 
 One machine has one kind of approval. If `latch gate --enroll` set up Touch ID
 on this Mac, the phone cannot approve until `latch gate --unenroll`.

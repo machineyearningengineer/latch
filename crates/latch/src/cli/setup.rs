@@ -5,6 +5,7 @@
 
 use std::io::IsTerminal as _;
 use std::net::{Ipv4Addr, TcpListener};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Duration;
@@ -17,7 +18,7 @@ use super::{agents, inbox::send};
 use crate::config::StatePaths;
 use crate::daemon::inbox::{PORT, Settings};
 use crate::daemon::ipc::{CtlRequest, is_daemon_alive};
-use crate::daemon::service::{comes_up, installed_service_manager};
+use crate::daemon::service::{caller_path, comes_up, installed_service_manager, without_path};
 use crate::daemon::{render_launch_agent_plist, render_systemd_user_unit, wait_daemon_exit};
 use crate::hub::inbox::InboxCtl;
 use crate::presence::{self, Enrollment};
@@ -67,17 +68,32 @@ async fn set_up(own: Option<&str>) -> Result<usize, String> {
         line.is_ok()
     };
 
-    // The service runs against the default home only, and so do the agents' entries.
-    let default_home = paths.root == home.join(brand::CONFIG_DIR);
-    let service = if default_home {
+    // The service and the agents' entries carry no variables, so they fit the usual home only.
+    let own_key = paths.master_key_override.is_some();
+    let usual = paths.root == home.join(brand::CONFIG_DIR) && !own_key;
+    let service = if usual {
         serve_always(&paths, &home, &latch).await
+    } else if own_key {
+        Err(
+            "not installed, as LATCH_MASTER_KEY_FILE is set and a service would not see it"
+                .to_owned(),
+        )
     } else {
         Err("not installed, as LATCH_HOME names another home".to_owned())
     };
     if !say("service:", service) {
         start_daemon(&paths).await?;
+    } else if stops_at_logout(&home) {
+        let uid = uid(&home);
+        let _ = loginctl(&["--no-ask-password", "enable-linger", &uid]);
+        let line = if stops_at_logout(&home) {
+            Err(format!("stops when you log out. {LINGER}"))
+        } else {
+            Ok("keeps running after you log out".to_owned())
+        };
+        say("service:", line);
     }
-    if default_home {
+    if usual {
         for line in agents::set_up(&latch, &home) {
             say("agent:", line);
         }
@@ -96,6 +112,33 @@ async fn set_up(own: Option<&str>) -> Result<usize, String> {
         }
     }
     Ok(missing)
+}
+
+const LINGER: &str = "To keep it running, run: sudo loginctl enable-linger $USER";
+
+fn uid(home: &Path) -> String {
+    std::fs::metadata(home).map_or_else(|_| String::new(), |m| m.uid().to_string())
+}
+
+fn loginctl(args: &[&str]) -> Option<String> {
+    let out = scrubbed_command("loginctl", Vec::<(&str, &str)>::new())
+        .ok()?
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    out.status.success().then_some(text)
+}
+
+/// Whether this is a Linux machine without a desktop, such as a server over SSH, where systemd
+/// ends the person's services with their last session.
+fn stops_at_logout(home: &Path) -> bool {
+    let desktop = ["DISPLAY", "WAYLAND_DISPLAY"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty()));
+    let ask = ["show-user", &uid(home), "--property=Linger"];
+    cfg!(target_os = "linux") && !desktop && loginctl(&ask).as_deref() == Some("Linger=no")
 }
 
 fn paired(paths: &StatePaths) -> Result<usize, String> {
@@ -147,20 +190,21 @@ impl Service {
         if cfg!(target_os = "macos") {
             Self {
                 path: home.join(format!("Library/LaunchAgents/dev.{app}.daemon.plist")),
-                text: render_launch_agent_plist(latch, root),
+                text: render_launch_agent_plist(latch, root, &caller_path()),
                 mac: true,
             }
         } else {
             Self {
                 path: home.join(format!(".config/systemd/user/{app}.service")),
-                text: render_systemd_user_unit(latch),
+                text: render_systemd_user_unit(latch, &caller_path()),
                 mac: false,
             }
         }
     }
 
     fn is_written(&self) -> bool {
-        std::fs::read_to_string(&self.path).is_ok_and(|t| t == self.text)
+        std::fs::read_to_string(&self.path)
+            .is_ok_and(|t| without_path(&t) == without_path(&self.text))
     }
 
     fn write(&self) -> Result<(), String> {
@@ -284,7 +328,7 @@ async fn publish(paths: &StatePaths, own: Option<&str>) -> Result<String, String
     }
     let kept = (!next.origin.is_empty() && !next.served).then(|| next.origin.clone());
     let own = own.map(|o| o.trim_end_matches('/').to_owned()).or(kept);
-    let mut published = false;
+    let mut published = None;
     let tailscale = Tailscale::find();
     if let Some(origin) = own {
         next.origin = origin;
@@ -296,15 +340,15 @@ async fn publish(paths: &StatePaths, own: Option<&str>) -> Result<String, String
         let route = tailscale.route(&dns, PORT, next.port).await?;
         if route == Route::Free {
             tailscale.publish(PORT, next.port).await?;
-            published = true;
+            published = Some(dns);
+        } else {
+            check_route(route, &next.origin)?;
         }
-        let route = match route {
-            Route::Free => tailscale.route(&dns, PORT, next.port).await?,
-            route => route,
-        };
-        check_route(route, &next.origin)?;
     }
     let taken_up = async {
+        if let Some(dns) = &published {
+            check_route(tailscale.route(dns, PORT, next.port).await?, &next.origin)?;
+        }
         if old.as_ref() != Some(&next) {
             next.save(&paths.root)?;
             Settings::load(&paths.root)?;
@@ -320,10 +364,19 @@ async fn publish(paths: &StatePaths, own: Option<&str>) -> Result<String, String
                 None => Settings::remove(&paths.root)?,
             }
         }
-        if published {
+        if published.is_some() {
             let _ = tailscale.withdraw(PORT).await;
         }
         return Err(e);
+    }
+    // The address moved off Tailscale, so the route latch made there ends too.
+    if let Some(old) = old.filter(|old| old.served && !next.served) {
+        take_back(&tailscale, &old).await.map_err(|e| {
+            format!(
+                "{} works, but {} is still published. {e}",
+                next.origin, old.origin
+            )
+        })?;
     }
     Ok(if next.served {
         next.origin
@@ -333,6 +386,24 @@ async fn publish(paths: &StatePaths, own: Option<&str>) -> Result<String, String
             next.origin, next.port
         )
     })
+}
+
+/// Takes back the route latch made for `settings`, and no other.
+pub(super) async fn take_back(tailscale: &Tailscale, settings: &Settings) -> Result<(), String> {
+    let by_hand = format!("Run: tailscale serve --https={PORT} off");
+    match tailscale.tailnet().await {
+        Tailnet::Missing => Ok(()),
+        Tailnet::Disconnected => Err(format!(
+            "Tailscale is not connected, so its route cannot be taken back. Run: tailscale up. {by_hand}"
+        )),
+        Tailnet::Connected(dns) => match tailscale.route(&dns, PORT, settings.port).await? {
+            Route::Ours | Route::Public => tailscale
+                .withdraw(PORT)
+                .await
+                .map_err(|e| format!("{e}. {by_hand}")),
+            Route::Free | Route::Other => Ok(()),
+        },
+    }
 }
 
 fn free_port() -> Option<u16> {
@@ -410,14 +481,22 @@ pub(super) async fn doctor(paths: &StatePaths) -> usize {
     };
     println!("inbox:   {}", settings.origin);
     let mut wrong = Vec::new();
+    let mut notes = Vec::new();
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
         && paths.root == home.join(brand::CONFIG_DIR)
-        && installed_service_manager(std::env::consts::OS, &home, 0, brand::APP_NAME).is_none()
     {
-        wrong.push(
-            "latch does not start by itself, so after a restart nothing answers (run: latch up --setup)"
-                .to_owned(),
-        );
+        let service = Service::new(&home, Path::new(""), &paths.root);
+        if installed_service_manager(std::env::consts::OS, &home, 0, brand::APP_NAME).is_none()
+            || !service.is_active()
+        {
+            wrong.push(
+                "latch does not start by itself, so after a restart nothing answers (run: latch up --setup)"
+                    .to_owned(),
+            );
+        } else if stops_at_logout(&home) {
+            notes.push(format!("latch stops when you log out. {LINGER}"));
+        }
+        notes.extend(agents::without(&home));
     }
     wrong.extend(answers(settings.port).await.err());
     if settings.served {
@@ -429,6 +508,9 @@ pub(super) async fn doctor(paths: &StatePaths) -> usize {
     }
     for line in &wrong {
         println!("  {line}");
+    }
+    for line in &notes {
+        println!("  note: {line}");
     }
     wrong.len()
 }
@@ -458,7 +540,7 @@ fn people(paths: &StatePaths, settings: &Settings) -> Result<Vec<String>, String
                 .to_owned(),
         ),
         Some(Enrollment::Hub { origin, .. }) if origin != settings.origin => wrong.push(format!(
-            "the passkey belongs to {origin}, so it cannot approve here (run: latch inbox recovery, then use the code on the phone)"
+            "the passkey belongs to {origin}, so it cannot approve here (use your recovery code in the inbox, then create a passkey)"
         )),
         Some(Enrollment::Hub { .. }) => {}
         None if phones > 0 => {

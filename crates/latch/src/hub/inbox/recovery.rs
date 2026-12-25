@@ -4,6 +4,8 @@
 //! - Without one, the recovery code pairs a new device and unpairs every other. The first
 //!   pairing shows the code once. The host stores only its hash. Using it replaces it.
 //!   Standing grants end too: the lost device may have left them.
+//! - A code can replace the passkey, so once one approves here only the passkey makes a new
+//!   code. An agent that runs a command on this machine must not get one.
 //! - The lost device may have held the only passkey, so the recovered device may create a new
 //!   one. Until it does, the old one stays enrolled: no approval is ever possible without one.
 
@@ -18,6 +20,7 @@ use super::Host;
 use super::api::{Reply, fail, unavailable};
 use super::pairing::{canonical_b64, key_id};
 use crate::custody::oauth::now_unix_ms;
+use crate::presence::{self, Enrollment};
 use crate::store::inbox::InboxDevice;
 use crate::store::{Store, StoreError};
 
@@ -74,22 +77,39 @@ fn fresh() -> Result<(String, [u8; 32]), StoreError> {
     Ok((code, hash))
 }
 
-/// The recovery code to show with a pairing: one if none was ever made.
-pub(super) fn first(store: &Store) -> Result<Option<String>, StoreError> {
+fn passkey_enrolled(state: &dyn Host) -> Result<bool, StoreError> {
+    let enrolled = presence::load(state.db_path())?;
+    Ok(matches!(enrolled, Some(Enrollment::Hub { .. })))
+}
+
+/// The recovery code to show with a pairing: one if none was ever made and no passkey guards it.
+fn first(state: &dyn Host, store: &Store) -> Result<Option<String>, StoreError> {
+    if passkey_enrolled(state)? {
+        return Ok(None);
+    }
     let (code, hash) = fresh()?;
     Ok(store
         .put_inbox_recovery(&hash, now_unix_ms(), false)?
         .then_some(code))
 }
 
-/// Makes a new code in place of any earlier one, for the operator at the host.
+/// Makes a new code in place of any earlier one. The caller has checked who asks.
+pub(super) fn replace(state: &dyn Host) -> Result<String, StoreError> {
+    let (code, hash) = fresh()?;
+    Store::open(state.db_path())?.put_inbox_recovery(&hash, now_unix_ms(), true)?;
+    Ok(code)
+}
+
+/// A new code for the operator at the host, while no passkey is enrolled.
 pub(super) fn renew(state: &dyn Host) -> Result<String, String> {
-    let make = || {
-        let (code, hash) = fresh()?;
-        Store::open(state.db_path())?.put_inbox_recovery(&hash, now_unix_ms(), true)?;
-        Ok::<_, StoreError>(code)
-    };
-    let code = make().map_err(|e| e.to_string())?;
+    let _settling = state.runtime().settle();
+    if passkey_enrolled(state).map_err(|e| e.to_string())? {
+        return Err(
+            "a new code can replace your passkey, so it needs the passkey. Open the inbox on a paired device and tap New recovery code"
+                .to_owned(),
+        );
+    }
+    let code = replace(state).map_err(|e| e.to_string())?;
     Ok(format!(
         "Recovery code: {code}\nKeep it off your phone. It replaces any earlier code and works once."
     ))
@@ -103,7 +123,9 @@ pub(super) fn recover(state: &dyn Host, body: &[u8]) -> Reply {
     let public_key: [u8; 32] = canonical_b64(&request.key, 32)
         .and_then(|k| k.try_into().ok())
         .ok_or_else(bad)?;
+    let _settling = state.runtime().settle();
     let (code, next) = fresh().map_err(unavailable)?;
+    let replaces = passkey_enrolled(state).map_err(unavailable)?;
     let device = InboxDevice {
         kid: key_id(&public_key),
         public_key,
@@ -112,29 +134,16 @@ pub(super) fn recover(state: &dyn Host, body: &[u8]) -> Reply {
         revoked_at_ms: None,
     };
     let gone = Store::open(state.db_path())
-        .and_then(|s| s.recover_inbox(&used, &next, &device))
+        .and_then(|s| s.recover_inbox(&used, &next, &device, replaces))
         .map_err(unavailable)?
         .ok_or_else(|| fail(StatusCode::FORBIDDEN, "this recovery code does not work"))?;
     super::pairing::abort(state);
     removed(state, &gone);
-    if let Err(error) = revoke_grants(state) {
-        tracing::warn!(%error, "standing grants outlived a recovery");
-    }
     Ok(json!({
         "paired": device.kid,
         "key": URL_SAFE_NO_PAD.encode(state.public_key()),
         "recovery": code,
     }))
-}
-
-/// Ends every standing grant: whoever holds the lost device may have left some.
-fn revoke_grants(state: &dyn Host) -> Result<(), StoreError> {
-    let store = super::browser::open(state)?;
-    let now = now_unix_ms();
-    for grant in store.list_browser_grants(now)? {
-        store.revoke_browser_grant(&grant.id, now)?;
-    }
-    Ok(())
 }
 
 /// Everything else that ends with a device, however it was removed: by another device, at the
@@ -152,8 +161,8 @@ pub(super) fn replaces_passkey(state: &dyn Host, kid: &str) -> Result<bool, Stor
 }
 
 /// Adds the recovery code to a pairing's reply. A pairing stands without one.
-pub(super) fn with_code(store: &Store, mut reply: Value) -> Value {
-    match first(store) {
+pub(super) fn with_code(state: &dyn Host, store: &Store, mut reply: Value) -> Value {
+    match first(state, store) {
         Ok(Some(code)) => reply["recovery"] = code.into(),
         Ok(None) => {}
         Err(error) => tracing::warn!(%error, "no recovery code was made"),

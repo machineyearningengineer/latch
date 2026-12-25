@@ -16,15 +16,18 @@ fn args(agent: &str) -> [&str; 4] {
     ["mcp", "serve", "--agent", agent]
 }
 
+/// The agents with a CLI of their own: its name, theirs, and what latch calls them.
+const CLIS: [(&str, &str, &str); 2] = [
+    ("claude", "Claude Code", "claude-code"),
+    ("codex", "Codex", "codex"),
+];
+
 /// Sets up every agent found and says what happened to each. `Err` lines name what is missing.
 pub(super) fn set_up(latch: &Path, home: &Path) -> Vec<Result<String, String>> {
     let mut lines = Vec::new();
-    for (cli, label, agent) in [
-        ("claude", "Claude Code", "claude-code"),
-        ("codex", "Codex", "codex"),
-    ] {
+    for (cli, label, agent) in CLIS {
         if let Some(program) = find_on_path(cli) {
-            let said = with_cli(&program, latch, agent, cli == "claude");
+            let said = with_cli(&program, latch, home, agent, cli == "claude");
             lines.push(match said {
                 Ok(said) => Ok(format!("{label} {said}")),
                 Err(said) => Err(format!("{label} {said}")),
@@ -45,6 +48,50 @@ pub(super) fn set_up(latch: &Path, home: &Path) -> Vec<Result<String, String>> {
     lines
 }
 
+/// The agents here that have no latch server, for `latch doctor`. Changes nothing.
+pub(super) fn without(home: &Path) -> Vec<String> {
+    let app = brand::APP_NAME;
+    let mut lacking = Vec::new();
+    for (cli, label, _) in CLIS {
+        let said = find_on_path(cli).and_then(|p| server(&p, home));
+        if said.is_some_and(|(has, said)| !has && said.contains(NONE)) {
+            lacking.push(label);
+        }
+    }
+    let cursor = home.join(".cursor");
+    let config = std::fs::read_to_string(cursor.join("mcp.json")).unwrap_or_default();
+    let config: Value = serde_json::from_str(&config).unwrap_or_default();
+    if cursor.is_dir() && config["mcpServers"][app].is_null() {
+        lacking.push("Cursor");
+    }
+    let line = |label| format!("{label} has no {app} server (run: {app} up --setup)");
+    lacking.into_iter().map(line).collect()
+}
+
+const NONE: &str = "no mcp server named";
+
+/// Runs an agent's CLI in the home directory: elsewhere it may answer for one project only.
+fn run(program: &Path, home: &Path, args: &[&str]) -> Option<std::process::Output> {
+    let env = SETTINGS_ENV
+        .iter()
+        .filter_map(|&key| Some((key, std::env::var_os(key)?)));
+    scrubbed_command(program, env)
+        .ok()?
+        .args(args)
+        .current_dir(home)
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+}
+
+/// Whether the agent has a latch server, and what its CLI says of it, in lower case.
+fn server(program: &Path, home: &Path) -> Option<(bool, String)> {
+    let got = run(program, home, &["mcp", "get", brand::APP_NAME])?;
+    let said = [got.stdout, got.stderr].concat();
+    let said = String::from_utf8_lossy(&said).to_lowercase();
+    Some((got.status.success(), said))
+}
+
 fn entry(latch: &Path, agent: &str) -> Value {
     json!({"command": latch, "args": args(agent)})
 }
@@ -58,7 +105,13 @@ fn kept(has_agent: bool, agent: &str) -> String {
     }
 }
 
-fn with_cli(program: &Path, latch: &Path, agent: &str, claude: bool) -> Result<String, String> {
+fn with_cli(
+    program: &Path,
+    latch: &Path,
+    home: &Path,
+    agent: &str,
+    claude: bool,
+) -> Result<String, String> {
     let app = brand::APP_NAME;
     let by_hand = || {
         format!(
@@ -66,25 +119,12 @@ fn with_cli(program: &Path, latch: &Path, agent: &str, claude: bool) -> Result<S
             entry(latch, agent)
         )
     };
-    let run = |args: &[&str]| {
-        let env = SETTINGS_ENV
-            .iter()
-            .filter_map(|&key| Some((key, std::env::var_os(key)?)));
-        scrubbed_command(program, env)
-            .ok()?
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
-            .ok()
-    };
-    let got = run(&["mcp", "get", app]).ok_or_else(by_hand)?;
-    let said = [got.stdout, got.stderr].concat();
-    let said = String::from_utf8_lossy(&said).to_lowercase();
-    if got.status.success() {
+    let (has, said) = server(program, home).ok_or_else(by_hand)?;
+    if has {
         return Ok(kept(said.contains("--agent"), agent));
     }
     // `add` may replace an entry, so add only when the agent says there is none.
-    if !said.contains("no mcp server named") {
+    if !said.contains(NONE) {
         return Err(by_hand());
     }
     let latch = latch.to_string_lossy();
@@ -94,7 +134,7 @@ fn with_cli(program: &Path, latch: &Path, agent: &str, claude: bool) -> Result<S
     }
     add.extend([app, "--", latch.as_ref()]);
     add.extend(args(agent));
-    match run(&add) {
+    match run(program, home, &add) {
         Some(out) if out.status.success() => Ok(format!("now has the {app} server")),
         _ => Err(by_hand()),
     }
@@ -104,8 +144,17 @@ fn with_cli(program: &Path, latch: &Path, agent: &str, claude: bool) -> Result<S
 fn cursor_entry(path: &Path, latch: &Path) -> Result<String, String> {
     let app = brand::APP_NAME;
     let agent = "cursor";
-    // A linked settings file stays a link.
-    let path: PathBuf = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    // A linked settings file stays a link, also while what it links to is away.
+    let linked = path.is_symlink();
+    let path: PathBuf = match path.canonicalize() {
+        Err(e) if linked => {
+            return Err(format!(
+                "was not changed: {} links to a missing file: {e}",
+                path.display()
+            ));
+        }
+        found => found.unwrap_or_else(|_| path.to_owned()),
+    };
     let bad = |why: &str| format!("was not changed: {} {why}", path.display());
     let (text, mode) = match std::fs::read_to_string(&path) {
         Ok(text) => {
@@ -164,6 +213,11 @@ mod tests {
             "already has a latch server"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), first);
+
+        let link = dir.path().join("link.json");
+        std::os::unix::fs::symlink(dir.path().join("away.json"), &link).unwrap();
+        assert!(cursor_entry(&link, latch).is_err());
+        assert!(link.is_symlink());
 
         // The person's own entry stays, and hears what it lacks.
         let own = r#"{"mcpServers": {"latch": {"command": "latch", "args": ["mcp", "serve"]}}}"#;

@@ -1,3 +1,5 @@
+// macOS keeps the daemon's key in the login Keychain, which a test must not touch.
+#![cfg(not(target_os = "macos"))]
 #![allow(clippy::unwrap_used)]
 //! Real-binary checks of `latch up --setup`: one command sets a machine up, a second changes
 //! nothing, and what is missing is named. Commands on a `PATH` of their own stand in for
@@ -6,6 +8,7 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use latch::store::Store;
 use latch::store::inbox::Cursor;
@@ -14,14 +17,16 @@ use serde_json::Value;
 /// Tailscale: `$S/ts` holds its state, `$S/routes` what it serves, `$S/log` every change.
 const TAILSCALE: &str = r#"#!/bin/sh
 S=${0%/bin/*}
+echo 'Warning: client version "2" != tailscaled server version "1"' >&2
 case "$1 $2" in
-  "status --json") printf '{"BackendState":"%s","Self":{"DNSName":"box.tail.ts.net."}}' "$(cat "$S/ts")" ;;
+  "status --json") printf '{"BackendState":"%s","Self":{"DNSName":"%s.tail.ts.net."}}' "$(cat "$S/ts")" "$(cat "$S/host")" ;;
   "serve status") [ ! -f "$S/routes" ] || cat "$S/routes" ;;
   "serve --bg")
     echo "$*" >> "$S/log"
+    [ ! -f "$S/not-operator" ] || { echo "Access denied: serve config denied" >&2; exit 1; }
     [ ! -f "$S/no-https" ] || { echo "Serve is not enabled on your tailnet"; exit 1; }
     port=${3#--https=}
-    printf '{"TCP":{"%s":{"HTTPS":true}},"Web":{"box.tail.ts.net:%s":{"Handlers":{"/":{"Proxy":"%s"}}}}}' "$port" "$port" "$4" > "$S/routes" ;;
+    printf '{"TCP":{"%s":{"HTTPS":true}},"Web":{"%s.tail.ts.net:%s":{"Handlers":{"/":{"Proxy":"%s"}}}}}' "$port" "$(cat "$S/host")" "$port" "$4" > "$S/routes" ;;
   "serve --https=4732") echo "$*" >> "$S/log"; rm "$S/routes" ;;
   *) exit 1 ;;
 esac
@@ -40,6 +45,15 @@ case "$*" in
 esac
 "#;
 
+/// Whether the person's services outlive their last session. `no-linger` refuses to change it.
+const LOGINCTL: &str = r#"#!/bin/sh
+S=${0%/bin/*}
+case "$*" in
+  show-user*) echo "Linger=$(cat "$S/linger")" ;;
+  *enable-linger*) [ ! -f "$S/no-linger" ] && printf yes > "$S/linger" ;;
+esac
+"#;
+
 /// Claude Code and Codex, which keep one line per server.
 const AGENT: &str = r#"#!/bin/sh
 S=${0%/bin/*}; f="$S/servers-${0##*/}"
@@ -49,23 +63,33 @@ case "$2" in
 esac
 "#;
 
+/// The inbox's port is the machine's, so one test at a time.
+static PORT: Mutex<()> = Mutex::new(());
+
 struct Machine {
     dir: tempfile::TempDir,
+    _port: MutexGuard<'static, ()>,
 }
 
 impl Machine {
     fn new() -> Self {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
-        let machine = Self { dir };
+        let machine = Self {
+            dir,
+            _port: PORT.lock().unwrap_or_else(PoisonError::into_inner),
+        };
         std::fs::create_dir_all(machine.path("bin")).unwrap();
         std::fs::create_dir_all(machine.path("home/.cursor")).unwrap();
         machine.write("ts", "Running");
+        machine.write("host", "box");
+        machine.write("linger", "yes");
         // The managers clear the environment, so the binary's path is written into them.
         let manager = MANAGER.replace("$LATCH_BIN", env!("CARGO_BIN_EXE_latch"));
         for (name, script) in [
             ("tailscale", TAILSCALE),
             ("systemctl", &manager),
             ("launchctl", &manager),
+            ("loginctl", LOGINCTL),
             ("claude", AGENT),
             ("codex", AGENT),
         ] {
@@ -74,7 +98,6 @@ impl Machine {
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        // A file key, so a Mac's Keychain is never asked. The service has no such setting.
         std::fs::create_dir_all(machine.path("home/.latch")).unwrap();
         machine
     }
@@ -92,6 +115,10 @@ impl Machine {
     }
 
     fn latch(&self, args: &[&str]) -> (bool, String) {
+        self.latch_with(args, &[])
+    }
+
+    fn latch_with(&self, args: &[&str], env: &[(&str, &str)]) -> (bool, String) {
         let Output {
             status,
             mut stdout,
@@ -105,6 +132,7 @@ impl Machine {
                 format!("{}:/usr/bin:/bin", self.path("bin").display()),
             )
             .env("LATCH_HTTP_PORT", "0")
+            .envs(env.iter().copied())
             .output()
             .unwrap();
         stdout.extend(stderr);
@@ -178,8 +206,6 @@ fn pair_a_phone(home: &Path) {
         .unwrap();
 }
 
-/// macOS keeps the daemon's key in the login Keychain, which a test must not touch.
-#[cfg(not(target_os = "macos"))]
 #[test]
 fn one_command_sets_up_and_a_second_changes_nothing() {
     let machine = Machine::new();
@@ -218,9 +244,16 @@ fn one_command_sets_up_and_a_second_changes_nothing() {
     let hello = request(port, "POST /v1/inbox/pair", r#"{"start":true}"#);
     assert!(hello.contains("pair_hello"), "{hello}");
 
+    // MCP servers start from the service as they do from the person's shell.
+    let unit = machine.read("home/.config/systemd/user/latch.service");
+    let path = format!("Environment=\"PATH={}:", machine.path("bin").display());
+    assert!(unit.contains(&path), "{unit}");
+
+    // Again, from a shell with another PATH.
     pair_a_phone(&machine.path("home"));
     let before = machine.state();
-    let (ok, said) = machine.latch(&["up", "--setup"]);
+    let path = format!("{}:/bin:/usr/bin", machine.path("bin").display());
+    let (ok, said) = machine.latch_with(&["up", "--setup"], &[("PATH", &path)]);
     assert!(ok, "{said}");
     assert!(said.contains("phones:  1 paired"), "{said}");
     assert!(!said.contains("Code: "), "{said}");
@@ -234,7 +267,6 @@ fn one_command_sets_up_and_a_second_changes_nothing() {
     assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
 }
 
-#[cfg(not(target_os = "macos"))]
 #[test]
 fn what_is_missing_is_named() {
     let machine = Machine::new();
@@ -250,6 +282,9 @@ fn what_is_missing_is_named() {
     std::fs::remove_file(machine.path("no-session")).unwrap();
     fails("Tailscale is not connected. Run: tailscale up");
     machine.write("ts", "Running");
+    machine.write("not-operator", "");
+    fails("sudo tailscale set --operator=$USER");
+    std::fs::remove_file(machine.path("not-operator")).unwrap();
     machine.write("no-https", "");
     fails("Turn on HTTPS certificates");
     std::fs::remove_file(machine.path("no-https")).unwrap();
@@ -264,6 +299,19 @@ fn what_is_missing_is_named() {
         fails("Tailscale is not installed");
     }
 
+    // A service would not see this variable, so it would run with another key.
+    let key = machine.path("key").display().to_string();
+    machine.write("key", &"ab".repeat(32));
+    let (ok, said) = machine.latch(&["up", "--stop"]);
+    assert!(ok, "{said}");
+    let state = machine.state();
+    let (ok, said) = machine.latch_with(&["up", "--setup"], &[("LATCH_MASTER_KEY_FILE", &key)]);
+    assert!(
+        !ok && said.contains("LATCH_MASTER_KEY_FILE is set"),
+        "{said}"
+    );
+    assert_eq!(machine.state(), state);
+
     // An address of the person's own needs no Tailscale.
     let own = ["up", "--setup", "--inbox-url", "https://latch.example.com"];
     let (ok, said) = machine.latch(&own);
@@ -274,8 +322,47 @@ fn what_is_missing_is_named() {
     assert!(said.contains("no phone is paired"), "{said}");
 }
 
+/// The address follows the machine: a new name, or one of the person's own.
+#[test]
+fn an_address_that_moves_leaves_no_route_behind() {
+    let machine = Machine::new();
+    machine.write("linger", "no");
+    let (ok, said) = machine.latch(&["up", "--setup"]);
+    assert!(ok, "{said}");
+    assert!(said.contains("keeps running after you log out"), "{said}");
+    assert_eq!(machine.read("linger"), "yes");
+
+    machine.write("host", "new");
+    let (ok, said) = machine.latch(&["up", "--setup"]);
+    assert!(ok, "{said}");
+    assert!(
+        said.contains("inbox:   https://new.tail.ts.net:4732"),
+        "{said}"
+    );
+    assert!(machine.read("routes").contains("new.tail.ts.net:4732"));
+
+    machine.write("linger", "no");
+    machine.write("no-linger", "");
+    let own = ["up", "--setup", "--inbox-url", "https://latch.example.com"];
+    let (ok, said) = machine.latch(&own);
+    assert!(
+        !ok && said.contains("sudo loginctl enable-linger"),
+        "{said}"
+    );
+    assert!(
+        said.contains("inbox:   https://latch.example.com"),
+        "{said}"
+    );
+    assert!(
+        !machine.path("routes").exists(),
+        "latch's own route is gone"
+    );
+    // On a desktop the session lasts as long as the person needs it.
+    let (ok, said) = machine.latch_with(&["up", "--setup"], &[("WAYLAND_DISPLAY", "wayland-1")]);
+    assert!(ok, "{said}");
+}
+
 /// Once set up, `latch doctor` names what stopped working since.
-#[cfg(not(target_os = "macos"))]
 #[test]
 fn doctor_notices_a_route_that_went_away() {
     let machine = Machine::new();
@@ -285,6 +372,8 @@ fn doctor_notices_a_route_that_went_away() {
     let (ok, said) = machine.latch(&["up", "--setup"]);
     assert!(ok, "{said}");
     pair_a_phone(&machine.path("home"));
+    // Someone removed the server from an agent.
+    machine.write("servers-codex", "");
     for (routes, part) in [
         ("{}", "does not publish https://box.tail.ts.net:4732"),
         (
@@ -300,6 +389,8 @@ fn doctor_notices_a_route_that_went_away() {
         let (ok, said) = machine.latch(&["doctor"]);
         assert!(!ok, "{said}");
         assert!(said.contains(part), "no '{part}' in: {said}");
+        assert!(said.contains("note: Codex has no latch server"), "{said}");
+        assert!(!said.contains("Claude Code has no"), "{said}");
         assert!(said.contains("no passkey yet"), "{said}");
         assert!(said.contains("note: no phone gets notifications"), "{said}");
     }

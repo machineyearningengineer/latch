@@ -20,7 +20,7 @@ set -euo pipefail
 binary=$(realpath "${1:?Expected the latch binary}")
 root=$(cd "$(dirname "$0")/.." && pwd -P)
 node=$(command -v node) || { echo "node is needed" >&2; exit 1; }
-user=latch-fresh
+user="latch-fresh"
 fail() { echo "FAILED: $*" >&2; exit 1; }
 id "$user" >/dev/null 2>&1 && { echo "User $user already exists" >&2; exit 1; }
 
@@ -86,11 +86,11 @@ chown "$user" "$work/state"
 loginctl enable-linger "$user"
 for _ in $(seq 100); do [ -S "/run/user/$uid/systemd/private" ] && break; sleep 0.2; done
 [ -S "/run/user/$uid/systemd/private" ] || fail "no systemd user manager for $user"
-bus=
-[ -S "/run/user/$uid/bus" ] && bus=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus
+bus=()
+[ ! -S "/run/user/$uid/bus" ] || bus=("DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus")
 as() {
   sudo -u "$user" env -i HOME="$home" PATH="$work/bin:/usr/bin:/bin" \
-    XDG_RUNTIME_DIR="/run/user/$uid" $bus "$@" < /dev/null
+    XDG_RUNTIME_DIR="/run/user/$uid" "${bus[@]}" "$@" < /dev/null
 }
 around() { as "$work/node" "$work/machine.mjs" "$@"; }
 latch=$home/.local/bin/latch
@@ -152,6 +152,8 @@ around phone "$phone" waiting 0
 files() { as find "$home/.cursor" "$home/.config/systemd" "$home/.latch/inbox.json" "$home/.latch/config.toml" "$work/state/routes" -type f -exec sha256sum {} +; }
 pid() { as systemctl --user show -p MainPID --value latch.service; }
 before=$(files; pid)
+[ ! -e "$home/.latch/master.key.cred" ] || [ ! -e "$home/.latch/master.key" ] || fail "latch made two master keys"
+echo "master key: $(basename "$home"/.latch/master.key*)"
 again=$(as "$latch" up --setup) || { echo "$again"; fail "setup did not work twice"; }
 grep -q '^phones: *1 paired$' <<<"$again" || { echo "$again"; fail "setup did not see the phone"; }
 [ "$(files; pid)" = "$before" ] || fail "setup changed something the second time"

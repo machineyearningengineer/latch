@@ -39,6 +39,14 @@ pub(crate) struct Tailscale(Option<PathBuf>);
 struct Said {
     ok: bool,
     out: String,
+    /// Kept apart: a warning, as when client and server versions differ, must not spoil JSON.
+    err: String,
+}
+
+impl Said {
+    fn all(&self) -> String {
+        format!("{} {}", self.err, self.out).trim().to_owned()
+    }
 }
 
 impl Tailscale {
@@ -49,7 +57,11 @@ impl Tailscale {
     }
 
     async fn run(&self, args: &[&str]) -> Said {
-        let failed = |out: String| Said { ok: false, out };
+        let failed = |err: String| Said {
+            ok: false,
+            out: String::new(),
+            err,
+        };
         let Some(program) = &self.0 else {
             return failed(String::new());
         };
@@ -69,9 +81,15 @@ impl Tailscale {
             Err(e) => return failed(e.to_string()),
         };
         // What it said so far is kept when it does not finish: that names what to turn on.
-        let said = Arc::new(Mutex::new(Vec::new()));
-        let out = child.stdout.take().map(|s| collect(s, Arc::clone(&said)));
-        let err = child.stderr.take().map(|s| collect(s, Arc::clone(&said)));
+        let said = [(); 2].map(|()| Arc::new(Mutex::new(Vec::new())));
+        let out = child
+            .stdout
+            .take()
+            .map(|s| collect(s, Arc::clone(&said[0])));
+        let err = child
+            .stderr
+            .take()
+            .map(|s| collect(s, Arc::clone(&said[1])));
         let finished = tokio::time::timeout(LIMIT, async {
             if let Some(out) = out {
                 let _ = tokio::join!(out, async {
@@ -83,12 +101,15 @@ impl Tailscale {
             child.wait().await
         })
         .await;
-        let out = String::from_utf8_lossy(&said.lock().unwrap_or_else(PoisonError::into_inner))
-            .trim()
-            .to_owned();
+        let [out, err] = said.map(|part| {
+            String::from_utf8_lossy(&part.lock().unwrap_or_else(PoisonError::into_inner))
+                .trim()
+                .to_owned()
+        });
         Said {
             ok: matches!(finished, Ok(Ok(status)) if status.success()),
             out,
+            err,
         }
     }
 
@@ -104,7 +125,10 @@ impl Tailscale {
     pub(crate) async fn route(&self, dns: &str, port: u16, local: u16) -> Result<Route, String> {
         let said = self.run(&["serve", "status", "--json"]).await;
         if !said.ok {
-            return Err(format!("cannot read tailscale serve status. {}", said.out));
+            return Err(format!(
+                "cannot read tailscale serve status. {}",
+                said.all()
+            ));
         }
         read(&said.out, dns, port, local)
             .ok_or_else(|| "cannot read tailscale serve status".to_owned())
@@ -120,10 +144,13 @@ impl Tailscale {
         if said.ok {
             return Ok(());
         }
+        if let Some(denied) = denied(&said) {
+            return Err(denied);
+        }
         Err(format!(
             "tailscale serve did not work. Turn on HTTPS certificates for your tailnet \
              (https://login.tailscale.com/admin/dns), then run this again. It said: {}",
-            said.out
+            said.all()
         ))
     }
 
@@ -132,8 +159,21 @@ impl Tailscale {
         let said = self
             .run(&["serve", &format!("--https={port}"), "off"])
             .await;
-        if said.ok { Ok(()) } else { Err(said.out) }
+        if said.ok {
+            Ok(())
+        } else {
+            Err(denied(&said).unwrap_or_else(|| said.all()))
+        }
     }
+}
+
+/// On Linux only root may publish until the person names their user as operator.
+fn denied(said: &Said) -> Option<String> {
+    let all = said.all().to_lowercase();
+    (all.contains("access denied") || all.contains("--operator")).then(|| {
+        "Tailscale lets only root publish. Run: sudo tailscale set --operator=$USER, then run this again"
+            .to_owned()
+    })
 }
 
 async fn collect(mut from: impl AsyncRead + Unpin, into: Arc<Mutex<Vec<u8>>>) {
@@ -161,24 +201,39 @@ fn read(status: &str, dns: &str, port: u16, local: u16) -> Option<Route> {
         Value::Object(handlers) => handlers,
         _ => return None,
     };
+    let proxy = format!("http://127.0.0.1:{local}");
+    let only_ours = |handlers: &serde_json::Map<String, Value>| {
+        handlers.len() == 1
+            && handlers.get("/").is_some_and(|h| {
+                h["Proxy"].as_str().map(|p| p.trim_end_matches('/')) == Some(&proxy)
+            })
+    };
     let tcp = &status["TCP"][port.to_string()];
     if handlers.is_empty() {
-        return Some(if tcp.is_null() {
+        // A renamed machine keeps latch's route under its old name, where nothing answers now.
+        let suffix = format!(":{port}");
+        let mut others = status["Web"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(site, _)| site.ends_with(&suffix))
+            .peekable();
+        let renamed = tcp["HTTPS"] == true
+            && others.peek().is_some()
+            && others.all(|(_, web)| web["Handlers"].as_object().is_some_and(only_ours));
+        return Some(if tcp.is_null() || renamed {
             Route::Free
         } else {
             Route::Other
         });
     }
-    let ours = handlers.len() == 1
-        && handlers.get("/").is_some_and(|h| {
-            h["Proxy"].as_str().map(|p| p.trim_end_matches('/'))
-                == Some(&format!("http://127.0.0.1:{local}"))
-        });
-    Some(match (ours, status["AllowFunnel"][&site] == true) {
-        (false, _) => Route::Other,
-        (true, true) => Route::Public,
-        (true, false) => Route::Ours,
-    })
+    Some(
+        match (only_ours(handlers), status["AllowFunnel"][&site] == true) {
+            (false, _) => Route::Other,
+            (true, true) => Route::Public,
+            (true, false) => Route::Ours,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -218,6 +273,12 @@ mod tests {
         ] {
             assert_eq!(of(web(other)), Some(Route::Other));
         }
+        let renamed = |proxy: &str| {
+            json!({"TCP": {"4732": {"HTTPS": true}},
+                "Web": {"old.ts.net:4732": {"Handlers": {"/": {"Proxy": proxy}}}}})
+        };
+        assert_eq!(of(renamed("http://127.0.0.1:4733")), Some(Route::Free));
+        assert_eq!(of(renamed("http://127.0.0.1:9000")), Some(Route::Other));
         let tcp = json!({"TCP": {"4732": {"TCPForward": "127.0.0.1:22"}}});
         assert_eq!(of(tcp), Some(Route::Other));
         let mut public = web(ours);

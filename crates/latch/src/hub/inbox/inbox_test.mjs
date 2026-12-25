@@ -55,7 +55,7 @@ async function open({ permission, push, ready = Promise.resolve(), paired = true
   timers = []
   const ids = {}
   for (const [tag, id] of html.matchAll(/<[^>]* id="([^"]+)"[^>]*>/g)) ids[id] = Object.assign(element(), { hidden: / hidden/.test(tag) })
-  const hub = { items: [], devices: [], push: false, ops: [], vapid: 'AQID', browser: [], viewer: null }
+  const hub = { keys: [], items: [], devices: [], push: false, ops: [], vapid: 'AQID', browser: [], viewer: null }
   set('window', globalThis)
   set('document', { getElementById: (id) => ids[id], createElement: element, addEventListener() {}, hidden: false })
   set('location', { origin: 'https://hub.test', host: 'hub.test', hash: '' })
@@ -68,7 +68,7 @@ async function open({ permission, push, ready = Promise.resolve(), paired = true
     const request = {}
     queueMicrotask(() => {
       request.result = { transaction() {
-        const tx = { objectStore: () => ({ get: () => ({ result: kept.self }), put: (value) => { kept.self = value; return {} } }) }
+        const tx = { objectStore: () => ({ get: (name) => ({ result: kept[name] }), put: (value, name) => { kept[name] = value; return {} }, delete: (name) => { delete kept[name]; return {} } }) }
         queueMicrotask(() => tx.oncomplete())
         return tx
       } }
@@ -79,6 +79,8 @@ async function open({ permission, push, ready = Promise.resolve(), paired = true
   set('fetch', async (path, { body }) => {
     if (path === '/v1/inbox/recover') {
       hub.recover = JSON.parse(body)
+      hub.keys.push(hub.recover.key)
+      if (hub.lose) throw new Error('the connection was lost')
       const right = hub.recover.code === 'RIGHT'
       const data = right ? { paired: 'new', key: 'AQID', recovery: 'NEXT-CODE' } : { error: 'this recovery code does not work' }
       return { ok: right, status: right ? 200 : 403, json: async () => data }
@@ -216,10 +218,18 @@ for (const viewer of ['https://relay.test/view', 'https://relay.test/view#old'])
   assert.equal(kept.self, undefined)
   assert.equal(ids.recovery.hidden, true)
 
+  // The answer is lost after latch took the code: the next try is the same device.
+  hub.lose = true
   ids['recovery-input'].value = 'RIGHT'
+  ids.recover.onclick()
+  await until('the lost answer is reported', () => /was lost/.test(ids.status.textContent))
+  assert.equal(kept.self, undefined)
+  hub.lose = false
   ids.recover.onclick()
   await until('the inbox opens', () => !ids.inbox.hidden && ids.pairing.hidden)
   assert.equal(kept.self.kid, 'new')
+  assert.equal(new Set(hub.keys.slice(-2)).size, 1, 'both tries used one key')
+  await until('the spare key is dropped', () => !kept.recovering)
   assert.equal(Buffer.from(hub.recover.key, 'base64url').length, 32)
   assert.equal(ids['recovery-input'].value, '')
   tick(15000)

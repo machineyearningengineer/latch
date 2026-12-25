@@ -300,7 +300,13 @@ async fn a_recovery_code_replaces_a_lost_device_and_its_passkey() {
     let (status, done) = post(&mut hub, recover, right.as_bytes(), HeaderMap::new()).await;
     assert_eq!(status, StatusCode::OK, "{done}");
     assert_ne!(done["recovery"], recovery.as_str());
-    let (status, _) = post(&mut hub, recover, right.as_bytes(), HeaderMap::new()).await;
+    // The answer may be lost on the way: this device, and no other, gets another next code.
+    let (status, more) = post(&mut hub, recover, right.as_bytes(), HeaderMap::new()).await;
+    assert_eq!(status, StatusCode::OK, "{more}");
+    assert_ne!(more["recovery"], done["recovery"]);
+    let other = B64.encode(SigningKey::from_bytes(&[4; 32]).verifying_key().to_bytes());
+    let other = json!({"code": recovery, "key": other}).to_string();
+    let (status, _) = post(&mut hub, recover, other.as_bytes(), HeaderMap::new()).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "the code works once");
     let new = Device {
         key: new,
@@ -330,7 +336,58 @@ async fn only_the_recovered_device_may_replace_the_passkey() {
     let second = paired(&mut hub, [2; 32]).await;
     let start = json!({"type": "enroll_start"});
     assert_eq!(api(&mut hub, &second, start).await.0, StatusCode::CONFLICT);
-    // The host can always make a new code.
+    // A new code could replace the passkey too, so a command at the host cannot make one.
     let (ok, text) = cli(&hub.home, &["recovery"]);
-    assert!(ok && text.contains("Recovery code: "), "{text}");
+    assert!(!ok && text.contains("needs the passkey"), "{text}");
+    // The passkey can, and an approval's assertion is not one for a code.
+    let start = json!({"type": "recovery_start"});
+    let (_, start) = api(&mut hub, &second, start).await;
+    let store = Store::open(&hub.home.join("state.db")).unwrap();
+    let (_, approval) = approve_start(&mut hub, &second, &pending(&store, 1, 300_000)).await;
+    let finish = async |hub: &mut Hub, signed: &Value| {
+        let response = authenticator(&hub.origin, &signed["get"]["challenge"], false);
+        let op =
+            json!({"type": "recovery_finish", "ticket": start["ticket"], "response": response});
+        api(hub, &second, op).await
+    };
+    assert_eq!(
+        finish(&mut hub, &approval).await.0,
+        StatusCode::FORBIDDEN,
+        "signed for an approval"
+    );
+    assert_eq!(finish(&mut hub, &start).await.0, StatusCode::GONE);
+    let again = json!({"type": "recovery_start"});
+    let (_, start) = api(&mut hub, &second, again).await;
+    let response = authenticator(&hub.origin, &start["get"]["challenge"], false);
+    let op = json!({"type": "recovery_finish", "ticket": start["ticket"], "response": response});
+    let (status, done) = api(&mut hub, &second, op).await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(done["recovery"].as_str().unwrap().len(), 29);
+}
+
+#[tokio::test]
+async fn a_host_makes_a_new_code_until_a_passkey_exists() {
+    let mut hub = start_hub("").await;
+    let first = paired(&mut hub, [1; 32]).await;
+    let (ok, text) = cli(&hub.home, &["recovery"]);
+    assert!(ok, "{text}");
+    let code = text.split("Recovery code: ").nth(1).unwrap();
+    let key = SigningKey::from_bytes(&[2; 32]);
+    let ask = json!({"code": &code[..29], "key": B64.encode(key.verifying_key().to_bytes())});
+    let ask = ask.to_string();
+    let recover = "/v1/inbox/recover";
+    let (status, done) = post(&mut hub, recover, ask.as_bytes(), HeaderMap::new()).await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    let list = json!({"type": "list"});
+    assert_eq!(
+        api(&mut hub, &first, list.clone()).await.0,
+        StatusCode::GONE
+    );
+    // The first passkey is an ordinary one: nothing stays open to replace it.
+    let kid = done["paired"].as_str().unwrap().to_owned();
+    let new = Device { key, kid };
+    enroll(&mut hub, &new).await;
+    assert_eq!(api(&mut hub, &new, list).await.1["passkey"], true);
+    let again = api(&mut hub, &new, json!({"type": "enroll_start"})).await;
+    assert_eq!(again.0, StatusCode::CONFLICT);
 }

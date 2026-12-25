@@ -64,6 +64,12 @@ pub(super) enum Op {
     Unpair {
         kid: String,
     },
+    /// A new recovery code in place of the last. It can replace the passkey, so it needs it.
+    RecoveryStart,
+    RecoveryFinish {
+        ticket: String,
+        response: Value,
+    },
     /// Stores this device's Web Push subscription (`PushSubscription.toJSON()`'s fields).
     Subscribe {
         endpoint: String,
@@ -93,6 +99,11 @@ enum Pending {
         issued: u64,
     },
     Enroll(RegistrationState),
+    Recovery {
+        credential: Box<PasskeyCredential>,
+        digest: [u8; 32],
+        issued: u64,
+    },
 }
 
 pub(super) type Reply = Result<Value, (StatusCode, Value)>;
@@ -136,6 +147,10 @@ pub(super) async fn handle(state: &dyn Host, call: Call) -> Reply {
             p256dh,
             auth,
         } => subscribe(state, call.kid, endpoint, &p256dh, &auth).await,
+        Op::RecoveryStart => recovery_start(state, &call.kid),
+        Op::RecoveryFinish { ticket, response } => {
+            recovery_finish(state, &call.kid, &ticket, &response)
+        }
         Op::Unpair { kid } => unpair(state, &kid)
             .map(|()| json!({ "unpaired": kid }))
             .map_err(|m| fail(StatusCode::CONFLICT, &m)),
@@ -269,7 +284,51 @@ fn approve_start(state: &dyn Host, kid: &str, gate: &str) -> Reply {
     Ok(json!({ "ticket": ticket, "get": options }))
 }
 
+fn recovery_start(state: &dyn Host, kid: &str) -> Reply {
+    let (origin, credential) = operator_passkey(state)?;
+    let rp = relying_party(&origin).map_err(unavailable)?;
+    let (mut options, session) = rp.start_authentication(std::slice::from_ref(&credential.id));
+    // Bound to this purpose, so an approval's assertion is never one for a new code.
+    let digest: [u8; 32] = blake3::Hasher::new_derive_key("Latch recovery code v1")
+        .update(&session.challenge.0)
+        .finalize()
+        .into();
+    options.challenge = URL_SAFE_NO_PAD.encode(digest);
+    let ticket = store_ceremony(
+        state,
+        Ceremony {
+            kid: kid.to_owned(),
+            started: Instant::now(),
+            origin,
+            pending: Pending::Recovery {
+                credential: Box::new(credential),
+                digest,
+                issued: session.created_at,
+            },
+        },
+    )?;
+    Ok(json!({ "ticket": ticket, "get": options }))
+}
+
+fn recovery_finish(state: &dyn Host, kid: &str, ticket: &str, response: &Value) -> Reply {
+    let _settling = state.runtime().settle();
+    let ceremony = take_ceremony(state, kid, ticket)?;
+    let Pending::Recovery {
+        credential,
+        digest,
+        issued,
+    } = ceremony.pending
+    else {
+        return Err(fail(StatusCode::GONE, "this has ended; start again"));
+    };
+    crate::hub::passkey::verify(&ceremony.origin, &credential, digest, issued, response)
+        .map_err(|_| fail(StatusCode::FORBIDDEN, "the passkey did not confirm this"))?;
+    let code = super::recovery::replace(state).map_err(unavailable)?;
+    Ok(json!({ "recovery": code }))
+}
+
 fn approve_finish(state: &dyn Host, kid: &str, ticket: &str, response: Value) -> Reply {
+    let _settling = state.runtime().settle();
     let ceremony = take_ceremony(state, kid, ticket)?;
     if state.origin().ok().as_deref() != Some(ceremony.origin.as_str()) {
         return Err(fail(
@@ -302,7 +361,7 @@ fn approve_finish(state: &dyn Host, kid: &str, ticket: &str, response: Value) ->
             // A gate row never changes except to settle it, so this answers what was signed.
             return browser::answer(state, &gate.request_id, true, remember);
         }
-        Pending::Enroll(_) => {
+        Pending::Enroll(_) | Pending::Recovery { .. } => {
             return Err(fail(
                 StatusCode::GONE,
                 "this approval has ended; start again",
@@ -365,6 +424,7 @@ fn enroll_start(state: &dyn Host, kid: &str) -> Reply {
 }
 
 fn enroll_finish(state: &dyn Host, kid: &str, ticket: &str, response: Value) -> Reply {
+    let _settling = state.runtime().settle();
     let ceremony = take_ceremony(state, kid, ticket)?;
     let Pending::Enroll(session) = ceremony.pending else {
         return Err(fail(
@@ -383,13 +443,14 @@ fn enroll_finish(state: &dyn Host, kid: &str, ticket: &str, response: Value) -> 
         credential,
     };
     if may_enroll(state, kid)? {
-        presence::replace(state.db_path(), &enrollment)
-            .and_then(|()| Store::open(state.db_path())?.clear_inbox_passkey_replacer())
-            .map_err(unavailable)?;
+        presence::replace(state.db_path(), &enrollment).map_err(unavailable)?;
     } else {
         presence::enroll(state.db_path(), &enrollment)
             .map_err(|_| fail(StatusCode::CONFLICT, "a passkey is already enrolled"))?;
     }
+    Store::open(state.db_path())
+        .and_then(|s| s.clear_inbox_passkey_replacer())
+        .map_err(unavailable)?;
     Ok(json!({ "enrolled": true }))
 }
 
@@ -433,6 +494,7 @@ async fn subscribe(
 }
 
 pub(super) fn unpair(state: &dyn Host, kid: &str) -> Result<(), String> {
+    let _settling = state.runtime().settle();
     let store = Store::open(state.db_path()).map_err(|e| e.to_string())?;
     match store.revoke_inbox_device(kid, now_unix_ms()) {
         Ok(true) => {

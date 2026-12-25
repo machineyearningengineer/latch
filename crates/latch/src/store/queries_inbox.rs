@@ -33,6 +33,8 @@ CREATE TABLE IF NOT EXISTS inbox_recovery (
   id                 INTEGER PRIMARY KEY CHECK (id = 1),
   hash               BLOB NOT NULL,
   made_at_ms         INTEGER NOT NULL,
+  used               BLOB,
+  used_by            TEXT,
   replace_passkey_by TEXT
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_gates_inbox ON gates(expires_at_ms, id) WHERE status = 0;
@@ -68,9 +70,15 @@ pub const PRUNE_INBOX_NOTIFIED: &str = "DELETE FROM inbox_notified WHERE at_ms <
 pub const INSERT_INBOX_RECOVERY: &str =
     "INSERT OR IGNORE INTO inbox_recovery (id, hash, made_at_ms) VALUES (1, ?1, ?2)";
 pub const REPLACE_INBOX_RECOVERY: &str = "INSERT INTO inbox_recovery (id, hash, made_at_ms) VALUES (1, ?1, ?2) \
-     ON CONFLICT(id) DO UPDATE SET hash = excluded.hash, made_at_ms = excluded.made_at_ms";
-/// Burns the code `?1` for the next one, and lets the recovered device replace the passkey.
-pub const USE_INBOX_RECOVERY: &str = "UPDATE inbox_recovery SET hash = ?2, made_at_ms = ?3, replace_passkey_by = ?4 WHERE id = 1 AND hash = ?1";
+     ON CONFLICT(id) DO UPDATE SET hash = excluded.hash, made_at_ms = excluded.made_at_ms, used = NULL, used_by = NULL";
+/// Burns the code `?1` for the next one. `?5` lets the recovered device replace the passkey.
+pub const USE_INBOX_RECOVERY: &str = "UPDATE inbox_recovery SET hash = ?2, made_at_ms = ?3, used = ?1, used_by = ?4, \
+     replace_passkey_by = CASE WHEN ?5 THEN ?4 END WHERE id = 1 AND hash = ?1";
+/// A new next code for the device that just used `?1` and may not have heard the answer.
+pub const REPEAT_INBOX_RECOVERY: &str = "UPDATE inbox_recovery SET hash = ?2 WHERE id = 1 AND used = ?1 AND used_by = ?3 AND made_at_ms > ?4 \
+     AND EXISTS (SELECT 1 FROM inbox_devices WHERE kid = ?3 AND revoked_at_ms IS NULL)";
+/// Every standing browser grant ends with a recovery.
+pub const REVOKE_BROWSER_GRANTS: &str = "UPDATE browser_grants SET revoked_at_ms = ?1 WHERE revoked_at_ms IS NULL AND expires_at_ms > ?1";
 pub const SELECT_INBOX_PASSKEY_REPLACER: &str =
     "SELECT replace_passkey_by FROM inbox_recovery WHERE id = 1";
 pub const CLEAR_INBOX_PASSKEY_REPLACER: &str =
@@ -108,6 +116,9 @@ pub const INBOX_QUERIES: &[RegisteredQuery] = &[
     q("INSERT_INBOX_RECOVERY", INSERT_INBOX_RECOVERY, false),
     q("REPLACE_INBOX_RECOVERY", REPLACE_INBOX_RECOVERY, false),
     q("USE_INBOX_RECOVERY", USE_INBOX_RECOVERY, true),
+    q("REPEAT_INBOX_RECOVERY", REPEAT_INBOX_RECOVERY, true),
+    // The browser tables are made when first used, so the audit's database has none.
+    q("REVOKE_BROWSER_GRANTS", REVOKE_BROWSER_GRANTS, false),
     q(
         "SELECT_INBOX_PASSKEY_REPLACER",
         SELECT_INBOX_PASSKEY_REPLACER,

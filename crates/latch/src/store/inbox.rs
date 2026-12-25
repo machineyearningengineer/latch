@@ -68,6 +68,8 @@ pub struct PushSubscription {
 
 /// How long the Hub remembers that it already notified an item.
 pub const NOTIFIED_KEEP_MS: i64 = 24 * 60 * 60 * 1_000;
+/// How long a recovered device may ask again, if the answer never reached it.
+pub const REPEAT_MS: i64 = 10 * 60 * 1_000;
 
 impl Store {
     pub(crate) fn ensure_inbox_tables(&self) -> Result<(), StoreError> {
@@ -144,30 +146,50 @@ impl Store {
         Ok(self.conn.execute(sql, params![hash.as_slice(), now_ms])? == 1)
     }
 
-    /// Burns the recovery code hashed as `used` for `next`, unpairs every device, pairs
-    /// `device` and lets it replace the passkey, all or nothing. Returns the devices it
-    /// unpaired, or `None`, changing nothing, if the code is wrong or the key was paired before.
+    /// Burns the recovery code hashed as `used` for `next`, unpairs every device, ends every
+    /// standing browser grant and pairs `device`, all or nothing. With `replaces`, that device
+    /// may replace the passkey. Returns the devices it unpaired, or `None`, changing nothing,
+    /// if the code is wrong or the key was paired before. A device whose answer was lost may
+    /// ask again with the same code for [`REPEAT_MS`]; only `next` then changes.
     pub fn recover_inbox(
         &self,
         used: &[u8; 32],
         next: &[u8; 32],
         device: &InboxDevice,
+        replaces: bool,
     ) -> Result<Option<Vec<String>>, StoreError> {
         self.ensure_inbox_tables()?;
+        self.ensure_browser_tables()?;
         let now_ms = device.paired_at_ms;
         let tx = rusqlite::Transaction::new_unchecked(
             &self.conn,
             rusqlite::TransactionBehavior::Immediate,
         )?;
         let known = self.get_inbox_device(&device.kid)?.is_some();
+        if known {
+            let since = now_ms - REPEAT_MS;
+            let repeated = tx.execute(
+                q::REPEAT_INBOX_RECOVERY,
+                params![used.as_slice(), next.as_slice(), device.kid, since],
+            )?;
+            tx.commit()?;
+            return Ok((repeated == 1).then(Vec::new));
+        }
         let burned = tx.execute(
             q::USE_INBOX_RECOVERY,
-            params![used.as_slice(), next.as_slice(), now_ms, device.kid],
+            params![
+                used.as_slice(),
+                next.as_slice(),
+                now_ms,
+                device.kid,
+                replaces
+            ],
         )?;
-        if known || burned != 1 {
+        if burned != 1 {
             tx.rollback()?;
             return Ok(None);
         }
+        tx.execute(q::REVOKE_BROWSER_GRANTS, params![now_ms])?;
         let mut gone = Vec::new();
         loop {
             // Each page is unpaired before the next is read, so the first page is always new.
@@ -361,28 +383,39 @@ mod tests {
             store.insert_inbox_device(&device(n, 1)).unwrap();
         }
         let new = device(200, 2);
-        let wrong = store.recover_inbox(&[9; 32], &[2; 32], &new).unwrap();
+        let recover = |used: u8, next: u8, device: &InboxDevice, replaces: bool| {
+            store.recover_inbox(&[used; 32], &[next; 32], device, replaces)
+        };
+        let wrong = recover(9, 2, &new, true).unwrap();
         assert_eq!(wrong, None);
         // A key that was paired before never comes back, and does not burn the code.
-        let known = store.recover_inbox(&[1; 32], &[2; 32], &device(3, 2));
+        let known = recover(1, 2, &device(3, 2), true);
         assert_eq!(known.unwrap(), None);
         assert_eq!(store.inbox_passkey_replacer().unwrap(), None);
 
-        let gone = store.recover_inbox(&[1; 32], &[2; 32], &new).unwrap();
+        let gone = recover(1, 2, &new, true).unwrap();
         assert_eq!(gone.unwrap().len(), 150);
         assert_eq!(
             store.list_inbox_devices(&Cursor::START, 10).unwrap(),
-            vec![new]
+            vec![new.clone()]
         );
         let replacer = store.inbox_passkey_replacer().unwrap();
         assert_eq!(replacer.as_deref(), Some("kid-200"));
         store.clear_inbox_passkey_replacer().unwrap();
         assert_eq!(store.inbox_passkey_replacer().unwrap(), None);
 
-        let again = store.recover_inbox(&[1; 32], &[3; 32], &device(201, 3));
+        let again = recover(1, 3, &device(201, 3), true);
         assert_eq!(again.unwrap(), None, "the code was burned");
-        let next = store.recover_inbox(&[2; 32], &[3; 32], &device(201, 3));
+        // The same device may have missed the answer. It gets another next code, for a while.
+        assert_eq!(recover(1, 4, &new, true).unwrap(), Some(vec![]));
+        let late = device(200, 2 + REPEAT_MS);
+        assert_eq!(recover(1, 5, &late, true).unwrap(), None);
+        assert_eq!(recover(2, 5, &device(201, 3), false).unwrap(), None);
+        let next = recover(4, 5, &device(201, 3), false);
         assert_eq!(next.unwrap(), Some(vec!["kid-200".to_owned()]));
+        assert_eq!(store.inbox_passkey_replacer().unwrap(), None);
+        // Once unpaired it is out, whatever it still knows.
+        assert_eq!(recover(1, 6, &new, true).unwrap(), None);
     }
 
     #[test]

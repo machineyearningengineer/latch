@@ -7,11 +7,11 @@ use latch_kernel::brand;
 
 use super::hub::flag_value;
 use crate::config::StatePaths;
-use crate::daemon::inbox::{PORT, Settings};
+use crate::daemon::inbox::Settings;
 use crate::daemon::ipc::{CtlRequest, CtlResponse, send_ctl};
 use crate::hub::inbox::InboxCtl;
 use crate::process::ensure_not_inside_lease;
-use crate::tailscale::{Route, Tailnet, Tailscale};
+use crate::tailscale::Tailscale;
 
 pub(super) const ACTIONS: &str = "pair [--label <name>] | devices | unpair <kid> | recovery";
 
@@ -87,19 +87,7 @@ async fn off() -> Result<String, String> {
         return Ok("inbox already off".to_owned());
     };
     if settings.served {
-        let tailscale = Tailscale::find();
-        match tailscale.tailnet().await {
-            Tailnet::Missing => {}
-            Tailnet::Disconnected => {
-                return Err("Tailscale is not connected, so its route cannot be taken back. Run: tailscale up".into());
-            }
-            Tailnet::Connected(dns) => {
-                let route = tailscale.route(&dns, PORT, settings.port).await?;
-                if matches!(route, Route::Ours | Route::Public) {
-                    tailscale.withdraw(PORT).await?;
-                }
-            }
-        }
+        super::setup::take_back(&Tailscale::find(), &settings).await?;
     }
     Settings::remove(&paths.root)?;
     if crate::daemon::ipc::is_daemon_alive(&paths.data_sock).await {

@@ -100,6 +100,17 @@ pub struct Runtime {
     ceremonies: Mutex<HashMap<String, api::Ceremony>>,
     nonces: Mutex<HashMap<String, i64>>,
     sender: OnceLock<Option<Arc<push::Vapid>>>,
+    /// Held while a ceremony finishes or a device is removed, so an approval or a passkey of a
+    /// device cannot land after its removal.
+    settling: Mutex<()>,
+}
+
+impl Runtime {
+    fn settle(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.settling
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 /// The Hub's push key and HTTP client, made once. `None` if either cannot be made.
@@ -144,7 +155,7 @@ pub enum InboxCtl {
     Unpair {
         kid: String,
     },
-    /// Makes a new recovery code in place of any earlier one.
+    /// Makes a new recovery code in place of any earlier one, while no passkey approves here.
     Recovery,
 }
 
