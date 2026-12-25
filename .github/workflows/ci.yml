@@ -76,6 +76,13 @@ jobs:
         if: runner.os != 'macOS' || github.event_name != 'pull_request'
         run: cargo xtask gate --locked
 
+      # A new Linux user pastes one line, pairs a phone, signs in once and approves
+      # one risky step. Anything more fails. It uses the binary the gate built, so it
+      # comes before the next step builds one with fewer features.
+      - name: Set up a fresh machine with latch alone
+        if: runner.os == 'Linux'
+        run: sudo scripts/test-setup.sh target/debug/latch
+
       # The only step that builds latch-cli without the other workspace members'
       # features. Dev-dependencies can still hide a missing one.
       - name: Run cargo xtask gate-sql (locked)
