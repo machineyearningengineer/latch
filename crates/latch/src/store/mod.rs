@@ -46,6 +46,10 @@ pub enum StoreError {
     SecretChanged,
     #[error("gate requires valid operator presence for this request (Hub operators use --passkey)")]
     Presence,
+    #[error(
+        "this key was removed, which is final. Give the relay host a new key, then trust that one"
+    )]
+    RelayHostRemoved,
     #[error("delegated lease identity conflicts with stored lineage")]
     LeaseConflict,
     #[error("delegated lease limit reached for this root")]
