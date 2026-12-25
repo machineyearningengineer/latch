@@ -14,7 +14,7 @@ use latch_kernel::brand;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use super::hub::flag_value;
-use super::{agents, inbox::send};
+use super::{agents, inbox::send, relay};
 use crate::compat::current_version;
 use crate::config::StatePaths;
 use crate::daemon::inbox::{PORT, Settings};
@@ -100,13 +100,31 @@ async fn set_up(own: Option<&str>) -> Result<usize, String> {
         }
     }
     let reachable = say("inbox:", publish(&paths, own).await);
+    let browser = usual.then(|| relay::set_up(&paths, &home)).flatten();
+    let browser = browser.unwrap_or_default();
+    let changed = !browser.lines.is_empty();
+    for line in browser.lines {
+        say("browser:", line);
+    }
+    if changed {
+        // Its route and the viewer's address.
+        if let Err(e) = send(&paths, CtlRequest::Reload).await {
+            let line = format!("the daemon did not take this up: {e}. Run: latch up --restart");
+            say("browser:", Err(line));
+        }
+    }
     if reachable {
         let phones = paired(&paths)?;
         if phones > 0 {
             say("phones:", Ok(format!("{phones} paired")));
+            if browser.pair.is_some() {
+                let line = "no phone is paired with the viewer. Run: browser-relay pair";
+                say("browser:", Err(line.to_owned()));
+            }
         } else {
             let request = InboxCtl::Pair {
                 label: "phone".to_owned(),
+                viewer: browser.pair,
             };
             let code = send(&paths, CtlRequest::Inbox { request }).await?;
             println!("\n{code}");
@@ -372,6 +390,14 @@ async fn publish(paths: &StatePaths, own: Option<&str>) -> Result<String, String
             check_route(route, &next.origin)?;
         }
     }
+    // Relay's viewer moved with the machine's name; the browser's part of setup finds it again.
+    let viewer_of = |origin: &str| origin.strip_suffix(&format!(":{PORT}")).map(str::to_owned);
+    if let Some(old) = old.as_ref().filter(|old| old.origin != next.origin)
+        && next.viewer.is_some()
+        && next.viewer == viewer_of(&old.origin)
+    {
+        next.viewer = None;
+    }
     let taken_up = async {
         if let Some(dns) = &published {
             check_route(tailscale.route(dns, PORT, next.port).await?, &next.origin)?;
@@ -526,6 +552,7 @@ pub(super) async fn doctor(paths: &StatePaths) -> usize {
             notes.push(format!("latch stops when you log out. {LINGER}"));
         }
         notes.extend(agents::without(&home));
+        wrong.extend(relay::missing(paths));
     }
     wrong.extend(answers(settings.port).await.err());
     if settings.left {

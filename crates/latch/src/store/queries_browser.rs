@@ -114,6 +114,9 @@ pub const LIST_BROWSER_REVOCATIONS: &str =
 pub const LATEST_BROWSER_REVOCATION: &str =
     "SELECT seq FROM browser_revocations ORDER BY seq DESC LIMIT 1";
 
+/// A device or relay host that was removed, which is for good.
+pub const DEVICE_REVOKED: &str =
+    "SELECT 1 FROM browser_revocations WHERE kind = 'device' AND target = ?1 LIMIT 1";
 pub const INSERT_RELAY_HOST: &str = "INSERT INTO browser_relay_hosts (kid, public_key, added_at_ms) VALUES (?1, ?2, ?3) ON CONFLICT(kid) DO NOTHING";
 pub const SELECT_RELAY_HOST: &str =
     "SELECT kid, public_key, added_at_ms FROM browser_relay_hosts WHERE kid = ?1";
@@ -181,6 +184,7 @@ pub const BROWSER_LEASE_QUERIES: &[RegisteredQuery] = &[
         LATEST_BROWSER_REVOCATION,
         false,
     ),
+    q("DEVICE_REVOKED", DEVICE_REVOKED, true),
     q("INSERT_RELAY_HOST", INSERT_RELAY_HOST, false),
     q("SELECT_RELAY_HOST", SELECT_RELAY_HOST, true),
     q("LIST_RELAY_HOSTS", LIST_RELAY_HOSTS, false),

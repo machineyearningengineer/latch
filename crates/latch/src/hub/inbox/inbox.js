@@ -119,6 +119,10 @@ async function pair(code) {
     const { hubKey, confirmP } = await proverReply({ hello, sent, x, secrets }, reply)
     const done = await pairStep({ type: 'pair_confirm', pairing_id: hello.pairing_id, confirm: b64url(confirmP) })
     found = { key: keys.privateKey, kid: done.paired, hub: hubKey }
+    if (done.viewer && done.viewer.startsWith('https://')) {
+      el('viewer-link').href = done.viewer
+      el('viewer').hidden = false
+    }
   } catch (e) {
     // Any reject aborts the pairing: tell the Hub with SEAM's error frame, which burns the code.
     if (!e.hub) {
@@ -529,6 +533,8 @@ el('recovery-saved').onclick = () => {
   el('recovery').hidden = true
   el('recovery-code').textContent = ''
 }
+// The link works once, so it goes once it is used.
+el('viewer-link').onclick = () => { setTimeout(() => { el('viewer').hidden = true }, 0) }
 el('renew-button').onclick = () => act(el('renew-button'), async () => {
   const start = await api({ type: 'recovery_start' })
   const credential = await navigator.credentials.get({ publicKey: publicKeyOptions(start.get) })
