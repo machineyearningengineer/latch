@@ -10,18 +10,18 @@ use tokio::io::{AsyncWriteExt as _, BufReader};
 use tokio::net::UnixStream;
 
 use super::leases::{LeaseIssuer, Wanted};
+use super::shape::{
+    GENERATION, MAX_LINE, Tool, bytes, capabilities, digit, generation, list, lower, name, opaque,
+    present,
+};
 use crate::custody::oauth::now_unix_ms;
 use crate::pipe::mcp::session::valid_agent;
 use crate::pipe::mcp::stdio::io::{Line, read_line};
 
-const GENERATION: &str = "seam/v1";
 const CAPABILITY: &str = "seam.lease";
 
 /// What latch speaks here, in its order.
 const CAPABILITIES: [&str; 2] = ["seam.core", CAPABILITY];
-
-/// Longest request line, without its newline (SEAM, Wire).
-const MAX_LINE: usize = 1024 * 1024;
 
 /// Who asks on a channel.
 pub(crate) enum Asker {
@@ -125,22 +125,6 @@ struct LeaseRequest {
     scopes: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Tool {
-    name: String,
-    version: String,
-}
-
-/// A member that may be absent but not null.
-fn present<'de, D, T>(from: D) -> Result<Option<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    T::deserialize(from).map(Some)
-}
-
 /// Reads one request strictly: unknown, repeated and null members are refused, and so is any
 /// value the contract's patterns do not allow. The error is a SEAM tag.
 fn decode(line: &[u8]) -> Result<LeaseRequest, &'static str> {
@@ -156,17 +140,10 @@ fn decode(line: &[u8]) -> Result<LeaseRequest, &'static str> {
     let request: LeaseRequest = serde_json::from_slice(line).map_err(|_| INVALID)?;
     let ok = request.r#type == "lease_request"
         && generation(&request.generation)
-        && name(&request.tool.name, 32, lower, |c| {
-            lower(c) || digit(c) || c == b'-'
-        })
-        && name(&request.tool.version, 64, version, version)
-        && list(&request.capabilities, 0, 64, |c| {
-            name(c, 64, lower, |c| {
-                lower(c) || digit(c) || b"_.-".contains(&c)
-            })
-        })
+        && request.tool.valid()
+        && capabilities(&request.capabilities)
         && name(&request.request_id, 64, opaque, opaque)
-        && public_key(&request.session_key)
+        && bytes::<32>(&request.session_key).is_some()
         && request.agent.as_deref().is_none_or(valid_agent)
         && request.identities.as_deref().is_none_or(|ids| {
             list(ids, 1, 64, |id| {
@@ -176,46 +153,6 @@ fn decode(line: &[u8]) -> Result<LeaseRequest, &'static str> {
         })
         && list(&request.scopes, 1, 2, |s| s == "act" || s == "observe");
     ok.then_some(request).ok_or(INVALID)
-}
-
-fn lower(c: u8) -> bool {
-    c.is_ascii_lowercase()
-}
-
-fn digit(c: u8) -> bool {
-    c.is_ascii_digit()
-}
-
-fn version(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || b".+-".contains(&c)
-}
-
-fn opaque(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || b"_-".contains(&c)
-}
-
-fn name(text: &str, max: usize, first: impl Fn(u8) -> bool, rest: impl Fn(u8) -> bool) -> bool {
-    text.len() <= max && text.bytes().next().is_some_and(first) && text.bytes().skip(1).all(rest)
-}
-
-fn generation(text: &str) -> bool {
-    text.strip_prefix("seam/v")
-        .is_some_and(|n| name(n, 4, |c| (b'1'..=b'9').contains(&c), digit))
-}
-
-/// Canonical unpadded base64url of 32 bytes.
-fn public_key(text: &str) -> bool {
-    use base64::Engine as _;
-    let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    engine.decode(text).is_ok_and(|key| key.len() == 32)
-}
-
-/// Between `min` and `max` items, each valid and none twice.
-fn list(items: &[String], min: usize, max: usize, valid: impl Fn(&str) -> bool) -> bool {
-    let unique: std::collections::BTreeSet<_> = items.iter().collect();
-    (min..=max).contains(&items.len())
-        && unique.len() == items.len()
-        && items.iter().all(|item| valid(item))
 }
 
 #[cfg(test)]

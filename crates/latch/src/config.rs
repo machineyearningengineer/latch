@@ -52,6 +52,7 @@ pub struct StatePaths {
     pub ctl_sock: PathBuf,
     pub data_sock: PathBuf,
     pub lease_sock: PathBuf,
+    pub provider_sock: PathBuf,
     pub lock_dir: PathBuf,
     pub master_key_override: Option<PathBuf>,
 }
@@ -80,6 +81,7 @@ impl StatePaths {
             ctl_sock: root.join(brand::CTL_SOCKET),
             data_sock: root.join(brand::DATA_SOCKET),
             lease_sock: root.join(brand::LEASE_SOCKET),
+            provider_sock: root.join(brand::PROVIDER_SOCKET),
             lock_dir: root.join("locks"),
             root,
             master_key_override,
