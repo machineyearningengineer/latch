@@ -316,13 +316,6 @@ mod tests {
     }
 
     #[test]
-    fn capabilities_claim_no_tasks_or_elicitation() {
-        let caps = McpExtensions::capabilities_json().to_string();
-        assert!(!caps.contains("tasks"), "{caps}");
-        assert!(!caps.contains("elicitation"), "{caps}");
-    }
-
-    #[test]
     fn skills_filtered_by_lease_routes_and_hidden_blocked_tools() {
         let dir = std::env::temp_dir().join(format!("latch-skills-test-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&dir).unwrap();

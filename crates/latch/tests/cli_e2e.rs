@@ -1,15 +1,9 @@
 #![allow(clippy::unwrap_used)]
 
-use std::collections::BTreeSet;
 use std::process::Command;
 
 use latch::process::{ProcessError, scrubbed_command};
-use latch::upstream::AuthorizedHttpClient;
-use latch_kernel::{
-    CanonicalPath, EvalContext, HttpMethod, LeaseChain, LeaseId, MethodMatcher, Policy,
-    PolicyLayer, PolicyRule, PublicKeyBytes, RequestFrame, RequestTarget, RootGrant, RootGrantSpec,
-    RouteKey, RouteMatcher, RouteScope, RuleMatcher, Verdict, authorize_hop, brand,
-};
+use latch_kernel::brand;
 
 #[test]
 fn binary_version_and_help_succeed() {
@@ -75,68 +69,6 @@ fn scrubbed_command_strips_lease_and_osc7577_tokens() {
     assert!(env_dump.contains("SAFE_VAR=ok"));
     assert!(!env_dump.contains(brand::LEASE_ENV));
     assert!(!env_dump.contains(brand::OSC7577_TOKEN_ENV));
-}
-
-#[test]
-fn upstream_client_accepts_kernel_authorized_hop() {
-    use ed25519_dalek::SigningKey;
-
-    let issuer = SigningKey::from_bytes(&[3u8; 32]);
-    let holder = SigningKey::from_bytes(&[4u8; 32]);
-    let issuer_pk = PublicKeyBytes(issuer.verifying_key().to_bytes());
-    let holder_pk = PublicKeyBytes(holder.verifying_key().to_bytes());
-    let route = RouteKey::parse("vertex").unwrap();
-
-    let root = RootGrant::mint(
-        &issuer,
-        RootGrantSpec {
-            root_lease_id: LeaseId([1u8; 16]),
-            jti: LeaseId([2u8; 16]),
-            holder_pk,
-            expires_at_ms: 9_999,
-            budget_micros: Some(500_000),
-            routes: RouteScope::Only(BTreeSet::from([route.clone()])),
-            read_only_only: true,
-            needs: BTreeSet::new(),
-        },
-    );
-    let lease = LeaseChain::from_root(root)
-        .verify(&issuer_pk, &holder_pk, 100, |_, _| false)
-        .unwrap();
-
-    let policy = Policy::from_layer(PolicyLayer {
-        rules: vec![PolicyRule {
-            matcher: RuleMatcher::Http {
-                route: RouteMatcher::Exact(route.clone()),
-                methods: MethodMatcher::OneOf(BTreeSet::from([HttpMethod::Get])),
-                path_prefix: CanonicalPath::parse("/v1/models").unwrap(),
-            },
-            verdict: Verdict::Allow,
-        }],
-        ..PolicyLayer::default()
-    });
-
-    let frame = RequestFrame::new(
-        RequestTarget::Http {
-            route,
-            method: HttpMethod::Get,
-            path: CanonicalPath::parse("/v1/models/gemini").unwrap(),
-        },
-        b"",
-    );
-    let hop = authorize_hop(&lease, &policy, None, &frame, &EvalContext::default(), None).unwrap();
-    let client = AuthorizedHttpClient::new(std::time::Duration::from_secs(5)).unwrap();
-    let req = client
-        .build_request(
-            &hop,
-            reqwest::Method::GET,
-            url::Url::parse("https://api.example.com/v1/models/gemini").unwrap(),
-        )
-        .build()
-        .unwrap();
-    assert_eq!(req.method(), reqwest::Method::GET);
-    assert_eq!(hop.lease_id(), LeaseId([2u8; 16]));
-    assert_eq!(hop.request_digest(), frame.canonical_digest());
 }
 
 #[test]

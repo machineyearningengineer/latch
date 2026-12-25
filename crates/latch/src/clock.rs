@@ -8,11 +8,6 @@ use crate::custody::oauth::now_unix_ms;
 pub trait Clock: Send + Sync {
     /// Returns current Unix timestamp in milliseconds.
     fn now_ms(&self) -> i64;
-
-    /// Returns current Unix timestamp in whole seconds.
-    fn now_secs(&self) -> i64 {
-        self.now_ms() / 1_000
-    }
 }
 
 /// Production OS wall clock backed by `SystemTime::now()`.
@@ -54,18 +49,5 @@ impl FixedClock {
 impl Clock for FixedClock {
     fn now_ms(&self) -> i64 {
         self.now_ms.load(Ordering::SeqCst)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fixed_clock_advances_deterministically() {
-        let clk = FixedClock::new(1_700_000_000_000);
-        assert_eq!(clk.now_secs(), 1_700_000_000);
-        clk.advance_ms(3_600_000);
-        assert_eq!(clk.now_secs(), 1_700_003_600);
     }
 }
