@@ -983,7 +983,7 @@ contract opens both PRs: latch first, then Relay's pin bump.
 **Pinned is not compatible.** The hash proves Relay's copy is the one it
 chose, not that it matches latch today. So a nightly job in each repository
 runs Relay's shared suite against latch `main` and latch's last release,
-and latch's provider tests against Relay `main` and Relay's last release. A
+and the suites of Relay `main` and Relay's last release against latch's provider. A
 failure opens an issue for lane S.
 
 **Packaging.** Relay's `scripts/package.sh` includes the generated
