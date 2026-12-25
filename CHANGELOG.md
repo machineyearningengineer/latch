@@ -11,6 +11,7 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - A profile can expose only read-only tools (`read_only_tools`) and virtual tools: another tool under a new name with some arguments fixed (`[[profiles.<name>.virtual_tools]]`). See [agent setup](docs/AGENT-SETUP.md#expose-only-the-tools-a-job-needs).
 - `latch log` shows the tool behind each MCP call.
 - `latch doctor` shows the scheduled update channel, and reports when another install replaced the binary and stopped updates. `auto-update.py enable --adopt` resumes them.
+- The Hub's inbox opens a step only you can do, such as signing in, at that step in the relay viewer.
 - `latch mcp serve --agent <name>` says which agent the session is for. Browser grants are per agent, so a session without a name gets no browser.
 - latch signs browser leases for MCP servers on the lease channel (`lease_channel`): up to an hour each, only for an agent you granted a browser. Revoking the session or the grant cuts the leases already issued.
 - A browser adapter that latch did not start can ask the daemon for a lease on `lease.sock`, for an agent granted with `latch browser grant --direct`.
@@ -54,6 +55,7 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - `ungated_listing` lets a gated dispatcher tool's bare `{}` call, which lists its operations, skip the gate. It is opt-in per tool and counts toward `ungated_limits`.
 
 ### Fixed
+- A call no longer fails with "database is locked" because the disk is slow: the daemon and the Hub keep their store open. Before, each request could be the last to close it, which locks out the others until the disk has caught up.
 - A newer CLI can no longer migrate an existing managed database ahead of the daemon. Migrations save a private SQLite snapshot first.
 
 ## [0.2.0] - 2026-12-16

@@ -161,6 +161,9 @@ pub struct HubState {
     /// Cloud credentials from OIDC exchanges, one set per lease.
     pub oidc: crate::oidc::Exchanger,
     pub shutdown_tx: watch::Sender<bool>,
+    /// Kept open while the Hub runs: closing a store's last connection syncs it to disk with
+    /// every other opener locked out, and a slow disk can outlast how long they wait.
+    _store: Mutex<Store>,
 }
 
 impl HubState {
@@ -237,6 +240,7 @@ impl HubState {
             client,
             ephemeral_tokens: Mutex::new(BTreeMap::new()),
             shutdown_tx,
+            _store: Mutex::new(store),
         }))
     }
 

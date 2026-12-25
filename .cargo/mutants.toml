@@ -1,3 +1,10 @@
+# A mutant that stops a loop from advancing can push to a vector until the test
+# times out. In `decode` that took all of a 16 GB runner's memory, and GitHub
+# stopped the job. With a limit its allocation fails, so the test does.
+additional_cargo_test_args = [
+    "--config",
+    'target."cfg(target_os = \"linux\")".runner = ["prlimit", "--as=4294967296"]',
+]
 exclude_re = [
     # Kani harnesses only compile under cargo kani.
     "kani_proofs",
