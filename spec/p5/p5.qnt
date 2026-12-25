@@ -58,8 +58,7 @@
  *     a member like any other, so such a jar can be imported within P1's
  *     bound (removalBound), and never after. The logout property speaks of
  *     honest frames only: a lost device may put back a session its person
- *     logged out of. Removal does not delete what it put there in time; the
- *     person signs out on the host.
+ *     logged out of. Applying the removal deletes what it put there.
  *   - Member devices are honest: they follow the extension rules below.
  *     Every host-side rule holds whatever an extension does; the rules
  *     marked "extension" are F1's obligations, checked by the device
@@ -80,6 +79,11 @@
  *     the provider's member grant for that key. Removal is a `device` revoke
  *     in the revocation log and is permanent for that key; a late grant
  *     never undoes it. Re-pairing makes a new key.
+ *   - Applying a removal, from its revoke or from revocation sync, deletes
+ *     every session the removed key sent: the stored jar, the browser's
+ *     session and the previous copies (Owen, 2026-12-22, latch #95). It
+ *     leaves a live sign-in and other devices' sessions, and holds while
+ *     sync is off. A host that was offline deletes them when it catches up.
  *   - The host accepts a jar, select or delete only while it could admit an
  *     agent operation: provider channel up, revocation log synced, heartbeat
  *     fresh. So a removed device's jar is accepted at most TIMEOUT after the
@@ -275,6 +279,8 @@ module p5 {
     nImp: int,
     admits: Set[Adm],
     overreach: bool,
+    // Whether applying a removal deleted a session its key never sent.
+    overremoved: bool,
     // The highest sequence number of any frame decided from each paired
     // key, whatever its outcome, and whether a jar or select took effect at
     // or below it.
@@ -341,6 +347,7 @@ module p5 {
     nImp: 0,
     admits: Set(),
     overreach: false,
+    overremoved: false,
     heard: KIDS.mapBy(_ => 0),
     reordered: false,
     loadedOff: false,
@@ -558,6 +565,22 @@ module p5 {
   pure def overreached(pre: Slot, post: Slot, d: int, g: int, lo: int): bool =
     pre != EMPTY and post == EMPTY and not(pre.src == d and pre.gen <= g and pre.lo < lo)
 
+  // Apply the removal of the keys in `gone`: delete every session they sent,
+  // in the stored jar, the browser and the previous copies. An import being
+  // checked that was one of them then fails its check and rolls back to what
+  // is left.
+  pure def sentBy(x: Slot, ks: Set[int]): bool = DEVICES.contains(x.src) and ks.contains(kid(x.src, x.gen))
+  pure def without(x: Slot, gone: Set[int]): Slot = if (sentBy(x, gone)) EMPTY else x
+  pure def removeKeys(hh: Host, gone: Set[int]): Host =
+    { ...hh, revoked: hh.revoked.union(gone), jar: without(hh.jar, gone), brw: without(hh.brw, gone),
+      prevJar: without(hh.prevJar, gone), prevBrw: without(hh.prevBrw, gone) }
+  // Ghost: a removal emptied a slot that no key in `gone` sent.
+  pure def overremovedBy(pre: Host, post: Host, gone: Set[int]): bool = or {
+    pre.jar != post.jar and not(sentBy(pre.jar, gone)), pre.brw != post.brw and not(sentBy(pre.brw, gone)),
+    pre.prevJar != post.prevJar and not(sentBy(pre.prevJar, gone)),
+    pre.prevBrw != post.prevBrw and not(sentBy(pre.prevBrw, gone)),
+  }
+
   // Decide a frame from an extension. The order is the wire's precedence.
   // A logout needs only a key paired here, even one not yet granted or
   // already removed: it only deletes that device's own sessions. `replied`
@@ -760,7 +783,7 @@ module p5 {
     val h1 =
       if (p.kind == "grant") { ...h, grants: if (h.revoked.contains(p.k)) h.grants else h.grants.union(Set(p.k)) }
       else if (p.kind == "revoke")
-        (if (p.n == h.known + 1) { ...h, revoked: h.revoked.union(Set(p.k)), known: p.n, head: max(h.head, p.n) }
+        (if (p.n == h.known + 1) { ...removeKeys(h, Set(p.k)), known: p.n, head: max(h.head, p.n) }
          else { ...h, head: max(h.head, p.n) })
       else if (p.n < h.head) h
       else if (p.n > h.known) { ...h, head: p.n }
@@ -768,19 +791,23 @@ module p5 {
     all {
       s.toHostP.contains(p),
       h.up,
-      s' = { ...s, host: h1, toHostP: s.toHostP.exclude(Set(p)), seen: max(s.seen, p.n) },
+      s' = { ...s, host: h1, toHostP: s.toHostP.exclude(Set(p)), seen: max(s.seen, p.n),
+        overremoved: s.overremoved or overremovedBy(h, h1, Set(p.k)) },
       act' = mkp("hostProvider", p),
     }
 
-  // Revocation sync (C5), as one step; it also fetches the member grants.
+  // Revocation sync (C5), as one step; it also fetches the member grants. A
+  // removal it brings deletes that key's sessions, as its revoke does.
   action pull: bool =
     val p = s.provider
-    val revoked = h.revoked.union(p.log.keys().filter(i => i > h.known).map(i => p.log.get(i)))
+    val gone = p.log.keys().filter(i => i > h.known).map(i => p.log.get(i))
+    val h1 = removeKeys(h, gone)
     all {
       h.up,
       h.known < p.rev or h.known < h.head or not(p.granted.subseteq(h.grants)),
-      s' = { ...s, host: { ...h, revoked: revoked, grants: h.grants.union(p.granted),
-        known: p.rev, head: max(h.head, p.rev) }, seen: max(s.seen, p.rev) },
+      s' = { ...s, host: { ...h1, grants: h.grants.union(p.granted),
+        known: p.rev, head: max(h.head, p.rev) }, seen: max(s.seen, p.rev),
+        overremoved: s.overremoved or overremovedBy(h, h1, gone) },
       act' = mk("pull", 0, ""),
     }
 
@@ -1037,6 +1064,15 @@ module p5 {
   // later one, or one a newer key of the device sent.
   val logoutOwnKeys = not(s.overreach)
 
+  // Device removal, continued: a host that has applied a log position holds
+  // no session sent by a key removed at or before it, in any copy, whether a
+  // person's extension or a copy of the key sent it (read from the
+  // provider's log, not the host's own record) ...
+  val removedKeys = s.provider.log.keys().filter(n => n <= h.known).map(n => s.provider.log.get(n))
+  val removedGone = Set(h.jar, h.brw, h.prevJar, h.prevBrw).forall(x => not(sentBy(x, removedKeys)))
+  // ... and applying a removal deletes nothing else.
+  val removalOwnKeys = not(s.overremoved)
+
   // Concurrent session rotation and atomic replace: an import never replaces
   // a valid session unless a member's frame says the person asked (a lost
   // device is a member until the host hears of its removal: removalBound),
@@ -1080,7 +1116,7 @@ module p5 {
   val SAFETY = and {
     grantedOnly, removalBound, removalHeard, noReplay, currentKey, importFresh,
     recipeOnly, noDeletedSession, deletionHolds, selectedOnly, memberFrames, deleteHeard, noLoggedOutSession,
-    logoutOwnKeys, validKept, storedChecked, backupsCleared, offNoLoad, lockHolds, offQueueEmpty, removedWiped,
+    logoutOwnKeys, removedGone, removalOwnKeys, validKept, storedChecked, backupsCleared, offNoLoad, lockHolds, offQueueEmpty, removedWiped,
     effectsApplied,
   }
 
@@ -1097,6 +1133,10 @@ module p5 {
   val reselected = s.dels > 0 and h.selected
   val logoutCleared = s.loCleared
   val rotatedImport = s.imports.exists(i => i.hk == 2)
+  // The host applied the removal of a key that had committed an import, and
+  // nothing synced is left. removalTest reaches it; CI's list of observations
+  // does not have it.
+  val removalCleared = s.checked.exists(x => sentBy(x, h.revoked)) and h.jar == EMPTY and h.brw == EMPTY
 
   pure def jarOf(d: int, gen: int, seq: int, epoch: int, hk: int, t: int, tok: int, replace: bool, dels: int, lo: int): Msg =
     { ...NOMSG, kind: "jar", d: d, gen: gen, seq: seq, epoch: epoch, hk: hk, recipe: true, t: t, tok: tok,
@@ -1277,8 +1317,9 @@ module p5 {
   run removalTest =
     begin.then(syncOne).then(removeDevice(1)).then(hostProvider(inflightP))
       .expect(h.revoked.contains(11) and h.known == 1)
+      .expect(h.jar == EMPTY and h.brw == EMPTY and isValid(1) and removalCleared)
       .then(lostKeyJar(1)).then(receive(inflight))
-      .expect(act.arg == "unknown_key" and h.brw.tok == 1)
+      .expect(act.arg == "unknown_key" and h.brw == EMPTY)
       .then(exportJar(1, true, true)).then(contact(1))
       .expect(s.dev.get(1).removed and s.dev.get(1).queue == Set() and SAFETY)
 
@@ -1764,13 +1805,64 @@ module p5 {
       .then(lostKey(1, 1, true, 0, 2, false)).then(receive(inflight))
       .expect(act.arg == "logout" and h.jar.gen == 2 and h.brw.gen == 2 and SAFETY)
 
-  // The new key's logout also deletes what the device's removed key sent.
-  run newKeyLogoutTest =
-    begin.then(syncOne).then(removeDevice(1)).then(hostProvider(inflightP))
-      .then(contact(1)).then(pair(1)).then(grant(12)).then(hostProvider(inflightP)).then(contact(1))
-      .expect(h.jar.gen == 1)
-      .then(deviceLogout(1, false)).then(deliver(1))
-      .expect(act.arg == "logout" and h.jar == EMPTY and h.brw == EMPTY and SAFETY)
+  // A host that was offline at the removal keeps the removed device's
+  // session until it catches up, and then deletes it: the stored jar and the
+  // session in the browser, even one the site has rotated since.
+  run offlineRemovalTest =
+    begin.then(syncOne).then(disconnect).then(removeDevice(1)).then(hostRotate)
+      .expect(h.jar.src == 1 and h.brw.tok == 2 and SAFETY)
+      .then(connect)
+      .expect(h.head == 1 and h.known == 0 and h.brw.src == 1 and SAFETY)
+      .then(pull)
+      .expect(h.jar == EMPTY and h.brw == EMPTY and isValid(2) and SAFETY)
+      .then(restore.fail())
+
+  // The same after a restart: the stored jar goes before it can be loaded.
+  run restartRemovalTest =
+    begin.then(syncOne).then(removeDevice(1)).then(hostRestart).then(loseSession).then(connect).then(pull)
+      .expect(h.jar == EMPTY and SAFETY)
+      .then(restore.fail())
+
+  // What a lost device put on the host within P1's bound goes too.
+  run lostDeviceCleanedTest =
+    begin.then(removeDevice(1)).then(dropProvider(inflightP)).then(lostKeyJar(1)).then(receive(inflight)).then(check)
+      .expect(importAfterRemoval and h.brw.fromCopy and SAFETY)
+      .then(pull)
+      .expect(h.jar == EMPTY and h.brw == EMPTY and SAFETY)
+
+  // Removing one device leaves another device's session and a live sign-in.
+  run removalOtherDeviceTest =
+    begin.then(syncOne).then(pair(2)).then(grant(21)).then(hostProvider(inflightP))
+      .then(removeDevice(2)).then(hostProvider(inflightP))
+      .expect(h.revoked == Set(21) and h.jar.src == 1 and h.brw.src == 1 and SAFETY)
+      .then(loseSession).then(liveSignIn).then(removeDevice(1)).then(hostProvider(inflightP))
+      .expect(h.jar == EMPTY and h.brw.src == LIVE and SAFETY)
+
+  // A removal during that device's import: the check fails and rolls back to
+  // the session that was there before.
+  run removalDuringImportTest =
+    begin.then(liveSignIn).then(login(1)).then(exportJar(1, true, true)).then(deliver(1))
+      .expect(h.checking and h.prevBrw.src == LIVE)
+      .then(removeDevice(1)).then(hostProvider(inflightP))
+      .expect(h.checking and h.jar == EMPTY and h.brw == EMPTY and SAFETY)
+      .then(check)
+      .expect(act.arg == "rollback" and h.jar == EMPTY and h.brw.src == LIVE and SAFETY)
+
+  // A removal during another device's import: a rollback does not bring the
+  // removed device's previous copies back.
+  run removalPreviousCopyTest =
+    begin.then(syncOne).then(pair(2)).then(grant(21)).then(hostProvider(inflightP)).then(contact(2))
+      .then(selectSite(2)).then(deliver(2)).then(login(2)).then(exportJar(2, true, true)).then(deliver(2))
+      .expect(h.checking and h.jar.src == 2 and h.prevJar.src == 1)
+      .then(removeDevice(1)).then(hostProvider(inflightP))
+      .expect(h.jar.src == 2 and h.prevJar == EMPTY and h.prevBrw == EMPTY and SAFETY)
+      .then(deviceRotate(2)).then(check)
+      .expect(act.arg == "rollback" and h.jar == EMPTY and h.brw == EMPTY and SAFETY)
+
+  // Removal deletes while sync is off too: it only removes.
+  run removalWhileOffTest =
+    begin.then(syncOne).then(setSync(false)).then(removeDevice(1)).then(hostProvider(inflightP))
+      .expect(h.jar == EMPTY and h.brw == EMPTY and SAFETY)
 
   // A sync_off reply turns the extension's switch off at once: it drops its
   // queued jar and exports no more.
