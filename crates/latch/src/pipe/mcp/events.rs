@@ -132,8 +132,8 @@ fn upstream_params(event: &str, params: &Value, keys: &[&str]) -> Value {
 impl McpRouter {
     /// The events `route`'s server offers and policy lets an agent see, as it describes them.
     /// None if it offers none, cannot say in time, or is not a kept-alive stdio server.
-    pub(crate) async fn list_events(&self, route: &str) -> Vec<Value> {
-        let Ok((cfg, _)) = self.route_snapshot(route).await else {
+    pub(crate) async fn list_events(&self, route: &str, session: Option<[u8; 16]>) -> Vec<Value> {
+        let Ok((cfg, _)) = self.route_snapshot(route, session).await else {
             return Vec::new();
         };
         let Ok(key) = RouteKey::parse(route) else {
@@ -147,7 +147,7 @@ impl McpRouter {
                 .stdio_pool
                 .ask_events(
                     route,
-                    None,
+                    cfg.listed_for(session),
                     &cfg,
                     "events/list",
                     json!({}),
@@ -275,7 +275,7 @@ impl McpRouter {
         params: Value,
         session: &SessionGrant,
     ) -> Result<(Asked, RouteConfig), Refused> {
-        let Ok((cfg, _)) = self.route_snapshot(route).await else {
+        let Ok((cfg, _)) = self.route_snapshot(route, Some(session.lease_id())).await else {
             return Err(Refused::no_events());
         };
         self.may_hear(route, event, &cfg, session)?;
@@ -306,7 +306,7 @@ impl McpRouter {
         asked: &RouteConfig,
         session: &SessionGrant,
     ) -> Result<bool, Refused> {
-        let Ok((now, _)) = self.route_snapshot(route).await else {
+        let Ok((now, _)) = self.route_snapshot(route, Some(session.lease_id())).await else {
             return Err(Refused::no_events());
         };
         self.may_hear(route, event, &now, session)?;

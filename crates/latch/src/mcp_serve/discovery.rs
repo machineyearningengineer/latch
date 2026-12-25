@@ -1,5 +1,6 @@
 //! What one client was last shown, and when that is fetched again.
 use super::*;
+use crate::pipe::mcp::session::SessionGrant;
 
 #[derive(Default)]
 pub(super) struct Published {
@@ -93,6 +94,7 @@ impl Serve {
         fetch_all_visible_tools(
             &self.paths,
             self.local_router.as_ref(),
+            &self.link,
             self.allowed_set.as_ref(),
             &self.repo_blocked,
         )
@@ -197,11 +199,19 @@ type Found = (
 async fn fetch_all_visible_tools(
     paths: &StatePaths,
     local_router: Option<&Arc<McpRouter>>,
+    link: &SessionLink,
     allowed_set: Option<&BTreeSet<String>>,
     repo_blocked: &BTreeSet<String>,
 ) -> Result<Found, String> {
     let (mut tools, unavailable) = if let Some(router) = local_router {
-        let (tools, unavailable) = router.discover("", None, allowed_set).await;
+        let (tools, unavailable) = router
+            .discover(
+                "",
+                None,
+                allowed_set,
+                link.grant().map(SessionGrant::lease_id),
+            )
+            .await;
         (tools, Some(unavailable))
     } else {
         // Use existing single-route IPC even with an older daemon. An empty scope
@@ -215,7 +225,7 @@ async fn fetch_all_visible_tools(
                 query: String::new(),
                 route,
             };
-            match send_data(&paths.data_sock, &request).await {
+            match link.data(paths, request).await {
                 Ok(DataResponse::Tools { tools, unavailable }) => Ok((tools, unavailable)),
                 Ok(DataResponse::Error { message, .. }) => Err(message),
                 Ok(_) => Err("unexpected daemon response".to_owned()),

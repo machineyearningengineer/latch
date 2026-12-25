@@ -55,6 +55,7 @@ pub(super) async fn answer(
     {
         http_state.gates.note_tool_caller(pid);
     }
+    let session_id = session.map(SessionGrant::lease_id);
     match request {
         Ok(DataRequest::Ping) => DataResponse::Pong {
             schema: Some(crate::store::schema::SCHEMA_VERSION),
@@ -79,7 +80,9 @@ pub(super) async fn answer(
             }
         }
         Ok(DataRequest::SearchTools { query, route }) => {
-            let (tools, unavailable) = router.discover(&query, route.as_deref(), None).await;
+            let (tools, unavailable) = router
+                .discover(&query, route.as_deref(), None, session_id)
+                .await;
             DataResponse::Tools {
                 tools,
                 unavailable: Some(unavailable),
@@ -204,7 +207,7 @@ pub(super) async fn answer(
             }
         }
         Ok(DataRequest::ListEvents { route }) => DataResponse::Events {
-            result: serde_json::json!({ "events": router.list_events(&route).await }),
+            result: serde_json::json!({ "events": router.list_events(&route, session_id).await }),
         },
         Ok(DataRequest::PollEvents {
             route,

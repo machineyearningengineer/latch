@@ -81,7 +81,11 @@ browser, which reaches the many sites that have no API.
 - A route with `lease_channel = true` starts its command, Browser Relay's
   adapter, with the lease channel on fd 3 and `--lease-fd 3` (SEAM C1). Each
   agent session's adapter has a channel of its own, and no other child gets
-  one. latch reads and negotiates requests and refuses each as `unavailable`
+  one. The adapter cannot start without its session's lease, so each session
+  also lists the route's tools and events from its own adapter, and the route
+  must be `keep-alive`. A caller outside a session (`latch mcp list`, `latch
+  mcp call`, a gated task resumed after the daemon restarted) has no agent to
+  be granted a browser, so it gets none. latch reads and negotiates requests and refuses each as `unavailable`
   until lane D1 can sign leases.
 - The README comparison with Cloudflare `federated_credentials` is in #36.
 - Each agent session has its own upstream connections: a keep-alive stdio

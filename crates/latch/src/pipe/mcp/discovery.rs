@@ -13,17 +13,17 @@ const PARALLEL_ROUTES: usize = 8;
 
 /// When each troubled route was last tried. A listing that succeeds removes its route.
 #[derive(Default)]
-pub(super) struct SlowRoutes(std::sync::Mutex<HashMap<String, Instant>>);
+pub(super) struct SlowRoutes(std::sync::Mutex<HashMap<CatalogKey, Instant>>);
 
 impl SlowRoutes {
-    fn with<T>(&self, run: impl FnOnce(&mut HashMap<String, Instant>) -> T) -> T {
+    fn with<T>(&self, run: impl FnOnce(&mut HashMap<CatalogKey, Instant>) -> T) -> T {
         run(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()))
     }
-    fn mark(&self, route: &str) {
-        self.with(|slow| slow.insert(route.to_owned(), Instant::now()));
+    fn mark(&self, route: &CatalogKey) {
+        self.with(|slow| slow.insert(route.clone(), Instant::now()));
     }
     /// How long to wait for a route now. `None` passes it over.
-    fn wait(&self, route: &str, healthy: Duration) -> Option<Duration> {
+    fn wait(&self, route: &CatalogKey, healthy: Duration) -> Option<Duration> {
         self.with(|slow| match slow.get_mut(route) {
             None => Some(healthy),
             Some(tried) if tried.elapsed() < RETRY_AFTER => None,
@@ -32,6 +32,10 @@ impl SlowRoutes {
                 Some(RETRY_WAIT.min(healthy))
             }
         })
+    }
+    /// Forgets a session that has ended.
+    fn end_session(&self, session: [u8; 16]) {
+        self.with(|slow| slow.retain(|(_, owner), _| *owner != Some(session)));
     }
     pub(super) fn clear(&self) {
         self.with(HashMap::clear);
@@ -45,17 +49,19 @@ impl McpRouter {
         query: &str,
         route_filter: Option<&str>,
     ) -> Result<Vec<NamespacedTool>, McpError> {
-        Ok(self.discover(query, route_filter, None).await.0)
+        Ok(self.discover(query, route_filter, None, None).await.0)
     }
 
-    /// Matching tools in route order, and the routes that could not list theirs.
+    /// Matching tools in route order, and the routes that could not list theirs. A route's own
+    /// server for `session` lists it where it has one.
     pub(crate) async fn discover(
         self: &Arc<Self>,
         query: &str,
         route_filter: Option<&str>,
         allowed: Option<&BTreeSet<String>>,
+        session: Option<[u8; 16]>,
     ) -> (Vec<NamespacedTool>, Vec<String>) {
-        self.discover_within(ROUTE_WAIT, query, route_filter, allowed)
+        self.discover_within(ROUTE_WAIT, query, route_filter, allowed, session)
             .await
     }
 
@@ -65,19 +71,27 @@ impl McpRouter {
         query: &str,
         route_filter: Option<&str>,
         allowed: Option<&BTreeSet<String>>,
+        session: Option<[u8; 16]>,
     ) -> (Vec<NamespacedTool>, Vec<String>) {
-        let mut routes: Vec<String> = match route_filter {
-            Some(r) => vec![r.to_owned()],
-            None => self.config.read().await.routes.keys().cloned().collect(),
+        let mut routes: Vec<CatalogKey> = {
+            let routes = &self.config.read().await.routes;
+            let key = |r: &str| {
+                let own = routes.get(r).and_then(|cfg| cfg.listed_for(session));
+                (r.to_owned(), own)
+            };
+            match route_filter {
+                Some(r) => vec![key(r)],
+                None => routes.keys().map(|r| key(r)).collect(),
+            }
         };
-        routes.retain(|r| allowed.is_none_or(|a| a.contains(r)));
+        routes.retain(|(r, _)| allowed.is_none_or(|a| a.contains(r)));
         // One deadline for all of them, however many are slow.
         let deadline = Instant::now() + wait;
         let mut listings: Vec<_> = futures_util::stream::iter(routes.into_iter().enumerate())
             .map(|(at, route)| async move {
                 let left = deadline.saturating_duration_since(Instant::now());
                 let tools = self.list_within(&route, left).await;
-                (at, route, tools)
+                (at, route.0, tools)
             })
             .buffer_unordered(PARALLEL_ROUTES)
             .collect()
@@ -103,15 +117,22 @@ impl McpRouter {
         (matches, unavailable)
     }
 
+    /// Forgets what was listed for a session that has ended.
+    pub(super) async fn forget_listings(&self, session: [u8; 16]) {
+        let mut catalog = self.catalog.lock().await;
+        catalog.retain(|(_, owner), _| *owner != Some(session));
+        self.slow_routes.end_session(session);
+    }
+
     async fn list_within(
         self: &Arc<Self>,
-        route: &str,
+        route: &CatalogKey,
         wait: Duration,
     ) -> Option<Vec<NamespacedTool>> {
         let wait = self.slow_routes.wait(route, wait)?;
-        let (router, name) = (Arc::clone(self), route.to_owned());
+        let (router, name) = (Arc::clone(self), route.clone());
         let mut listing = tokio::spawn(async move {
-            let tools = router.list_tools(&name).await;
+            let tools = router.list_tools_for(&name.0, name.1).await;
             if tools.is_ok() {
                 router.slow_routes.with(|slow| slow.remove(&name));
             } else {
@@ -132,6 +153,10 @@ impl McpRouter {
         None
     }
 }
+
+#[cfg(test)]
+#[path = "session_listing_tests.rs"]
+mod session_listing_tests;
 
 #[cfg(test)]
 mod tests {
@@ -168,7 +193,7 @@ mod tests {
         let router = router(tmp.path(), &routes);
         let wait = Duration::from_secs(2);
         let started = Instant::now();
-        let (_, unavailable) = router.discover_within(wait, "", None, None).await;
+        let (_, unavailable) = router.discover_within(wait, "", None, None, None).await;
         // Nine waits in turn would take 18 s; a busy machine may add seconds to the one.
         assert!(started.elapsed() < wait * 4, "{:?}", started.elapsed());
         assert!(unavailable.starts_with(&["r0".to_owned(), "r1".to_owned()]));
@@ -183,18 +208,25 @@ mod tests {
         let router = router(tmp.path(), &routes.map(|(r, d)| (r.to_owned(), d)));
         assert!(
             router
-                .list_within("slow", Duration::from_millis(100))
+                .list_within(&("slow".to_owned(), None), Duration::from_millis(100))
                 .await
                 .is_none()
         );
         // Passed over while it starts, without hiding the route that works.
-        let (tools, unavailable) = router.discover("", None, None).await;
+        let (tools, unavailable) = router.discover("", None, None, None).await;
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].route, "quick");
         assert_eq!(unavailable, ["broken", "slow"]);
         // A route that fails is not started again for every search.
-        assert!(router.slow_routes.wait("broken", ROUTE_WAIT).is_none());
-        router.slow_routes.with(|slow| slow.remove("broken"));
+        assert!(
+            router
+                .slow_routes
+                .wait(&("broken".to_owned(), None), ROUTE_WAIT)
+                .is_none()
+        );
+        router
+            .slow_routes
+            .with(|slow| slow.remove(&("broken".to_owned(), None)));
         // The abandoned start carries on and clears the mark itself.
         for _ in 0..100 {
             if router.slow_routes.with(|slow| slow.is_empty()) {
@@ -202,7 +234,7 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        assert_eq!(router.discover("", None, None).await.0.len(), 2);
+        assert_eq!(router.discover("", None, None, None).await.0.len(), 2);
         router.shutdown().await;
     }
 }

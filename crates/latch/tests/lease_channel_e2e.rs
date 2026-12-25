@@ -45,6 +45,23 @@ fn the_adapter_hears_latch_on_fd_3(daemon: bool) {
     assert_eq!(browser[3], refused, "daemon={daemon}: {browser}");
     assert_eq!(browser[7], false, "named in the environment: {browser}");
     assert_eq!(heard("other"), json!(["closed", false]), "daemon={daemon}");
+    // The one that listed its tools and events is the one that ran the call: it had its
+    // session's channel. So too for a script's search and call.
+    serve.modern("events/list", json!({}));
+    let starts = || {
+        let starts = std::fs::read_to_string(env.tmp.join("adapter.py.starts")).unwrap();
+        starts.matches("socket").count()
+    };
+    assert_eq!(starts(), 1, "daemon={daemon}");
+    let mut compact = Serve::spawn_as(&env, r#""$BIN" mcp serve --compact"#, "");
+    let script = "latch.search('heard', 'browser') return latch.call('browser__heard', {})";
+    let reply = compact.modern(
+        "tools/call",
+        json!({"name": "eval", "arguments": {"script": script}}),
+    );
+    assert_ne!(reply["result"]["isError"], true, "daemon={daemon}: {reply}");
+    assert_eq!(starts(), 2, "daemon={daemon}");
+    compact.close();
     serve.close();
 }
 

@@ -6,6 +6,7 @@ def fd3():
     try: return "socket" if stat.S_ISSOCK(os.fstat(3).st_mode) else "other"
     except OSError: return "closed"
 heard = [fd3()] + sys.argv[1:]
+with open(__file__ + ".starts", "a") as starts: starts.write(heard[0] + "\n")
 if "--lease-fd" in sys.argv:
     chan = socket.socket(fileno=int(sys.argv[sys.argv.index("--lease-fd") + 1])).makefile("rw")
     ask = {"type": "lease_request", "generation": "seam/v1", "tool": {"name": "browser-relay", "version": "1"},

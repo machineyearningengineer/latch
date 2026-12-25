@@ -46,6 +46,14 @@ mod lost_daemon {
         }
     }
 
+    /// What discovery answers, so serve lists the tool it then calls.
+    fn tools() -> Value {
+        json!({"status": "tools", "tools": [{
+            "route": "demo", "tool": "send", "wire_name": "demo__send",
+            "description": null, "input_schema": {"type": "object"}
+        }]})
+    }
+
     fn lose(mut stream: std::os::unix::net::UnixStream, sessions: bool, seen: &Mutex<Vec<String>>) {
         let mut read = BufReader::new(stream.try_clone().unwrap());
         let mut line = String::new();
@@ -66,22 +74,22 @@ mod lost_daemon {
             let opened = json!({"status": "session_opened", "lease": "x",
                             "lease_id": "l", "expires_at_ms": u64::MAX >> 12});
             let _ = stream.write_all((opened.to_string() + "\n").as_bytes());
-            let mut frame = String::new();
-            if read.read_line(&mut frame).is_ok() {
+            // Discovery answers here too; the first other request loses the connection.
+            for frame in read.lines().map_while(Result::ok) {
                 let frame: Value = serde_json::from_str(&frame).unwrap_or_default();
                 let op = frame["request"]["op"].as_str().unwrap_or_default();
-                seen.lock().unwrap().push(op.to_owned());
+                if op != "search_tools" {
+                    seen.lock().unwrap().push(op.to_owned());
+                    return;
+                }
+                let reply = json!({"id": frame["id"], "response": tools()});
+                let _ = stream.write_all((reply.to_string() + "\n").as_bytes());
             }
         } else if op == "ping" {
             let pong = json!({"status": "pong", "pid": 1}).to_string() + "\n";
             let _ = stream.write_all(pong.as_bytes());
         } else if op == "search_tools" {
-            // Discovery answers, so serve lists the tool it then calls.
-            let tools = json!({"status": "tools", "tools": [{
-                "route": "demo", "tool": "send", "wire_name": "demo__send",
-                "description": null, "input_schema": {"type": "object"}
-            }]});
-            let _ = stream.write_all((tools.to_string() + "\n").as_bytes());
+            let _ = stream.write_all((tools().to_string() + "\n").as_bytes());
         } else {
             seen.lock().unwrap().push(op);
         }

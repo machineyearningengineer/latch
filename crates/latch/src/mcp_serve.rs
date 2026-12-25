@@ -11,7 +11,7 @@ use tokio::task::JoinSet;
 
 use crate::config::{StatePaths, UserConfig};
 use crate::custody::crypto::load_or_create_master_key;
-use crate::daemon::ipc::{DataRequest, DataResponse, is_daemon_alive, send_data};
+use crate::daemon::ipc::{DataRequest, DataResponse, is_daemon_alive};
 use crate::pipe::mcp::McpRouter;
 use crate::pipe::mcp::events::Refused;
 use crate::pipe::mcp::extensions::{McpExtensions, load_lease_filtered_skills};

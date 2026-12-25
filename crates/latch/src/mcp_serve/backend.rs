@@ -109,7 +109,11 @@ impl SessionLink {
         }
     }
 
-    async fn data(&self, paths: &StatePaths, req: DataRequest) -> Result<DataResponse, IpcError> {
+    pub(super) async fn data(
+        &self,
+        paths: &StatePaths,
+        req: DataRequest,
+    ) -> Result<DataResponse, IpcError> {
         match self {
             Self::Daemon(session) => session.request(req).await,
             Self::Local { .. } => send_data(&paths.data_sock, &req).await,
