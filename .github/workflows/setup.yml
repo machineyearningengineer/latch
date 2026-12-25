@@ -16,7 +16,7 @@ on:
       - crates/latch/src/cli/**
       - crates/latch/src/daemon/**
       - crates/latch/src/hub/inbox/**
-      - crates/latch/src/provider/**
+      - crates/latch/src/browser/**
   workflow_dispatch:
 
 permissions:

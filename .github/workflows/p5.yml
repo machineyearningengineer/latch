@@ -6,7 +6,7 @@ on:
       - spec/tools/**
       - spec/connect/**
       - "!spec/**/*.md"
-      - crates/latch/src/provider/**
+      - crates/latch/src/browser/**
       - crates/latch/src/store/**
       - seam/v1/**
       - Cargo.lock
