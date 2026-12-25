@@ -1,4 +1,5 @@
 use super::*;
+use crate::hub::state::HubState;
 
 fn gate(id: &str, kind: &str) -> BrowserGate {
     let now = now_unix_ms();
@@ -80,18 +81,18 @@ async fn an_answer_is_recorded_once() {
     std::fs::write(&config, "[hub]\n").unwrap();
     let key = dir.path().join("master.key");
     let state = HubState::init(dir.path().join("state"), config, Some(&key)).unwrap();
-    let store = open(&state).unwrap();
+    let store = open(&*state).unwrap();
     for (id, kind) in [("yes", "ask"), ("no", "ask"), ("step", "human_step")] {
         store.insert_browser_gate(&gate(id, kind)).unwrap();
     }
     assert_eq!(
-        answer(&state, "yes", true, true).unwrap()["approved"],
+        answer(&*state, "yes", true, true).unwrap()["approved"],
         "yes"
     );
-    assert_eq!(answer(&state, "no", false, false).unwrap()["denied"], "no");
+    assert_eq!(answer(&*state, "no", false, false).unwrap()["denied"], "no");
     // Neither a second answer nor approving a human step changes anything.
-    assert!(answer(&state, "yes", false, false).is_err());
-    assert!(answer(&state, "step", true, false).is_err());
+    assert!(answer(&*state, "yes", false, false).is_err());
+    assert!(answer(&*state, "step", true, false).is_err());
     let outcome = |id| store.browser_gate(id).unwrap().unwrap().outcome;
     assert_eq!(outcome("yes").as_deref(), Some("approved"));
     assert_eq!(outcome("no").as_deref(), Some("denied"));

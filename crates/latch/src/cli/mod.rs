@@ -1,21 +1,24 @@
 //! Quiet, literal CLI command dispatch for `latch`.
 
+mod agents;
 mod browser;
 mod custody;
 mod doctor;
 mod hub;
 mod hub_ops;
+mod inbox;
 mod login_args;
 mod m2;
 mod mcp;
 mod oidc;
 mod revoke;
+mod setup;
 mod spend;
 mod sync;
 
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::process::{ExitCode, Stdio};
+use std::process::ExitCode;
 
 use latch_kernel::brand;
 
@@ -29,12 +32,10 @@ use crate::custody::{InteractiveBrowserPrompt, OAuthStaticConfig};
 use crate::daemon::ipc::{
     CtlRequest, CtlResponse, DataRequest, DataResponse, is_daemon_alive, send_ctl, send_data,
 };
-use crate::daemon::service::{comes_up, restart_via_manager};
-use crate::daemon::{
-    render_launch_agent_plist, render_systemd_user_unit, run_daemon, wait_daemon_exit,
-};
+use crate::daemon::service::restart_via_manager;
+use crate::daemon::{run_daemon, wait_daemon_exit};
 use crate::import::{default_mcporter_path, import_mcporter};
-use crate::process::{ensure_not_inside_lease, scrubbed_command};
+use crate::process::ensure_not_inside_lease;
 use crate::store::Store;
 
 /// Dispatches CLI arguments and returns a clean exit code.
@@ -60,6 +61,7 @@ pub async fn dispatch(args: Vec<String>) -> ExitCode {
         "doctor" => doctor::cmd_doctor(&args[1..]).await,
         "logs" | "log" => cmd_logs(&args[1..]).await,
         "browser" => browser::command(&args[1..], false),
+        "inbox" => inbox::command(&args[1..]).await,
         "spend" => spend::command(&args[1..], false).await,
         "top" => cmd_top(&args[1..]).await,
         "revoke" => revoke::cmd_revoke(&args[1..]).await,
@@ -99,6 +101,10 @@ async fn cmd_up(args: &[String]) -> ExitCode {
     if let Some(target) = args.iter().find(|a| !a.starts_with('-') && a.contains('@')) {
         let rest: Vec<String> = args.iter().filter(|a| *a != target).cloned().collect();
         return cmd_up_pair(target, &rest).await;
+    }
+
+    if args.iter().any(|a| a == "--setup") {
+        return setup::command(args).await;
     }
 
     let paths = match StatePaths::resolve() {
@@ -154,77 +160,13 @@ async fn cmd_up(args: &[String]) -> ExitCode {
             eprintln!("error: {err}");
             return ExitCode::from(2);
         }
-        let Ok(exe) = std::env::current_exe() else {
-            eprintln!("error: cannot locate current binary path");
-            return ExitCode::from(1);
+        return match setup::install_agent(&paths) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::from(1)
+            }
         };
-        let Some(home) = std::env::var_os("HOME") else {
-            eprintln!("error: HOME is not set");
-            return ExitCode::from(1);
-        };
-        let exe = crate::daemon::update::install_path(&exe);
-        if cfg!(target_os = "macos") {
-            let agent_dir = PathBuf::from(home).join("Library/LaunchAgents");
-            if let Err(e) = std::fs::create_dir_all(&agent_dir) {
-                eprintln!("error: {e}");
-                return ExitCode::from(1);
-            }
-            let plist_path = agent_dir.join(format!("dev.{}.daemon.plist", brand::APP_NAME));
-            let plist = render_launch_agent_plist(&exe, &paths.root);
-            if let Err(e) = std::fs::write(&plist_path, plist) {
-                eprintln!("error: {e}");
-                return ExitCode::from(1);
-            }
-            println!("wrote {}", plist_path.display());
-            let loaded = scrubbed_command("launchctl", Vec::<(&str, &str)>::new())
-                .ok()
-                .and_then(|mut c| {
-                    c.args(["load", "-w"])
-                        .arg(&plist_path)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status()
-                        .ok()
-                })
-                .is_some_and(|s| s.success());
-            if loaded {
-                println!("loaded and started launch agent");
-            } else {
-                println!("load with: launchctl load -w {}", plist_path.display());
-            }
-        } else {
-            let unit_dir = PathBuf::from(home).join(".config/systemd/user");
-            if let Err(e) = std::fs::create_dir_all(&unit_dir) {
-                eprintln!("error: {e}");
-                return ExitCode::from(1);
-            }
-            let unit_path = unit_dir.join(format!("{}.service", brand::APP_NAME));
-            let unit = render_systemd_user_unit(&exe);
-            if let Err(e) = std::fs::write(&unit_path, unit) {
-                eprintln!("error: {e}");
-                return ExitCode::from(1);
-            }
-            println!("wrote {}", unit_path.display());
-            let svc = format!("{}.service", brand::APP_NAME);
-            let enabled = scrubbed_command("systemctl", Vec::<(&str, &str)>::new())
-                .ok()
-                .and_then(|mut c| {
-                    c.args(["--user", "enable", "--now", &svc])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status()
-                        .ok()
-                })
-                .is_some_and(|s| s.success());
-            if enabled {
-                println!("enabled and started {svc}");
-            } else {
-                println!("enable with: systemctl --user enable --now {svc}");
-            }
-        }
-        return ExitCode::SUCCESS;
     }
 
     let restart = args.iter().any(|a| a == "--restart");
@@ -255,56 +197,17 @@ async fn cmd_up(args: &[String]) -> ExitCode {
         }
     }
 
-    if !restart && is_daemon_alive(&paths.data_sock).await {
-        println!("daemon running");
-        return ExitCode::SUCCESS;
-    }
-
-    let Ok(exe) = std::env::current_exe() else {
-        eprintln!("error: cannot locate current binary path");
-        return ExitCode::from(1);
-    };
-    if let Err(e) = paths.ensure_dirs() {
-        eprintln!("error: {e}");
-        return ExitCode::from(1);
-    }
-    let err_log_path = paths.root.join("daemon.err.log");
-    let err_stdio = std::fs::File::create(&err_log_path)
-        .map(Stdio::from)
-        .unwrap_or_else(|_| Stdio::null());
-
-    let mut cmd = match crate::daemon::update::daemon_command(&exe) {
-        Ok(c) => c,
+    match setup::start_daemon(&paths).await {
+        Ok(said) => {
+            println!("{said}");
+            setup::hint(&paths);
+            ExitCode::SUCCESS
+        }
         Err(e) => {
             eprintln!("error: {e}");
-            return ExitCode::from(1);
+            ExitCode::from(1)
         }
-    };
-    cmd.args(["up", "--foreground"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(err_stdio);
-
-    let mut daemon = match cmd.spawn() {
-        Ok(daemon) => daemon,
-        Err(e) => {
-            eprintln!("error: failed starting daemon: {e}");
-            return ExitCode::from(1);
-        }
-    };
-    if comes_up(&mut daemon, &paths.data_sock).await {
-        println!("daemon started");
-        return ExitCode::SUCCESS;
     }
-
-    if let Ok(detail) = std::fs::read_to_string(&err_log_path)
-        && !detail.trim().is_empty()
-    {
-        eprintln!("error: daemon failed to start: {}", detail.trim());
-    } else {
-        eprintln!("error: daemon did not become ready in time");
-    }
-    ExitCode::from(1)
 }
 
 async fn cmd_import(args: &[String]) -> ExitCode {
@@ -693,12 +596,13 @@ fn print_usage() {
         io::stdout(),
         "{app} {}  Use credentials. Never hold them.\n\n\
          Core:\n  \
-           {app} up [--install-agent | --restart | --reload | --stop | --foreground]\n  \
+           {app} up [--setup | --install-agent | --restart | --reload | --stop | --foreground]\n  \
            {app} add [routes...] --web [--hub <alias>] | <name> [--hub <alias>] [--api-key-stdin] | --from-env <.env>\n  \
            {app} run [--profile <name>] [--hub <alias>] [--budget <amount>] [--route <r>] -- <cmd>\n  \
            {app} mcp <list|call|serve|nanocode> [--servers <a,b>] [--profile <name>] [--compact] [--json]\n  \
            {app} login <server> [--hub <alias>] [--url <url>] [--client-secret-stdin]\n  \
            {app} gate --enroll | --unenroll\n  \
+           {app} inbox [pair | devices | unpair <kid> | off]\n  \
            {app} gate [gate-id] [--deny] [--yes] [--remember] [-v] [--json]\n  \
            {app} revoke <route|lease-id>\n  {app} browser [grant <agent> --identity <a,b,prefix*> [--observe] [--direct] [--days <n>] | revoke <lease|agent|identity> <name> | key | trust <relay host public key> | untrust <key ID> | allow <device ID> [<relay host>] | revoke device <device ID>]\n  \
            {app} trust [--revoke] [path]\n\n\

@@ -38,9 +38,9 @@ use crate::config::UserConfig;
 use crate::custody::http::validate_outbound_url;
 use crate::custody::oauth::now_unix_ms;
 use crate::pipe::http_proxy::helpers::{
-    acting_for, current_eval_context, error_response, extract_sse_usage_incremental, header_pairs,
-    is_allowed_loopback_host, load_route_auth_header, parse_capability_route, record_http_audit,
-    send_last, unless_revoked, wait_revoked,
+    acting_for, current_eval_context, error_response, expired, extract_sse_usage_incremental,
+    header_pairs, is_allowed_loopback_host, load_route_auth_header, parse_capability_route,
+    record_http_audit, send_last, unless_ended, wait_ended, wait_revoked,
 };
 use crate::pipe::http_proxy::leases::ActiveLease;
 use crate::pipe::http_proxy::stalled::{StreamExecutor, until_stalled};
@@ -547,15 +547,16 @@ async fn dispatch_authorized_http<'frame>(
         builder = builder.body(body_bytes);
     }
 
-    if active_lease.verified.expires_at_ms() <= u64::try_from(now_unix_ms()).unwrap_or(u64::MAX) {
+    let expires = active_lease.verified.expires_at_ms();
+    if expired(expires) {
         return error_response(StatusCode::FORBIDDEN, "lease expired");
     }
     let mut revoke_rx = active_lease.revoke_rx.clone();
     let send_res = tokio::select! {
         biased;
-        _ = wait_revoked(&mut revoke_rx) => {
+        why = wait_ended(wait_revoked(&mut revoke_rx), expires) => {
             record_http_audit(state, hop.lease_id().0, route.as_str(), model_name.as_deref(), Verdict::Deny, 499, start, TokenUsage::default(), 0);
-            return error_response(StatusCode::FORBIDDEN, "lease revoked");
+            return error_response(StatusCode::FORBIDDEN, why);
         }
         res = BudgetReservation::send(reservation.as_mut(), builder) => res,
     };
@@ -629,7 +630,7 @@ async fn dispatch_authorized_http<'frame>(
         let (mut aborted, mut complete, mut last) = (false, false, None);
 
         loop {
-            let Some(next_chunk) = unless_revoked(&mut revoke_rx, upstream_resp.chunk()).await
+            let Ok(next_chunk) = unless_ended(&mut revoke_rx, expires, upstream_resp.chunk()).await
             else {
                 aborted = true;
                 break;
@@ -651,14 +652,20 @@ async fn dispatch_authorized_http<'frame>(
                         json_buf.extend_from_slice(&chunk);
                     }
 
-                    // A client not reading leaves this waiting; a revoke ends it.
-                    match unless_revoked(&mut revoke_rx, tx.send(Ok(Frame::data(chunk)))).await {
-                        None => {
+                    // A client not reading leaves this waiting; the lease's end ends it.
+                    match unless_ended(&mut revoke_rx, expires, tx.send(Ok(Frame::data(chunk))))
+                        .await
+                    {
+                        Err(_) => {
                             aborted = true;
                             break;
                         }
-                        Some(Err(_)) => break,
-                        Some(Ok(())) => {}
+                        // The body can see the expiry first, and close this.
+                        Ok(Err(_)) => {
+                            aborted = expired(expires);
+                            break;
+                        }
+                        Ok(Ok(())) => {}
                     }
                 }
                 Ok(None) => {
@@ -672,7 +679,8 @@ async fn dispatch_authorized_http<'frame>(
             }
         }
 
-        if !send_last(wait_revoked(&mut revoke_rx), &tx, last).await || aborted {
+        let ended = wait_ended(wait_revoked(&mut revoke_rx), expires);
+        if !send_last(ended, &tx, last).await || aborted {
             aborted = true;
             // The body ends with the cut by itself (#77); this wakes it.
             drop(tx);
@@ -716,7 +724,7 @@ async fn dispatch_authorized_http<'frame>(
 
     let revoke = active_lease.revoke_rx.clone();
     resp_builder
-        .body(ProxyBody::stream_until_signalled(rx, revoke))
+        .body(ProxyBody::stream_until_signalled(rx, revoke, expires))
         .unwrap_or_else(|_| {
             error_response(StatusCode::INTERNAL_SERVER_ERROR, "response build error")
         })

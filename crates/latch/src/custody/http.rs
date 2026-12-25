@@ -25,6 +25,22 @@ pub fn build_safe_client(timeout: Duration) -> Result<reqwest::Client, CustodyEr
         .map_err(|e| CustodyError::Http(e.to_string()))
 }
 
+/// Like [`build_safe_client`], but `silence` limits the wait for the response and then for each
+/// chunk of its body, not the whole request.
+pub fn build_safe_streaming_client(silence: Duration) -> Result<reqwest::Client, CustodyError> {
+    reqwest::Client::builder()
+        .redirect(Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(silence)
+        .user_agent(format!(
+            "{}/{}",
+            latch_kernel::brand::APP_NAME,
+            env!("CARGO_PKG_VERSION")
+        ))
+        .build()
+        .map_err(|e| CustodyError::Http(e.to_string()))
+}
+
 /// Like [`build_safe_client`] with no deadline on a whole request; the caller bounds silence.
 pub fn build_safe_client_without_deadline() -> Result<reqwest::Client, CustodyError> {
     reqwest::Client::builder()
@@ -189,5 +205,27 @@ mod tests {
         let token = SecretBytes::from_vec(b"tok_12345".to_vec());
         let hv = sensitive_bearer_header(&token).unwrap();
         assert!(hv.is_sensitive());
+    }
+
+    /// Token, OAuth and OIDC calls: a reply that keeps trickling still ends at the deadline.
+    #[tokio::test]
+    async fn a_safe_client_limits_the_whole_request() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.read(&mut [0; 1024]).await.unwrap();
+            let head = b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n";
+            let mut sent = sock.write_all(head).await;
+            while sent.is_ok() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                sent = sock.write_all(b"x").await;
+            }
+        });
+        let client = build_safe_client(Duration::from_millis(500)).unwrap();
+        let reply = client.get(url).send().await.unwrap();
+        let body = tokio::time::timeout(Duration::from_secs(5), reply.bytes()).await;
+        assert!(body.unwrap().unwrap_err().is_timeout());
     }
 }

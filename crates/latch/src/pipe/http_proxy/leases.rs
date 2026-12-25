@@ -23,10 +23,9 @@ use crate::gate::GateBroker;
 use crate::presets::PresetRegistry;
 use crate::store::m2::{BudgetScopeKind, NewLease};
 use crate::store::{Store, StoreError};
-use crate::upstream::AuthorizedHttpClient;
+use crate::upstream::{AuthorizedHttpClient, UPSTREAM_SILENCE};
 
 const GATE_WAIT_TIMEOUT: Duration = Duration::from_secs(600);
-const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Parameters for minting a scoped, `$`-capped local lease token.
 #[derive(Debug, Clone)]
@@ -112,7 +111,7 @@ impl HttpProxyState {
 
         let mut seed = [0u8; 32];
         getrandom::fill(&mut seed).map_err(|e| format!("rng failed: {e}"))?;
-        let client = AuthorizedHttpClient::new(UPSTREAM_TIMEOUT).map_err(|e| e.to_string())?;
+        let client = AuthorizedHttpClient::new(UPSTREAM_SILENCE).map_err(|e| e.to_string())?;
         let presets = PresetRegistry::load(Some(&paths.root.join("presets")), None);
         let refresh = RefreshCoordinator::new(paths.lock_dir.clone()).map_err(|e| e.to_string())?;
 

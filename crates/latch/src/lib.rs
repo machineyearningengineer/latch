@@ -28,6 +28,7 @@ pub mod provider;
 pub mod run;
 pub mod secret;
 pub mod store;
+mod tailscale;
 pub mod trust;
 pub mod upstream;
 pub mod web_intake;

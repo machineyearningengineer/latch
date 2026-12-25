@@ -5,6 +5,11 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 ## [Unreleased]
 
 ### Added
+- `latch up --setup` sets a machine up in one command: the service, one MCP server for Claude Code, Codex and Cursor, the approval inbox on your tailnet through Tailscale Serve, and a code that pairs your phone. Running it again changes nothing, and it names what is missing. See [Set up a machine](docs/INSTALL.md#set-up-a-machine).
+- This machine's own requests, browser requests included, can be approved from a paired phone without a Hub. `latch inbox` pairs and removes devices.
+- A recovery code replaces a lost phone, on a Hub or a laptop: it unpairs every other device, ends standing browser grants and lets the new device make its own passkey.
+- `latch doctor` says what keeps the phone from approving.
+- On Linux with systemd 256 or later and no TPM, a new home keeps its master key encrypted by systemd's credential store. An existing `master.key` stays as it is.
 - Cloud routes with no stored key: latch is an OIDC issuer and exchanges its own token with AWS STS (S3 requests signed with SigV4) or Google STS, per lease, on a laptop or a Hub. See [OIDC.md](docs/OIDC.md).
 - `latch hub backup` includes the OIDC issuer and its retired grant names.
 - Argument rules limit an MCP tool's argument, or a query parameter, to allowed values or patterns: `[[routes.<route>.argument_rules]]` on a laptop, `[[routes.argument_rules]]` on a Hub (query parameters only). A call that breaks one is refused before any approval. See [agent setup](docs/AGENT-SETUP.md) and [HUB.md](docs/HUB.md#argument-rules).
@@ -34,6 +39,9 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - `latch mcp serve` switches to a newly installed build between requests, so agents no longer reconnect after an update.
 - An older GCP `oidc_exchange` route (`subject_token_env`) must point at `https://<service>.googleapis.com`, like the `grant` form, and its `token_endpoint` must be omitted, empty, or name `https://sts.googleapis.com/v1/token`; a regional STS endpoint is refused (a loopback test route may still name a local mock).
 - `latch mcp call` waits through the daemon for as long as the tool keeps working. Before, it gave up after 630 seconds, approval included, and reported the outcome as unknown.
+- A streamed response lasts for as long as the upstream keeps sending. latch ends it after 300 s without a byte. Before, it was cut after 300 s in all on a laptop and 120 s on a Hub, even in the middle of an answer. Requests made for another user keep the 120 s limit.
+- A streamed response ends when its lease expires, on the laptop and on a Hub, also when the client has stopped reading. A request still waiting for its response then answers 403 `lease expired`.
+- A laptop gives up on a Hub that does not accept a connection within 10 s. Before, latch set no limit of its own. A revoke, or the lease's expiry, also ends the wait for a Hub to connect or answer, with a 403.
 - An AWS `oidc_exchange` route needs a `grant` and a `role_arn`; `subject_token_env` is GCP only.
 - `latch oidc retire-grant` also stops credentials already exchanged for the grant.
 - An MCP tool list of more than 32 pages is refused, not cut off: a tool listed again on a later page looked unique. A call refused because of its tool list, or because its tool changed, is in the audit log as a 403.
@@ -46,6 +54,9 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - Edge installs the newest commit on `main` that passed CI. Before, it waited for the very latest commit, so a busy `main` could hold updates back for hours. Re-run `auto-update.py enable` to get this.
 - At the default level, a remembered browser approval covers only what was approved: allowing an agent to open pages on a site no longer lets it type there, or the reverse. At `strict`, any grant for a site still counts.
 - `latch up` waits up to 15 s for a daemon that is still starting, as on a busy machine. Before, it reported an error after 2 s although the daemon then came up.
+- `latch add --from-env <file> --shred` keeps the line of a key it may not have read in full, and names the key: an unquoted value with a ` #` in it, or quotes that do not match. If a later line for the same key was read in full, that value is the one stored, and the earlier line stays in the file without being named. A byte-order mark at the start of the file no longer hides its first key. The comment after a value is no longer imported as part of it. The intake page reads values the same way and names those keys too.
+- `latch hub serve` stops cleanly on SIGTERM, as on Ctrl-C: it finishes and stores a login refresh that is under way. A second signal stops it at once. The Compose file and the documented `docker run` now allow 60 seconds for this, and mount the folder that holds `hub.toml`, so the Hub can save changes to it. A Hub you already run needs this change in your own file. Keep its master key, because a new one cannot open its data, and follow [these steps](docs/HUB.md#already-running-a-hub-in-a-container).
+- `latch hub backup` replaces the last archive only once the new one is complete. Before, a backup that failed part way, as on a full disk, left a broken file in its place. The disk now needs room for both. An archive mounted as a single file, in a folder latch can't write to, or on a network share that can't confirm a write is still overwritten in place.
 
 ### Security
 - A gate on a path (`latch run --gate`, or `gate_paths` in a repo) also covers that path written with percent-escapes. Before, `DELETE /b/%61dmin` skipped a gate on `DELETE /b/admin`, although an upstream reads both as the same path.

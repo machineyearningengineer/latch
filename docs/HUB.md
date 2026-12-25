@@ -65,11 +65,10 @@ Pick whichever fits your host: all three run the exact same binary and persist s
 
 ### Option A: Docker Compose (VPS, Coolify, Dokploy, or any Docker host)
 
-Copy [docker-compose.yml](./hub/docker-compose.yml) next to your `hub.toml` and create a `0600` `.env.hub` file:
+Put your `hub.toml` in a folder named `config`, copy [docker-compose.yml](./hub/docker-compose.yml) next to that folder, and create `.env.hub`, which holds the master key. For a Hub you already run, follow [these steps](#already-running-a-hub-in-a-container) instead: these are for a new Hub only. The first command fails if `.env.hub` already exists, so it never replaces a key.
 
 ```sh
-printf 'LATCH_MASTER_KEY=%s\nOPENAI_API_KEY=%s\n' "$(openssl rand -hex 32)" "sk-..." > .env.hub
-chmod 600 .env.hub
+(umask 077; set -C; printf 'LATCH_MASTER_KEY=%s\nOPENAI_API_KEY=%s\n' "$(openssl rand -hex 32)" "sk-..." > .env.hub)
 docker compose up -d
 ```
 
@@ -79,6 +78,33 @@ Check health and run operator commands inside the container:
 docker exec latch-hub /latch hub status --state-dir /var/lib/latch
 ```
 
+### Already running a Hub in a container
+
+Older versions of these docs mounted `hub.toml` as a single file. To mount its folder instead, keep your master key and your data volume: **a new key cannot open the old data.** Work in the folder that holds `hub.toml`.
+
+With Compose, first run `mkdir -p config && { [ -e config/hub.toml ] || cp hub.toml config/; }`, which never replaces a `config/hub.toml` the Hub has saved to. Then edit your own Compose file, leaving `env_file` and the `latch-state` volume as they are:
+
+1. Add `command: ["--config", "/etc/latch/hub.toml"]` and `stop_grace_period: 60s`.
+2. Replace the `./hub.toml:/var/lib/latch/hub.toml:ro` volume with `./config:/etc/latch`.
+3. Run `docker compose pull && docker compose up -d`. Older images ignore the stop signal. If you pin a version, first change it to one newer than 0.2.1.
+
+With `docker run`, the key may exist only in the old container's settings. This gets the new image, saves those settings to `.env.hub`, stops at the first step that fails, and keeps the old container as `latch-hub-old`. If you already start it with `--env-file .env.hub`, leave out the `umask` line. Add any other options you started it with:
+
+```sh
+docker pull ghcr.io/machineyearningengineer/latch:latest &&
+mkdir -p config && { [ -e config/hub.toml ] || cp hub.toml config/; } &&
+(umask 077; set -C; docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' latch-hub | grep -v -e '^PATH=' -e '^$' > .env.hub) &&
+grep -q '^LATCH_MASTER_KEY=.' .env.hub &&
+docker rename latch-hub latch-hub-old && docker stop latch-hub-old &&
+docker run -d --name latch-hub -p 8443:8443 --stop-timeout 60 \
+  --env-file .env.hub \
+  -v ./config:/etc/latch \
+  -v latch-state:/var/lib/latch \
+  ghcr.io/machineyearningengineer/latch:latest --config /etc/latch/hub.toml
+```
+
+`docker exec latch-hub /latch hub status --state-dir /var/lib/latch` must show the same `hub_pk` as before. The Hub now reads `config/hub.toml`, so you can delete the old `hub.toml`, and `latch-hub-old` with `docker rm latch-hub-old`. Keep `.env.hub`.
+
 ### Option B: Any container cloud (Railway, Fly.io, DigitalOcean, Kubernetes, etc.)
 
 `latch hub` ships as a minimal Alpine image (~15-30 MB RAM at idle) and runs on any container host that provides four primitives:
@@ -87,6 +113,8 @@ docker exec latch-hub /latch hub status --state-dir /var/lib/latch
 - **Persistent volume:** mounted at `/var/lib/latch` (holds SQLite state + `hub.toml`)
 - **Raw TCP port `8443`:** expose TCP passthrough with no edge TLS termination (e.g. Railway TCP Proxy or Fly `handlers = []`) so end-to-end PQC TLS 1.3 (`X25519MLKEM768`) reaches `latch hub serve` directly
 - **Environment:** `LATCH_MASTER_KEY` (64-char hex) plus any route `secret_env` vars
+
+Give it at least 60 seconds to stop. On SIGTERM the Hub finishes and stores a login refresh that is under way, which can take 45 seconds. A second SIGTERM stops it at once.
 
 ### Option C: Bare-metal Linux (`systemd`)
 
@@ -100,7 +128,7 @@ sudo latch hub install-service \
 sudo systemctl daemon-reload && sudo systemctl enable --now latch-hub
 ```
 
-Master-key custody on headless Linux resolves in order: `--master-key-file` / `LATCH_MASTER_KEY_FILE`, `LATCH_MASTER_KEY` (hex env var, zeroized on read), `systemd-creds` (`$CREDENTIALS_DIRECTORY/latch-master-key`), or `age`-encrypted key (`LATCH_MASTER_KEY_AGE_FILE` + `LATCH_AGE_IDENTITY`).
+Master-key custody on a headless Linux Hub resolves in order: `--master-key-file` / `LATCH_MASTER_KEY_FILE`, `LATCH_MASTER_KEY` (hex env var, zeroized on read), `systemd-creds` (`$CREDENTIALS_DIRECTORY/latch-master-key`), or `age`-encrypted key (`LATCH_MASTER_KEY_AGE_FILE` + `LATCH_AGE_IDENTITY`).
 
 ## 3. Pair laptops, CI, and scoped sub-leases
 
@@ -167,7 +195,7 @@ latch hub spend --tree --json
 latch hub spend --pending
 ```
 
-An agent ID is a signed lease ID. The Hub records offline grants on first use and assigns each remote run a stable child identity. Revoking a child also stops its descendants. Siblings remain valid. A root can register up to 4,096 unrevoked child IDs, including expired children and nested grants. At that limit, new IDs receive HTTP 429. Existing grants still work until they expire. Issue a new root for further delegation. For example, two children with $0.75 caps share a parent with $1 left. If the first spends $0.60, the second can reserve at most $0.40. Other limits can reduce that amount further.
+An agent ID is a signed lease ID. The Hub records offline grants on first use and assigns each remote run a stable child identity. Revoking a child also stops its descendants. Siblings remain valid. A root can register up to 4,096 unrevoked child IDs, including expired children and nested grants. At that limit, new IDs receive HTTP 429. Existing grants still work until they expire. A response still streaming when its grant expires is ended then. Issue a new root for further delegation. For example, two children with $0.75 caps share a parent with $1 left. If the first spends $0.60, the second can reserve at most $0.40. Other limits can reduce that amount further.
 
 The Hub pools each principal's policy cap across that principal's leases. For requests on behalf of another user, both principals' limits apply. The signed lease and every ancestor limit also apply. Clients before v0.2 create a fresh ID per narrowed request. When the signed DPoP proof lacks the optional `latch_stable_lease` claim, the Hub also applies the narrowed cap to the root total and attributes one-off calls to the nearest registered parent. An HTTP version header cannot change this behavior.
 
@@ -251,6 +279,8 @@ Links expire after three minutes or on Hub restart. A submitted assertion uses u
 
 ### Approval inbox
 
+A machine without a Hub has the same page for its own agents: see [Set up a machine](INSTALL.md#set-up-a-machine).
+
 The inbox is one page on the Hub, `https://<hub>/v1/inbox/`, where a paired phone or laptop sees every waiting request and approves with the passkey in one tap. Nothing to install.
 
 1. On the Hub host, run `latch hub inbox pair --label "Owen's iPhone"`. It prints the page address and a six-digit code, valid for ten minutes and one try. Running it again cancels the last code.
@@ -265,7 +295,7 @@ Browser requests from Browser Relay wait in the same list. Each names the agent,
 
 A step only you can do, such as signing in at the strict level or paying on a site without an adapter, shows no approve button. Set `hub.browser_viewer_url` to the relay viewer's `https` address and it gets an **Open the browser** link to that step; **Dismiss** clears it. Repeated requests for the same agent, Identity, site and action send one notification while the first still waits.
 
-Every inbox request is signed by the device key over the Hub's origin and the exact body, with a time within two minutes and a fresh nonce. Opening the page approves nothing. Unpair a lost device from any other paired device, or with `latch hub inbox unpair <kid>` (`latch hub inbox devices` lists them). An unpaired device's page says so and offers to pair again.
+Every inbox request is signed by the device key over the Hub's origin and the exact body, with a time within two minutes and a fresh nonce. Opening the page approves nothing. Unpair a lost device from any other paired device, or with `latch hub inbox unpair <kid>` (`latch hub inbox devices` lists them). When none is left, use the recovery code: creating the passkey shows it once. **New recovery code** on a paired device makes another and needs the passkey, because a code can replace it. No command makes one. On a new device open the inbox, tap **Lost your paired device?** and enter it. That unpairs every other device, ends the standing browser grants, and lets the new device make its own passkey; the old passkey stays enrolled until then, and approving with it withdraws the offer, so no approval is ever possible without one, and approvals it signed that nobody used stop counting. The Hub keeps only the code's hash, and the code works once: the next one is shown in its place. If that answer is lost, the same device may enter the same code again for a day. An unpaired device's page says so and offers to pair again.
 
 A new waiting request sends one Web Push to each subscribed device. The push is encrypted to the device (`aes128gcm`, RFC 8291) and carries only the request's ID; the notification always reads "Something is waiting for you." Tapping it opens the inbox at that request, which approves nothing by itself. A push that is lost, late or repeated changes nothing: the inbox is the source of truth, each request is announced once, and a push service that fails is not retried. The Hub signs pushes with its own VAPID key, kept `0600` in `inbox-vapid.p8` in the state directory, and accepts subscriptions only on the browsers' push services (Apple, Google, Mozilla, Microsoft). A push service that reports a subscription gone deletes it; unpairing a device deletes its subscription.
 
@@ -277,4 +307,4 @@ To check a real phone end to end, run [scripts/live/inbox-phone.sh](../scripts/l
 
 The request digest binds what is sent: for HTTP, the route, method, path, query, forwarded headers, body and any user the request acts for. The signed challenge includes the gate ID, lease ID, request digest and expiry. The Hub adds a fresh nonce and issuance time. Latch checks the proof before recording approval and again inside the transaction that consumes it. A change to the approval status in SQLite alone cannot authorize a request.
 
-Protect the private `state.db.presence` directory beside the database. Removing the directory makes a host appear unenrolled. An attacker with full access to the operator account can replace files or the executable. Run untrusted agents under a separate account or sandbox. If the only Hub passkey is lost, stop the Hub, secure its state and back it up, retire outstanding leases and pending approvals, then have a trusted host administrator move the enrollment directory aside and re-enroll before allowing traffic.
+Protect the private `state.db.presence` directory beside the database. Removing the directory makes a host appear unenrolled. An attacker with full access to the operator account can replace files or the executable. Run untrusted agents under a separate account or sandbox. If the only Hub passkey is lost, use the inbox's recovery code. Without one, stop the Hub, secure its state and back it up, retire outstanding leases and pending approvals, then have a trusted host administrator move the enrollment directory aside and re-enroll before allowing traffic.

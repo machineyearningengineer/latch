@@ -8,8 +8,8 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use http::StatusCode;
 use serde::Deserialize;
 
+use super::Host;
 use super::api::Op;
-use crate::hub::state::HubState;
 use crate::store::Store;
 
 /// Signature context, so a signature made for anything else never verifies.
@@ -40,14 +40,14 @@ struct Head {
 
 /// Checks origin (done by the caller), device, signature, time and nonce, in that order.
 pub(super) fn verify(
-    state: &HubState,
+    state: &dyn Host,
     origin: &str,
     signature: Option<&str>,
     body: &[u8],
     now_ms: i64,
 ) -> Result<Call, StatusCode> {
     let head: Head = serde_json::from_slice(body).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let store = Store::open(&state.db_path).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let store = Store::open(state.db_path()).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let device = store
         .get_inbox_device(&head.kid)
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
@@ -79,7 +79,7 @@ pub(super) fn verify(
         return Err(StatusCode::BAD_REQUEST);
     }
     let mut nonces = state
-        .inbox
+        .runtime()
         .nonces
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

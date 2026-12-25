@@ -31,9 +31,15 @@ latch --version
 ## 2. Start the Local Daemon
 
 ```sh
-latch up --install-agent
+latch up --setup
 latch doctor
 ```
+
+This also gives Claude Code, Codex and Cursor one `latch` MCP server and opens
+the approval inbox to the user's phone, so ask first. It prints a pairing code:
+the user enters it on the phone. See [Set up a machine](INSTALL.md#set-up-a-machine).
+`--setup` needs a release after v0.2.1. For the service alone, or before that
+release, run `latch up --install-agent`.
 
 On macOS this installs a `LaunchAgent`; on Linux it installs a `systemd --user` service.
 

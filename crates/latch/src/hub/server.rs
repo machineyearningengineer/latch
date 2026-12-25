@@ -104,7 +104,7 @@ pub async fn start_hub_server(
     let mut reload_shutdown = state.shutdown_tx.subscribe();
 
     // Announces new inbox items to subscribed devices.
-    super::inbox::spawn(Arc::clone(&state));
+    super::inbox::spawn(Arc::<HubState>::clone(&state));
 
     // 1. Background GitOps `hub.toml` hot-reload loop.
     let state_reload = Arc::clone(&state);
@@ -275,7 +275,10 @@ async fn handle_hub_ctl_conn(stream: UnixStream, state: Arc<HubState>) {
         },
         Ok(HubCtlRequest::Passkey { gate_id }) => super::passkey::start(&state, gate_id),
         Ok(HubCtlRequest::ListGates) => state.list_pending_gates_ctl(),
-        Ok(HubCtlRequest::Inbox { request }) => super::inbox::ctl(&state, request),
+        Ok(HubCtlRequest::Inbox { request }) => match super::inbox::ctl(&*state, request) {
+            Ok(message) => HubCtlResponse::Ok { message },
+            Err(message) => HubCtlResponse::Error { message },
+        },
         Ok(HubCtlRequest::DecideGate { gate_id, approve }) => {
             state.decide_gate_ctl(&gate_id, approve)
         }
@@ -354,7 +357,7 @@ async fn handle_hub_http(
         match (method, path.as_str()) {
             (_, "/v1/passkey") => super::passkey::serve(req, &state).await,
             (_, p) if p == "/v1/inbox" || p.starts_with("/v1/inbox/") => {
-                super::inbox::serve(req, &state).await
+                super::inbox::serve(req, &*state).await
             }
             (Method::GET, "/v1/health") => {
                 let cfg = state.current_config();

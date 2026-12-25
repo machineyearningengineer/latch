@@ -512,10 +512,28 @@ function needsCustomUrl(row) {
   return Boolean(row.route && !CATALOG[row.route]);
 }
 
+// Same rule as `read_env_value` in add.rs; env_values.json holds the cases for both.
+// Returns the value, and false if part of it may be missing.
+function readEnvValue(raw) {
+  const quote = raw[0];
+  if (quote === '"' || quote === "'") {
+    const end = raw.indexOf(quote, 1);
+    const rest = raw.slice(end + 1);
+    if (end > 0 && /^(\s+#|$)/.test(rest)) {
+      const value = raw.slice(1, end);
+      return [value, !rest.includes(quote) && value === value.trim()];
+    }
+    return [end > 0 && raw.endsWith(quote) ? raw.slice(1, -1) : raw, false];
+  }
+  const comment = raw.search(/(^|\s)#/);
+  return comment < 0 ? [raw, true] : [raw.slice(0, comment).trimEnd(), false];
+}
+
 function ingestEnvBlock(text) {
   const lines = text.split(/\r?\n/);
   const parsed = [];
   const skipped = [];
+  let partlyRead = [];
   for (const raw of lines) {
     const line = raw.trim();
     if (!line || line.startsWith("#")) continue;
@@ -523,14 +541,13 @@ function ingestEnvBlock(text) {
     const eq = cleaned.indexOf("=");
     if (eq <= 0) continue;
     const varName = cleaned.slice(0, eq).trim();
-    let val = cleaned.slice(eq + 1).trim();
-    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
-      val = val.slice(1, -1);
-    }
+    const [val, whole] = readEnvValue(cleaned.slice(eq + 1).trim());
     if (!val) continue;
     const mapped = ENV_MAP[varName.toUpperCase()];
     if (mapped) {
       parsed.push({ route: mapped, secret: val, url: CATALOG[mapped].url });
+      partlyRead = partlyRead.filter((name) => name !== varName);
+      if (!whole) partlyRead.push(varName);
     } else {
       skipped.push(varName);
     }
@@ -557,14 +574,17 @@ function ingestEnvBlock(text) {
     updateSealButton();
   }
 
-  const note = document.getElementById("skipNote");
+  const notes = [];
+  if (partlyRead.length > 0) {
+    notes.push(`Check for a missing part: ${partlyRead.join(", ")}.`);
+  }
   if (skipped.length > 0) {
     const preview = skipped.slice(0, 4).join(", ") + (skipped.length > 4 ? ` +${skipped.length - 4}` : "");
-    note.textContent = `Skipped app vars: ${preview}`;
-    note.style.display = "block";
-  } else {
-    note.style.display = "none";
+    notes.push(`Skipped app vars: ${preview}`);
   }
+  const note = document.getElementById("skipNote");
+  note.textContent = notes.join(" ");
+  note.style.display = notes.length > 0 ? "block" : "none";
   return true;
 }
 
