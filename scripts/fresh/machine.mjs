@@ -120,12 +120,19 @@ async function connect(settings) {
   await ask('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'fresh', version: '1' } })
   child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`)
   const { result } = await ask('tools/list', {})
-  const call = async (name, params) => {
-    const tool = result.tools.find((t) => t.name.includes(name))
-    if (!tool) fail(`the agent does not see ${name}: ${JSON.stringify(result.tools.map((t) => t.name))}`)
-    const answer = await ask('tools/call', { name: tool.name, arguments: params })
+  const run = async (name, params) => {
+    const answer = await ask('tools/call', { name, arguments: params })
     if (answer.error || answer.result.isError) fail(`${name} failed: ${JSON.stringify(answer)}`)
     return answer.result.content[0].text
+  }
+  // With many tools latch lists a search and its callers instead.
+  const call = async (name, params) => {
+    const listed = result.tools.find((t) => t.name?.includes(name))
+    if (listed) return run(listed.name, params)
+    const tools = JSON.parse(await run('search_tools', { query: name }))
+    const found = tools.find((t) => t.name?.includes(name))
+    if (!found) fail(`the agent does not find ${name}: ${JSON.stringify(tools)}`)
+    return run(found.caller, { tool: found.name, arguments: params })
   }
   return { call, close: () => child.kill() }
 }
