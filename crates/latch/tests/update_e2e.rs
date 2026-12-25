@@ -191,7 +191,11 @@ async fn a_busy_daemon_is_replaced_without_losing_a_call() {
         DataResponse::CallResult { result } => assert_eq!(result.content[0]["text"], name),
         other => unreachable!("{name}: {other:?}"),
     };
-    let session = Arc::new(DaemonSession::open(socket.clone(), None).await.unwrap());
+    let session = Arc::new(
+        DaemonSession::open(socket.clone(), None, None)
+            .await
+            .unwrap(),
+    );
     answered(
         "first",
         session.request(slow_call("first", 0.0)).await.unwrap(),

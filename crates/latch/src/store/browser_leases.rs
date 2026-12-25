@@ -6,6 +6,7 @@
 
 use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
+use super::m2::NewLease;
 use super::queries::BROWSER_CLOSE_LEASE_GATES;
 use super::queries_browser as q;
 use super::{Store, StoreError};
@@ -304,6 +305,41 @@ impl Store {
         }
         tx.commit()?;
         Ok((entry, cut))
+    }
+
+    /// Stores a new agent session's lease rows and, if its host named one, its agent: all or none.
+    pub fn insert_session_leases(
+        &self,
+        links: &[NewLease; 2],
+        agent: Option<&str>,
+    ) -> Result<(), StoreError> {
+        self.ensure_browser_tables()?;
+        let tx = self.browser_write()?;
+        for link in links {
+            self.insert_lease(link)?;
+        }
+        if let Some(agent) = agent {
+            let [root, link] = links;
+            let row = params![root.id.as_slice(), link.id.as_slice(), agent];
+            tx.execute(q::INSERT_SESSION_AGENT, row)?;
+        }
+        Ok(tx.commit()?)
+    }
+
+    /// The agent a session was opened for, if its host named one, and the session's links.
+    pub fn session_agent(
+        &self,
+        root: [u8; 16],
+    ) -> Result<Option<(String, SessionLinks)>, StoreError> {
+        self.ensure_browser_tables()?;
+        let row = params![root.as_slice()];
+        Ok(self
+            .conn
+            .query_row(q::SELECT_SESSION_AGENT, row, |r| {
+                let link = r.get(0)?;
+                Ok((r.get(1)?, SessionLinks { root, link }))
+            })
+            .optional()?)
     }
 
     /// Whether both of a session's stored links are there and unrevoked. An expired one still

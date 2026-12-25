@@ -1816,6 +1816,7 @@ dependencies = [
  "quint-connect",
  "reqwest",
  "serde",
+ "serde_json",
  "socket2",
  "tempfile",
  "tokio",

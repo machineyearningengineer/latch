@@ -1024,6 +1024,9 @@ when they change behaviour. P6 is in [spec/p6](../spec/p6/README.md) with its
 CI job; it has no driver yet, so replay comes with lanes G and D1. P1 is in
 [spec/p1](../spec/p1/README.md) with its CI job; its latch half is replayed
 against the laptop proxy by `spec/connect`, and its relay half waits for D1.
+P2 is in [spec/p2](../spec/p2/README.md) with its CI job. Its model of what latch
+does today is replayed against `latch hub push` and `latch send`; its fenced
+design is not built, so not replayed.
 Where the prose was silent, P6 decides:
 - moving to `dispatching` needs the same freshness as admission: control,
   the operation's epoch, a synced revocation log, a recent heartbeat and a

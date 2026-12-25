@@ -227,7 +227,7 @@ pub(super) async fn answer(
                 brand::APP_NAME
             ),
         },
-        Ok(DataRequest::OpenSession { .. }) => DataResponse::Error {
+        Ok(DataRequest::OpenSession(_)) => DataResponse::Error {
             code: "bad_request".to_owned(),
             message: "a session opens only as a connection's first request".to_owned(),
         },

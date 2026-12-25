@@ -19,6 +19,7 @@ use tokio::net::UnixStream;
 
 use super::io::{Line, read_line};
 use crate::pipe::mcp::McpError;
+use crate::pipe::mcp::session::valid_agent;
 
 const LEASE_FD: i32 = 3;
 const GENERATION: &str = "seam/v1";
@@ -158,14 +159,7 @@ fn decode(line: &[u8]) -> Result<LeaseRequest, &'static str> {
         })
         && name(&request.request_id, 64, opaque, opaque)
         && public_key(&request.session_key)
-        && request.agent.as_deref().is_none_or(|a| {
-            name(
-                a,
-                64,
-                |c| c.is_ascii_alphanumeric(),
-                |c| opaque(c) || c == b'.',
-            )
-        })
+        && request.agent.as_deref().is_none_or(valid_agent)
         && request.identities.as_deref().is_none_or(|ids| {
             list(ids, 1, 64, |id| {
                 let first = |c| lower(c) || digit(c);

@@ -189,3 +189,20 @@ fn cli_call_reports_unknown_when_the_daemon_loses_it() {
     );
     assert_eq!(daemon.ops(), ["call_tool"], "sent once, never resent");
 }
+
+/// Tools still work, but the person is told why the session gets no browser.
+#[test]
+fn serve_says_when_an_older_daemon_does_not_know_its_agent() {
+    for sessions in [true, false] {
+        let daemon = lost_daemon::Daemon::start(sessions);
+        let told = |arguments: &[&str]| {
+            let out = daemon.run(&[&["mcp", "serve"], arguments].concat());
+            assert!(out.status.success(), "{out:?}");
+            let said = String::from_utf8_lossy(&out.stderr).into_owned();
+            said.matches("does not know this session as agent 'codex'")
+                .count()
+        };
+        assert_eq!(told(&["--agent", "codex"]), 1, "sessions={sessions}");
+        assert_eq!(told(&[]), 0, "sessions={sessions}");
+    }
+}

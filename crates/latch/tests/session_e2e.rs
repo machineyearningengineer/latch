@@ -209,11 +209,25 @@ impl Raw {
         signer: &SessionKey,
         lease: Option<&str>,
     ) -> (Self, Value) {
+        Self::open_for(env, presenter, signer, lease, None)
+    }
+
+    /// Like [`Self::open`], naming an agent.
+    fn open_for(
+        env: &Env,
+        presenter: &SessionKey,
+        signer: &SessionKey,
+        lease: Option<&str>,
+        agent: Option<&str>,
+    ) -> (Self, Value) {
         let mut raw = Self::connect(env);
         let mut open =
             json!({"op": "open_session", "presenter": encode_presenter(&presenter.public())});
         if let Some(lease) = lease {
             open["lease"] = json!(lease);
+        }
+        if let Some(agent) = agent {
+            open["agent"] = json!(agent);
         }
         raw.send(&open);
         let challenge = raw.recv();
@@ -416,4 +430,89 @@ fn a_revoke_the_store_refuses_is_an_error() {
     let said = String::from_utf8_lossy(&done.stdout).into_owned();
     assert_eq!(said, format!("revoked lease '{lease}'\n"));
     stop(one);
+}
+
+/// A session keeps the agent it was opened for, whatever a later connection says.
+#[test]
+fn a_session_keeps_the_agent_it_was_opened_for() {
+    let env = Env::new();
+    env.write_gated_tool("");
+    let key = SessionKey::generate().unwrap();
+    let open =
+        |lease: Option<&str>, agent: Option<&str>| Raw::open_for(&env, &key, &key, lease, agent).1;
+    let named = open(None, Some("claude-code"));
+    assert_eq!(named["agent"], "claude-code", "{named}");
+    let lease = named["lease"].as_str();
+    for asked in [Some("claude-code"), None] {
+        let again = open(lease, asked);
+        assert_eq!(again["agent"], "claude-code", "{asked:?}: {again}");
+        assert_eq!(again["lease_id"], named["lease_id"]);
+    }
+    let other = open(lease, Some("codex"));
+    assert_eq!(other["code"], "session_refused", "{other}");
+
+    // One opened with no agent gains none.
+    let unnamed = open(None, None);
+    assert_eq!(unnamed["status"], "session_opened", "{unnamed}");
+    let again = open(unnamed["lease"].as_str(), Some("codex"));
+    assert_eq!(again["status"], "session_opened", "{again}");
+    assert!(again.get("agent").is_none(), "{again}");
+
+    // `serve` has nothing to warn of here.
+    let served = env.run(&["mcp", "serve", "--agent", "codex"]);
+    assert!(served.status.success(), "{served:?}");
+    assert!(served.stderr.is_empty(), "{served:?}");
+
+    let bad = open(None, Some("no spaces"));
+    assert_eq!(bad["code"], "session_refused", "{bad}");
+}
+
+fn serve_names_its_agent(daemon: bool) {
+    let env = Env::new();
+    env.write_gated_tool("");
+    if !daemon {
+        assert!(env.run(&["up", "--stop"]).status.success());
+    }
+    let start = |arguments: &str, name: &str| {
+        let pid = env.tmp.join(name);
+        let script = format!(
+            r#"exec 3<&0; "$BIN" mcp serve {arguments} <&3 3<&- & echo $! > "{}"; wait"#,
+            pid.display()
+        );
+        (Serve::spawn_as(&env, &script, ""), pid)
+    };
+    let (mut named, mut plain) = (start("--agent claude-code", "a.pid"), start("", "b.pid"));
+    send_call(&mut named.0, 1, 1);
+    let first = env.wait_pending(1).remove(0);
+    send_call(&mut plain.0, 1, 2);
+    let gates = env.wait_pending(2);
+    let second = gates.iter().find(|g| g.id != first.id).unwrap();
+    let agent = |gate| store(&env).session_agent(session_of(&env, gate)).unwrap();
+    let (name, links) = agent(&first).unwrap();
+    assert_eq!(name, "claude-code");
+    let call = store(&env).get_lease(first.lease_id).unwrap().unwrap();
+    assert_eq!(links.root, call.root_lease_id);
+    assert_eq!(Some(links.link), call.parent_id);
+    assert_eq!(agent(second), None);
+    stop(named);
+    stop(plain);
+}
+
+#[test]
+fn serve_names_its_agent_to_the_daemon() {
+    serve_names_its_agent(true);
+}
+
+#[test]
+fn serve_names_its_agent_without_a_daemon() {
+    serve_names_its_agent(false);
+}
+
+#[test]
+fn serve_refuses_an_invalid_agent_name() {
+    let env = Env::new();
+    for bad in ["", ".x", "a b", &"a".repeat(65)] {
+        let out = env.run(&["mcp", "serve", "--agent", bad]);
+        assert_eq!(out.status.code(), Some(2), "{bad:?}: {out:?}");
+    }
 }

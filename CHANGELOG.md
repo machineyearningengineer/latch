@@ -12,6 +12,7 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - `latch log` shows the tool behind each MCP call.
 - `latch doctor` shows the scheduled update channel, and reports when another install replaced the binary and stopped updates. `auto-update.py enable --adopt` resumes them.
 - The Hub's inbox opens a step only you can do, such as signing in, at that step in the relay viewer.
+- `latch mcp serve --agent <name>` says which agent the session is for. Browser grants are per agent, so a session without a name gets no browser.
 
 ### Changed
 - The daemon switches to a newly installed build while agents keep calling tools. Before, it needed a moment with no request running.
