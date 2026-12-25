@@ -10,7 +10,6 @@
 //!   `--keep-oauth` is explicitly passed. The Hub refuses an OAuth token that has none.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use bytes::Bytes;
@@ -28,9 +27,9 @@ use crate::custody::OAuthTokenSet;
 use crate::custody::moving::{NotMoved, key_on_oauth_route};
 use crate::custody::oauth::now_unix_ms;
 use crate::hub::config::HubRouteConfig;
+use crate::hub::config_edit;
 use crate::hub::proxy::{authenticate_dpop_request, json_error};
 use crate::hub::state::HubState;
-use crate::oidc::store::write_atomic;
 use crate::pipe::http_proxy::ProxyBody;
 use crate::store::custody_moves::{Decision, Offered};
 use crate::store::m4::PrincipalRole;
@@ -358,7 +357,7 @@ pub async fn handle_custody_push(
         .config_change
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // An operator's edit since the last reload stays. A file that can't be read is replaced.
+    // An operator's edit since the last reload stays. If it doesn't load, no route can be saved.
     if !parsed.dry_run
         && let Err(e) = state.reload_if_changed()
     {
@@ -374,9 +373,8 @@ pub async fn handle_custody_push(
             Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
         }
     };
-    let before = state.current_config();
-    let mut cfg = before.clone();
-    let mut cfg_changed = false;
+    let cfg = state.current_config();
+    let mut changed = Vec::new();
 
     let mut created = 0usize;
     let mut updated = 0usize;
@@ -430,8 +428,7 @@ pub async fn handle_custody_push(
         let action = match existing_idx {
             None => {
                 created += 1;
-                cfg_changed = true;
-                cfg.routes.push(new_route_cfg);
+                changed.push(new_route_cfg);
                 "create"
             }
             Some(idx) => {
@@ -440,8 +437,9 @@ pub async fn handle_custody_push(
                 let differs = route_cfg_differs(prev, &merged);
                 if differs || has_secret_input {
                     updated += 1;
-                    cfg_changed |= differs;
-                    cfg.routes[idx] = merged;
+                    if differs {
+                        changed.push(merged);
+                    }
                     "update"
                 } else {
                     unchanged += 1;
@@ -516,16 +514,24 @@ pub async fn handle_custody_push(
                 Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
             };
         }
-        if cfg_changed && let Err(e) = replace_hub_config(state, cfg) {
-            tracing::warn!(error = %e, "hub custody push refused");
-            return json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("the hub could not save the routes, so it stored nothing: {e}"),
-            );
+        let mut earlier = None;
+        if !changed.is_empty() {
+            match config_edit::save_routes(state, &changed) {
+                Ok(text) => earlier = Some(text),
+                Err(e) => {
+                    tracing::warn!(error = %e, "hub custody push refused");
+                    return json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &format!("the hub could not save the routes, so it stored nothing: {e}"),
+                    );
+                }
+            }
         }
         if let Err(e) = receiving.commit() {
             // Its routes would have no credential, or an earlier one.
-            if cfg_changed && let Err(undo) = replace_hub_config(state, before) {
+            if let Some(text) = earlier
+                && let Err(undo) = config_edit::replace(state, &text)
+            {
                 tracing::error!(error = %undo, "hub.toml keeps the routes of a push that failed");
             }
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
@@ -642,7 +648,11 @@ fn validate_push_spec(spec: &PushRouteSpec) -> Result<(), String> {
     Ok(())
 }
 
-fn merge_hub_route_cfg(prev: &HubRouteConfig, incoming: &HubRouteConfig) -> HubRouteConfig {
+/// The Hub's route with what a push carries in it. The rest stays the Hub's.
+pub(super) fn merge_hub_route_cfg(
+    prev: &HubRouteConfig,
+    incoming: &HubRouteConfig,
+) -> HubRouteConfig {
     HubRouteConfig {
         key: prev.key.clone(),
         kind: incoming.kind.clone(),
@@ -681,30 +691,6 @@ fn route_cfg_differs(a: &HubRouteConfig, b: &HubRouteConfig) -> bool {
         || a.blocked_tools != b.blocked_tools
         || a.allow_unpriced != b.allow_unpriced
         || a.allow_loopback != b.allow_loopback
-}
-
-/// Replaces `hub.toml`, on disk for good and then in memory. The caller holds `config_change`.
-fn replace_hub_config(state: &HubState, cfg: crate::hub::config::HubConfig) -> Result<(), String> {
-    cfg.validate().map_err(|e| e.to_string())?;
-    let toml_text = toml::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
-    let digest = *blake3::hash(toml_text.as_bytes()).as_bytes();
-    let path = &state.config_path;
-    let mode = std::fs::metadata(path).map_or(0o644, |m| m.permissions().mode() & 0o777);
-    write_atomic(path, toml_text.as_bytes(), mode).map_err(|e| {
-        format!(
-            "failed replacing {}: {e}. If it is mounted into a container as a single file, mount its directory instead",
-            path.display()
-        )
-    })?;
-    *state
-        .config
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = cfg;
-    *state
-        .config_digest
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = digest;
-    Ok(())
 }
 
 fn load_custom_preset_files(dir: &Path) -> BTreeMap<String, String> {

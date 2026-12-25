@@ -67,6 +67,7 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - `latch hub backup` replaces the last archive only once the new one is complete. Before, a backup that failed part way, as on a full disk, left a broken file in its place. The disk now needs room for both. An archive mounted as a single file, in a folder latch can't write to, or on a network share that can't confirm a write is still overwritten in place.
 
 ### Fixed
+- A push to a Hub changes only its own routes in `hub.toml`. Before, it wrote the whole file again, which removed every comment and every setting this version does not know. While `hub.toml` has a mistake in it, a push that adds or changes a route is refused. Before, it replaced the file.
 - `latch top` answers while a keep-alive MCP server is in a call. Before, it waited until the call ended.
 - A stdio MCP server that logs a line that is not UTF-8 keeps its log, and `latch logs` keeps showing it. Before, latch closed the pipe the server logs to, and a server that wrote to it again could die during a call.
 - `latch run` revokes its lease when Ctrl-C, a SIGTERM or a closed terminal ends it, and when its command could not start. Before, it left a leftover lease for up to four hours. After Ctrl-C it now waits for the command to end first, as a shell does. A command that another signal ended now gives exit code 128 plus the signal's number, not 1.

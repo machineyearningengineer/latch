@@ -246,6 +246,8 @@ latch send [--move-oauth]                               # ephemeral 1-shot SPAKE
 latch receive 482-910@192.168.1.5:54321                 # PAKE-authenticated AEAD, zero cloud relay
 ```
 
+A push edits only its own routes in `hub.toml`. Your comments, and settings a push does not carry, stay as they are. A list that a push replaces, such as `blocked_tools`, loses the comments inside it. If `hub.toml` is a symlink, a push puts a plain file in its place. While `hub.toml` has a mistake in it, a push that adds or changes a route is refused; run `latch hub reload` on the Hub to see the mistake.
+
 Only one machine may refresh an OAuth login, so a login that moves is held here first and deleted once the other machine confirms that it has it. If the connection breaks before that, `latch push` asks the Hub what became of the login and settles it. With no answer, or after `latch send`, the login stays held: requests that need it fail with the command to run, `latch doctor` and `latch custody` show it, and repeating the move settles it, whether or not the other machine had it. Nothing ends the hold by itself. If the other machine is gone for good, run `latch login <route>`.
 
 A Hub restored from a backup has forgotten the moves it confirmed since. Before you repeat an unconfirmed move to it, log in again instead.
