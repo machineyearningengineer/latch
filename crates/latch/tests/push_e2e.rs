@@ -118,7 +118,10 @@ impl Paired {
         let account = store.get_account(state.hub_owner_id, route).unwrap()?;
         let sealed = store.get_secret(account.id).unwrap()?.ciphertext;
         let plain = state.master_key.unseal(&account.id, &sealed).unwrap();
-        Some((account, String::from_utf8(plain.as_slice().to_vec()).unwrap()))
+        Some((
+            account,
+            String::from_utf8(plain.as_slice().to_vec()).unwrap(),
+        ))
     }
 }
 
