@@ -5,6 +5,8 @@ pub mod http;
 pub(crate) mod moving;
 pub mod oauth;
 pub mod refresh;
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+mod service_key;
 
 use std::io::Write;
 

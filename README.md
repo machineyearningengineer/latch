@@ -34,7 +34,7 @@ Or install on macOS or Linux ([Cargo, npx, Docker & more](./docs/INSTALL.md)):
 ```sh
 brew install machineyearningengineer/tap/latch
 # or: curl -fsSL https://raw.githubusercontent.com/machineyearningengineer/latch/main/scripts/install.sh | sh
-latch up --install-agent
+latch up --setup   # service, one MCP server for your agents, approvals on your phone
 ```
 
 ### Local: zero `.env` secrets and one shared MCP daemon

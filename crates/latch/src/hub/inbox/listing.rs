@@ -29,7 +29,7 @@ type Reply = Result<Value, (StatusCode, Value)>;
 fn unavailable<E>(_: E) -> (StatusCode, Value) {
     (
         StatusCode::SERVICE_UNAVAILABLE,
-        json!({"error": "the Hub could not answer; try again"}),
+        json!({"error": "latch could not answer; try again"}),
     )
 }
 

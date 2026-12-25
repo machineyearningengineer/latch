@@ -100,7 +100,7 @@ sudo latch hub install-service \
 sudo systemctl daemon-reload && sudo systemctl enable --now latch-hub
 ```
 
-Master-key custody on headless Linux resolves in order: `--master-key-file` / `LATCH_MASTER_KEY_FILE`, `LATCH_MASTER_KEY` (hex env var, zeroized on read), `systemd-creds` (`$CREDENTIALS_DIRECTORY/latch-master-key`), or `age`-encrypted key (`LATCH_MASTER_KEY_AGE_FILE` + `LATCH_AGE_IDENTITY`).
+Master-key custody on a headless Linux Hub resolves in order: `--master-key-file` / `LATCH_MASTER_KEY_FILE`, `LATCH_MASTER_KEY` (hex env var, zeroized on read), `systemd-creds` (`$CREDENTIALS_DIRECTORY/latch-master-key`), or `age`-encrypted key (`LATCH_MASTER_KEY_AGE_FILE` + `LATCH_AGE_IDENTITY`).
 
 ## 3. Pair laptops, CI, and scoped sub-leases
 
@@ -250,6 +250,8 @@ Links expire after three minutes or on Hub restart. A submitted assertion uses u
 
 ### Approval inbox
 
+A machine without a Hub has the same page for its own agents: see [Set up a machine](INSTALL.md#set-up-a-machine).
+
 The inbox is one page on the Hub, `https://<hub>/v1/inbox/`, where a paired phone or laptop sees every waiting request and approves with the passkey in one tap. Nothing to install.
 
 1. On the Hub host, run `latch hub inbox pair --label "Owen's iPhone"`. It prints the page address and a six-digit code, valid for ten minutes and one try. Running it again cancels the last code.
@@ -264,7 +266,7 @@ Browser requests from Browser Relay wait in the same list. Each names the agent,
 
 A step only you can do, such as signing in at the strict level or paying on a site without an adapter, shows no approve button. Set `hub.browser_viewer_url` to the relay viewer's `https` address and it gets an **Open the browser** link to that step; **Dismiss** clears it. Repeated requests for the same agent, Identity, site and action send one notification while the first still waits.
 
-Every inbox request is signed by the device key over the Hub's origin and the exact body, with a time within two minutes and a fresh nonce. Opening the page approves nothing. Unpair a lost device from any other paired device, or with `latch hub inbox unpair <kid>` (`latch hub inbox devices` lists them). An unpaired device's page says so and offers to pair again.
+Every inbox request is signed by the device key over the Hub's origin and the exact body, with a time within two minutes and a fresh nonce. Opening the page approves nothing. Unpair a lost device from any other paired device, or with `latch hub inbox unpair <kid>` (`latch hub inbox devices` lists them). When none is left, use the recovery code: the first pairing shows it once, and `latch hub inbox recovery` makes a new one. On a new device open the inbox, tap **Lost your paired device?** and enter it. That unpairs every other device, ends the standing browser grants, and lets the new device make its own passkey; the old passkey stays enrolled until then, so no approval is ever possible without one, and approvals it signed that nobody used stop counting. The Hub keeps only the code's hash, and the code works once: the next one is shown in its place. An unpaired device's page says so and offers to pair again.
 
 A new waiting request sends one Web Push to each subscribed device. The push is encrypted to the device (`aes128gcm`, RFC 8291) and carries only the request's ID; the notification always reads "Something is waiting for you." Tapping it opens the inbox at that request, which approves nothing by itself. A push that is lost, late or repeated changes nothing: the inbox is the source of truth, each request is announced once, and a push service that fails is not retried. The Hub signs pushes with its own VAPID key, kept `0600` in `inbox-vapid.p8` in the state directory, and accepts subscriptions only on the browsers' push services (Apple, Google, Mozilla, Microsoft). A push service that reports a subscription gone deletes it; unpairing a device deletes its subscription.
 
@@ -276,4 +278,4 @@ To check a real phone end to end, run [scripts/live/inbox-phone.sh](../scripts/l
 
 The request digest binds what is sent: for HTTP, the route, method, path, query, forwarded headers, body and any user the request acts for. The signed challenge includes the gate ID, lease ID, request digest and expiry. The Hub adds a fresh nonce and issuance time. Latch checks the proof before recording approval and again inside the transaction that consumes it. A change to the approval status in SQLite alone cannot authorize a request.
 
-Protect the private `state.db.presence` directory beside the database. Removing the directory makes a host appear unenrolled. An attacker with full access to the operator account can replace files or the executable. Run untrusted agents under a separate account or sandbox. If the only Hub passkey is lost, stop the Hub, secure its state and back it up, retire outstanding leases and pending approvals, then have a trusted host administrator move the enrollment directory aside and re-enroll before allowing traffic.
+Protect the private `state.db.presence` directory beside the database. Removing the directory makes a host appear unenrolled. An attacker with full access to the operator account can replace files or the executable. Run untrusted agents under a separate account or sandbox. If the only Hub passkey is lost, use the inbox's recovery code. Without one, stop the Hub, secure its state and back it up, retire outstanding leases and pending approvals, then have a trusted host administrator move the enrollment directory aside and re-enroll before allowing traffic.

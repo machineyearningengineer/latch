@@ -332,6 +332,13 @@ exactly one assertion.
 
 ### L6. Setup: nothing to configure (lane U)
 
+Built for latch alone: `latch up --setup` ([INSTALL.md](INSTALL.md#set-up-a-machine))
+installs the service, gives each agent one MCP server, serves the inbox from
+the daemon through Tailscale Serve and pairs a phone; `latch doctor` names what
+is missing; a recovery code replaces a lost phone; and `scripts/test-setup.sh`
+runs it on a fresh machine and fails on a fifth decision. Still to come: Browser
+Relay in the same command and the same test.
+
 - `latch up` detects Browser Relay and offers one MCP entry that includes the
   browser. Running it twice changes nothing.
 - Consequence-based default policy, so a new user writes no config.

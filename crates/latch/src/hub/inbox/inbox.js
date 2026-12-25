@@ -58,7 +58,7 @@ async function post(path, body, headers = {}) {
     }
     return { ok: reply.ok, status: reply.status, data }
   } catch (error) {
-    throw signal.aborted ? new Error('The Hub did not answer. Check the connection, then try again.') : error
+    throw signal.aborted ? new Error('Latch did not answer. Check the connection, then try again.') : error
   }
 }
 
@@ -88,9 +88,9 @@ async function api(op) {
   if (reply.status === 410 && reply.data.unpaired === true) throw new Unpaired()
   if (reply.status === 401) {
     // Unpaired, or this device's clock is off by minutes.
-    throw new Error('This device is not paired with the Hub, or its clock is wrong.')
+    throw new Error('This device is not paired, or its clock is wrong.')
   }
-  if (!reply.ok) throw new Error(reply.data.error || 'The Hub refused this request.')
+  if (!reply.ok) throw new Error(reply.data.error || 'Latch refused this request.')
   return reply.data
 }
 
@@ -137,7 +137,7 @@ async function recover(code) {
   const keys = await crypto.subtle.generateKey({ name: 'Ed25519' }, false, ['sign', 'verify'])
   const key = b64url(new Uint8Array(await crypto.subtle.exportKey('raw', keys.publicKey)))
   const reply = await post('/v1/inbox/recover', JSON.stringify({ code, key }))
-  if (!reply.ok) throw new Error(reply.data.error || 'The Hub refused this request.')
+  if (!reply.ok) throw new Error(reply.data.error || 'Latch refused this request.')
   showRecovery(reply.data.recovery)
   device = { key: keys.privateKey, kid: reply.data.paired, hub: unb64url(reply.data.key) }
   await stored(device)

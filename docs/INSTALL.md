@@ -1,5 +1,55 @@
 # Install & Upgrade
 
+## Set up a machine
+
+Paste one line. It installs latch and sets the machine up:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/machineyearningengineer/latch/main/scripts/install.sh | sh && ~/.local/bin/latch up --setup
+```
+
+With latch already installed, `latch up --setup` is enough. It needs a release
+after v0.2.1. It does this, and says what it did:
+
+- runs latch as a service that starts with your session
+- gives Claude Code, Codex and Cursor one MCP server, `latch`, that holds every
+  tool latch serves. A `latch` server you already have is kept as it is
+- opens the approval inbox to your own devices with
+  [Tailscale Serve](https://tailscale.com/kb/1312/serve), at
+  `https://<machine>.<tailnet>.ts.net:4732`. It is never open to the internet,
+  and a route you made yourself is left alone
+- shows a code that pairs your phone
+
+Open the address on the phone and enter the code. Then tap **Create passkey**
+and **Turn on notifications**, and keep the recovery code it shows somewhere
+other than the phone.
+
+From then on an agent's risky step reaches the phone, and you approve it with
+the passkey. Until a passkey exists you approve with `latch gate`; after that,
+only the passkey approves.
+
+Run it again whenever you like: it changes nothing that is in place. If
+something is missing, such as Tailscale, it says what to do and finishes the
+rest. `latch doctor` names the same things later. To use an HTTPS address of
+your own instead of Tailscale, add `--inbox-url https://latch.example.com` and
+forward that address to the loopback port it names.
+
+| To | Run |
+| --- | --- |
+| Pair another device | `latch inbox pair` |
+| See paired devices | `latch inbox devices` |
+| Remove a lost device | `latch inbox unpair <ID>`, or **Unpair** on another paired device |
+| Get a new recovery code | `latch inbox recovery` |
+| Close the inbox | `latch inbox off` |
+
+If the lost phone was your only device, open the inbox on a new one, tap
+**Lost your paired device?** and enter the recovery code. It unpairs every other
+device, ends standing browser grants and lets the new device make its own
+passkey. The code works once, and a new one is shown.
+
+One machine has one kind of approval. If `latch gate --enroll` set up Touch ID
+on this Mac, the phone cannot approve until `latch gate --unenroll`.
+
 ## Updating a running daemon
 
 Use the same installation method and executable path for upgrades. Run

@@ -104,7 +104,7 @@ pub(super) fn fail(status: StatusCode, message: &str) -> (StatusCode, Value) {
 pub(super) fn unavailable<E>(_: E) -> (StatusCode, Value) {
     fail(
         StatusCode::SERVICE_UNAVAILABLE,
-        "the Hub could not answer; try again",
+        "latch could not answer; try again",
     )
 }
 
@@ -206,7 +206,7 @@ fn operator_passkey(state: &dyn Host) -> Result<(String, PasskeyCredential), (St
     if pinned != origin {
         return Err(fail(
             StatusCode::CONFLICT,
-            "the passkey belongs to another Hub address",
+            "the passkey belongs to another address",
         ));
     }
     Ok((origin, credential))
@@ -274,7 +274,7 @@ fn approve_finish(state: &dyn Host, kid: &str, ticket: &str, response: Value) ->
     if state.origin().ok().as_deref() != Some(ceremony.origin.as_str()) {
         return Err(fail(
             StatusCode::CONFLICT,
-            "the Hub address changed; start again",
+            "the address changed; start again",
         ));
     }
     let refused = || {
