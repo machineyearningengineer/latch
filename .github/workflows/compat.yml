@@ -60,7 +60,7 @@ jobs:
       - name: Relay's shared suite against latch
         if: steps.relay.outputs.run
         working-directory: relay
-        run: node suite/latch.check.ts --any-skips
+        run: node suite/latch.check.ts --may-cover-more
         env:
           LATCH_PROVIDER: ${{ github.workspace }}/target/debug/examples/provider
       - name: Relay's core keeps a connection to latch
@@ -72,7 +72,8 @@ jobs:
 
   report:
     needs: relay
-    if: failure() && github.event_name == 'schedule'
+    # A job that reaches its time limit counts as cancelled, not failed.
+    if: always() && needs.relay.result != 'success' && github.event_name == 'schedule'
     runs-on: ubuntu-24.04
     permissions:
       issues: write
