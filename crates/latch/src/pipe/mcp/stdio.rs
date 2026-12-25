@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::BufReader;
-use tokio::process::{Child, ChildStdout};
+use tokio::process::ChildStdout;
 use tokio::sync::Mutex;
 
 use crate::browser::provider::{lease_wire::Asker, leases::LeaseIssuer};
@@ -24,6 +24,7 @@ use crate::process::disclaimed_command;
 
 mod aside;
 mod cache;
+mod child;
 mod events;
 pub(crate) mod io;
 mod lease;
@@ -34,6 +35,7 @@ pub(super) use aside::Proc;
 use aside::{Aside, Owned};
 pub(crate) use aside::{Asked, Heard, SUBSCRIPTION_KEY};
 use cache::{launch_fingerprint, read_tool_cache, write_tool_cache};
+use child::Child;
 
 struct StdioProcess {
     last_used: std::time::Instant,
@@ -79,11 +81,7 @@ impl StdioProcess {
             false => None,
         };
 
-        let mut tokio_cmd = tokio::process::Command::from(std_cmd);
-        tokio_cmd.kill_on_drop(true);
-
-        let mut child = tokio_cmd
-            .spawn()
+        let mut child = Child::spawn(std_cmd)
             .map_err(|e| McpError::Process(format!("failed spawning '{program}': {e}")))?;
 
         let stdin = child
@@ -132,7 +130,7 @@ impl StdioProcess {
     }
 
     fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        self.child.is_running()
     }
 
     async fn notify(&mut self, method: &str, params: Option<Value>) -> Result<(), McpError> {

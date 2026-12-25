@@ -1,7 +1,8 @@
 """An MCP server for route tests. `held_server.py ROOT`: it logs each start and each `tools/call` to
 ROOT/log, holds any message whose method (`/` as `-`) or call name has a file ROOT/hold-NAME, and
-rewrites ROOT/beat while it runs, for up to a minute after its stdin closes."""
-import json, os, sys, threading, time
+rewrites ROOT/beat while it runs, for up to a minute after its stdin closes. Given `--lease-fd`, it
+leaves a helper in a session of its own, which logs when that channel closes."""
+import json, os, select, sys, threading, time
 
 root = sys.argv[1]
 
@@ -28,7 +29,18 @@ def hold(name):
             time.sleep(0.02)
 
 
+def watch_channel():
+    os.setsid()
+    for fd in range(3):
+        os.close(fd)
+    if select.select([3], [], [], 60)[0] and not os.read(3, 1):
+        log("channel closed")
+    os._exit(0)
+
+
 log("start")
+if "--lease-fd" in sys.argv and os.fork() == 0:
+    watch_channel()
 threading.Thread(target=beat, daemon=True).start()
 for line in sys.stdin:
     msg = json.loads(line)

@@ -13,7 +13,10 @@ use crate::pipe::mcp::http::pin_tests::{result_of, serve};
 use crate::pipe::mcp::session::{SessionGrant, SessionKey};
 
 const SERVER: &str = include_str!("../../../tests/fixtures/held_server.py");
+/// The process latch starts is the server itself, or a launcher that waits for it, as npx does.
 const DIRECT: &str = "command = \"python3\"\nargs = [\"ROOT/server.py\", \"ROOT\"]\n";
+const LAUNCHED: &str =
+    "command = \"sh\"\nargs = [\"-c\", \"python3 ROOT/server.py ROOT; exit $?\"]\n";
 const KEPT: &str = "lifecycle = \"keep-alive\"\n";
 const ON_DEMAND: &str = "lifecycle = \"on-demand\"\n";
 
@@ -186,6 +189,35 @@ async fn revoke_kills_on_demand_child() {
     fix.logs("held running", 1).await;
     assert!(fix.revoke().await, "revoke said it changed nothing");
     outcome_unknown(running).await;
+    assert!(fix.stops().await, "the server still runs");
+}
+
+/// The server a launcher started stops with the launcher.
+#[tokio::test]
+async fn revoke_kills_npx_grandchild() {
+    for lifecycle in [KEPT, ON_DEMAND] {
+        let fix = Fixture::stdio(LAUNCHED, lifecycle);
+        fix.hold("running");
+        let running = fix.call(&fix.session(), "running");
+        fix.logs("held running", 1).await;
+        fix.revoke().await;
+        outcome_unknown(running).await;
+        assert!(fix.stops().await, "the server outlived its launcher");
+    }
+}
+
+/// The lease channel closes with its server, even for a helper that left the server's group. That
+/// helper is not killed: it logs the end.
+#[tokio::test]
+async fn revoke_closes_the_lease_channel() {
+    let fix = Fixture::stdio(DIRECT, "lifecycle = \"keep-alive\"\nlease_channel = true\n");
+    fix.hold("running");
+    let running = fix.call(&fix.session(), "running");
+    fix.logs("held running", 1).await;
+    assert_eq!(fix.logged("channel closed"), 0);
+    fix.revoke().await;
+    outcome_unknown(running).await;
+    fix.logs("channel closed", 1).await;
     assert!(fix.stops().await, "the server still runs");
 }
 
