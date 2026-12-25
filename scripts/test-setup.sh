@@ -131,7 +131,7 @@ if [ -z "$relay" ]; then
   printf '[routes.mail]\nkind = "oauth2"\nurl = "http://127.0.0.1:%s/mcp"\n' "$mail" | sudo -u "$user" tee "$home/.latch/config.toml" >/dev/null
 fi
 
-said_line='install.sh | sh && ~/.local/bin/latch up --setup$'
+said_line='main/scripts/install.sh | sh && PATH=[^ ]* latch up --setup$'
 [ -z "$relay" ] || said_line='browser-relay/.*latch up --setup$'
 line=$(grep -m1 "$said_line" "$root/docs/INSTALL.md") || fail "docs/INSTALL.md has no line to paste"
 echo "$line"

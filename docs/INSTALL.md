@@ -5,7 +5,7 @@
 Paste one line. It installs latch and sets the machine up:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/machineyearningengineer/latch/main/scripts/install.sh | sh && ~/.local/bin/latch up --setup
+curl -fsSL https://raw.githubusercontent.com/machineyearningengineer/latch/main/scripts/install.sh | sh && PATH="$HOME/.local/bin:$PATH" latch up --setup
 ```
 
 With latch already installed, `latch up --setup` is enough. It needs a release

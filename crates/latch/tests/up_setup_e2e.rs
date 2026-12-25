@@ -84,7 +84,10 @@ if [ "$4" = --check ]; then
   key=null; origin=null; on=false
   [ ! -f "$S/relay-key" ] || key=$(sed 's/.*"host_key":\("[^"]*"\).*/\1/' "$S/relay")
   [ ! -f "$S/relay-on" ] || { on=true; origin=$(sed 's/.*"origin":\("[^"]*"\).*/\1/' "$S/relay"); }
-  echo "{\"host_key\":$key,\"origin\":$origin,\"policy\":$on,\"latch\":$on,\"service\":$on}"
+  does='"turn on the action policy","put latch in charge"'
+  undo='"browser-relay latch off","browser-relay policy off","browser-relay down"'
+  [ $on = false ] || { does=; undo=; }
+  echo "{\"host_key\":$key,\"origin\":$origin,\"on\":$on,\"does\":[$does],\"undo\":[$undo]}"
   exit
 fi
 : > "$S/relay-on"; : > "$S/relay-key"
@@ -452,7 +455,7 @@ fn the_browser_comes_with_it() {
     assert!(notice < said.find("the policy is on").unwrap(), "{said}");
     assert!(!machine.read("config-then").contains("routes"));
     for part in [
-        "turn on Browser Relay's action policy",
+        "turn on the action policy",
         "put latch in charge",
         "for 30 days: claude-code, codex, cursor\n",
         "latch browser revoke agent codex\n",
@@ -490,8 +493,17 @@ fn the_browser_comes_with_it() {
     }
     assert_eq!((machine.state(), machine.read(config)), before);
 
-    // An address that is not this machine's own is never taken from Relay.
+    // The machine's new name reaches Relay only in a terminal, so a script and doctor say that.
     machine.write("host", "new");
+    for args in [&["up", "--setup"][..], &["doctor"]] {
+        let (ok, said) = machine.latch(args);
+        assert!(
+            !ok && said.contains("have no link to the viewer. In a terminal"),
+            "{said}"
+        );
+    }
+
+    // An address that is not this machine's own is never taken from Relay.
     let link = r#""https://elsewhere.test/#once""#;
     machine.write("relay", &relay_says("https://elsewhere.test", link, true));
     let (ok, said) = machine.at_terminal(&[]);
@@ -543,10 +555,7 @@ fn the_browser_waits_for_a_person_who_can_read_the_notice() {
     assert_eq!(machine.read("relay-log"), asked);
     let (ok, said) = machine.at_terminal(&[]);
     assert!(ok && said.contains("for 30 days: cursor\n"), "{said}");
-    assert!(
-        !said.contains("turn on Browser Relay's action policy"),
-        "{said}"
-    );
+    assert!(!said.contains("turn on the action policy"), "{said}");
     let (ok, said) = machine.at_terminal(&[]);
     assert!(ok && !said.contains(NOTICE), "{said}");
 }
