@@ -61,7 +61,7 @@ impl StaticClientAuth {
 }
 
 /// Finds the secret of the static client `client_id`: the one just entered, else the one sealed
-/// with this account's last login if that login was with the same client at the same provider,
+/// with this account's last login, held for a move or not, if that login was with the same client at the same provider,
 /// else, if the config names a method that needs one, the one `prompt` asks for.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn static_client_auth(
@@ -128,11 +128,16 @@ fn stored_secret(
     client_id: &str,
     discovered: &DiscoveredOAuth,
 ) -> Result<Option<Zeroizing<String>>, CustodyError> {
-    let Some(row) = store.get_secret(account.id)? else {
+    // A login held for an unconfirmed move (`custody/moving.rs`) still has the client's secret.
+    let sealed = match store.get_secret(account.id)? {
+        Some(row) => Some(row.ciphertext),
+        None => store.fence_of(account.id)?.map(|held| held.ciphertext),
+    };
+    let Some(sealed) = sealed else {
         return Ok(None);
     };
     // This login replaces a record that cannot be read, so it does not have to be readable.
-    let Ok(raw) = master_key.unseal(&account.id, &row.ciphertext) else {
+    let Ok(raw) = master_key.unseal(&account.id, &sealed) else {
         return Ok(None);
     };
     let Ok(tokens) = serde_json::from_slice::<OAuthTokenSet>(raw.as_slice()) else {

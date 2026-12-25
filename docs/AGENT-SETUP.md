@@ -99,9 +99,11 @@ latch login search-console --client-secret-stdin
   your provider's. A piped secret is sent without asking.
 - Update a Hub or another machine before moving such a login to it. An older
   latch cannot refresh one whose provider wants `client_secret_basic`.
-- The secret moves with the sign-in. After `latch push`, or `latch send` and
-  `latch backup` with `--move-oauth`, this machine no longer has it. Without
-  `--move-oauth` neither is copied.
+- The secret moves with the sign-in. `latch push`, and `latch send` with
+  `--move-oauth`, delete it here once the other machine confirms that it has it;
+  `latch backup --move-oauth` deletes it once the archive is written. Without
+  `--move-oauth`, a send or backup leaves both out. `latch push --keep-oauth`
+  copies them and keeps them here.
 - Without `requested_scope`, latch asks for every scope the server lists.
 - For Google, create a "Desktop app" client: it accepts latch's callback on any
   local port. For a provider that wants an exact callback, register it and set

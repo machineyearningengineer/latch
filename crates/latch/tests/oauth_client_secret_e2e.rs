@@ -482,6 +482,35 @@ async fn a_later_login_uses_the_stored_secret_until_a_new_one_is_entered() {
     m.refresh().await.unwrap();
 }
 
+/// `latch push` and `latch send` hold a login until the other machine confirms it.
+#[tokio::test]
+async fn a_login_over_a_held_one_reuses_its_secret() {
+    let p = provider(Rules {
+        methods: Some(vec!["client_secret_post"]),
+        secret: Some(SECRET),
+        ..Rules::default()
+    })
+    .await;
+    let m = Machine::new(&resource(&p), static_client());
+    m.login(&p, Some(SECRET), None).await.unwrap();
+    let held = || {
+        let store = Store::open(&m.paths.db_file).unwrap();
+        store.fences(m.account.owner_id).unwrap().len()
+    };
+    assert_eq!(held(), 0);
+    rusqlite::Connection::open(&m.paths.db_file)
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO custody_fences SELECT account_id, randomblob(16), 'pk', 'team', ciphertext, 0 FROM account_secrets;
+             DELETE FROM account_secrets;",
+        )
+        .unwrap();
+    assert_eq!(held(), 1);
+    m.login(&p, None, None).await.unwrap();
+    m.refresh().await.unwrap();
+    assert_eq!(held(), 0);
+}
+
 #[tokio::test]
 async fn the_stored_secret_is_not_sent_to_another_provider_or_client() {
     let first = provider(Rules {
