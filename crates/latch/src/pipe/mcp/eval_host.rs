@@ -51,6 +51,13 @@ impl McpRouter {
         }
 
         impl RouterEvalHost {
+            fn session(&self) -> Option<[u8; 16]> {
+                self.caller
+                    .session
+                    .as_ref()
+                    .map(super::session::SessionGrant::lease_id)
+            }
+
             fn is_blocked(&self, wire: &str, tool: &str) -> bool {
                 self.blocked_tools.contains(wire) || self.blocked_tools.contains(tool)
             }
@@ -80,7 +87,7 @@ impl McpRouter {
                     }
                     let mut entry = self
                         .router
-                        .list_tools(tool_id.route().as_str())
+                        .list_tools_for(tool_id.route().as_str(), self.session())
                         .await
                         .map_err(|e| e.to_string())?
                         .into_iter()
@@ -126,7 +133,12 @@ impl McpRouter {
                 Box::pin(async move {
                     let (mut tools, _) = self
                         .router
-                        .discover(&query, route.as_deref(), self.allowed_routes.as_ref())
+                        .discover(
+                            &query,
+                            route.as_deref(),
+                            self.allowed_routes.as_ref(),
+                            self.session(),
+                        )
                         .await;
                     if let Some(allow) = &self.allowed_routes {
                         tools.retain(|t| allow.contains(&t.route));

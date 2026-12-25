@@ -206,8 +206,9 @@ function waiting(item, now) {
       await api({ type: 'browser_deny', request: item.id })
       status('Dismissed.')
     })
+    // The viewer shows the step this names, or just opens if it no longer waits (SEAM C4).
     const open = viewer
-      ? node('a', { className: 'button primary', href: viewer, target: '_blank', rel: 'noopener noreferrer', textContent: 'Open the browser' })
+      ? node('a', { className: 'button primary', href: `${viewer.split('#')[0]}#step=${item.id}`, target: '_blank', rel: 'noopener noreferrer', textContent: 'Open the browser' })
       : null
     if (!open) card.append(node('div', { className: 'meta', textContent: 'Do this step in the relay viewer.' }))
     card.append(node('div', { className: 'row' }, open, dismiss))

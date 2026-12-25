@@ -1815,7 +1815,9 @@ dependencies = [
  "latch-kernel",
  "quint-connect",
  "reqwest",
+ "rusqlite",
  "serde",
+ "serde_json",
  "socket2",
  "tempfile",
  "tokio",
@@ -3826,6 +3828,7 @@ checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
  "getrandom 0.4.4",
  "js-sys",
+ "serde_core",
  "wasm-bindgen",
 ]
 

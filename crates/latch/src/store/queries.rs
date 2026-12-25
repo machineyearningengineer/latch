@@ -89,6 +89,9 @@ pub const CAS_UPDATE_ACCOUNT_SECRET: &str = "UPDATE account_secrets \
 
 pub const DELETE_ACCOUNT_SECRET: &str = "DELETE FROM account_secrets WHERE account_id = ?1";
 
+pub const DELETE_THIS_ACCOUNT_SECRET: &str =
+    "DELETE FROM account_secrets WHERE account_id = ?1 AND ciphertext = ?2";
+
 // --- Policies, Leases & Gates (M2) ---
 pub const INSERT_POLICY_IF_ABSENT: &str =
     "INSERT OR IGNORE INTO policies (hash, snapshot) VALUES (?1, ?2)";
@@ -299,9 +302,9 @@ pub const BROWSER_REVOKE_RELAXATION: &str = "UPDATE browser_relaxations SET revo
 pub const BROWSER_SELECT_LEVEL: &str = "SELECT level FROM browser_levels WHERE identity = ?1";
 pub const BROWSER_UPSERT_LEVEL: &str = "INSERT INTO browser_levels (identity, level, updated_at_ms) VALUES (?1, ?2, ?3) ON CONFLICT(identity) DO UPDATE SET level = excluded.level, updated_at_ms = excluded.updated_at_ms";
 pub const BROWSER_INSERT_GATE: &str = "INSERT INTO browser_gates (request_id, decision_id, operation_id, lease_id, agent, identity, origin, class, epoch, ticket, evidence, kind, grants_standing, created_at_ms, expires_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)";
-pub const BROWSER_SELECT_GATE: &str = "SELECT request_id, decision_id, operation_id, lease_id, agent, identity, origin, class, epoch, ticket, evidence, kind, grants_standing, created_at_ms, expires_at_ms, outcome, approval_id FROM browser_gates WHERE request_id = ?1";
-pub const BROWSER_SELECT_PENDING_GATE: &str = "SELECT request_id, decision_id, operation_id, lease_id, agent, identity, origin, class, epoch, ticket, evidence, kind, grants_standing, created_at_ms, expires_at_ms, outcome, approval_id FROM browser_gates WHERE request_id = ?1 AND outcome IS NULL AND expires_at_ms > ?2";
-pub const BROWSER_LIST_PENDING_GATES: &str = "SELECT request_id, decision_id, operation_id, lease_id, agent, identity, origin, class, epoch, ticket, evidence, kind, grants_standing, created_at_ms, expires_at_ms, outcome, approval_id FROM browser_gates WHERE expires_at_ms > ?1 AND outcome IS NULL ORDER BY expires_at_ms";
+pub const BROWSER_SELECT_GATE: &str = "SELECT request_id, decision_id, operation_id, lease_id, agent, identity, origin, class, epoch, ticket, evidence, kind, grants_standing, created_at_ms, expires_at_ms, outcome, approval_id, decided_at_ms FROM browser_gates WHERE request_id = ?1";
+pub const BROWSER_SELECT_PENDING_GATE: &str = "SELECT request_id, decision_id, operation_id, lease_id, agent, identity, origin, class, epoch, ticket, evidence, kind, grants_standing, created_at_ms, expires_at_ms, outcome, approval_id, decided_at_ms FROM browser_gates WHERE request_id = ?1 AND outcome IS NULL AND expires_at_ms > ?2";
+pub const BROWSER_LIST_PENDING_GATES: &str = "SELECT request_id, decision_id, operation_id, lease_id, agent, identity, origin, class, epoch, ticket, evidence, kind, grants_standing, created_at_ms, expires_at_ms, outcome, approval_id, decided_at_ms FROM browser_gates WHERE expires_at_ms > ?1 AND outcome IS NULL ORDER BY expires_at_ms";
 /// Settles a gate once: only a pending, unexpired gate changes, so a second
 /// answer, or one after expiry, touches nothing.
 /// Ends every pending gate of a revoked lease, so a later answer signs nothing.
@@ -448,6 +451,11 @@ pub const REGISTERED_QUERIES: &[RegisteredQuery] = &[
     RegisteredQuery {
         name: "DELETE_ACCOUNT_SECRET",
         sql: DELETE_ACCOUNT_SECRET,
+        explainable: true,
+    },
+    RegisteredQuery {
+        name: "DELETE_THIS_ACCOUNT_SECRET",
+        sql: DELETE_THIS_ACCOUNT_SECRET,
         explainable: true,
     },
     RegisteredQuery {
@@ -715,6 +723,7 @@ pub fn audit_query_plans(conn: &Connection) -> Result<Vec<(String, Vec<String>)>
     for entry in REGISTERED_QUERIES
         .iter()
         .chain(super::queries_inbox::INBOX_QUERIES)
+        .chain(super::queries_custody::MOVE_QUERIES)
         .chain(super::browser::BROWSER_QUERIES)
         .chain(super::queries_browser::BROWSER_LEASE_QUERIES)
     {

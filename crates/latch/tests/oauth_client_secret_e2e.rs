@@ -644,6 +644,7 @@ async fn a_backup_holds_the_secret_only_when_the_login_moves() {
                 ..Default::default()
             },
         )
+        .await
         .unwrap();
         from.assert_nothing_readable();
         assert_eq!(from.tokens().is_none(), move_oauth);

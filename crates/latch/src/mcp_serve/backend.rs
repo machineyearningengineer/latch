@@ -29,18 +29,19 @@ pub(super) enum SessionLink {
 }
 
 impl SessionLink {
-    /// Opens the session limited to `routes` (`scope` as a lease scope).
+    /// Opens the session for `agent`, limited to `routes` (`scope` as a lease scope).
     pub(super) async fn open(
         paths: &StatePaths,
         local_router: Option<&Arc<McpRouter>>,
         routes: Option<&Vec<String>>,
         scope: &RouteScope,
+        agent: Option<String>,
     ) -> Result<Self, String> {
         match local_router {
             Some(router) => {
                 let key = SessionKey::generate().map_err(|e| e.to_string())?;
                 let grant = router
-                    .open_session(key.public(), scope.clone())
+                    .open_session(key.public(), scope.clone(), agent.as_deref())
                     .map_err(|e| e.to_string())?;
                 let _attached = router.attach_session(grant.lease_id()).await;
                 Ok(Self::Local {
@@ -49,7 +50,7 @@ impl SessionLink {
                     _attached,
                 })
             }
-            None => DaemonSession::open(paths.data_sock.clone(), routes.cloned())
+            None => DaemonSession::open(paths.data_sock.clone(), routes.cloned(), agent)
                 .await
                 .map(Self::Daemon)
                 .map_err(|e| e.to_string()),
@@ -60,9 +61,10 @@ impl SessionLink {
     pub(super) async fn resume(
         paths: &StatePaths,
         routes: Option<&Vec<String>>,
+        agent: Option<String>,
         held: HeldSession,
     ) -> Result<Self, String> {
-        DaemonSession::resume(paths.data_sock.clone(), routes.cloned(), held)
+        DaemonSession::resume(paths.data_sock.clone(), routes.cloned(), agent, held)
             .await
             .map(Self::Daemon)
     }
@@ -107,7 +109,11 @@ impl SessionLink {
         }
     }
 
-    async fn data(&self, paths: &StatePaths, req: DataRequest) -> Result<DataResponse, IpcError> {
+    pub(super) async fn data(
+        &self,
+        paths: &StatePaths,
+        req: DataRequest,
+    ) -> Result<DataResponse, IpcError> {
         match self {
             Self::Daemon(session) => session.request(req).await,
             Self::Local { .. } => send_data(&paths.data_sock, &req).await,

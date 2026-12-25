@@ -212,9 +212,11 @@ pub struct BrowserGate {
     /// `approved`, `denied`, or `revoked` with its lease, once settled.
     pub outcome: Option<String>,
     pub approval_id: Option<String>,
+    /// When it was settled.
+    pub decided_at_ms: Option<i64>,
 }
 
-fn gate_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BrowserGate> {
+pub(super) fn gate_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BrowserGate> {
     Ok(BrowserGate {
         request_id: row.get(0)?,
         decision_id: row.get(1)?,
@@ -233,16 +235,14 @@ fn gate_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BrowserGate> {
         expires_at_ms: row.get(14)?,
         outcome: row.get(15)?,
         approval_id: row.get(16)?,
+        decided_at_ms: row.get(17)?,
     })
 }
 
 impl Store {
     /// Creates the browser policy tables if they are missing.
     pub fn ensure_browser_tables(&self) -> Result<(), StoreError> {
-        self.conn.execute_batch(BROWSER_DDL)?;
-        self.conn
-            .execute_batch(super::queries_browser::BROWSER_LEASE_DDL)?;
-        Ok(())
+        super::schema::add_browser_tables(&self.conn)
     }
 
     /// The classes live grants cover for the agent, Identity and origin.
@@ -478,9 +478,8 @@ impl Store {
     /// any of them signs nothing and leaves no grant. A gate already expired
     /// by then is left as it is.
     ///
-    /// It closes only the gates recorded so far. A decision that checked the
-    /// lease before the revoke can still record one after this runs, so the
-    /// caller must serialize the two: see `browser_policy::decide`.
+    /// It closes only the gates recorded so far, so the caller must hold the
+    /// write transaction that revokes the lease: see `browser_policy::decide`.
     pub fn close_browser_gates_for_lease(
         &self,
         lease_id: &str,

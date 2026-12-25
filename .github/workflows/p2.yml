@@ -1,0 +1,126 @@
+name: P2
+on:
+  pull_request:
+    paths:
+      # The model, its checks and its driver.
+      - spec/p2/**
+      - spec/tools/**
+      - spec/connect/**
+      - scripts/formal-tools.sh
+      - .github/workflows/p2.yml
+      # What it models: storing, refreshing and moving an OAuth token.
+      - crates/latch/src/custody/**
+      - crates/latch/src/store/**
+      - crates/latch/src/hub/**
+      - crates/latch/src/local_clone.rs
+      - crates/latch/src/peer_transfer.rs
+      - crates/latch/src/pipe/tunnel.rs
+      - crates/latch/src/config.rs
+      - Cargo.lock
+  workflow_call: # weekly.yml, on main
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: p2-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  # The P2 models of OAuth custody (spec/p2/README.md).
+  model:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/cache@v4
+        with:
+          path: target/formal
+          key: formal-${{ runner.os }}-${{ hashFiles('scripts/formal-tools.sh', 'spec/tools/package-lock.json') }}
+      - run: sh scripts/formal-tools.sh quint
+      - name: Scenarios and random traces
+        run: |
+          eval "$(sh scripts/formal-tools.sh env)"
+          for model in p2 p2_fenced; do
+            quint typecheck "spec/p2/$model.qnt"
+            quint test "spec/p2/$model.qnt"
+            quint run "spec/p2/$model.qnt" --invariant SAFETY --max-steps 30 --max-samples 100000 --n-threads 4
+          done
+      - name: Observations are reached under SAFETY
+        # --observation exits 0 at the first trace that reaches the state; it
+        # exits non-zero if none does, if SAFETY fails first, or if the name
+        # is unknown, so none of those counts as coverage.
+        run: |
+          eval "$(sh scripts/formal-tools.sh env)"
+          reach() {
+            model=$1
+            shift
+            for o in "$@"; do
+              if ! quint run "spec/p2/$model.qnt" --invariant SAFETY --observation "$o" --max-steps 30 --max-samples 100000 --n-threads 4 > /dev/null; then
+                echo "::error::$model observation $o was not reached under SAFETY"
+                exit 1
+              fi
+              echo "$model: $o reached"
+            done
+          }
+          reach p2 moved heldBehind gotBack calledOffTooLate lateAndRefused cameBack
+          reach p2_fenced undecided takenUnread calledOff cancelledTooLate cameBack
+      - name: SAFETY holds in every state
+        # TLC visits every state within the models' bounds, with no limit on
+        # the number of steps.
+        run: |
+          eval "$(sh scripts/formal-tools.sh env)"
+          for model in p2 p2_fenced; do
+            log="$RUNNER_TEMP/$model.log"
+            status=0
+            quint verify "spec/p2/$model.qnt" --invariant SAFETY --backend tlc > "$log" 2>&1 || status=$?
+            tail -8 "$log"
+            # A pass is Quint's own "ok", with TLC having no state left to visit.
+            if [ "$status" != 0 ] || ! grep -q "^\[ok\] No violation found" "$log" || ! grep -q " 0 states left on queue" "$log"; then
+              echo "::error::SAFETY was not shown for every state of $model"
+              exit 1
+            fi
+          done
+      # Each mutant breaks one rule; the checks above must catch all.
+      - name: Every mutant is caught
+        run: |
+          eval "$(sh scripts/formal-tools.sh env)"
+          node spec/p2/mutants.mjs
+  # Quint Connect: P2 traces replayed against latch's two ways of moving a
+  # token. The scripted scenarios run with latch's own tests.
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/cache@v4
+        with:
+          path: target/formal
+          key: formal-${{ runner.os }}-${{ hashFiles('scripts/formal-tools.sh', 'spec/tools/package-lock.json') }}
+      - run: sh scripts/formal-tools.sh quint
+      - uses: dtolnay/rust-toolchain@stable
+      # The pinned seed's traces reach every path, so coverage is required of
+      # them; the random traces explore and their coverage is reported.
+      - name: Replay 200 traces from the pinned seed, and 200 random ones
+        run: |
+          eval "$(sh scripts/formal-tools.sh env)"
+          for test in p2_pinned_traces p2_random_traces; do
+            log="$RUNNER_TEMP/$test.log"
+            rc=0
+            QUINT_VERBOSE=1 cargo test --locked -p latch-connect --test p2 -- --ignored --exact "$test" --nocapture > "$log" 2>&1 || rc=$?
+            # A summary for the job log; the full log is checked below.
+            grep -E "Generating|Reproduce|test result|panicked" "$log" || true
+            if [ "$rc" != 0 ]; then
+              tail -200 "$log"
+              echo "::error::the P2 replay $test exited with $rc"
+              exit 1
+            fi
+            case $test in
+              *pinned*) node spec/p2/replay-check.mjs "$log" 200 --cover ;;
+              *) node spec/p2/replay-check.mjs "$log" 200 ;;
+            esac
+          done

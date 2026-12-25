@@ -116,7 +116,8 @@ impl McpRouter {
             RouteKey::parse(route).map_err(|e| McpError::Config(format!("invalid route: {e}")))?;
         let tool_name =
             ToolName::parse(tool).map_err(|e| McpError::Config(format!("invalid tool: {e}")))?;
-        let (route_cfg, slot) = self.route_snapshot(route).await?;
+        let session_id = session.map(SessionGrant::lease_id);
+        let (route_cfg, slot) = self.route_snapshot(route, session_id).await?;
 
         let now_ms = u64::try_from(now_unix_ms()).unwrap_or(0);
         let pk = PublicKeyBytes(self.local_root_key.verifying_key().to_bytes());
@@ -184,7 +185,10 @@ impl McpRouter {
             self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start);
             Err(why)
         };
-        let catalog = match self.catalog_tools(route, &route_cfg, &slot).await {
+        let catalog = match self
+            .catalog_tools(route, session_id, &route_cfg, &slot)
+            .await
+        {
             Ok(catalog) => catalog,
             Err(why @ McpError::CatalogRefused(_)) => return refused(why),
             Err(e) => return Err(e),
@@ -305,7 +309,10 @@ impl McpRouter {
                         approved = true;
                         // The approval may have taken long: it stands only for the tool as it
                         // was when it was asked for.
-                        let now = match self.catalog_tools(route, &route_cfg, &slot).await {
+                        let now = match self
+                            .catalog_tools(route, session_id, &route_cfg, &slot)
+                            .await
+                        {
                             Ok(now) => now,
                             Err(why) => return refused(why),
                         };
@@ -391,7 +398,7 @@ impl McpRouter {
             .catalog
             .lock()
             .await
-            .get(route)
+            .get(&(route.to_owned(), route_cfg.listed_for(session_id)))
             .is_some_and(|current| std::sync::Arc::ptr_eq(current, &slot))
         {
             self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start);

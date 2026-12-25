@@ -15,7 +15,7 @@ pub(crate) mod mock_s3;
 pub(crate) mod mock_sts;
 mod route;
 mod sigv4;
-mod store;
+pub(crate) mod store;
 mod sts_xml;
 mod trust;
 

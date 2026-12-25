@@ -1,6 +1,5 @@
 //! MCP Events (SEP-3415) requests to a pooled stdio server.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -58,7 +57,7 @@ impl StdioMcpPool {
                         };
                         let process = match unused {
                             Some(process) => process,
-                            None => StdioProcess::spawn_and_init(route_key, cfg, Arc::clone(&ring))
+                            None => self.start(route_key, session, cfg, &ring)
                                 .await
                                 .map_err(|e| Refused::failed(&e.to_string()))?,
                         };

@@ -11,6 +11,14 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - A profile can expose only read-only tools (`read_only_tools`) and virtual tools: another tool under a new name with some arguments fixed (`[[profiles.<name>.virtual_tools]]`). See [agent setup](docs/AGENT-SETUP.md#expose-only-the-tools-a-job-needs).
 - `latch log` shows the tool behind each MCP call.
 - `latch doctor` shows the scheduled update channel, and reports when another install replaced the binary and stopped updates. `auto-update.py enable --adopt` resumes them.
+- The Hub's inbox opens a step only you can do, such as signing in, at that step in the relay viewer.
+- `latch mcp serve --agent <name>` says which agent the session is for. Browser grants are per agent, so a session without a name gets no browser.
+- latch signs browser leases for MCP servers on the lease channel (`lease_channel`): up to an hour each, only for an agent you granted a browser. Revoking the session or the grant cuts the leases already issued.
+- A browser adapter that latch did not start can ask the daemon for a lease on `lease.sock`, for an agent granted with `latch browser grant --direct`.
+- `latch browser grant <agent> --identity 'jobs-*'` covers every browser Identity whose name starts with `jobs-`, including later ones. Revoking one of them takes the prefix out of the grant. See [agent setup](docs/AGENT-SETUP.md).
+- `latch browser trust <key>` pins a Browser Relay host's public key and `latch browser untrust <key ID>` removes it. `latch browser key` prints latch's own, for the relay host to pin.
+- A Browser Relay host whose key you pinned keeps a channel to the daemon on `provider.sock`. latch sends it a heartbeat every 5 seconds and each revoke as it happens, and answers with the ones it missed. It decides each action the relay host asks about, from the browser policy and the lease, and sends your answer to one that had to wait for you. It records how each one ended, with the Job Harness session it was for when the relay host says so.
+- `latch gate` lists and answers browser requests too. `--remember` also allows the same action there for 30 days.
 - `latch login --client-secret-stdin` signs in with an OAuth client registered in advance that has a secret, as Google and Slack require. The secret is sealed with the sign-in and sent with every refresh. `latch import mcporter` names the servers whose secret must be entered this way. See [agent setup](docs/AGENT-SETUP.md#connect-mcp-servers).
 
 ### Changed
@@ -31,7 +39,11 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - A Hub no longer forwards a caller's `proxy-authorization`, `x-api-key` or `x-goog-api-key` headers, as the laptop proxy already did.
 - Once a lease is revoked, latch writes no more of a response, including chunks queued for a client that had stopped reading or that came from a Hub, and makes no further OIDC provider call: an exchange in flight is abandoned. A request refused that way answers 403 `lease revoked`, not 502. A response whose client never reads is closed within about a second of the revoke, on the laptop and on a Hub; other streams on the same HTTP/2 connection stay open.
 - An approval of a gated HTTP request covers its query, its forwarded headers and the user a Hub request acts for (`x-latch-obo-user`), as well as its route, method, path and body. Before, approving `GET /a?v=1` also approved `GET /a?v=2`. The approval card shows the query and that user. Both proxies now forward only the caller headers the kernel allows (`AllowedHeaders`), and refuse a request whose headers it rejects with 400. The laptop sends its Hub only those headers and `x-latch-obo-user`, keeping repeated headers. HTTP approvals pending when you upgrade never match a request again: the request waits on a new gate. MCP approvals are unchanged.
+- A move of an OAuth login that breaks half-way can no longer leave two machines, or none, with a login that works. The login is held here until the other machine says whether it took it, and repeating the command settles it. `latch doctor` and the new `latch custody` show a held login. Both machines need this version: a login does not move to or from an older one, which is told to update; API keys and settings still copy with `latch send`, and to an older Hub. An older laptop's `latch push` that includes a login is refused whole, and so is its `latch login --hub`.
+- A Hub that can't save a pushed route to `hub.toml`, as when the file is mounted into a container by itself, stores nothing of the push and says so. Before, it kept the credential with no route to it. A push that changes only credentials no longer rewrites `hub.toml`.
+- Moving an OAuth token (`latch push`, `latch send --move-oauth`, `latch backup --move-oauth`) no longer races with a refresh of it. Before, a refresh during the move left neither machine with a token that worked. `latch send` now reads the token when the receiver pairs, a store stopped by another change is an error, and a token this machine could not delete is reported as not moved, with exit code 1.
 - Edge installs the newest commit on `main` that passed CI. Before, it waited for the very latest commit, so a busy `main` could hold updates back for hours. Re-run `auto-update.py enable` to get this.
+- At the default level, a remembered browser approval covers only what was approved: allowing an agent to open pages on a site no longer lets it type there, or the reverse. At `strict`, any grant for a site still counts.
 - `latch up` waits up to 15 s for a daemon that is still starting, as on a busy machine. Before, it reported an error after 2 s although the daemon then came up.
 
 ### Security
@@ -53,6 +65,7 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - `ungated_listing` lets a gated dispatcher tool's bare `{}` call, which lists its operations, skip the gate. It is opt-in per tool and counts toward `ungated_limits`.
 
 ### Fixed
+- A call no longer fails with "database is locked" because the disk is slow: the daemon and the Hub keep their store open. Before, each request could be the last to close it, which locks out the others until the disk has caught up.
 - A newer CLI can no longer migrate an existing managed database ahead of the daemon. Migrations save a private SQLite snapshot first.
 
 ## [0.2.0] - 2026-12-16

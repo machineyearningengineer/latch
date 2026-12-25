@@ -1,6 +1,7 @@
 //! Quiet, literal CLI command dispatch for `latch`.
 
 mod browser;
+mod custody;
 mod doctor;
 mod hub;
 mod hub_ops;
@@ -62,6 +63,7 @@ pub async fn dispatch(args: Vec<String>) -> ExitCode {
         "spend" => spend::command(&args[1..], false).await,
         "top" => cmd_top(&args[1..]).await,
         "revoke" => revoke::cmd_revoke(&args[1..]).await,
+        "custody" => custody::command(&args[1..]).await,
         "trust" => cmd_trust(&args[1..]).await,
         "add" => cmd_add(&args[1..]).await,
         "gate" => cmd_gate(&args[1..]).await,
@@ -70,7 +72,7 @@ pub async fn dispatch(args: Vec<String>) -> ExitCode {
         "grant" => cmd_grant(&args[1..]).await,
         "pull" => sync::cmd_hub_pull(&args[1..]).await,
         "push" => sync::cmd_hub_push(&args[1..]).await,
-        "backup" => sync::cmd_local_backup(&args[1..]),
+        "backup" => sync::cmd_local_backup(&args[1..]).await,
         "restore" => sync::cmd_local_restore(&args[1..]),
         "send" => sync::cmd_send(&args[1..]).await,
         "receive" => sync::cmd_receive(&args[1..]).await,
@@ -697,12 +699,12 @@ fn print_usage() {
            {app} mcp <list|call|serve|nanocode> [--servers <a,b>] [--profile <name>] [--compact] [--json]\n  \
            {app} login <server> [--hub <alias>] [--url <url>] [--client-secret-stdin]\n  \
            {app} gate --enroll | --unenroll\n  \
-           {app} gate [gate-id] [--deny] [--yes] [-v] [--json]\n  \
-           {app} revoke <route|lease-id>\n  {app} browser [grant <agent> --identity <a,b> [--observe] [--direct] [--days <n>] | revoke <lease|agent|identity> <name>]\n  \
+           {app} gate [gate-id] [--deny] [--yes] [--remember] [-v] [--json]\n  \
+           {app} revoke <route|lease-id>\n  {app} browser [grant <agent> --identity <a,b,prefix*> [--observe] [--direct] [--days <n>] | revoke <lease|agent|identity> <name> | key | trust <relay host public key> | untrust <key ID>]\n  \
            {app} trust [--revoke] [path]\n\n\
          Clone & Inspect:\n  \
            {app} backup <file> [--move-oauth] | restore <file> [--replace]\n  \
-           {app} send [--move-oauth] | receive <code>@<host:port> [--replace]\n  \
+           {app} send [--move-oauth] | receive <code>@<host:port> [--replace]\n  {app} custody [take-back <route>]\n  \
            {app} spend [--by agent] [--tree | --pending | --settle <operation> <amount>] [--json]\n  {app} doctor [--hubs] [--tools] | top [--json] | log <route> [--limit N] [--stderr] | import mcporter\n\n\
          Remote Hub:\n  \
            {app} up <code>@<host> | --oidc --hub <url> | --grant-stdin | --grant-file <path>\n  \
