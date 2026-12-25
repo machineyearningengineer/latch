@@ -241,6 +241,13 @@ mod tests {
                   "auth": "oauth",
                   "oauthClientId": "cid-2",
                   "oauthClientSecret": "hush-import"
+                },
+                "signed": {
+                  "baseUrl": "https://signed.example.com/mcp",
+                  "auth": "oauth",
+                  "oauthClientId": "cid-3",
+                  "oauthTokenEndpointAuthMethod": "private_key_jwt",
+                  "oauthClientSecret": "hush-import"
                 }
               }
             }"#,
@@ -249,7 +256,7 @@ mod tests {
 
         let paths = StatePaths::from_root(dir.join("state"), None);
         let report = import_mcporter(&paths, &src).unwrap();
-        assert_eq!(report.imported.len(), 4);
+        assert_eq!(report.imported.len(), 5);
         assert!(report.skipped.is_empty());
         assert_eq!(report.needs_client_secret, vec!["search"]);
         let saved = std::fs::read_to_string(&paths.config_file).unwrap();

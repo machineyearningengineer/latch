@@ -7,7 +7,8 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use reqwest::RequestBuilder;
-use serde::Deserialize;
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer};
 use zeroize::Zeroizing;
 
 use crate::custody::crypto::MasterKey;
@@ -26,6 +27,8 @@ const MAX_ERROR_CHARS: usize = 300;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SecretSource {
     Absent,
+    /// The route's method sends no secret, so entering one cannot help.
+    Unusable,
     Entered,
     Stored,
 }
@@ -51,7 +54,7 @@ impl StaticClientAuth {
             SecretSource::Stored => {
                 "the stored client secret was used; if it changed, repeat the login with"
             }
-            SecretSource::Entered => return CustodyError::OAuth(msg),
+            SecretSource::Unusable | SecretSource::Entered => return CustodyError::OAuth(msg),
         };
         CustodyError::OAuth(format!("{msg}; {hint} --client-secret-stdin"))
     }
@@ -79,7 +82,7 @@ pub(crate) fn static_client_auth(
                     .to_owned(),
             ));
         }
-        return Ok(public(NONE));
+        return Ok(public(NONE, SecretSource::Unusable));
     }
 
     let (secret, source) = if let Some(secret) = entered {
@@ -92,7 +95,10 @@ pub(crate) fn static_client_auth(
             SecretSource::Entered,
         )
     } else {
-        return Ok(public(configured.unwrap_or(NONE)));
+        return Ok(match configured {
+            Some(method) => public(method, SecretSource::Unusable),
+            None => public(NONE, SecretSource::Absent),
+        });
     };
     Ok(StaticClientAuth {
         method: secret_method(
@@ -105,11 +111,11 @@ pub(crate) fn static_client_auth(
     })
 }
 
-fn public(method: &str) -> StaticClientAuth {
+fn public(method: &str, source: SecretSource) -> StaticClientAuth {
     StaticClientAuth {
         secret: None,
         method: method.to_owned(),
-        source: SecretSource::Absent,
+        source,
     }
 }
 
@@ -188,6 +194,15 @@ pub(crate) fn token_request<'a>(
 
 fn form_encode(raw: &str) -> Zeroizing<String> {
     Zeroizing::new(url::form_urlencoded::byte_serialize(raw.as_bytes()).collect())
+}
+
+/// Reads an `access_token`, which is no login when it is empty.
+pub(crate) fn non_empty_token<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let token = String::deserialize(d)?;
+    if token.is_empty() {
+        return Err(D::Error::custom("empty access_token"));
+    }
+    Ok(token)
 }
 
 /// An error a token endpoint gave as JSON (RFC 6749 section 5.2). Slack answers these with
@@ -277,6 +292,16 @@ mod tests {
         assert_eq!(secret_method(None, None).unwrap(), BASIC);
         assert!(secret_method(None, Some(&list(&["private_key_jwt"]))).is_err());
         assert!(secret_method(Some("private_key_jwt"), None).is_err());
+    }
+
+    #[test]
+    fn a_secret_is_suggested_only_where_login_can_send_one() {
+        let hint = |source| {
+            let refused = CustodyError::OAuth("HTTP 401".to_owned());
+            public(NONE, source).explain(refused).to_string()
+        };
+        assert!(hint(SecretSource::Absent).contains("--client-secret-stdin"));
+        assert!(!hint(SecretSource::Unusable).contains("--client-secret-stdin"));
     }
 
     #[test]

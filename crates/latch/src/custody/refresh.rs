@@ -10,7 +10,7 @@ use serde::Deserialize;
 use url::Url;
 use zeroize::Zeroizing;
 
-use crate::custody::client_auth::{TokenError, token_request};
+use crate::custody::client_auth::{TokenError, non_empty_token, token_request};
 use crate::custody::crypto::MasterKey;
 use crate::custody::http::{build_safe_client, validate_outbound_url};
 use crate::custody::oauth::now_unix_ms;
@@ -33,6 +33,7 @@ pub const REFRESH_DRAIN: Duration = Duration::from_secs(45);
 
 #[derive(Deserialize)]
 struct RefreshResponse {
+    #[serde(deserialize_with = "non_empty_token")]
     access_token: String,
     refresh_token: Option<String>,
     expires_in: Option<u64>,

@@ -117,6 +117,11 @@ impl AuthPrompt for NonInteractivePrompt {
     }
 }
 
+fn is_yes(answer: &str) -> bool {
+    let answer = answer.trim();
+    answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes")
+}
+
 /// Interactive browser prompt used exclusively by `latch login <server>`.
 #[derive(Debug, Default)]
 pub struct InteractiveBrowserPrompt;
@@ -136,7 +141,7 @@ impl AuthPrompt for InteractiveBrowserPrompt {
         let _ = write!(err, "Continue? [y/N] ");
         let mut answer = String::new();
         std::io::stdin().read_line(&mut answer)?;
-        if matches!(answer.trim(), "y" | "Y" | "yes") {
+        if is_yes(&answer) {
             Ok(())
         } else {
             Err(CustodyError::OAuth(
@@ -172,5 +177,16 @@ impl AuthPrompt for InteractiveBrowserPrompt {
             return Err(CustodyError::OAuth("empty client secret".to_owned()));
         }
         Ok(secret)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_yes;
+
+    #[test]
+    fn only_a_clear_yes_sends_the_secret() {
+        assert!(["y\n", "Y\r\n", "yes\n", "Yes"].into_iter().all(is_yes));
+        assert!(!["", "\n", "n\n", "no", "yn", "ok"].into_iter().any(is_yes));
     }
 }

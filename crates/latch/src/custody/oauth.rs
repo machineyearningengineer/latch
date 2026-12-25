@@ -13,7 +13,7 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use crate::custody::client_auth::{
-    self, SecretSource, TokenError, static_client_auth, token_request,
+    self, SecretSource, TokenError, non_empty_token, static_client_auth, token_request,
 };
 use crate::custody::crypto::MasterKey;
 use crate::custody::http::{build_safe_client, validate_outbound_url};
@@ -61,6 +61,7 @@ struct DcrResponse {
 
 #[derive(Deserialize)]
 struct TokenEndpointResponse {
+    #[serde(deserialize_with = "non_empty_token")]
     access_token: String,
     refresh_token: Option<String>,
     expires_in: Option<u64>,

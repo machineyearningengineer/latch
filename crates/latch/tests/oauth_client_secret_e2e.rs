@@ -592,6 +592,14 @@ async fn an_answer_with_http_200_is_judged_by_what_it_holds() {
     assert!(matches!(err, CustodyError::OAuth(_)), "{err}");
     p.rules.lock().unwrap().busy = None;
     assert_eq!(m.refresh().await.unwrap(), b"at-3");
+
+    // An empty token is no login and does not replace the one there is.
+    p.rules.lock().unwrap().extra = Some(("access_token", ""));
+    assert!(m.refresh().await.is_err());
+    assert_eq!(m.tokens().unwrap().access_token, "at-3");
+    let fresh = Machine::new(&resource(&p), static_client());
+    assert!(fresh.login(&p, None, None).await.is_err());
+    assert!(fresh.tokens().is_none());
 }
 
 #[tokio::test]
