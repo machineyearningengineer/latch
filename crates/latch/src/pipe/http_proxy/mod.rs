@@ -18,7 +18,6 @@ use http::header::{
     AUTHORIZATION, CONTENT_TYPE, COOKIE, HOST, ORIGIN, REFERER, SET_COOKIE, WWW_AUTHENTICATE,
 };
 use http::{Request, Response, StatusCode};
-use http_body_util::BodyExt;
 use hyper::body::{Frame, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
@@ -46,8 +45,6 @@ use crate::pipe::http_proxy::leases::ActiveLease;
 use crate::pipe::http_proxy::stalled::{StreamExecutor, until_stalled};
 use crate::presets::{TokenUsage, extract_usage};
 use crate::store::m2::BudgetScopeKind;
-
-const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 const FORBIDDEN_BROWSER_HEADERS: &[&str] = &[
     "origin",
@@ -171,13 +168,11 @@ async fn handle_request(
     };
 
     let caller_headers = req.headers().clone();
-    let Ok(collected) = req.into_body().collect().await else {
-        return error_response(StatusCode::BAD_REQUEST, "failed reading request body");
+    let read = crate::body::read(req.into_body(), "request body", crate::body::PROXIED);
+    let body_bytes = match read.await {
+        Ok(body) => body,
+        Err((status, msg)) => return error_response(status, &msg),
     };
-    let body_bytes = collected.to_bytes();
-    if body_bytes.len() > MAX_HTTP_BODY_BYTES {
-        return error_response(StatusCode::PAYLOAD_TOO_LARGE, "request body exceeds 16 MiB");
-    }
 
     // What is forwarded is what is authorized: the digest binds the query
     // and these headers, and dispatch reads both back from the hop (#62).

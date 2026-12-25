@@ -4,6 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -17,18 +18,21 @@ use hyper::client::conn::http2::{self, SendRequest};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
-use latch::config::StatePaths;
+use latch::config::{RouteConfig, StatePaths, UserConfig};
 use latch::custody::crypto::MasterKey;
 use latch::custody::oauth::now_unix_ms;
 use latch::hub::dpop::create_dpop_proof;
 use latch::hub::server::{RunningHub, send_hub_ctl, start_hub_server};
 use latch::hub::state::{HubCtlRequest, HubCtlResponse};
 use latch::hub::tls::build_hub_client_config;
-use latch::pipe::http_proxy::ProxyBody;
+use latch::pipe::http_proxy::{
+    HttpProxyState, MintLeaseRequest, MintedLease, ProxyBody, bind_http_proxy,
+};
 use latch::pipe::tunnel::pair_with_hub;
-use latch_kernel::{CaveatSpec, LeaseId, PublicKeyBytes, RouteScope};
+use latch::run::build_http_policy;
+use latch_kernel::{CaveatSpec, LeaseId, PublicKeyBytes, RouteKey, RouteScope};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 /// The other end of a request body: dropping it finishes the body.
 pub type Rest = mpsc::Sender<Result<Frame<Bytes>, std::io::Error>>;
@@ -208,6 +212,91 @@ allow_loopback = true
             .uri(url)
             .header("authorization", format!("DPoP {}", lease.chain))
             .header("dpop", proof)
+            .body(body)
+            .unwrap()
+    }
+}
+
+/// A laptop's proxy, with the route `api`.
+pub struct Laptop {
+    pub state: Arc<HttpProxyState>,
+    proxy: SocketAddr,
+    _stop: watch::Sender<bool>,
+    _dir: tempfile::TempDir,
+}
+
+impl Laptop {
+    pub async fn start() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StatePaths::from_root(dir.path().join("s"), Some(dir.path().join("k")));
+        std::fs::create_dir_all(&paths.root).unwrap();
+        let mut config = UserConfig::default();
+        let route: RouteConfig = serde_json::from_value(serde_json::json!({
+            "kind": "http",
+            "url": format!("http://{}", upstream().await),
+            "allow_loopback": true,
+        }))
+        .unwrap();
+        config.routes.insert("api".to_owned(), route);
+        config.save(&paths.config_file).unwrap();
+        let state = HttpProxyState::new(paths, MasterKey::generate().unwrap()).unwrap();
+        let (stop, stopped) = watch::channel(false);
+        let any = SocketAddr::from(([127, 0, 0, 1], 0));
+        let (proxy, _task) = bind_http_proxy(any, Arc::clone(&state), stopped)
+            .await
+            .unwrap();
+        Self {
+            state,
+            proxy,
+            _stop: stop,
+            _dir: dir,
+        }
+    }
+
+    /// A lease on the route for `ttl_ms`.
+    pub fn lease(&self, ttl_ms: u64) -> MintedLease {
+        let route = RouteKey::parse("api").unwrap();
+        let routes = std::slice::from_ref(&route);
+        let policy = build_http_policy(routes, &[], &[], &BTreeSet::new(), None, true).unwrap();
+        self.state
+            .mint_lease(MintLeaseRequest {
+                routes: vec![route],
+                hub_alias: None,
+                ephemeral_hub_session: None,
+                policy,
+                budget_micros: None,
+                ttl_ms,
+                needs: BTreeSet::new(),
+                repo_scope_id: None,
+                repo_budget_micros: None,
+                gate_wait_timeout: None,
+            })
+            .unwrap()
+    }
+
+    /// A new connection to the proxy.
+    pub async fn dial(&self) -> SendRequest<ProxyBody> {
+        let tcp = TcpStream::connect(self.proxy).await.unwrap();
+        let (client, conn) = http2::handshake(TokioExecutor::new(), TokioIo::new(tcp))
+            .await
+            .unwrap();
+        tokio::spawn(conn);
+        client
+    }
+
+    /// A request to `path` on the route's upstream.
+    pub fn request(
+        &self,
+        lease: &MintedLease,
+        method: &str,
+        path: &str,
+        body: ProxyBody,
+    ) -> Request<ProxyBody> {
+        let url = format!("http://{}/l/{}/up/local/api{path}", self.proxy, lease.token);
+        Request::builder()
+            .method(method)
+            .uri(url)
+            .header("host", self.proxy.to_string())
             .body(body)
             .unwrap()
     }

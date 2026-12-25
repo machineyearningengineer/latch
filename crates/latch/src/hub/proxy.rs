@@ -12,7 +12,6 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, COOKIE, ORIGIN, REFERER, SET_COOKIE, WWW_AUTHENTICATE};
 use http::{HeaderMap, Request, Response, StatusCode};
-use http_body_util::BodyExt;
 use hyper::body::{Frame, Incoming};
 use latch_kernel::{
     CanonicalPath, EvalContext, HttpMethod, PublicKeyBytes, RequestFrame, RequestTarget, RouteKey,
@@ -34,8 +33,6 @@ use crate::presets::{TokenUsage, extract_usage};
 use crate::store::m2::BudgetScopeKind;
 use crate::store::{NewEvent, Store};
 pub(crate) use revoke::wait_hub_revoked;
-
-const MAX_HUB_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 /// Authenticated Hub request context verified via `LeaseChain` + RFC 9449 `DPoP`.
 pub struct AuthenticatedHubCaller {
@@ -195,13 +192,10 @@ pub async fn handle_hub_upstream_proxy(
         return json_error(StatusCode::BAD_REQUEST, "disallowed path or traversal");
     };
 
-    let Ok(collected) = req.into_body().collect().await else {
-        return json_error(StatusCode::BAD_REQUEST, "failed reading body");
+    let body_bytes = match crate::body::read(req.into_body(), "body", crate::body::PROXIED).await {
+        Ok(body) => body,
+        Err((status, msg)) => return json_error(status, &msg),
     };
-    let body_bytes = collected.to_bytes();
-    if body_bytes.len() > MAX_HUB_BODY_BYTES {
-        return json_error(StatusCode::PAYLOAD_TOO_LARGE, "body exceeds 16 MiB");
-    }
 
     let cfg = state.current_config();
     let Some(route_cfg) = cfg.route(route_key.as_str()).cloned() else {

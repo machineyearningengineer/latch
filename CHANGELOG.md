@@ -67,6 +67,7 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - `latch hub backup` and `latch hub restore` list what the archive leaves out: `hub.toml` and what it names, the Hub's own TLS files, custom presets and the inbox's notification key. The archive itself is unchanged. See [What a backup leaves out](docs/HUB.md#what-a-backup-leaves-out).
 - `latch hub backup` replaces the last archive only once the new one is complete. Before, a backup that failed part way, as on a full disk, left a broken file in its place. The disk now needs room for both. An archive mounted as a single file, in a folder latch can't write to, or on a network share that can't confirm a write is still overwritten in place.
 - A Hub reads at most 64 KiB of a pairing or `latch up --oidc` request and 1 MiB of a webhook, and answers HTTP 413 to a longer one.
+- A proxied request over 16 MiB is refused as soon as it passes the limit, on a laptop and on a Hub.
 
 ### Fixed
 - A push to a Hub changes only its own routes in `hub.toml`. Before, it wrote the whole file again, which removed every comment and every setting this version does not know. While `hub.toml` has a mistake in it, a push that adds or changes a route is refused. Before, it replaced the file.

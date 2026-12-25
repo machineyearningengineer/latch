@@ -7,7 +7,7 @@ mod support;
 use http::{Request, StatusCode};
 use latch::hub::webhooks::sign_webhook_body;
 use latch::pipe::http_proxy::ProxyBody;
-use support::{Paired, ask, unfinished};
+use support::{Laptop, Paired, ask, unfinished};
 
 const KIB: usize = 1024;
 
@@ -70,4 +70,36 @@ async fn a_large_custody_push_is_still_read() {
     let (status, text) = ask(&mut client, push).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
     assert!(text.contains("invalid push JSON"), "{text}");
+}
+
+/// Refused at the limit: the rest of the body is never waited for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hub_proxy_reads_16_mib_of_a_request() {
+    let paired = Paired::start("").await;
+    let mut client = paired.dial().await;
+    let post = |body| paired.signed(&paired.lease, "POST", "/v1/up/api/size", body);
+    let whole = post(ProxyBody::full(vec![b'x'; 16 * KIB * KIB]));
+    let (status, text) = ask(&mut client, whole).await;
+    assert_eq!((status, &*text), (StatusCode::OK, "16777216"));
+
+    let (body, _rest) = unfinished(vec![b'x'; 16 * KIB * KIB + 1]);
+    let (status, text) = ask(&mut client, post(body)).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{text}");
+    assert!(text.contains("body exceeds 16 MiB"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_laptop_proxy_reads_16_mib_of_a_request() {
+    let laptop = Laptop::start().await;
+    let lease = laptop.lease(600_000);
+    let mut client = laptop.dial().await;
+    let post = |body| laptop.request(&lease, "POST", "/size", body);
+    let whole = post(ProxyBody::full(vec![b'x'; 16 * KIB * KIB]));
+    let (status, text) = ask(&mut client, whole).await;
+    assert_eq!((status, &*text), (StatusCode::OK, "16777216"));
+
+    let (body, _rest) = unfinished(vec![b'x'; 16 * KIB * KIB + 1]);
+    let (status, text) = ask(&mut client, post(body)).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{text}");
+    assert!(text.contains("request body exceeds 16 MiB"), "{text}");
 }

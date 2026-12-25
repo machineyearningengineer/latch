@@ -10,6 +10,9 @@ const KIB: usize = 1024;
 /// The small JSON a Hub reads from callers it does not know yet: a code, a key or a token.
 pub(crate) const SMALL: usize = 64 * KIB;
 
+/// What a lease may send through a proxy in one request, on a laptop and on a Hub.
+pub(crate) const PROXIED: usize = 16 * KIB * KIB;
+
 /// Reads `body`, called `what` in the answer to a caller whose body is over `max` bytes or
 /// broke off. It stops at the limit, and does not wait for the rest.
 pub(crate) async fn read<B>(body: B, what: &str, max: usize) -> Result<Bytes, (StatusCode, String)>
@@ -41,7 +44,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_body_may_be_as_large_as_the_limit_and_no_larger() {
-        for max in [SMALL, 16 * KIB * KIB] {
+        for max in [SMALL, PROXIED] {
             let whole = read(Full::new(vec![b'x'; max].into()), "body", max).await;
             assert_eq!(whole.unwrap().len(), max);
         }
@@ -49,7 +52,7 @@ mod tests {
         let (status, message) = over(SMALL).await.unwrap_err();
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(message, "body exceeds 64 KiB");
-        let (_, message) = over(16 * KIB * KIB).await.unwrap_err();
+        let (_, message) = over(PROXIED).await.unwrap_err();
         assert_eq!(message, "body exceeds 16 MiB");
     }
 
