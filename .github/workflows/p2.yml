@@ -63,7 +63,7 @@ jobs:
               echo "$model: $o reached"
             done
           }
-          reach p2 twoAuthorities possessionLost moved movedThenRefreshed
+          reach p2 moved heldBehind gotBack calledOffTooLate lateAndRefused cameBack
           reach p2_fenced undecided takenUnread calledOff cancelledTooLate cameBack
       - name: SAFETY holds in every state
         # TLC visits every state within the models' bounds, with no limit on
@@ -105,10 +105,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # The pinned seed's traces reach every path, so coverage is required of
       # them; the random traces explore and their coverage is reported.
-      - name: Replay 100 traces from the pinned seed, then 100 random ones, each way
+      - name: Replay 200 traces from the pinned seed, and 200 random ones
         run: |
           eval "$(sh scripts/formal-tools.sh env)"
-          for test in p2_hub_pinned_traces p2_peer_pinned_traces p2_hub_random_traces p2_peer_random_traces; do
+          for test in p2_pinned_traces p2_random_traces; do
             log="$RUNNER_TEMP/$test.log"
             rc=0
             QUINT_VERBOSE=1 cargo test --locked -p latch-connect --test p2 -- --ignored --exact "$test" --nocapture > "$log" 2>&1 || rc=$?
@@ -120,7 +120,7 @@ jobs:
               exit 1
             fi
             case $test in
-              *pinned*) node spec/p2/replay-check.mjs "$log" 100 --cover ;;
-              *) node spec/p2/replay-check.mjs "$log" 100 ;;
+              *pinned*) node spec/p2/replay-check.mjs "$log" 200 --cover ;;
+              *) node spec/p2/replay-check.mjs "$log" 200 ;;
             esac
           done

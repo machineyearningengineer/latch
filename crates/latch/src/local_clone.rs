@@ -6,11 +6,11 @@
 //! - By default (`move_oauth = false`), config, scopes, profiles, custom presets, and static
 //!   `api-key` secrets are copied, while `oauth2` tokens are intentionally omitted so the target
 //!   machine runs `latch login <route>` for its own independent provider session.
-//! - With `move_oauth = true` (old laptop -> new laptop migration), `oauth2` tokens are included
-//!   and scrubbed from the source machine only after export / authenticated receiver ACK. None is
-//!   refreshed in between (`custody/moving.rs`).
+//! - With `move_oauth = true` (old laptop -> new laptop migration), `oauth2` tokens are included.
+//!   A peer transfer fences each first and deletes it once the receiver says it took it; a backup
+//!   deletes them once the archive is written (`custody/moving.rs`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::num::NonZeroU32;
 use std::path::Path;
 
@@ -18,12 +18,14 @@ use aws_lc_rs::pbkdf2;
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::config::{RouteKind, StatePaths, UserConfig};
 use crate::custody::crypto::MasterKey;
-use crate::custody::moving::{Moving, NotMoved};
+use crate::custody::moving::{Decisions, Moving, NotMoved, failed};
 use crate::custody::oauth::now_unix_ms;
+use crate::store::custody_moves::{Decision, Destination, Offered, Receiving};
 use crate::store::{Store, UpsertAccount};
 
 pub use crate::peer_transfer::{
@@ -65,6 +67,10 @@ pub struct LocalCloneBundle {
     pub oauth_routes: Vec<String>,
     #[serde(default)]
     pub oauth_secrets: Vec<ClonedSecretEntry>,
+    /// Names the transfer of each route in `oauth_secrets`, for the receiver to decide once.
+    /// An archive has none.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub transfers: HashMap<String, Uuid>,
 }
 
 /// Options controlling what gets included in a local backup or peer send.
@@ -80,7 +86,7 @@ pub struct LocalExportReport {
     pub routes_exported: usize,
     pub static_keys_exported: usize,
     pub oauth_moved: Vec<String>,
-    /// Exported, and still stored here too.
+    /// Chosen to move, and held or still in use here.
     #[serde(default)]
     pub oauth_not_moved: Vec<NotMoved>,
     pub oauth_skipped: Vec<String>,
@@ -95,7 +101,17 @@ pub struct LocalRestoreReport {
     pub static_keys_sealed: usize,
     pub oauth_restored: Vec<String>,
     pub oauth_reauth_needed: Vec<String>,
+    /// Sent by a version that can't move a login safely, and not stored.
+    #[serde(default)]
+    pub oauth_refused: Vec<String>,
     pub presets_restored: usize,
+}
+
+/// Where an export goes.
+pub(crate) enum ExportTo<'a> {
+    Archive,
+    /// Another laptop, or why it can't take a token.
+    Peer(Result<&'a Destination, &'a str>),
 }
 
 pub(crate) struct PreparedBundle {
@@ -121,11 +137,12 @@ pub(crate) fn exported_config(
 }
 
 /// Reads what is exported, OAuth tokens included if they move. Those stay locked in the returned
-/// [`Moving`], so none is refreshed before the move is settled.
+/// [`Moving`], so none is refreshed before the move is settled, and are fenced for a peer.
 pub(crate) async fn prepare_local_bundle(
     paths: &StatePaths,
     master_key: &MasterKey,
     opts: &LocalExportOptions,
+    to: ExportTo<'_>,
 ) -> Result<(PreparedBundle, Moving), String> {
     let cfg = exported_config(paths, opts)?;
     let mut moving = if opts.move_oauth {
@@ -133,8 +150,19 @@ pub(crate) async fn prepare_local_bundle(
     } else {
         Moving::default()
     };
-    let prepared = read_local_bundle(paths, master_key, &cfg, &mut moving)?;
-    Ok((prepared, moving))
+    match to {
+        ExportTo::Archive => moving.skip_fenced(paths)?,
+        ExportTo::Peer(Ok(destination)) => moving.fence(paths, destination)?,
+        ExportTo::Peer(Err(reason)) => moving.decline(reason),
+    }
+    match read_local_bundle(paths, master_key, &cfg, &mut moving) {
+        Ok(prepared) => Ok((prepared, moving)),
+        Err(e) => {
+            let unsent = moving.unsent();
+            let (moved, not_moved) = moving.settle(paths, &unsent);
+            Err(failed(&e, &moved, &not_moved))
+        }
+    }
 }
 
 fn read_local_bundle(
@@ -149,6 +177,7 @@ fn read_local_bundle(
     let mut oauth_routes = Vec::new();
     let mut oauth_secrets = Vec::new();
     let mut oauth_skipped = Vec::new();
+    let mut transfers = HashMap::new();
 
     if paths.db_file.is_file() {
         let store = Store::open(&paths.db_file).map_err(|e| e.to_string())?;
@@ -171,14 +200,22 @@ fn read_local_bundle(
                 continue;
             };
             let is_acct_oauth = acct.parsed_kind() == Some(RouteKind::Oauth2);
-            let Some(sealed) = store.get_secret(acct.id).map_err(|e| e.to_string())? else {
+            let fence = moving.offered(acct.id).cloned();
+            let sealed = match &fence {
+                Some(fence) => Some(fence.ciphertext.clone()),
+                None => {
+                    let row = store.get_secret(acct.id).map_err(|e| e.to_string())?;
+                    row.map(|r| r.ciphertext)
+                }
+            };
+            let Some(sealed) = sealed else {
                 if is_acct_oauth {
                     oauth_skipped.push(route_key.clone());
                 }
                 continue;
             };
             let plain = master_key
-                .unseal(&acct.id, &sealed.ciphertext)
+                .unseal(&acct.id, &sealed)
                 .map_err(|e| format!("failed unsealing route '{route_key}': {e}"))?;
             let secret_str = Zeroizing::new(
                 String::from_utf8(plain.as_slice().to_vec())
@@ -199,7 +236,10 @@ fn read_local_bundle(
                 if !oauth_routes.contains(route_key) {
                     oauth_routes.push(route_key.clone());
                 }
-                if moving.sends(acct.id, &sealed.ciphertext) {
+                if let Some(fence) = fence {
+                    transfers.insert(route_key.clone(), fence.transfer_id);
+                    oauth_secrets.push(entry);
+                } else if moving.copies(acct.id, &sealed) {
                     oauth_secrets.push(entry);
                 } else {
                     oauth_skipped.push(route_key.clone());
@@ -219,6 +259,7 @@ fn read_local_bundle(
         static_secrets,
         oauth_routes,
         oauth_secrets,
+        transfers,
     };
 
     Ok(PreparedBundle {
@@ -234,6 +275,17 @@ pub fn apply_local_bundle(
     bundle: &LocalCloneBundle,
     replace_config: bool,
 ) -> Result<LocalRestoreReport, String> {
+    let applied = decide_local_bundle(paths, master_key, bundle, replace_config);
+    applied.map(|(report, _)| report)
+}
+
+/// Applies the bundle, and says what was decided about each of its transfers.
+pub(crate) fn decide_local_bundle(
+    paths: &StatePaths,
+    master_key: &MasterKey,
+    bundle: &LocalCloneBundle,
+    replace_config: bool,
+) -> Result<(LocalRestoreReport, Decisions), String> {
     if bundle.version != 1 {
         return Err(format!(
             "unsupported local clone bundle version {}",
@@ -283,18 +335,45 @@ pub fn apply_local_bundle(
 
     let presets_restored = write_presets_dir(&paths.root.join("presets"), &bundle.presets)?;
 
-    // Last, and all or none: a sender told of an error keeps every token.
-    let mut secrets = Vec::new();
+    // Last, and all or none, so that after an error every transfer can be refused.
+    let mut decisions = Decisions::new();
+    let receiving = store.receive().map_err(|e| e.to_string())?;
     for entry in bundle.static_secrets.iter().chain(&bundle.oauth_secrets) {
-        secrets.push(sealed_entry(&store, master_key, owner_id, entry, now)?);
+        let transfer_id = bundle.transfers.get(&entry.route_key).copied();
+        let transfer_id = transfer_id.filter(|_| entry.kind == "oauth2");
+        // One already decided changes nothing: the account may have another credential since.
+        if let Some(id) = transfer_id
+            && let Some(decision) = receiving.decided(id).map_err(|e| e.to_string())?
+        {
+            decisions.insert(id, decision);
+            continue;
+        }
+        let (account_id, ciphertext) = sealed_entry(&receiving, master_key, owner_id, entry, now)?;
+        match transfer_id {
+            Some(transfer_id) => {
+                let offer = Offered {
+                    transfer_id,
+                    account_id,
+                    ciphertext,
+                };
+                let decision = receiving.take(&offer, now).map_err(|e| e.to_string())?;
+                decisions.insert(transfer_id, decision);
+            }
+            None => receiving
+                .put_secret(account_id, &ciphertext, now)
+                .map_err(|e| e.to_string())?,
+        }
     }
-    store
-        .put_secrets(&secrets, now)
-        .map_err(|e| e.to_string())?;
+    receiving.commit().map_err(|e| e.to_string())?;
+    let refused = |route: &str| {
+        let id = bundle.transfers.get(route);
+        id.and_then(|id| decisions.get(id)) == Some(&Decision::Refused)
+    };
     let oauth_restored: Vec<String> = bundle
         .oauth_secrets
         .iter()
         .map(|entry| entry.route_key.clone())
+        .filter(|route| !refused(route))
         .collect();
 
     let restored_set: BTreeSet<&str> = oauth_restored.iter().map(String::as_str).collect();
@@ -305,24 +384,26 @@ pub fn apply_local_bundle(
         .cloned()
         .collect();
 
-    Ok(LocalRestoreReport {
+    let report = LocalRestoreReport {
         routes_restored: incoming_cfg.routes.len(),
         static_keys_sealed: bundle.static_secrets.len(),
         oauth_restored,
         oauth_reauth_needed,
+        oauth_refused: Vec::new(),
         presets_restored,
-    })
+    };
+    Ok((report, decisions))
 }
 
 /// The entry's account, and its secret sealed for that account.
 fn sealed_entry(
-    store: &Store,
+    receiving: &Receiving<'_>,
     master_key: &MasterKey,
     owner_id: [u8; 16],
     entry: &ClonedSecretEntry,
     now: i64,
 ) -> Result<([u8; 16], Vec<u8>), String> {
-    let acct = store
+    let acct = receiving
         .upsert_account(&UpsertAccount {
             owner_id,
             route_key: &entry.route_key,
@@ -351,7 +432,8 @@ pub async fn create_local_backup(
     if passphrase.len() < 12 {
         return Err("passphrase must be at least 12 characters".to_owned());
     }
-    let (prepared, moving) = prepare_local_bundle(paths, master_key, opts).await?;
+    let (prepared, moving) =
+        prepare_local_bundle(paths, master_key, opts, ExportTo::Archive).await?;
     let plaintext = Zeroizing::new(
         serde_json::to_vec(&prepared.bundle).map_err(|e| format!("encode failed: {e}"))?,
     );
@@ -397,7 +479,7 @@ pub async fn create_local_backup(
         let _ = std::fs::set_permissions(out_file, std::fs::Permissions::from_mode(0o600));
     }
 
-    let (oauth_moved, oauth_not_moved) = moving.settle(paths, |_| true);
+    let (oauth_moved, oauth_not_moved) = moving.delete_copied(paths);
 
     Ok(LocalExportReport {
         routes_exported: count_routes_in_toml(&prepared.bundle.config_toml),

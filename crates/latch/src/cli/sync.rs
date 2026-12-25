@@ -228,6 +228,7 @@ pub async fn push_api_key_to_hub_cli(
         issuer: None,
         token_origin: None,
         config_json: "{}".to_owned(),
+        transfer_id: None,
     };
     match push_single_route_to_hub(paths, master_key, hub_alias, spec).await {
         Ok(resp) => {
@@ -368,6 +369,7 @@ pub async fn cmd_login_to_hub(
             issuer: updated_acct.issuer,
             token_origin: updated_acct.token_origin,
             config_json: updated_acct.config_json,
+            transfer_id: None,
         };
         push_single_route_to_hub(&paths, &mk, hub_alias, spec).await
     }
@@ -636,7 +638,15 @@ pub async fn cmd_receive(args: &[String]) -> ExitCode {
     match receive_peer_transfer(&target, &paths, &mk, replace).await {
         Ok(report) => {
             print_restore_report(&report, as_json);
-            ExitCode::SUCCESS
+            if report.oauth_refused.is_empty() {
+                return ExitCode::SUCCESS;
+            }
+            eprintln!(
+                "error: not moved: {}. The other machine runs an older {app}, which can't move a login safely, and keeps it. Update {app} there, then send again",
+                report.oauth_refused.join(", "),
+                app = brand::APP_NAME
+            );
+            ExitCode::from(1)
         }
         Err(e) => {
             eprintln!("error: {e}");
@@ -645,7 +655,7 @@ pub async fn cmd_receive(args: &[String]) -> ExitCode {
     }
 }
 
-/// Fails, naming each route, if a token was sent and is still stored here.
+/// Fails, naming each route, if a token was to move and is still here.
 fn moved_or_not(kept: &[NotMoved]) -> ExitCode {
     for token in kept {
         eprintln!("error: '{}' was not moved: {}", token.route, token.reason);
