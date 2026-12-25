@@ -52,7 +52,7 @@ pub(super) async fn read_body(
 
 /// A stream body for a Hub lease, cut at its revoke or at `expires` (Unix
 /// ms), whether or not the client is reading.
-pub(super) fn hub_body(
+pub(crate) fn hub_body(
     state: &Arc<HubState>,
     root_id: [u8; 16],
     lineage: Vec<[u8; 16]>,

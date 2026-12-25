@@ -32,7 +32,7 @@ use crate::pipe::http_proxy::helpers::{expired, wait_ended};
 use crate::presets::{TokenUsage, extract_usage};
 use crate::store::m2::BudgetScopeKind;
 use crate::store::{NewEvent, Store};
-pub(crate) use revoke::wait_hub_revoked;
+pub(crate) use revoke::{hub_body, wait_hub_revoked};
 
 /// Authenticated Hub request context verified via `LeaseChain` + RFC 9449 `DPoP`.
 pub struct AuthenticatedHubCaller {
@@ -739,7 +739,7 @@ pub async fn handle_hub_upstream_proxy(
 
     // Frames already queued when the lease ends are never written (P1 #77).
     resp_builder
-        .body(revoke::hub_body(&state, root_id, lineage_body, expires, rx))
+        .body(hub_body(&state, root_id, lineage_body, expires, rx))
         .unwrap_or_else(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "response build error"))
 }
 

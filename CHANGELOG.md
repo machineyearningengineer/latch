@@ -69,6 +69,7 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - A Hub reads at most 64 KiB of a pairing or `latch up --oidc` request and 1 MiB of a webhook, and answers HTTP 413 to a longer one.
 - A proxied request over 16 MiB is refused as soon as it passes the limit, on a laptop and on a Hub.
 - A request body has to arrive in time: within 10 s for pairing, `latch up --oidc`, the inbox and a passkey, 30 s for a webhook and 300 s through a proxy, or latch answers HTTP 408 (403 for a passkey). A proxied request still being sent when its lease ends is answered 403.
+- An event or revocation stream from a Hub now ends when its lease expires or is revoked. A revoked reader is sent the notice for its own lease first.
 
 ### Fixed
 - A push to a Hub changes only its own routes in `hub.toml`. Before, it wrote the whole file again, which removed every comment and every setting this version does not know. While `hub.toml` has a mistake in it, a push that adds or changes a route is refused. Before, it replaced the file.

@@ -20,5 +20,6 @@ pub mod roles;
 pub mod server;
 pub mod spake2;
 pub mod state;
+mod streams;
 pub mod tls;
 pub mod webhooks;

@@ -10,14 +10,13 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode};
-use hyper::body::{Frame, Incoming};
+use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
 use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, UnixListener, UnixStream};
-use tokio::sync::mpsc;
 use tokio_rustls::TlsAcceptor;
 use uuid::Uuid;
 
@@ -25,9 +24,7 @@ use crate::custody::oauth::now_unix_ms;
 use crate::hub::custody_ext::sync_external_vault;
 use crate::hub::dpop::ed25519_jwk_thumbprint;
 use crate::hub::oidc::verify_ci_oidc_jwt;
-use crate::hub::proxy::{
-    authenticate_dpop_request, handle_hub_upstream_proxy, json_error, wait_hub_revoked,
-};
+use crate::hub::proxy::{authenticate_dpop_request, handle_hub_upstream_proxy, json_error};
 use crate::hub::state::{HubCtlRequest, HubCtlResponse, HubState};
 use crate::hub::tls::{build_hub_server_config, load_or_generate_hub_cert};
 use crate::hub::webhooks::verify_webhook_signature;
@@ -387,10 +384,10 @@ async fn handle_hub_http(
                 crate::hub::custody_sync::handle_custody_push(req, &state, &request_url).await
             }
             (Method::GET, "/v1/events/stream") => {
-                handle_events_stream(req, state, &request_url).await
+                super::streams::events(req, state, &request_url).await
             }
             (Method::GET, "/v1/leases/revocations") => {
-                handle_revocations_stream(req, state, &request_url).await
+                super::streams::revocations(req, state, &request_url).await
             }
             (Method::POST, p) if p.starts_with("/v1/webhooks/") => {
                 let name = p.trim_start_matches("/v1/webhooks/");
@@ -538,105 +535,6 @@ async fn handle_webhook_ingest(
         .events
         .publish(&wh_cfg.event_topic, &wh_cfg.name, payload);
     json_ok(&serde_json::json!({ "accepted": true, "event_id": ev.id, "topic": ev.topic }))
-}
-
-async fn handle_events_stream(
-    req: Request<Incoming>,
-    state: Arc<HubState>,
-    request_url: &str,
-) -> Response<ProxyBody> {
-    let caller = match authenticate_dpop_request(&state, req.headers(), "GET", request_url) {
-        Ok(c) => c,
-        Err((status, msg)) => return json_error(status, &msg),
-    };
-    let topic_filter = req.uri().query().and_then(|q| {
-        q.split('&')
-            .find_map(|kv| kv.strip_prefix("topic=").map(str::to_owned))
-    });
-
-    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(32);
-    let mut sub = state.events.subscribe();
-    let mut revoke_rx = state.revoke_epoch_tx.subscribe();
-    let root_id = caller.lease.root_lease_id().0;
-    let lineage = caller.lineage;
-
-    tokio::spawn(async move {
-        let _ = tx
-            .send(Ok(Frame::data(Bytes::from_static(b": connected\n\n"))))
-            .await;
-        loop {
-            tokio::select! {
-                _ = wait_hub_revoked(&state, &mut revoke_rx, root_id, &lineage) => {
-                    break;
-                }
-                msg = sub.recv() => {
-                    match msg {
-                        Ok(ev) => {
-                            if topic_filter.as_deref().is_some_and(|t| t != ev.topic) {
-                                continue;
-                            }
-                            if let Ok(json) = serde_json::to_string(&ev) {
-                                let frame = format!("id: {}\nevent: {}\ndata: {json}\n\n", ev.id, ev.topic);
-                                if tx.send(Ok(Frame::data(Bytes::from(frame)))).await.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-            }
-        }
-    });
-
-    sse_response(rx)
-}
-
-async fn handle_revocations_stream(
-    req: Request<Incoming>,
-    state: Arc<HubState>,
-    request_url: &str,
-) -> Response<ProxyBody> {
-    let caller = match authenticate_dpop_request(&state, req.headers(), "GET", request_url) {
-        Ok(c) => c,
-        Err((status, msg)) => return json_error(status, &msg),
-    };
-    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(32);
-    let mut sub = state.revocation_bus.subscribe();
-    let root_id = caller.lease.root_lease_id().0;
-    let lineage = caller.lineage;
-
-    tokio::spawn(async move {
-        let _ = tx
-            .send(Ok(Frame::data(Bytes::from_static(b": revocations\n\n"))))
-            .await;
-        while let Ok(notice) = sub.recv().await {
-            if let Ok(json) = serde_json::to_string(&notice) {
-                let frame = format!("event: revoke\ndata: {json}\n\n");
-                if tx.send(Ok(Frame::data(Bytes::from(frame)))).await.is_err() {
-                    break;
-                }
-            }
-            if lineage
-                .iter()
-                .any(|id| state.is_lease_revoked(root_id, *id))
-            {
-                break;
-            }
-        }
-    });
-
-    sse_response(rx)
-}
-
-fn sse_response(rx: mpsc::Receiver<Result<Frame<Bytes>, std::io::Error>>) -> Response<ProxyBody> {
-    Response::builder()
-        .status(StatusCode::OK)
-        .header("content-type", "text/event-stream")
-        .header("cache-control", "no-cache")
-        .body(ProxyBody::stream(rx))
-        .unwrap_or_else(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "sse build failed"))
 }
 
 pub(super) fn json_ok(val: &serde_json::Value) -> Response<ProxyBody> {
