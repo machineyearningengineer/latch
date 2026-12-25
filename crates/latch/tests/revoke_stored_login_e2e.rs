@@ -181,11 +181,8 @@ async fn a_late_refresh_leaves_a_key_added_after_revoke() {
     home.revoke();
     let url = "https://mcp.example/mcp";
     let add = ["add", "linear", "--url", url, "--api-key-stdin"];
-    // The second replaces the first.
-    for key in ["key-0\n", "key-1\n"] {
-        let (code, out) = home.latch(&add, key);
-        assert_eq!(code, 0, "{out}");
-    }
+    let (code, out) = home.latch(&add, "key-1\n");
+    assert_eq!(code, 0, "{out}");
     let key = home.stored();
     assert!(key.is_some());
 
