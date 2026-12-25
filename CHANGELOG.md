@@ -40,6 +40,7 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - Edge installs the newest commit on `main` that passed CI. Before, it waited for the very latest commit, so a busy `main` could hold updates back for hours. Re-run `auto-update.py enable` to get this.
 - At the default level, a remembered browser approval covers only what was approved: allowing an agent to open pages on a site no longer lets it type there, or the reverse. At `strict`, any grant for a site still counts.
 - `latch up` waits up to 15 s for a daemon that is still starting, as on a busy machine. Before, it reported an error after 2 s although the daemon then came up.
+- `latch trust --revoke` works from any folder in the repository. Before, from a subfolder, it revoked nothing.
 
 ### Security
 - A gate on a path (`latch run --gate`, or `gate_paths` in a repo) also covers that path written with percent-escapes. Before, `DELETE /b/%61dmin` skipped a gate on `DELETE /b/admin`, although an upstream reads both as the same path.

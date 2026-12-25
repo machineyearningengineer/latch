@@ -409,12 +409,20 @@ pub fn preview_repo_manifest(repo_dir: &Path) -> Result<(String, RepoManifest), 
     Ok((canonical_str, manifest))
 }
 
-/// Removes an existing TOFU `repo_trust` record for `repo_dir`.
+/// Removes the TOFU `repo_trust` record that covers `repo_dir`: its own, or that of the folder
+/// it is in, up to `.git`. A manifest nearer than the record stops the search.
 pub fn revoke_repo_trust(store: &Store, repo_dir: &Path) -> Result<(String, bool), TrustError> {
     let canonical = std::fs::canonicalize(repo_dir)?;
-    let canonical_str = canonical.to_string_lossy().into_owned();
-    let removed = store.delete_repo_trust(&canonical_str)?;
-    Ok((canonical_str, removed))
+    for dir in canonical.ancestors() {
+        let path = dir.to_string_lossy().into_owned();
+        if store.delete_repo_trust(&path)? {
+            return Ok((path, true));
+        }
+        if !matches!(resolve_dir_manifest(dir), Ok(None)) || dir.join(".git").exists() {
+            break;
+        }
+    }
+    Ok((canonical.to_string_lossy().into_owned(), false))
 }
 
 /// Verifies `start_dir`'s repo manifest (if present) against `repo_trust`.
@@ -540,6 +548,52 @@ require_env = ["API_KEY=leaked-value"]
         ));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn revoke_from_a_subfolder_revokes_the_repo_it_is_in() {
+        let base = std::env::temp_dir().join(format!("latch-revoke-{}", uuid::Uuid::now_v7()));
+        let (repo, nested) = (base.join("repo"), base.join("repo/a/nested"));
+        std::fs::create_dir_all(nested.join("src")).unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let (outer, inner) = (
+            repo.join(brand::REPO_MANIFEST),
+            nested.join(brand::REPO_MANIFEST),
+        );
+        std::fs::write(&outer, "routes = [\"openai\"]\n").unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let revoke = |dir: &Path| {
+            let (path, removed) = revoke_repo_trust(&store, dir).unwrap();
+            removed.then(|| PathBuf::from(path))
+        };
+        let at = |dir: &Path| Some(std::fs::canonicalize(dir).unwrap());
+
+        trust_repo(&store, &repo, 1_000).unwrap();
+        assert_eq!(revoke(&nested.join("src")), at(&repo));
+        assert_eq!(revoke(&nested.join("src")), None);
+
+        // As it is for the check itself, a deleted manifest makes no difference.
+        trust_repo(&store, &repo, 1_000).unwrap();
+        std::fs::remove_file(&outer).unwrap();
+        assert_eq!(revoke(&nested.join("src")), at(&repo));
+
+        // The nearest manifest is the one meant, trusted or not.
+        std::fs::write(&outer, "routes = [\"openai\"]\n").unwrap();
+        std::fs::write(&inner, "routes = [\"openai\"]\n").unwrap();
+        trust_repo(&store, &repo, 1_000).unwrap();
+        assert_eq!(revoke(&nested.join("src")), None);
+        trust_repo(&store, &nested, 1_000).unwrap();
+        std::fs::remove_file(&inner).unwrap();
+        assert_eq!(revoke(&nested), at(&nested));
+        assert_eq!(revoke(&nested), at(&repo));
+
+        // Nothing above the repo's own folder is touched.
+        std::fs::write(base.join(brand::REPO_MANIFEST), "routes = [\"openai\"]\n").unwrap();
+        trust_repo(&store, &base, 1_000).unwrap();
+        std::fs::remove_file(&outer).unwrap();
+        assert_eq!(revoke(&nested), None);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
