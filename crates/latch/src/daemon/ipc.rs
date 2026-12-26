@@ -751,7 +751,12 @@ mod tests {
     async fn a_request_waits_for_a_daemon_between_builds() {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("data.sock");
-        drop(UnixListener::bind(&sock).unwrap());
+        // Leave a stale socket without listening. A concurrently spawned child can
+        // otherwise keep a listener alive after we drop it (see #108).
+        tokio::net::UnixSocket::new_stream()
+            .unwrap()
+            .bind(&sock)
+            .unwrap();
         let start = Instant::now();
         let crashed = send_data(&sock, &DataRequest::Ping).await;
         assert!(matches!(crashed, Err(IpcError::DaemonUnavailable)));
