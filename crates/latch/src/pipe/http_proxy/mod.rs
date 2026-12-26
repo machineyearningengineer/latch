@@ -18,7 +18,6 @@ use http::header::{
     AUTHORIZATION, CONTENT_TYPE, COOKIE, HOST, ORIGIN, REFERER, SET_COOKIE, WWW_AUTHENTICATE,
 };
 use http::{Request, Response, StatusCode};
-use http_body_util::BodyExt;
 use hyper::body::{Frame, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
@@ -37,6 +36,7 @@ use crate::budget::{BudgetError, BudgetReservation, ScopeCap};
 use crate::config::UserConfig;
 use crate::custody::http::validate_outbound_url;
 use crate::custody::oauth::now_unix_ms;
+use crate::open_limit::Permit;
 use crate::pipe::http_proxy::helpers::{
     acting_for, current_eval_context, error_response, expired, extract_sse_usage_incremental,
     header_pairs, is_allowed_loopback_host, load_route_auth_header, parse_capability_route,
@@ -46,8 +46,6 @@ use crate::pipe::http_proxy::leases::ActiveLease;
 use crate::pipe::http_proxy::stalled::{StreamExecutor, until_stalled};
 use crate::presets::{TokenUsage, extract_usage};
 use crate::store::m2::BudgetScopeKind;
-
-const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 const FORBIDDEN_BROWSER_HEADERS: &[&str] = &[
     "origin",
@@ -96,9 +94,8 @@ pub async fn bind_http_proxy(
                                     return Ok::<_, std::convert::Infallible>(error_response(
                                         StatusCode::SERVICE_UNAVAILABLE, "daemon restarting"));
                                 };
-                                let mut response = handle_request(req, st, Arc::clone(&active)).await;
-                                response.body_mut().activity = Some(active);
-                                Ok(response)
+                                let response = handle_request(req, st, Arc::clone(&active)).await;
+                                Ok(response.map(|body| body.holding(active)))
                             }
                         });
                         let builder = AutoServerBuilder::new(StreamExecutor);
@@ -171,13 +168,10 @@ async fn handle_request(
     };
 
     let caller_headers = req.headers().clone();
-    let Ok(collected) = req.into_body().collect().await else {
-        return error_response(StatusCode::BAD_REQUEST, "failed reading request body");
+    let (open, body_bytes) = match active_lease.admit(&state, req.into_body()).await {
+        Ok(admitted) => admitted,
+        Err((status, msg)) => return error_response(status, &msg),
     };
-    let body_bytes = collected.to_bytes();
-    if body_bytes.len() > MAX_HTTP_BODY_BYTES {
-        return error_response(StatusCode::PAYLOAD_TOO_LARGE, "request body exceeds 16 MiB");
-    }
 
     // What is forwarded is what is authorized: the digest binds the query
     // and these headers, and dispatch reads both back from the hop (#62).
@@ -330,7 +324,8 @@ async fn handle_request(
             run,
             active_lease.revoke_rx.clone(),
         )
-        .await;
+        .await
+        .map(|body| body.holding(open));
     }
 
     if hub_alias != "local" {
@@ -354,7 +349,8 @@ async fn handle_request(
             run,
             active_lease.revoke_rx.clone(),
         )
-        .await;
+        .await
+        .map(|body| body.holding(open));
     }
 
     dispatch_authorized_http(
@@ -364,9 +360,10 @@ async fn handle_request(
         body_bytes.clone(),
         &upstream_path_raw,
         start,
-        active,
+        (active, Arc::clone(&open)),
     )
     .await
+    .map(|body| body.holding(open))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -377,7 +374,7 @@ async fn dispatch_authorized_http<'frame>(
     mut body_bytes: Bytes,
     upstream_path_raw: &str,
     start: Instant,
-    active: Share,
+    active: (Share, Arc<Permit>),
 ) -> Response<ProxyBody> {
     // The query and headers the approval bound, never the caller's copies.
     let (raw_query, forwarded) = (hop.frame().query, hop.frame().headers);

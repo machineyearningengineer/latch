@@ -599,10 +599,8 @@ async fn cmd_hub_revoke(args: &[String]) -> ExitCode {
         i += 1;
     }
     let Some(target) = target else {
-        eprintln!(
-            "usage: {} hub revoke <subject|lease-id> [--state-dir <dir>]",
-            brand::APP_NAME
-        );
+        let app = brand::APP_NAME;
+        eprintln!("usage: {app} hub revoke <subject|lease-id> [--state-dir <dir>]");
         return ExitCode::from(2);
     };
     cmd_hub_ctl_simple(args, HubCtlRequest::Revoke { target }).await
@@ -617,6 +615,7 @@ async fn cmd_hub_ctl_simple(args: &[String], req: HubCtlRequest) -> ExitCode {
             hub_pk_b64,
             routes,
             active_revocations,
+            pairing_stopped,
         }) => {
             if let Some(v) = version {
                 let p = protocol.unwrap_or(crate::compat::HUB_PROTOCOL_VERSION);
@@ -625,6 +624,9 @@ async fn cmd_hub_ctl_simple(args: &[String], req: HubCtlRequest) -> ExitCode {
             println!("hub_pk={hub_pk_b64}");
             println!("routes={}", routes.join(","));
             println!("revoked_roots={active_revocations}");
+            if pairing_stopped {
+                println!("pairing=stopped (too many wrong codes; `hub pair` makes a new one)");
+            }
             ExitCode::SUCCESS
         }
         Ok(HubCtlResponse::Ok { message }) => {

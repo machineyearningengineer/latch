@@ -32,6 +32,7 @@ use crate::hub::dpop::DpopVerifier;
 use crate::hub::roles::{RevokeReport, revoke_principal_cascade, sync_config_principals};
 use crate::hub::spake2::PairingRegistry;
 use crate::hub::webhooks::HubEventBus;
+use crate::open_limit::OpenLimit;
 use crate::presets::PresetRegistry;
 use crate::store::Store;
 use crate::store::m4::{NewHubLease, PrincipalRow};
@@ -94,6 +95,10 @@ pub enum HubCtlResponse {
         hub_pk_b64: String,
         routes: Vec<String>,
         active_revocations: usize,
+        /// Too many wrong pairing codes closed the open ones, and there is no new one yet.
+        /// An older Hub does not say.
+        #[serde(default)]
+        pairing_stopped: bool,
     },
     PairedSlot {
         pair_id: String,
@@ -153,6 +158,8 @@ pub struct HubState {
     /// Held from reading the config to replacing it, so that no change is lost to another.
     pub(super) config_change: Mutex<()>,
     pub pairings: Mutex<PairingRegistry>,
+    pub(super) open_requests: OpenLimit,
+    pub(super) open_streams: OpenLimit,
     pub dpop: DpopVerifier,
     pub events: HubEventBus,
     pub revoked_roots: RwLock<BTreeSet<[u8; 16]>>,
@@ -236,6 +243,8 @@ impl HubState {
             config_digest: RwLock::new(digest),
             config_change: Mutex::new(()),
             pairings: Mutex::new(PairingRegistry::default()),
+            open_requests: OpenLimit::requests(),
+            open_streams: OpenLimit::streams(),
             dpop: DpopVerifier::default(),
             events: HubEventBus::default(),
             revoked_roots: RwLock::new(BTreeSet::new()),

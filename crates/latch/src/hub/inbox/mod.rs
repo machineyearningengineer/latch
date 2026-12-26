@@ -90,9 +90,6 @@ impl Host for HubState {
     }
 }
 
-/// Largest request body the inbox reads.
-const MAX_BODY: usize = 64 * 1024;
-
 /// In-memory inbox state: open pairings, passkey ceremonies and recent request nonces.
 #[derive(Default)]
 pub struct Runtime {
@@ -253,7 +250,6 @@ pub(crate) async fn serve(req: Request<Incoming>, state: &dyn Host) -> Response<
 
 /// Reads a same-origin JSON POST: the `Origin` header must be the Hub's public URL.
 async fn read(req: Request<Incoming>, state: &dyn Host) -> Result<(String, Vec<u8>), StatusCode> {
-    use http_body_util::{BodyExt, Limited};
     let (parts, body) = req.into_parts();
     let header = |name| {
         parts
@@ -266,11 +262,9 @@ async fn read(req: Request<Incoming>, state: &dyn Host) -> Result<(String, Vec<u
     if origin != configured || header("content-type") != Some("application/json") {
         return Err(StatusCode::FORBIDDEN);
     }
-    let bytes = Limited::new(body, MAX_BODY)
-        .collect()
+    let bytes = crate::body::read(body, "body", crate::body::SMALL)
         .await
-        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?
-        .to_bytes();
+        .map_err(|(status, _)| status)?;
     Ok((origin, bytes.to_vec()))
 }
 

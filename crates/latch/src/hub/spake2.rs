@@ -19,6 +19,8 @@ pub const PAIRING_TTL_MS: i64 = 5 * 60 * 1_000;
 pub const MAX_PAIRING_ATTEMPTS: u32 = 5;
 /// Maximum concurrent active pairing codes held by a Hub (`TIGER_STYLE` bound).
 const MAX_PENDING_PAIRINGS: usize = 128;
+/// How many wrong codes a Hub takes, over all its open codes, before it closes them.
+pub const MAX_UNKNOWN_CODES: u32 = 1_000;
 
 /// Errors returned during SPAKE2+ pairing.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -150,7 +152,11 @@ impl SpakeClient {
 pub struct PendingPairing {
     pub pair_id: String,
     pub subject: String,
+    /// As the operator asked: see `pairing_role`.
     pub role: String,
+    pub role_from_config: bool,
+    /// The role by `hub.toml` when the code was made, if that was looked up.
+    pub listed: Option<String>,
     pub context: Vec<u8>,
     pub verifier: SpakeVerifier,
     pub expires_at_ms: i64,
@@ -163,14 +169,30 @@ pub struct PendingPairing {
 #[derive(Default)]
 pub struct PairingRegistry {
     entries: BTreeMap<String, PendingPairing>,
+    /// Wrong codes tried since a code was last created with no other open.
+    unknown: u32,
+    stopped: bool,
 }
 
 impl PairingRegistry {
-    /// Registers a new pairing slot and returns `(pair_id, 6-digit code)`.
+    /// Registers a new pairing slot for a role that is given.
     pub fn create_slot(
         &mut self,
         subject: String,
         role: String,
+        hub_pk: &[u8; 32],
+        now_ms: i64,
+        explicit_code: Option<&str>,
+    ) -> Result<(String, String), SpakeError> {
+        self.create(subject, (role, false, None), hub_pk, now_ms, explicit_code)
+    }
+
+    /// Registers a new pairing slot and returns `(pair_id, 6-digit code)`. With the role go
+    /// whether the one in `hub.toml` is preferred when the device pairs, and that one as it is now.
+    pub(super) fn create(
+        &mut self,
+        subject: String,
+        (role, role_from_config, listed): (String, bool, Option<String>),
         hub_pk: &[u8; 32],
         now_ms: i64,
         explicit_code: Option<&str>,
@@ -190,12 +212,17 @@ impl PairingRegistry {
         let context = pairing_context(hub_pk);
         let (_, _, verifier) = SpakeVerifier::from_code(&code, &context);
 
+        if self.entries.is_empty() {
+            (self.unknown, self.stopped) = (0, false);
+        }
         self.entries.insert(
             pair_id.clone(),
             PendingPairing {
                 pair_id: pair_id.clone(),
                 subject,
                 role,
+                role_from_config,
+                listed,
                 context,
                 verifier,
                 expires_at_ms: now_ms + PAIRING_TTL_MS,
@@ -215,10 +242,9 @@ impl PairingRegistry {
         now_ms: i64,
     ) -> Result<([u8; 32], [u8; 32]), SpakeError> {
         self.prune_expired(now_ms);
-        let entry = self
-            .entries
-            .get_mut(pair_id)
-            .ok_or(SpakeError::SessionUnavailable)?;
+        let Some(entry) = self.entries.get_mut(pair_id) else {
+            return Err(self.unknown_code());
+        };
         if entry.failed_attempts >= MAX_PAIRING_ATTEMPTS {
             self.entries.remove(pair_id);
             return Err(SpakeError::RateLimited);
@@ -230,16 +256,28 @@ impl PairingRegistry {
         Ok((share_b, sess.confirm_b))
     }
 
-    /// Round 2 on Hub: verifies client's `confirm_a` and consumes the slot atomically.
+    /// Round 2 on Hub, as `(subject, role, session key)`.
     pub fn verify_finish(
         &mut self,
         pair_id: &str,
         client_confirm_a: &[u8; 32],
         now_ms: i64,
     ) -> Result<(String, String, Zeroizing<[u8; 32]>), SpakeError> {
+        let done = self.finish(pair_id, client_confirm_a, now_ms)?;
+        let key = done.in_flight_key.ok_or(SpakeError::ConfirmationFailed)?;
+        Ok((done.subject, done.role, key))
+    }
+
+    /// Round 2 on Hub: verifies client's `confirm_a` and consumes the slot atomically.
+    pub(super) fn finish(
+        &mut self,
+        pair_id: &str,
+        client_confirm_a: &[u8; 32],
+        now_ms: i64,
+    ) -> Result<PendingPairing, SpakeError> {
         self.prune_expired(now_ms);
         let Some(entry) = self.entries.get_mut(pair_id) else {
-            return Err(SpakeError::SessionUnavailable);
+            return Err(self.unknown_code());
         };
         if entry.failed_attempts >= MAX_PAIRING_ATTEMPTS {
             self.entries.remove(pair_id);
@@ -259,14 +297,32 @@ impl PairingRegistry {
             return Err(SpakeError::ConfirmationFailed);
         }
 
-        let removed = self
-            .entries
+        self.entries
             .remove(pair_id)
-            .ok_or(SpakeError::SessionUnavailable)?;
-        let key = removed
-            .in_flight_key
-            .ok_or(SpakeError::ConfirmationFailed)?;
-        Ok((removed.subject, removed.role, key))
+            .ok_or(SpakeError::SessionUnavailable)
+    }
+
+    /// Whether every open code was closed after [`MAX_UNKNOWN_CODES`] wrong ones, with no new
+    /// code since.
+    #[must_use]
+    pub fn stopped(&self) -> bool {
+        self.stopped
+    }
+
+    /// Counts a wrong code, and closes every open one at the limit. With none open there is
+    /// nothing to count. The device is told the same either way.
+    fn unknown_code(&mut self) -> SpakeError {
+        if !self.entries.is_empty() {
+            self.unknown += 1;
+            if self.unknown >= MAX_UNKNOWN_CODES {
+                self.entries.clear();
+                self.stopped = true;
+                tracing::warn!(
+                    "closed every open pairing code after {MAX_UNKNOWN_CODES} wrong ones"
+                );
+            }
+        }
+        SpakeError::SessionUnavailable
     }
 
     fn prune_expired(&mut self, now_ms: i64) {
@@ -481,5 +537,52 @@ mod tests {
                 .err(),
             Some(SpakeError::SessionUnavailable)
         );
+    }
+
+    #[test]
+    fn open_codes_close_after_1000_wrong_ones() {
+        let hub_pk = [42u8; 32];
+        let mut reg = PairingRegistry::default();
+        let (_, share_a) = SpakeClient::start("000-000", &pairing_context(&hub_pk)).unwrap();
+        let open = |reg: &mut PairingRegistry, now| {
+            let (bob, member) = ("bob".to_owned(), "member".to_owned());
+            reg.create_slot(bob, member, &hub_pk, now, None).unwrap().0
+        };
+        let wrong = |reg: &mut PairingRegistry, tries, now| {
+            for n in 0..tries {
+                let refused = match n % 2 {
+                    0 => reg.respond_start("wrong", &share_a, now).err(),
+                    _ => reg.verify_finish("wrong", &[0u8; 32], now).err(),
+                };
+                assert_eq!(refused, Some(SpakeError::SessionUnavailable));
+            }
+        };
+        // With no code open, nothing counts.
+        wrong(&mut reg, 2 * MAX_UNKNOWN_CODES, 1_000);
+        assert!(!reg.stopped());
+
+        let first = open(&mut reg, 1_000);
+        wrong(&mut reg, 600, 1_100);
+        // A second code does not start the count again.
+        let second = open(&mut reg, 1_200);
+        wrong(&mut reg, 399, 1_300);
+        for id in [&first, &second] {
+            assert!(reg.respond_start(id, &share_a, 1_400).is_ok());
+        }
+        wrong(&mut reg, 1, 1_500);
+        assert!(reg.stopped());
+        for id in [&first, &second] {
+            assert!(reg.respond_start(id, &share_a, 1_600).is_err());
+        }
+
+        // The next code starts afresh, and so does one created after the last expired.
+        let third = open(&mut reg, 2_000);
+        assert!(!reg.stopped());
+        wrong(&mut reg, 999, 2_100);
+        assert!(reg.respond_start(&third, &share_a, 2_200).is_ok());
+        let later = 2_000 + PAIRING_TTL_MS;
+        let fourth = open(&mut reg, later);
+        wrong(&mut reg, 999, later);
+        assert!(reg.respond_start(&fourth, &share_a, later).is_ok());
     }
 }

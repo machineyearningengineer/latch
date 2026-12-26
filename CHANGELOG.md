@@ -68,6 +68,13 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - `latch hub serve` stops cleanly on SIGTERM, as on Ctrl-C: it finishes and stores a login refresh that is under way. A second signal stops it at once. The Compose file and the documented `docker run` now allow 60 seconds for this, and mount the folder that holds `hub.toml`, so the Hub can save changes to it. A Hub you already run needs this change in your own file. Keep its master key, because a new one cannot open its data, and follow [these steps](docs/HUB.md#already-running-a-hub-in-a-container).
 - `latch hub backup` and `latch hub restore` list what the archive leaves out: `hub.toml` and what it names, the Hub's own TLS files, custom presets and the inbox's notification key. The archive itself is unchanged. See [What a backup leaves out](docs/HUB.md#what-a-backup-leaves-out).
 - `latch hub backup` replaces the last archive only once the new one is complete. Before, a backup that failed part way, as on a full disk, left a broken file in its place. The disk now needs room for both. An archive mounted as a single file, in a folder latch can't write to, or on a network share that can't confirm a write is still overwritten in place.
+- A Hub reads at most 64 KiB of a pairing or `latch up --oidc` request and 1 MiB of a webhook, and answers HTTP 413 to a longer one.
+- A proxied request over 16 MiB is refused as soon as it passes the limit, on a laptop and on a Hub.
+- A request body has to arrive in time: within 10 s for pairing, `latch up --oidc`, the inbox and a passkey, 30 s for a webhook and 300 s through a proxy, or latch answers HTTP 408 (403 for a passkey). A proxied request still being sent when its lease ends is answered 403.
+- An event or revocation stream from a Hub now ends when its lease expires or is revoked. A revoked reader is sent the notice for its own lease first.
+- A lease may have 256 proxied requests open at a time, on a laptop and on a Hub, and 32 event or revocation streams on a Hub. The next one is answered HTTP 429 until another ends. Leases passed on from one count with it.
+- A Hub closes its open pairing codes after 1,000 wrong ones, and `latch hub status` prints `pairing=stopped` until `latch hub pair` makes a new one.
+- A device pairs with a Hub by what `hub.toml` says when it finishes pairing. A role given with `--role` holds unless the listed one changes in between.
 
 ### Fixed
 - A push to a Hub changes only its own routes in `hub.toml`. Before, it wrote the whole file again, which removed every comment and every setting this version does not know. While `hub.toml` has a mistake in it, a push that adds or changes a route is refused. Before, it replaced the file.
