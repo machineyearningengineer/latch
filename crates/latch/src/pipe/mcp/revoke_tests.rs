@@ -12,6 +12,9 @@ use crate::custody::OAuthTokenSet;
 use crate::pipe::mcp::http::pin_tests::{result_of, serve};
 use crate::pipe::mcp::session::{SessionGrant, SessionKey};
 
+#[path = "../../../tests/support/held_server.rs"]
+mod held_server;
+
 const SERVER: &str = include_str!("../../../tests/fixtures/held_server.py");
 /// The process latch starts is the server itself, or a launcher that waits for it, as npx does.
 const DIRECT: &str = "command = \"python3\"\nargs = [\"ROOT/server.py\", \"ROOT\"]\n";
@@ -126,17 +129,16 @@ impl Fixture {
         panic!("the server never logged {line:?} {times} times");
     }
 
-    /// Whether the server is gone within two seconds: it rewrites a file every 20 ms.
+    /// Allow two seconds for all servers to exit.
     async fn stops(&self) -> bool {
-        let beat = || std::fs::read_to_string(self.root.join("beat")).unwrap_or_default();
-        for _ in 0..4 {
-            let before = beat();
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            if beat() == before {
-                return true;
+        let start = tokio::time::Instant::now();
+        while held_server::running(&self.root) {
+            if start.elapsed() >= Duration::from_secs(2) {
+                return false;
             }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        false
+        true
     }
 }
 
