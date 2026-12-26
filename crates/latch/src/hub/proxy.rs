@@ -561,12 +561,11 @@ pub async fn handle_hub_upstream_proxy(
     if !forward_body.is_empty() {
         builder = builder.body(forward_body.clone());
     }
-    if resolved.obo_user.is_some() {
-        builder = builder.timeout(state.acting_for_limit);
-    }
 
     let lease_jti = hop.lease_id().0;
-    let lineage = caller.lineage;
+    let mut lineage = caller.lineage;
+    // The user's own revoke ends the stream too.
+    lineage.extend(resolved.obo_user.as_ref().map(|u| u.id));
     let lineage_body = lineage.clone();
     let mut revoke_rx = state.revoke_epoch_tx.subscribe();
 
