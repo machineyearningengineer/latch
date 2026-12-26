@@ -241,3 +241,5 @@ connection within 10 seconds of the revoke, whatever the trace does next. That a
 - More than one lease, renewal, and revoking a parent lease that cascades.
 - Upstream errors and timeouts other than the cut.
 - Leases revoked from another process through the store alone.
+- Revoking a route, which cuts its MCP calls. Unit tests cover it
+  (`crates/latch/src/pipe/mcp/revoke_tests.rs`).

@@ -43,7 +43,7 @@ async fn child(
         "silence_secs": 20,
     }))
     .unwrap();
-    let proc = StdioProcess::spawn_and_init("seq", &cfg, Asker::nobody(), Arc::clone(ring))
+    let proc = StdioProcess::spawn_and_init("seq", &cfg, Asker::nobody(), true, Arc::clone(ring))
         .await
         .unwrap();
     (proc, dir)
@@ -108,7 +108,7 @@ async fn a_call_that_went_silent_before_it_was_written_never_leaves() {
     }))
     .unwrap();
     let ring = Arc::new(Mutex::new(VecDeque::new()));
-    let mut proc = StdioProcess::spawn_and_init("late", &cfg, Asker::nobody(), ring)
+    let mut proc = StdioProcess::spawn_and_init("late", &cfg, Asker::nobody(), true, ring)
         .await
         .unwrap();
     // Short only now: a slow machine may need longer to start the child.
@@ -194,7 +194,7 @@ async fn an_unsent_request_goes_silent(kind: &str, partial: bool) {
     }))
     .unwrap();
     let ring = Arc::new(Mutex::new(VecDeque::new()));
-    let mut proc = StdioProcess::spawn_and_init("early", &cfg, Asker::nobody(), ring)
+    let mut proc = StdioProcess::spawn_and_init("early", &cfg, Asker::nobody(), true, ring)
         .await
         .unwrap();
     proc.silence = Duration::from_secs(1);
@@ -252,7 +252,7 @@ async fn a_child_that_stops_reading_fails_its_start() {
     }))
     .unwrap();
     let ring = Arc::new(Mutex::new(VecDeque::new()));
-    let start = StdioProcess::spawn_and_init("stops", &cfg, Asker::nobody(), ring);
+    let start = StdioProcess::spawn_and_init("stops", &cfg, Asker::nobody(), true, ring);
     let res = tokio::time::timeout(Duration::from_secs(20), start)
         .await
         .expect("the start waited past its silence window");

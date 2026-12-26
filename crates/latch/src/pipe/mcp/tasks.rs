@@ -48,6 +48,7 @@ impl McpRouter {
             id,
             expires_at_ms: u64::try_from(now).unwrap_or(0) + MCP_LEASE_MS,
         };
+        let revokes = super::http::route_revokes(route);
         let open = OnGate::Open(lease);
         let gated = self
             .call_gated(
@@ -86,6 +87,13 @@ impl McpRouter {
         let store = Store::open(&self.paths.db_file)?;
         store.delete_tasks_before(now - TASK_TTL_MS)?;
         store.insert_task(&task)?;
+        if super::http::route_revokes(route) != revokes {
+            // The revoke may have come before there was a task to cancel.
+            let error = McpError::RouteRevoked;
+            store.settle_task_closing_gates(id, "failed", &rpc_error(&error.to_string()), now)?;
+            self.gates.notify_update();
+            return Err(error);
+        }
         self.spawn_task(task.clone(), session.cloned());
         Ok(CallOrTask::Task(task_json(&task)))
     }

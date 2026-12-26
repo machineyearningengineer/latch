@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::BufReader;
-use tokio::process::{Child, ChildStdout};
+use tokio::process::ChildStdout;
 use tokio::sync::Mutex;
 
 use crate::browser::provider::{lease_wire::Asker, leases::LeaseIssuer};
@@ -24,15 +24,19 @@ use crate::process::disclaimed_command;
 
 mod aside;
 mod cache;
+mod child;
 mod events;
 pub(crate) mod io;
 mod lease;
 mod log;
+mod revoke;
 #[cfg(test)]
 mod tests;
-use aside::{Aside, Owned, Proc};
+pub(super) use aside::Proc;
+use aside::{Aside, Owned};
 pub(crate) use aside::{Asked, Heard, SUBSCRIPTION_KEY};
 use cache::{launch_fingerprint, read_tool_cache, write_tool_cache};
+use child::Child;
 
 struct StdioProcess {
     last_used: std::time::Instant,
@@ -58,6 +62,7 @@ impl StdioProcess {
         route_key: &str,
         cfg: &RouteConfig,
         leases: Asker,
+        own_group: bool,
         stderr_ring: Arc<Mutex<VecDeque<String>>>,
     ) -> Result<Self, McpError> {
         let program = cfg.command.as_deref().ok_or_else(|| {
@@ -78,11 +83,7 @@ impl StdioProcess {
             false => None,
         };
 
-        let mut tokio_cmd = tokio::process::Command::from(std_cmd);
-        tokio_cmd.kill_on_drop(true);
-
-        let mut child = tokio_cmd
-            .spawn()
+        let mut child = Child::spawn(std_cmd, own_group)
             .map_err(|e| McpError::Process(format!("failed spawning '{program}': {e}")))?;
 
         let stdin = child
@@ -131,7 +132,7 @@ impl StdioProcess {
     }
 
     fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        self.child.is_running()
     }
 
     async fn notify(&mut self, method: &str, params: Option<Value>) -> Result<(), McpError> {
@@ -427,16 +428,19 @@ pub struct StdioMcpPool {
     tool_cache_dir: PathBuf,
     /// Answers the lease channels.
     issuer: Arc<LeaseIssuer>,
+    /// Whether each server leads a process group of its own.
+    own_groups: bool,
 }
 
 impl StdioMcpPool {
     #[must_use]
-    pub fn new(tool_cache_dir: PathBuf, issuer: LeaseIssuer) -> Self {
+    pub fn new(tool_cache_dir: PathBuf, issuer: LeaseIssuer, own_groups: bool) -> Self {
         Self {
             processes: Mutex::default(),
             stderr_logs: Mutex::default(),
             tool_cache_dir,
             issuer: Arc::new(issuer),
+            own_groups,
         }
     }
 
@@ -449,7 +453,7 @@ impl StdioMcpPool {
         ring: &Arc<Mutex<VecDeque<String>>>,
     ) -> Result<StdioProcess, McpError> {
         let asker = Asker::Fronted(Arc::clone(&self.issuer), session);
-        StdioProcess::spawn_and_init(route_key, cfg, asker, Arc::clone(ring)).await
+        StdioProcess::spawn_and_init(route_key, cfg, asker, self.own_groups, Arc::clone(ring)).await
     }
 
     async fn ring_for(&self, route_key: &str) -> Arc<Mutex<VecDeque<String>>> {
@@ -624,6 +628,7 @@ impl StdioMcpPool {
             let mut guard = slot.lock().await;
             let mut respawned = false;
             loop {
+                super::check_route()?;
                 let need_spawn = match guard.as_mut() {
                     Some(p) => !p.is_alive(),
                     None => true,
@@ -736,26 +741,6 @@ impl StdioMcpPool {
                 let _ = process.child.kill().await;
             }
         }
-    }
-
-    /// Terminates a route's pooled `stdio` processes, every session's (used by `latch revoke`).
-    pub async fn kill_route(&self, route_key: &str) -> bool {
-        let slots: Vec<_> = {
-            let map = self.processes.lock().await;
-            map.iter()
-                .filter(|((route, _), _)| route == route_key)
-                .map(|(_, slot)| slot.process.clone())
-                .collect()
-        };
-        let mut killed = false;
-        for slot in slots {
-            let mut guard = slot.lock().await;
-            if let Some(mut proc) = guard.take() {
-                let _ = proc.child.kill().await;
-                killed = true;
-            }
-        }
-        killed
     }
 
     /// Reaps all pooled child processes cleanly on daemon shutdown.

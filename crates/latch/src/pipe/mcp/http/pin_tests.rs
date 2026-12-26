@@ -14,7 +14,9 @@ use crate::pipe::mcp::McpRouter;
 use crate::store::Store;
 
 /// Serves MCP over HTTP. `answer` gives each request's result and its `Mcp-Session-Id`, if any.
-fn serve(answer: impl Fn(&Value) -> (Value, Option<&'static str>) + Send + Sync + 'static) -> u16 {
+pub(in crate::pipe::mcp) fn serve(
+    answer: impl Fn(&Value) -> (Value, Option<&'static str>) + Send + Sync + 'static,
+) -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let answer = Arc::new(answer);
@@ -55,7 +57,7 @@ fn serve(answer: impl Fn(&Value) -> (Value, Option<&'static str>) + Send + Sync 
     port
 }
 
-fn result_of(asked: &Value) -> Value {
+pub(in crate::pipe::mcp) fn result_of(asked: &Value) -> Value {
     match asked["method"].as_str() {
         Some("initialize") => json!({"protocolVersion": "2025-11-25", "capabilities": {},
             "serverInfo": {"name": "s", "version": "1"}}),

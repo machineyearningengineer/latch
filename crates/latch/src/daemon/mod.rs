@@ -201,6 +201,9 @@ async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String
         _ = wait_sigterm() => {
             let _ = shutdown_tx.send(true);
         }
+        _ = wait_hangup() => {
+            let _ = shutdown_tx.send(true);
+        }
         _ = async {
             while !*shutdown_rx.borrow() {
                 if shutdown_rx.changed().await.is_err() {
@@ -649,8 +652,28 @@ async fn wait_sigterm() {
     }
 }
 
+/// Waits for the terminal of `latch up --foreground` to close. The stdio servers do not hear of
+/// it: each is in a process group of its own.
+#[cfg(unix)]
+async fn wait_hangup() {
+    use std::io::IsTerminal;
+    use tokio::signal::unix::{SignalKind, signal};
+    if std::io::stderr().is_terminal()
+        && let Ok(mut sig) = signal(SignalKind::hangup())
+    {
+        let _ = sig.recv().await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
 #[cfg(not(unix))]
 async fn wait_sigterm() {
+    std::future::pending::<()>().await;
+}
+
+#[cfg(not(unix))]
+async fn wait_hangup() {
     std::future::pending::<()>().await;
 }
 

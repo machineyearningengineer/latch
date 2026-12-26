@@ -29,7 +29,9 @@ use crate::upstream::{AuthorizedHttpClient, McpControl};
 
 mod body;
 mod cancel;
-pub(crate) use cancel::{CANCEL_WAIT, Pending, drain_cancels, note_route_revoked};
+pub(crate) use cancel::{
+    CANCEL_WAIT, Pending, drain_cancels, note_route_revoked, route_revokes, watch_route,
+};
 mod reply;
 mod secrets;
 use reply::{answer_to_call, build_mcp_headers, names_dead_session};
@@ -738,7 +740,7 @@ fn first_request_id() -> u64 {
 
 #[cfg(test)]
 #[path = "http/pin_tests.rs"]
-mod pin_tests;
+pub(super) mod pin_tests;
 
 #[cfg(test)]
 mod tests {
