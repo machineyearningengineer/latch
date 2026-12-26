@@ -70,6 +70,7 @@ zeroize.workspace = true
 # Path only, so packaging drops it: latch-seam is not published.
 latch-seam = { path = "../../seam/v1/rust" }
 tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }
 
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/v{ version }/latch-{ target }.tar.gz"

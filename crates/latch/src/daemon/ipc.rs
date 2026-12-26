@@ -640,7 +640,8 @@ mod tests {
 
     /// A daemon that keeps saying it is working is waited for past the fixed limit, until it is
     /// quiet; one that never says so gets only the limit.
-    #[tokio::test]
+    // The simulated daemon and its timeouts must advance together even on a busy runner.
+    #[tokio::test(start_paused = true)]
     async fn a_working_daemon_is_waited_for_past_the_fixed_limit() {
         let ms = Duration::from_millis;
         for (beats, replies) in [(true, true), (true, false), (false, true)] {
@@ -657,11 +658,16 @@ mod tests {
                 }
                 std::future::pending::<()>().await;
             });
+            let start = tokio::time::Instant::now();
             let got = reply_line(&mut BufReader::new(near), ms(300), ms(400)).await;
+            let elapsed = start.elapsed();
             if beats && replies {
+                assert!(elapsed >= ms(600));
                 assert_eq!(got.unwrap(), "{\"status\":\"pong\"}\n");
             } else {
                 assert!(matches!(got, Err(IpcError::Timeout)), "{got:?}");
+                let expected = if beats { 1_000 } else { 300 };
+                assert!((expected..expected + 50).contains(&elapsed.as_millis()));
             }
             daemon.abort();
         }
