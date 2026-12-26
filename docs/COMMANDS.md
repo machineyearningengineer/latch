@@ -1,6 +1,6 @@
 # Command Reference
 
-Run `latch --help` for concise usage from the terminal.
+Run `latch --help` for concise usage from the terminal. After a command, `--help` prints the usage and nothing else happens. In `latch run <command> --help` it goes to that command.
 
 | Command | What it does |
 |---|---|
