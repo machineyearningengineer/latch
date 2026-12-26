@@ -4,6 +4,8 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-26
+
 ### Added
 - `latch up --setup` sets a machine up in one command: the service, one MCP server for Claude Code, Codex and Cursor, the approval inbox on your tailnet through Tailscale Serve, and a code that pairs your phone. Running it again changes nothing, and it names what is missing. See [Set up a machine](docs/INSTALL.md#set-up-a-machine).
 - With Browser Relay installed, `latch up --setup` puts its browser behind the same MCP server: latch decides, each agent gets a 30-day grant, and the phone that pairs also gets the viewer.
