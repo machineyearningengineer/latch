@@ -632,13 +632,11 @@ impl McpRouter {
         let (cut_again, started) = self.cut_route(route).await;
         processes.extend(started);
         // A call cut only now may have pinned a session since. A login made since stays.
-        let cleared = cleared.and_then(|cleared| {
-            let store = Store::open(&self.paths.db_file)?;
-            Ok(store.delete_route_upstream_sessions(route)? > 0 || cleared)
-        });
+        let pinned = Store::open(&self.paths.db_file)
+            .and_then(|store| store.delete_route_upstream_sessions(route));
         // Waited for last, and even if the store failed.
         let killed = self.stdio_pool.kill(processes).await;
-        Ok(cleared? || cut || cut_again || killed)
+        Ok(cleared? | (pinned? > 0) | cut | cut_again | killed)
     }
 
     /// Cuts every call, listing and event request now on `route`, and takes its processes out of
@@ -654,20 +652,24 @@ impl McpRouter {
     /// Clears what the store keeps for `route`'s calls. True if there was anything.
     fn clear_route(&self, route: &str) -> Result<bool, McpError> {
         let store = Store::open(&self.paths.db_file)?;
+        // The login goes first, and a step that fails holds up no other.
+        let login = store
+            .get_account(self.owner_id, route)
+            .map_err(McpError::from)
+            .and_then(|account| match account {
+                Some(account) => Ok(crate::custody::revoke_login(&store, &account, || {
+                    Ok(self.master_key.clone())
+                })?),
+                None => Ok(false),
+            });
         // Every session's pin on the route, not only the shared one.
-        let cleared_session = store.delete_route_upstream_sessions(route)? > 0;
+        let sessions = store.delete_route_upstream_sessions(route);
         // A restarted daemon would wait for their approval again.
-        let cancelled = store.cancel_route_tasks(route, now_unix_ms())? > 0;
-        if cancelled {
+        let cancelled = store.cancel_route_tasks(route, now_unix_ms());
+        if !matches!(cancelled, Ok(0)) {
             self.gates.notify_update();
         }
-        let cleared_secret = match store.get_account(self.owner_id, route)? {
-            Some(account) => {
-                crate::custody::revoke_login(&store, &account, || Ok(self.master_key.clone()))?
-            }
-            None => false,
-        };
-        Ok(cleared_session || cancelled || cleared_secret)
+        Ok(login? | (sessions? > 0) | (cancelled? > 0))
     }
 
     /// Reaps all pooled child processes cleanly, once every credential refresh running in this

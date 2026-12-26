@@ -113,14 +113,19 @@ fn revoke_in_store(paths: &StatePaths, target: &str) -> Result<String, CustodyEr
     // reaches, so every local lease stops. They go first: a later step that fails leaves none.
     let owner = store.ensure_local_owner(now)?;
     let leases = store.revoke_leases_by_principal(owner, now)?;
-    let sessions = store.delete_route_upstream_sessions(target)?;
+    // Then the login, and a step that fails holds up no other.
+    let token = store
+        .get_account(owner, target)
+        .map_err(CustodyError::from)
+        .and_then(|account| match account {
+            Some(account) => revoke_login(&store, &account, || {
+                load_or_create_master_key(&paths.root, paths.master_key_override.as_deref())
+            }),
+            None => Ok(false),
+        });
+    let sessions = store.delete_route_upstream_sessions(target);
     let tasks = store.cancel_route_tasks(target, now)?;
-    let token = match store.get_account(owner, target)? {
-        Some(account) => revoke_login(&store, &account, || {
-            load_or_create_master_key(&paths.root, paths.master_key_override.as_deref())
-        })?,
-        None => false,
-    };
+    let (token, sessions) = (token?, sessions?);
     Ok(if leases > 0 {
         format!("revoked '{target}' and every local lease ({leases}); no daemon is running")
     } else if sessions > 0 || tasks > 0 || token {

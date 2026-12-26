@@ -73,6 +73,30 @@ impl Fixture {
         })
     }
 
+    /// Stores a login for the route, as `latch login` does.
+    fn log_in(&self, url: &str) {
+        let mut store = Store::open(&self.root.join("state.db")).unwrap();
+        let account = store.get_account(self.router.owner_id, &self.route);
+        let account = account.unwrap().unwrap().id;
+        let tokens = OAuthTokenSet {
+            access_token: "token".to_owned(),
+            refresh_token: None,
+            expires_at_ms: None,
+            token_type: "Bearer".to_owned(),
+            scope: None,
+            client_id: "client".to_owned(),
+            client_secret: None,
+            token_endpoint: format!("{url}/token"),
+            token_endpoint_auth_method: "none".to_owned(),
+            issuer: url.to_owned(),
+        };
+        let sealed = self
+            .key
+            .seal(&account, &serde_json::to_vec(&tokens).unwrap());
+        let put = store.put_or_cas_secret(account, None, &sealed.unwrap(), now_unix_ms());
+        put.unwrap().stored().unwrap();
+    }
+
     /// Revokes the route, which never waits for the server.
     async fn revoke(&self) -> bool {
         soon(self.router.revoke_route(&self.route)).await.unwrap()
@@ -273,29 +297,7 @@ async fn route_works_after_revoke_and_login() {
     });
     let url = format!("http://127.0.0.1:{port}/mcp");
     let fix = Fixture::new(&format!("kind = \"oauth2\"\nurl = \"{url}\"\n"));
-    let login = || {
-        let mut store = Store::open(&fix.root.join("state.db")).unwrap();
-        let account = store.get_account(fix.router.owner_id, &fix.route);
-        let account = account.unwrap().unwrap().id;
-        let tokens = OAuthTokenSet {
-            access_token: "token".to_owned(),
-            refresh_token: None,
-            expires_at_ms: None,
-            token_type: "Bearer".to_owned(),
-            scope: None,
-            client_id: "client".to_owned(),
-            client_secret: None,
-            token_endpoint: format!("{url}/token"),
-            token_endpoint_auth_method: "none".to_owned(),
-            issuer: url.clone(),
-        };
-        let sealed = fix
-            .key
-            .seal(&account, &serde_json::to_vec(&tokens).unwrap());
-        let put = store.put_or_cas_secret(account, None, &sealed.unwrap(), now_unix_ms());
-        put.unwrap().stored().unwrap();
-    };
-    login();
+    fix.log_in(&url);
     let session = fix.session();
     let running = fix.call(&session, "running");
     soon(async {
@@ -313,7 +315,7 @@ async fn route_works_after_revoke_and_login() {
         Err(McpError::Custody(CustodyError::AuthRequired { .. }))
     );
     assert!(wanted, "{refused:?}");
-    login();
+    fix.log_in(&url);
     answered(fix.call(&session, "again")).await;
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
@@ -330,7 +332,7 @@ async fn a_call_after_the_revoke_starts_the_server_again() {
 }
 
 /// A call that waits for approval is refused by the revoke itself. An approval given after it
-/// neither starts the server nor sends the call.
+/// neither starts the server nor sends the call, also when the tool list is due to be read again.
 #[tokio::test]
 async fn an_approval_after_the_revoke_starts_nothing() {
     let fix = Fixture::stdio(
@@ -348,6 +350,7 @@ async fn an_approval_after_the_revoke_starts_nothing() {
         }
     })
     .await;
+    fix.router.refresh_catalog(&fix.route).await;
     assert!(fix.revoke().await, "revoke said it changed nothing");
     tokio::time::sleep(Duration::from_millis(200)).await;
     let owner = fix.router.owner_id;
@@ -356,4 +359,33 @@ async fn an_approval_after_the_revoke_starts_nothing() {
     assert_eq!(fix.logged("start"), 1, "the server was started again");
     assert_eq!(fix.logged("call waiting"), 0);
     assert!(!decided, "the revoked call could still be approved");
+}
+
+/// A task row that cannot be read fails the revoke, which still removes the login.
+#[tokio::test]
+async fn a_revoke_that_cannot_read_the_tasks_still_removes_the_login() {
+    let fix = Fixture::new("kind = \"oauth2\"\nurl = \"http://127.0.0.1:1/mcp\"\n");
+    fix.log_in("http://127.0.0.1:1/mcp");
+    let store = Store::open(&fix.root.join("state.db")).unwrap();
+    store.cancel_route_tasks(&fix.route, 0).unwrap();
+    let raw = rusqlite::Connection::open(fix.root.join("state.db")).unwrap();
+    let row = rusqlite::params![
+        b"short",
+        "other",
+        "t",
+        "{}",
+        rusqlite::types::Null,
+        0,
+        0,
+        rusqlite::types::Null,
+        rusqlite::types::Null
+    ];
+    raw.execute(crate::store::queries::INSERT_TASK, row)
+        .unwrap();
+    let account = store.get_account(fix.router.owner_id, &fix.route);
+    let account = account.unwrap().unwrap().id;
+    assert!(store.get_secret(account).unwrap().is_some());
+
+    assert!(fix.router.revoke_route(&fix.route).await.is_err());
+    assert!(store.get_secret(account).unwrap().is_none());
 }
