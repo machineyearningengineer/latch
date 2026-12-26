@@ -138,6 +138,20 @@ fn a_closed_terminal_stops_the_server_of_a_one_shot_call() {
     a_one_shot_call_stops_its_server("close");
 }
 
+/// Make the server ignore the terminal, so only latch can stop it on either OS.
+#[test]
+fn a_closed_terminal_stops_a_listing_even_if_the_server_ignores_hangup() {
+    let env = home(
+        "command = \"sh\"\nargs = [\"-c\", \"trap '' HUP; exec python3 ROOT/server.py ROOT\"]\n",
+    );
+    std::fs::write(env.tmp.join("hold-tools-list"), "").unwrap();
+    let mut terminal = Terminal::run(&env, &["mcp", "list", "held"]);
+    waits_for(&env, "held tools-list");
+    terminal.types("close");
+    terminal.ends();
+    assert!(stops(&env), "the listing server still runs");
+}
+
 #[test]
 fn a_server_of_a_one_shot_call_can_ask_on_the_terminal() {
     let env = home(

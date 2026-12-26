@@ -158,7 +158,7 @@ pub(crate) async fn wait_through_signals(child: &mut Child) -> std::io::Result<E
 }
 
 /// Catches `kind`, unless latch was told to ignore it.
-fn unless_ignored(kind: SignalKind) -> std::io::Result<Option<Signal>> {
+pub(crate) fn unless_ignored(kind: SignalKind) -> std::io::Result<Option<Signal>> {
     if latch_disclaim::is_ignored(kind.as_raw_value()) {
         return Ok(None);
     }
@@ -166,7 +166,7 @@ fn unless_ignored(kind: SignalKind) -> std::io::Result<Option<Signal>> {
 }
 
 /// Returns when the signal comes: never for one that is ignored.
-async fn received(signal: &mut Option<Signal>) {
+pub(crate) async fn received(signal: &mut Option<Signal>) {
     match signal {
         Some(signal) => {
             signal.recv().await;
