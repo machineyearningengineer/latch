@@ -13,6 +13,9 @@ use latch_kernel::brand;
 mod serve_env;
 use serve_env::{Env, Serve};
 
+#[path = "support/held_server.rs"]
+mod held_server;
+
 const SERVER: &str = include_str!("fixtures/held_server.py");
 /// Runs a command on a terminal of its own. Each line it reads is typed there, `^C` as Ctrl-C;
 /// `close` closes the terminal. It ends with the command, after printing what that showed.
@@ -107,14 +110,16 @@ fn waits_for(env: &Env, line: &str) {
     }
 }
 
-/// Whether the server is gone within two seconds: it rewrites a file every 20 ms.
+/// Allow two seconds for the server to exit.
 fn stops(env: &Env) -> bool {
-    let beat = || std::fs::read_to_string(env.tmp.join("beat")).unwrap_or_default();
-    (0..4).any(|_| {
-        let before = beat();
-        std::thread::sleep(Duration::from_millis(500));
-        beat() == before
-    })
+    let start = Instant::now();
+    while held_server::running(&env.tmp) {
+        if start.elapsed() >= Duration::from_secs(2) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
 }
 
 /// Ends the terminal of a one-shot call that is running, by `how`.
@@ -183,7 +188,7 @@ fn a_foreground_daemon_stops_its_servers_with_its_terminal() {
         let reply = serve.modern("tools/call", call);
         assert_eq!(reply["result"]["content"][0]["text"], "free", "{reply}");
         // The session stays open: closing it would stop its server.
-        assert!(!stops(&env), "the server is already gone");
+        assert!(held_server::running(&env.tmp), "the server is already gone");
         terminal.types(how);
         terminal.ends();
         assert!(stops(&env), "{how}: the server still runs");

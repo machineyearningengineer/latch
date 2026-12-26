@@ -1,8 +1,8 @@
 """An MCP server for route tests. `held_server.py ROOT`: it logs each start and each `tools/call` to
 ROOT/log, holds any message whose method (`/` as `-`) or call name has a file ROOT/hold-NAME, and
-rewrites ROOT/beat while it runs, for up to a minute after its stdin closes. Given `--lease-fd`, it
+holds a shared lock on ROOT/server.lock until it exits (at most a minute). Given `--lease-fd`, it
 leaves a helper in a session of its own, which logs when that channel closes."""
-import json, os, select, sys, threading, time
+import fcntl, json, os, select, signal, sys, time
 
 root = sys.argv[1]
 
@@ -10,15 +10,6 @@ root = sys.argv[1]
 def log(line):
     with open(f"{root}/log", "a") as f:
         f.write(line + "\n")
-
-
-def beat():
-    end = time.time() + 60
-    while time.time() < end:
-        with open(f"{root}/beat", "w") as f:
-            f.write(str(time.time()))
-        time.sleep(0.02)
-    os._exit(0)
 
 
 def hold(name):
@@ -38,10 +29,13 @@ def watch_channel():
     os._exit(0)
 
 
-log("start")
 if "--lease-fd" in sys.argv and os.fork() == 0:
     watch_channel()
-threading.Thread(target=beat, daemon=True).start()
+# The helper must not inherit the lock. Multiple servers can share a test directory.
+signal.alarm(60)
+lifetime = open(f"{root}/server.lock", "a")
+fcntl.flock(lifetime, fcntl.LOCK_SH)
+log("start")
 for line in sys.stdin:
     msg = json.loads(line)
     if msg.get("id") is None:
