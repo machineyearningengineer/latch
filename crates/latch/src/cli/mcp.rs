@@ -363,9 +363,7 @@ pub(crate) async fn fetch_tools_via_daemon_or_local(
     let key = load_or_create_master_key(&paths.root, paths.master_key_override.as_deref())
         .map_err(|e| (1u8, e.to_string()))?;
     let router = McpRouter::new(paths.clone(), key).map_err(|e| (1u8, e.to_string()))?;
-    let res = router.list_tools(route).await.map_err(mcp_err_to_exit);
-    router.shutdown().await;
-    res
+    one_shot(&router, router.list_tools(route)).await
 }
 
 async fn call_tool_via_daemon_or_local(
@@ -413,12 +411,30 @@ async fn call_tool_via_daemon_or_local(
     let key = load_or_create_master_key(&paths.root, paths.master_key_override.as_deref())
         .map_err(|e| (1u8, e.to_string()))?;
     let router = McpRouter::new(paths.clone(), key).map_err(|e| (1u8, e.to_string()))?;
-    let res = router
-        .call_with_context(route, tool, arguments, acp_session.as_deref(), None)
-        .await
-        .map_err(mcp_err_to_exit);
+    let call = router.call_with_context(route, tool, arguments, acp_session.as_deref(), None);
+    one_shot(&router, call).await
+}
+
+/// A terminal hangup can end latch while its server keeps running on macOS.
+/// Drop the outstanding request before shutdown so it releases its process slot.
+async fn one_shot<T>(
+    router: &McpRouter,
+    request: impl Future<Output = Result<T, McpError>>,
+) -> Result<T, (u8, String)> {
+    let hangup = tokio::signal::unix::SignalKind::hangup();
+    let mut signal = crate::process::unless_ignored(hangup).map_err(|e| (1, e.to_string()))?;
+    let result = tokio::select! {
+        reply = request => Some(reply),
+        () = crate::process::received(&mut signal) => None,
+    };
     router.shutdown().await;
-    res
+    match result {
+        Some(reply) => reply.map_err(mcp_err_to_exit),
+        None => {
+            latch_disclaim::die_of(hangup.as_raw_value());
+            Err((1, "terminal closed".to_owned()))
+        }
+    }
 }
 
 /// Tells the operator, once, how to approve a gate this call opens on `route`.

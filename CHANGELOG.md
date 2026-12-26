@@ -4,6 +4,8 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-26
+
 ### Added
 - `latch up --setup` sets a machine up in one command: the service, one MCP server for Claude Code, Codex and Cursor, the approval inbox on your tailnet through Tailscale Serve, and a code that pairs your phone. Running it again changes nothing, and it names what is missing. See [Set up a machine](docs/INSTALL.md#set-up-a-machine).
 - With Browser Relay installed, `latch up --setup` puts its browser behind the same MCP server: latch decides, each agent gets a 30-day grant, and the phone that pairs also gets the viewer.
@@ -38,10 +40,13 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - The daemon switches to a newly installed build while agents keep calling tools. Before, it needed a moment with no request running.
 - An agent session stays open for as long as it is used. Its lease still lasts 24 hours, but using the session renews it under the same ID, even after the machine slept past its end. A revoked session is never renewed. Before, an agent left open for a day was refused.
 - `latch revoke` reports an error when the state database refuses the change. Before, it said the lease was not active.
+- `latch revoke <route>` ends the route's MCP calls at once. A running call ends as an unknown outcome, so an agent does not repeat an action that may have run; a call still waiting, for its turn or for approval, is refused and never sent, also after a restart. Before, the revoke waited for the running call to finish. The route works again after a new login.
+- When the daemon stops a stdio MCP server, what that server started stops too, such as the server behind an `npx` or `uvx` launcher. Before, that server could keep running. A helper that should outlive its server must start its own session (`setsid`).
 - `latch mcp serve` switches to a newly installed build between requests, so agents no longer reconnect after an update.
 - An older GCP `oidc_exchange` route (`subject_token_env`) must point at `https://<service>.googleapis.com`, like the `grant` form, and its `token_endpoint` must be omitted, empty, or name `https://sts.googleapis.com/v1/token`; a regional STS endpoint is refused (a loopback test route may still name a local mock).
 - `latch mcp call` waits through the daemon for as long as the tool keeps working. Before, it gave up after 630 seconds, approval included, and reported the outcome as unknown.
-- A streamed response lasts for as long as the upstream keeps sending. latch ends it after 300 s without a byte. Before, it was cut after 300 s in all on a laptop and 120 s on a Hub, even in the middle of an answer. Requests made for another user keep the 120 s limit.
+- A streamed response lasts for as long as the upstream keeps sending. latch ends it after 300 s without a byte. Before, it was cut after 300 s in all on a laptop and 120 s on a Hub, even in the middle of an answer.
+- A Hub stream also ends when the user it acts for is revoked.
 - A streamed response ends when its lease expires, on the laptop and on a Hub, also when the client has stopped reading. A request still waiting for its response then answers 403 `lease expired`.
 - A laptop gives up on a Hub that does not accept a connection within 10 s. Before, latch set no limit of its own. A revoke, or the lease's expiry, also ends the wait for a Hub to connect or answer, with a 403.
 - An AWS `oidc_exchange` route needs a `grant` and a `role_arn`; `subject_token_env` is GCP only.
@@ -66,6 +71,13 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - `latch hub serve` stops cleanly on SIGTERM, as on Ctrl-C: it finishes and stores a login refresh that is under way. A second signal stops it at once. The Compose file and the documented `docker run` now allow 60 seconds for this, and mount the folder that holds `hub.toml`, so the Hub can save changes to it. A Hub you already run needs this change in your own file. Keep its master key, because a new one cannot open its data, and follow [these steps](docs/HUB.md#already-running-a-hub-in-a-container).
 - `latch hub backup` and `latch hub restore` list what the archive leaves out: `hub.toml` and what it names, the Hub's own TLS files, custom presets and the inbox's notification key. The archive itself is unchanged. See [What a backup leaves out](docs/HUB.md#what-a-backup-leaves-out).
 - `latch hub backup` replaces the last archive only once the new one is complete. Before, a backup that failed part way, as on a full disk, left a broken file in its place. The disk now needs room for both. An archive mounted as a single file, in a folder latch can't write to, or on a network share that can't confirm a write is still overwritten in place.
+- A Hub reads at most 64 KiB of a pairing or `latch up --oidc` request and 1 MiB of a webhook, and answers HTTP 413 to a longer one.
+- A proxied request over 16 MiB is refused as soon as it passes the limit, on a laptop and on a Hub.
+- A request body has to arrive in time: within 10 s for pairing, `latch up --oidc`, the inbox and a passkey, 30 s for a webhook and 300 s through a proxy, or latch answers HTTP 408 (403 for a passkey). A proxied request still being sent when its lease ends is answered 403.
+- An event or revocation stream from a Hub now ends when its lease expires or is revoked. A revoked reader is sent the notice for its own lease first.
+- A lease may have 256 proxied requests open at a time, on a laptop and on a Hub, and 32 event or revocation streams on a Hub. The next one is answered HTTP 429 until another ends. Leases passed on from one count with it.
+- A Hub closes its open pairing codes after 1,000 wrong ones, and `latch hub status` prints `pairing=stopped` until `latch hub pair` makes a new one.
+- A device pairs with a Hub by what `hub.toml` says when it finishes pairing. A role given with `--role` holds unless the listed one changes in between.
 
 ### Fixed
 - A push to a Hub changes only its own routes in `hub.toml`. Before, it wrote the whole file again, which removed every comment and every setting this version does not know. While `hub.toml` has a mistake in it, a push that adds or changes a route is refused. Before, it replaced the file.

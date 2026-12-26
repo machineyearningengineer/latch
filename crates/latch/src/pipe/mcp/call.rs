@@ -117,7 +117,7 @@ impl McpRouter {
         let tool_name =
             ToolName::parse(tool).map_err(|e| McpError::Config(format!("invalid tool: {e}")))?;
         let session_id = session.map(SessionGrant::lease_id);
-        let (route_cfg, slot) = self.route_snapshot(route, session_id).await?;
+        let (route_cfg, slot, revoked) = self.route_snapshot(route, session_id).await?;
 
         let now_ms = u64::try_from(now_unix_ms()).unwrap_or(0);
         let pk = PublicKeyBytes(self.local_root_key.verifying_key().to_bytes());
@@ -186,11 +186,13 @@ impl McpRouter {
             Err(why)
         };
         let catalog = match self
-            .catalog_tools(route, session_id, &route_cfg, &slot)
+            .catalog_tools(route, session_id, &route_cfg, &slot, &revoked)
             .await
         {
             Ok(catalog) => catalog,
-            Err(why @ McpError::CatalogRefused(_)) => return refused(why),
+            Err(why @ (McpError::CatalogRefused(_) | McpError::RouteRevoked)) => {
+                return refused(why);
+            }
             Err(e) => return Err(e),
         };
         // Approval reads the listed annotations. A tool the catalog lacks (never listed, or
@@ -265,9 +267,17 @@ impl McpRouter {
                 let summary = card.encode_storage();
                 let waited = match on_gate {
                     OnGate::Wait => {
-                        self.gates
-                            .wait_for_mcp_approval(lease_id.0, route, request_digest, &summary)
-                            .await
+                        let asked = self.gates.wait_for_mcp_approval(
+                            lease_id.0,
+                            route,
+                            request_digest,
+                            &summary,
+                        );
+                        // A revoke ends the wait, and its gate with it.
+                        match super::unless_revoked(revoked.clone(), asked).await {
+                            Some(waited) => waited,
+                            None => return refused(McpError::RouteRevoked),
+                        }
                     }
                     OnGate::Open(_) => {
                         return match self.gates.open_gate(
@@ -310,7 +320,7 @@ impl McpRouter {
                         // The approval may have taken long: it stands only for the tool as it
                         // was when it was asked for.
                         let now = match self
-                            .catalog_tools(route, session_id, &route_cfg, &slot)
+                            .catalog_tools(route, session_id, &route_cfg, &slot, &revoked)
                             .await
                         {
                             Ok(now) => now,
@@ -394,6 +404,7 @@ impl McpRouter {
             }
         };
 
+        // A revoke from here on cuts the call.
         if !self
             .catalog
             .lock()
@@ -401,10 +412,7 @@ impl McpRouter {
             .get(&(route.to_owned(), route_cfg.listed_for(session_id)))
             .is_some_and(|current| std::sync::Arc::ptr_eq(current, &slot))
         {
-            self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start);
-            return Err(McpError::Config(
-                "route revoked or reloaded during request".into(),
-            ));
+            return refused(McpError::RouteRevoked);
         }
         if resumed_task.is_some() && !approved {
             self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start);
@@ -431,14 +439,24 @@ impl McpRouter {
         };
         let owner = check.as_ref().map(super::session::SessionCheck::lease_id);
         let dispatch = self.dispatch_authorized(hop, &route_cfg, arguments, meta.as_ref(), owner);
-        let result = super::SENT
-            .scope(sent, super::SESSION.scope(check.clone(), dispatch))
-            .await;
+        let dispatch = super::SESSION.scope(check.clone(), dispatch);
+        let dispatch = super::REVOKED.scope(revoked.clone(), dispatch);
+        let dispatch = super::SENT.scope(std::sync::Arc::clone(&sent), dispatch);
+        let result = match super::unless_revoked(revoked, dispatch).await {
+            Some(result) => result,
+            // Cut on its way out or while it ran: it may have acted.
+            None if sent.load(std::sync::atomic::Ordering::SeqCst) => Err(
+                McpError::OutcomeUnknown("the route was revoked while the call ran".to_owned()),
+            ),
+            None => Err(McpError::RouteRevoked),
+        };
         unanswered.settled = true;
-        // The session was revoked while the call waited: nothing was sent.
-        if check
+        // The session or the route was revoked while the call waited: nothing was sent.
+        let session_refused = check
             .as_ref()
-            .is_some_and(|c| c.refused.load(std::sync::atomic::Ordering::SeqCst))
+            .is_some_and(|c| c.refused.load(std::sync::atomic::Ordering::SeqCst));
+        if matches!(result, Err(McpError::RouteRevoked))
+            || session_refused && !matches!(result, Err(McpError::OutcomeUnknown(_)))
         {
             self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start);
             return result.map(Some);

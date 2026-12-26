@@ -4,7 +4,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -32,6 +31,7 @@ use crate::hub::dpop::DpopVerifier;
 use crate::hub::roles::{RevokeReport, revoke_principal_cascade, sync_config_principals};
 use crate::hub::spake2::PairingRegistry;
 use crate::hub::webhooks::HubEventBus;
+use crate::open_limit::OpenLimit;
 use crate::presets::PresetRegistry;
 use crate::store::Store;
 use crate::store::m4::{NewHubLease, PrincipalRow};
@@ -94,6 +94,10 @@ pub enum HubCtlResponse {
         hub_pk_b64: String,
         routes: Vec<String>,
         active_revocations: usize,
+        /// Too many wrong pairing codes closed the open ones, and there is no new one yet.
+        /// An older Hub does not say.
+        #[serde(default)]
+        pairing_stopped: bool,
     },
     PairedSlot {
         pair_id: String,
@@ -153,6 +157,8 @@ pub struct HubState {
     /// Held from reading the config to replacing it, so that no change is lost to another.
     pub(super) config_change: Mutex<()>,
     pub pairings: Mutex<PairingRegistry>,
+    pub(super) open_requests: OpenLimit,
+    pub(super) open_streams: OpenLimit,
     pub dpop: DpopVerifier,
     pub events: HubEventBus,
     pub revoked_roots: RwLock<BTreeSet<[u8; 16]>>,
@@ -165,8 +171,6 @@ pub struct HubState {
     pub refresh: RefreshCoordinator,
     pub presets: PresetRegistry,
     pub client: crate::upstream::AuthorizedHttpClient,
-    /// Requests made for another user keep the 120 s limit, on the whole request.
-    pub acting_for_limit: Duration,
     pub ephemeral_tokens: Mutex<BTreeMap<String, MintedUpstreamToken>>,
     /// Cloud credentials from OIDC exchanges, one set per lease.
     pub oidc: crate::oidc::Exchanger,
@@ -204,7 +208,8 @@ impl HubState {
             .map_err(|e| e.to_string())?;
         let now = now_unix_ms();
         let hub_owner_id = store.ensure_local_owner(now).map_err(|e| e.to_string())?;
-        let _ = sync_config_principals(&store, &cfg, now).map_err(|e| e.to_string())?;
+        sync_config_principals(&store, &cfg, now, &mut RevokeReport::default())
+            .map_err(|e| e.to_string())?;
 
         if let Some(vault) = cfg.external_custody.as_ref()
             && let Err(e) = sync_external_vault(&mut store, &master_key, hub_owner_id, vault)
@@ -236,6 +241,8 @@ impl HubState {
             config_digest: RwLock::new(digest),
             config_change: Mutex::new(()),
             pairings: Mutex::new(PairingRegistry::default()),
+            open_requests: OpenLimit::requests(),
+            open_streams: OpenLimit::streams(),
             dpop: DpopVerifier::default(),
             events: HubEventBus::default(),
             revoked_roots: RwLock::new(BTreeSet::new()),
@@ -248,7 +255,6 @@ impl HubState {
             refresh,
             presets,
             client,
-            acting_for_limit: Duration::from_secs(120),
             ephemeral_tokens: Mutex::new(BTreeMap::new()),
             shutdown_tx,
             _store: Mutex::new(store),
@@ -362,7 +368,11 @@ impl HubState {
 
         let store = Store::open(&self.db_path).map_err(|e| e.to_string())?;
         let now = now_unix_ms();
-        let report = sync_config_principals(&store, &new_cfg, now).map_err(|e| e.to_string())?;
+        let mut report = RevokeReport::default();
+        if let Err(e) = sync_config_principals(&store, &new_cfg, now, &mut report) {
+            self.broadcast_report(&report, now);
+            return Err(e.to_string());
+        }
 
         *self
             .config
@@ -373,16 +383,22 @@ impl HubState {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = new_digest;
 
-        self.broadcast_revocations(&report.revoked_root_lease_ids, now);
+        self.broadcast_report(&report, now);
         Ok(true)
     }
 
-    /// Marks `root_lease_id`s revoked in memory and pushes `<100 ms` abort signals to
-    /// both local Hub streams and subscribed Edge tunnels.
-    pub fn broadcast_revocations(&self, root_ids: &[[u8; 16]], now_ms: i64) {
-        if root_ids.is_empty() {
-            return;
+    /// Wakes the streams if `report` names anyone, whether or not they held a lease. Otherwise
+    /// no stream rereads the store, where a failed read would end it.
+    fn broadcast_report(&self, report: &RevokeReport, now_ms: i64) {
+        if !report.revoked_principals.is_empty() {
+            self.broadcast_revocations(&report.revoked_root_lease_ids, now_ms);
         }
+    }
+
+    /// Marks `root_lease_id`s revoked in memory and pushes `<100 ms` abort signals to
+    /// both local Hub streams and subscribed Edge tunnels. Local streams wake even when
+    /// `root_ids` is empty: a revoked user may hold no lease, yet have streams acting for them.
+    pub fn broadcast_revocations(&self, root_ids: &[[u8; 16]], now_ms: i64) {
         {
             let mut set = self
                 .revoked_roots
@@ -407,6 +423,8 @@ impl HubState {
     }
 
     /// Checks whether `root_lease_id` or `jti` is revoked (fast in-memory set + SQLite fallback).
+    /// `jti` may also be the principal a stream acts for. Only the store answers for those: a
+    /// principal can be made active again, and the in-memory set never forgets.
     /// A store that cannot be opened or read counts as revoked, as on a laptop.
     #[must_use]
     pub fn is_lease_revoked(&self, root_lease_id: [u8; 16], jti: [u8; 16]) -> bool {
@@ -431,7 +449,12 @@ impl HubState {
                 Ok(row) => row.is_some_and(|r| r.revoked_at_ms.is_some()),
                 Err(_) => true,
             };
-            row_revoked || store.is_jti_revoked(id).unwrap_or(true)
+            row_revoked
+                || store.is_jti_revoked(id).unwrap_or(true)
+                || match store.get_principal_by_id(id) {
+                    Ok(row) => row.is_some_and(|p| p.revoked_at_ms.is_some()),
+                    Err(_) => true,
+                }
         })
     }
 
@@ -458,9 +481,10 @@ impl HubState {
             ));
         }
 
-        let report: RevokeReport =
-            revoke_principal_cascade(&store, None, target, now).map_err(|e| e.to_string())?;
-        self.broadcast_revocations(&report.revoked_root_lease_ids, now);
+        let mut report = RevokeReport::default();
+        let done = revoke_principal_cascade(&store, None, target, now, &mut report);
+        self.broadcast_report(&report, now);
+        done.map_err(|e| e.to_string())?;
         Ok(format!(
             "revoked principals [{}] and {} lease(s)",
             report.revoked_principals.join(", "),

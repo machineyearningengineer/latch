@@ -8,8 +8,8 @@ Paste one line. It installs latch and sets the machine up:
 curl -fsSL https://raw.githubusercontent.com/machineyearningengineer/latch/main/scripts/install.sh | sh && PATH="$HOME/.local/bin:$PATH" latch up --setup
 ```
 
-With latch already installed, `latch up --setup` is enough. It needs a release
-after v0.2.1. It does this, and says what it did:
+With latch already installed, `latch up --setup` is enough. It needs v0.3.0
+or later. It does this, and says what it did:
 
 - runs latch as a service that starts with your session
 - gives Claude Code, Codex and Cursor one MCP server, `latch`, that holds every

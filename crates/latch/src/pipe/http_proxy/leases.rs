@@ -6,7 +6,10 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use bytes::Bytes;
 use ed25519_dalek::SigningKey;
+use http::StatusCode;
+use hyper::body::Incoming;
 use latch_kernel::{
     LeaseChain, LeaseId, Policy, PublicKeyBytes, RootGrant, RootGrantSpec, RouteKey, RouteScope,
     VerifiedLease,
@@ -20,6 +23,8 @@ use crate::custody::oauth::now_unix_ms;
 use crate::custody::refresh::RefreshCoordinator;
 use crate::daemon::ipc::ActiveLeaseSummary;
 use crate::gate::GateBroker;
+use crate::open_limit::{OpenLimit, Permit};
+use crate::pipe::http_proxy::helpers::unless_ended;
 use crate::presets::PresetRegistry;
 use crate::store::m2::{BudgetScopeKind, NewLease};
 use crate::store::{Store, StoreError};
@@ -66,6 +71,24 @@ pub(super) struct ActiveLease {
     pub(super) revoke_rx: watch::Receiver<bool>,
 }
 
+impl ActiveLease {
+    /// Counts a request against the lease's limit and reads its body, for as long as the
+    /// lease lasts.
+    pub(super) async fn admit(
+        &self,
+        state: &HttpProxyState,
+        body: Incoming,
+    ) -> Result<(Arc<Permit>, Bytes), (StatusCode, String)> {
+        let open = state.open_requests.admit(self.root_lease_id)?;
+        let read = crate::body::read(body, "request body", crate::body::PROXIED);
+        let expires = self.verified.expires_at_ms();
+        match unless_ended(&mut self.revoke_rx.clone(), expires, read).await {
+            Ok(read) => Ok((open, read?)),
+            Err(why) => Err((StatusCode::FORBIDDEN, why.to_owned())),
+        }
+    }
+}
+
 /// How often a proxy with no daemon checks the store for revoked leases.
 const STORE_REVOKE_TICK: Duration = Duration::from_millis(100);
 
@@ -88,6 +111,7 @@ pub struct HttpProxyState {
     pub client: AuthorizedHttpClient,
     /// Cloud credentials from OIDC exchanges, cached per lease.
     pub(crate) oidc: crate::oidc::Exchanger,
+    open_requests: OpenLimit,
     leases_by_token: Mutex<HashMap<String, ActiveLease>>,
     token_by_lease_id: Mutex<HashMap<[u8; 16], String>>,
 }
@@ -127,6 +151,7 @@ impl HttpProxyState {
             root_key: SigningKey::from_bytes(&seed),
             presets,
             client,
+            open_requests: OpenLimit::requests(),
             leases_by_token: Mutex::new(HashMap::new()),
             token_by_lease_id: Mutex::new(HashMap::new()),
         }))

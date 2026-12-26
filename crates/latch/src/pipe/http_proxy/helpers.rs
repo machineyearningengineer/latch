@@ -25,7 +25,8 @@ use crate::store::{NewEvent, Store};
 /// Streaming response body that aborts immediately when the sender drops on revocation.
 pub struct ProxyBody {
     inner: ProxyBodyInner,
-    pub(super) activity: Option<super::leases::Share>,
+    /// Dropped with the body: what lasts for as long as the response is being sent.
+    held: Vec<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 /// Asked before each queued frame is handed to the connection: `true` once
@@ -48,9 +49,15 @@ enum ProxyBodyInner {
 impl ProxyBody {
     pub fn full(msg: impl Into<Bytes>) -> Self {
         Self {
-            activity: None,
+            held: Vec::new(),
             inner: ProxyBodyInner::Full(Full::new(msg.into())),
         }
+    }
+
+    /// Keeps `what` until the body is dropped.
+    pub(crate) fn holding(mut self, what: std::sync::Arc<dyn std::any::Any + Send + Sync>) -> Self {
+        self.held.push(what);
+        self
     }
 
     pub(super) fn text(msg: impl Into<Bytes>) -> Self {
@@ -59,7 +66,7 @@ impl ProxyBody {
 
     pub fn stream(rx: mpsc::Receiver<Result<Frame<Bytes>, std::io::Error>>) -> Self {
         Self {
-            activity: None,
+            held: Vec::new(),
             inner: ProxyBodyInner::Stream(rx),
         }
     }
@@ -77,7 +84,7 @@ impl ProxyBody {
         wait: impl Future<Output = ()> + Send + 'static,
     ) -> Self {
         Self {
-            activity: None,
+            held: Vec::new(),
             inner: ProxyBodyInner::Guarded {
                 rx,
                 revoked,

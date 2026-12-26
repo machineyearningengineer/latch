@@ -10,15 +10,13 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode};
-use http_body_util::BodyExt;
-use hyper::body::{Frame, Incoming};
+use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
 use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, UnixListener, UnixStream};
-use tokio::sync::mpsc;
 use tokio_rustls::TlsAcceptor;
 use uuid::Uuid;
 
@@ -26,9 +24,7 @@ use crate::custody::oauth::now_unix_ms;
 use crate::hub::custody_ext::sync_external_vault;
 use crate::hub::dpop::ed25519_jwk_thumbprint;
 use crate::hub::oidc::verify_ci_oidc_jwt;
-use crate::hub::proxy::{
-    authenticate_dpop_request, handle_hub_upstream_proxy, json_error, wait_hub_revoked,
-};
+use crate::hub::proxy::{authenticate_dpop_request, handle_hub_upstream_proxy, json_error};
 use crate::hub::state::{HubCtlRequest, HubCtlResponse, HubState};
 use crate::hub::tls::{build_hub_server_config, load_or_generate_hub_cert};
 use crate::hub::webhooks::verify_webhook_signature;
@@ -36,9 +32,6 @@ use crate::pipe::http_proxy::ProxyBody;
 use crate::pipe::http_proxy::stalled::{StreamExecutor, until_stalled};
 use crate::store::Store;
 use crate::store::m4::{NewPrincipal, PrincipalKind, PrincipalRole};
-
-/// Default TTL for paired human/device root leases (24 hours).
-const DEFAULT_PAIRED_LEASE_TTL_MS: i64 = 24 * 60 * 60 * 1_000;
 
 /// Running handle returned by [`start_hub_server`] (used by CLI and integration tests).
 pub struct RunningHub {
@@ -225,6 +218,11 @@ async fn handle_hub_ctl_conn(stream: UnixStream, state: Arc<HubState>) {
                 hub_pk_b64: state.hub_pk_b64(),
                 routes: cfg.routes.iter().map(|r| r.key.clone()).collect(),
                 active_revocations: rev_count,
+                pairing_stopped: state
+                    .pairings
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .stopped(),
             }
         }
         Ok(HubCtlRequest::Reload) => match state.hot_reload_if_changed() {
@@ -248,16 +246,16 @@ async fn handle_hub_ctl_conn(stream: UnixStream, state: Arc<HubState>) {
                 .hot_reload_if_changed()
                 .and_then(|_| {
                     let cfg = state.current_config();
-                    super::roles::pairing_role(&cfg, &subject, role, role_from_config)
+                    super::roles::pairing_role(&cfg, &subject, role.clone(), true)
                 })
-                .and_then(|role| {
+                .and_then(|listed| {
                     state
                         .pairings
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .create_slot(
+                        .create(
                             subject,
-                            role,
+                            (role, role_from_config, Some(listed)),
                             &state.hub_pk(),
                             now_unix_ms(),
                             code.as_deref(),
@@ -378,8 +376,8 @@ async fn handle_hub_http(
                     "routes": routes,
                 }))
             }
-            (Method::POST, "/v1/pair/start") => handle_pair_start(req, &state).await,
-            (Method::POST, "/v1/pair/finish") => handle_pair_finish(req, &state).await,
+            (Method::POST, "/v1/pair/start") => super::pairing::start(req, &state).await,
+            (Method::POST, "/v1/pair/finish") => super::pairing::finish(req, &state).await,
             (Method::POST, "/v1/oidc/exchange") => handle_oidc_exchange(req, &state).await,
             (Method::POST, "/v1/oidc/revoke") => {
                 handle_oidc_revoke(req, &state, &request_url).await
@@ -391,10 +389,10 @@ async fn handle_hub_http(
                 crate::hub::custody_sync::handle_custody_push(req, &state, &request_url).await
             }
             (Method::GET, "/v1/events/stream") => {
-                handle_events_stream(req, state, &request_url).await
+                super::streams::events(req, state, &request_url).await
             }
             (Method::GET, "/v1/leases/revocations") => {
-                handle_revocations_stream(req, state, &request_url).await
+                super::streams::revocations(req, state, &request_url).await
             }
             (Method::POST, p) if p.starts_with("/v1/webhooks/") => {
                 let name = p.trim_start_matches("/v1/webhooks/");
@@ -416,166 +414,17 @@ async fn handle_hub_http(
 }
 
 #[derive(Deserialize)]
-struct PairStartBody {
-    pair_id: String,
-    share_a_b64: String,
-}
-
-async fn handle_pair_start(req: Request<Incoming>, state: &HubState) -> Response<ProxyBody> {
-    let Ok(body) = req.into_body().collect().await else {
-        return json_error(StatusCode::BAD_REQUEST, "failed reading body");
-    };
-    let Ok(parsed) = serde_json::from_slice::<PairStartBody>(&body.to_bytes()) else {
-        return json_error(StatusCode::BAD_REQUEST, "invalid pair/start JSON");
-    };
-    let Ok(share_vec) = URL_SAFE_NO_PAD.decode(&parsed.share_a_b64) else {
-        return json_error(StatusCode::BAD_REQUEST, "invalid share_a base64");
-    };
-    let Ok(share_a): Result<[u8; 32], _> = share_vec.try_into() else {
-        return json_error(StatusCode::BAD_REQUEST, "share_a must be 32 bytes");
-    };
-
-    let mut reg = state
-        .pairings
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match reg.respond_start(&parsed.pair_id, &share_a, now_unix_ms()) {
-        Ok((share_b, confirm_b)) => json_ok(&serde_json::json!({
-            "hub_pk_b64": state.hub_pk_b64(),
-            "share_b_b64": URL_SAFE_NO_PAD.encode(share_b),
-            "confirm_b_b64": URL_SAFE_NO_PAD.encode(confirm_b),
-        })),
-        Err(e) => json_error(StatusCode::UNAUTHORIZED, &e.to_string()),
-    }
-}
-
-#[derive(Deserialize)]
-struct PairFinishBody {
-    pair_id: String,
-    confirm_a_b64: String,
-    device_pk_b64: String,
-}
-
-async fn handle_pair_finish(req: Request<Incoming>, state: &HubState) -> Response<ProxyBody> {
-    let Ok(body) = req.into_body().collect().await else {
-        return json_error(StatusCode::BAD_REQUEST, "failed reading body");
-    };
-    let Ok(parsed) = serde_json::from_slice::<PairFinishBody>(&body.to_bytes()) else {
-        return json_error(StatusCode::BAD_REQUEST, "invalid pair/finish JSON");
-    };
-    let Ok(confirm_vec) = URL_SAFE_NO_PAD.decode(&parsed.confirm_a_b64) else {
-        return json_error(StatusCode::BAD_REQUEST, "invalid confirm_a");
-    };
-    let Ok(confirm_a): Result<[u8; 32], _> = confirm_vec.try_into() else {
-        return json_error(StatusCode::BAD_REQUEST, "confirm_a must be 32 bytes");
-    };
-    let Ok(pk_vec) = URL_SAFE_NO_PAD.decode(&parsed.device_pk_b64) else {
-        return json_error(StatusCode::BAD_REQUEST, "invalid device_pk");
-    };
-    let Ok(device_pk): Result<[u8; 32], _> = pk_vec.try_into() else {
-        return json_error(StatusCode::BAD_REQUEST, "device_pk must be 32 bytes");
-    };
-
-    let (subject, role_str, _sess_key) = {
-        let mut reg = state
-            .pairings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match reg.verify_finish(&parsed.pair_id, &confirm_a, now_unix_ms()) {
-            Ok(ok) => ok,
-            Err(e) => return json_error(StatusCode::UNAUTHORIZED, &e.to_string()),
-        }
-    };
-
-    let role = PrincipalRole::parse(&role_str).unwrap_or(PrincipalRole::Member);
-    let Ok(store) = Store::open(&state.db_path) else {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "store open failed");
-    };
-    let now = now_unix_ms();
-
-    let principal = match store.get_principal_by_subject(&subject) {
-        Ok(Some(existing)) => {
-            let _ = store.update_principal_role_and_key(
-                existing.id,
-                role,
-                Some("ed25519"),
-                Some(&device_pk),
-            );
-            match store.get_principal_by_id(existing.id) {
-                Ok(Some(p)) => p,
-                _ => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "principal load failed"),
-            }
-        }
-        Ok(None) => {
-            let Ok(id) = store.insert_principal(&NewPrincipal {
-                kind: PrincipalKind::Human,
-                role,
-                subject: &subject,
-                owner_id: None,
-                invited_by: Some(state.hub_owner_id),
-                key_alg: Some("ed25519"),
-                public_key: Some(&device_pk),
-                now_ms: now,
-            }) else {
-                return json_error(StatusCode::INTERNAL_SERVER_ERROR, "principal insert failed");
-            };
-            match store.get_principal_by_id(id) {
-                Ok(Some(p)) => p,
-                _ => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "principal load failed"),
-            }
-        }
-        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
-    };
-
-    let cfg = state.current_config();
-    let (routes, budget, read_only) = cfg
-        .member(&subject)
-        .map(|m| (m.routes.clone(), m.budget_micros, m.read_only))
-        .unwrap_or_else(|| (Vec::new(), None, false));
-    let dpop_jkt = ed25519_jwk_thumbprint(&device_pk);
-
-    match state.mint_root_lease(
-        &store,
-        &principal,
-        None,
-        device_pk,
-        dpop_jkt,
-        &routes,
-        budget,
-        read_only,
-        DEFAULT_PAIRED_LEASE_TTL_MS,
-    ) {
-        Ok((chain, lease_chain_b64, expires_at_ms)) => {
-            let member_routes: Vec<&str> = if routes.iter().any(|r| r == "*") {
-                cfg.routes.iter().map(|r| r.key.as_str()).collect()
-            } else {
-                routes.iter().map(String::as_str).collect()
-            };
-            json_ok(&serde_json::json!({
-                "subject": subject,
-                "role": role.as_str(),
-                "hub_pk_b64": state.hub_pk_b64(),
-                "root_lease_id": Uuid::from_bytes(chain.root.root_lease_id.0).to_string(),
-                "lease_chain_b64": lease_chain_b64,
-                "expires_at_ms": expires_at_ms,
-                "routes": member_routes,
-            }))
-        }
-        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
-    }
-}
-
-#[derive(Deserialize)]
 struct OidcExchangeBody {
     jwt: String,
     holder_pk_b64: String,
 }
 
 async fn handle_oidc_exchange(req: Request<Incoming>, state: &HubState) -> Response<ProxyBody> {
-    let Ok(body) = req.into_body().collect().await else {
-        return json_error(StatusCode::BAD_REQUEST, "failed reading body");
+    let body = match crate::body::read(req.into_body(), "body", crate::body::SMALL).await {
+        Ok(body) => body,
+        Err((status, msg)) => return json_error(status, &msg),
     };
-    let Ok(parsed) = serde_json::from_slice::<OidcExchangeBody>(&body.to_bytes()) else {
+    let Ok(parsed) = serde_json::from_slice::<OidcExchangeBody>(&body) else {
         return json_error(StatusCode::BAD_REQUEST, "invalid oidc/exchange JSON");
     };
     let Ok(pk_vec) = URL_SAFE_NO_PAD.decode(&parsed.holder_pk_b64) else {
@@ -675,10 +524,11 @@ async fn handle_webhook_ingest(
         .get(wh_cfg.signature_header.as_str())
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    let Ok(collected) = req.into_body().collect().await else {
-        return json_error(StatusCode::BAD_REQUEST, "failed reading webhook body");
+    let body = match crate::body::read(req.into_body(), "webhook body", crate::body::WEBHOOK).await
+    {
+        Ok(body) => body,
+        Err((status, msg)) => return json_error(status, &msg),
     };
-    let body = collected.to_bytes();
 
     if let Err(e) = verify_webhook_signature(&wh_cfg, sig_val.as_deref(), &body) {
         return json_error(StatusCode::UNAUTHORIZED, &e.to_string());
@@ -692,106 +542,7 @@ async fn handle_webhook_ingest(
     json_ok(&serde_json::json!({ "accepted": true, "event_id": ev.id, "topic": ev.topic }))
 }
 
-async fn handle_events_stream(
-    req: Request<Incoming>,
-    state: Arc<HubState>,
-    request_url: &str,
-) -> Response<ProxyBody> {
-    let caller = match authenticate_dpop_request(&state, req.headers(), "GET", request_url) {
-        Ok(c) => c,
-        Err((status, msg)) => return json_error(status, &msg),
-    };
-    let topic_filter = req.uri().query().and_then(|q| {
-        q.split('&')
-            .find_map(|kv| kv.strip_prefix("topic=").map(str::to_owned))
-    });
-
-    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(32);
-    let mut sub = state.events.subscribe();
-    let mut revoke_rx = state.revoke_epoch_tx.subscribe();
-    let root_id = caller.lease.root_lease_id().0;
-    let lineage = caller.lineage;
-
-    tokio::spawn(async move {
-        let _ = tx
-            .send(Ok(Frame::data(Bytes::from_static(b": connected\n\n"))))
-            .await;
-        loop {
-            tokio::select! {
-                _ = wait_hub_revoked(&state, &mut revoke_rx, root_id, &lineage) => {
-                    break;
-                }
-                msg = sub.recv() => {
-                    match msg {
-                        Ok(ev) => {
-                            if topic_filter.as_deref().is_some_and(|t| t != ev.topic) {
-                                continue;
-                            }
-                            if let Ok(json) = serde_json::to_string(&ev) {
-                                let frame = format!("id: {}\nevent: {}\ndata: {json}\n\n", ev.id, ev.topic);
-                                if tx.send(Ok(Frame::data(Bytes::from(frame)))).await.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-            }
-        }
-    });
-
-    sse_response(rx)
-}
-
-async fn handle_revocations_stream(
-    req: Request<Incoming>,
-    state: Arc<HubState>,
-    request_url: &str,
-) -> Response<ProxyBody> {
-    let caller = match authenticate_dpop_request(&state, req.headers(), "GET", request_url) {
-        Ok(c) => c,
-        Err((status, msg)) => return json_error(status, &msg),
-    };
-    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(32);
-    let mut sub = state.revocation_bus.subscribe();
-    let root_id = caller.lease.root_lease_id().0;
-    let lineage = caller.lineage;
-
-    tokio::spawn(async move {
-        let _ = tx
-            .send(Ok(Frame::data(Bytes::from_static(b": revocations\n\n"))))
-            .await;
-        while let Ok(notice) = sub.recv().await {
-            if let Ok(json) = serde_json::to_string(&notice) {
-                let frame = format!("event: revoke\ndata: {json}\n\n");
-                if tx.send(Ok(Frame::data(Bytes::from(frame)))).await.is_err() {
-                    break;
-                }
-            }
-            if lineage
-                .iter()
-                .any(|id| state.is_lease_revoked(root_id, *id))
-            {
-                break;
-            }
-        }
-    });
-
-    sse_response(rx)
-}
-
-fn sse_response(rx: mpsc::Receiver<Result<Frame<Bytes>, std::io::Error>>) -> Response<ProxyBody> {
-    Response::builder()
-        .status(StatusCode::OK)
-        .header("content-type", "text/event-stream")
-        .header("cache-control", "no-cache")
-        .body(ProxyBody::stream(rx))
-        .unwrap_or_else(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "sse build failed"))
-}
-
-fn json_ok(val: &serde_json::Value) -> Response<ProxyBody> {
+pub(super) fn json_ok(val: &serde_json::Value) -> Response<ProxyBody> {
     Response::builder()
         .status(StatusCode::OK)
         .header("content-type", "application/json")

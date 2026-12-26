@@ -12,7 +12,6 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, COOKIE, ORIGIN, REFERER, SET_COOKIE, WWW_AUTHENTICATE};
 use http::{HeaderMap, Request, Response, StatusCode};
-use http_body_util::BodyExt;
 use hyper::body::{Frame, Incoming};
 use latch_kernel::{
     CanonicalPath, EvalContext, HttpMethod, PublicKeyBytes, RequestFrame, RequestTarget, RouteKey,
@@ -33,9 +32,7 @@ use crate::pipe::http_proxy::helpers::{expired, wait_ended};
 use crate::presets::{TokenUsage, extract_usage};
 use crate::store::m2::BudgetScopeKind;
 use crate::store::{NewEvent, Store};
-pub(crate) use revoke::wait_hub_revoked;
-
-const MAX_HUB_BODY_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) use revoke::{hub_body, wait_hub_revoked};
 
 /// Authenticated Hub request context verified via `LeaseChain` + RFC 9449 `DPoP`.
 pub struct AuthenticatedHubCaller {
@@ -195,13 +192,10 @@ pub async fn handle_hub_upstream_proxy(
         return json_error(StatusCode::BAD_REQUEST, "disallowed path or traversal");
     };
 
-    let Ok(collected) = req.into_body().collect().await else {
-        return json_error(StatusCode::BAD_REQUEST, "failed reading body");
+    let (open, body_bytes) = match revoke::admit(req.into_body(), &state, &caller).await {
+        Ok(admitted) => admitted,
+        Err((status, msg)) => return json_error(status, &msg),
     };
-    let body_bytes = collected.to_bytes();
-    if body_bytes.len() > MAX_HUB_BODY_BYTES {
-        return json_error(StatusCode::PAYLOAD_TOO_LARGE, "body exceeds 16 MiB");
-    }
 
     let cfg = state.current_config();
     let Some(route_cfg) = cfg.route(route_key.as_str()).cloned() else {
@@ -567,12 +561,11 @@ pub async fn handle_hub_upstream_proxy(
     if !forward_body.is_empty() {
         builder = builder.body(forward_body.clone());
     }
-    if resolved.obo_user.is_some() {
-        builder = builder.timeout(state.acting_for_limit);
-    }
 
     let lease_jti = hop.lease_id().0;
-    let lineage = caller.lineage;
+    let mut lineage = caller.lineage;
+    // The user's own revoke ends the stream too.
+    lineage.extend(resolved.obo_user.as_ref().map(|u| u.id));
     let lineage_body = lineage.clone();
     let mut revoke_rx = state.revoke_epoch_tx.subscribe();
 
@@ -639,7 +632,9 @@ pub async fn handle_hub_upstream_proxy(
     let status_i64 = i64::from(status.as_u16());
     let is_err = !status.is_success();
 
+    let open_bg = Arc::clone(&open);
     tokio::spawn(async move {
+        let _open = open_bg;
         let mut usage = TokenUsage::default();
         let mut sse_buf = String::new();
         let mut json_buf = Vec::new();
@@ -745,7 +740,7 @@ pub async fn handle_hub_upstream_proxy(
 
     // Frames already queued when the lease ends are never written (P1 #77).
     resp_builder
-        .body(revoke::hub_body(&state, root_id, lineage_body, expires, rx))
+        .body(hub_body(&state, root_id, lineage_body, expires, rx).holding(open))
         .unwrap_or_else(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "response build error"))
 }
 

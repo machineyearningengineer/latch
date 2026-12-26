@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use http::HeaderMap;
 use serde_json::json;
+use tokio::sync::watch;
 use url::Url;
 
 use crate::custody::http::validate_outbound_url;
@@ -81,24 +82,38 @@ pub(super) struct Abandoned {
     pub hold: Hold,
 }
 
-/// Routes revoked in this process, each a count, so a call's cancel never goes out after its
-/// route was revoked, whatever the route kept in the store.
-static ROUTE_REVOKES: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
+/// Routes revoked in this process, each a count, so a call sent before the revoke is cut and its
+/// cancel never goes out after it, whatever the route kept in the store.
+static ROUTE_REVOKES: Mutex<Option<HashMap<String, watch::Sender<u64>>>> = Mutex::new(None);
 
 /// How many times `route` was revoked in this process.
-pub(super) fn route_revokes(route: &str) -> u64 {
+pub(crate) fn route_revokes(route: &str) -> u64 {
     lock(&ROUTE_REVOKES)
         .as_ref()
-        .and_then(|revokes| revokes.get(route).copied())
+        .and_then(|revokes| revokes.get(route).map(|count| *count.borrow()))
         .unwrap_or(0)
 }
 
-/// Marks `route` revoked: no cancel for a call sent before this goes out.
-pub(crate) fn note_route_revoked(route: &str) {
-    *lock(&ROUTE_REVOKES)
+/// Marks `route` revoked: whatever watches it ends, and no cancel for a call sent before this
+/// goes out. True if anything was watching.
+pub(crate) fn note_route_revoked(route: &str) -> bool {
+    let mut revokes = lock(&ROUTE_REVOKES);
+    let count = revokes
         .get_or_insert_with(HashMap::new)
         .entry(route.to_owned())
-        .or_default() += 1;
+        .or_default();
+    count.send_modify(|n| *n += 1);
+    count.receiver_count() > 0
+}
+
+/// Changes once `route` is revoked in this process after this. For configured routes only: each
+/// name asked for is kept.
+pub(crate) fn watch_route(route: &str) -> watch::Receiver<u64> {
+    lock(&ROUTE_REVOKES)
+        .get_or_insert_with(HashMap::new)
+        .entry(route.to_owned())
+        .or_default()
+        .subscribe()
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

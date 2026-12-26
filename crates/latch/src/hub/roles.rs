@@ -79,12 +79,15 @@ pub fn check_role_authority(
 /// - Revoking an `admin` or `owner` immediately cascades to all their leases AND all
 ///   bots/workloads with `owner_id == target.id` (+ those bots' leases).
 /// - Human teammates with `invited_by == target.id` are **never** revoked (`invited_by` is audit-only).
+///
+/// `report` gains what was revoked, also when a later write fails.
 pub fn revoke_principal_cascade(
     store: &Store,
     actor: Option<&PrincipalRow>,
     target_subject: &str,
     now_ms: i64,
-) -> Result<RevokeReport, RoleError> {
+    report: &mut RevokeReport,
+) -> Result<(), RoleError> {
     let target = store
         .get_principal_by_subject(target_subject)?
         .ok_or_else(|| RoleError::NotFound(target_subject.to_owned()))?;
@@ -100,7 +103,6 @@ pub fn revoke_principal_cascade(
         return Err(RoleError::LastOwnerGuard);
     }
 
-    let mut report = RevokeReport::default();
     let mut visited = BTreeSet::new();
     let mut stack = vec![target];
 
@@ -109,15 +111,14 @@ pub fn revoke_principal_cascade(
             continue;
         }
         let active_leases = store.list_active_leases_by_principal(cur.id, 0)?;
+        let _ = store.revoke_principal_by_id(cur.id, now_ms)?;
+        report.revoked_principals.push(cur.subject.clone());
         for l in &active_leases {
             report.revoked_lease_ids.push(l.id);
             report.revoked_root_lease_ids.push(l.root_lease_id);
         }
-
-        let _ = store.revoke_principal_by_id(cur.id, now_ms)?;
         let _ = store.revoke_leases_by_principal(cur.id, now_ms)?;
         let _ = store.revoke_leases_by_obo(cur.id, now_ms)?;
-        report.revoked_principals.push(cur.subject.clone());
 
         // Cascade ONLY to owned bots/workloads (`owner_id`), NEVER to `invited_by` humans.
         let owned = store.list_principals_by_owner(cur.id)?;
@@ -132,7 +133,7 @@ pub fn revoke_principal_cascade(
     report.revoked_lease_ids.dedup();
     report.revoked_root_lease_ids.sort_unstable();
     report.revoked_root_lease_ids.dedup();
-    Ok(report)
+    Ok(())
 }
 
 /// The role `[[members]]` gives `subject`: the lowest, if they are listed more than once.
@@ -148,11 +149,13 @@ fn listed_role(cfg: &HubConfig, subject: &str) -> Result<Option<PrincipalRole>, 
 }
 
 /// Synchronizes principals declared in `hub.toml` into SQLite and revokes any removed principals.
+/// `report` gains what was revoked, also when a later write fails.
 pub fn sync_config_principals(
     store: &Store,
     cfg: &HubConfig,
     now_ms: i64,
-) -> Result<RevokeReport, RoleError> {
+    report: &mut RevokeReport,
+) -> Result<(), RoleError> {
     let mut declared_subjects = BTreeSet::new();
 
     // 1. Ensure humans exist first so `owner_id` / `invited_by` foreign keys resolve.
@@ -231,7 +234,6 @@ pub fn sync_config_principals(
 
     // 3. If hub.toml explicitly declares members, revoke any previously-active GitOps-managed
     //    member/bot removed from hub.toml (respecting the last-owner guard).
-    let mut combined = RevokeReport::default();
     if !cfg.members.is_empty() {
         for role in [
             PrincipalRole::Member,
@@ -246,15 +248,8 @@ pub fn sync_config_principals(
                     continue;
                 }
                 if !declared_subjects.contains(&p.subject) {
-                    match revoke_principal_cascade(store, None, &p.subject, now_ms) {
-                        Ok(rep) => {
-                            combined.revoked_principals.extend(rep.revoked_principals);
-                            combined.revoked_lease_ids.extend(rep.revoked_lease_ids);
-                            combined
-                                .revoked_root_lease_ids
-                                .extend(rep.revoked_root_lease_ids);
-                        }
-                        Err(RoleError::LastOwnerGuard) => {}
+                    match revoke_principal_cascade(store, None, &p.subject, now_ms, report) {
+                        Ok(()) | Err(RoleError::LastOwnerGuard) => {}
                         Err(e) => return Err(e),
                     }
                 }
@@ -262,11 +257,7 @@ pub fn sync_config_principals(
         }
     }
 
-    combined.revoked_lease_ids.sort_unstable();
-    combined.revoked_lease_ids.dedup();
-    combined.revoked_root_lease_ids.sort_unstable();
-    combined.revoked_root_lease_ids.dedup();
-    Ok(combined)
+    Ok(())
 }
 
 /// The role `subject` pairs with. `from_config` prefers the one in `hub.toml` over `asked`:
@@ -334,7 +325,13 @@ mod tests {
 
         // Last owner cannot be revoked.
         assert!(matches!(
-            revoke_principal_cascade(&store, None, "alice-owner", 2_000),
+            revoke_principal_cascade(
+                &store,
+                None,
+                "alice-owner",
+                2_000,
+                &mut RevokeReport::default()
+            ),
             Err(RoleError::LastOwnerGuard)
         ));
 
@@ -395,7 +392,8 @@ mod tests {
             .unwrap();
 
         let owner = store.get_principal_by_id(owner_id).unwrap().unwrap();
-        let report = revoke_principal_cascade(&store, Some(&owner), "bob-admin", 3_000).unwrap();
+        let mut report = RevokeReport::default();
+        revoke_principal_cascade(&store, Some(&owner), "bob-admin", 3_000, &mut report).unwrap();
 
         // Both bob-admin and his owned bot are revoked, along with the bot's lease.
         assert!(report.revoked_principals.contains(&"bob-admin".to_owned()));
@@ -426,7 +424,7 @@ mod tests {
             .unwrap();
             // The second time, bob is already in the store.
             for now in [2, 3] {
-                sync_config_principals(&store, &cfg, now).unwrap();
+                sync_config_principals(&store, &cfg, now, &mut RevokeReport::default()).unwrap();
                 let bob = store.get_principal_by_subject("bob").unwrap().unwrap();
                 assert_eq!(bob.role, PrincipalRole::Member, "{first}, {second}");
             }

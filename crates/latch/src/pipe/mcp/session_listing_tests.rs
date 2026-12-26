@@ -57,7 +57,9 @@ impl Fixture {
                 dir.path().display()
             )
         };
-        let config = route("browser", "lease_channel = true") + &route("shared", "");
+        let config = route("browser", "lease_channel = true")
+            + &route("revoked", "lease_channel = true")
+            + &route("shared", "");
         std::fs::write(&paths.config_file, config).unwrap();
         let router = McpRouter::new(paths, MasterKey::generate().unwrap()).unwrap();
         Self { dir, router }
@@ -164,9 +166,10 @@ async fn a_server_that_stopped_is_started_again_to_list() {
 
 #[tokio::test]
 async fn revoking_the_route_ends_every_sessions_listing() {
+    // Its own route: revokes are counted for the whole process.
     let fix = Fixture::new();
     let session = fix.session();
-    let first = fix.lister("browser", Some(&session)).await;
-    assert!(fix.router.revoke_route("browser").await.unwrap());
-    assert_ne!(fix.lister("browser", Some(&session)).await, first);
+    let first = fix.lister("revoked", Some(&session)).await;
+    assert!(fix.router.revoke_route("revoked").await.unwrap());
+    assert_ne!(fix.lister("revoked", Some(&session)).await, first);
 }

@@ -133,7 +133,7 @@ impl McpRouter {
     /// The events `route`'s server offers and policy lets an agent see, as it describes them.
     /// None if it offers none, cannot say in time, or is not a kept-alive stdio server.
     pub(crate) async fn list_events(&self, route: &str, session: Option<[u8; 16]>) -> Vec<Value> {
-        let Ok((cfg, _)) = self.route_snapshot(route, session).await else {
+        let Ok((cfg, _, revoked)) = self.route_snapshot(route, session).await else {
             return Vec::new();
         };
         let Ok(key) = RouteKey::parse(route) else {
@@ -158,7 +158,8 @@ impl McpRouter {
                 .ok()?;
             asked.reply().await?.ok()
         };
-        let Ok(Some(mut listed)) = tokio::time::timeout(LIST_WAIT, listing).await else {
+        let listing = super::unless_revoked(revoked, listing);
+        let Ok(Some(Some(mut listed))) = tokio::time::timeout(LIST_WAIT, listing).await else {
             return Vec::new();
         };
         let Value::Array(mut events) = listed["events"].take() else {
@@ -275,7 +276,8 @@ impl McpRouter {
         params: Value,
         session: &SessionGrant,
     ) -> Result<(Asked, RouteConfig), Refused> {
-        let Ok((cfg, _)) = self.route_snapshot(route, Some(session.lease_id())).await else {
+        let id = Some(session.lease_id());
+        let Ok((cfg, _, revoked)) = self.route_snapshot(route, id).await else {
             return Err(Refused::no_events());
         };
         self.may_hear(route, event, &cfg, session)?;
@@ -289,11 +291,11 @@ impl McpRouter {
             let recheck = move || check.verify().map(|_| ());
             Some(Box::new(recheck) as Box<dyn Fn() -> Result<(), McpError> + Send + Sync>)
         };
-        let id = Some(session.lease_id());
-        let asked = self
-            .stdio_pool
-            .ask_events(route, id, &cfg, method, params, cfg.silence(), recheck)
-            .await?;
+        let pool = &self.stdio_pool;
+        let asked = pool.ask_events(route, id, &cfg, method, params, cfg.silence(), recheck);
+        let asked = super::unless_revoked(revoked, asked)
+            .await
+            .unwrap_or_else(|| Err(Refused::failed(&McpError::RouteRevoked.to_string())))?;
         Ok((asked, cfg))
     }
 
@@ -306,7 +308,7 @@ impl McpRouter {
         asked: &RouteConfig,
         session: &SessionGrant,
     ) -> Result<bool, Refused> {
-        let Ok((now, _)) = self.route_snapshot(route, Some(session.lease_id())).await else {
+        let Ok((now, ..)) = self.route_snapshot(route, Some(session.lease_id())).await else {
             return Err(Refused::no_events());
         };
         self.may_hear(route, event, &now, session)?;
