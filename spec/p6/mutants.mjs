@@ -62,4 +62,4 @@ const MUTANTS = [
 ]
 
 // The depth of the bounded windows; spec/p6/README.md and p6.yml use the same.
-checkMutants({ label: 'P6', path: join(here, 'p6.qnt'), mutants: MUTANTS, windowSteps: '3' })
+await checkMutants({ label: 'P6', path: join(here, 'p6.qnt'), mutants: MUTANTS, windowSteps: '3' })
