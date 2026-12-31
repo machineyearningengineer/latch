@@ -104,7 +104,7 @@ impl Browser {
 }
 
 /// Whether a person is at a terminal and reads what this says.
-fn person() -> bool {
+pub(super) fn person() -> bool {
     let agent = AGENT_ENV.iter().any(|key| std::env::var_os(key).is_some());
     std::io::stdin().is_terminal() && std::io::stderr().is_terminal() && !agent
 }

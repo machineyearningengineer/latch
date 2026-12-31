@@ -510,9 +510,10 @@ pub fn cmd_local_restore(args: &[String]) -> ExitCode {
         }
     };
     match restore_local_backup(&PathBuf::from(&in_file), &passphrase, &paths, &mk, replace) {
-        Ok(report) => {
+        Ok(mut report) => {
+            let settled = super::new_urls::ask(&paths, &mut report, as_json);
             print_restore_report(&report, as_json);
-            ExitCode::SUCCESS
+            ExitCode::from(u8::from(!settled))
         }
         Err(e) => {
             eprintln!("error: {e}");
@@ -642,10 +643,11 @@ pub async fn cmd_receive(args: &[String]) -> ExitCode {
         }
     };
     match receive_peer_transfer(&target, &paths, &mk, replace).await {
-        Ok(report) => {
+        Ok(mut report) => {
+            let settled = super::new_urls::ask(&paths, &mut report, as_json);
             print_restore_report(&report, as_json);
             if report.oauth_refused.is_empty() {
-                return ExitCode::SUCCESS;
+                return ExitCode::from(u8::from(!settled));
             }
             eprintln!(
                 "error: not moved: {}. The other machine runs an older {app}, which can't move a login safely, and keeps it. Update {app} there, then send again",

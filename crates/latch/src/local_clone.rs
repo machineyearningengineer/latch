@@ -26,7 +26,7 @@ use crate::config::{RouteKind, StatePaths, UserConfig};
 use crate::custody::OAuthTokenSet;
 use crate::custody::crypto::MasterKey;
 use crate::custody::moving::{Decisions, Moving, NotMoved, failed};
-use crate::custody::new_url::save_config;
+use crate::custody::new_url::{reload_daemon, save_config};
 use crate::custody::oauth::now_unix_ms;
 use crate::store::custody_moves::{Decision, Destination, Offered, Receiving};
 use crate::store::{Store, UpsertAccount};
@@ -119,7 +119,64 @@ pub struct LocalRestoreReport {
     /// Sent by a version that can't move a login safely, and not stored.
     #[serde(default)]
     pub oauth_refused: Vec<String>,
+    /// Routes that stay as they are here: the key or login saved for one would go to a new URL.
+    #[serde(default)]
+    pub url_kept: Vec<NewUrl>,
     pub presets_restored: usize,
+}
+
+/// Another URL that came for a route, without a key or login for it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewUrl {
+    pub route: String,
+    /// The URL the saved key or login is for.
+    pub kept: String,
+    pub offered: String,
+    /// The config that came with it.
+    #[serde(skip)]
+    incoming: UserConfig,
+}
+
+impl NewUrl {
+    /// Takes the route as it came. Its saved key or login goes to the new URL from then on, so only
+    /// a person may say so.
+    pub(crate) fn take(self, paths: &StatePaths) -> Result<(), String> {
+        let mut config = UserConfig::load(&paths.config_file).map_err(|e| e.to_string())?;
+        let now = config.routes.get(&self.route).and_then(|r| r.url.as_ref());
+        if now.is_some_and(|url| *url != self.kept) {
+            return Err(format!("route '{}' was changed meanwhile", self.route));
+        }
+        copy_route(&mut config, &self.incoming, &self.route);
+        config.save(&paths.config_file).map_err(|e| e.to_string())?;
+        reload_daemon(paths).map_err(|why| {
+            format!(
+                "the running daemon still uses the old URL of '{}' ({why})",
+                self.route
+            )
+        })
+    }
+}
+
+/// The URL that `route` sends its saved key or login to, if it uses one.
+fn url_for_a_secret(config: &UserConfig, route: &str) -> Option<String> {
+    let found = config.routes.get(route)?;
+    let unused = matches!(
+        found.parsed_kind(),
+        Some(RouteKind::Http | RouteKind::Stdio)
+    ) || config.oidc_exchange.contains_key(route);
+    found.url.clone().filter(|_| !unused)
+}
+
+/// Makes `route` in `to` what it is in `from`, with its OIDC exchange, if any.
+fn copy_route(to: &mut UserConfig, from: &UserConfig, route: &str) {
+    match from.routes.get(route) {
+        Some(config) => to.routes.insert(route.to_owned(), config.clone()),
+        None => to.routes.remove(route),
+    };
+    match from.oidc_exchange.get(route) {
+        Some(oidc) => to.oidc_exchange.insert(route.to_owned(), oidc.clone()),
+        None => to.oidc_exchange.remove(route),
+    };
 }
 
 /// Where an export goes.
@@ -333,13 +390,8 @@ pub(crate) fn decide_local_bundle(
         incoming_cfg.clone()
     } else {
         let mut current = before.clone();
-        for (k, v) in &incoming_cfg.routes {
-            current.routes.insert(k.clone(), v.clone());
-            // A replaced route keeps only the incoming OIDC exchange, if any.
-            match incoming_cfg.oidc_exchange.get(k) {
-                Some(oidc) => current.oidc_exchange.insert(k.clone(), oidc.clone()),
-                None => current.oidc_exchange.remove(k),
-            };
+        for k in incoming_cfg.routes.keys() {
+            copy_route(&mut current, &incoming_cfg, k);
         }
         for (k, v) in &incoming_cfg.scopes {
             current.scopes.insert(k.clone(), v.clone());
@@ -390,19 +442,44 @@ pub(crate) fn decide_local_bundle(
             continue;
         }
         // Refused below. A route of this machine stays as it is then, URL and login.
-        if is_key(entry)
-            && let Some(own) = before.routes.get(route)
-        {
-            merged_cfg.routes.insert(route.clone(), own.clone());
-            match before.oidc_exchange.get(route) {
-                Some(oidc) => merged_cfg.oidc_exchange.insert(route.clone(), oidc.clone()),
-                None => merged_cfg.oidc_exchange.remove(route),
-            };
+        if is_key(entry) && before.routes.contains_key(route) {
+            copy_route(&mut merged_cfg, &before, route);
             continue;
         }
         new.push(route.as_str());
     }
     drop(receiving);
+    let mut url_kept = Vec::new();
+    for route in incoming_cfg
+        .routes
+        .keys()
+        .filter(|r| !new.contains(&r.as_str()))
+    {
+        let Some(offered) = url_for_a_secret(&merged_cfg, route) else {
+            continue;
+        };
+        let account = store
+            .get_account(owner_id, route)
+            .map_err(|e| e.to_string())?;
+        let Some(account) = account else { continue };
+        let secret = store.get_secret(account.id).map_err(|e| e.to_string())?;
+        // Where the config here has no URL for it, the store still has the origin it was for.
+        let own = before.routes.get(route).and_then(|own| own.url.clone());
+        let same = match &own {
+            Some(own) => *own == offered,
+            None => account.destination_origin == incoming_cfg.routes[route].destination_origin(),
+        };
+        if secret.is_none() || same {
+            continue;
+        }
+        copy_route(&mut merged_cfg, &before, route);
+        url_kept.push(NewUrl {
+            route: route.clone(),
+            kept: own.unwrap_or(account.destination_origin),
+            offered,
+            incoming: incoming_cfg.clone(),
+        });
+    }
     let moved = save_config(&mut store, owner_id, paths, (&before, &merged_cfg), new)
         .map_err(|e| e.to_string())?;
 
@@ -473,15 +550,17 @@ pub(crate) fn decide_local_bundle(
                 .filter(|route| !bundle.oauth_routes.contains(route)),
         )
         .filter(|r| !restored_set.contains(r.as_str()))
+        .filter(|r| !url_kept.iter().any(|kept| kept.route == **r))
         .cloned()
         .collect();
 
     let report = LocalRestoreReport {
-        routes_restored: incoming_cfg.routes.len(),
+        routes_restored: incoming_cfg.routes.len() - url_kept.len(),
         static_keys_sealed: keys.len(),
         oauth_restored,
         oauth_reauth_needed,
         oauth_refused: Vec::new(),
+        url_kept,
         presets_restored,
     };
     Ok((report, decisions))
