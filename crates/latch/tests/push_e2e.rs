@@ -3,18 +3,22 @@
 #![allow(clippy::unwrap_used)]
 
 use std::path::PathBuf;
+use std::sync::atomic::Ordering::Relaxed;
 
 use latch::config::{StatePaths, UserConfig};
 use latch::custody::crypto::{MasterKey, load_or_create_master_key};
 use latch::custody::oauth::now_unix_ms;
 use latch::hub::custody_sync::{
-    CredentialKind, PushRouteSpec, push_routes_to_hub, push_single_route_to_hub,
+    CredentialKind, LocalPushReport, PushRouteSpec, push_routes_to_hub, push_single_route_to_hub,
 };
 use latch::hub::server::{RunningHub, start_hub_server};
 use latch::pipe::tunnel::pair_with_hub;
 use latch::store::custody_moves::Decision;
 use latch::store::queries_custody::MOVES_DDL;
 use latch::store::{AccountRow, Store, UpsertAccount};
+
+#[path = "support/older_hub.rs"]
+mod older_hub;
 
 const URL: &str = "https://mcp.example";
 
@@ -140,7 +144,7 @@ async fn a_hub_that_cannot_save_the_route_takes_no_login() {
         ..
     } = &team;
     let account = log_in(paths, mk, "linear", "rt-1");
-    let push = || push_routes_to_hub(paths, mk, "team", &[], false, false);
+    let push = || push_routes_to_hub(paths, mk, "team", &[], false, false, false);
     let laptop = Store::open(&paths.db_file).unwrap();
     // A directory can't be read or replaced as a file, whoever runs this.
     let aside = tmp.join("aside.toml");
@@ -171,7 +175,8 @@ async fn a_hub_that_cannot_save_the_route_takes_no_login() {
     log_in(paths, mk, "linear", "rt-2");
     std::fs::rename(hub_toml, &aside).unwrap();
     std::fs::create_dir(hub_toml).unwrap();
-    assert_eq!(push().await.unwrap().oauth_handed_off, ["linear"]);
+    let replaced = push_routes_to_hub(paths, mk, "team", &[], false, false, true).await;
+    assert_eq!(replaced.unwrap().oauth_handed_off, ["linear"]);
     assert!(team.on_hub("linear").unwrap().1.contains("rt-2"));
     let _ = std::fs::remove_dir_all(tmp);
 }
@@ -180,7 +185,7 @@ async fn a_hub_that_cannot_save_the_route_takes_no_login() {
 #[tokio::test]
 async fn a_push_keeps_what_an_operator_wrote_in_hub_toml() {
     let team = Paired::new("keeps").await;
-    let push = || push_routes_to_hub(&team.paths, &team.mk, "team", &[], false, false);
+    let push = || push_routes_to_hub(&team.paths, &team.mk, "team", &[], false, false, false);
     let on_disk = || std::fs::read_to_string(&team.hub_toml).unwrap();
     let start = on_disk();
     let written = format!(
@@ -211,7 +216,7 @@ async fn a_push_keeps_what_an_operator_wrote_in_hub_toml() {
 #[tokio::test]
 async fn a_push_does_not_replace_a_hub_toml_with_a_mistake_in_it() {
     let team = Paired::new("mistake").await;
-    let push = || push_routes_to_hub(&team.paths, &team.mk, "team", &[], false, false);
+    let push = || push_routes_to_hub(&team.paths, &team.mk, "team", &[], false, false, false);
     let good = std::fs::read_to_string(&team.hub_toml).unwrap();
     let broken = format!("{good}[[webhooks]]\nsecret_inline = \"made-up-value\" oops\n");
     std::fs::write(&team.hub_toml, &broken).unwrap();
@@ -292,7 +297,7 @@ async fn a_refused_push_gives_every_login_back() {
         let stored = |id: &&[u8; 16]| store.get_secret(**id).unwrap().is_some();
         accounts.iter().filter(stored).count()
     };
-    let push = || push_routes_to_hub(paths, mk, "team", &[], false, false);
+    let push = || push_routes_to_hub(paths, mk, "team", &[], false, false, false);
     let err = push().await.unwrap_err();
     assert!(err.contains("maximum 64 routes"), "{err}");
     assert_eq!(stored(), 65, "{err}");
@@ -321,9 +326,9 @@ async fn an_api_key_is_not_pushed_as_a_login() {
     let named = ["linear".to_owned()];
     let runs = [(true, false), (true, true), (false, true), (false, false)];
     for (dry_run, keep) in runs {
-        let err = push_routes_to_hub(paths, mk, "team", &named, dry_run, keep).await;
+        let err = push_routes_to_hub(paths, mk, "team", &named, dry_run, keep, true).await;
         assert!(err.unwrap_err().contains("has an API key"));
-        let report = push_routes_to_hub(paths, mk, "team", &[], dry_run, keep).await;
+        let report = push_routes_to_hub(paths, mk, "team", &[], dry_run, keep, true).await;
         let report = report.unwrap();
         let [left_out] = &report.oauth_not_moved[..] else {
             panic!("{report:?}")
@@ -382,7 +387,7 @@ async fn a_held_login_does_not_replace_a_newer_credential_on_the_hub() {
         direct(kind, URL).await.unwrap();
 
         let routes = ["linear".to_owned()];
-        push_routes_to_hub(paths, mk, "team", &routes, false, false)
+        push_routes_to_hub(paths, mk, "team", &routes, false, false, false)
             .await
             .unwrap();
         assert_eq!(team.on_hub("linear").unwrap().1, "newer", "{kind}");
@@ -401,7 +406,7 @@ async fn a_held_login_does_not_replace_a_newer_credential_on_the_hub() {
         .unwrap();
     assert_eq!(held(), 1);
     let routes = ["linear".to_owned()];
-    let push = || push_routes_to_hub(paths, mk, "team", &routes, false, false);
+    let push = || push_routes_to_hub(paths, mk, "team", &routes, false, false, false);
     let first = push().await;
     assert!(laptop.get_secret(account).unwrap().is_none(), "{first:?}");
     first.unwrap();
@@ -439,7 +444,7 @@ async fn another_laptop(team: &Paired) -> (StatePaths, MasterKey) {
 }
 
 /// A login held on one laptop does not replace what another laptop put on the Hub since, under a
-/// transfer the Hub never saw. Both are kept, and only a push after that replaces the Hub's.
+/// transfer the Hub never saw. Both are kept, and only `--replace` replaces the Hub's.
 #[tokio::test]
 async fn a_held_login_does_not_replace_one_from_another_laptop() {
     let team = Paired::new("two").await;
@@ -458,18 +463,187 @@ async fn a_held_login_does_not_replace_one_from_another_laptop() {
         .await
         .unwrap();
 
-    let push = || push_routes_to_hub(paths, mk, "team", &[], false, false);
-    let report = push().await.unwrap();
-    assert_eq!(team.on_hub("linear").unwrap().1, "newer");
-    assert_eq!(team.hub.state.current_config().routes[0].url, url);
+    // The same push again, as a script that retries would run it, changes nothing either.
     let laptop = Store::open(&paths.db_file).unwrap();
-    assert!(laptop.get_secret(account).unwrap().is_some(), "{report:?}");
-    assert!(report.oauth_handed_off.is_empty(), "{report:?}");
-    let reason = &report.oauth_not_moved[0].reason;
-    assert!(reason.contains("may be newer"), "{reason}");
-    assert!(reason.contains("push team linear"), "{reason}");
+    for _ in 0..2 {
+        let report = push(paths, mk, false, false).await;
+        assert_kept(&report);
+        assert_eq!(team.on_hub("linear").unwrap().1, "newer");
+        assert_eq!(team.hub.state.current_config().routes[0].url, url);
+        assert!(laptop.get_secret(account).unwrap().is_some(), "{report:?}");
+    }
+    // Nor do two at once: the second waits for the first, which ends the hold.
+    hold(paths, account, &team.hub.state.hub_pk_b64());
+    let both = tokio::join!(push(paths, mk, false, false), push(paths, mk, false, false));
+    assert_kept(&both.0);
+    assert_kept(&both.1);
+    assert_eq!(team.on_hub("linear").unwrap().1, "newer");
 
-    assert_eq!(push().await.unwrap().oauth_handed_off, ["linear"]);
+    let report = push(paths, mk, false, true).await;
+    assert_eq!(report.oauth_handed_off, ["linear"]);
+    assert_eq!(team.on_hub("linear").unwrap().1, "older");
+    assert!(laptop.get_secret(account).unwrap().is_none());
+    let _ = std::fs::remove_dir_all(&team.tmp);
+}
+
+async fn push(paths: &StatePaths, mk: &MasterKey, keep: bool, replace: bool) -> LocalPushReport {
+    push_routes_to_hub(paths, mk, "team", &[], false, keep, replace)
+        .await
+        .unwrap()
+}
+
+/// The Hub kept its credential for `linear`, and the push says so.
+fn assert_kept(report: &LocalPushReport) {
+    assert!(report.oauth_handed_off.is_empty(), "{report:?}");
+    assert!(report.oauth_kept_local.is_empty(), "{report:?}");
+    assert_eq!(report.oauth_not_moved.len(), 1, "{report:?}");
+    let kept = &report.oauth_not_moved[0];
+    assert_eq!(kept.route, "linear");
+    assert!(kept.reason.contains("may be newer"), "{kept:?}");
+    let advice = "To replace it, add `--replace`.";
+    assert!(kept.reason.ends_with(advice), "{kept:?}");
+}
+
+/// Puts a login on the Hub from one more laptop, as `latch login --hub` does.
+async fn log_in_to_hub(team: &Paired, secret: &str) {
+    let spec = serde_json::json!({
+        "key": "linear", "url": URL, "credential_kind": "oauth2", "secret_value": secret,
+    });
+    let spec = serde_json::from_value(spec).unwrap();
+    push_single_route_to_hub(&team.paths, &team.mk, "team", spec)
+        .await
+        .unwrap();
+}
+
+/// Without `--replace`, no login replaces one on the Hub: not one in use here, a copy, or one
+/// taken back. A dry run says so too.
+#[tokio::test]
+async fn a_login_replaces_one_on_the_hub_only_if_asked() {
+    let team = Paired::new("ask").await;
+    let Paired { paths, mk, .. } = &team;
+    log_in_to_hub(&team, "newer").await;
+    let account = log_in(paths, mk, "linear", "older");
+    let laptop = Store::open(&paths.db_file).unwrap();
+    let works_here = || laptop.get_secret(account).unwrap().is_some();
+    for keep in [false, true] {
+        assert_kept(&push(paths, mk, keep, false).await);
+        let dry = push_routes_to_hub(paths, mk, "team", &[], true, keep, false).await;
+        assert_kept(&dry.unwrap());
+        assert_eq!(team.on_hub("linear").unwrap().1, "newer", "{keep}");
+        assert!(works_here());
+    }
+
+    hold(paths, account, &team.hub.state.hub_pk_b64());
+    let app = latch_kernel::brand::APP_NAME.to_ascii_uppercase();
+    let taken_back = std::process::Command::new(env!("CARGO_BIN_EXE_latch"))
+        .args(["custody", "take-back", "linear", "--yes"])
+        .env(format!("{app}_HOME"), &paths.root)
+        .env(
+            format!("{app}_MASTER_KEY_FILE"),
+            paths.root.join("master.key"),
+        )
+        .output()
+        .unwrap();
+    assert!(taken_back.status.success(), "{taken_back:?}");
+    assert!(works_here());
+    assert_kept(&push(paths, mk, false, false).await);
+    assert_eq!(team.on_hub("linear").unwrap().1, "newer");
+
+    let report = push(paths, mk, true, true).await;
+    assert_eq!(report.oauth_kept_local, ["linear"]);
+    assert_eq!(team.on_hub("linear").unwrap().1, "older");
+    assert!(works_here());
+    let _ = std::fs::remove_dir_all(&team.tmp);
+}
+
+/// Two laptops push a login for a new route at once: the Hub takes one, and the other stays.
+#[tokio::test]
+async fn of_two_pushes_at_once_the_hub_takes_one() {
+    let team = Paired::new("race").await;
+    let (other, other_mk) = another_laptop(&team).await;
+    log_in(&team.paths, &team.mk, "linear", "one");
+    log_in(&other, &other_mk, "linear", "two");
+    let (one, two) = tokio::join!(
+        push(&team.paths, &team.mk, false, false),
+        push(&other, &other_mk, false, false)
+    );
+    let (kept, on_hub) = if one.oauth_handed_off.is_empty() {
+        (&one, "two")
+    } else {
+        (&two, "one")
+    };
+    assert_kept(kept);
+    assert_eq!(team.on_hub("linear").unwrap().1, on_hub);
+    let _ = std::fs::remove_dir_all(&team.tmp);
+}
+
+/// An API key replaces a key on the Hub, as every push copies it again. A login there would be
+/// lost, so that takes `--replace`.
+#[tokio::test]
+async fn an_api_key_replaces_a_login_on_the_hub_only_if_asked() {
+    let team = Paired::new("keylog").await;
+    let Paired { paths, mk, .. } = &team;
+    let set_kind = |kind: &str| {
+        let mut cfg = UserConfig::load(&paths.config_file).unwrap();
+        cfg.routes.get_mut("linear").unwrap().kind = kind.to_owned();
+        cfg.save(&paths.config_file).unwrap();
+        let db = rusqlite::Connection::open(&paths.db_file).unwrap();
+        db.execute("UPDATE accounts SET kind = ?1", [kind]).unwrap();
+    };
+    log_in(paths, mk, "linear", "key");
+    set_kind("api-key");
+    log_in_to_hub(&team, "login").await;
+    let url = std::fs::read_to_string(&team.hub_toml).unwrap();
+    assert_kept(&push(paths, mk, false, false).await);
+    assert_eq!(team.on_hub("linear").unwrap().1, "login");
+    assert_eq!(std::fs::read_to_string(&team.hub_toml).unwrap(), url);
+
+    for replace in [true, false] {
+        let report = push(paths, mk, false, replace).await;
+        assert!(report.oauth_not_moved.is_empty(), "{report:?}");
+        assert!(report.response.results[0].secret_sealed);
+        assert_eq!(team.on_hub("linear").unwrap().0.kind, "api-key");
+    }
+    let _ = std::fs::remove_dir_all(&team.tmp);
+}
+
+/// A Hub that names no versions would store any login offered to it. So one for a route that has
+/// a credential there is called off first, held or not. One it took before is still settled.
+#[tokio::test]
+async fn an_older_hub_keeps_its_login_too() {
+    let team = Paired::new("oldhub").await;
+    let Paired { paths, mk, .. } = &team;
+    let hub = team.hub.state.hub_pk_b64();
+    let called_off = older_hub::as_an_older_hub(&team).await;
+    let laptop = Store::open(&paths.db_file).unwrap();
+
+    // A first push needs no question. Its answer is lost, so the login is still held.
+    let account = log_in(paths, mk, "linear", "taken");
+    hold(paths, account, &hub);
+    let db = rusqlite::Connection::open(&paths.db_file).unwrap();
+    db.execute_batch("CREATE TABLE unanswered AS SELECT * FROM custody_fences")
+        .unwrap();
+    let report = push(paths, mk, false, false).await;
+    assert_eq!(report.oauth_handed_off, ["linear"]);
+    assert_eq!(called_off.load(Relaxed), 0);
+    db.execute_batch("INSERT INTO custody_fences SELECT * FROM unanswered")
+        .unwrap();
+    let report = push(paths, mk, false, false).await;
+    assert_eq!(report.oauth_handed_off, ["linear"]);
+    assert_eq!(called_off.load(Relaxed), 1);
+
+    log_in_to_hub(&team, "newer").await;
+    let account = log_in(paths, mk, "linear", "older");
+    hold(paths, account, &hub);
+    // Held, in use, and copied.
+    for (n, keep) in [(2, false), (3, false), (4, true)] {
+        assert_kept(&push(paths, mk, keep, false).await);
+        assert_eq!(called_off.load(Relaxed), n);
+        assert_eq!(team.on_hub("linear").unwrap().1, "newer");
+        assert!(laptop.get_secret(account).unwrap().is_some());
+    }
+    let report = push(paths, mk, false, true).await;
+    assert_eq!(report.oauth_handed_off, ["linear"]);
     assert_eq!(team.on_hub("linear").unwrap().1, "older");
     let _ = std::fs::remove_dir_all(&team.tmp);
 }
@@ -500,7 +674,7 @@ async fn send(team: &Paired, push: &serde_json::Value) -> serde_json::Value {
     serde_json::from_slice(&reply.unwrap().to_bytes()).unwrap()
 }
 
-/// A login names what it may replace. Under a transfer that arrives late, or is held since, it
+/// A login names what it may replace, also with `--replace`. Under a transfer that arrives late, or is held since, it
 /// replaces nothing newer, and a repeat gets the same answer. One that names nothing, from an older
 /// laptop or a new sign-in, is stored as before.
 #[tokio::test]

@@ -1,18 +1,19 @@
 //! Keeps a login that arrives late from replacing a newer credential.
 //!
 //! A laptop may hold a login whose push never reached the Hub, while another laptop puts a newer
-//! one there. So an owner is told a version of each stored credential, and a push names the one it
-//! may replace. No clocks are compared.
+//! one there. So a push replaces no login unless it is asked to (`--replace`), and then only the
+//! one it was told of: an owner gets a version of each stored credential. No clocks are compared.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sha2::{Digest as _, Sha256};
-use uuid::Uuid;
 
+use crate::config::RouteKind;
 use crate::custody::oauth::now_unix_ms;
 use crate::hub::custody_sync::{HubCustodyPushRequest, moves_oauth};
+use crate::store::custody_moves::Decision;
 use crate::store::{Store, StoreError};
 
 /// What names each stored credential: a hash of it as sealed. Sealing is randomized, so the same
@@ -31,22 +32,46 @@ pub(super) fn credential_versions(
     Ok(versions)
 }
 
-/// Refuses, for good, each login that would replace another credential than its sender knew of.
-/// The caller holds `config_change`, so no other push stores one meanwhile.
-pub(super) fn refuse_outdated(
+/// The pushed routes whose stored credential stays. Refuses, for good, each login that would replace
+/// another credential than its sender knew of. The caller holds `config_change`, so no other push
+/// stores one meanwhile.
+pub(super) fn keep_stored(
     store: &mut Store,
+    owner_id: [u8; 16],
     push: &HubCustodyPushRequest,
-    stored: &BTreeMap<String, String>,
-) -> Result<(), StoreError> {
-    let outdated = push.routes.iter().filter_map(|spec| {
-        let id = spec.transfer_id.filter(|_| moves_oauth(spec))?;
-        let replaces = push.replaces.get(&id)?;
-        (replaces.as_ref() != stored.get(&spec.key)).then_some(id)
-    });
-    let outdated: Vec<Uuid> = outdated.collect();
-    if !outdated.is_empty() {
-        // One the Hub took before stays taken.
-        store.refuse(&outdated, now_unix_ms())?;
+) -> Result<BTreeSet<String>, StoreError> {
+    let stored = credential_versions(store, owner_id)?;
+    let mut kept = BTreeSet::new();
+    for spec in &push.routes {
+        let there = stored.get(&spec.key);
+        let sent = spec.secret_value.as_deref().is_some_and(|v| !v.is_empty());
+        let stays = if !sent {
+            false
+        } else if push.dry_run {
+            push.no_replace && (moves_oauth(spec) || is_login(store, owner_id, &spec.key)?)
+        } else if let Some(id) = spec.transfer_id.filter(|_| moves_oauth(spec)) {
+            let outdated = push.replaces.get(&id).is_some_and(|v| v.as_ref() != there);
+            // One the Hub took before stays taken.
+            let receiving = store.receive()?;
+            let decided = if outdated {
+                Some(receiving.refuse(id, now_unix_ms())?)
+            } else {
+                receiving.decided(id)?
+            };
+            receiving.commit()?;
+            decided == Some(Decision::Refused)
+        } else {
+            push.no_replace && is_login(store, owner_id, &spec.key)?
+        };
+        if stays && there.is_some() {
+            kept.insert(spec.key.clone());
+        }
     }
-    Ok(())
+    Ok(kept)
+}
+
+/// Whether what the Hub stores for the route, if anything, was stored as a login.
+fn is_login(store: &Store, owner_id: [u8; 16], route: &str) -> Result<bool, StoreError> {
+    let account = store.get_account(owner_id, route)?;
+    Ok(account.is_some_and(|a| a.parsed_kind() == Some(RouteKind::Oauth2)))
 }

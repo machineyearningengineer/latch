@@ -30,7 +30,7 @@ use crate::hub::config::HubRouteConfig;
 use crate::hub::config_edit;
 use crate::hub::proxy::{authenticate_dpop_request, json_error};
 use crate::hub::push_url;
-use crate::hub::replaces::{credential_versions, refuse_outdated};
+use crate::hub::replaces::{credential_versions, keep_stored};
 use crate::hub::state::HubState;
 use crate::pipe::http_proxy::ProxyBody;
 use crate::store::custody_moves::{Decision, Offered, Receiving};
@@ -84,7 +84,8 @@ pub struct HubMetaPullResponse {
     #[serde(default)]
     pub custody_transfers: bool,
     /// Names what is stored for each route, for [`HubCustodyPushRequest::replaces`]. Only an owner
-    /// gets it. An older Hub does not send it, and checks nothing.
+    /// gets it, and for every route, also those outside its member's `routes` and its lease: a push
+    /// may write to them all. An older Hub does not send it, and checks nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_versions: Option<BTreeMap<String, String>>,
 }
@@ -175,6 +176,10 @@ pub struct HubCustodyPushRequest {
     /// Hub refuses it if its route has another by now. One not listed replaces whatever is there.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub replaces: HashMap<Uuid, Option<String>>,
+    /// Sent without `--replace`: a login on the Hub stays, also when an API key is pushed for its
+    /// route. A dry run, which offers no transfer, says which credentials would stay.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_replace: bool,
 }
 
 /// Per-route outcome returned by `POST /v1/custody/push`.
@@ -187,7 +192,7 @@ pub struct PushRouteOutcome {
     /// What the Hub decided about the route's transfer, now or when it first saw it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decided: Option<Decision>,
-    /// The Hub refused the login and has another credential for the route.
+    /// The Hub did not take the credential, and has another for the route.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub kept_other: bool,
 }
@@ -383,18 +388,13 @@ pub async fn handle_custody_push(
     {
         tracing::warn!(error = %e, "hub.toml not reloaded before a custody push");
     }
-    let stored = match credential_versions(&store, state.hub_owner_id) {
-        Ok(stored) => stored,
+    // Before anything of the push is recorded: what is not taken changes no URL either.
+    let kept = match keep_stored(&mut store, state.hub_owner_id, &parsed) {
+        Ok(kept) => kept,
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
-    // Before anything of the push is recorded: a refused login changes no URL either.
     if !parsed.dry_run
-        && let Err(e) = refuse_outdated(&mut store, &parsed, &stored)
-    {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-    }
-    if !parsed.dry_run
-        && let Err(e) = push_url::begin(&mut store, &state.current_config(), &parsed.routes)
+        && let Err(e) = push_url::begin(&mut store, &state.current_config(), &parsed.routes, &kept)
     {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
     }
@@ -421,7 +421,7 @@ pub async fn handle_custody_push(
         let transfer_id = spec.transfer_id.filter(|_| moves_oauth(spec));
         let earlier = match (&receiving, transfer_id) {
             (Some(receiving), Some(id)) => receiving.decided(id),
-            _ => Ok(None),
+            _ => Ok(kept.contains(&spec.key).then_some(Decision::Refused)),
         };
         match earlier {
             Ok(None) => {}
@@ -433,8 +433,8 @@ pub async fn handle_custody_push(
                     action: "unchanged".to_owned(),
                     credential_kind: spec.credential_kind,
                     secret_sealed: decision == Decision::Took,
-                    decided: Some(decision),
-                    kept_other: decision == Decision::Refused && stored.contains_key(&spec.key),
+                    decided: transfer_id.map(|_| decision),
+                    kept_other: kept.contains(&spec.key),
                 });
                 continue;
             }

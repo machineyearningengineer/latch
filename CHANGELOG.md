@@ -6,7 +6,7 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ### Fixed
 - `latch login --hub` and `latch add --hub` end the hold on an older login that a `latch push` to the same Hub left on this machine. Before, repeating that push replaced the newer credential with the older one (#229).
-- A login that a broken `latch push` left held on one laptop no longer replaces a credential that another laptop put on the Hub since. The Hub keeps what it has, the held login works on its laptop again, and the push says so and exits with code 1. Pushing again replaces the Hub's (#260). An older laptop's push is not checked, so update every laptop that pushes logins.
+- `latch push` no longer replaces a login that is already on the Hub, such as a newer one from another laptop. The Hub keeps its own, the login here keeps working, and the push says so and exits with code 1. To replace it, add `--replace`, also when you renew a Hub's login by signing in on this machine and pushing; `latch login --hub` needs no flag. An API key replaces a key on the Hub as before, and a login only with `--replace` (#260). A laptop with version 0.3.0 does not have this check, so update every laptop that pushes logins.
 - The LaunchAgent and both systemd units give latch 60 seconds to stop, so it can store a login that the provider has just replaced. Before, a shorter system default could kill it first, and the route then needed another sign-in (#230). A service that is already installed gets this when you run `latch up --setup` or `latch up --install-agent` again. For a Hub, write its unit again.
 
 ## [0.3.0] - 2026-12-26

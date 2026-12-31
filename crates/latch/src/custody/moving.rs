@@ -11,14 +11,14 @@
 //! 3. The source deletes its token if it was taken, and may use it again if it was refused.
 //!    With no answer it stays fenced, over restarts too, until the same command settles it, or
 //!    a newer credential for the route is put on the same Hub, which calls the transfer off.
-//!    Another laptop can't call it off. So a Hub is told what a token may replace, and refuses
-//!    one held since before if the route has any credential by now.
+//!    Another laptop can't call it off. So a Hub is told what a token may replace, which is
+//!    nothing without `--replace`, and refuses one if the route has another credential.
 //!
 //! The account's refresh lock is held throughout, so requests wait for a move that ends soon.
 //! `spec/p2/p2.qnt` models this. An archive has no other side to ask: there the lock is held
 //! until this machine's copy is deleted, and #189 tracks the rest.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::time::Duration;
 
 use latch_kernel::brand::APP_NAME;
@@ -116,8 +116,8 @@ struct Token {
     /// one stored value.
     copied: Option<Vec<u8>>,
     fence: Option<Fence>,
-    /// The destination has another credential for the route, which this one did not replace.
-    other_there: bool,
+    /// How to replace the credential that the destination has for the route and keeps.
+    kept_there: Option<&'static str>,
     _lock: AccountLock,
 }
 
@@ -188,7 +188,7 @@ impl Moving {
                 account_id,
                 copied: None,
                 fence: None,
-                other_there: false,
+                kept_there: None,
                 _lock: lock,
             });
         }
@@ -311,32 +311,10 @@ impl Moving {
         decided.collect()
     }
 
-    /// The transfers held since an earlier move whose route is one of those `chosen`.
-    pub(crate) fn held_before(&self, chosen: impl Fn(&str) -> bool) -> Vec<Uuid> {
-        let held = self.tokens.iter().filter(|t| chosen(&t.route));
-        let fences = held.filter_map(|t| t.fence.as_ref());
-        fences.filter(|f| !f.fresh).map(|f| f.transfer_id).collect()
-    }
-
-    /// What each transfer may replace, from the versions of what the Hub had just before. One held
-    /// since an earlier move may replace nothing: what is there may be newer.
-    pub(crate) fn replaces(
-        &self,
-        there: &BTreeMap<String, String>,
-    ) -> HashMap<Uuid, Option<String>> {
-        let offered = self.tokens.iter().filter_map(|t| {
-            let fence = t.fence.as_ref()?;
-            let version = there.get(&t.route).filter(|_| fence.fresh);
-            Some((fence.transfer_id, version.cloned()))
-        });
-        offered.collect()
-    }
-
-    /// Notes the `chosen` routes for which the destination has another credential.
-    pub(crate) fn note_other(&mut self, chosen: impl Fn(&str, &Fence) -> bool) {
-        for token in &mut self.tokens {
-            let fence = token.fence.as_ref();
-            token.other_there |= fence.is_some_and(|f| chosen(&token.route, f));
+    /// Notes the `chosen` routes for which the destination keeps the credential it has.
+    pub(crate) fn note_kept(&mut self, chosen: impl Fn(&str) -> bool, advice: &'static str) {
+        for token in self.tokens.iter_mut().filter(|t| chosen(&t.route)) {
+            token.kept_there = Some(advice);
         }
     }
 
@@ -375,14 +353,9 @@ impl Moving {
                     settle_command(&fence.destination, &token.route)
                 )
             };
-            let other = if token.other_there {
-                format!(
-                    ". The other machine kept the credential it has for this route, which may be newer. {} would replace that one now",
-                    settle_command(&fence.destination, &token.route)
-                )
-            } else {
-                String::new()
-            };
+            let other = token.kept_there.map_or_else(String::new, |advice| {
+                format!(". The other machine kept the credential it has for this route, which may be newer. {advice}")
+            });
             let reason = match decisions.get(&fence.transfer_id) {
                 None => held(),
                 Some(decision) => {
