@@ -442,8 +442,12 @@ fn the_browser_comes_with_it() {
     let (ok, said) = machine.at_terminal(&[]);
     assert!(!ok && said.contains("If it is an older version"), "{said}");
     assert!(!machine.read(config).contains("routes"), "{said}");
-    let (_, said) = machine.latch(&["doctor"]);
-    assert!(said.contains(ON_ITS_OWN), "{said}");
+    // One that doesn't answer may be behind latch, so it is not called on its own.
+    for args in [&["up", "--setup"][..], &["doctor"]] {
+        let (ok, said) = machine.latch(args);
+        assert!(!ok && said.contains("If it is an older version"), "{said}");
+        assert!(!said.contains("not behind latch"), "{said}");
+    }
 
     let link = r#""https://box.tail.ts.net/#once""#;
     machine.write("relay", &relay_says(VIEWER, link, false));
@@ -601,20 +605,49 @@ fn a_browser_that_was_turned_off_is_told_of_again() {
     assert!(ok && said.contains(NOTICE), "{said}");
     assert_eq!(machine.read(config), routes);
 
-    // The last step of the notice's undo: with its route gone, Relay is on its own.
+    // Its route is gone, as after a run that stopped before its last step, and Relay still leaves
+    // its decisions to latch.
     machine.write(config, "[defaults]\n");
+    let (ok, said) = machine.latch(&["up", "--setup"]);
+    assert!(
+        !ok && said.contains("browser control is not turned on"),
+        "{said}"
+    );
+    let (ok, said) = machine.latch(&["doctor"]);
+    assert!(
+        !ok && said.contains("agents do not reach it through latch"),
+        "{said}"
+    );
+    // With Relay's part of the notice's undo done too, it is on its own.
+    std::fs::remove_file(machine.path("relay-on")).unwrap();
     let (_, said) = machine.latch(&["doctor"]);
     assert!(said.contains(ON_ITS_OWN), "{said}");
     let (ok, said) = machine.latch(&["up", "--setup"]);
     assert!(ok && !machine.read(config).contains("routes"), "{said}");
     machine.write(config, &routes);
+    machine.write("relay-on", "");
 
     // An address of the person's own leaves the viewer where it is.
     let own = ["up", "--setup", "--inbox-url", "https://latch.example.com"];
     let (ok, said) = machine.latch(&own);
     assert!(ok && !said.contains("have no link"), "{said}");
+    let inbox = "home/.latch/inbox.json";
     let viewer = r#""viewer": "https://box.tail.ts.net""#;
-    assert!(machine.read("home/.latch/inbox.json").contains(viewer));
+    assert!(machine.read(inbox).contains(viewer));
+    // Not if the machine has another name by then: the old address leads nowhere.
+    let kept = machine.read(inbox);
+    machine.write(
+        inbox,
+        &kept
+            .replace("https://latch.example.com", "https://box.tail.ts.net:4732")
+            .replace(r#""served": false"#, r#""served": true"#),
+    );
+    machine.write("host", "new");
+    let (ok, said) = machine.latch(&own);
+    assert!(!ok && said.contains("have no link"), "{said}");
+    assert!(!machine.read(inbox).contains("viewer"));
+    machine.write("host", "box");
+    machine.write(inbox, &kept);
 
     pair_a_phone(&machine.path("home"));
     let (ok, said) = machine.latch(&["inbox", "unpair", "phone-1"]);

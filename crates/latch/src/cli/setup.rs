@@ -390,15 +390,17 @@ async fn publish(paths: &StatePaths, own: Option<&str>) -> Result<String, String
             check_route(route, &next.origin)?;
         }
     }
-    // Relay's viewer moved with the machine's name; the browser's part of setup finds it again. An
-    // address of the person's own says nothing of that name.
+    // Relay's viewer moves with the machine's name; the browser's part of setup finds it again. It
+    // stays only while Tailscale gives this machine the name in it.
     let viewer_of = |origin: &str| origin.strip_suffix(&format!(":{PORT}")).map(str::to_owned);
     if let Some(old) = old.as_ref().filter(|old| old.origin != next.origin)
-        && next.served
         && next.viewer.is_some()
         && next.viewer == viewer_of(&old.origin)
     {
-        next.viewer = None;
+        let here = connected(&tailscale).await.ok();
+        next.viewer = next
+            .viewer
+            .filter(|v| here.is_some_and(|dns| *v == format!("https://{dns}")));
     }
     let taken_up = async {
         if let Some(dns) = &published {
