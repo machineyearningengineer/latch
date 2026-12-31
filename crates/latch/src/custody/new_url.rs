@@ -70,9 +70,9 @@ fn delete_and(
     }
     Err(match lost {
         Some((routes, why)) => AddError::NotPutBack {
-            saving,
+            saving: Box::new(saving),
             routes: routes.join(", "),
-            why,
+            why: Box::new(why),
         },
         None => saving.into(),
     })

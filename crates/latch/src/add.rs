@@ -40,9 +40,9 @@ pub enum AddError {
         "config error: {saving}. The credential of {routes} is lost too: it was deleted first, and could not be put back ({why}). Enter its key again, or log in again"
     )]
     NotPutBack {
-        saving: ConfigError,
+        saving: Box<ConfigError>,
         routes: String,
-        why: StoreError,
+        why: Box<StoreError>,
     },
     #[error("store error: {0}")]
     Store(#[from] StoreError),
