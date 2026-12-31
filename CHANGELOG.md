@@ -5,7 +5,7 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 ## [Unreleased]
 
 ### Fixed
-- Commands that save `config.toml`, such as `latch add`, keep its comments, its order and any key this version doesn't know, and write through a symlink instead of replacing it.
+- `latch login --hub` and `latch add --hub` end the hold on an older login that a `latch push` to the same Hub left on this machine. Before, repeating that push replaced the newer credential with the older one (#229).
 
 ## [0.3.0] - 2026-12-26
 
