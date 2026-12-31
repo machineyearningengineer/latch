@@ -65,7 +65,7 @@ const MUTANTS = [
 ]
 
 // The bounded check's depth; spec/p5/README.md and p5.yml use the same.
-checkMutants({
+await checkMutants({
   label: 'Passkey',
   path: join(here, 'passkey.qnt'),
   mutants: MUTANTS,
