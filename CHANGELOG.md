@@ -5,8 +5,19 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 ## [Unreleased]
 
 ### Fixed
-- `latch login --hub` and `latch add --hub` end the hold on an older login that a `latch push` to the same Hub left on this machine. Before, repeating that push replaced the newer credential with the older one (#229).
+- `latch login --hub` and `latch add --hub` end the hold on an older login that a `latch push` to the same Hub left on this machine. Before, repeating that push replaced the newer credential with the older one, also after the Hub's answer was lost (#229).
 - The LaunchAgent and both systemd units give latch 60 seconds to stop, so it can store a login that the provider has just replaced. Before, a shorter system default could kill it first, and the route then needed another sign-in (#230). A service that is already installed gets this when you run `latch up --setup` or `latch up --install-agent` again. For a Hub, write its unit again.
+- A Hub killed while a push changed a route's URL sent the old credential to the new URL after a restart. Now it answers 503 for that route until the push is repeated. A request that such a push overtakes is answered 503 too, not sent to the old URL with the new credential (#199).
+- On Linux, `latch hub restore` refuses a folder whose `master.key.cred` holds another key, before it writes anything. Before, it restored beside that key, and the Hub then used it and could not open its credentials (#231).
+- A script that ran out of time just as one of its calls went out could be told it had only timed out. It now hears that the call may have run, so an agent doesn't repeat it.
+- `latch push` and `latch send --move-oauth` no longer say a login works here as before when it was revoked during the move.
+- `latch revoke` with no daemon running no longer makes a new master key when the key is missing.
+- Commands that save `config.toml`, such as `latch add`, keep its comments, its order and any key this version doesn't know, and write through a symlink instead of replacing it.
+- With Browser Relay installed but not behind latch, `latch doctor` prints a note instead of counting a fault, and `latch up --setup` without a terminal no longer exits with 1 for it. It is still an error if Relay leaves its decisions to latch but its route is missing, if one that was behind latch stopped working, or if it doesn't answer.
+- Moving the inbox from Tailscale to `--inbox-url` keeps the address of Browser Relay's viewer, unless the machine's Tailscale name changed.
+- An API key on a route that was changed to `oauth2`: `latch push` leaves it out and says so instead of stopping, unless it was asked for by name; a dry run finds it too; `latch backup` no longer calls it a login; and a laptop that is sent one as a login refuses it, so the sender keeps it.
+- `latch custody` and `latch doctor` name commands that work for a held login whose route is no longer `oauth2`.
+- `latch up --setup`, `--stop` and `--restart` wait up to 60 seconds for a daemon that is still storing a login. Before, they gave up after 10.
 
 ## [0.3.0] - 2026-12-26
 
