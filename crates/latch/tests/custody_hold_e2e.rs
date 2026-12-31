@@ -186,6 +186,38 @@ fn a_held_login_whose_route_changed_kind_names_what_ends_it() {
     home.hold();
     let db = rusqlite::Connection::open(&home.paths.db_file).unwrap();
     db.execute("UPDATE accounts SET kind = 'http'", []).unwrap();
+    names_what_ends_it(&home);
+}
+
+/// The store has the old kind until a daemon loads the config, which login reads too.
+#[test]
+fn a_held_login_whose_route_changed_only_in_the_config_does_too() {
+    for config in [
+        "[routes.linear]\nkind = \"http\"\nurl = \"https://mcp.example/mcp\"\n",
+        "",
+    ] {
+        let home = Home::new();
+        home.hold();
+        std::fs::write(&home.paths.config_file, config).unwrap();
+        names_what_ends_it(&home);
+    }
+}
+
+/// A config that can't be read keeps nobody from their login.
+#[test]
+fn a_held_login_can_be_taken_back_with_a_broken_config() {
+    let home = Home::new();
+    home.hold();
+    std::fs::write(&home.paths.config_file, "[routes").unwrap();
+    let (code, out) = latch(&home.state, &["custody"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("  linear: settle with "), "{out}");
+    let (code, out) = latch(&home.state, &["custody", "take-back", "linear", "--yes"]);
+    assert_eq!(code, 0, "{out}");
+    home.assert_nothing_held();
+}
+
+fn names_what_ends_it(home: &Home) {
     for args in [
         &["doctor"][..],
         &["custody"],

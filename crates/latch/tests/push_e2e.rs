@@ -415,3 +415,42 @@ async fn a_held_login_does_not_replace_a_newer_credential_on_the_hub() {
     assert_eq!(held(), 1);
     let _ = std::fs::remove_dir_all(&team.tmp);
 }
+
+/// A push that calls off a transfer it also offers, beside another credential, may only say that
+/// it took the login if it stored it: the laptop then deletes its own.
+#[tokio::test]
+async fn a_login_is_taken_only_once_it_is_stored() {
+    use base64::Engine as _;
+    let team = Paired::new("order").await;
+    let sess = latch::pipe::tunnel::load_sealed_hub_session(&team.paths.root, &team.mk, "team")
+        .unwrap()
+        .unwrap();
+    let seed = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&sess.device_seed_b64);
+    let seed: [u8; 32] = seed.unwrap().try_into().unwrap();
+    let id = uuid::Uuid::now_v7();
+    let push = serde_json::json!({ "cancel": [id], "routes": [
+        { "key": "openai", "url": URL, "credential_kind": "api-key", "secret_value": "sk" },
+        { "key": "linear", "url": URL, "credential_kind": "oauth2", "secret_value": "login",
+          "transfer_id": id },
+    ]});
+    let cert = Some(team.hub.cert_pem.as_ref());
+    let reply = latch::pipe::tunnel::HubH2Client::connect(&sess.endpoint, cert)
+        .await
+        .unwrap()
+        .send_dpop_request(
+            &ed25519_dalek::SigningKey::from_bytes(&seed),
+            &sess.lease_chain_b64,
+            http::Method::POST,
+            "/v1/custody/push",
+            Some(push.to_string().into()),
+            http::HeaderMap::new(),
+        )
+        .await
+        .unwrap();
+    let reply = http_body_util::BodyExt::collect(reply.into_body()).await;
+    let reply: serde_json::Value = serde_json::from_slice(&reply.unwrap().to_bytes()).unwrap();
+    assert_eq!(reply["results"][1]["decided"], "took", "{reply}");
+    let stored = team.on_hub("linear").map(|(_, secret)| secret);
+    assert_eq!(stored.as_deref(), Some("login"), "{reply}");
+    let _ = std::fs::remove_dir_all(&team.tmp);
+}

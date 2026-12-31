@@ -7,6 +7,8 @@
 //! The tables are kept out of `schema::SCHEMA_DDL`, so adding them needs no version bump. An
 //! older build finds no token for a fenced account and asks for a login; it never refreshes one.
 
+use std::collections::HashMap;
+
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -362,27 +364,39 @@ impl Receiving<'_> {
 
     /// Refuses a transfer not decided yet, for good, and says what it is.
     pub(crate) fn refuse(&self, transfer_id: Uuid, now_ms: i64) -> Result<Decision, StoreError> {
+        self.end(transfer_id, Decision::Refused, now_ms)
+    }
+
+    /// Ends each transfer not decided yet, for good, and says what each is. If a newer credential is
+    /// stored here in their place, they are `replaced` and count as taken: the source must not use
+    /// its token again, also when it asks later because this answer was lost. Called once everything
+    /// received is stored, or a token offered under one of them would be called taken and lost.
+    pub(crate) fn call_off(
+        &self,
+        transfers: &[Uuid],
+        replaced: bool,
+        now_ms: i64,
+    ) -> Result<HashMap<Uuid, Decision>, StoreError> {
+        let end = if replaced {
+            Decision::Took
+        } else {
+            Decision::Refused
+        };
+        transfers
+            .iter()
+            .map(|id| Ok((*id, self.end(*id, end, now_ms)?)))
+            .collect()
+    }
+
+    fn end(&self, transfer_id: Uuid, end: Decision, now_ms: i64) -> Result<Decision, StoreError> {
         if let Some(decision) = decided(&self.tx, transfer_id)? {
             return Ok(decision);
         }
         self.tx.execute(
             INSERT_DECISION,
-            params![transfer_id.as_bytes(), false, now_ms],
+            params![transfer_id.as_bytes(), end == Decision::Took, now_ms],
         )?;
-        Ok(Decision::Refused)
-    }
-
-    /// Counts each transfer not decided yet as taken, for good: a newer credential is stored here in
-    /// its place. The source must not use its token again, also when it asks later because this
-    /// answer was lost.
-    pub(crate) fn replace(&self, transfers: &[Uuid], now_ms: i64) -> Result<(), StoreError> {
-        for id in transfers {
-            if decided(&self.tx, *id)?.is_none() {
-                self.tx
-                    .execute(INSERT_DECISION, params![id.as_bytes(), true, now_ms])?;
-            }
-        }
-        Ok(())
+        Ok(end)
     }
 
     pub(crate) fn commit(self) -> Result<(), StoreError> {

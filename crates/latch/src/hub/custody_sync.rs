@@ -500,9 +500,6 @@ pub async fn handle_custody_push(
                 Ok(decided) => decided,
                 Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
             };
-            if let Err(e) = receiving.replace(&parsed.cancel, now) {
-                return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-            }
             secret_sealed = true;
         }
 
@@ -515,7 +512,9 @@ pub async fn handle_custody_push(
         });
     }
 
-    let saved = receiving.map(|r| save(state, r, &changed, &parsed.cancel, now));
+    // A route is "unchanged" also if an earlier push stored its credential.
+    let replaced = (results.iter()).any(|r| r.secret_sealed && r.action != "unchanged");
+    let saved = receiving.map(|r| save(state, r, &changed, &parsed.cancel, replaced, now));
     let cancelled = match saved.unwrap_or_else(|| Ok(HashMap::new())) {
         Ok(cancelled) => cancelled,
         Err(e) => {
@@ -566,19 +565,17 @@ pub async fn handle_custody_push(
 }
 
 /// Puts `changed` in `hub.toml`, then commits what was received, with the transfers in `cancel`
-/// refused. Says what each of those is.
+/// refused, or taken if `replaced` by a newer credential. Says what each of those is.
 fn save(
     state: &HubState,
     receiving: Receiving<'_>,
     changed: &[HubRouteConfig],
     cancel: &[Uuid],
+    replaced: bool,
     now: i64,
 ) -> Result<HashMap<Uuid, Decision>, String> {
-    let mut cancelled = HashMap::new();
-    for id in cancel {
-        let decision = receiving.refuse(*id, now).map_err(|e| e.to_string())?;
-        cancelled.insert(*id, decision);
-    }
+    let cancelled = receiving.call_off(cancel, replaced, now);
+    let cancelled = cancelled.map_err(|e| e.to_string())?;
     let mut earlier = None;
     if !changed.is_empty() {
         let saved = config_edit::save_routes(state, changed).map_err(|e| {
