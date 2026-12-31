@@ -9,7 +9,8 @@
 //! 2. The destination decides each ID once: it stores the token and records that it took it, or
 //!    records that it refused. It answers a repeat with the same decision.
 //! 3. The source deletes its token if it was taken, and may use it again if it was refused.
-//!    With no answer it stays fenced, over restarts too, until the same command settles it.
+//!    With no answer it stays fenced, over restarts too, until the same command settles it, or
+//!    a newer credential for the route is put on the same Hub, which calls the transfer off.
 //!
 //! The account's refresh lock is held throughout, so requests wait for a move that ends soon.
 //! `spec/p2/p2.qnt` models this. An archive has no other side to ask: there the lock is held
@@ -135,6 +136,31 @@ impl Moving {
                     || store.fence_of(account.id)?.is_some()))
         })?;
         Self::lock_accounts(paths, oauth).await
+    }
+
+    /// The route's token if it is held for this destination, offered to it before. Another
+    /// machine may have one held for that machine.
+    pub(crate) async fn held_for(
+        paths: &StatePaths,
+        route: &String,
+        destination: &str,
+    ) -> Result<Self, String> {
+        let fence_of = |store: &Store, account| {
+            let fence = store.fence_of(account)?;
+            Ok::<_, StoreError>(fence.filter(|f| f.destination.id == destination))
+        };
+        // Any fence counts, whatever kind its route has now.
+        let held = accounts(paths, [route], |store, account| {
+            Ok(fence_of(store, account.id)?.is_some())
+        })?;
+        let mut moving = Self::lock_accounts(paths, held).await?;
+        for mut token in std::mem::take(&mut moving.tokens) {
+            token.fence = Store::open(&paths.db_file)
+                .and_then(|store| fence_of(&store, token.account_id))
+                .map_err(|e| e.to_string())?;
+            moving.tokens.extend(token.fence.is_some().then_some(token));
+        }
+        Ok(moving)
     }
 
     async fn lock_accounts(
