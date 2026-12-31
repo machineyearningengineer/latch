@@ -237,6 +237,16 @@ async fn cmd_up(args: &[String]) -> ExitCode {
     }
 }
 
+/// Has a running daemon load the config a command has just saved.
+fn reload_running(paths: &StatePaths) {
+    if let Err(why) = crate::custody::new_url::reload_daemon(paths) {
+        eprintln!(
+            "warning: the running daemon still uses the old config ({why}). Run: {} up --reload",
+            brand::APP_NAME
+        );
+    }
+}
+
 async fn cmd_import(args: &[String]) -> ExitCode {
     if let Err(err) = ensure_not_inside_lease() {
         eprintln!("error: {err}");
@@ -270,9 +280,7 @@ async fn cmd_import(args: &[String]) -> ExitCode {
 
     match import_mcporter(&paths, &src_path) {
         Ok(report) => {
-            if is_daemon_alive(&paths.data_sock).await {
-                let _ = send_ctl(&paths.ctl_sock, &CtlRequest::Reload).await;
-            }
+            reload_running(&paths);
             println!(
                 "imported {} routes from {}",
                 report.imported.len(),
@@ -640,7 +648,7 @@ fn print_usage() {
            {app} spend [--by agent] [--tree | --pending | --settle <operation> <amount>] [--json]\n  {app} doctor [--hubs] [--tools] | top [--json] | log <route> [--limit N] [--stderr] | import mcporter\n\n\
          Remote Hub:\n  \
            {app} up <code>@<host> | --oidc --hub <url> | --grant-stdin | --grant-file <path>\n  \
-           {app} pull <alias> | push <alias> [routes...] [--dry-run] [--keep-oauth]\n  \
+           {app} pull <alias> | push <alias> [routes...] [--dry-run] [--keep-oauth] [--replace]\n  \
            {app} grant --hub <alias> [--route <r>] [--budget <amount>] [--read-only] [--ttl <secs>] [--holder-pk <pk> | --save-as <alias>]\n  \
            {app} hub <init|serve|pair|pull|push|spend|browser|gate|status|reload|revoke|sync-vault|backup|restore|install-service|stop>\n  \
            {app} oidc <init|publish|rotate|status> [--hub]",

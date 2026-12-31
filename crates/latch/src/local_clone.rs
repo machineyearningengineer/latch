@@ -28,6 +28,7 @@ use crate::config::{RouteKind, StatePaths, UserConfig};
 use crate::custody::OAuthTokenSet;
 use crate::custody::crypto::MasterKey;
 use crate::custody::moving::{Decisions, Moving, NotMoved, failed};
+use crate::custody::new_url::save_config;
 use crate::custody::oauth::now_unix_ms;
 use crate::store::custody_moves::{Decision, Destination, Offered, Receiving};
 use crate::store::{Store, UpsertAccount};
@@ -330,10 +331,16 @@ pub(crate) fn decide_local_bundle(
     let incoming_cfg: UserConfig =
         toml::from_str(&bundle.config_toml).map_err(|e| format!("invalid bundle config: {e}"))?;
 
-    let merged_cfg = if replace_config || !paths.config_file.is_file() {
+    let before = match UserConfig::load(&paths.config_file) {
+        Ok(before) => before,
+        // It is replaced whole, so it need not load.
+        Err(_) if replace_config => UserConfig::default(),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut merged_cfg = if replace_config || !paths.config_file.is_file() {
         incoming_cfg.clone()
     } else {
-        let mut current = UserConfig::load(&paths.config_file).map_err(|e| e.to_string())?;
+        let mut current = before.clone();
         for (k, v) in &incoming_cfg.routes {
             current.routes.insert(k.clone(), v.clone());
             // A replaced route keeps only the incoming OIDC exchange, if any.
@@ -356,10 +363,6 @@ pub(crate) fn decide_local_bundle(
         }
         current
     };
-    merged_cfg
-        .save(&paths.config_file)
-        .map_err(|e| e.to_string())?;
-
     let mut store = Store::open(&paths.db_file).map_err(|e| e.to_string())?;
     store
         .verify_or_seed_master_key(master_key)
@@ -367,52 +370,95 @@ pub(crate) fn decide_local_bundle(
     let now = now_unix_ms();
     let owner_id = store.ensure_local_owner(now).map_err(|e| e.to_string())?;
 
-    let presets_restored = write_presets_dir(&paths.root.join("presets"), &bundle.presets)?;
-
-    // Last, and all or none, so that after an error every transfer can be refused.
-    let mut decisions = Decisions::new();
-    let receiving = store.receive().map_err(|e| e.to_string())?;
     // An older version archived a login as a key when its route's kind had been changed. It was
     // not meant to be copied, and may have been revoked since.
     let (logins, keys): (Vec<_>, Vec<_>) = bundle
         .static_secrets
         .iter()
         .partition(|entry| OAuthTokenSet::is_in(entry.secret_value.as_bytes()));
-    for entry in keys.iter().copied().chain(&bundle.oauth_secrets) {
-        let transfer_id = bundle.transfers.get(&entry.route_key).copied();
-        let transfer_id = transfer_id.filter(|_| entry.kind == "oauth2");
-        // One already decided changes nothing: the account may have another credential since.
-        if let Some(id) = transfer_id
-            && let Some(decision) = receiving.decided(id).map_err(|e| e.to_string())?
+    let stored = keys.iter().copied().chain(&bundle.oauth_secrets);
+    let transfer = |entry: &ClonedSecretEntry| {
+        let id = bundle.transfers.get(&entry.route_key).copied();
+        id.filter(|_| entry.kind == "oauth2")
+    };
+
+    // Taken as a login, a key would work nowhere, and the sender would delete its copy.
+    let is_key = |entry: &ClonedSecretEntry| {
+        transfer(entry).is_some() && ApiKeySecret::is_in(entry.secret_value.as_bytes())
+    };
+
+    let mut new = Vec::new();
+    let receiving = store.receive().map_err(|e| e.to_string())?;
+    for entry in stored.clone() {
+        let route = &entry.route_key;
+        // A transfer already decided stores nothing, so what is there stays.
+        if let Some(id) = transfer(entry)
+            && receiving.decided(id).map_err(|e| e.to_string())?.is_some()
         {
-            decisions.insert(id, decision);
             continue;
         }
-        // Taken as a login, it would work nowhere, and the sender would delete its copy.
-        if let Some(id) = transfer_id
-            && ApiKeySecret::is_in(entry.secret_value.as_bytes())
+        // Refused below. A route of this machine stays as it is then, URL and login.
+        if is_key(entry)
+            && let Some(own) = before.routes.get(route)
         {
-            let decision = receiving.refuse(id, now).map_err(|e| e.to_string())?;
-            decisions.insert(id, decision);
+            merged_cfg.routes.insert(route.clone(), own.clone());
+            match before.oidc_exchange.get(route) {
+                Some(oidc) => merged_cfg.oidc_exchange.insert(route.clone(), oidc.clone()),
+                None => merged_cfg.oidc_exchange.remove(route),
+            };
             continue;
         }
-        let (account_id, ciphertext) = sealed_entry(&receiving, master_key, owner_id, entry, now)?;
-        match transfer_id {
-            Some(transfer_id) => {
-                let offer = Offered {
-                    transfer_id,
-                    account_id,
-                    ciphertext,
-                };
-                let decision = receiving.take(&offer, now).map_err(|e| e.to_string())?;
-                decisions.insert(transfer_id, decision);
-            }
-            None => receiving
-                .put_secret(account_id, &ciphertext, now)
-                .map_err(|e| e.to_string())?,
-        }
+        new.push(route.as_str());
     }
-    receiving.commit().map_err(|e| e.to_string())?;
+    drop(receiving);
+    let moved = save_config(&mut store, owner_id, paths, (&before, &merged_cfg), new)
+        .map_err(|e| e.to_string())?;
+
+    let late = |why: String| moved.not_stored(why).to_string();
+    let presets_restored =
+        write_presets_dir(&paths.root.join("presets"), &bundle.presets).map_err(late)?;
+
+    // Last, and all or none, so that after an error every transfer can be refused.
+    let store_all = || {
+        let mut decisions = Decisions::new();
+        let receiving = store.receive().map_err(|e| e.to_string())?;
+        for entry in stored {
+            let transfer_id = transfer(entry);
+            // One already decided changes nothing: the account may have another credential since.
+            if let Some(id) = transfer_id
+                && let Some(decision) = receiving.decided(id).map_err(|e| e.to_string())?
+            {
+                decisions.insert(id, decision);
+                continue;
+            }
+            if let Some(id) = transfer_id
+                && is_key(entry)
+            {
+                let decision = receiving.refuse(id, now).map_err(|e| e.to_string())?;
+                decisions.insert(id, decision);
+                continue;
+            }
+            let (account_id, ciphertext) =
+                sealed_entry(&receiving, master_key, owner_id, entry, now)?;
+            match transfer_id {
+                Some(transfer_id) => {
+                    let offer = Offered {
+                        transfer_id,
+                        account_id,
+                        ciphertext,
+                    };
+                    let decision = receiving.take(&offer, now).map_err(|e| e.to_string())?;
+                    decisions.insert(transfer_id, decision);
+                }
+                None => receiving
+                    .put_secret(account_id, &ciphertext, now)
+                    .map_err(|e| e.to_string())?,
+            }
+        }
+        receiving.commit().map_err(|e| e.to_string())?;
+        Ok(decisions)
+    };
+    let decisions: Decisions = store_all().map_err(late)?;
     let refused = |route: &str| {
         let id = bundle.transfers.get(route);
         id.and_then(|id| decisions.get(id)) == Some(&Decision::Refused)

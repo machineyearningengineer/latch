@@ -163,7 +163,8 @@ impl World {
             Mover::Hub { .. } => {
                 let paths = self.sides[from].paths();
                 let source = tokio::spawn(async move {
-                    let pushed = push_routes_to_hub(&paths, &key, "team", &[], false, false).await;
+                    let pushed =
+                        push_routes_to_hub(&paths, &key, "team", &[], false, false, false).await;
                     pushed.map(|report| report.oauth_handed_off)
                 });
                 (source, None, None)

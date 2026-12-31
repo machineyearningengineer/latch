@@ -1,7 +1,7 @@
 //! Client-side Hub metadata pull (`latch hub pull`) and write-only custody push (`latch hub push`,
 //! `latch add --hub`, `latch login --hub`) over PQC TLS 1.3 + RFC 9449 DPoP.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::time::Duration;
 
@@ -18,7 +18,7 @@ use zeroize::Zeroizing;
 use crate::config::{RouteKind, StatePaths, UserConfig};
 use crate::custody::OAuthTokenSet;
 use crate::custody::crypto::MasterKey;
-use crate::custody::moving::{Decisions, Moving, api_keys, failed, key_on_oauth_route};
+use crate::custody::moving::{Decisions, Moving, NotMoved, api_keys, failed, key_on_oauth_route};
 use crate::custody::oauth::now_unix_ms;
 use crate::hub::custody_sync::{
     CredentialKind, HubCustodyPushRequest, HubCustodyPushResponse, HubMetaPullResponse,
@@ -37,6 +37,9 @@ const PUSH_TIMEOUT: Duration = Duration::from_secs(25);
 /// How long the Hub has to say what became of a push that failed.
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_PRESET_FILE_BYTES: usize = 64 * 1024;
+const ADD_REPLACE: &str = "To replace it, add `--replace`.";
+/// With `--replace`, the Hub keeps only what was stored since this push asked.
+const PUSH_AGAIN: &str = "It changed during this push. To replace it, push again.";
 
 /// Client helper: pulls non-secret metadata & custom presets from paired Hub `hub_alias`.
 pub async fn pull_hub_metadata(
@@ -102,7 +105,7 @@ async fn fetch_metadata(sess: &PairedHubSession) -> Result<HubMetaPullResponse, 
 ///
 /// For `oauth2` routes, hands off custody (`custody/moving.rs`): each token is fenced here before
 /// the Hub sees it, and deleted once the Hub says it took it. With `keep_oauth` it is copied, and
-/// stays in use here too.
+/// stays in use here too. A login on the Hub is replaced only with `replace`.
 pub async fn push_routes_to_hub(
     paths: &StatePaths,
     master_key: &MasterKey,
@@ -110,6 +113,7 @@ pub async fn push_routes_to_hub(
     route_filter: &[String],
     dry_run: bool,
     keep_oauth: bool,
+    replace: bool,
 ) -> Result<LocalPushReport, String> {
     let mut sess = load_paired_session_or_err(paths, master_key, hub_alias)?;
     let mut cfg = UserConfig::load(&paths.config_file).map_err(|e| e.to_string())?;
@@ -139,18 +143,27 @@ pub async fn push_routes_to_hub(
     moving.leave_out(keys);
     if keep_oauth {
         moving.skip_fenced(paths)?;
-    } else if !moving.is_empty() {
+    }
+    let hub = if dry_run || moving.is_empty() {
+        None
+    } else {
         // Asked before anything is fenced: an older Hub would store a repeated token again.
         let hub = tokio::time::timeout(CANCEL_TIMEOUT, fetch_metadata(&sess))
             .await
             .map_err(|_| "the hub did not answer in time, and nothing was sent".to_owned())??;
-        match destination(&hub, hub_alias)? {
-            Some(hub) => moving.fence(paths, &hub)?,
-            None => moving.decline(&format!(
-                "hub '{hub_alias}' runs {APP_NAME} {}, which can't move a login safely. Update {APP_NAME} there, then push again",
-                hub.version
-            )),
+        if !keep_oauth {
+            match destination(&hub, hub_alias)? {
+                Some(to) => moving.fence(paths, &to)?,
+                None => moving.decline(&format!(
+                    "hub '{hub_alias}' runs {APP_NAME} {}, which can't move a login safely. Update {APP_NAME} there, then push again",
+                    hub.version
+                )),
+            }
         }
+        Some(hub)
+    };
+    if let Some(hub) = hub.as_ref().filter(|_| !replace) {
+        moving.note_kept(|route| has_credential(hub, route), ADD_REPLACE);
     }
     let read = push_specs(
         paths,
@@ -161,6 +174,17 @@ pub async fn push_routes_to_hub(
         keep_oauth,
         &mut moving,
     );
+    let mut replaces = HashMap::new();
+    let read = match (read, &hub) {
+        (Ok(routes), Some(hub)) => match may_replace(&sess, hub, &routes, replace).await {
+            Ok(may) => {
+                replaces = may;
+                Ok(routes)
+            }
+            Err(e) => Err(e),
+        },
+        (read, _) => read,
+    };
     // What this move fenced works here again if nothing was sent, whatever the Hub answers.
     let unsent = match &read {
         Ok(routes) if !routes.is_empty() => Decisions::new(),
@@ -175,6 +199,8 @@ pub async fn push_routes_to_hub(
                 dry_run,
                 routes,
                 cancel: Vec::new(),
+                replaces,
+                no_replace: !replace,
             };
             send_custody_push(&sess, &request, PUSH_TIMEOUT).await
         }
@@ -191,22 +217,35 @@ pub async fn push_routes_to_hub(
     };
 
     let mut oauth_handed_off = Vec::new();
-    let oauth_not_moved;
+    let mut oauth_not_moved;
     let mut oauth_kept_local = Vec::new();
+    let advice = if replace { PUSH_AGAIN } else { ADD_REPLACE };
     if dry_run {
         oauth_not_moved = moving.not_moved();
+    } else if keep_oauth {
+        oauth_kept_local = moving.copied();
+        oauth_not_moved = moving.not_moved();
     } else {
-        if keep_oauth {
-            oauth_kept_local = moving.copied();
-            oauth_not_moved = moving.not_moved();
-        } else {
-            let decided = |route: &str| {
-                let result = response.results.iter().find(|r| r.key == route);
-                result.and_then(|r| r.decided)
-            };
-            let decisions = moving.decided(decided);
-            (oauth_handed_off, oauth_not_moved) = moving.settle(paths, &decisions);
+        let result = |route: &str| response.results.iter().find(|r| r.key == route);
+        moving.note_kept(|route| result(route).is_some_and(|r| r.kept_other), advice);
+        let decisions = moving.decided(|route| result(route)?.decided);
+        (oauth_handed_off, oauth_not_moved) = moving.settle(paths, &decisions);
+    }
+    // What was not fenced here: a copy, a key, or what a dry run would send. Each copy is a new
+    // transfer, so one is refused only if the Hub keeps its own.
+    for result in &response.results {
+        let kept = result.kept_other || result.decided == Some(Decision::Refused);
+        if kept && !oauth_not_moved.iter().any(|t| t.route == result.key) {
+            oauth_kept_local.retain(|route| *route != result.key);
+            oauth_not_moved.push(NotMoved {
+                route: result.key.clone(),
+                reason: format!(
+                    "the hub keeps the credential it has for this route, which may be newer. The one here works as before. {advice}"
+                ),
+            });
         }
+    }
+    if !dry_run {
         sess.routes = response.routes.clone();
         save_sealed_hub_session(&paths.root, master_key, &sess).map_err(|e| e.to_string())?;
     }
@@ -232,6 +271,41 @@ fn destination(hub: &HubMetaPullResponse, alias: &str) -> Result<Option<Destinat
     }))
 }
 
+/// What each offered login may replace on the Hub: nothing, or with `replace` what the Hub just
+/// said it has. An older Hub would store any it is offered, but none that is called off, so there
+/// each one for a route that has a credential is called off first. One it took before stays taken.
+async fn may_replace(
+    sess: &PairedHubSession,
+    hub: &HubMetaPullResponse,
+    routes: &[PushRouteSpec],
+    replace: bool,
+) -> Result<HashMap<Uuid, Option<String>>, String> {
+    let logins = (routes.iter()).filter_map(|spec| Some((spec.transfer_id?, &spec.key)));
+    let Some(there) = &hub.credential_versions else {
+        let kept = logins.filter(|(_, route)| !replace && has_credential(hub, route));
+        let kept: Vec<Uuid> = kept.map(|(id, _)| id).collect();
+        let ended = call_off(sess, kept.clone()).await;
+        if kept.iter().all(|id| ended.contains_key(id)) {
+            return Ok(HashMap::new());
+        }
+        return Err(format!(
+            "the hub runs {APP_NAME} {} and did not confirm that it keeps its own logins, so nothing was sent",
+            hub.version
+        ));
+    };
+    let version = |route| there.get(route).filter(|_| replace).cloned();
+    Ok(logins.map(|(id, route)| (id, version(route))).collect())
+}
+
+/// Whether the Hub had a credential for the route when it was asked. An older one says so only
+/// for the routes this laptop may use.
+fn has_credential(hub: &HubMetaPullResponse, route: &str) -> bool {
+    match &hub.credential_versions {
+        Some(there) => there.contains_key(route),
+        None => hub.routes.iter().any(|r| r.key == route && r.has_secret),
+    }
+}
+
 /// Asks the Hub to refuse the transfers of a push that failed. Its answer says which it had
 /// taken. None from where it stops answering.
 async fn call_off(sess: &PairedHubSession, transfers: Vec<Uuid>) -> Decisions {
@@ -241,6 +315,8 @@ async fn call_off(sess: &PairedHubSession, transfers: Vec<Uuid>) -> Decisions {
             dry_run: false,
             routes: Vec::new(),
             cancel: some.to_vec(),
+            replaces: HashMap::new(),
+            no_replace: false,
         };
         match send_custody_push(sess, &request, CANCEL_TIMEOUT).await {
             Ok(answer) => decisions.extend(answer.cancelled),
@@ -403,6 +479,8 @@ pub async fn push_single_route_to_hub(
         dry_run: false,
         routes: vec![spec],
         cancel: held.transfers(),
+        replaces: HashMap::new(),
+        no_replace: false,
     };
     let resp = send_custody_push(&sess, &request, PUSH_TIMEOUT).await?;
     // Whether the Hub had taken it or never will, the one it stored now is newer.
@@ -546,6 +624,22 @@ mod tests {
         assert_eq!(destination(&reply(""), "team").unwrap(), None);
         let hub = destination(&reply(r#","custody_transfers":true"#), "team").unwrap();
         assert_eq!(hub.unwrap().id, "pk");
+    }
+
+    /// One that names no versions still says which routes have a credential.
+    #[test]
+    fn a_credential_is_seen_on_an_older_hub_too() {
+        let reply = |more: &str| {
+            let json = format!(
+                r#"{{"version":"0.3.0","protocol":1,"hub_pk_b64":"pk","subject":"a","role":"owner","routes":[{{"key":"linear","kind":"http","url":"https://mcp.example","has_secret":true}},{{"key":"new","kind":"http","url":"https://mcp.example","has_secret":false}}]{more}}}"#
+            );
+            serde_json::from_str::<HubMetaPullResponse>(&json).unwrap()
+        };
+        let old = reply("");
+        assert!(old.credential_versions.is_none());
+        assert!(has_credential(&old, "linear") && !has_credential(&old, "new"));
+        let hub = reply(r#","credential_versions":{"hidden":"v"}"#);
+        assert!(has_credential(&hub, "hidden") && !has_credential(&hub, "linear"));
     }
 
     /// A login is never sent as a key, even when its route's kind was changed since.

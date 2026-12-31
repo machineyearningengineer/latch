@@ -109,6 +109,9 @@ latch login search-console --client-secret-stdin
   `--move-oauth`, delete it here once the other machine confirms that it has it.
   A backup, and a send without `--move-oauth`, leave both out.
   `latch push --keep-oauth` copies them and keeps them here.
+- A push leaves a login that is already on the Hub. To renew that one, sign in
+  with `latch login <route> --hub <hub>`, or sign in here and push the route
+  with `--replace`.
 - Without `requested_scope`, latch asks for every scope the server lists.
 - For Google, create a "Desktop app" client: it accepts latch's callback on any
   local port. For a provider that wants an exact callback, register it and set

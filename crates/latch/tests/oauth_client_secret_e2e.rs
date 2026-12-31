@@ -745,7 +745,7 @@ async fn a_push_hands_the_secret_to_the_hub_which_refreshes_with_it() {
     .await
     .unwrap();
 
-    let pushed = push_routes_to_hub(&paired, &m.key, "team", &[], false, false)
+    let pushed = push_routes_to_hub(&paired, &m.key, "team", &[], false, false, false)
         .await
         .unwrap();
     assert_eq!(pushed.oauth_handed_off, ["google"]);

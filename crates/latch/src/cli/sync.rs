@@ -84,7 +84,7 @@ pub async fn cmd_hub_pull(args: &[String]) -> ExitCode {
     }
 }
 
-/// Handles `latch hub push <alias> [routes...] [--dry-run | --diff] [--keep-oauth] [--json]`.
+/// Handles `latch hub push <alias> [routes...] [--dry-run | --diff] [--keep-oauth] [--replace] [--json]`.
 pub async fn cmd_hub_push(args: &[String]) -> ExitCode {
     if let Err(err) = ensure_not_inside_lease() {
         eprintln!("error: {err}");
@@ -92,6 +92,7 @@ pub async fn cmd_hub_push(args: &[String]) -> ExitCode {
     }
     let dry_run = args.iter().any(|a| a == "--dry-run" || a == "--diff");
     let keep_oauth = args.iter().any(|a| a == "--keep-oauth");
+    let replace = args.iter().any(|a| a == "--replace");
     let as_json = args.iter().any(|a| a == "--json");
     let positionals: Vec<String> = args
         .iter()
@@ -100,7 +101,7 @@ pub async fn cmd_hub_push(args: &[String]) -> ExitCode {
         .collect();
     let Some(alias) = positionals.first().cloned() else {
         eprintln!(
-            "usage: {} hub push <alias> [routes...] [--dry-run|--diff] [--keep-oauth] [--json]",
+            "usage: {} hub push <alias> [routes...] [--dry-run|--diff] [--keep-oauth] [--replace] [--json]",
             brand::APP_NAME
         );
         return ExitCode::from(2);
@@ -114,7 +115,7 @@ pub async fn cmd_hub_push(args: &[String]) -> ExitCode {
         }
     };
 
-    match push_routes_to_hub(&paths, &mk, &alias, &routes, dry_run, keep_oauth).await {
+    match push_routes_to_hub(&paths, &mk, &alias, &routes, dry_run, keep_oauth, replace).await {
         Ok(report) => {
             if as_json {
                 println!(
