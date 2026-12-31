@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use latch_kernel::brand::APP_NAME;
 
-use crate::config::StatePaths;
+use crate::config::{RouteKind, StatePaths};
 use crate::custody::moving::{settle_command, take_back};
 use crate::custody::oauth::now_unix_ms;
 use crate::process::ensure_not_inside_lease;
@@ -14,13 +14,20 @@ use crate::store::{Store, StoreError};
 /// Each held route, with the command that settles it.
 pub(super) fn held(store: &Store) -> Result<Vec<(String, String)>, StoreError> {
     let owner = store.ensure_local_owner(now_unix_ms())?;
-    let fences = store.fences(owner)?.into_iter();
-    Ok(fences
-        .map(|(route, fence)| {
-            let command = settle_command(&fence.destination, &route);
-            (route, command)
-        })
-        .collect())
+    let mut held = Vec::new();
+    for (route, fence) in store.fences(owner)? {
+        let account = store.get_account(owner, &route)?;
+        // Only an `oauth2` route's login moves, so no move settles another's.
+        let command = if account.is_some_and(|a| a.parsed_kind() == Some(RouteKind::Oauth2)) {
+            settle_command(&fence.destination, &route)
+        } else {
+            format!(
+                "`{APP_NAME} revoke {route}` if the other machine has it, or `{APP_NAME} custody take-back {route}` if not"
+            )
+        };
+        held.push((route, command));
+    }
+    Ok(held)
 }
 
 pub(super) async fn command(args: &[String]) -> ExitCode {

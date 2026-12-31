@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::add::ApiKeySecret;
 use crate::config::{RouteKind, StatePaths, UserConfig};
 use crate::custody::OAuthTokenSet;
 use crate::custody::crypto::MasterKey;
@@ -100,6 +101,9 @@ pub struct LocalExportReport {
     #[serde(default)]
     pub oauth_not_moved: Vec<NotMoved>,
     pub oauth_skipped: Vec<String>,
+    /// Left out: an API key on a route that is now `oauth2`.
+    #[serde(default)]
+    pub keys_skipped: Vec<String>,
     pub presets_exported: usize,
     pub bytes: usize,
 }
@@ -127,6 +131,7 @@ pub(crate) enum ExportTo<'a> {
 pub(crate) struct PreparedBundle {
     pub(crate) bundle: LocalCloneBundle,
     pub(crate) oauth_skipped: Vec<String>,
+    pub(crate) keys_skipped: Vec<String>,
 }
 
 /// The config with only the chosen routes.
@@ -188,6 +193,7 @@ fn read_local_bundle(
     let mut oauth_routes = Vec::new();
     let mut oauth_secrets = Vec::new();
     let mut oauth_skipped = Vec::new();
+    let mut keys_skipped = Vec::new();
     let mut transfers = HashMap::new();
 
     if paths.db_file.is_file() {
@@ -258,6 +264,8 @@ fn read_local_bundle(
                     oauth_secrets.push(entry);
                 } else if moving.copies(acct.id, &sealed) {
                     oauth_secrets.push(entry);
+                } else if ApiKeySecret::is_in(secret_str.as_bytes()) {
+                    keys_skipped.push(route_key.clone());
                 } else {
                     oauth_skipped.push(route_key.clone());
                 }
@@ -282,6 +290,7 @@ fn read_local_bundle(
     Ok(PreparedBundle {
         bundle,
         oauth_skipped,
+        keys_skipped,
     })
 }
 
@@ -368,6 +377,14 @@ pub(crate) fn decide_local_bundle(
         if let Some(id) = transfer_id
             && let Some(decision) = receiving.decided(id).map_err(|e| e.to_string())?
         {
+            decisions.insert(id, decision);
+            continue;
+        }
+        // Taken as a login, it would work nowhere, and the sender would delete its copy.
+        if let Some(id) = transfer_id
+            && ApiKeySecret::is_in(entry.secret_value.as_bytes())
+        {
+            let decision = receiving.refuse(id, now).map_err(|e| e.to_string())?;
             decisions.insert(id, decision);
             continue;
         }
@@ -516,6 +533,7 @@ pub async fn create_local_backup(
         oauth_moved,
         oauth_not_moved,
         oauth_skipped: prepared.oauth_skipped,
+        keys_skipped: prepared.keys_skipped,
         presets_exported: prepared.bundle.presets.len(),
         bytes: archive.len(),
     })

@@ -194,6 +194,15 @@ impl Moving {
         Ok(())
     }
 
+    /// Notes the routes whose API key stays here, as it is no login.
+    pub(crate) fn leave_out(&mut self, keys: Vec<String>) {
+        self.not_moved
+            .extend(keys.into_iter().map(|route| NotMoved {
+                reason: key_on_oauth_route(&route),
+                route,
+            }));
+    }
+
     /// Moves none of the tokens, for one reason.
     pub(crate) fn decline(&mut self, reason: &str) {
         for token in self.tokens.drain(..) {
@@ -375,6 +384,22 @@ impl Moving {
         }
         (moved, not_moved)
     }
+}
+
+/// Those of `routes` that are `oauth2` and have an API key. Such a key moves nowhere. One that
+/// can't be opened is reported when it is read to be sent.
+pub(crate) fn api_keys<'a>(
+    paths: &StatePaths,
+    master_key: &MasterKey,
+    routes: impl IntoIterator<Item = &'a String>,
+) -> Result<Vec<String>, String> {
+    let keys = accounts(paths, routes, |store, account| {
+        let oauth = account.parsed_kind() == Some(RouteKind::Oauth2);
+        let stored = store.get_secret(account.id)?.filter(|_| oauth);
+        let secret = stored.and_then(|row| master_key.unseal(&account.id, &row.ciphertext).ok());
+        Ok(secret.is_some_and(|secret| ApiKeySecret::is_in(secret.as_slice())))
+    })?;
+    Ok(keys.into_iter().map(|(route, _)| route).collect())
 }
 
 /// The accounts of those of `routes` that `chosen` picks.

@@ -177,6 +177,29 @@ fn a_held_login_is_shown_and_ended_only_by_command() {
     assert_eq!(code, 1, "nothing is held any more");
 }
 
+/// Push moves only the logins of `oauth2` routes, so it can't settle this one.
+#[test]
+fn a_held_login_whose_route_changed_kind_names_what_ends_it() {
+    let home = Home::new();
+    home.hold();
+    let db = rusqlite::Connection::open(&home.paths.db_file).unwrap();
+    db.execute("UPDATE accounts SET kind = 'http'", []).unwrap();
+    for args in [
+        &["doctor"][..],
+        &["custody"],
+        &["custody", "take-back", "linear"],
+    ] {
+        let (_, out) = latch(&home.state, args);
+        for command in ["`latch revoke linear`", "`latch custody take-back linear`"] {
+            assert!(out.contains(command), "no {command} in: {out}");
+        }
+        assert!(!out.contains("latch push"), "{out}");
+    }
+    let (code, out) = latch(&home.state, &["custody", "take-back", "linear", "--yes"]);
+    assert_eq!(code, 0, "{out}");
+    home.assert_nothing_held();
+}
+
 #[test]
 fn revoke_ends_a_held_login() {
     let home = Home::new();
