@@ -6,8 +6,6 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ### Fixed
 - `latch login --hub` and `latch add --hub` end the hold on an older login that a `latch push` to the same Hub left on this machine. Before, repeating that push replaced the newer credential with the older one (#229).
-- `latch push` and `latch send --move-oauth` no longer say a login works here as before when it was revoked during the move.
-- `latch revoke` with no daemon running no longer makes a new master key when the key is missing.
 
 ## [0.3.0] - 2026-12-26
 
