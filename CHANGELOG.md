@@ -4,6 +4,10 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ## [Unreleased]
 
+### Fixed
+- `latch push` and `latch send --move-oauth` no longer say a login works here as before when it was revoked during the move.
+- `latch revoke` with no daemon running no longer makes a new master key when the key is missing.
+
 ## [0.3.0] - 2026-12-26
 
 ### Added

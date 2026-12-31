@@ -311,14 +311,25 @@ impl Moving {
                 Some(decision) => {
                     let settled = Store::open(&paths.db_file).and_then(|mut store| {
                         let (account, now) = (token.account_id, now_unix_ms());
-                        store.settle_fence(account, fence.transfer_id, *decision, now)
+                        let ended =
+                            store.settle_fence(account, fence.transfer_id, *decision, now)?;
+                        Ok((ended, store.get_secret(account)?.is_some()))
                     });
                     match (settled, decision) {
                         (Ok(_), Decision::Took) => {
                             moved.push(token.route);
                             continue;
                         }
-                        (Ok(_), Decision::Refused) => {
+                        // Something here ended the fence while the other machine decided.
+                        (Ok((false, false)), Decision::Refused) => format!(
+                            "the other machine did not take it, and nothing is stored here any more: it was revoked meanwhile. Log in again with `{APP_NAME} login {}`",
+                            token.route
+                        ),
+                        (Ok((false, true)), Decision::Refused) => {
+                            "the other machine did not take it. The login made here since stays"
+                                .to_owned()
+                        }
+                        (Ok((true, _)), Decision::Refused) => {
                             "the other machine did not take it. It works here as before".to_owned()
                         }
                         (Err(e), _) => format!("{e}; {}", held()),
