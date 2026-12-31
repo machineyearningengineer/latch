@@ -153,21 +153,24 @@ pub(super) async fn load_route_auth_header(
     route: &str,
     route_cfg: &RouteConfig,
 ) -> Result<Option<(HeaderName, HeaderValue)>, String> {
-    let header = stored_auth_header(state, route, route_cfg).await?;
-    if header.is_some() {
-        // A new URL is saved before its credential is stored. So where the URL is still the one
-        // this request goes to, the credential read above is for it.
+    if route_cfg.parsed_kind() == Some(crate::config::RouteKind::Http) {
+        return Ok(None);
+    }
+    let unchanged = || {
         let now = UserConfig::load(&state.paths.config_file).map_err(|e| e.to_string())?;
-        if now
-            .routes
-            .get(route)
-            .is_none_or(|now| now.url != route_cfg.url)
-        {
+        let now = now.routes.get(route);
+        if now.is_none_or(|now| now.url != route_cfg.url) {
             return Err(format!(
                 "route '{route}' changed during the request; send it again"
             ));
         }
-    }
+        Ok(())
+    };
+    unchanged()?;
+    let header = stored_auth_header(state, route, route_cfg).await?;
+    // A new URL is saved before its credential is stored. So where the URL is still the one this
+    // request goes to, the credential read above is for it.
+    unchanged()?;
     Ok(header)
 }
 
@@ -176,9 +179,6 @@ async fn stored_auth_header(
     route: &str,
     route_cfg: &RouteConfig,
 ) -> Result<Option<(HeaderName, HeaderValue)>, String> {
-    if route_cfg.parsed_kind() == Some(crate::config::RouteKind::Http) {
-        return Ok(None);
-    }
     let store = Store::open(&state.paths.db_file).map_err(|e| e.to_string())?;
     let acct = store
         .get_account(state.owner_id, route)
