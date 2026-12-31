@@ -1,7 +1,7 @@
 //! What an archive from an earlier version may have that is not restored. `latch backup` put logins
 //! in archives, and sorted a credential by the kind its route had, whatever it was.
 
-use super::LocalCloneBundle;
+use super::{LocalCloneBundle, LocalRestoreReport, apply_local_bundle};
 use crate::add::ApiKeySecret;
 use crate::config::{RouteKind, StatePaths, UserConfig};
 use crate::custody::OAuthTokenSet;
@@ -11,15 +11,29 @@ use crate::store::Store;
 
 /// The routes whose credential stays in the archive.
 #[derive(Default)]
-pub(super) struct LeftOut {
+struct LeftOut {
     /// Their logins: another machine may have restored them.
-    pub(super) logins: Vec<String>,
+    logins: Vec<String>,
     /// Their API keys, as each would replace a login here.
-    pub(super) keys: Vec<String>,
+    keys: Vec<String>,
+}
+
+/// Applies an archive's bundle without its logins, and names what is left out.
+pub(super) fn apply(
+    mut bundle: LocalCloneBundle,
+    paths: &StatePaths,
+    master_key: &MasterKey,
+    replace_config: bool,
+) -> Result<LocalRestoreReport, String> {
+    let left_out = leave_out_logins(&mut bundle, paths, master_key)?;
+    let mut report = apply_local_bundle(paths, master_key, &bundle, replace_config)?;
+    report.oauth_refused = left_out.logins;
+    report.keys_skipped = left_out.keys;
+    Ok(report)
 }
 
 /// Takes every login out of the bundle, and puts an API key saved as a login among the keys.
-pub(super) fn leave_out_logins(
+fn leave_out_logins(
     bundle: &mut LocalCloneBundle,
     paths: &StatePaths,
     master_key: &MasterKey,

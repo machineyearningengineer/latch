@@ -588,14 +588,9 @@ pub fn restore_local_backup(
             })?,
     );
 
-    let mut bundle: LocalCloneBundle =
+    let bundle: LocalCloneBundle =
         serde_json::from_slice(&plaintext).map_err(|e| format!("corrupted bundle JSON: {e}"))?;
-
-    let left_out = older_archive::leave_out_logins(&mut bundle, target_paths, target_master_key)?;
-    let mut report = apply_local_bundle(target_paths, target_master_key, &bundle, replace_config)?;
-    report.oauth_refused = left_out.logins;
-    report.keys_skipped = left_out.keys;
-    Ok(report)
+    older_archive::apply(bundle, target_paths, target_master_key, replace_config)
 }
 
 fn derive_passphrase_key(passphrase: &[u8], salt: &[u8]) -> Result<Zeroizing<[u8; 32]>, String> {
