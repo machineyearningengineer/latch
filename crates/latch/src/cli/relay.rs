@@ -22,6 +22,7 @@ use super::doctor::command_exists;
 use super::{agents, browser};
 use crate::browser::provider::hosts::relay_host;
 use crate::config::{RouteConfig, StatePaths, UserConfig};
+use crate::custody::new_url::ConfigLock;
 use crate::custody::oauth::now_unix_ms;
 use crate::daemon::inbox::{PORT, Settings};
 use crate::process::{find_on_path, scrubbed_command};
@@ -219,7 +220,7 @@ fn join(
     let text = |e: &dyn std::fmt::Display| e.to_string();
     let store = Store::open(&paths.db_file).map_err(|e| text(&e))?;
     store.ensure_browser_tables().map_err(|e| text(&e))?;
-    let mut config = UserConfig::load(&paths.config_file).map_err(|e| text(&e))?;
+    let config = UserConfig::load(&paths.config_file).map_err(|e| text(&e))?;
     let name = config.routes.iter().find(|(_, route)| route.lease_channel);
     let name = name.map(|(name, _)| name.clone());
     if name.is_none() && config.routes.contains_key(ROUTE) {
@@ -278,7 +279,10 @@ fn join(
         if now.routed {
             return Ok(());
         }
-        // Last, so a run that fails before it is a run that starts over.
+        // Last, so a run that fails before it is a run that starts over. Loaded again, as the person
+        // may have taken their time.
+        let _lock = ConfigLock::take(paths).map_err(|e| text(&e))?;
+        let mut config = UserConfig::load(&paths.config_file).map_err(|e| text(&e))?;
         match name.and_then(|name| config.routes.get_mut(&name)) {
             // Its command is gone; the rest is the person's.
             Some(route) => route.command = Some(program.display().to_string()),

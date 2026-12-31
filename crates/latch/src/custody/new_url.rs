@@ -33,6 +33,40 @@ const WAIT: Duration = Duration::from_secs(28);
 /// for a little less.
 const ANSWER: Duration = Duration::from_secs(6);
 
+/// How long another command may take to change the config.
+const CONFIG_WAIT: Duration = Duration::from_secs(10);
+
+/// Held from loading `config.toml` until the change is saved and its credential stored, so that two
+/// commands can't undo each other's change or pair one's URL with the other's key. Taken before any
+/// account's lock, so they can't wait for each other either.
+pub(crate) struct ConfigLock {
+    _file: File,
+    /// When the wait for it began.
+    since: Instant,
+}
+
+impl ConfigLock {
+    pub(crate) fn take(paths: &StatePaths) -> std::io::Result<Self> {
+        let since = Instant::now();
+        let file = File::create(paths.lock_dir.join("config.lock"))?;
+        while let Err(e) = file.try_lock() {
+            match e {
+                TryLockError::Error(e) => return Err(e),
+                TryLockError::WouldBlock if since.elapsed() < CONFIG_WAIT => {
+                    std::thread::sleep(LOCK_RETRY);
+                }
+                TryLockError::WouldBlock => {
+                    return Err(std::io::Error::new(
+                        ErrorKind::TimedOut,
+                        "another latch command is changing the config; try again",
+                    ));
+                }
+            }
+        }
+        Ok(Self { _file: file, since })
+    }
+}
+
 /// A route and its account.
 type Account = (String, [u8; 16]);
 
@@ -60,13 +94,13 @@ impl Moved {
 /// credential for next. The old one of each whose URL changes is deleted first, and put back if
 /// the config is not saved. A running daemon has loaded the new URLs when this returns.
 pub(crate) fn save_config<'a>(
+    lock: &ConfigLock,
     store: &mut Store,
     owner_id: [u8; 16],
     paths: &StatePaths,
     (before, after): (&UserConfig, &UserConfig),
     routes: impl IntoIterator<Item = &'a str>,
 ) -> Result<Moved, AddError> {
-    let start = Instant::now();
     let url = |config: &UserConfig, route: &str| config.routes.get(route)?.url.clone();
     let mut moved = Moved(Vec::new());
     let mut moving = Vec::new();
@@ -81,7 +115,7 @@ pub(crate) fn save_config<'a>(
     // First, so a daemon that is stuck changes nothing.
     ask_daemon(paths, CtlRequest::Ping).map_err(AddError::DaemonStuck)?;
     // A refresh that ended between the two steps would lose the login the provider has rotated.
-    let wait = WAIT.saturating_sub(start.elapsed() + ANSWER);
+    let wait = WAIT.saturating_sub(lock.since.elapsed() + ANSWER);
     let locks = lock_all(&paths.lock_dir, &moving, wait)?;
     // On disk before anything is deleted, so a full disk changes nothing.
     let staged = after.stage(&paths.config_file)?;
@@ -309,7 +343,8 @@ pub(crate) mod tests {
             let before = UserConfig::load(&self.paths.config_file).unwrap();
             let (store, owner) = (&mut self.store, self.owner);
             let routes = routes.iter().copied();
-            save_config(store, owner, &self.paths, (&before, after), routes)
+            let lock = ConfigLock::take(&self.paths).unwrap();
+            save_config(&lock, store, owner, &self.paths, (&before, after), routes)
         }
 
         fn has(&self, route: &str) -> bool {
@@ -361,7 +396,8 @@ pub(crate) mod tests {
         nowhere.config_file = home.paths.config_file.join("config.toml");
         let after = config(&[("moves", "https://new.example")]);
         let configs = (&before, &after);
-        let saved = save_config(&mut home.store, home.owner, &nowhere, configs, ["moves"]);
+        let (lock, store) = (ConfigLock::take(&nowhere).unwrap(), &mut home.store);
+        let saved = save_config(&lock, store, home.owner, &nowhere, configs, ["moves"]);
         assert!(matches!(saved, Err(AddError::Config(_))), "{saved:?}");
         assert!(home.has("moves"));
     }
@@ -591,6 +627,46 @@ pub(crate) mod tests {
                 assert!(said.contains(part), "{name}: no {part} in: {said}");
             }
             assert!(!home.has("moves"), "{name}");
+        }
+    }
+
+    /// Every command that changes the config loads it once the one before has saved it.
+    #[test]
+    fn a_command_waits_for_one_that_changes_the_config() {
+        let home = Home::new(&config(&[("moves", "https://a.example")]), &[]);
+        let servers = home.paths.root.join("mcporter.json");
+        std::fs::write(
+            &servers,
+            r#"{"mcpServers": {"moves": {"command": "true"}}}"#,
+        )
+        .unwrap();
+        let paths = home.paths.clone();
+        let import = move || {
+            let done = crate::import::import_mcporter(&paths, &servers);
+            done.map(|_| ()).map_err(|e| e.to_string())
+        };
+        let [add, restore] = stores(&home);
+        for (n, (name, change)) in [add, restore, ("import", Box::new(import))]
+            .into_iter()
+            .enumerate()
+        {
+            let lock = ConfigLock::take(&home.paths).unwrap();
+            std::thread::scope(|scope| {
+                let changing = scope.spawn(change);
+                std::thread::sleep(Duration::from_millis(300));
+                assert!(!changing.is_finished(), "{name} did not wait");
+                let mut now = UserConfig::load(&home.paths.config_file).unwrap();
+                let other = now.routes["moves"].clone();
+                now.routes.insert(format!("other{n}"), other);
+                now.save(&home.paths.config_file).unwrap();
+                drop(lock);
+                changing.join().unwrap().unwrap();
+            });
+            let now = UserConfig::load(&home.paths.config_file).unwrap();
+            assert!(
+                now.routes.contains_key(&format!("other{n}")),
+                "{name} undid it"
+            );
         }
     }
 }

@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 use crate::config::{ConfigError, RouteConfig, StatePaths, UserConfig};
 use crate::custody::CustodyError;
 use crate::custody::crypto::MasterKey;
-use crate::custody::new_url::save_config;
+use crate::custody::new_url::{ConfigLock, save_config};
 use crate::custody::oauth::now_unix_ms;
 use crate::presets::PresetRegistry;
 use crate::store::{Store, StoreError, UpsertAccount};
@@ -194,6 +194,7 @@ pub fn add_api_key_route(
     let owner_id = store.ensure_local_owner(now_unix_ms())?;
     let now_ms = now_unix_ms();
 
+    let lock = ConfigLock::take(paths)?;
     let before = UserConfig::load(&paths.config_file)?;
     let mut cfg = before.clone();
     if let Some(existing) = cfg.routes.get(&spec.route_key) {
@@ -211,7 +212,7 @@ pub fn add_api_key_route(
         cfg.defaults.routes.push(spec.route_key.clone());
     }
     let route = [spec.route_key.as_str()];
-    let moved = save_config(&mut store, owner_id, paths, (&before, &cfg), route)?;
+    let moved = save_config(&lock, &mut store, owner_id, paths, (&before, &cfg), route)?;
 
     let config_json = serde_json::to_string(&route_cfg).unwrap_or_else(|_| "{}".to_owned());
     let account = store.upsert_account(&UpsertAccount {

@@ -9,6 +9,7 @@ use thiserror::Error;
 
 use crate::config::{ConfigError, RouteConfig, StatePaths, UserConfig};
 use crate::custody::OAuthStaticConfig;
+use crate::custody::new_url::ConfigLock;
 use crate::custody::oauth::now_unix_ms;
 use crate::store::{Store, StoreError, UpsertAccount};
 
@@ -88,6 +89,7 @@ pub fn import_mcporter(
     let raw = std::fs::read_to_string(mcporter_path)?;
     let parsed: McporterFile = serde_json::from_str(&raw)?;
 
+    let _lock = ConfigLock::take(paths)?;
     let mut cfg = UserConfig::load(&paths.config_file)?;
     let mut imported = Vec::new();
     let mut skipped = Vec::new();
