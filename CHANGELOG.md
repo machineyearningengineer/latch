@@ -4,6 +4,9 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ## [Unreleased]
 
+### Fixed
+- A Hub killed while a push changed a route's URL sent the old credential to the new URL after a restart. Now it answers 503 for that route until the push is repeated. A request that such a push overtakes is answered 503 too, not sent to the old URL with the new credential (#199).
+
 ## [0.3.0] - 2026-12-26
 
 ### Added

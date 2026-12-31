@@ -175,6 +175,42 @@ allow_loopback = true
         Lease { id, key, chain }
     }
 
+    /// Another Hub, on what this one would leave on disk were it killed now. `edit` is given its
+    /// `hub.toml` first. The device's lease is good there too.
+    pub async fn killed(&self, edit: impl FnOnce(String) -> String) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        for file in ["hub.toml", "hub.key"] {
+            std::fs::copy(self._dir.path().join(file), dir.path().join(file)).unwrap();
+        }
+        let state = dir.path().join("hub");
+        std::fs::create_dir(&state).unwrap();
+        for entry in std::fs::read_dir(&self.hub.state.state_dir).unwrap() {
+            let entry = entry.unwrap();
+            // Not the control socket. SQLite makes the shared memory again, as after a kill.
+            let name = entry.file_name().into_string().unwrap();
+            if entry.file_type().unwrap().is_file() && !name.ends_with("-shm") {
+                std::fs::copy(entry.path(), state.join(name)).unwrap();
+            }
+        }
+        let toml = dir.path().join("hub.toml");
+        let text = std::fs::read_to_string(&toml).unwrap();
+        std::fs::write(&toml, edit(text)).unwrap();
+        let any = SocketAddr::from(([127, 0, 0, 1], 0));
+        let hub_key = dir.path().join("hub.key");
+        let hub = start_hub_server(state, toml, Some(any), Some(&hub_key))
+            .await
+            .unwrap();
+        Self {
+            hub,
+            lease: Lease {
+                id: self.lease.id,
+                key: self.lease.key.clone(),
+                chain: self.lease.chain.clone(),
+            },
+            _dir: dir,
+        }
+    }
+
     /// A new connection to the Hub.
     pub async fn dial(&self) -> SendRequest<ProxyBody> {
         let config = build_hub_client_config(Some(&self.hub.cert_pem)).unwrap();
