@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use latch_kernel::brand::APP_NAME;
 
-use crate::config::{RouteKind, StatePaths};
+use crate::config::{RouteConfig, RouteKind, StatePaths, UserConfig};
 use crate::custody::moving::{settle_command, take_back};
 use crate::custody::oauth::now_unix_ms;
 use crate::process::ensure_not_inside_lease;
@@ -21,12 +21,19 @@ pub(super) struct Held {
     login: bool,
 }
 
-pub(super) fn held(store: &Store) -> Result<Vec<Held>, StoreError> {
+/// `config` is the file as it is now. The store has a route's kind from when a daemon last loaded
+/// it, and a move or a login needs both to say `oauth2`. None if the file can't be read, which must
+/// not keep a login held.
+pub(super) fn held(store: &Store, config: Option<&UserConfig>) -> Result<Vec<Held>, StoreError> {
     let owner = store.ensure_local_owner(now_unix_ms())?;
     let mut held = Vec::new();
     for (route, fence) in store.fences(owner)? {
         let account = store.get_account(owner, &route)?;
-        let login = account.is_some_and(|a| a.parsed_kind() == Some(RouteKind::Oauth2));
+        let oauth2 = Some(RouteKind::Oauth2);
+        let login = account.is_some_and(|a| a.parsed_kind() == oauth2)
+            && config.is_none_or(|config| {
+                config.routes.get(&route).and_then(RouteConfig::parsed_kind) == oauth2
+            });
         let settle = if login {
             settle_command(&fence.destination, &route)
         } else {
@@ -67,9 +74,14 @@ pub(super) async fn command(args: &[String]) -> ExitCode {
     }
 }
 
+fn read_held(paths: &StatePaths) -> Result<Vec<Held>, StoreError> {
+    let config = UserConfig::load(&paths.config_file).ok();
+    held(&Store::open(&paths.db_file)?, config.as_ref())
+}
+
 fn list(paths: &StatePaths) -> ExitCode {
     let held = if paths.db_file.is_file() {
-        Store::open(&paths.db_file).and_then(|store| held(&store))
+        read_held(paths)
     } else {
         Ok(Vec::new())
     };
@@ -100,7 +112,7 @@ fn list(paths: &StatePaths) -> ExitCode {
 }
 
 async fn end_hold(paths: &StatePaths, route: &String, yes: bool) -> ExitCode {
-    let held = Store::open(&paths.db_file).and_then(|store| held(&store));
+    let held = read_held(paths);
     let held = match held {
         Ok(held) => held.into_iter().find(|held| held.route == *route),
         Err(e) => {

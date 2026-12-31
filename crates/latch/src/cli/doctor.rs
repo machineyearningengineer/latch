@@ -130,7 +130,7 @@ pub async fn cmd_doctor(args: &[String]) -> ExitCode {
                 .as_ref()
                 .and_then(|s| s.ensure_local_owner(now_unix_ms()).ok());
 
-            let held = match store.as_ref().map(super::custody::held) {
+            let held = match store.as_ref().map(|s| super::custody::held(s, Some(&cfg))) {
                 Some(Ok(held)) => held,
                 Some(Err(e)) => {
                     println!("custody: error ({e})");
