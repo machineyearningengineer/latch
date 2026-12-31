@@ -3,7 +3,6 @@
 
 use super::*;
 use crate::config::UserConfig;
-use crate::local_clone::ClonedSecretEntry;
 use crate::store::UpsertAccount;
 
 const CODE: &str = "482-910";
@@ -156,7 +155,7 @@ async fn an_older_sender_keeps_its_login() {
         let opts = LocalExportOptions::default();
         let (mut prepared, _) =
             prepare_local_bundle(&old.paths, &old.key, &opts, ExportTo::Archive).await?;
-        let login = ClonedSecretEntry {
+        let login = crate::local_clone::ClonedSecretEntry {
             route_key: "linear".to_owned(),
             kind: "oauth2".to_owned(),
             ..prepared.bundle.static_secrets[0].clone()
