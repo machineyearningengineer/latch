@@ -234,6 +234,26 @@ fn a_refresh_under_way_ends_before_its_login_is_deleted() {
     assert!(!home.has("moves"));
 }
 
+/// The sender of what is received stops waiting at a fixed time, however long each step took.
+#[test]
+fn the_wait_for_the_config_counts_for_the_wait_for_a_login() {
+    let mut home = Home::new(&config(&[("moves", "https://a.example")]), &[]);
+    let refresh = lock_file(&home.paths.lock_dir, home.accounts[0].1).unwrap();
+    refresh.try_lock().unwrap();
+    let before = UserConfig::load(&home.paths.config_file).unwrap();
+    let after = config(&[("moves", "https://new.example")]);
+    let mut lock = ConfigLock::take(&home.paths).unwrap();
+    lock.since = lock.since.checked_sub(WAIT).unwrap();
+    let start = Instant::now();
+    let configs = (&before, &after);
+    let store = &mut home.store;
+    let saved = save_config(&lock, store, home.owner, &home.paths, configs, ["moves"]);
+    let busy = matches!(saved, Err(AddError::Custody(CustodyError::Busy { .. })));
+    assert!(busy, "{saved:?}");
+    assert!(start.elapsed() < ANSWER, "it waited {:?}", start.elapsed());
+    assert!(home.has("moves"));
+}
+
 /// One waiting for the second lock lets go of the first meanwhile, or two could wait forever.
 #[test]
 fn a_wait_for_one_login_holds_no_other() {
@@ -322,6 +342,38 @@ fn the_daemon_has_the_new_url_before_the_new_credential_is_stored() {
         let url = format!("https://{name}.example");
         let loads: Vec<_> = loads.try_iter().collect();
         assert_eq!(loads, [(url, false)], "{name}");
+        assert!(home.has("moves"), "{name}");
+    }
+}
+
+/// Else another command could save its URL in between, and get this one's key.
+#[test]
+fn no_other_command_changes_the_config_until_the_credential_is_stored() {
+    let home = Home::new(&config(&[("moves", "https://a.example")]), &[]);
+    let (loaded, loads) = std::sync::mpsc::channel();
+    let db_file = home.paths.db_file.clone();
+    daemon(&home.paths, move |request| {
+        if matches!(request, CtlRequest::Reload) {
+            // Nothing can be stored while this has the store.
+            let store = rusqlite::Connection::open(&db_file).unwrap();
+            store.execute_batch("BEGIN IMMEDIATE").unwrap();
+            loaded.send(store).unwrap();
+        }
+        done()
+    });
+    let config_lock = home.paths.lock_dir.join("config.lock");
+    for (name, store) in stores(&home) {
+        std::thread::scope(|scope| {
+            let storing = scope.spawn(store);
+            let writing = loads.recv_timeout(ANSWER).unwrap();
+            // Long enough for it to have the daemon's answer and go on.
+            std::thread::sleep(Duration::from_millis(500));
+            let other = File::open(&config_lock).unwrap().try_lock();
+            assert!(!storing.is_finished(), "{name} stored nothing");
+            assert!(matches!(other, Err(TryLockError::WouldBlock)), "{name}");
+            drop(writing);
+            storing.join().unwrap().unwrap();
+        });
         assert!(home.has("moves"), "{name}");
     }
 }

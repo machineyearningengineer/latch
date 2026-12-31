@@ -139,10 +139,7 @@ impl Now {
                 ));
             }
         }
-        let routed = config.routes.values().any(|route| {
-            let command = route.command.as_deref();
-            route.lease_channel && command.is_none_or(command_exists)
-        });
+        let routed = routed(config);
         Ok(Self {
             relay,
             trusted,
@@ -153,6 +150,14 @@ impl Now {
     const fn on(&self) -> bool {
         self.relay.on && self.trusted && self.routed
     }
+}
+
+/// Whether a route has Relay, and its command is still there.
+fn routed(config: &UserConfig) -> bool {
+    config.routes.values().any(|route| {
+        let command = route.command.as_deref();
+        route.lease_channel && command.is_none_or(command_exists)
+    })
 }
 
 /// What this run is about to turn on, for whom, and how to undo it, or `None` if it turns nothing
@@ -311,11 +316,14 @@ fn name_taken(paths: &StatePaths) -> String {
     )
 }
 
-/// Adds Relay's route, or gives it the command it has now. Looks again at what is there: the person
-/// may have taken their time.
+/// Adds Relay's route, or gives it the command it has now if its own is gone. Looks again at what is
+/// there: the person may have taken their time.
 fn save_route(paths: &StatePaths, program: &Path) -> Result<(), String> {
     let _lock = ConfigLock::take(paths).map_err(|e| e.to_string())?;
     let mut config = UserConfig::load(&paths.config_file).map_err(|e| e.to_string())?;
+    if routed(&config) {
+        return Ok(());
+    }
     let taken = config.routes.contains_key(ROUTE);
     match config.routes.values_mut().find(|route| route.lease_channel) {
         // Its command is gone; the rest is the person's.
@@ -470,6 +478,40 @@ mod tests {
             .revoke_browser(BrowserRevoke::Agent("codex"), 3)
             .unwrap();
         assert_eq!(agents(&store, &both, 4).unwrap(), (vec![], vec!["codex"]));
+    }
+
+    /// As with a route the person adds while they read what this turns on.
+    #[test]
+    fn a_route_whose_command_is_there_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StatePaths::from_root(dir.path().join("s"), None);
+        paths.ensure_dirs().unwrap();
+        let own = dir.path().join("own-relay");
+        std::fs::write(&own, "").unwrap();
+        save_route(&paths, &own).unwrap();
+        let before = std::fs::read_to_string(&paths.config_file).unwrap();
+        save_route(&paths, Path::new("/opt/browser-relay")).unwrap();
+        let after = std::fs::read_to_string(&paths.config_file).unwrap();
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn the_route_waits_for_a_command_that_changes_the_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StatePaths::from_root(dir.path().join("s"), None);
+        paths.ensure_dirs().unwrap();
+        let lock = ConfigLock::take(&paths).unwrap();
+        std::thread::scope(|scope| {
+            let saving = scope.spawn(|| save_route(&paths, Path::new("/opt/browser-relay")));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(!saving.is_finished(), "it did not wait");
+            let other = "[routes.other]\nkind = \"http\"\nurl = \"https://other.example\"\n";
+            std::fs::write(&paths.config_file, other).unwrap();
+            drop(lock);
+            saving.join().unwrap().unwrap();
+        });
+        let now = UserConfig::load(&paths.config_file).unwrap();
+        assert!(now.routes.contains_key("other") && now.routes.contains_key(ROUTE));
     }
 
     /// Another command may add a route of that name while the person reads.
