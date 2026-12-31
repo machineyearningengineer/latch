@@ -15,7 +15,7 @@ use crate::action_card::ActionTemplate;
 use crate::argument_config::{ArgumentRuleConfig, compile_rules, rules_or_refusal};
 use crate::custody::OAuthStaticConfig;
 use crate::oidc::OidcError;
-use crate::oidc::store::write_atomic;
+use crate::oidc::store::replace;
 use crate::trust::{ScopeConfig, scope_pattern_matches};
 
 mod edit;
@@ -531,7 +531,8 @@ impl UserConfig {
     }
 
     /// Writes `config.toml` atomically with `0600` permissions on Unix, and changes in it only
-    /// what differs. Refuses a config whose OIDC settings would not load.
+    /// what differs. Refuses a config whose OIDC settings would not load. After an error the file is
+    /// as it was.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
         self.validate_oidc()?;
         let path = &edit::linked_file(path)?;
@@ -547,10 +548,19 @@ impl UserConfig {
             Some(text) => text,
             None => toml::to_string_pretty(self)?,
         };
-        write_atomic(path, encoded.as_bytes(), 0o600).map_err(|e| match e {
+        let synced = replace(path, encoded.as_bytes(), 0o600).map_err(|e| match e {
             OidcError::Io(e) => ConfigError::Io(e),
             e => ConfigError::Io(std::io::Error::other(e)),
-        })
+        })?;
+        // Not an error: the config is the new one now, and a caller that stopped here would leave
+        // its new URL with the old key.
+        if let Err(e) = synced {
+            eprintln!(
+                "warning: {} is saved, but its folder could not be synced, so a power cut now could undo that: {e}",
+                path.display()
+            );
+        }
+        Ok(())
     }
 }
 
