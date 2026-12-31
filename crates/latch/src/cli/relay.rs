@@ -221,7 +221,11 @@ fn join(
     let store = Store::open(&paths.db_file).map_err(|e| text(&e))?;
     store.ensure_browser_tables().map_err(|e| text(&e))?;
     let config = UserConfig::load(&paths.config_file).map_err(|e| text(&e))?;
-    relay_route(paths, &config)?;
+    let name = config.routes.iter().find(|(_, route)| route.lease_channel);
+    let name = name.map(|(name, _)| name.clone());
+    if name.is_none() && config.routes.contains_key(ROUTE) {
+        return Err(name_taken(paths));
+    }
     let key = browser::key(paths, &store).map_err(|e| text(&e))?;
     let at = now_unix_ms();
     let now = Now::find(&store, &config, program, &key, false)?;
@@ -300,16 +304,11 @@ fn join(
     Ok(())
 }
 
-/// The name of Relay's route, if there is one. An error if another route has the name it would get.
-fn relay_route(paths: &StatePaths, config: &UserConfig) -> Result<Option<String>, String> {
-    let found = config.routes.iter().find(|(_, route)| route.lease_channel);
-    if found.is_none() && config.routes.contains_key(ROUTE) {
-        return Err(format!(
-            "not set up: {} already has a route named {ROUTE}. Rename it, then run: latch up --setup",
-            paths.config_file.display()
-        ));
-    }
-    Ok(found.map(|(name, _)| name.clone()))
+fn name_taken(paths: &StatePaths) -> String {
+    format!(
+        "not set up: {} already has a route named {ROUTE}. Rename it, then run: latch up --setup",
+        paths.config_file.display()
+    )
 }
 
 /// Adds Relay's route, or gives it the command it has now. Looks again at what is there: the person
@@ -317,10 +316,11 @@ fn relay_route(paths: &StatePaths, config: &UserConfig) -> Result<Option<String>
 fn save_route(paths: &StatePaths, program: &Path) -> Result<(), String> {
     let _lock = ConfigLock::take(paths).map_err(|e| e.to_string())?;
     let mut config = UserConfig::load(&paths.config_file).map_err(|e| e.to_string())?;
-    let name = relay_route(paths, &config)?;
-    match name.and_then(|name| config.routes.get_mut(&name)) {
+    let taken = config.routes.contains_key(ROUTE);
+    match config.routes.values_mut().find(|route| route.lease_channel) {
         // Its command is gone; the rest is the person's.
         Some(route) => route.command = Some(program.display().to_string()),
+        None if taken => return Err(name_taken(paths)),
         None => {
             config.routes.insert(ROUTE.to_owned(), route(program)?);
         }
