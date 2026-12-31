@@ -312,10 +312,11 @@ pub fn running_daemon_pid(root: &Path) -> Option<String> {
     }
 }
 
-/// Waits up to 10 s for the daemon to release its lock, so whatever runs after a stop never
-/// races the stopping daemon's tasks. True once it has.
+/// Waits for the daemon to release its lock, as long as a service manager lets it stop, so
+/// whatever runs after a stop never races the stopping daemon's tasks. True once it has.
 pub async fn wait_daemon_exit(root: &Path) -> bool {
-    for _ in 0..200 {
+    let end = tokio::time::Instant::now() + service::STOP_TIMEOUT;
+    while tokio::time::Instant::now() < end {
         if running_daemon_pid(root).is_none() {
             return true;
         }
@@ -701,6 +702,19 @@ mod tests {
         drop(first);
         assert!(running_daemon_pid(&root).is_none());
         acquire_daemon_lock(&root).expect("lock is free after the first daemon exits");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A daemon that is storing a refreshed login takes up to `REFRESH_DRAIN` to stop.
+    #[tokio::test(start_paused = true)]
+    async fn a_daemon_that_is_storing_a_login_is_waited_for() {
+        let root = temp_dir("drain");
+        let lock = acquire_daemon_lock(&root).expect("the daemon takes the lock");
+        tokio::spawn(async move {
+            tokio::time::sleep(crate::custody::refresh::REFRESH_DRAIN).await;
+            drop(lock);
+        });
+        assert!(wait_daemon_exit(&root).await);
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -22,7 +22,7 @@ use super::{AccountRow, Store, StoreError, UpsertAccount};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Decision {
-    /// It stored the token, whatever it has done with it since.
+    /// It stored the token, whatever it has done with it since, or a newer credential in its place.
     Took,
     /// It did not, and never will.
     Refused,
@@ -314,7 +314,7 @@ impl Store {
 /// One push or bundle being stored: all of it on [`Self::commit`], none of it if dropped. Holds
 /// the store's write lock, so what is received is stored one at a time.
 pub(crate) struct Receiving<'a> {
-    tx: Transaction<'a>,
+    pub(super) tx: Transaction<'a>,
 }
 
 impl Receiving<'_> {
@@ -370,6 +370,19 @@ impl Receiving<'_> {
             params![transfer_id.as_bytes(), false, now_ms],
         )?;
         Ok(Decision::Refused)
+    }
+
+    /// Counts each transfer not decided yet as taken, for good: a newer credential is stored here in
+    /// its place. The source must not use its token again, also when it asks later because this
+    /// answer was lost.
+    pub(crate) fn replace(&self, transfers: &[Uuid], now_ms: i64) -> Result<(), StoreError> {
+        for id in transfers {
+            if decided(&self.tx, *id)?.is_none() {
+                self.tx
+                    .execute(INSERT_DECISION, params![id.as_bytes(), true, now_ms])?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn commit(self) -> Result<(), StoreError> {

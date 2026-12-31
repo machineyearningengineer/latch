@@ -44,7 +44,9 @@ case "$*" in
     : > "$S/active"
     # A session of its own: the daemon outlives the terminal, as a service does.
     setsid "$LATCH_BIN" up --foreground >/dev/null 2>&1 & echo $! > "$S/pid" ;;
+  *daemon-reload*) cp "$S/home/.config/systemd/user/latch.service" "$S/loaded" ;;
   *stop*|unload*)
+    [ ! -f "$S/loaded" ] || cp "$S/loaded" "$S/loaded-at-stop"
     echo "$*" >> "$S/log"; rm -f "$S/active"
     [ -f "$S/slow-stop" ] || { kill "$(cat "$S/pid")"; exit; }
     # As launchd: back at once. The old daemon answers pings for a while, but takes no command.
@@ -344,6 +346,7 @@ fn a_service_that_stops_slowly_is_replaced() {
     assert!(ok, "{said}");
     let unit_file = "home/.config/systemd/user/latch.service";
     machine.write(unit_file, "[Service]\n");
+    machine.write("loaded", "[Service]\n");
     machine.write("slow-stop", "");
     let pid = machine.read("pid");
     let (ok, said) = machine.latch(&["up", "--setup"]);
@@ -351,6 +354,8 @@ fn a_service_that_stops_slowly_is_replaced() {
     assert!(said.contains("service: latch.service running"), "{said}");
     assert!(machine.path("active").exists(), "{said}");
     assert_ne!(machine.read("pid"), pid);
+    // systemd stopped it by the unit as it is now, with the time that one gives.
+    assert_eq!(machine.read("loaded-at-stop"), machine.read(unit_file));
     std::fs::remove_file(machine.path("slow-stop")).unwrap();
 }
 

@@ -1,4 +1,5 @@
-//! Registered queries and tables for OAuth tokens moving between machines (`custody_moves.rs`).
+//! Registered queries and tables for OAuth tokens moving between machines (`custody_moves.rs`)
+//! and for pushes that change a route's URL (`custody_pushes.rs`).
 
 use super::queries::RegisteredQuery;
 
@@ -20,6 +21,10 @@ CREATE TABLE IF NOT EXISTS custody_machine (
   one INTEGER PRIMARY KEY CHECK (one = 1),
   id  BLOB NOT NULL
 ) STRICT;
+CREATE TABLE IF NOT EXISTS custody_pushes (
+  route_key TEXT PRIMARY KEY,
+  url       TEXT
+) STRICT;
 ";
 
 pub const REPLACE_ACCOUNT_SECRET: &str = "INSERT INTO account_secrets (account_id, generation, ciphertext, rotated_at_ms) \
@@ -38,6 +43,12 @@ pub const INSERT_DECISION: &str =
     "INSERT INTO custody_decisions (transfer_id, took, decided_at_ms) VALUES (?1, ?2, ?3)";
 pub const INSERT_MACHINE: &str = "INSERT OR IGNORE INTO custody_machine (one, id) VALUES (1, ?1)";
 pub const SELECT_MACHINE: &str = "SELECT id FROM custody_machine WHERE one = 1";
+
+pub const INSERT_PUSH: &str =
+    "INSERT OR IGNORE INTO custody_pushes (route_key, url) VALUES (?1, ?2)";
+pub const SELECT_PUSH: &str = "SELECT url FROM custody_pushes WHERE route_key = ?1";
+pub const LIST_PUSHES: &str = "SELECT route_key, url FROM custody_pushes";
+pub const DELETE_PUSH: &str = "DELETE FROM custody_pushes WHERE route_key = ?1";
 
 pub const MOVE_QUERIES: &[RegisteredQuery] = &[
     RegisteredQuery {
@@ -83,6 +94,27 @@ pub const MOVE_QUERIES: &[RegisteredQuery] = &[
     RegisteredQuery {
         name: "SELECT_MACHINE",
         sql: SELECT_MACHINE,
+        explainable: true,
+    },
+    RegisteredQuery {
+        name: "INSERT_PUSH",
+        sql: INSERT_PUSH,
+        explainable: false,
+    },
+    RegisteredQuery {
+        name: "SELECT_PUSH",
+        sql: SELECT_PUSH,
+        explainable: true,
+    },
+    // Reads the whole table: it holds a row only while a push is not finished.
+    RegisteredQuery {
+        name: "LIST_PUSHES",
+        sql: LIST_PUSHES,
+        explainable: false,
+    },
+    RegisteredQuery {
+        name: "DELETE_PUSH",
+        sql: DELETE_PUSH,
         explainable: true,
     },
 ];

@@ -340,18 +340,21 @@ fn load_or_create(
 }
 
 /// The file in `state_dir` whose key latch would use before a `master.key` holding `key`, unless
-/// both are the same key. One that does not open counts: latch stops at it.
-pub(crate) fn key_before_file(state_dir: &Path, key: &MasterKey) -> Option<PathBuf> {
+/// both are the same key. One that does not open is an error: latch stops at it.
+pub(crate) fn key_before_file(
+    state_dir: &Path,
+    key: &MasterKey,
+) -> Result<Option<PathBuf>, CustodyError> {
     #[cfg(target_os = "macos")]
     {
         let _ = (state_dir, key);
-        None
+        Ok(None)
     }
     #[cfg(not(target_os = "macos"))]
-    match super::service_key::load_or_create("systemd-creds", state_dir, false) {
-        Ok(None) => None,
-        Ok(Some((stored, _))) if stored.as_bytes() == key.as_bytes() => None,
-        _ => Some(super::service_key::file(state_dir)),
+    {
+        let stored = super::service_key::load_or_create("systemd-creds", state_dir, false)?;
+        let other = stored.filter(|(stored, _)| stored.as_bytes() != key.as_bytes());
+        Ok(other.map(|(_, path)| path))
     }
 }
 

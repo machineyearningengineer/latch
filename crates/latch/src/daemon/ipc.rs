@@ -476,8 +476,8 @@ const RESTART_GAP: Duration = Duration::from_secs(5);
 fn daemon_process_lives(sock: &Path) -> bool {
     std::fs::read_to_string(sock.with_file_name(super::DAEMON_LOCK))
         .ok()
-        .and_then(|pid| rustix::process::Pid::from_raw(pid.trim().parse().ok()?))
-        .is_some_and(|pid| rustix::process::test_kill_process(pid) != Err(rustix::io::Errno::SRCH))
+        .and_then(|pid| pid.trim().parse().ok())
+        .is_some_and(crate::process::lives)
 }
 
 /// How long to keep looking for a daemon that went away.

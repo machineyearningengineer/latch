@@ -1,6 +1,7 @@
 //! Hub authenticated `/v1/up/{route}/{path}` proxy with Ed25519 `LeaseChain` verification,
 //! RFC 9449 DPoP (`jti` replay protection), OBO (`bot ∩ user`), `min()` budgets, and `<100 ms` revoke.
 
+mod audit;
 mod lineage;
 mod revoke;
 
@@ -26,12 +27,14 @@ use crate::custody::http::validate_outbound_url;
 use crate::custody::oauth::now_unix_ms;
 use crate::hub::dpop::VerifiedDpop;
 use crate::hub::obo::{resolve_account_for_identity, resolve_obo_identity};
+use crate::hub::push_url;
 use crate::hub::state::HubState;
 use crate::pipe::http_proxy::ProxyBody;
 use crate::pipe::http_proxy::helpers::{expired, wait_ended};
 use crate::presets::{TokenUsage, extract_usage};
+use crate::store::Store;
 use crate::store::m2::BudgetScopeKind;
-use crate::store::{NewEvent, Store};
+use audit::record_hub_event;
 pub(crate) use revoke::{hub_body, wait_hub_revoked};
 
 /// Authenticated Hub request context verified via `LeaseChain` + RFC 9449 `DPoP`.
@@ -206,6 +209,9 @@ pub async fn handle_hub_upstream_proxy(
         Ok(s) => s,
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
+    if let Err(e) = push_url::check_finished(&store, &route_cfg) {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, &e);
+    }
     let obo_header = caller_headers
         .get(crate::pipe::http_proxy::helpers::OBO_USER_HEADER)
         .and_then(|v| v.to_str().ok());
@@ -527,6 +533,9 @@ pub async fn handle_hub_upstream_proxy(
             Err(e) => return refused(StatusCode::BAD_GATEWAY, &e),
         },
     };
+    if let Err(e) = push_url::check_unchanged(&state, &route_cfg) {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, &e);
+    }
 
     let base_trimmed = route_cfg.url.trim_end_matches('/');
     let mut full_url = format!("{base_trimmed}{}", canonical_path.as_str());
@@ -742,47 +751,6 @@ pub async fn handle_hub_upstream_proxy(
     resp_builder
         .body(hub_body(&state, root_id, lineage_body, expires, rx).holding(open))
         .unwrap_or_else(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "response build error"))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn record_hub_event(
-    state: &HubState,
-    lease_id: [u8; 16],
-    principal_id: [u8; 16],
-    on_behalf_of_id: Option<[u8; 16]>,
-    route: &str,
-    model: Option<&str>,
-    verdict: Verdict,
-    status: i64,
-    start: Instant,
-    usage: TokenUsage,
-    cost_micros: u64,
-) {
-    let Ok(store) = Store::open(&state.db_path) else {
-        return;
-    };
-    let decision = match verdict {
-        Verdict::Allow => 1,
-        Verdict::Gate => 2,
-        Verdict::Deny => 3,
-        Verdict::Hide => 4,
-    };
-    let _ = store.record_event(&NewEvent {
-        lease_id,
-        principal_id,
-        on_behalf_of_id,
-        route,
-        model,
-        decision,
-        status,
-        latency_us: i64::try_from(start.elapsed().as_micros()).unwrap_or(0),
-        input_tokens: i64::try_from(usage.input_tokens).unwrap_or(0),
-        output_tokens: i64::try_from(usage.output_tokens).unwrap_or(0),
-        cache_read_tokens: i64::try_from(usage.cache_read_tokens).unwrap_or(0),
-        cache_write_tokens: i64::try_from(usage.cache_write_tokens).unwrap_or(0),
-        cost_micros: i64::try_from(cost_micros).unwrap_or(0),
-        pricing_ver: Some(state.presets.pricing.version.as_str()),
-    });
 }
 
 pub(crate) fn json_error(status: StatusCode, message: &str) -> Response<ProxyBody> {
