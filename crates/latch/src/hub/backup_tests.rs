@@ -404,3 +404,31 @@ fn a_share_that_cannot_sync_is_written_in_place_but_a_full_disk_is_not() {
         assert!(!must_write_in_place(&e.into()), "{e:?}");
     }
 }
+
+/// latch reads a key in systemd's credential store before `master.key`, so the restored key
+/// would not be the one it uses.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_restore_beside_a_key_in_the_credential_store_changes_nothing() {
+    let base = tempfile::tempdir().unwrap();
+    let (src, dst) = (base.path().join("src"), base.path().join("dst"));
+    for dir in [&src, &dst] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let archive = base.path().join("hub.dr");
+    let mk = hub_with_retired_grant(&src);
+    create_hub_backup(&src, &mk, "correct-horse-battery-staple", &archive).unwrap();
+    let stored = dst.join("master.key.cred");
+    std::fs::write(&stored, "another key").unwrap();
+
+    let refused = restore_hub_backup(&archive, "correct-horse-battery-staple", &dst);
+    let said = refused.unwrap_err().to_string();
+    assert!(said.contains("master.key.cred"), "{said}");
+    assert_eq!(std::fs::read_dir(&dst).unwrap().count(), 1, "it wrote");
+    assert_eq!(std::fs::read_to_string(&stored).unwrap(), "another key");
+
+    std::fs::remove_file(&stored).unwrap();
+    restore_hub_backup(&archive, "correct-horse-battery-staple", &dst).unwrap();
+    let key = crate::custody::crypto::load_hub_master_key(&dst, None).unwrap();
+    assert_eq!(key.as_bytes(), mk.as_bytes());
+}

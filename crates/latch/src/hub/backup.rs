@@ -12,18 +12,19 @@
 
 use std::io::ErrorKind;
 use std::num::NonZeroU32;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use aws_lc_rs::pbkdf2;
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
 use ed25519_dalek::SigningKey;
+use latch_kernel::brand::APP_NAME;
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-use crate::custody::crypto::MasterKey;
+use crate::custody::crypto::{MasterKey, key_before_file};
 use crate::oidc::store::write_atomic;
 use crate::oidc::{Issuer, IssuerKey, KeyBackend, KeyState, OidcError};
 use crate::store::Store;
@@ -52,6 +53,11 @@ pub enum BackupError {
     Oidc(#[from] crate::oidc::OidcError),
     #[error("{0} already holds a different OIDC issuer; restore into an empty state directory")]
     IssuerConflict(String),
+    #[error(
+        "{} holds another master key, which {APP_NAME} would use instead of the restored one, so nothing was restored. Restore into an empty state directory",
+        .0.display()
+    )]
+    StoredKey(PathBuf),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -277,6 +283,9 @@ pub fn restore_hub_backup(
 
     if let Some(issuer) = &payload.oidc_issuer {
         issuer.check_version()?;
+    }
+    if let Some(stored) = key_before_file(target_state_dir, &master_key) {
+        return Err(BackupError::StoredKey(stored));
     }
     std::fs::create_dir_all(target_state_dir)?;
 
