@@ -126,6 +126,8 @@ pub struct McpRouter {
     owner_id: [u8; 16],
     local_root_key: SigningKey,
     config: RwLock<UserConfig>,
+    /// Held by a reload from reading the file on: a later one must not be undone by an earlier.
+    reloading: tokio::sync::Mutex<()>,
     stdio_pool: StdioMcpPool,
     http_client: HttpMcpClient,
     extensions: McpExtensions,
@@ -324,6 +326,7 @@ impl McpRouter {
             owner_id,
             local_root_key: SigningKey::from_bytes(&key_seed),
             config: RwLock::new(config),
+            reloading: Default::default(),
             stdio_pool,
             http_client,
             extensions: McpExtensions::new(),
@@ -379,6 +382,7 @@ impl McpRouter {
 
     /// Reloads `~/.latch/config.toml` and syncs account rows into SQLite.
     pub async fn reload_config(&self) -> Result<(), McpError> {
+        let _reloading = self.reloading.lock().await;
         let cfg = UserConfig::load(&self.paths.config_file)
             .map_err(|e| McpError::Config(e.to_string()))?;
         let store = Store::open(&self.paths.db_file)?;
@@ -388,9 +392,9 @@ impl McpRouter {
         self.slow_routes.clear();
         self.stdio_pool.retain_unchanged(&cfg).await;
         // A call that waits, as for an approval, still has the old URL, and would send it the
-        // credential that is stored next.
+        // credential that is stored next. A route that is gone can be back by then.
         for (route, old) in &current.routes {
-            if cfg.routes.get(route).is_some_and(|new| new.url != old.url) {
+            if cfg.routes.get(route).is_none_or(|new| new.url != old.url) {
                 http::note_route_revoked(route);
             }
         }
