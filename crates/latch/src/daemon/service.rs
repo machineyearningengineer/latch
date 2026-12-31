@@ -10,6 +10,11 @@ use latch_kernel::brand;
 use crate::daemon::ipc::{DataRequest, DataResponse, is_daemon_alive, send_data};
 use crate::process::scrubbed_command;
 
+/// How long a service manager lets latch stop before it kills it. The daemon and a Hub may take
+/// `REFRESH_DRAIN` to store a login the provider has already replaced. launchd's own limit is
+/// shorter, and so is systemd's on some systems.
+const STOP_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// A service manager that `latch up --install-agent` set up for the daemon.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServiceManager {
@@ -97,6 +102,15 @@ pub async fn restart_via_manager(data_sock: &Path) -> Option<Result<String, Stri
     if !status.is_some_and(|s| s.success()) {
         return Some(Err(format!("{program} {} failed", args.join(" "))));
     }
+    // The manager may return while the old daemon still stores a login.
+    let end = Instant::now() + STOP_TIMEOUT;
+    let old = previous.map(|pid| pid.to_string());
+    while old.is_some()
+        && crate::daemon::running_daemon_pid(data_sock.parent()?) == old
+        && Instant::now() < end
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     for _ in 0..300 {
         tokio::time::sleep(Duration::from_millis(50)).await;
         if let Ok(Ok(DataResponse::Pong {
@@ -174,6 +188,7 @@ pub fn render_launch_agent_plist(binary_path: &Path, state_root: &Path, path: &s
     let label = format!("dev.{}.daemon", brand::APP_NAME);
     let bin = binary_path.display();
     let log_dir = state_root.display();
+    let stop = STOP_TIMEOUT.as_secs();
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -194,6 +209,8 @@ pub fn render_launch_agent_plist(binary_path: &Path, state_root: &Path, path: &s
   <true/>
   <key>KeepAlive</key>
   <true/>
+  <key>ExitTimeOut</key>
+  <integer>{stop}</integer>
   <key>StandardOutPath</key>
   <string>{log_dir}/daemon.out.log</string>
   <key>StandardErrorPath</key>
@@ -213,6 +230,7 @@ pub fn render_systemd_user_unit(binary_path: &Path, path: &str) -> String {
         .replace('%', "%%");
     let app = brand::APP_NAME;
     let bin = binary_path.display();
+    let stop = STOP_TIMEOUT.as_secs();
     format!(
         "[Unit]\n\
          Description={app} local credential and MCP boundary daemon\n\
@@ -224,6 +242,7 @@ pub fn render_systemd_user_unit(binary_path: &Path, path: &str) -> String {
          ExecStart={bin} up --foreground\n\
          Restart=on-failure\n\
          RestartSec=2\n\
+         TimeoutStopSec={stop}\n\
          UMask=0077\n\
          NoNewPrivileges=yes\n\
          \n\
@@ -237,6 +256,7 @@ pub fn render_systemd_user_unit(binary_path: &Path, path: &str) -> String {
 pub fn render_hub_systemd_unit(binary_path: &Path, state_dir: &Path, config_path: &Path) -> String {
     let app = brand::APP_NAME;
     let bin = binary_path.display();
+    let stop = STOP_TIMEOUT.as_secs();
     let state = state_dir.display();
     let cfg = config_path.display();
     format!(
@@ -250,6 +270,7 @@ pub fn render_hub_systemd_unit(binary_path: &Path, state_dir: &Path, config_path
          ExecStart={bin} hub serve --state-dir {state} --config {cfg}\n\
          Restart=always\n\
          RestartSec=3\n\
+         TimeoutStopSec={stop}\n\
          UMask=0077\n\
          NoNewPrivileges=yes\n\
          ProtectSystem=strict\n\
@@ -333,6 +354,28 @@ mod tests {
         // A service written before latch kept the path gets one.
         let bare = unit("").replace("Environment=\"PATH=\"\n", "");
         assert_ne!(without_path(&bare), without_path(&unit("/usr/bin")));
+    }
+
+    /// Whatever stops the service must wait longer than it may take to store a refreshed login.
+    #[test]
+    fn a_service_manager_waits_for_a_refresh_to_be_stored() {
+        let dir = Path::new("/s");
+        let bin = Path::new("/opt/latch");
+        let between = |text: &str, start: &str, end: &str| -> u64 {
+            let (_, rest) = text.split_once(start).expect("a stop timeout");
+            rest.split_once(end).unwrap().0.parse().unwrap()
+        };
+        let agent = render_launch_agent_plist(bin, dir, "/usr/bin");
+        let key = "<key>ExitTimeOut</key>\n  <integer>";
+        let mut waits = vec![between(&agent, key, "</integer>")];
+        for unit in [
+            render_systemd_user_unit(bin, "/usr/bin"),
+            render_hub_systemd_unit(bin, dir, dir),
+        ] {
+            waits.push(between(&unit, "\nTimeoutStopSec=", "\n"));
+        }
+        let drain = crate::custody::refresh::REFRESH_DRAIN.as_secs();
+        assert!(waits.iter().all(|w| *w >= drain + 10), "{waits:?}");
     }
 
     #[test]
