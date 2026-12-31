@@ -26,6 +26,7 @@ use crate::config::{RouteKind, StatePaths, UserConfig};
 use crate::custody::OAuthTokenSet;
 use crate::custody::crypto::MasterKey;
 use crate::custody::moving::{Decisions, Moving, NotMoved, failed};
+use crate::custody::new_url::save_config;
 use crate::custody::oauth::now_unix_ms;
 use crate::store::custody_moves::{Decision, Destination, Offered, Receiving};
 use crate::store::{Store, UpsertAccount};
@@ -348,10 +349,6 @@ pub(crate) fn decide_local_bundle(
         }
         current
     };
-    merged_cfg
-        .save(&paths.config_file)
-        .map_err(|e| e.to_string())?;
-
     let mut store = Store::open(&paths.db_file).map_err(|e| e.to_string())?;
     store
         .verify_or_seed_master_key(master_key)
@@ -359,20 +356,43 @@ pub(crate) fn decide_local_bundle(
     let now = now_unix_ms();
     let owner_id = store.ensure_local_owner(now).map_err(|e| e.to_string())?;
 
-    let presets_restored = write_presets_dir(&paths.root.join("presets"), &bundle.presets)?;
-
-    // Last, and all or none, so that after an error every transfer can be refused.
-    let mut decisions = Decisions::new();
-    let receiving = store.receive().map_err(|e| e.to_string())?;
     // An older version archived a login as a key when its route's kind had been changed. It was
     // not meant to be copied, and may have been revoked since.
     let (logins, keys): (Vec<_>, Vec<_>) = bundle
         .static_secrets
         .iter()
         .partition(|entry| OAuthTokenSet::is_in(entry.secret_value.as_bytes()));
-    for entry in keys.iter().copied().chain(&bundle.oauth_secrets) {
-        let transfer_id = bundle.transfers.get(&entry.route_key).copied();
-        let transfer_id = transfer_id.filter(|_| entry.kind == "oauth2");
+    let stored = keys.iter().copied().chain(&bundle.oauth_secrets);
+    let transfer = |entry: &ClonedSecretEntry| {
+        let id = bundle.transfers.get(&entry.route_key).copied();
+        id.filter(|_| entry.kind == "oauth2")
+    };
+
+    let mut new = Vec::new();
+    let receiving = store.receive().map_err(|e| e.to_string())?;
+    for entry in stored.clone() {
+        let decided = transfer(entry).map(|id| receiving.decided(id));
+        // A transfer already decided stores nothing, so what is there stays.
+        if decided
+            .transpose()
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .is_none()
+        {
+            new.push(entry.route_key.as_str());
+        }
+    }
+    drop(receiving);
+    save_config(&mut store, owner_id, &paths.config_file, &merged_cfg, new)
+        .map_err(|e| e.to_string())?;
+
+    let presets_restored = write_presets_dir(&paths.root.join("presets"), &bundle.presets)?;
+
+    // Last, and all or none, so that after an error every transfer can be refused.
+    let mut decisions = Decisions::new();
+    let receiving = store.receive().map_err(|e| e.to_string())?;
+    for entry in stored {
+        let transfer_id = transfer(entry);
         // One already decided changes nothing: the account may have another credential since.
         if let Some(id) = transfer_id
             && let Some(decision) = receiving.decided(id).map_err(|e| e.to_string())?
