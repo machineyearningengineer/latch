@@ -16,6 +16,8 @@ use crate::argument_config::{ArgumentRuleConfig, compile_rules, rules_or_refusal
 use crate::custody::OAuthStaticConfig;
 use crate::trust::{ScopeConfig, scope_pattern_matches};
 
+mod edit;
+
 /// Configuration errors.
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -526,14 +528,23 @@ impl UserConfig {
         Ok(())
     }
 
-    /// Writes `config.toml` atomically with `0600` permissions on Unix.
-    /// Refuses a config whose OIDC settings would not load.
+    /// Writes `config.toml` atomically with `0600` permissions on Unix, and changes in it only
+    /// what differs. Refuses a config whose OIDC settings would not load.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
         self.validate_oidc()?;
+        let path = &edit::linked_file(path)?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let encoded = toml::to_string_pretty(self)?;
+        let edited = match std::fs::read_to_string(path) {
+            Ok(text) => edit::edited(&text, self)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        let encoded = match edited {
+            Some(text) => text,
+            None => toml::to_string_pretty(self)?,
+        };
         let tmp = path.with_extension("toml.tmp");
         std::fs::write(&tmp, encoded)?;
         #[cfg(unix)]

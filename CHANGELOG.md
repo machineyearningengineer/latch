@@ -4,6 +4,9 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ## [Unreleased]
 
+### Fixed
+- Commands that save `config.toml`, such as `latch add`, keep its comments, its order and any key this version doesn't know, and write through a symlink instead of replacing it.
+
 ## [0.3.0] - 2026-12-26
 
 ### Added
