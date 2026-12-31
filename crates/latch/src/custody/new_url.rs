@@ -23,6 +23,7 @@ use crate::custody::oauth::now_unix_ms;
 use crate::custody::refresh::{LOCK_RETRY, lock_file};
 use crate::daemon::inbox;
 use crate::daemon::ipc::{CtlRequest, CtlResponse, IpcError, send_ctl};
+use crate::daemon::running_daemon_pid;
 use crate::store::{Store, StoreError};
 
 /// The longest all of it waits: less than a sender waits for `latch receive` to say what it took.
@@ -103,14 +104,14 @@ pub(crate) fn reload_daemon(paths: &StatePaths) -> Result<(), String> {
 /// Sends `request` to the daemon and waits a limited time for it to be done. With no daemon there
 /// is nothing to do. On a thread of its own, as some callers can't await.
 fn ask_daemon(paths: &StatePaths, request: CtlRequest) -> Result<(), String> {
-    let sock = paths.ctl_sock.clone();
+    let paths = paths.clone();
     let asked = std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
         runtime.block_on(async {
-            tokio::time::timeout(ANSWER, ask(&sock, &request))
+            tokio::time::timeout(ANSWER, ask(&paths, &request))
                 .await
                 .unwrap_or_else(|_| Err(format!("no answer in {} seconds", ANSWER.as_secs())))
         })
@@ -120,28 +121,33 @@ fn ask_daemon(paths: &StatePaths, request: CtlRequest) -> Result<(), String> {
         .unwrap_or_else(|_| Err("could not ask it".to_owned()))
 }
 
-async fn ask(sock: &Path, request: &CtlRequest) -> Result<(), String> {
-    match send_ctl(sock, request).await {
-        // The routes were loaded. This is about the approval inbox alone.
-        Ok(CtlResponse::Error { code, .. }) if code == inbox::ERROR_CODE => Ok(()),
-        Ok(CtlResponse::Error { message, .. }) => Err(message),
-        Ok(_) => Ok(()),
-        // A daemon with too many callers waiting refuses a connection too.
-        Err(IpcError::DaemonUnavailable) => match UnixStream::connect(sock).await {
-            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
-                Ok(())
-            }
-            // Too long a path for a socket. One there was made by a shorter name for its folder.
-            Err(e)
-                if e.kind() == ErrorKind::InvalidInput
-                    && matches!(sock.try_exists(), Ok(false)) =>
-            {
-                Ok(())
-            }
-            Err(e) => Err(e.to_string()),
-            Ok(_) => Err("it was starting".to_owned()),
-        },
-        Err(e) => Err(e.to_string()),
+async fn ask(paths: &StatePaths, request: &CtlRequest) -> Result<(), String> {
+    let sock = &paths.ctl_sock;
+    loop {
+        match send_ctl(sock, request).await {
+            // The routes were loaded. This is about the approval inbox alone.
+            Ok(CtlResponse::Error { code, .. }) if code == inbox::ERROR_CODE => return Ok(()),
+            Ok(CtlResponse::Error { message, .. }) => return Err(message),
+            Ok(_) => return Ok(()),
+            Err(IpcError::DaemonUnavailable) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        let none = match UnixStream::connect(sock).await {
+            // It has just started, or has too many callers waiting.
+            Ok(_) => false,
+            Err(e) => match e.kind() {
+                ErrorKind::NotFound | ErrorKind::ConnectionRefused => true,
+                // Too long a path for a socket. One there was made by a shorter name for its folder.
+                ErrorKind::InvalidInput if matches!(sock.try_exists(), Ok(false)) => true,
+                _ => return Err(e.to_string()),
+            },
+        };
+        // One that is starting may have read the config already, and one that is stopping still
+        // ends its calls. Either holds the lock, so it is waited for.
+        if none && running_daemon_pid(&paths.root).is_none() {
+            return Ok(());
+        }
+        tokio::time::sleep(LOCK_RETRY).await;
     }
 }
 
@@ -211,12 +217,15 @@ pub(crate) mod tests {
     #![allow(clippy::unwrap_used)]
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use zeroize::Zeroizing;
 
     use super::*;
     use crate::add::{AddApiKeySpec, add_api_key_route};
     use crate::custody::crypto::MasterKey;
+    use crate::daemon::acquire_daemon_lock;
     use crate::local_clone::{ClonedSecretEntry, LocalCloneBundle, apply_local_bundle};
     use crate::store::UpsertAccount;
 
@@ -448,7 +457,7 @@ pub(crate) mod tests {
         });
     }
 
-    type Change = Box<dyn Fn() -> Result<(), String> + Send>;
+    type Change = Box<dyn Fn() -> Result<(), String> + Send + Sync>;
 
     /// `latch add` of a key for `moves` at another URL, and `latch restore` of a login for it.
     fn stores(home: &Home) -> [(&'static str, Change); 2] {
@@ -565,6 +574,59 @@ pub(crate) mod tests {
                 }
             }
         });
+    }
+
+    /// One that is stopping still ends its calls, and one that is starting may have read the old URL
+    /// already. Neither has a socket, or only one that is left behind.
+    #[test]
+    fn a_daemon_that_has_no_socket_now_may_hold_the_old_url() {
+        std::thread::scope(|scope| {
+            for (left_behind, which) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
+                scope.spawn(move || {
+                    let home = Home::new(&config(&[("moves", "https://a.example")]), &[]);
+                    let _lock = acquire_daemon_lock(&home.paths.root).unwrap();
+                    if left_behind {
+                        drop(UnixListener::bind(&home.paths.ctl_sock).unwrap());
+                    }
+                    let (name, store) = &stores(&home)[which];
+                    let start = Instant::now();
+                    let said = store().unwrap_err();
+                    assert!(start.elapsed() < ANSWER * 2, "{name}");
+                    assert!(said.contains("nothing was changed"), "{name}: {said}");
+                    assert_eq!(url_at(&home.paths), "https://a.example", "{name}");
+                    assert!(home.has("moves"), "{name}");
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn a_daemon_that_starts_or_stops_meanwhile_is_waited_for() {
+        for starts in [true, false] {
+            for which in [0, 1] {
+                let home = Home::new(&config(&[("moves", "https://a.example")]), &[]);
+                let mut lock = Some(acquire_daemon_lock(&home.paths.root).unwrap());
+                let (name, store) = &stores(&home)[which];
+                let reloaded = Arc::new(AtomicBool::new(false));
+                std::thread::scope(|scope| {
+                    let storing = scope.spawn(store);
+                    std::thread::sleep(Duration::from_millis(300));
+                    if starts {
+                        let reloaded = Arc::clone(&reloaded);
+                        daemon(&home.paths, move |request| {
+                            let is = matches!(request, CtlRequest::Reload);
+                            reloaded.fetch_or(is, Ordering::Relaxed);
+                            done()
+                        });
+                    } else {
+                        lock.take();
+                    }
+                    storing.join().unwrap().unwrap();
+                });
+                assert_eq!(reloaded.load(Ordering::Relaxed), starts, "{name}");
+                assert!(home.has("moves"), "{name}");
+            }
+        }
     }
 
     /// No daemon, one that crashed and left its socket, and one whose approval inbox alone failed.

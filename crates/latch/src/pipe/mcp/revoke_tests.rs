@@ -395,6 +395,16 @@ async fn a_revoke_that_cannot_read_the_tasks_still_removes_the_login() {
 /// Approved later, it would list the tools again at the old URL, with the login stored for the new.
 #[tokio::test]
 async fn a_waiting_call_ends_once_its_route_has_another_url() {
+    ends_a_waiting_call(|config| config.replace("/mcp", "/new")).await;
+}
+
+/// The route may come back with another URL before the call is approved.
+#[tokio::test]
+async fn a_waiting_call_ends_once_its_route_is_gone() {
+    ends_a_waiting_call(|_| String::new()).await;
+}
+
+async fn ends_a_waiting_call(change: impl Fn(&str) -> String) {
     let port = serve(|asked| (result_of(asked), None));
     let url = format!("http://127.0.0.1:{port}/mcp");
     let settings = format!("kind = \"http\"\nurl = \"{url}\"\ngate_tools = [\"ping\"]\n");
@@ -416,10 +426,35 @@ async fn a_waiting_call_ends_once_its_route_has_another_url() {
     );
     let file = &fix.router.paths.config_file;
     let config = std::fs::read_to_string(file).unwrap();
-    std::fs::write(file, config.replace("/mcp", "/new")).unwrap();
+    std::fs::write(file, change(&config)).unwrap();
     fix.router.reload_config().await.unwrap();
     not_sent(waiting).await;
     assert_eq!(gates(), 0, "it could still be approved");
+}
+
+/// A reload that read the file before another one must not put the old config back after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_config_saved_last_is_the_one_in_use() {
+    let fix = Fixture::new("kind = \"http\"\nurl = \"http://127.0.0.1:1/0\"\n");
+    let file = &fix.router.paths.config_file;
+    let first = std::fs::read_to_string(file).unwrap();
+    for n in 1..=100 {
+        let reload = || {
+            let router = Arc::clone(&fix.router);
+            tokio::spawn(async move { router.reload_config().await })
+        };
+        let earlier = [reload(), reload(), reload()];
+        let url = format!("http://127.0.0.1:1/{n}");
+        let next = file.with_extension("next");
+        std::fs::write(&next, first.replace("http://127.0.0.1:1/0", &url)).unwrap();
+        std::fs::rename(&next, file).unwrap();
+        fix.router.reload_config().await.unwrap();
+        for reload in earlier {
+            reload.await.unwrap().unwrap();
+        }
+        let now = fix.router.config.read().await;
+        assert_eq!(now.routes[&fix.route].url.as_ref(), Some(&url));
+    }
 }
 
 /// The route ends, and the next login is stored, while one step of the call reads the store. It is
