@@ -65,3 +65,49 @@ fn agent_text_stays_inert_and_details_show_the_full_call_arguments() {
         }
     }
 }
+
+/// Only what hides or reorders text is escaped, never the letters of a language.
+#[test]
+fn text_in_any_language_is_shown_as_it_was_written() {
+    for text in [
+        "Señor Müller, déjà vu",
+        "Привет, мир",
+        "日本語のメール、한국어, 中文",
+        "שלום עולם, 12:30",
+        "مرحبا بالعالم",
+        // Both need a joiner that can't be seen.
+        "می\u{200c}خواهم क्\u{200d}ष",
+        "e\u{301} 👩\u{200d}💻 🇳🇴",
+    ] {
+        let card = ActionCard::from_mcp_tool(&McpActionInput {
+            route: "mail",
+            tool: "send",
+            title: Some(text),
+            annotations: ToolAnnotations::default(),
+            arguments: &serde_json::json!({ "to": text }),
+            actor: "agent",
+            route_actions: None,
+            preset_actions: None,
+        });
+        let stored = ActionCard::decode_storage(&card.encode_storage());
+        assert_eq!(stored, card);
+        assert_eq!(card.headline, format!("{text}?"));
+        assert!(
+            card.fields.iter().any(|(_, value)| value == text),
+            "{card:?}"
+        );
+        assert!(card.render_gate_prompt(false).contains(text), "{text}");
+        assert!(
+            card.render_details(&[7; 32], false).contains(text),
+            "{text}"
+        );
+        // A mark that changes the direction is escaped, and the text around it stays.
+        let marked = format!("{text}\u{200f}.");
+        let row = ActionCard {
+            headline: marked,
+            ..card
+        };
+        let shown = ActionCard::decode_storage(&row.encode_storage()).headline;
+        assert_eq!(shown, format!("{text}\\u{{200f}}."));
+    }
+}
