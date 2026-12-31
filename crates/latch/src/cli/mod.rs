@@ -187,7 +187,7 @@ async fn cmd_up(args: &[String]) -> ExitCode {
             eprintln!("error: {err}");
             return ExitCode::from(2);
         }
-        return match setup::install_agent(&paths) {
+        return match setup::install_agent(&paths).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("error: {e}");
