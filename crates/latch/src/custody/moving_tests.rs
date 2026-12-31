@@ -191,5 +191,12 @@ async fn an_api_key_does_not_move_as_a_login() {
         // Held and put back, it would have a new time.
         assert_eq!((row.ciphertext, row.rotated_at_ms), (sealed.clone(), 2));
     }
+    // A plain backup leaves it out, and does not call it a login.
+    let copy = LocalExportOptions::default();
+    let copied = prepare_local_bundle(&paths, &key, &copy, ExportTo::Archive).await;
+    let (copied, _) = copied.unwrap();
+    assert_eq!(copied.keys_skipped, ["linear"]);
+    assert!(copied.oauth_skipped.is_empty());
+    assert!(copied.bundle.static_secrets.is_empty() && copied.bundle.oauth_secrets.is_empty());
     let _ = std::fs::remove_dir_all(&paths.root);
 }

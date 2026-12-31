@@ -309,25 +309,36 @@ async fn a_refused_push_gives_every_login_back() {
     let _ = std::fs::remove_dir_all(&team.tmp);
 }
 
-/// An API key on a route whose kind was changed to `oauth2` is refused before it is held, so a
-/// revoke meanwhile finds it as a key. The Hub refuses one from a laptop that doesn't check.
+/// An API key on a route whose kind was changed to `oauth2` never moves, and is never held, so a
+/// revoke meanwhile finds it as a key. Named, it is refused. Otherwise the rest goes without it.
 #[tokio::test]
 async fn an_api_key_is_not_pushed_as_a_login() {
     let team = Paired::new("key").await;
     let Paired { paths, mk, .. } = &team;
     let key = r#"{"value":"k","header_name":"authorization","header_prefix":""}"#;
     let account = log_in(paths, mk, "linear", key);
-    for keep in [false, true] {
-        let err = push_routes_to_hub(paths, mk, "team", &[], false, keep).await;
+    log_in(paths, mk, "notion", "rt-1");
+    let named = ["linear".to_owned()];
+    let runs = [(true, false), (true, true), (false, true), (false, false)];
+    for (dry_run, keep) in runs {
+        let err = push_routes_to_hub(paths, mk, "team", &named, dry_run, keep).await;
         assert!(err.unwrap_err().contains("has an API key"));
+        let report = push_routes_to_hub(paths, mk, "team", &[], dry_run, keep).await;
+        let report = report.unwrap();
+        let [left_out] = &report.oauth_not_moved[..] else {
+            panic!("{report:?}")
+        };
+        assert_eq!(left_out.route, "linear");
+        assert!(left_out.reason.contains("has an API key"), "{left_out:?}");
+        let sent: Vec<_> = report.response.results.iter().map(|r| &r.key).collect();
+        assert_eq!(sent, ["notion"]);
+        assert_eq!(team.on_hub("notion").is_some(), !dry_run);
+
         let store = Store::open(&paths.db_file).unwrap();
         // Held and put back, it would have a new time.
         let row = store.get_secret(account).unwrap().unwrap();
         assert_eq!(row.rotated_at_ms, 1);
     }
-    // A dry run checks nothing here, so this is the Hub's answer.
-    let err = push_routes_to_hub(paths, mk, "team", &[], true, false).await;
-    assert!(err.unwrap_err().contains("has an API key"));
     assert!(team.on_hub("linear").is_none());
     let _ = std::fs::remove_dir_all(&team.tmp);
 }
