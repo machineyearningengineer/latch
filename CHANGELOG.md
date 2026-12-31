@@ -5,7 +5,7 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 ## [Unreleased]
 
 ### Fixed
-- On Linux, `latch hub restore` refuses a folder whose `master.key.cred` holds another key, before it writes anything. Before, it restored beside that key, and the Hub then used it and could not open its credentials (#231).
+- `latch login --hub` and `latch add --hub` end the hold on an older login that a `latch push` to the same Hub left on this machine. Before, repeating that push replaced the newer credential with the older one (#229).
 
 ## [0.3.0] - 2026-12-26
 

@@ -13,6 +13,7 @@ use latch::hub::custody_sync::{
 use latch::hub::server::{RunningHub, start_hub_server};
 use latch::pipe::tunnel::pair_with_hub;
 use latch::store::custody_moves::Decision;
+use latch::store::queries_custody::MOVES_DDL;
 use latch::store::{AccountRow, Store, UpsertAccount};
 
 const URL: &str = "https://mcp.example";
@@ -328,5 +329,60 @@ async fn an_api_key_is_not_pushed_as_a_login() {
     let err = push_routes_to_hub(paths, mk, "team", &[], true, false).await;
     assert!(err.unwrap_err().contains("has an API key"));
     assert!(team.on_hub("linear").is_none());
+    let _ = std::fs::remove_dir_all(&team.tmp);
+}
+
+/// Holds the route's login for `destination`, as a push leaves it when nothing answers.
+fn hold(paths: &StatePaths, account: [u8; 16], destination: &str) {
+    let db = rusqlite::Connection::open(&paths.db_file).unwrap();
+    db.execute_batch(MOVES_DDL).unwrap();
+    let id = uuid::Uuid::now_v7();
+    db.execute(
+        "INSERT INTO custody_fences SELECT account_id, ?2, ?3, 'team', ciphertext, 1 FROM account_secrets WHERE account_id = ?1",
+        rusqlite::params![account.as_slice(), id.as_bytes(), destination],
+    )
+    .unwrap();
+    db.execute("DELETE FROM account_secrets", []).unwrap();
+}
+
+/// A credential put on the Hub directly, as by `latch login --hub` and `latch add --hub`, replaces
+/// a login held here for that Hub: the push that settles the hold must not bring it back.
+#[tokio::test]
+async fn a_held_login_does_not_replace_a_newer_credential_on_the_hub() {
+    let team = Paired::new("held").await;
+    let Paired { paths, mk, .. } = &team;
+    let hub = team.hub.state.hub_pk_b64();
+    let laptop = Store::open(&paths.db_file).unwrap();
+    let owner = laptop.ensure_local_owner(1).unwrap();
+    let held = || laptop.fences(owner).unwrap().len();
+    let direct = |kind, url: &str| {
+        let spec = serde_json::json!({
+            "key": "linear", "url": url, "credential_kind": kind, "secret_value": "newer",
+        });
+        let spec = serde_json::from_value(spec).unwrap();
+        push_single_route_to_hub(paths, mk, "team", spec)
+    };
+    for kind in [CredentialKind::Oauth2, CredentialKind::ApiKey] {
+        let account = log_in(paths, mk, "linear", "older");
+        hold(paths, account, &hub);
+        // One the Hub refuses changes nothing.
+        direct(kind, "ftp://mcp.example").await.unwrap_err();
+        assert_eq!(held(), 1);
+        direct(kind, URL).await.unwrap();
+
+        let routes = ["linear".to_owned()];
+        push_routes_to_hub(paths, mk, "team", &routes, false, false)
+            .await
+            .unwrap();
+        assert_eq!(team.on_hub("linear").unwrap().1, "newer", "{kind}");
+        assert_eq!(held(), 0);
+        assert!(laptop.get_secret(account).unwrap().is_none());
+    }
+
+    // Another machine may have taken this one, so it stays held.
+    let account = log_in(paths, mk, "linear", "older");
+    hold(paths, account, "another-hub");
+    direct(CredentialKind::Oauth2, URL).await.unwrap();
+    assert_eq!(held(), 1);
     let _ = std::fs::remove_dir_all(&team.tmp);
 }
