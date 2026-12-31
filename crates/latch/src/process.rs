@@ -341,3 +341,10 @@ where
     cmd.env_remove(brand::OSC7577_TOKEN_ENV);
     Ok(cmd)
 }
+
+/// Whether the process runs, or is one we may not ask about.
+pub(crate) fn lives(pid: u32) -> bool {
+    let pid = i32::try_from(pid).ok();
+    pid.and_then(rustix::process::Pid::from_raw)
+        .is_some_and(|pid| rustix::process::test_kill_process(pid) != Err(rustix::io::Errno::SRCH))
+}
