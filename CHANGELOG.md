@@ -4,6 +4,9 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ## [Unreleased]
 
+### Fixed
+- A script that ran out of time just as one of its calls went out could be told it had only timed out. It now hears that the call may have run, so an agent doesn't repeat it.
+
 ## [0.3.0] - 2026-12-26
 
 ### Added

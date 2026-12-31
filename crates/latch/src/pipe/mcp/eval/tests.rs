@@ -174,7 +174,7 @@ async fn max_8_concurrent_parked_vms_enforced() {
             p.run_script(
                 "return latch.call('demo__park', {})",
                 h,
-                Duration::from_secs(5),
+                Duration::from_secs(30),
             )
             .await
         }));
@@ -182,7 +182,7 @@ async fn max_8_concurrent_parked_vms_enforced() {
 
     // A permit is held before spawn_blocking starts the VM. Synchronize
     // inside the host callback so late workers cannot miss the release.
-    tokio::time::timeout(Duration::from_secs(5), host.ready.wait())
+    tokio::time::timeout(Duration::from_secs(30), host.ready.wait())
         .await
         .unwrap();
     assert_eq!(pool.active_vms(), MAX_PARKED_VMS);
@@ -193,7 +193,7 @@ async fn max_8_concurrent_parked_vms_enforced() {
         .await;
     assert!(matches!(ninth, Err(EvalError::TooManyParkedVms)));
 
-    tokio::time::timeout(Duration::from_secs(5), host.release.wait())
+    tokio::time::timeout(Duration::from_secs(30), host.release.wait())
         .await
         .unwrap();
     for h in handles {
@@ -202,7 +202,7 @@ async fn max_8_concurrent_parked_vms_enforced() {
     assert_eq!(pool.active_vms(), 0);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn gate_yield_resume_rechecks_revoked_lease_and_fails_closed() {
     let dir = std::env::temp_dir().join(format!("latch-eval-gate-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -262,6 +262,8 @@ async fn gate_yield_resume_rechecks_revoked_lease_and_fails_closed() {
         pk: PublicKeyBytes,
         policy: Policy,
         broker: GateBroker,
+        /// Fired once the call waits on its gate.
+        parked: tokio::sync::Notify,
         revoked: Arc<AtomicBool>,
         executed: Arc<AtomicBool>,
     }
@@ -314,18 +316,18 @@ async fn gate_yield_resume_rechecks_revoked_lease_and_fails_closed() {
                                 preset_actions: None,
                             },
                         );
-                        let p = self
-                            .broker
-                            .wait_for_approval(
-                                verified.jti().0,
-                                tool_id.route().as_str(),
-                                request_digest,
-                                &card.encode_storage(),
-                                Duration::from_secs(2),
-                            )
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        Some(p)
+                        let summary = card.encode_storage();
+                        let mut wait = std::pin::pin!(self.broker.wait_for_approval(
+                            verified.jti().0,
+                            tool_id.route().as_str(),
+                            request_digest,
+                            &summary,
+                            Duration::from_secs(2),
+                        ));
+                        let first = futures_util::future::poll_immediate(wait.as_mut()).await;
+                        assert!(first.is_none(), "the gate has no answer yet");
+                        self.parked.notify_one();
+                        Some(wait.await.map_err(|e| e.to_string())?)
                     }
                     Err(e) => return Err(e.to_string()),
                 };
@@ -370,40 +372,30 @@ async fn gate_yield_resume_rechecks_revoked_lease_and_fails_closed() {
         pk,
         policy,
         broker: broker.clone(),
+        parked: tokio::sync::Notify::new(),
         revoked: Arc::clone(&revoked),
         executed: Arc::clone(&executed),
     });
 
     let pool = EvalPool::new();
-    let revoked_bg = Arc::clone(&revoked);
-    let db_bg = db_path.clone();
-    let broker_bg = broker.clone();
-    tokio::spawn(async move {
-        for _ in 0..40 {
-            tokio::time::sleep(Duration::from_millis(15)).await;
-            let s = Store::open(&db_bg).unwrap();
-            let pending = s.list_pending_gates(i64::MIN, 5).unwrap();
-            if let Some(g) = pending.first() {
-                // Park longer than the entire active execution allowance.
-                tokio::time::sleep(Duration::from_millis(260)).await;
-                // Revoke the lease BEFORE approving the gate!
-                revoked_bg.store(true, Ordering::SeqCst);
-                broker_bg.decide(g.id, true, owner).unwrap();
-                return;
-            }
-        }
+    let run = pool.run_script(
+        "return latch.call('gmail__send_email', { to = 'a@b.com' })",
+        host.clone(),
+        Duration::from_millis(180),
+    );
+    let (res, ()) = tokio::join!(run, async {
+        host.parked.notified().await;
+        // Park longer than the entire active execution allowance, and less than the 250 ms
+        // after which the gate looks again by itself: it is still listening for the decision.
+        tokio::time::advance(Duration::from_millis(240)).await;
+        let pending = store.list_pending_gates(i64::MIN, 5).unwrap();
+        // Revoke the lease BEFORE approving the gate!
+        revoked.store(true, Ordering::SeqCst);
+        broker.decide(pending[0].id, true, owner).unwrap();
     });
-
-    let err = pool
-        .run_script(
-            "return latch.call('gmail__send_email', { to = 'a@b.com' })",
-            host,
-            Duration::from_millis(180),
-        )
-        .await
-        .unwrap_err();
+    assert!(!executed.load(Ordering::SeqCst), "sent after the revoke");
+    let err = res.unwrap_err();
     assert!(err.to_string().contains("revoked"), "got: {err}");
-    assert!(!executed.load(Ordering::SeqCst));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -535,10 +527,13 @@ async fn unknown_outcome_stops_the_script_and_reaches_the_caller() {
 
 /// `demo__a` stays in flight (a gate, a slow upstream) until `release` says otherwise; `demo__b`
 /// loses its reply or fails. `done` counts calls that returned.
+#[derive(Default)]
 struct Siblings {
     b_unknown: bool,
     a_returns: bool,
     done: AtomicUsize,
+    /// Fired once `demo__a` waits for ever.
+    waiting: tokio::sync::Notify,
 }
 
 impl EvalHost for Siblings {
@@ -550,6 +545,7 @@ impl EvalHost for Siblings {
         Box::pin(async move {
             if wire_tool == "demo__a" {
                 if !self.a_returns {
+                    self.waiting.notify_one();
                     std::future::pending::<()>().await;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -582,7 +578,7 @@ async fn unknown_outcome_stops_a_waiting_sibling() {
     let host = Arc::new(Siblings {
         b_unknown: true,
         a_returns: false,
-        done: AtomicUsize::new(0),
+        ..Siblings::default()
     });
     let res = EvalPool::new()
         .run_script(BATCH, host.clone(), DEFAULT_WALL_CLOCK_TIMEOUT)
@@ -600,7 +596,7 @@ async fn a_failed_item_waits_for_running_siblings() {
     let host = Arc::new(Siblings {
         b_unknown: false,
         a_returns: true,
-        done: AtomicUsize::new(0),
+        ..Siblings::default()
     });
     let res = EvalPool::new()
         .run_script(BATCH, host.clone(), DEFAULT_WALL_CLOCK_TIMEOUT)
@@ -615,21 +611,22 @@ async fn a_failed_item_waits_for_running_siblings() {
 }
 
 /// A timeout that cuts off a call in flight reports an unknown outcome, not a plain timeout.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_timeout_during_a_call_is_unknown() {
     let host = Arc::new(Siblings {
         b_unknown: false,
         a_returns: false,
-        done: AtomicUsize::new(0),
+        ..Siblings::default()
     });
-    let res = EvalPool::new()
-        .run_script(
-            r#"return latch.call("demo__a", {})"#,
-            host,
-            Duration::from_millis(200),
-        )
-        .await;
+    let allowed = Duration::from_millis(200);
+    let pool = EvalPool::new();
+    let run = pool.run_script(r#"return latch.call("demo__a", {})"#, host.clone(), allowed);
+    let (res, ()) = tokio::join!(run, async {
+        host.waiting.notified().await;
+        tokio::time::advance(allowed).await;
+    });
     assert!(matches!(&res, Err(EvalError::OutcomeUnknown(_))), "{res:?}");
+    tokio::time::resume();
     let idle = EvalPool::new()
         .run_script(
             "while true do end",

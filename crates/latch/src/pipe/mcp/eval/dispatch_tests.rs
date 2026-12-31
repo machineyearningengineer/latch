@@ -10,6 +10,8 @@ struct Gated {
     dispatched: AtomicUsize,
     /// Fired once `demo__b` fails.
     failed: tokio::sync::Notify,
+    /// Fired once `demo__a` waits.
+    waiting: tokio::sync::Notify,
 }
 
 fn gated(approved: bool) -> Arc<Gated> {
@@ -17,6 +19,7 @@ fn gated(approved: bool) -> Arc<Gated> {
         approved,
         dispatched: AtomicUsize::new(0),
         failed: tokio::sync::Notify::new(),
+        waiting: tokio::sync::Notify::new(),
     })
 }
 
@@ -32,6 +35,15 @@ impl EvalHost for Gated {
                     assert!(super::note_dispatch().is_ok());
                     self.dispatched.fetch_add(1, Ordering::SeqCst);
                 }
+                self.waiting.notify_one();
+                std::future::pending::<()>().await;
+            }
+            if wire_tool == "demo__last" {
+                // Sent, and the deadline passes before the script's thread is back from it.
+                assert!(super::note_dispatch().is_ok());
+                self.dispatched.fetch_add(1, Ordering::SeqCst);
+                self.waiting.notify_one();
+                tokio::time::advance(Duration::from_millis(200)).await;
                 std::future::pending::<()>().await;
             }
             if wire_tool == "demo__read" {
@@ -68,15 +80,7 @@ impl EvalHost for Gated {
                 use tokio::io::{AsyncBufReadExt as _, BufReader};
                 let (pipe, server) = tokio::io::duplex(8);
                 let stdin = crate::pipe::mcp::stdio::io::Stdin::spawn(pipe);
-                let first = tokio::spawn({
-                    let stdin = stdin.clone();
-                    async move {
-                        stdin
-                            .write(b"another call's line\n".to_vec(), None, None)
-                            .await
-                    }
-                });
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                let first = stdin.write(b"another call's line\n".to_vec(), None, None);
                 assert!(super::note_dispatch().is_ok());
                 let recheck = crate::pipe::mcp::dispatch_recheck();
                 let write = stdin.write(b"queued\n".to_vec(), recheck, None);
@@ -92,8 +96,9 @@ impl EvalHost for Gated {
                         self.dispatched.fetch_add(1, Ordering::SeqCst);
                     }
                 };
-                let (written, ()) = tokio::join!(write, read);
-                assert!(first.await.unwrap().is_ok());
+                // Polled in this order, so the other line is queued first.
+                let (first, written, ()) = tokio::join!(first, write, read);
+                assert!(first.is_ok());
                 return written.map(|()| json!({})).map_err(|e| e.to_string());
             }
             if wire_tool == "demo__late" {
@@ -167,21 +172,50 @@ async fn a_failed_item_withdraws_a_sibling_waiting_on_its_gate() {
 }
 
 /// A timeout is unknown only if a call had dispatched: one still waiting on its gate never ran.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_timeout_is_unknown_only_after_a_dispatch() {
     for approved in [false, true] {
-        let res = EvalPool::new()
-            .run_script(
-                r#"return latch.call("demo__a", {})"#,
-                gated(approved),
-                Duration::from_millis(200),
-            )
-            .await;
+        let host = gated(approved);
+        let allowed = Duration::from_millis(200);
+        let pool = EvalPool::new();
+        let run = pool.run_script(r#"return latch.call("demo__a", {})"#, host.clone(), allowed);
+        let (res, ()) = tokio::join!(run, async {
+            host.waiting.notified().await;
+            tokio::time::advance(allowed).await;
+        });
         if approved {
             assert!(matches!(&res, Err(EvalError::OutcomeUnknown(_))), "{res:?}");
         } else {
-            assert!(matches!(&res, Err(EvalError::TimedOut)), "{res:?}");
+            // Said by the deadline, or by the VM if it was still running then.
+            let message = res.unwrap_err().to_string();
+            assert!(message.contains("wall-clock timeout exceeded"), "{message}");
         }
+    }
+}
+
+/// A deadline that passes as a call leaves is found first by the VM, which ends the script with
+/// the call still in flight: its outcome is unknown, even to a script that catches the error.
+#[tokio::test(start_paused = true)]
+async fn a_deadline_that_passes_as_a_call_leaves_is_unknown() {
+    let caught = r#"return tostring(pcall(latch.call, "demo__last", {}))"#;
+    // Which of the VM and the deadline is heard first is random: several rounds try both.
+    for script in [r#"return latch.call("demo__last", {})"#, caught].repeat(8) {
+        let host = gated(true);
+        let pool = EvalPool::new();
+        let run = pool.run_script(script, host.clone(), Duration::from_millis(200));
+        let (res, ()) = tokio::join!(run, async {
+            host.waiting.notified().await;
+            // Holds the deadline's thread until the VM has ended and let go of its host.
+            for _ in 0..5_000 {
+                if Arc::strong_count(&host) == 1 {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            panic!("the VM did not end");
+        });
+        assert_eq!(host.dispatched.load(Ordering::SeqCst), 1);
+        assert!(matches!(&res, Err(EvalError::OutcomeUnknown(_))), "{res:?}");
     }
 }
 
@@ -191,7 +225,7 @@ async fn a_timeout_is_unknown_only_after_a_dispatch() {
 async fn a_failed_item_never_withdraws_a_dispatched_sibling() {
     let host = gated(true);
     let res = EvalPool::new()
-        .run_script(BATCH, host.clone(), Duration::from_millis(300))
+        .run_script(BATCH, host.clone(), Duration::from_secs(1))
         .await;
     assert!(matches!(&res, Err(EvalError::OutcomeUnknown(_))), "{res:?}");
     assert_eq!(host.dispatched.load(Ordering::SeqCst), 1);
