@@ -203,4 +203,31 @@ routes = ["alpha"] # one is enough
         assert!(config.save(&link).is_err());
         assert!(link.is_symlink());
     }
+
+    /// The folder a link leads to may be open to others, who could plant a link there under the
+    /// name a save writes first.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_planted_beside_the_config_is_not_followed() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        std::fs::write(at("dotfile"), WRITTEN).unwrap();
+        std::fs::write(at("victim"), "mine").unwrap();
+        symlink("dotfile", at("config.toml")).unwrap();
+        for planted in ["dotfile.toml.tmp", "config.toml.tmp", "dotfile.tmp"] {
+            symlink("victim", at(planted)).unwrap();
+        }
+        let mut config = UserConfig::load(&at("config.toml")).unwrap();
+        config.defaults.routes.clear();
+        config.save(&at("config.toml")).unwrap();
+        assert_eq!(std::fs::read_to_string(at("victim")).unwrap(), "mine");
+        let saved = std::fs::symlink_metadata(at("dotfile")).unwrap();
+        assert!(saved.is_file());
+        assert_eq!(saved.permissions().mode() & 0o777, 0o600);
+        let text = std::fs::read_to_string(at("dotfile")).unwrap();
+        assert_eq!(text, WRITTEN.replace("[\"alpha\"]", "[]"));
+        // Only what was there before: no temporary file is left.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 6);
+    }
 }

@@ -14,6 +14,8 @@ use url::Url;
 use crate::action_card::ActionTemplate;
 use crate::argument_config::{ArgumentRuleConfig, compile_rules, rules_or_refusal};
 use crate::custody::OAuthStaticConfig;
+use crate::oidc::OidcError;
+use crate::oidc::store::write_atomic;
 use crate::trust::{ScopeConfig, scope_pattern_matches};
 
 mod edit;
@@ -545,15 +547,10 @@ impl UserConfig {
             Some(text) => text,
             None => toml::to_string_pretty(self)?,
         };
-        let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, encoded)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-        }
-        std::fs::rename(&tmp, path)?;
-        Ok(())
+        write_atomic(path, encoded.as_bytes(), 0o600).map_err(|e| match e {
+            OidcError::Io(e) => ConfigError::Io(e),
+            e => ConfigError::Io(std::io::Error::other(e)),
+        })
     }
 }
 
