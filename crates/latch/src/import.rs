@@ -9,7 +9,7 @@ use thiserror::Error;
 
 use crate::config::{ConfigError, RouteConfig, StatePaths, UserConfig};
 use crate::custody::OAuthStaticConfig;
-use crate::custody::new_url::ConfigLock;
+use crate::custody::new_url::{ConfigLock, LockError};
 use crate::custody::oauth::now_unix_ms;
 use crate::store::{Store, StoreError, UpsertAccount};
 
@@ -20,6 +20,8 @@ pub enum ImportError {
     NotFound(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Locked(#[from] LockError),
     #[error("JSON parse error: {0}")]
     Json(#[from] serde_json::Error),
     #[error("config error: {0}")]

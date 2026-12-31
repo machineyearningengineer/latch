@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 use crate::config::{ConfigError, RouteConfig, StatePaths, UserConfig};
 use crate::custody::CustodyError;
 use crate::custody::crypto::MasterKey;
-use crate::custody::new_url::{ConfigLock, save_config};
+use crate::custody::new_url::{ConfigLock, LockError, save_config};
 use crate::custody::oauth::now_unix_ms;
 use crate::presets::PresetRegistry;
 use crate::store::{Store, StoreError, UpsertAccount};
@@ -34,6 +34,8 @@ pub enum AddError {
     MissingEnvVar(String, String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Locked(#[from] LockError),
     #[error("config error: {0}")]
     Config(#[from] ConfigError),
     #[error(

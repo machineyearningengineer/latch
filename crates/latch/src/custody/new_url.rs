@@ -36,6 +36,18 @@ const ANSWER: Duration = Duration::from_secs(6);
 /// How long another command may take to change the config.
 const CONFIG_WAIT: Duration = Duration::from_secs(10);
 
+/// Why a command does not change the config.
+#[derive(Debug, thiserror::Error)]
+pub enum LockError {
+    #[error(
+        "another {} command is changing the config; try again",
+        latch_kernel::brand::APP_NAME
+    )]
+    Busy,
+    #[error("the config can't be locked: {0}")]
+    Io(#[from] std::io::Error),
+}
+
 /// Held from loading `config.toml` until the change is saved and its credential stored, so that two
 /// commands can't undo each other's change or pair one's URL with the other's key. Taken before any
 /// account's lock, so they can't wait for each other either.
@@ -46,21 +58,16 @@ pub(crate) struct ConfigLock {
 }
 
 impl ConfigLock {
-    pub(crate) fn take(paths: &StatePaths) -> std::io::Result<Self> {
+    pub(crate) fn take(paths: &StatePaths) -> Result<Self, LockError> {
         let since = Instant::now();
         let file = File::create(paths.lock_dir.join("config.lock"))?;
         while let Err(e) = file.try_lock() {
             match e {
-                TryLockError::Error(e) => return Err(e),
+                TryLockError::Error(e) => return Err(e.into()),
                 TryLockError::WouldBlock if since.elapsed() < CONFIG_WAIT => {
                     std::thread::sleep(LOCK_RETRY);
                 }
-                TryLockError::WouldBlock => {
-                    return Err(std::io::Error::new(
-                        ErrorKind::TimedOut,
-                        "another latch command is changing the config; try again",
-                    ));
-                }
+                TryLockError::WouldBlock => return Err(LockError::Busy),
             }
         }
         Ok(Self { _file: file, since })
@@ -650,6 +657,14 @@ pub(crate) mod tests {
             }
             assert!(!home.has("moves"), "{name}");
         }
+    }
+
+    #[test]
+    fn a_busy_config_is_said_plainly() {
+        let said = "another latch command is changing the config; try again";
+        assert_eq!(AddError::from(LockError::Busy).to_string(), said);
+        let import = crate::import::ImportError::from(LockError::Busy);
+        assert_eq!(import.to_string(), said);
     }
 
     /// Every command that changes the config loads it once the one before has saved it.

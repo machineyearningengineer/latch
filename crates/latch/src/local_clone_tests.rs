@@ -172,3 +172,23 @@ fn a_refused_key_brings_no_url_for_a_held_login() {
     assert_eq!(report.url_kept.len(), 1, "{report:?}");
     assert_eq!(here.url(), None);
 }
+
+/// Taking a new URL waits for another command, and keeps what that one changed.
+#[test]
+fn a_yes_waits_for_a_command_that_changes_the_config() {
+    let here = Here::new();
+    let new = here.restore(&config("oauth2", NEW), false).remove(0);
+    let lock = ConfigLock::take(&here.paths).unwrap();
+    std::thread::scope(|scope| {
+        let taking = scope.spawn(|| new.take(&here.paths));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!taking.is_finished(), "it did not wait");
+        let other = "[routes.other]\nkind = \"http\"\nurl = \"https://other.example\"\n";
+        std::fs::write(&here.paths.config_file, config("oauth2", OLD) + other).unwrap();
+        drop(lock);
+        taking.join().unwrap().unwrap();
+    });
+    assert_eq!(here.url().as_deref(), Some(NEW));
+    let now = UserConfig::load(&here.paths.config_file).unwrap();
+    assert!(now.routes.contains_key("other"));
+}
