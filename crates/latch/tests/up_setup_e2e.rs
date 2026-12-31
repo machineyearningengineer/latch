@@ -634,18 +634,38 @@ fn a_browser_that_was_turned_off_is_told_of_again() {
     let inbox = "home/.latch/inbox.json";
     let viewer = r#""viewer": "https://box.tail.ts.net""#;
     assert!(machine.read(inbox).contains(viewer));
-    // Not if the machine has another name by then: the old address leads nowhere.
     let kept = machine.read(inbox);
-    machine.write(
-        inbox,
-        &kept
-            .replace("https://latch.example.com", "https://box.tail.ts.net:4732")
-            .replace(r#""served": false"#, r#""served": true"#),
-    );
-    machine.write("host", "new");
+    // Tailscale is off for now, so nothing says that the name is another.
+    machine.write("ts", "Stopped");
     let (ok, said) = machine.latch(&own);
-    assert!(!ok && said.contains("have no link"), "{said}");
-    assert!(!machine.read(inbox).contains("viewer"));
+    assert!(ok && machine.read(inbox) == kept, "{said}");
+    machine.write("ts", "Running");
+    // Not if the machine has another name by now: the old address leads nowhere. That holds as the
+    // inbox moves, and later when it stays where it is, named again or not.
+    let moving = kept
+        .replace("https://latch.example.com", "https://box.tail.ts.net:4732")
+        .replace(r#""served": false"#, r#""served": true"#);
+    machine.write("host", "new");
+    for (before, args) in [(&moving, &own[..]), (&kept, &own), (&kept, &own[..2])] {
+        machine.write(inbox, before);
+        let (ok, said) = machine.latch(args);
+        assert!(!ok && said.contains("have no link"), "{said}");
+        assert!(!machine.read(inbox).contains("viewer"), "{said}");
+    }
+    // One the person set is theirs, unless it has this machine's old name.
+    for (theirs, stays) in [
+        ("https://viewer.example.com", true),
+        ("https://box.tail.ts.net:8443", false),
+        ("https://new.tail.ts.net:8443", true),
+    ] {
+        machine.write(inbox, &kept.replace("https://box.tail.ts.net", theirs));
+        let (ok, said) = machine.latch(&own);
+        assert_eq!(
+            (ok, machine.read(inbox).contains(theirs)),
+            (stays, stays),
+            "{said}"
+        );
+    }
     machine.write("host", "box");
     machine.write(inbox, &kept);
 
