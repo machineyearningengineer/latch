@@ -4,6 +4,9 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ## [Unreleased]
 
+### Fixed
+- The LaunchAgent and both systemd units give latch 60 seconds to stop, so it can store a login that the provider has just replaced. Before, a shorter system default could kill it first, and the route then needed another sign-in (#230). A service that is already installed gets this when you run `latch up --setup` or `latch up --install-agent` again. For a Hub, write its unit again.
+
 ## [0.3.0] - 2026-12-26
 
 ### Added
