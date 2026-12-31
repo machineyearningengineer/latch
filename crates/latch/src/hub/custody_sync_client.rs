@@ -29,7 +29,7 @@ use crate::pipe::tunnel::{
 };
 use crate::presets::PresetRegistry;
 use crate::store::Store;
-use crate::store::custody_moves::Destination;
+use crate::store::custody_moves::{Decision, Destination};
 
 const MAX_SYNC_PRESETS: usize = 32;
 /// How long a push may take, from connecting to the Hub's answer.
@@ -368,7 +368,8 @@ fn push_specs(
 }
 
 /// Client helper: pushes a single route/credential directly to a Hub (remote intake — never writes
-/// the raw secret to local disk).
+/// the raw secret to local disk). It replaces a login held here for that Hub: the Hub refuses that
+/// one as it stores this, and it is deleted here, so repeating its push can't bring it back.
 pub async fn push_single_route_to_hub(
     paths: &StatePaths,
     master_key: &MasterKey,
@@ -379,14 +380,26 @@ pub async fn push_single_route_to_hub(
     if spec.credential_kind == CredentialKind::Oauth2 && spec.transfer_id.is_none() {
         spec.transfer_id = Some(Uuid::now_v7());
     }
+    let held = if spec.secret_value.as_deref().is_some_and(|v| !v.is_empty()) {
+        Moving::held_for(paths, &spec.key, &sess.hub_pk_b64).await?
+    } else {
+        Moving::default()
+    };
     let request = HubCustodyPushRequest {
         dry_run: false,
         routes: vec![spec],
-        cancel: Vec::new(),
+        cancel: held.transfers(),
     };
     let resp = send_custody_push(&sess, &request, PUSH_TIMEOUT).await?;
+    // Whether the Hub had taken it or never will, the one it stored now is newer.
+    let replaced = resp.cancelled.keys().map(|id| (*id, Decision::Took));
+    let (_, still_held) = held.settle(paths, &replaced.collect());
     sess.routes = resp.routes.clone();
     save_sealed_hub_session(&paths.root, master_key, &sess).map_err(|e| e.to_string())?;
+    if !still_held.is_empty() {
+        let stored = "the hub stored the new credential, but an older login is still held here";
+        return Err(failed(stored, &[], &still_held));
+    }
     Ok(resp)
 }
 
