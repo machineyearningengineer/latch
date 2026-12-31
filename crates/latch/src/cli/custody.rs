@@ -11,21 +11,34 @@ use crate::custody::oauth::now_unix_ms;
 use crate::process::ensure_not_inside_lease;
 use crate::store::{Store, StoreError};
 
-/// Each held route, with the command that settles it.
-pub(super) fn held(store: &Store) -> Result<Vec<(String, String)>, StoreError> {
+/// A route whose login is held.
+pub(super) struct Held {
+    pub(super) route: String,
+    /// What settles it, in words.
+    pub(super) settle: String,
+    /// The route takes a login. If not, its kind changed since, and neither a move nor a new login
+    /// ends the hold.
+    login: bool,
+}
+
+pub(super) fn held(store: &Store) -> Result<Vec<Held>, StoreError> {
     let owner = store.ensure_local_owner(now_unix_ms())?;
     let mut held = Vec::new();
     for (route, fence) in store.fences(owner)? {
         let account = store.get_account(owner, &route)?;
-        // Only an `oauth2` route's login moves, so no move settles another's.
-        let command = if account.is_some_and(|a| a.parsed_kind() == Some(RouteKind::Oauth2)) {
+        let login = account.is_some_and(|a| a.parsed_kind() == Some(RouteKind::Oauth2));
+        let settle = if login {
             settle_command(&fence.destination, &route)
         } else {
             format!(
                 "`{APP_NAME} revoke {route}` if the other machine has it, or `{APP_NAME} custody take-back {route}` if not"
             )
         };
-        held.push((route, command));
+        held.push(Held {
+            route,
+            settle,
+            login,
+        });
     }
     Ok(held)
 }
@@ -64,12 +77,19 @@ fn list(paths: &StatePaths) -> ExitCode {
         Ok(held) if held.is_empty() => println!("no login is held"),
         Ok(held) => {
             println!("held, as a move to another machine was not confirmed:");
-            for (route, command) in held {
-                println!("  {route}: settle with {command}");
+            for Held { route, settle, .. } in &held {
+                println!("  {route}: settle with {settle}");
             }
-            println!(
-                "if the other machine is gone for good: {APP_NAME} login <route>, or {APP_NAME} custody take-back <route>"
-            );
+            let route = if held.iter().all(|held| held.login) {
+                "<route>"
+            } else {
+                "<oauth2 route>"
+            };
+            if held.iter().any(|held| held.login) {
+                println!(
+                    "if the other machine is gone for good: {APP_NAME} login {route}, or {APP_NAME} custody take-back {route}"
+                );
+            }
         }
         Err(e) => {
             eprintln!("error: {e}");
@@ -81,22 +101,23 @@ fn list(paths: &StatePaths) -> ExitCode {
 
 async fn end_hold(paths: &StatePaths, route: &String, yes: bool) -> ExitCode {
     let held = Store::open(&paths.db_file).and_then(|store| held(&store));
-    let command = match held {
-        Ok(held) => held.into_iter().find(|(r, _)| r == route).map(|(_, c)| c),
+    let held = match held {
+        Ok(held) => held.into_iter().find(|held| held.route == *route),
         Err(e) => {
             eprintln!("error: {e}");
             return ExitCode::from(1);
         }
     };
-    let Some(command) = command else {
+    let Some(Held { settle, login, .. }) = held else {
         eprintln!("error: '{route}' is not held");
         return ExitCode::from(1);
     };
     if !yes {
+        let safe = if login { "login" } else { "revoke" };
         eprintln!(
             "the other machine may have the login for '{route}'. If it does and you use it here too, both refresh the same token, and the provider may end the login on both.\n\
-             If that machine still works, settle the move with {command}.\n\
-             If it is gone for good, {APP_NAME} login {route} is the safe way.\n\
+             If that machine still works, settle the move with {settle}.\n\
+             If it is gone for good, {APP_NAME} {safe} {route} is the safe way.\n\
              To use the held login here anyway: {APP_NAME} custody take-back {route} --yes"
         );
         return ExitCode::from(2);

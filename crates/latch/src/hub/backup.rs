@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
+use crate::custody::CustodyError;
 use crate::custody::crypto::{MasterKey, key_before_file};
 use crate::oidc::store::write_atomic;
 use crate::oidc::{Issuer, IssuerKey, KeyBackend, KeyState, OidcError};
@@ -58,6 +59,10 @@ pub enum BackupError {
         .0.display()
     )]
     StoredKey(PathBuf),
+    #[error(
+        "this directory already has a master key, which {APP_NAME} would use instead of the restored one, and it can't be read, so nothing was restored: {0}. Restore into an empty state directory"
+    )]
+    ClosedKey(CustodyError),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -284,7 +289,8 @@ pub fn restore_hub_backup(
     if let Some(issuer) = &payload.oidc_issuer {
         issuer.check_version()?;
     }
-    if let Some(stored) = key_before_file(target_state_dir, &master_key) {
+    let stored = key_before_file(target_state_dir, &master_key).map_err(BackupError::ClosedKey)?;
+    if let Some(stored) = stored {
         return Err(BackupError::StoredKey(stored));
     }
     std::fs::create_dir_all(target_state_dir)?;

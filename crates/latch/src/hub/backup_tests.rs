@@ -424,6 +424,9 @@ fn a_restore_beside_a_key_in_the_credential_store_changes_nothing() {
     let refused = restore_hub_backup(&archive, "correct-horse-battery-staple", &dst);
     let said = refused.unwrap_err().to_string();
     assert!(said.contains("master.key.cred"), "{said}");
+    // It did not open, so which key it holds is not known.
+    assert!(said.contains("could not open"), "{said}");
+    assert!(!said.contains("holds another"), "{said}");
     assert_eq!(std::fs::read_dir(&dst).unwrap().count(), 1, "it wrote");
     assert_eq!(std::fs::read_to_string(&stored).unwrap(), "another key");
 
