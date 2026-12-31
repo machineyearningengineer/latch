@@ -3,17 +3,18 @@
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use latch_kernel::brand;
+use tokio::time::Instant;
 
-use crate::daemon::ipc::{DataRequest, DataResponse, is_daemon_alive, send_data};
+use crate::daemon::ipc::{DataRequest, DataResponse, is_daemon_alive, process_lives, send_data};
 use crate::process::scrubbed_command;
 
 /// How long a service manager lets latch stop before it kills it. The daemon and a Hub may take
 /// `REFRESH_DRAIN` to store a login the provider has already replaced. launchd's own limit is
 /// shorter, and so is systemd's on some systems.
-const STOP_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const STOP_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// A service manager that `latch up --install-agent` set up for the daemon.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,13 +103,19 @@ pub async fn restart_via_manager(data_sock: &Path) -> Option<Result<String, Stri
     if !status.is_some_and(|s| s.success()) {
         return Some(Err(format!("{program} {} failed", args.join(" "))));
     }
-    // The manager may return while the old daemon still stores a login.
+    Some(replaced(data_sock, previous, program).await)
+}
+
+/// Waits for the daemon that `program` starts in place of `previous`.
+async fn replaced(
+    data_sock: &Path,
+    previous: Option<u32>,
+    program: &str,
+) -> Result<String, String> {
+    // The manager may return while the old daemon still stores a login. This asks for its process
+    // and does not try the daemon's lock, which could stop the new one that is just taking it.
     let end = Instant::now() + STOP_TIMEOUT;
-    let old = previous.map(|pid| pid.to_string());
-    while old.is_some()
-        && crate::daemon::running_daemon_pid(data_sock.parent()?) == old
-        && Instant::now() < end
-    {
+    while previous.is_some_and(process_lives) && Instant::now() < end {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     for _ in 0..300 {
@@ -130,16 +137,16 @@ pub async fn restart_via_manager(data_sock: &Path) -> Option<Result<String, Stri
             if schema != Some(crate::store::schema::SCHEMA_VERSION)
                 || ipc_protocol.unwrap_or(1) != crate::compat::IPC_PROTOCOL_VERSION
             {
-                return Some(Err(format!(
+                return Err(format!(
                     "{program} started a different or legacy daemon. Check its executable path and run 'latch doctor'."
-                )));
+                ));
             }
-            return Some(Ok(format!("daemon restarted via {program}")));
+            return Ok(format!("daemon restarted via {program}"));
         }
     }
-    Some(Err(format!(
+    Err(format!(
         "daemon did not become ready after {program} restart"
-    )))
+    ))
 }
 
 /// Whether a daemon answers, after `latch up` started one as `child`. A busy machine gets 15 s
@@ -376,6 +383,51 @@ mod tests {
         }
         let drain = crate::custody::refresh::REFRESH_DRAIN.as_secs();
         assert!(waits.iter().all(|w| *w >= drain + 10), "{waits:?}");
+    }
+
+    /// launchd may be back at once. The old daemon stores a login for longer than a new one takes
+    /// to start, and answers pings meanwhile.
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_waits_for_a_daemon_that_is_storing_a_login() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let dir = temp_dir("restart");
+        let sock = dir.join("d.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let mut old = std::process::Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let old_pid = old.id();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(40)).await;
+            old.kill().unwrap();
+            old.wait().unwrap();
+        });
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut line = String::new();
+                let mut reader = BufReader::new(&mut stream);
+                reader.read_line(&mut line).await.unwrap();
+                let pong = serde_json::to_string(&DataResponse::Pong {
+                    schema: Some(crate::store::schema::SCHEMA_VERSION),
+                    pid: if process_lives(old_pid) { old_pid } else { 1 },
+                    version: None,
+                    ipc_protocol: Some(crate::compat::IPC_PROTOCOL_VERSION),
+                });
+                let pong = format!("{}\n", pong.unwrap());
+                let _ = stream.write_all(pong.as_bytes()).await;
+            }
+        });
+        let start = Instant::now();
+        let said = replaced(&sock, Some(old_pid), "launchctl").await;
+        assert_eq!(said.unwrap(), "daemon restarted via launchctl");
+        assert!(start.elapsed() >= Duration::from_secs(40));
+        assert!(start.elapsed() < STOP_TIMEOUT);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

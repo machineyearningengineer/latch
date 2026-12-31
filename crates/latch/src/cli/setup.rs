@@ -272,12 +272,13 @@ impl Service {
             && self.manager(&["--user", "enable", "--now", &self.name()])
     }
 
-    /// Ends the running service. launchd keeps what it loaded, so a changed file counts only
-    /// after this.
+    /// Ends the running service. systemd gives it the time the unit has now. launchd keeps what it
+    /// loaded, so a changed file counts only after this.
     fn stop(&self) -> bool {
         if self.mac {
             self.manager(&["unload", &self.path.to_string_lossy()])
         } else {
+            self.manager(&["--user", "daemon-reload"]);
             self.manager(&["--user", "stop", &self.name()])
         }
     }
@@ -292,7 +293,7 @@ impl Service {
 }
 
 /// `latch up --install-agent`: only the service, written again every time.
-pub(super) fn install_agent(paths: &StatePaths) -> Result<(), String> {
+pub(super) async fn install_agent(paths: &StatePaths) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|_| "cannot locate current binary path")?;
     let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
     let latch = crate::daemon::update::install_path(&exe);
@@ -301,6 +302,8 @@ pub(super) fn install_agent(paths: &StatePaths) -> Result<(), String> {
     service.write()?;
     if changed && service.mac && service.is_active() {
         service.stop();
+        // A new one can't start beside it. If this one never ends, launchd tries until it does.
+        wait_daemon_exit(&paths.root).await;
     }
     println!("wrote {}", service.path.display());
     match (service.start(), service.mac) {
