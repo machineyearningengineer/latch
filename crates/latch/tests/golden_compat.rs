@@ -147,7 +147,10 @@ fn golden_v1_local_backup_with_logins_restores_all_else() {
         let owner_id = store.ensure_local_owner(1).unwrap();
         let db = rusqlite::Connection::open(&paths.db_file).unwrap();
         db.execute_batch(MOVES_DDL).unwrap();
-        for route_key in ["linear", "rekinded"] {
+        for (route_key, origin) in [
+            ("linear", "https://mcp.linear.example"),
+            ("rekinded", "https://rekinded.example"),
+        ] {
             if has == "nothing" {
                 break;
             }
@@ -155,7 +158,7 @@ fn golden_v1_local_backup_with_logins_restores_all_else() {
                 owner_id,
                 route_key,
                 kind: "oauth2",
-                destination_origin: "https://own.example",
+                destination_origin: origin,
                 issuer: None,
                 token_origin: None,
                 config_json: "{}",
