@@ -379,6 +379,24 @@ async fn a_held_login_does_not_replace_a_newer_credential_on_the_hub() {
         assert!(laptop.get_secret(account).unwrap().is_none());
     }
 
+    // The answer to `direct` is lost, so the login is still held under the same transfer.
+    let account = log_in(paths, mk, "linear", "older");
+    hold(paths, account, &hub);
+    let db = rusqlite::Connection::open(&paths.db_file).unwrap();
+    db.execute_batch("CREATE TABLE unanswered AS SELECT * FROM custody_fences")
+        .unwrap();
+    direct(CredentialKind::Oauth2, URL).await.unwrap();
+    db.execute_batch("INSERT INTO custody_fences SELECT * FROM unanswered; DROP TABLE unanswered")
+        .unwrap();
+    assert_eq!(held(), 1);
+    let routes = ["linear".to_owned()];
+    let push = || push_routes_to_hub(paths, mk, "team", &routes, false, false);
+    let first = push().await;
+    assert!(laptop.get_secret(account).unwrap().is_none(), "{first:?}");
+    first.unwrap();
+    push().await.unwrap();
+    assert_eq!(team.on_hub("linear").unwrap().1, "newer");
+
     // Another machine may have taken this one, so it stays held.
     let account = log_in(paths, mk, "linear", "older");
     hold(paths, account, "another-hub");
