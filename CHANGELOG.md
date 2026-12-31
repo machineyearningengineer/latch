@@ -5,7 +5,7 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 ## [Unreleased]
 
 ### Fixed
-- A script that ran out of time just as one of its calls went out could be told it had only timed out. It now hears that the call may have run, so an agent doesn't repeat it.
+- `latch login --hub` and `latch add --hub` end the hold on an older login that a `latch push` to the same Hub left on this machine. Before, repeating that push replaced the newer credential with the older one (#229).
 
 ## [0.3.0] - 2026-12-26
 

@@ -123,6 +123,9 @@ running Hub, or a second laptop's state.
   the model only a Hub refuses.
 - A transfer already decided, repeated after the destination's account got
   another credential: that one stays (`push_e2e.rs`).
+- A newer credential put on the Hub directly (`latch login --hub`) while an
+  older login is held for it: the Hub refuses the older one as it stores the
+  new one, and the source deletes it (`push_e2e.rs`).
 - `latch custody take-back`, which a person uses to end a fence without an
   answer. It gives up `oneAuthority` if the other machine has the token, and
   says so (`custody_hold_e2e.rs`).

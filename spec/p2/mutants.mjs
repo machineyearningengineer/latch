@@ -69,5 +69,5 @@ const FENCED = [
     '      copy.role == "fenced",\n      s\' = { ...s, copies'],
 ]
 
-checkMutants({ label: 'P2', path: join(here, 'p2.qnt'), mutants: LATCH })
-checkMutants({ label: 'P2 fenced', path: join(here, 'p2_fenced.qnt'), mutants: FENCED })
+await checkMutants({ label: 'P2', path: join(here, 'p2.qnt'), mutants: LATCH })
+await checkMutants({ label: 'P2 fenced', path: join(here, 'p2_fenced.qnt'), mutants: FENCED })
