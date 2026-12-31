@@ -649,7 +649,7 @@ fn print_usage() {
            {app} spend [--by agent] [--tree | --pending | --settle <operation> <amount>] [--json]\n  {app} doctor [--hubs] [--tools] | top [--json] | log <route> [--limit N] [--stderr] | import mcporter\n\n\
          Remote Hub:\n  \
            {app} up <code>@<host> | --oidc --hub <url> | --grant-stdin | --grant-file <path>\n  \
-           {app} pull <alias> | push <alias> [routes...] [--dry-run] [--keep-oauth]\n  \
+           {app} pull <alias> | push <alias> [routes...] [--dry-run] [--keep-oauth] [--replace]\n  \
            {app} grant --hub <alias> [--route <r>] [--budget <amount>] [--read-only] [--ttl <secs>] [--holder-pk <pk> | --save-as <alias>]\n  \
            {app} hub <init|serve|pair|pull|push|spend|browser|gate|status|reload|revoke|sync-vault|backup|restore|install-service|stop>\n  \
            {app} oidc <init|publish|rotate|status> [--hub]",

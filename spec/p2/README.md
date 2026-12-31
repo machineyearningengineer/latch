@@ -127,6 +127,11 @@ running Hub, or a second laptop's state.
   older login is held for it: the Hub records the older one as taken as it
   stores the new one, and the source deletes it, also if that answer is lost
   and a push asks again (`push_e2e.rs`).
+- A Hub that already has a credential for the route, under a transfer it never
+  saw: it refuses the login, which then works on its laptop again, unless the
+  push has `--replace` and names what the Hub has. Held, in use, copied, taken
+  back, pushed twice, and pushed by two laptops at once. A Hub that does not
+  know this check is asked to call the transfer off first (`push_e2e.rs`).
 - `latch custody take-back`, which a person uses to end a fence without an
   answer. It gives up `oneAuthority` if the other machine has the token, and
   says so (`custody_hold_e2e.rs`).
@@ -139,6 +144,9 @@ running Hub, or a second laptop's state.
   push then stores a token that the Hub had already taken and refreshed. The
   same holds for a Hub that goes back to a build without transfer IDs, if a
   push from before that arrives late.
+- **A laptop with version 0.3.0** does not say what its login may replace, so it
+  still replaces a newer one on the Hub. Nor does a second laptop
+  check: `latch send --move-oauth`, repeated, replaces a login made there since.
 - **`--keep-oauth`** copies the token on purpose, and warns about it.
 - **A sending laptop killed during `latch send`** is not tested: its sender runs
   on after the driver stops waiting for it. Its fence is on disk by then, and
