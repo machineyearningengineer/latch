@@ -323,10 +323,16 @@ pub(crate) fn decide_local_bundle(
     let incoming_cfg: UserConfig =
         toml::from_str(&bundle.config_toml).map_err(|e| format!("invalid bundle config: {e}"))?;
 
-    let merged_cfg = if replace_config || !paths.config_file.is_file() {
+    let before = match UserConfig::load(&paths.config_file) {
+        Ok(before) => before,
+        // It is replaced whole, so it need not load.
+        Err(_) if replace_config => UserConfig::default(),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut merged_cfg = if replace_config || !paths.config_file.is_file() {
         incoming_cfg.clone()
     } else {
-        let mut current = UserConfig::load(&paths.config_file).map_err(|e| e.to_string())?;
+        let mut current = before.clone();
         for (k, v) in &incoming_cfg.routes {
             current.routes.insert(k.clone(), v.clone());
             // A replaced route keeps only the incoming OIDC exchange, if any.
@@ -368,22 +374,36 @@ pub(crate) fn decide_local_bundle(
         id.filter(|_| entry.kind == "oauth2")
     };
 
+    // Taken as a login, a key would work nowhere, and the sender would delete its copy.
+    let is_key = |entry: &ClonedSecretEntry| {
+        transfer(entry).is_some() && ApiKeySecret::is_in(entry.secret_value.as_bytes())
+    };
+
     let mut new = Vec::new();
     let receiving = store.receive().map_err(|e| e.to_string())?;
     for entry in stored.clone() {
-        let decided = transfer(entry).map(|id| receiving.decided(id));
+        let route = &entry.route_key;
         // A transfer already decided stores nothing, so what is there stays.
-        if decided
-            .transpose()
-            .map_err(|e| e.to_string())?
-            .flatten()
-            .is_none()
+        if let Some(id) = transfer(entry)
+            && receiving.decided(id).map_err(|e| e.to_string())?.is_some()
         {
-            new.push(entry.route_key.as_str());
+            continue;
         }
+        // Refused below. A route of this machine stays as it is then, URL and login.
+        if is_key(entry)
+            && let Some(own) = before.routes.get(route)
+        {
+            merged_cfg.routes.insert(route.clone(), own.clone());
+            match before.oidc_exchange.get(route) {
+                Some(oidc) => merged_cfg.oidc_exchange.insert(route.clone(), oidc.clone()),
+                None => merged_cfg.oidc_exchange.remove(route),
+            };
+            continue;
+        }
+        new.push(route.as_str());
     }
     drop(receiving);
-    save_config(&mut store, owner_id, &paths.config_file, &merged_cfg, new)
+    save_config(&mut store, owner_id, paths, (&before, &merged_cfg), new)
         .map_err(|e| e.to_string())?;
 
     let presets_restored = write_presets_dir(&paths.root.join("presets"), &bundle.presets)?;
@@ -400,9 +420,8 @@ pub(crate) fn decide_local_bundle(
             decisions.insert(id, decision);
             continue;
         }
-        // Taken as a login, it would work nowhere, and the sender would delete its copy.
         if let Some(id) = transfer_id
-            && ApiKeySecret::is_in(entry.secret_value.as_bytes())
+            && is_key(entry)
         {
             let decision = receiving.refuse(id, now).map_err(|e| e.to_string())?;
             decisions.insert(id, decision);

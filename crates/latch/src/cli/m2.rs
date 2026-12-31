@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use latch_kernel::{brand, format_money_micros, parse_money_micros};
 use zeroize::Zeroizing;
 
+use super::reload_running;
 use crate::add::{
     AddApiKeySpec, DotenvScrubOutcome, ImportDotenvSpec, add_api_key_route, import_from_dotenv,
     read_hidden_tty_secret,
@@ -326,9 +327,7 @@ pub async fn cmd_add(args: &[String]) -> ExitCode {
         }
         return match intake.wait().await {
             WebIntakeOutcome::Sealed { routes } => {
-                if is_daemon_alive(&paths.data_sock).await {
-                    let _ = send_ctl(&paths.ctl_sock, &CtlRequest::Reload).await;
-                }
+                reload_running(&paths).await;
                 if as_json {
                     println!(
                         "{}",
@@ -364,9 +363,7 @@ pub async fn cmd_add(args: &[String]) -> ExitCode {
         };
         return match import_from_dotenv(&paths, &master_key, &env_file, &spec) {
             Ok(res) => {
-                if is_daemon_alive(&paths.data_sock).await {
-                    let _ = send_ctl(&paths.ctl_sock, &CtlRequest::Reload).await;
-                }
+                reload_running(&paths).await;
                 println!(
                     "imported {} route(s): {}",
                     res.imported.len(),
@@ -464,9 +461,7 @@ pub async fn cmd_add(args: &[String]) -> ExitCode {
         secret,
     ) {
         Ok(()) => {
-            if is_daemon_alive(&paths.data_sock).await {
-                let _ = send_ctl(&paths.ctl_sock, &CtlRequest::Reload).await;
-            }
+            reload_running(&paths).await;
             println!("added route '{name}'");
             ExitCode::SUCCESS
         }

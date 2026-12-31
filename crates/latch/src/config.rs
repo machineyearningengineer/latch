@@ -15,7 +15,7 @@ use crate::action_card::ActionTemplate;
 use crate::argument_config::{ArgumentRuleConfig, compile_rules, rules_or_refusal};
 use crate::custody::OAuthStaticConfig;
 use crate::oidc::OidcError;
-use crate::oidc::store::replace;
+use crate::oidc::store::Staged;
 use crate::trust::{ScopeConfig, scope_pattern_matches};
 
 mod edit;
@@ -534,6 +534,11 @@ impl UserConfig {
     /// what differs. Refuses a config whose OIDC settings would not load. After an error the file is
     /// as it was.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
+        Self::commit(self.stage(path)?)
+    }
+
+    /// The part of [`Self::save`] that can run out of disk: `path` is as it was until the commit.
+    pub(crate) fn stage(&self, path: &Path) -> Result<Staged, ConfigError> {
         self.validate_oidc()?;
         let path = &edit::linked_file(path)?;
         if let Some(parent) = path.parent() {
@@ -548,13 +553,17 @@ impl UserConfig {
             Some(text) => text,
             None => toml::to_string_pretty(self)?,
         };
-        let synced = replace(path, encoded.as_bytes(), 0o600).map_err(|e| match e {
+        Staged::write(path, encoded.as_bytes(), 0o600).map_err(|e| match e {
             OidcError::Io(e) => ConfigError::Io(e),
             e => ConfigError::Io(std::io::Error::other(e)),
-        })?;
+        })
+    }
+
+    pub(crate) fn commit(staged: Staged) -> Result<(), ConfigError> {
+        let path = staged.path().to_owned();
         // Not an error: the config is the new one now, and a caller that stopped here would leave
         // its new URL with the old key.
-        if let Err(e) = synced {
+        if let Err(e) = staged.commit()? {
             eprintln!(
                 "warning: {} is saved, but its folder could not be synced, so a power cut now could undo that: {e}",
                 path.display()

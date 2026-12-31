@@ -36,6 +36,14 @@ pub enum AddError {
     Io(#[from] std::io::Error),
     #[error("config error: {0}")]
     Config(#[from] ConfigError),
+    #[error(
+        "config error: {saving}. The credential of {routes} is lost too: it was deleted first, and could not be put back ({why}). Enter its key again, or log in again"
+    )]
+    NotPutBack {
+        saving: ConfigError,
+        routes: String,
+        why: StoreError,
+    },
     #[error("store error: {0}")]
     Store(#[from] StoreError),
     #[error("custody error: {0}")]
@@ -177,7 +185,8 @@ pub fn add_api_key_route(
     let owner_id = store.ensure_local_owner(now_unix_ms())?;
     let now_ms = now_unix_ms();
 
-    let mut cfg = UserConfig::load(&paths.config_file)?;
+    let before = UserConfig::load(&paths.config_file)?;
+    let mut cfg = before.clone();
     if let Some(existing) = cfg.routes.get(&spec.route_key) {
         route_cfg.blocked_tools = existing.blocked_tools.clone();
         route_cfg.gate_tools = existing.gate_tools.clone();
@@ -193,7 +202,7 @@ pub fn add_api_key_route(
         cfg.defaults.routes.push(spec.route_key.clone());
     }
     let route = [spec.route_key.as_str()];
-    save_config(&mut store, owner_id, &paths.config_file, &cfg, route)?;
+    save_config(&mut store, owner_id, paths, (&before, &cfg), route)?;
 
     let config_json = serde_json::to_string(&route_cfg).unwrap_or_else(|_| "{}".to_owned());
     let acct = store.upsert_account(&UpsertAccount {
