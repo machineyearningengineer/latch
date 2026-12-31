@@ -247,7 +247,7 @@ pub fn load_hub_master_key_with_backend(
         });
     }
 
-    load_or_create(state_dir, None, false)
+    load_or_create(state_dir, None, NewKey::InFile)
 }
 
 /// Loads or initializes the Hub master wrapping key for headless Linux / server custody.
@@ -271,19 +271,28 @@ pub fn load_or_create_master_key_with_backend(
     state_dir: &Path,
     key_file_override: Option<&Path>,
 ) -> Result<LoadedMasterKey, CustodyError> {
-    load_or_create(state_dir, key_file_override, true)
+    load_or_create(state_dir, key_file_override, NewKey::InStore)
 }
 
-/// `service`: whether a new key may go to systemd's credential store. A Hub's may not: it can
-/// run without a user, and names a credential in its own unit.
+/// Where a missing key is made.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NewKey {
+    /// In systemd's credential store where that works, else in a file.
+    InStore,
+    /// Not in the store. A Hub can run without a user, and names a credential in its own unit.
+    InFile,
+    /// Nowhere: a missing key is an error.
+    Never,
+}
+
 fn load_or_create(
     state_dir: &Path,
     key_file_override: Option<&Path>,
-    service: bool,
+    new: NewKey,
 ) -> Result<LoadedMasterKey, CustodyError> {
     if let Some(path) = key_file_override {
         return Ok(LoadedMasterKey {
-            key: load_or_create_file_key(path)?,
+            key: file_key(path, new)?,
             backend: CustodyBackend::ExplicitKeyFile(path.to_path_buf()),
         });
     }
@@ -294,15 +303,15 @@ fn load_or_create(
     {
         let p = PathBuf::from(env_path);
         return Ok(LoadedMasterKey {
-            key: load_or_create_file_key(&p)?,
+            key: file_key(&p, new)?,
             backend: CustodyBackend::ExplicitKeyFile(p),
         });
     }
 
     #[cfg(target_os = "macos")]
     {
-        let _ = (state_dir, service);
-        let key = load_or_create_macos_keychain_key()?;
+        let _ = state_dir;
+        let key = load_or_create_macos_keychain_key(new)?;
         Ok(LoadedMasterKey {
             key,
             backend: CustodyBackend::MacOsKeychain,
@@ -313,7 +322,7 @@ fn load_or_create(
     {
         let path = state_dir.join("master.key");
         // Asked again without making one: another process may just have.
-        for make in [service && !path.exists(), false] {
+        for make in [new == NewKey::InStore && !path.exists(), false] {
             let found = super::service_key::load_or_create("systemd-creds", state_dir, make)?;
             if let Some((key, path)) = found {
                 return Ok(LoadedMasterKey {
@@ -322,11 +331,27 @@ fn load_or_create(
                 });
             }
         }
-        let key = load_or_create_file_key(&path)?;
+        let key = file_key(&path, new)?;
         Ok(LoadedMasterKey {
             key,
             backend: CustodyBackend::LocalKeyFile(path),
         })
+    }
+}
+
+/// The file in `state_dir` whose key latch would use before a `master.key` holding `key`, unless
+/// both are the same key. One that does not open counts: latch stops at it.
+pub(crate) fn key_before_file(state_dir: &Path, key: &MasterKey) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (state_dir, key);
+        None
+    }
+    #[cfg(not(target_os = "macos"))]
+    match super::service_key::load_or_create("systemd-creds", state_dir, false) {
+        Ok(None) => None,
+        Ok(Some((stored, _))) if stored.as_bytes() == key.as_bytes() => None,
+        _ => Some(super::service_key::file(state_dir)),
     }
 }
 
@@ -338,10 +363,27 @@ pub fn load_or_create_master_key(
     load_or_create_master_key_with_backend(state_dir, key_file_override).map(|loaded| loaded.key)
 }
 
+/// Loads the master wrapping key [`load_or_create_master_key`] would, and never makes one: for
+/// what must work on a home whose key is missing, and leave it as it is.
+pub(crate) fn load_master_key(
+    state_dir: &Path,
+    key_file_override: Option<&Path>,
+) -> Result<MasterKey, CustodyError> {
+    load_or_create(state_dir, key_file_override, NewKey::Never).map(|loaded| loaded.key)
+}
+
 fn load_or_create_file_key(path: &Path) -> Result<MasterKey, CustodyError> {
+    file_key(path, NewKey::InFile)
+}
+
+fn file_key(path: &Path, new: NewKey) -> Result<MasterKey, CustodyError> {
     if path.exists() {
         let content = Zeroizing::new(std::fs::read_to_string(path)?);
         return MasterKey::from_hex(&content);
+    }
+    if new == NewKey::Never {
+        let missing = format!("there is no master key at {}", path.display());
+        return Err(CustodyError::Crypto(missing));
     }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -358,7 +400,7 @@ fn load_or_create_file_key(path: &Path) -> Result<MasterKey, CustodyError> {
 }
 
 #[cfg(target_os = "macos")]
-fn load_or_create_macos_keychain_key() -> Result<MasterKey, CustodyError> {
+fn load_or_create_macos_keychain_key(new: NewKey) -> Result<MasterKey, CustodyError> {
     // 1. Attempt read from Login Keychain via Apple-signed `/usr/bin/security`
     //    (prevents repeated Keychain prompts across local dev rebuilds).
     let read_out = scrubbed_command("/usr/bin/security", Vec::<(&str, &str)>::new())
@@ -386,6 +428,11 @@ fn load_or_create_macos_keychain_key() -> Result<MasterKey, CustodyError> {
             "macOS Keychain access failed ({stderr}). Unlock your Login Keychain or set {}_MASTER_KEY_FILE to an explicit key file.",
             brand::APP_NAME.to_ascii_uppercase()
         )));
+    }
+
+    if new == NewKey::Never {
+        let missing = "there is no master key in the Login Keychain".to_owned();
+        return Err(CustodyError::Keychain(missing));
     }
 
     // 2. Item genuinely does not exist yet: generate and store via `security -i` on stdin

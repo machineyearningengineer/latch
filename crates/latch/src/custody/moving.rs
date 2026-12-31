@@ -220,6 +220,15 @@ impl Moving {
         Ok(())
     }
 
+    /// Notes the routes whose API key stays here, as it is no login.
+    pub(crate) fn leave_out(&mut self, keys: Vec<String>) {
+        self.not_moved
+            .extend(keys.into_iter().map(|route| NotMoved {
+                reason: key_on_oauth_route(&route),
+                route,
+            }));
+    }
+
     /// Moves none of the tokens, for one reason.
     pub(crate) fn decline(&mut self, reason: &str) {
         for token in self.tokens.drain(..) {
@@ -337,14 +346,25 @@ impl Moving {
                 Some(decision) => {
                     let settled = Store::open(&paths.db_file).and_then(|mut store| {
                         let (account, now) = (token.account_id, now_unix_ms());
-                        store.settle_fence(account, fence.transfer_id, *decision, now)
+                        let ended =
+                            store.settle_fence(account, fence.transfer_id, *decision, now)?;
+                        Ok((ended, store.get_secret(account)?.is_some()))
                     });
                     match (settled, decision) {
                         (Ok(_), Decision::Took) => {
                             moved.push(token.route);
                             continue;
                         }
-                        (Ok(_), Decision::Refused) => {
+                        // Something here ended the fence while the other machine decided.
+                        (Ok((false, false)), Decision::Refused) => format!(
+                            "the other machine did not take it, and nothing is stored here any more: it was revoked meanwhile. Log in again with `{APP_NAME} login {}`",
+                            token.route
+                        ),
+                        (Ok((false, true)), Decision::Refused) => {
+                            "the other machine did not take it. The login made here since stays"
+                                .to_owned()
+                        }
+                        (Ok((true, _)), Decision::Refused) => {
                             "the other machine did not take it. It works here as before".to_owned()
                         }
                         (Err(e), _) => format!("{e}; {}", held()),
@@ -401,6 +421,22 @@ impl Moving {
         }
         (moved, not_moved)
     }
+}
+
+/// Those of `routes` that are `oauth2` and have an API key. Such a key moves nowhere. One that
+/// can't be opened is reported when it is read to be sent.
+pub(crate) fn api_keys<'a>(
+    paths: &StatePaths,
+    master_key: &MasterKey,
+    routes: impl IntoIterator<Item = &'a String>,
+) -> Result<Vec<String>, String> {
+    let keys = accounts(paths, routes, |store, account| {
+        let oauth = account.parsed_kind() == Some(RouteKind::Oauth2);
+        let stored = store.get_secret(account.id)?.filter(|_| oauth);
+        let secret = stored.and_then(|row| master_key.unseal(&account.id, &row.ciphertext).ok());
+        Ok(secret.is_some_and(|secret| ApiKeySecret::is_in(secret.as_slice())))
+    })?;
+    Ok(keys.into_iter().map(|(route, _)| route).collect())
 }
 
 /// The accounts of those of `routes` that `chosen` picks.

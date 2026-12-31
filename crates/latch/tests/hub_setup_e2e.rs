@@ -1,9 +1,9 @@
 //! Setting up a Hub with the real command: pairing the people in `hub.toml`, and `latch grant`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::time::Duration;
 
 use latch::custody::crypto::MasterKey;
 
@@ -45,34 +45,34 @@ impl Hub {
             let hex = MasterKey::generate().unwrap().encode_hex();
             std::fs::write(dir.join(key), hex.as_bytes()).unwrap();
         }
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        // The Hub picks its port: one picked here could be taken before the Hub binds it.
         let toml = format!(
-            "[hub]\nbind = \"127.0.0.1:{port}\"\nhot_reload_ms = 3600000\n{people}\n\
+            "[hub]\nbind = \"127.0.0.1:0\"\nhot_reload_ms = 3600000\n{people}\n\
              [[routes]]\nkey = \"dev-api\"\nurl = \"https://api.example.com\"\n"
         );
         std::fs::write(dir.join("etc/hub.toml"), toml).unwrap();
-        let process = Command::new(env!("CARGO_BIN_EXE_latch"))
+        let mut process = Command::new(env!("CARGO_BIN_EXE_latch"))
             .args(["hub", "serve", "--state-dir"])
             .arg(dir.join("state"))
             .arg("--config")
             .arg(dir.join("etc/hub.toml"))
             .arg("--master-key-file")
             .arg(dir.join("hub.key"))
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let hub = Self { dir, port, process };
-        for _ in 0..400 {
-            if hub.latch(&["hub", "status"]).status.success() {
-                return hub;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        panic!("the hub did not start");
+        let stdout = process.stdout.take().unwrap();
+        let mut hub = Self {
+            dir,
+            port: 0,
+            process,
+        };
+        // Printed once it answers, `latch hub` commands included.
+        let lines = BufReader::new(stdout).lines().take(3);
+        let lines: Vec<String> = lines.map(Result::unwrap).collect();
+        let address = lines.first().expect("the hub did not start");
+        hub.port = address.rsplit(':').next().unwrap().parse().unwrap();
+        hub
     }
 
     /// Runs `latch` as the laptop; `latch hub` commands go to this Hub.

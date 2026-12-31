@@ -12,7 +12,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use futures_util::future::{AbortHandle, Aborted, abortable};
@@ -22,6 +22,7 @@ use mlua::{Lua, LuaOptions, LuaSerdeExt, StdLib, Value as LuaValue, VmState};
 use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::sync::Semaphore;
+use tokio::time::Instant;
 
 use super::protocol::McpCallResult;
 
@@ -322,8 +323,9 @@ impl EvalPool {
                     _ = &mut cancelled => Err(EvalError::TimedOut),
                     res = evaluate(&lua, &script_owned) => res,
                 };
-                // Whatever the script did after, the caller must learn the call may have run.
-                if let Some(reason) = vm_ledger.unknown() {
+                // Whatever the script did after, the caller must learn the call may have run: also
+                // one still in flight, left by a script its own deadline check ended.
+                if let Some(reason) = vm_ledger.stop() {
                     return Err(EvalError::OutcomeUnknown(reason));
                 }
                 res

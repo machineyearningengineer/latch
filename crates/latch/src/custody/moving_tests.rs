@@ -128,6 +128,35 @@ async fn a_login_replaces_a_fenced_token() {
     let _ = std::fs::remove_dir_all(&paths.root);
 }
 
+/// A token revoked here while the other machine decided is gone when that one refuses it, and the
+/// answer says so. A login made since is not mistaken for it.
+#[tokio::test]
+async fn a_refused_token_revoked_meanwhile_is_not_said_to_work() {
+    let (paths, ids) = laptop(&["revoked", "again"]);
+    let routes = ["revoked", "again"].map(str::to_owned);
+    let mut moving = Moving::lock(&paths, &routes).await.unwrap();
+    moving.fence(&paths, &hub()).unwrap();
+    let refused = moving.decided(|_| Some(Decision::Refused));
+    let store = Store::open(&paths.db_file).unwrap();
+    store.delete_secret(ids[0]).unwrap();
+    log_in(&paths, ids[1]);
+    let (_, not_moved) = moving.settle(&paths, &refused);
+    let [revoked, again] = &not_moved[..] else {
+        panic!("{not_moved:?}")
+    };
+    assert!(
+        revoked.reason.contains("nothing is stored here"),
+        "{revoked:?}"
+    );
+    assert_eq!(held(&paths, ids[0]), None);
+    assert!(
+        again.reason.contains("The login made here since stays"),
+        "{again:?}"
+    );
+    assert_eq!(held(&paths, ids[1]), Some(b"sealed-2".to_vec()));
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
 /// An archive's tokens: only the copy that was read is deleted, and a route whose copy stays
 /// is not reported as moved.
 #[tokio::test]
@@ -191,5 +220,12 @@ async fn an_api_key_does_not_move_as_a_login() {
         // Held and put back, it would have a new time.
         assert_eq!((row.ciphertext, row.rotated_at_ms), (sealed.clone(), 2));
     }
+    // A plain backup leaves it out, and does not call it a login.
+    let copy = LocalExportOptions::default();
+    let copied = prepare_local_bundle(&paths, &key, &copy, ExportTo::Archive).await;
+    let (copied, _) = copied.unwrap();
+    assert_eq!(copied.keys_skipped, ["linear"]);
+    assert!(copied.oauth_skipped.is_empty());
+    assert!(copied.bundle.static_secrets.is_empty() && copied.bundle.oauth_secrets.is_empty());
     let _ = std::fs::remove_dir_all(&paths.root);
 }

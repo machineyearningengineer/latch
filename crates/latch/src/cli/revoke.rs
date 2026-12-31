@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 use latch_kernel::brand;
 
 use crate::config::StatePaths;
-use crate::custody::crypto::load_or_create_master_key;
+use crate::custody::crypto::load_master_key;
 use crate::custody::oauth::now_unix_ms;
 use crate::custody::{CustodyError, revoke_login};
 use crate::daemon::ipc::{CtlRequest, CtlResponse, is_daemon_alive, send_ctl};
@@ -119,7 +119,7 @@ fn revoke_in_store(paths: &StatePaths, target: &str) -> Result<String, CustodyEr
         .map_err(CustodyError::from)
         .and_then(|account| match account {
             Some(account) => revoke_login(&store, &account, || {
-                load_or_create_master_key(&paths.root, paths.master_key_override.as_deref())
+                load_master_key(&paths.root, paths.master_key_override.as_deref())
             }),
             None => Ok(false),
         });

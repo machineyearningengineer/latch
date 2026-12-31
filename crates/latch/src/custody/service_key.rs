@@ -37,7 +37,7 @@ fn host_only(sealed: &[u8]) -> bool {
         .is_ok_and(|bytes| bytes.starts_with(&HOST_ONLY))
 }
 
-fn file(state_dir: &Path) -> PathBuf {
+pub(super) fn file(state_dir: &Path) -> PathBuf {
     state_dir.join("master.key.cred")
 }
 
