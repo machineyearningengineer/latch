@@ -403,47 +403,54 @@ pub(crate) fn decide_local_bundle(
         new.push(route.as_str());
     }
     drop(receiving);
-    save_config(&mut store, owner_id, paths, (&before, &merged_cfg), new)
+    let moved = save_config(&mut store, owner_id, paths, (&before, &merged_cfg), new)
         .map_err(|e| e.to_string())?;
 
-    let presets_restored = write_presets_dir(&paths.root.join("presets"), &bundle.presets)?;
+    let late = |why: String| moved.not_stored(why).to_string();
+    let presets_restored =
+        write_presets_dir(&paths.root.join("presets"), &bundle.presets).map_err(late)?;
 
     // Last, and all or none, so that after an error every transfer can be refused.
-    let mut decisions = Decisions::new();
-    let receiving = store.receive().map_err(|e| e.to_string())?;
-    for entry in stored {
-        let transfer_id = transfer(entry);
-        // One already decided changes nothing: the account may have another credential since.
-        if let Some(id) = transfer_id
-            && let Some(decision) = receiving.decided(id).map_err(|e| e.to_string())?
-        {
-            decisions.insert(id, decision);
-            continue;
-        }
-        if let Some(id) = transfer_id
-            && is_key(entry)
-        {
-            let decision = receiving.refuse(id, now).map_err(|e| e.to_string())?;
-            decisions.insert(id, decision);
-            continue;
-        }
-        let (account_id, ciphertext) = sealed_entry(&receiving, master_key, owner_id, entry, now)?;
-        match transfer_id {
-            Some(transfer_id) => {
-                let offer = Offered {
-                    transfer_id,
-                    account_id,
-                    ciphertext,
-                };
-                let decision = receiving.take(&offer, now).map_err(|e| e.to_string())?;
-                decisions.insert(transfer_id, decision);
+    let store_all = || {
+        let mut decisions = Decisions::new();
+        let receiving = store.receive().map_err(|e| e.to_string())?;
+        for entry in stored {
+            let transfer_id = transfer(entry);
+            // One already decided changes nothing: the account may have another credential since.
+            if let Some(id) = transfer_id
+                && let Some(decision) = receiving.decided(id).map_err(|e| e.to_string())?
+            {
+                decisions.insert(id, decision);
+                continue;
             }
-            None => receiving
-                .put_secret(account_id, &ciphertext, now)
-                .map_err(|e| e.to_string())?,
+            if let Some(id) = transfer_id
+                && is_key(entry)
+            {
+                let decision = receiving.refuse(id, now).map_err(|e| e.to_string())?;
+                decisions.insert(id, decision);
+                continue;
+            }
+            let (account_id, ciphertext) =
+                sealed_entry(&receiving, master_key, owner_id, entry, now)?;
+            match transfer_id {
+                Some(transfer_id) => {
+                    let offer = Offered {
+                        transfer_id,
+                        account_id,
+                        ciphertext,
+                    };
+                    let decision = receiving.take(&offer, now).map_err(|e| e.to_string())?;
+                    decisions.insert(transfer_id, decision);
+                }
+                None => receiving
+                    .put_secret(account_id, &ciphertext, now)
+                    .map_err(|e| e.to_string())?,
+            }
         }
-    }
-    receiving.commit().map_err(|e| e.to_string())?;
+        receiving.commit().map_err(|e| e.to_string())?;
+        Ok(decisions)
+    };
+    let decisions: Decisions = store_all().map_err(late)?;
     let refused = |route: &str| {
         let id = bundle.transfers.get(route);
         id.and_then(|id| decisions.get(id)) == Some(&Decision::Refused)

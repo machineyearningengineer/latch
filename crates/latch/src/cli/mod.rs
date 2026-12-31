@@ -90,7 +90,7 @@ pub async fn dispatch(args: Vec<String>) -> ExitCode {
         "pull" => sync::cmd_hub_pull(&args[1..]).await,
         "push" => sync::cmd_hub_push(&args[1..]).await,
         "backup" => sync::cmd_local_backup(&args[1..]).await,
-        "restore" => sync::cmd_local_restore(&args[1..]).await,
+        "restore" => sync::cmd_local_restore(&args[1..]),
         "send" => sync::cmd_send(&args[1..]).await,
         "receive" => sync::cmd_receive(&args[1..]).await,
         other => unknown_command(other),
@@ -237,21 +237,14 @@ async fn cmd_up(args: &[String]) -> ExitCode {
     }
 }
 
-/// Has a running daemon load the config a command has just saved. Until it does, it may send a new
-/// credential to a route's old URL.
-async fn reload_running(paths: &StatePaths) {
-    if !is_daemon_alive(&paths.data_sock).await {
-        return;
+/// Has a running daemon load the config a command has just saved.
+fn reload_running(paths: &StatePaths) {
+    if let Err(why) = crate::custody::new_url::reload_daemon(paths) {
+        eprintln!(
+            "warning: the running daemon still uses the old config ({why}). Run: {} up --reload",
+            brand::APP_NAME
+        );
     }
-    let why = match send_ctl(&paths.ctl_sock, &CtlRequest::Reload).await {
-        Ok(CtlResponse::Error { message, .. }) => message,
-        Ok(_) => return,
-        Err(e) => e.to_string(),
-    };
-    eprintln!(
-        "warning: the running daemon still uses the old config ({why}). Run: {} up --reload",
-        brand::APP_NAME
-    );
 }
 
 async fn cmd_import(args: &[String]) -> ExitCode {
@@ -287,7 +280,7 @@ async fn cmd_import(args: &[String]) -> ExitCode {
 
     match import_mcporter(&paths, &src_path) {
         Ok(report) => {
-            reload_running(&paths).await;
+            reload_running(&paths);
             println!(
                 "imported {} routes from {}",
                 report.imported.len(),

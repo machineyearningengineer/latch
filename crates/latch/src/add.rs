@@ -44,6 +44,15 @@ pub enum AddError {
         routes: String,
         why: Box<StoreError>,
     },
+    /// The daemon runs and does not answer. Nothing was changed.
+    #[error(
+        "the running daemon does not answer ({0}), so nothing was changed. Run: {app} up --restart, then do this again",
+        app = latch_kernel::brand::APP_NAME
+    )]
+    DaemonStuck(String),
+    /// The config was saved, and then the credential could not be stored.
+    #[error("{0}")]
+    NotStored(String),
     #[error("store error: {0}")]
     Store(#[from] StoreError),
     #[error("custody error: {0}")]
@@ -202,10 +211,10 @@ pub fn add_api_key_route(
         cfg.defaults.routes.push(spec.route_key.clone());
     }
     let route = [spec.route_key.as_str()];
-    save_config(&mut store, owner_id, paths, (&before, &cfg), route)?;
+    let moved = save_config(&mut store, owner_id, paths, (&before, &cfg), route)?;
 
     let config_json = serde_json::to_string(&route_cfg).unwrap_or_else(|_| "{}".to_owned());
-    let acct = store.upsert_account(&UpsertAccount {
+    let account = store.upsert_account(&UpsertAccount {
         owner_id,
         route_key: &spec.route_key,
         kind: "api-key",
@@ -214,7 +223,8 @@ pub fn add_api_key_route(
         token_origin: None,
         config_json: &config_json,
         now_ms,
-    })?;
+    });
+    let acct = account.map_err(|e| moved.not_stored(e))?;
 
     let payload = ApiKeySecret {
         value: trimmed.as_str().to_owned(),
@@ -222,8 +232,10 @@ pub fn add_api_key_route(
         header_prefix,
     };
     let encoded = Zeroizing::new(serde_json::to_vec(&payload).unwrap_or_default());
-    let sealed = master_key.seal(&acct.id, &encoded)?;
-    store.replace_secret(acct.id, &sealed, now_ms)?;
+    let sealed = master_key.seal(&acct.id, &encoded);
+    let sealed = sealed.map_err(|e| moved.not_stored(e))?;
+    let stored = store.replace_secret(acct.id, &sealed, now_ms);
+    stored.map_err(|e| moved.not_stored(e))?;
     Ok(())
 }
 

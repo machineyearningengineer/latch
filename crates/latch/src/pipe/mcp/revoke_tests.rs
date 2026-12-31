@@ -391,3 +391,33 @@ async fn a_revoke_that_cannot_read_the_tasks_still_removes_the_login() {
     assert!(fix.router.revoke_route(&fix.route).await.is_err());
     assert!(store.get_secret(account).unwrap().is_none());
 }
+
+/// Approved later, it would list the tools again at the old URL, with the login stored for the new.
+#[tokio::test]
+async fn a_waiting_call_ends_once_its_route_has_another_url() {
+    let port = serve(|asked| (result_of(asked), None));
+    let url = format!("http://127.0.0.1:{port}/mcp");
+    let settings = format!("kind = \"http\"\nurl = \"{url}\"\ngate_tools = [\"ping\"]\n");
+    let fix = Fixture::new(&settings);
+    let waiting = fix.call(&fix.session(), "waiting");
+    let store = Store::open(&fix.root.join("state.db")).unwrap();
+    let gates = || store.list_pending_gates(now_unix_ms(), 9).unwrap().len();
+    soon(async {
+        while gates() == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    fix.router.reload_config().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !waiting.is_finished(),
+        "a reload that moves nothing ended it"
+    );
+    let file = &fix.router.paths.config_file;
+    let config = std::fs::read_to_string(file).unwrap();
+    std::fs::write(file, config.replace("/mcp", "/new")).unwrap();
+    fix.router.reload_config().await.unwrap();
+    not_sent(waiting).await;
+    assert_eq!(gates(), 0, "it could still be approved");
+}

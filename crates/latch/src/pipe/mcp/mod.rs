@@ -385,6 +385,13 @@ impl McpRouter {
         self.catalog.lock().await.clear();
         self.slow_routes.clear();
         self.stdio_pool.retain_unchanged(&cfg).await;
+        // A call that waits, as for an approval, still has the old URL, and would send it the
+        // credential that is stored next.
+        for (route, old) in &current.routes {
+            if cfg.routes.get(route).is_some_and(|new| new.url != old.url) {
+                http::note_route_revoked(route);
+            }
+        }
         *current = cfg;
         Ok(())
     }

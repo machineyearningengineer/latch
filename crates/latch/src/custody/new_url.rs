@@ -3,49 +3,139 @@
 //! The URL is in `config.toml` and the credential in the store, so they can't change at once. A
 //! command killed in between must not leave the new URL with the old credential. So that one is
 //! deleted first: the route then has none until the command is run again.
+//!
+//! A running daemon keeps the URLs it has loaded, so it loads the new ones before the new credential
+//! is stored. If it can't, that is not stored.
 
+use std::fmt::Display;
 use std::fs::{File, TryLockError};
+use std::io::ErrorKind;
 use std::path::Path;
 use std::time::{Duration, Instant};
+
+use latch_kernel::brand::APP_NAME;
+use tokio::net::UnixStream;
 
 use crate::add::AddError;
 use crate::config::{ConfigError, StatePaths, UserConfig};
 use crate::custody::CustodyError;
 use crate::custody::oauth::now_unix_ms;
 use crate::custody::refresh::{LOCK_RETRY, lock_file};
+use crate::daemon::inbox;
+use crate::daemon::ipc::{CtlRequest, CtlResponse, IpcError, send_ctl};
 use crate::store::{Store, StoreError};
 
-/// How long to wait for a refresh or a move of one of the logins: past the provider's time to
-/// answer, and less than a sender waits for `latch receive` to say what it took.
-const LOCK_WAIT: Duration = Duration::from_secs(25);
+/// The longest all of it waits: less than a sender waits for `latch receive` to say what it took.
+/// What the daemon does not use of it is for a refresh or a move of one of the logins, and is past
+/// the provider's time to answer.
+const WAIT: Duration = Duration::from_secs(28);
+/// How long the daemon may take to answer. One that is away while it changes builds is looked for
+/// for a little less.
+const ANSWER: Duration = Duration::from_secs(6);
 
 /// A route and its account.
 type Account = (String, [u8; 16]);
 
+/// The routes whose new URL is saved, and in use by the daemon, but not yet their credential.
+#[derive(Debug)]
+pub(crate) struct Moved(Vec<String>);
+
+impl Moved {
+    /// The error for a credential that could not be stored after all.
+    pub(crate) fn not_stored(&self, why: impl Display) -> AddError {
+        let routes: Vec<_> = self.0.iter().map(|route| format!("'{route}'")).collect();
+        let left = match routes.as_slice() {
+            [] => "The new key or login was not stored".to_owned(),
+            [route] => format!("{route} has its new URL, but no key or login"),
+            _ => format!(
+                "{} have their new URL, but no key or login",
+                routes.join(", ")
+            ),
+        };
+        AddError::NotStored(format!("{why}. {left}. Do this again"))
+    }
+}
+
 /// Saves the config `after` in place of `before`. `routes` are those the caller stores a new
 /// credential for next. The old one of each whose URL changes is deleted first, and put back if
-/// the config is not saved.
+/// the config is not saved. A running daemon has loaded the new URLs when this returns.
 pub(crate) fn save_config<'a>(
     store: &mut Store,
     owner_id: [u8; 16],
     paths: &StatePaths,
     (before, after): (&UserConfig, &UserConfig),
     routes: impl IntoIterator<Item = &'a str>,
-) -> Result<(), AddError> {
+) -> Result<Moved, AddError> {
+    let start = Instant::now();
     let url = |config: &UserConfig, route: &str| config.routes.get(route)?.url.clone();
+    let mut moved = Moved(Vec::new());
     let mut moving = Vec::new();
     for route in routes {
-        if url(before, route) != url(after, route)
-            && let Some(account) = store.get_account(owner_id, route)?
-        {
-            moving.push((route.to_owned(), account.id));
+        if url(before, route) != url(after, route) {
+            moved.0.push(route.to_owned());
+            if let Some(account) = store.get_account(owner_id, route)? {
+                moving.push((route.to_owned(), account.id));
+            }
         }
     }
+    // First, so a daemon that is stuck changes nothing.
+    ask_daemon(paths, CtlRequest::Ping).map_err(AddError::DaemonStuck)?;
     // A refresh that ended between the two steps would lose the login the provider has rotated.
-    let _locks = lock_all(&paths.lock_dir, &moving, LOCK_WAIT)?;
+    let wait = WAIT.saturating_sub(start.elapsed() + ANSWER);
+    let locks = lock_all(&paths.lock_dir, &moving, wait)?;
     // On disk before anything is deleted, so a full disk changes nothing.
     let staged = after.stage(&paths.config_file)?;
-    delete_and(store, &moving, || UserConfig::commit(staged))
+    delete_and(store, &moving, || UserConfig::commit(staged))?;
+    drop(locks);
+    reload_daemon(paths).map_err(|why| {
+        moved.not_stored(format_args!(
+            "the running daemon did not load the new config ({why}). Run: {APP_NAME} up --restart"
+        ))
+    })?;
+    Ok(moved)
+}
+
+/// Has the daemon load the config, if one runs.
+pub(crate) fn reload_daemon(paths: &StatePaths) -> Result<(), String> {
+    ask_daemon(paths, CtlRequest::Reload)
+}
+
+/// Sends `request` to the daemon and waits a limited time for it to be done. With no daemon there
+/// is nothing to do. On a thread of its own, as some callers can't await.
+fn ask_daemon(paths: &StatePaths, request: CtlRequest) -> Result<(), String> {
+    let sock = paths.ctl_sock.clone();
+    let asked = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        runtime.block_on(async {
+            tokio::time::timeout(ANSWER, ask(&sock, &request))
+                .await
+                .unwrap_or_else(|_| Err(format!("no answer in {} seconds", ANSWER.as_secs())))
+        })
+    });
+    asked
+        .join()
+        .unwrap_or_else(|_| Err("could not ask it".to_owned()))
+}
+
+async fn ask(sock: &Path, request: &CtlRequest) -> Result<(), String> {
+    match send_ctl(sock, request).await {
+        // The routes were loaded. This is about the approval inbox alone.
+        Ok(CtlResponse::Error { code, .. }) if code == inbox::ERROR_CODE => Ok(()),
+        Ok(CtlResponse::Error { message, .. }) => Err(message),
+        Ok(_) => Ok(()),
+        // A daemon with too many callers waiting refuses a connection too.
+        Err(IpcError::DaemonUnavailable) => match UnixStream::connect(sock).await {
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
+                Ok(())
+            }
+            Err(e) => Err(e.to_string()),
+            Ok(_) => Err("it was starting".to_owned()),
+        },
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// Deletes what is stored for each account, then runs `save`. Puts it back if that fails.
@@ -110,10 +200,52 @@ fn lock_all(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::unwrap_used)]
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    use zeroize::Zeroizing;
+
     use super::*;
+    use crate::add::{AddApiKeySpec, add_api_key_route};
+    use crate::custody::crypto::MasterKey;
+    use crate::local_clone::{ClonedSecretEntry, LocalCloneBundle, apply_local_bundle};
     use crate::store::UpsertAccount;
+
+    /// A daemon at `paths` that answers each request with `answer`, or never, for `None`.
+    pub(crate) fn daemon(
+        paths: &StatePaths,
+        answer: impl Fn(&CtlRequest) -> Option<CtlResponse> + Send + 'static,
+    ) {
+        let listener = UnixListener::bind(&paths.ctl_sock).unwrap();
+        std::thread::spawn(move || {
+            let mut unanswered = Vec::new();
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                reader.read_line(&mut line).unwrap();
+                match answer(&serde_json::from_str(&line).unwrap()) {
+                    Some(reply) => {
+                        let reply = serde_json::to_string(&reply).unwrap();
+                        writeln!(stream, "{reply}").unwrap();
+                    }
+                    None => unanswered.push(stream),
+                }
+            }
+        });
+    }
+
+    pub(crate) fn done() -> Option<CtlResponse> {
+        let message = String::new();
+        Some(CtlResponse::Ok { message })
+    }
+
+    pub(crate) fn failed(code: &str) -> Option<CtlResponse> {
+        let (code, message) = (code.to_owned(), "no such luck".to_owned());
+        Some(CtlResponse::Error { code, message })
+    }
 
     fn config(routes: &[(&str, &str)]) -> UserConfig {
         let route = |(name, url): &(&str, &str)| {
@@ -127,6 +259,7 @@ mod tests {
         _dir: tempfile::TempDir,
         paths: StatePaths,
         store: Store,
+        key: MasterKey,
         owner: [u8; 16],
         accounts: Vec<Account>,
     }
@@ -143,6 +276,7 @@ mod tests {
                 _dir: dir,
                 paths,
                 store,
+                key: MasterKey::generate().unwrap(),
                 owner,
                 accounts: Vec::new(),
             };
@@ -163,14 +297,15 @@ mod tests {
                     now_ms: 1,
                 });
                 let id = account.unwrap().id;
-                let stored = home.store.put_or_cas_secret(id, None, route.as_bytes(), 1);
+                let sealed = home.key.seal(&id, route.as_bytes()).unwrap();
+                let stored = home.store.put_or_cas_secret(id, None, &sealed, 1);
                 stored.unwrap().stored().unwrap();
                 home.accounts.push((route.to_owned(), id));
             }
             home
         }
 
-        fn save(&mut self, after: &UserConfig, routes: &[&str]) -> Result<(), AddError> {
+        fn save(&mut self, after: &UserConfig, routes: &[&str]) -> Result<Moved, AddError> {
             let before = UserConfig::load(&self.paths.config_file).unwrap();
             let (store, owner) = (&mut self.store, self.owner);
             let routes = routes.iter().copied();
@@ -294,7 +429,7 @@ mod tests {
         let [a, b] = [0, 1].map(|n| lock_file(dir, home.accounts[n].1).unwrap());
         b.try_lock().unwrap();
         std::thread::scope(|scope| {
-            let all = scope.spawn(|| lock_all(dir, &home.accounts, LOCK_WAIT));
+            let all = scope.spawn(|| lock_all(dir, &home.accounts, WAIT));
             std::thread::sleep(Duration::from_millis(100));
             // Held for a moment at each try.
             let end = Instant::now() + Duration::from_secs(5);
@@ -304,5 +439,158 @@ mod tests {
             drop((a, b));
             assert_eq!(all.join().unwrap().unwrap().len(), 2);
         });
+    }
+
+    type Change = Box<dyn Fn() -> Result<(), String> + Send>;
+
+    /// `latch add` of a key for `moves` at another URL, and `latch restore` of a login for it.
+    fn stores(home: &Home) -> [(&'static str, Change); 2] {
+        let (paths, key) = (home.paths.clone(), home.key.clone());
+        let add = move || {
+            let spec = AddApiKeySpec {
+                route_key: "moves".to_owned(),
+                url: Some("https://add.example".to_owned()),
+                preset: None,
+                header_name: None,
+                header_prefix: None,
+            };
+            let secret = Zeroizing::new("sk-new".to_owned());
+            add_api_key_route(&paths, &key, &spec, secret).map_err(|e| e.to_string())
+        };
+        let (paths, key) = (home.paths.clone(), home.key.clone());
+        let restore = move || {
+            let config = config(&[("moves", "https://restore.example")]);
+            let login = ClonedSecretEntry {
+                route_key: "moves".to_owned(),
+                kind: "oauth2".to_owned(),
+                destination_origin: "https://restore.example".to_owned(),
+                issuer: None,
+                token_origin: None,
+                config_json: "{}".to_owned(),
+                secret_value: "a login".to_owned(),
+            };
+            let bundle = LocalCloneBundle {
+                version: 1,
+                created_at_ms: 1,
+                config_toml: toml::to_string(&config).unwrap(),
+                presets: std::collections::BTreeMap::new(),
+                static_secrets: Vec::new(),
+                oauth_routes: Vec::new(),
+                oauth_secrets: vec![login],
+                transfers: std::collections::HashMap::new(),
+            };
+            apply_local_bundle(&paths, &key, &bundle, false).map(|_| ())
+        };
+        [("add", Box::new(add)), ("restore", Box::new(restore))]
+    }
+
+    fn url_at(paths: &StatePaths) -> String {
+        let config = UserConfig::load(&paths.config_file).unwrap();
+        config.routes["moves"].url.clone().unwrap()
+    }
+
+    /// Until it has loaded the new URL, the daemon sends whatever is stored to the old one.
+    #[test]
+    fn the_daemon_has_the_new_url_before_the_new_credential_is_stored() {
+        let home = Home::new(&config(&[("moves", "https://a.example")]), &[]);
+        let (loaded, loads) = std::sync::mpsc::channel();
+        let (paths, id) = (home.paths.clone(), home.accounts[0].1);
+        daemon(&home.paths, move |request| {
+            if matches!(request, CtlRequest::Reload) {
+                let store = Store::open(&paths.db_file).unwrap();
+                let stored = store.get_secret(id).unwrap().is_some();
+                loaded.send((url_at(&paths), stored)).unwrap();
+            }
+            done()
+        });
+        for (name, store) in stores(&home) {
+            store().unwrap();
+            let url = format!("https://{name}.example");
+            let loads: Vec<_> = loads.try_iter().collect();
+            assert_eq!(loads, [(url, false)], "{name}");
+            assert!(home.has("moves"), "{name}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_stored_for_a_daemon_that_keeps_the_old_url() {
+        let home = Home::new(&config(&[("moves", "https://a.example")]), &[]);
+        daemon(&home.paths, |request| match request {
+            CtlRequest::Reload => failed("reload_failed"),
+            _ => done(),
+        });
+        for (name, store) in stores(&home) {
+            let said = store().unwrap_err();
+            for part in ["no such luck", "'moves' has its new URL", "up --restart"] {
+                assert!(said.contains(part), "{name}: no {part} in: {said}");
+            }
+            assert!(!home.has("moves"), "{name}");
+        }
+    }
+
+    /// One that is stopped or stuck. No command may wait for it without end.
+    #[test]
+    fn a_daemon_that_never_answers_is_not_waited_for() {
+        let silent_to = |reload_only: bool| {
+            let home = Home::new(&config(&[("moves", "https://a.example")]), &[]);
+            daemon(&home.paths, move |request| {
+                let answers = reload_only && matches!(request, CtlRequest::Ping);
+                answers.then(done).flatten()
+            });
+            home
+        };
+        std::thread::scope(|scope| {
+            for reload_only in [false, true] {
+                for which in [0, 1] {
+                    scope.spawn(move || {
+                        let home = silent_to(reload_only);
+                        let (name, store) = &stores(&home)[which];
+                        let start = Instant::now();
+                        let said = store().unwrap_err();
+                        assert!(start.elapsed() < ANSWER * 2, "{name}");
+                        assert!(said.contains("no answer in 6 seconds"), "{name}: {said}");
+                        // One that did not answer at first leaves all as it was.
+                        let unchanged = url_at(&home.paths) == "https://a.example";
+                        assert_eq!(unchanged, !reload_only, "{name}: {said}");
+                        assert_eq!(said.contains("nothing was changed"), unchanged, "{said}");
+                        assert_eq!(home.has("moves"), unchanged, "{name}: {said}");
+                    });
+                }
+            }
+        });
+    }
+
+    /// No daemon, one that crashed and left its socket, and one whose approval inbox alone failed.
+    #[test]
+    fn a_daemon_that_holds_no_old_url_stops_nothing() {
+        for case in ["none", "crashed", "inbox"] {
+            let home = Home::new(&config(&[("moves", "https://a.example")]), &[]);
+            match case {
+                "crashed" => drop(UnixListener::bind(&home.paths.ctl_sock).unwrap()),
+                "inbox" => daemon(&home.paths, |request| match request {
+                    CtlRequest::Reload => failed(inbox::ERROR_CODE),
+                    _ => done(),
+                }),
+                _ => {}
+            }
+            for (name, store) in stores(&home) {
+                store().unwrap();
+                assert!(home.has("moves"), "{case}: {name}");
+            }
+        }
+    }
+
+    /// A disk that fills up after the config is saved.
+    #[test]
+    fn a_credential_that_cannot_be_stored_names_its_route() {
+        let home = Home::new(&config(&[("moves", "https://a.example")]), &[]);
+        home.forbid("INSERT");
+        for (name, store) in stores(&home) {
+            let said = store().unwrap_err();
+            for part in ["disk is full", "'moves' has its new URL", "Do this again"] {
+                assert!(said.contains(part), "{name}: no {part} in: {said}");
+            }
+            assert!(!home.has("moves"), "{name}");
+        }
     }
 }

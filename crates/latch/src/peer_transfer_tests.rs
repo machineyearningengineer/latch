@@ -3,6 +3,8 @@
 
 use super::*;
 use crate::config::UserConfig;
+use crate::custody::new_url::tests::{daemon, done, failed};
+use crate::daemon::ipc::{CtlRequest, CtlResponse};
 use crate::store::UpsertAccount;
 
 const CODE: &str = "482-910";
@@ -264,4 +266,40 @@ async fn a_key_held_as_a_login_goes_back() {
     let url = |route: &str| config.routes[route].url.clone().unwrap();
     assert_eq!(url("linear"), "https://own.example");
     assert_eq!(url("openai"), "https://api.example");
+}
+
+type Answer = Box<dyn Fn(&CtlRequest) -> Option<CtlResponse> + Send>;
+
+/// A receiver whose daemon still has the old URL stores no login, so it must not say it took it.
+#[tokio::test]
+async fn a_receiver_whose_daemon_keeps_the_old_url_gives_the_login_back() {
+    let stuck = |request: &CtlRequest| match request {
+        CtlRequest::Reload => None,
+        _ => done(),
+    };
+    let fails = |request: &CtlRequest| match request {
+        CtlRequest::Reload => failed("reload_failed"),
+        _ => done(),
+    };
+    let answers: [Answer; 3] = [
+        Box::new(fails),
+        Box::new(stuck),
+        Box::new(|_: &CtlRequest| None),
+    ];
+    for answer in answers {
+        let (from, to) = (Laptop::with_secrets(), Laptop::with_secrets());
+        let config = std::fs::read_to_string(&to.paths.config_file).unwrap();
+        let config = config.replace("https://mcp.example", "https://old.example");
+        std::fs::write(&to.paths.config_file, config).unwrap();
+        daemon(&to.paths, answer);
+        let (sent, received) = send(&from, &to).await;
+        let err = sent.unwrap_err();
+        assert!(!received);
+        assert!(err.contains("did not take it"), "{err}");
+        assert!(from.has("linear") && from.holds_none(), "{err}");
+        // Its own login stays only with the URL that is for.
+        let config = UserConfig::load(&to.paths.config_file).unwrap();
+        let old = config.routes["linear"].url.as_deref() == Some("https://old.example");
+        assert_eq!(to.has("linear"), old);
+    }
 }

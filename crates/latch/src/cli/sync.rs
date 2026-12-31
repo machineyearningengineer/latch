@@ -10,7 +10,6 @@ use std::time::Duration;
 use latch_kernel::brand;
 use zeroize::Zeroizing;
 
-use super::reload_running;
 use super::revoke::HANDOFF_DIR;
 use crate::add::{ApiKeySecret, read_hidden_tty_secret};
 use crate::cli::hub::flag_value;
@@ -482,7 +481,7 @@ pub async fn cmd_local_backup(args: &[String]) -> ExitCode {
 }
 
 /// Handles `latch restore <file> [--replace] [--passphrase-file <path> | --passphrase-env <VAR>] [--json]`.
-pub async fn cmd_local_restore(args: &[String]) -> ExitCode {
+pub fn cmd_local_restore(args: &[String]) -> ExitCode {
     if let Err(err) = ensure_not_inside_lease() {
         eprintln!("error: {err}");
         return ExitCode::from(2);
@@ -512,7 +511,6 @@ pub async fn cmd_local_restore(args: &[String]) -> ExitCode {
     };
     match restore_local_backup(&PathBuf::from(&in_file), &passphrase, &paths, &mk, replace) {
         Ok(report) => {
-            reload_running(&paths).await;
             print_restore_report(&report, as_json);
             ExitCode::SUCCESS
         }
@@ -645,7 +643,6 @@ pub async fn cmd_receive(args: &[String]) -> ExitCode {
     };
     match receive_peer_transfer(&target, &paths, &mk, replace).await {
         Ok(report) => {
-            reload_running(&paths).await;
             print_restore_report(&report, as_json);
             if report.oauth_refused.is_empty() {
                 return ExitCode::SUCCESS;

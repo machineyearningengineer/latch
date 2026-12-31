@@ -25,6 +25,8 @@ use crate::pipe::http_proxy::stalled::{StreamExecutor, until_stalled};
 use crate::pipe::http_proxy::{HttpProxyState, ProxyBody};
 
 const FILE: &str = "inbox.json";
+/// The code of an error about the inbox alone. A reload that gives it has loaded the routes.
+pub(crate) const ERROR_CODE: &str = "inbox";
 /// The inbox's port, on loopback and on the tailnet. Relay's viewer has 443 and a Hub 8443.
 pub(crate) const PORT: u16 = 4732;
 
