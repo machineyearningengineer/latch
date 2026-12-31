@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::config::UserConfig;
+use crate::local_clone::ClonedSecretEntry;
 use crate::store::UpsertAccount;
 
 const CODE: &str = "482-910";
@@ -151,15 +152,16 @@ async fn an_older_sender_keeps_its_login() {
             text(&line(&mut peer).await["confirm_a_b64"]),
             session.confirm_a
         );
-        // The version before sent the login with nothing to name its transfer. An archive still
-        // has it so.
-        let opts = LocalExportOptions {
-            route_filter: Vec::new(),
-            move_oauth: true,
-        };
-        let (prepared, _) =
+        // The version before sent the login with nothing to name its transfer.
+        let opts = LocalExportOptions::default();
+        let (mut prepared, _) =
             prepare_local_bundle(&old.paths, &old.key, &opts, ExportTo::Archive).await?;
-        assert_eq!(prepared.bundle.oauth_secrets.len(), 1);
+        let login = ClonedSecretEntry {
+            route_key: "linear".to_owned(),
+            kind: "oauth2".to_owned(),
+            ..prepared.bundle.static_secrets[0].clone()
+        };
+        prepared.bundle.oauth_secrets.push(login);
         let bundle = seal(&session.session_key, PEER_CONTEXT, &prepared.bundle)?;
         write_json_line(peer.get_mut(), &bundle).await?;
         Ok::<_, String>(line(&mut peer).await)

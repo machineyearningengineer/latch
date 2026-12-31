@@ -5,6 +5,8 @@
 //! `LATCH-LOCAL-V1` backup archives, or `LATCH-HUB-DR-V1` Hub backups.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::os::unix::fs::PermissionsExt;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::SigningKey;
@@ -12,7 +14,7 @@ use latch::config::StatePaths;
 use latch::custody::crypto::MasterKey;
 use latch::grant_bundle::PortableGrant;
 use latch::local_clone::restore_local_backup;
-use latch::store::Store;
+use latch::store::{Store, UpsertAccount};
 use latch_kernel::{PublicKeyBytes, RouteKey, decode_lease_chain, encode_lease_chain};
 
 /// Immutable v1 `LeaseChain` (root + 1 caveat, budget $1.00, read-only, route `openai`).
@@ -20,6 +22,11 @@ const GOLDEN_LEASE_CHAIN_V1: &str = "TENIMQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE
 
 /// Immutable `LATCH-LOCAL-V1` encrypted archive (passphrase: `"golden-passphrase-v1"`).
 const GOLDEN_LOCAL_V1: &str = "TEFUQ0gtTE9DQUwtVjEAAFpaWlpaWlpaWlpaWlpaWlqlpaWlpaWlpaWlpaWKsQXHWUkJ_P-f__Ww3iA_ATDxcrdokq6mR2I9nrQS9a8kuz2JgtsvLV2DAtFdmMsu2ey2LHFuZTuK7kk7GgE5zRGRZ1ZUAd3T7sKySTkx9Y46voVOhq_lq2LFJU9Q_mDLud4GDKA9adkob6epHBLH6u9RBEJj2qaKzfJDkarILHz_9c9VMg14xaN-nZh9untX5SHBu7QvRi1aLoyx1Q6bUbcUrp9jPvO_UhjoKjhHZsIOjl5YJtLEWHpR6pGDgSm0hZvAQv6CDHHp1R8myGwVK5KhmkyPe9n9KEEp_dxUw3YXX8HNG1WFL7PBU6azs8A4S8PSygC7IKdSJmDvC5VRZWwMG5UhP7OoCPePifvtccY0dBRUYauc6Q-XTTyuiJRYegv6ydyqlB1EJUgxvyn4RisGcC6Qx7DJfUGGgBt9RS_SrsyVxD36fSVLZrmkX6yqrh54wu-Mni3wkNLEcPk8ombd1vGXJobJjji4FtXKQp-jYbNSDLky7CQK1eZKHkFgDLTrw7IUVrLFSvpMVwbgLU_s_TvT9RKeoGo4jcKK4UWY5p5N3rb_yITKtdp1flTd-RGHEhBf5w";
+
+/// Immutable `LATCH-LOCAL-V1` archive from when `latch backup --move-oauth` put logins in it
+/// (passphrase: `"golden-passphrase-v1"`): a login for `linear`, an API key for `openai`, and an
+/// API key for `rekinded`, whose kind was changed to `oauth2` before it was archived as a login.
+const GOLDEN_LOCAL_V1_WITH_LOGINS: &str = "TEFUQ0gtTE9DQUwtVjEAAHqpbChk3wWhnOfLUxX6iRQLhNdVG3EJ2Cf3wO1wjA4mFqzPGurE_q-VxzgYfncJ8T8be5QvxyX_rbWVJYtY4-WpB8N_vtKPKoWN6i37zcIMrPaaRTcQd2HutdGK_GUkkRNgj6HrBPVXBf-BG27xdsuZ35SLUGNVLloRhFtgSQnikU1TxzX1r3HSncPr4mn-8z3ldcVTYVjkfHGY6Gjs-35NhyA-j9iyT47gJ-0EEljvXquuUsHWLGPkD9uWDjR-Yfx0FD2S7_yCX8wH6Caos4Qj9E-F6y7Xa_Nbs6yyvjtQkl09SM_O9GKak2JxFwSpw6Jork24lSkOQxeKIHFXsw-N_nxJIX8eqOmwsJimGmntmA-xnTL-ou3OfgKNYdjAcLvg7Nzn_ltiKll_VKwJNHZfMXw7LE9cWsYG5l5ECNtxFXbmqOjo9pETPn-xRGPLiAye_nkHxA4wj2jBtLm0TvWAHNh5f7mVetJn4NTnjlW3qzh9ZBoA_-LBzbOghDywi42UL-HgrD4HfmxBB9jqcX4rkJV7vAZAvWk4uH54YYkBnveeG93cYIfQTZotDBsvIwOTa4xxIKKSErvrTgK1X068qtCTEmst9evQRWzt8enKeuR2Z1RNQSiQ_Kg590wpcqjCbAoFxAT65wq0DaStAqVPQGvlAK4jJ87MfjcYGqW6Zj7wNMgGrcwqnHR2f8WpQl-uok_yacpAFVinmjvmiIanpqoBLxvBM5WyI0Zcysx0ZaJ06-sPKZUOr2LmP3bfijTaGWRQ7MAJbPEsyAADxPalPYLOizpTQ9PjzhtfxWiXcuOG_0EyiuqPOyvltgHjTeXSxWyAYvWo0TPn74UPyIH03vZ9BrjM8lMV_ht8vWgH_pn-FQ3PPEzzxtXEF17LFNGt5eusT7OavLSL6dPw9N1ThZ5GKl1Aofw362cb5jRNpFtDU9fdP0CT9Mp3vAQ9F4JTgq4eQGD0ZXvsKkb6y1joMgTaLUSd4rRRbE_r7EikdeMsMb4ds39HJT7UDAyp4n_8nYli6GmTj2P9kdtpLcs9Wau688ZJyeQw_SXLPoSSF8_idPiJpyfZFGkbBzqOaIjR4PX1qJBZMAgGZJNGieQ5t49sJNdXswml-odSHphW2ienSenimYJ1cwS4Z6Iav1p6sdYKEsgOucU2_MChLr_QQNcHh7Jvn0FSx8auIciQxHwxdzpXiTw8YVuYIrZ-HBY1O5zAmRTs_ocn7eh9XPEdOvHfDVsY5RnfQzXeqkD_P8hPAgQYaQ9Pi-MIVc9Pg7ACRDFuEDEkmP2LrAljB9TnOr201Bg2PDVpPCZkZOMCGZIV-u9gmiYAMZZ_ONrQWCCDONJXUHq3Z00ljBZafcyHh6BliZkD7b9yoMP0t9_ne__VcGpbH_kECBNHsj1L5lIflzFfOodmxAV1TJA5oQ9T10P_jjMxMPIumSvBkO1tnmAw-VE_F_RSwuAdCe35icnzTeT941rW_FNNywWQfbxuT9PeeBbQJVwwNhRfdzJqEbmgddj4wnA3eyXTEHiANOS2rP0TvPbWDuwgJcBrgCg9wee7k077evDAvnPgkN5VXzh7LJegu_bPfp-a25Dfrjtga9NvQO62XYehuRgjbRW3gCaruB8YUsDKb4176KahSe4fCnXh_5QOlVo8oTESZP3ByMqzrbTReQ7f4DxSyeMXcEQZ6HM8j-WuF8vk4YNP5xlKDW-BQ0hWqy_gwHC6lP6oZ9T64E3bYkZewdupYXEgq2nzALmxX4LGm-q6aiZZQ1tq4dZeWpsYtShIYOeFKOpE58Zaqi_qjBopYYLAOXNBrFYTVGeUOvzl82yoeGPVLKilmf8qTCkVrZxTmN5ItWcezg";
 
 /// Immutable `LATCH-HUB-DR-V1` archive written before it carried the OIDC
 /// issuer (passphrase: `"golden-hub-passphrase-v1"`, empty database).
@@ -114,6 +121,86 @@ fn golden_v1_local_backup_archive_restores() {
     let plain = mk.unseal(&acct.id, &sec.ciphertext).unwrap();
     assert!(String::from_utf8_lossy(plain.as_slice()).contains("sk-golden-123"));
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Its login is left in the archive and named, so no two machines get it from there, and one this
+/// machine has already stays. All else is restored.
+#[test]
+fn golden_v1_local_backup_with_logins_restores_all_else() {
+    let tmp = tempfile::tempdir().unwrap();
+    let archive = tmp.path().join("golden.latch");
+    let raw = URL_SAFE_NO_PAD.decode(GOLDEN_LOCAL_V1_WITH_LOGINS).unwrap();
+    std::fs::write(&archive, &raw).unwrap();
+    let mk = MasterKey::from_bytes([0x42u8; 32]);
+
+    for (name, own_login) in [("b", None), ("c", Some(b"own login"))] {
+        let home = tmp.path().join(name);
+        let paths = StatePaths::from_root(home.clone(), None);
+        paths.ensure_dirs().unwrap();
+        let key_file = home.join("k");
+        std::fs::write(&key_file, "42".repeat(32)).unwrap();
+        std::fs::set_permissions(&key_file, PermissionsExt::from_mode(0o600)).unwrap();
+        let mut store = Store::open(&paths.db_file).unwrap();
+        let owner_id = store.ensure_local_owner(1).unwrap();
+        if let Some(login) = own_login {
+            let account = store.upsert_account(&UpsertAccount {
+                owner_id,
+                route_key: "linear",
+                kind: "oauth2",
+                destination_origin: "https://mcp.linear.example",
+                issuer: None,
+                token_origin: None,
+                config_json: "{}",
+                now_ms: 1,
+            });
+            let id = account.unwrap().id;
+            let sealed = mk.seal(&id, login).unwrap();
+            let stored = store.put_or_cas_secret(id, None, &sealed, 1).unwrap();
+            stored.stored().unwrap();
+        }
+        let stored = |route: &str| {
+            let account = store.get_account(owner_id, route).unwrap()?;
+            let sealed = store.get_secret(account.id).unwrap()?;
+            let plain = mk.unseal(&account.id, &sealed.ciphertext).unwrap();
+            Some(String::from_utf8(plain.as_slice().to_vec()).unwrap())
+        };
+
+        // A script that reads only the JSON is told too.
+        for json in [&[][..], &["--json"]] {
+            let app = latch_kernel::brand::APP_NAME.to_ascii_uppercase();
+            let out = std::process::Command::new(env!("CARGO_BIN_EXE_latch"))
+                .arg("restore")
+                .arg(&archive)
+                .args(["--passphrase-env", "TEST_PASSPHRASE"])
+                .args(json)
+                .env(format!("{app}_HOME"), &home)
+                .env(format!("{app}_MASTER_KEY_FILE"), &key_file)
+                .env("TEST_PASSPHRASE", "golden-passphrase-v1")
+                .output()
+                .unwrap();
+            let (said, warned) = (
+                String::from_utf8(out.stdout).unwrap(),
+                String::from_utf8(out.stderr).unwrap(),
+            );
+            assert!(out.status.success(), "{warned}");
+            assert!(warned.contains("not restored: linear."), "{warned}");
+            assert!(!format!("{said}{warned}").contains("golden-"), "{said}");
+            if json.is_empty() {
+                assert!(said.contains("login linear"), "{said}");
+            } else {
+                let report: serde_json::Value = serde_json::from_str(&said).unwrap();
+                assert_eq!(report["oauth_refused"], serde_json::json!(["linear"]));
+                assert_eq!(report["oauth_reauth_needed"], serde_json::json!(["linear"]));
+            }
+            assert_eq!(
+                stored("linear").as_deref().map(str::as_bytes),
+                own_login.map(|l| &l[..])
+            );
+            assert!(stored("openai").unwrap().contains("sk-golden-openai"));
+            assert!(stored("rekinded").unwrap().contains("sk-golden-rekinded"));
+        }
+    }
+    assert_eq!(std::fs::read(&archive).unwrap(), raw);
 }
 
 #[test]

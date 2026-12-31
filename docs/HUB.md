@@ -240,7 +240,7 @@ latch login linear --hub team --url https://mcp.linear.app/mcp
 latch pull team
 
 # 4. Laptop-to-laptop cloning (no always-on Hub needed):
-#    Static API keys + config + presets copy cleanly; OAuth routes stay per-machine unless --move-oauth
+#    Static API keys + config + presets copy cleanly; OAuth logins stay per-machine; only send --move-oauth moves them
 latch backup laptop.latch                               # encrypted 0600 archive
 latch restore laptop.latch                              # re-seals under target's own Keychain
 

@@ -6,9 +6,11 @@
 //! - By default (`move_oauth = false`), config, scopes, profiles, custom presets, and static
 //!   `api-key` secrets are copied, while `oauth2` tokens are intentionally omitted so the target
 //!   machine runs `latch login <route>` for its own independent provider session.
-//! - With `move_oauth = true` (old laptop -> new laptop migration), `oauth2` tokens are included.
-//!   A peer transfer fences each first and deletes it once the receiver says it took it; a backup
-//!   deletes them once the archive is written (`custody/moving.rs`).
+//! - With `move_oauth = true` (old laptop -> new laptop migration), a peer transfer includes
+//!   `oauth2` tokens. It fences each first and deletes it once the receiver says it took it
+//!   (`custody/moving.rs`).
+//! - An archive never has them, as two machines can restore it. One from an earlier version may:
+//!   its tokens are left in it, and named.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::num::NonZeroU32;
@@ -40,6 +42,9 @@ const NONCE_LEN: usize = 12;
 const PBKDF2_ITERS: u32 = 210_000;
 const MAX_PRESETS: usize = 32;
 const MAX_PRESET_BYTES: usize = 64 * 1024;
+
+/// Why `latch backup --move-oauth` does nothing.
+pub(crate) const NO_LOGIN_IN_BACKUP: &str = "a backup can't move a login: two machines could restore it, and a login works on one only. Nothing was written or deleted. Move logins with `latch send --move-oauth`, or back up without --move-oauth and log in again after the restore";
 
 /// Portable secret entry inside a [`LocalCloneBundle`].
 #[derive(Clone, Serialize, Deserialize)]
@@ -115,7 +120,8 @@ pub struct LocalRestoreReport {
     pub static_keys_sealed: usize,
     pub oauth_restored: Vec<String>,
     pub oauth_reauth_needed: Vec<String>,
-    /// Sent by a version that can't move a login safely, and not stored.
+    /// Sent by a version that can't move a login safely, or in an archive from one, and not
+    /// stored.
     #[serde(default)]
     pub oauth_refused: Vec<String>,
     pub presets_restored: usize,
@@ -151,8 +157,8 @@ pub(crate) fn exported_config(
     Ok(cfg)
 }
 
-/// Reads what is exported, OAuth tokens included if they move. Those stay locked in the returned
-/// [`Moving`], so none is refreshed before the move is settled, and are fenced for a peer.
+/// Reads what is exported, OAuth tokens included if they move to a peer. Those stay locked in the
+/// returned [`Moving`], so none is refreshed before the move is settled, and are fenced.
 pub(crate) async fn prepare_local_bundle(
     paths: &StatePaths,
     master_key: &MasterKey,
@@ -160,18 +166,17 @@ pub(crate) async fn prepare_local_bundle(
     to: ExportTo<'_>,
 ) -> Result<(PreparedBundle, Moving), String> {
     let cfg = exported_config(paths, opts)?;
-    let mut moving = if opts.move_oauth {
-        Moving::lock(paths, cfg.routes.keys()).await?
-    } else {
-        Moving::default()
+    let mut moving = match to {
+        ExportTo::Peer(_) if opts.move_oauth => Moving::lock(paths, cfg.routes.keys()).await?,
+        _ => Moving::default(),
     };
     moving.refuse_keys(paths, master_key)?;
     match to {
-        ExportTo::Archive => moving.skip_fenced(paths)?,
+        ExportTo::Archive => {}
         ExportTo::Peer(Ok(destination)) => moving.fence(paths, destination)?,
         ExportTo::Peer(Err(reason)) => moving.decline(reason),
     }
-    match read_local_bundle(paths, master_key, &cfg, &mut moving) {
+    match read_local_bundle(paths, master_key, &cfg, &moving) {
         Ok(prepared) => Ok((prepared, moving)),
         Err(e) => {
             let unsent = moving.unsent();
@@ -185,7 +190,7 @@ fn read_local_bundle(
     paths: &StatePaths,
     master_key: &MasterKey,
     cfg: &UserConfig,
-    moving: &mut Moving,
+    moving: &Moving,
 ) -> Result<PreparedBundle, String> {
     let config_toml = toml::to_string_pretty(cfg).map_err(|e| e.to_string())?;
 
@@ -261,8 +266,6 @@ fn read_local_bundle(
                 }
                 if let Some(fence) = fence {
                     transfers.insert(route_key.clone(), fence.transfer_id);
-                    oauth_secrets.push(entry);
-                } else if moving.copies(acct.id, &sealed) {
                     oauth_secrets.push(entry);
                 } else if ApiKeySecret::is_in(secret_str.as_bytes()) {
                     keys_skipped.push(route_key.clone());
@@ -475,11 +478,13 @@ pub async fn create_local_backup(
     out_file: &Path,
     opts: &LocalExportOptions,
 ) -> Result<LocalExportReport, String> {
+    if opts.move_oauth {
+        return Err(NO_LOGIN_IN_BACKUP.to_owned());
+    }
     if passphrase.len() < 12 {
         return Err("passphrase must be at least 12 characters".to_owned());
     }
-    let (prepared, moving) =
-        prepare_local_bundle(paths, master_key, opts, ExportTo::Archive).await?;
+    let (prepared, _) = prepare_local_bundle(paths, master_key, opts, ExportTo::Archive).await?;
     let plaintext = Zeroizing::new(
         serde_json::to_vec(&prepared.bundle).map_err(|e| format!("encode failed: {e}"))?,
     );
@@ -525,13 +530,11 @@ pub async fn create_local_backup(
         let _ = std::fs::set_permissions(out_file, std::fs::Permissions::from_mode(0o600));
     }
 
-    let (oauth_moved, oauth_not_moved) = moving.delete_copied(paths);
-
     Ok(LocalExportReport {
         routes_exported: count_routes_in_toml(&prepared.bundle.config_toml),
         static_keys_exported: prepared.bundle.static_secrets.len(),
-        oauth_moved,
-        oauth_not_moved,
+        oauth_moved: Vec::new(),
+        oauth_not_moved: Vec::new(),
         oauth_skipped: prepared.oauth_skipped,
         keys_skipped: prepared.keys_skipped,
         presets_exported: prepared.bundle.presets.len(),
@@ -579,9 +582,25 @@ pub fn restore_local_backup(
             })?,
     );
 
-    let bundle: LocalCloneBundle =
+    let mut bundle: LocalCloneBundle =
         serde_json::from_slice(&plaintext).map_err(|e| format!("corrupted bundle JSON: {e}"))?;
-    apply_local_bundle(target_paths, target_master_key, &bundle, replace_config)
+
+    // An earlier version put logins in archives. Another machine may have restored this one. It
+    // also archived an API key as a login if its route's kind had changed; that can be copied.
+    let mut logins = Vec::new();
+    bundle.oauth_secrets.retain(|entry| {
+        let is_key = ApiKeySecret::is_in(entry.secret_value.as_bytes());
+        if !is_key {
+            logins.push(entry.route_key.clone());
+            if !bundle.oauth_routes.contains(&entry.route_key) {
+                bundle.oauth_routes.push(entry.route_key.clone());
+            }
+        }
+        is_key
+    });
+    let mut report = apply_local_bundle(target_paths, target_master_key, &bundle, replace_config)?;
+    report.oauth_refused = logins;
+    Ok(report)
 }
 
 fn derive_passphrase_key(passphrase: &[u8], salt: &[u8]) -> Result<Zeroizing<[u8; 32]>, String> {

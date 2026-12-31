@@ -23,8 +23,8 @@ use crate::hub::custody_sync::{
     CredentialKind, PushRouteSpec, pull_hub_metadata, push_routes_to_hub, push_single_route_to_hub,
 };
 use crate::local_clone::{
-    LocalExportOptions, create_local_backup, receive_peer_transfer, restore_local_backup,
-    start_peer_transfer_server,
+    LocalExportOptions, NO_LOGIN_IN_BACKUP, create_local_backup, receive_peer_transfer,
+    restore_local_backup, start_peer_transfer_server,
 };
 use crate::presets::PresetRegistry;
 use crate::process::ensure_not_inside_lease;
@@ -394,22 +394,25 @@ pub async fn cmd_login_to_hub(
     }
 }
 
-/// Handles `latch backup <file> [--route <r>...] [--move-oauth] [--passphrase-file <path> | --passphrase-env <VAR>] [--json]`.
+/// Handles `latch backup <file> [--route <r>...] [--passphrase-file <path> | --passphrase-env <VAR>] [--json]`.
 pub async fn cmd_local_backup(args: &[String]) -> ExitCode {
     if let Err(err) = ensure_not_inside_lease() {
         eprintln!("error: {err}");
+        return ExitCode::from(2);
+    }
+    if args.iter().any(|a| a == "--move-oauth") {
+        eprintln!("error: {NO_LOGIN_IN_BACKUP}");
         return ExitCode::from(2);
     }
     let Some(out_file) =
         first_positional(args, &["--route", "--passphrase-file", "--passphrase-env"])
     else {
         eprintln!(
-            "usage: {} backup <out.latch> [--route <r>...] [--move-oauth] [--passphrase-file <0600-path> | --passphrase-env <VAR>] [--json]",
+            "usage: {} backup <out.latch> [--route <r>...] [--passphrase-file <0600-path> | --passphrase-env <VAR>] [--json]",
             brand::APP_NAME
         );
         return ExitCode::from(2);
     };
-    let move_oauth = args.iter().any(|a| a == "--move-oauth");
     let as_json = args.iter().any(|a| a == "--json");
     let route_filter = collect_repeated_flag(args, "--route");
     let passphrase = match resolve_passphrase(args, "backup passphrase (min 12 chars)") {
@@ -433,7 +436,7 @@ pub async fn cmd_local_backup(args: &[String]) -> ExitCode {
         &PathBuf::from(&out_file),
         &LocalExportOptions {
             route_filter,
-            move_oauth,
+            move_oauth: false,
         },
     )
     .await
@@ -453,25 +456,16 @@ pub async fn cmd_local_backup(args: &[String]) -> ExitCode {
                     report.static_keys_exported,
                     report.presets_exported
                 );
-                if !report.oauth_moved.is_empty() {
-                    println!(
-                        "  moved OAuth custody (scrubbed locally): {}",
-                        report.oauth_moved.join(", ")
-                    );
-                    eprintln!(
-                        "warning: restore this archive on one machine only, then delete it. Two machines that restore it refresh the same token, and the provider may end the login on both"
-                    );
-                }
                 if !report.oauth_skipped.is_empty() {
                     println!(
-                        "  OAuth routes omitted (re-auth on target with `{} login <route>`, or pass --move-oauth): {}",
-                        brand::APP_NAME,
-                        report.oauth_skipped.join(", ")
+                        "  Logins left out: {}. After a restore, run `{app} login <route>` for each, or move them with `{app} send --move-oauth`",
+                        report.oauth_skipped.join(", "),
+                        app = brand::APP_NAME
                     );
                 }
                 print_keys_skipped(&report.keys_skipped);
             }
-            moved_or_not(&report.oauth_not_moved)
+            ExitCode::SUCCESS
         }
         Err(e) => {
             eprintln!("error: {e}");
@@ -512,6 +506,13 @@ pub fn cmd_local_restore(args: &[String]) -> ExitCode {
     match restore_local_backup(&PathBuf::from(&in_file), &passphrase, &paths, &mk, replace) {
         Ok(report) => {
             print_restore_report(&report, as_json);
+            if !report.oauth_refused.is_empty() {
+                eprintln!(
+                    "warning: this archive has logins, which were not restored: {}. Another machine may have restored them, and a login works on one only. A login already here is not replaced. Without one, run `{} login <route>`",
+                    report.oauth_refused.join(", "),
+                    brand::APP_NAME
+                );
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {

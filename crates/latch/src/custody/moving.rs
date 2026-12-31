@@ -1,5 +1,4 @@
-//! OAuth tokens on their way to another machine (`latch push`, `latch send --move-oauth`), or into
-//! an archive (`latch backup --move-oauth`).
+//! OAuth tokens on their way to another machine (`latch push`, `latch send --move-oauth`).
 //!
 //! Only one machine may refresh a token, as each refresh retires the token it was made with. A
 //! reply can be lost, so the source can't always tell whether the other machine has the token:
@@ -13,8 +12,7 @@
 //!    a newer credential for the route is put on the same Hub, which calls the transfer off.
 //!
 //! The account's refresh lock is held throughout, so requests wait for a move that ends soon.
-//! `spec/p2/p2.qnt` models this. An archive has no other side to ask: there the lock is held
-//! until this machine's copy is deleted, and #189 tracks the rest.
+//! `spec/p2/p2.qnt` models this. An archive has no other side to ask, so none has a token.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -393,33 +391,6 @@ impl Moving {
     pub(crate) fn copied(&self) -> Vec<String> {
         let copied = self.tokens.iter().filter(|t| t.copied.is_some());
         copied.map(|t| t.route.clone()).collect()
-    }
-
-    /// The archive has the copied tokens. Deletes this machine's copy of each, and says which
-    /// routes moved and which did not.
-    pub(crate) fn delete_copied(self, paths: &StatePaths) -> (Vec<String>, Vec<NotMoved>) {
-        let (mut moved, mut not_moved) = (Vec::new(), self.not_moved);
-        for token in self.tokens {
-            let Some(copied) = token.copied else { continue };
-            let deleted = Store::open(&paths.db_file)
-                .and_then(|store| store.delete_secret_if(token.account_id, &copied));
-            let reason = match deleted {
-                Ok(true) => {
-                    moved.push(token.route);
-                    continue;
-                }
-                Ok(false) => "the token stored here changed during the move, so it was kept. The archive has the earlier one".to_owned(),
-                Err(e) => format!(
-                    "this machine's copy could not be deleted: {e}. Delete the archive, or run `{APP_NAME} revoke {}` here before you restore it",
-                    token.route
-                ),
-            };
-            not_moved.push(NotMoved {
-                route: token.route,
-                reason,
-            });
-        }
-        (moved, not_moved)
     }
 }
 

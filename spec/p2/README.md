@@ -133,8 +133,6 @@ running Hub, or a second laptop's state.
 
 ## Known gaps
 
-- **Archives.** One from `latch backup --move-oauth` can be restored on two
-  machines (#189).
 - **A Hub restored from a backup** has forgotten later decisions. A repeated
   push then stores a token that the Hub had already taken and refreshed. The
   same holds for a Hub that goes back to a build without transfer IDs, if a
