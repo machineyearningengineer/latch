@@ -53,7 +53,7 @@ const MUTANTS = [
     "s' = moved(s, OPS.mapBy(o => if (s.ops.get(o).stage == \"unresolved\") { ...s.ops.get(o), stage: \"released\" } else s.ops.get(o)), s.now + 1),", 'init'],
 ]
 
-checkMutants({
+await checkMutants({
   label: 'P3',
   path: join(here, 'p3.qnt'),
   mutants: MUTANTS,

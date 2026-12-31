@@ -5,8 +5,7 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 ## [Unreleased]
 
 ### Fixed
-- An API key on a route that was changed to `oauth2`: `latch push` leaves it out and says so instead of stopping, unless it was asked for by name; a dry run finds it too; `latch backup` no longer calls it a login; and a laptop that is sent one as a login refuses it, so the sender keeps it.
-- `latch custody` and `latch doctor` name commands that work for a held login whose route is no longer `oauth2`.
+- `latch login --hub` and `latch add --hub` end the hold on an older login that a `latch push` to the same Hub left on this machine. Before, repeating that push replaced the newer credential with the older one (#229).
 
 ## [0.3.0] - 2026-12-26
 

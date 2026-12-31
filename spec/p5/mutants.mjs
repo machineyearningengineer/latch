@@ -221,7 +221,7 @@ const MUTANTS = [
 
 // The bounded windows' depth and step actions; spec/p5/README.md and p5.yml
 // use the same.
-checkMutants({
+await checkMutants({
   label: 'P5',
   path: join(here, 'p5.qnt'),
   mutants: MUTANTS,
