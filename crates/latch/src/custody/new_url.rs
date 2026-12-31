@@ -131,6 +131,13 @@ async fn ask(sock: &Path, request: &CtlRequest) -> Result<(), String> {
             Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
                 Ok(())
             }
+            // Too long a path for a socket. One there was made by a shorter name for its folder.
+            Err(e)
+                if e.kind() == ErrorKind::InvalidInput
+                    && matches!(sock.try_exists(), Ok(false)) =>
+            {
+                Ok(())
+            }
             Err(e) => Err(e.to_string()),
             Ok(_) => Err("it was starting".to_owned()),
         },
@@ -578,6 +585,21 @@ pub(crate) mod tests {
                 assert!(home.has("moves"), "{case}: {name}");
             }
         }
+    }
+
+    /// A home whose path is too long for a socket has no daemon, unless one was started by a
+    /// shorter name for that home.
+    #[test]
+    fn a_home_too_deep_for_a_socket_has_no_daemon() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let deep = dir.path().join("d".repeat(120));
+        let paths = StatePaths::from_root(deep.clone(), None);
+        paths.ensure_dirs().unwrap();
+        ask_daemon(&paths, CtlRequest::Ping).unwrap();
+        let short = dir.path().join("s");
+        std::os::unix::fs::symlink(&deep, &short).unwrap();
+        daemon(&StatePaths::from_root(short, None), |_| done());
+        ask_daemon(&paths, CtlRequest::Ping).unwrap_err();
     }
 
     /// A disk that fills up after the config is saved.

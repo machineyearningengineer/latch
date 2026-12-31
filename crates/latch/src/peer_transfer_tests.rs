@@ -16,7 +16,8 @@ struct Laptop {
 
 impl Laptop {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!("latch-peer-{}", uuid::Uuid::now_v7()));
+        // Unix socket paths are short on macOS, so this lives under /tmp.
+        let root = std::path::Path::new("/tmp").join(format!("lp-{}", uuid::Uuid::now_v7()));
         let paths = StatePaths::from_root(root, None);
         paths.ensure_dirs().unwrap();
         let key = MasterKey::generate().unwrap();
