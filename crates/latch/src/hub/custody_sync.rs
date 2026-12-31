@@ -500,9 +500,6 @@ pub async fn handle_custody_push(
                 Ok(decided) => decided,
                 Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
             };
-            if let Err(e) = receiving.replace(&parsed.cancel, now) {
-                return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-            }
             secret_sealed = true;
         }
 
