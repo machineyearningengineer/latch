@@ -8,8 +8,8 @@ use std::time::Duration;
 use latch_kernel::brand;
 use tokio::time::Instant;
 
-use crate::daemon::ipc::{DataRequest, DataResponse, is_daemon_alive, process_lives, send_data};
-use crate::process::scrubbed_command;
+use crate::daemon::ipc::{DataRequest, DataResponse, is_daemon_alive, send_data};
+use crate::process::{lives, scrubbed_command};
 
 /// How long a service manager lets latch stop before it kills it. The daemon and a Hub may take
 /// `REFRESH_DRAIN` to store a login the provider has already replaced. launchd's own limit is
@@ -115,7 +115,7 @@ async fn replaced(
     // The manager may return while the old daemon still stores a login. This asks for its process
     // and does not try the daemon's lock, which could stop the new one that is just taking it.
     let end = Instant::now() + STOP_TIMEOUT;
-    while previous.is_some_and(process_lives) && Instant::now() < end {
+    while previous.is_some_and(lives) && Instant::now() < end {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     for _ in 0..300 {
@@ -414,7 +414,7 @@ mod tests {
                 reader.read_line(&mut line).await.unwrap();
                 let pong = serde_json::to_string(&DataResponse::Pong {
                     schema: Some(crate::store::schema::SCHEMA_VERSION),
-                    pid: if process_lives(old_pid) { old_pid } else { 1 },
+                    pid: if lives(old_pid) { old_pid } else { 1 },
                     version: None,
                     ipc_protocol: Some(crate::compat::IPC_PROTOCOL_VERSION),
                 });
