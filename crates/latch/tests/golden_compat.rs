@@ -136,7 +136,7 @@ fn golden_v1_local_backup_with_logins_restores_all_else() {
     let mk = MasterKey::from_bytes([0x42u8; 32]);
     let own = r#"{"access_token":"own","refresh_token":"own","token_type":"Bearer","expires_at_ms":null,"scope":null,"client_id":"c","token_endpoint":"https://own.example","token_endpoint_auth_method":"none","issuer":"https://own.example"}"#;
 
-    for has in ["nothing", "logins", "held logins"] {
+    for has in ["nothing", "logins", "held logins", "logins for other URLs"] {
         let home = tmp.path().join(has);
         let paths = StatePaths::from_root(home.clone(), None);
         paths.ensure_dirs().unwrap();
@@ -147,6 +147,8 @@ fn golden_v1_local_backup_with_logins_restores_all_else() {
         let owner_id = store.ensure_local_owner(1).unwrap();
         let db = rusqlite::Connection::open(&paths.db_file).unwrap();
         db.execute_batch(MOVES_DDL).unwrap();
+        let mut config = String::new();
+        let elsewhere = has == "logins for other URLs";
         for (route_key, origin) in [
             ("linear", "https://mcp.linear.example"),
             ("rekinded", "https://rekinded.example"),
@@ -154,6 +156,12 @@ fn golden_v1_local_backup_with_logins_restores_all_else() {
             if has == "nothing" {
                 break;
             }
+            let origin = if elsewhere {
+                "https://own.example"
+            } else {
+                origin
+            };
+            config += &format!("[routes.{route_key}]\nkind = \"oauth2\"\nurl = \"{origin}/mcp\"\n");
             let account = store.upsert_account(&UpsertAccount {
                 owner_id,
                 route_key,
@@ -166,7 +174,7 @@ fn golden_v1_local_backup_with_logins_restores_all_else() {
             });
             let id = account.unwrap().id;
             let sealed = mk.seal(&id, own.as_bytes()).unwrap();
-            if has == "logins" {
+            if has != "held logins" {
                 let stored = store.put_or_cas_secret(id, None, &sealed, 1).unwrap();
                 stored.stored().unwrap();
             } else {
@@ -177,6 +185,7 @@ fn golden_v1_local_backup_with_logins_restores_all_else() {
                 .unwrap();
             }
         }
+        std::fs::write(&paths.config_file, config).unwrap();
         // What the route has, stored or held.
         let kept = |route: &str| {
             let account = store.get_account(owner_id, route).unwrap()?;
@@ -205,15 +214,23 @@ fn golden_v1_local_backup_with_logins_restores_all_else() {
                 String::from_utf8(out.stdout).unwrap(),
                 String::from_utf8(out.stderr).unwrap(),
             );
-            assert!(out.status.success(), "{warned}");
+            // Its own login does not go to the archive's URL either, unless a person says so.
+            assert_eq!(out.status.code(), Some(i32::from(elsewhere)), "{warned}");
+            assert_eq!(warned.contains("nobody was there to ask"), elsewhere);
             assert!(warned.contains("not restored: linear, notes."), "{warned}");
             assert!(!format!("{said}{warned}").contains("golden-"), "{said}");
             let key_left_out =
                 warned.contains("not restored, as their routes have a login here: rekinded");
             assert_eq!(key_left_out, has != "nothing", "{has}: {warned}");
+            // A route that keeps its URL keeps its login for it.
+            let to_log_in: &[&str] = if elsewhere {
+                &["notes"]
+            } else {
+                &["linear", "notes", "rekinded"]
+            };
             if json.is_empty() {
                 assert!(!said.contains("moved OAuth routes"), "{said}");
-                for route in ["linear", "rekinded", "notes"] {
+                for route in to_log_in {
                     assert!(said.contains(route), "{said}");
                 }
             } else {
@@ -230,7 +247,9 @@ fn golden_v1_local_backup_with_logins_restores_all_else() {
                 let mut needed: Vec<String> =
                     serde_json::from_value(report["oauth_reauth_needed"].clone()).unwrap();
                 needed.sort();
-                assert_eq!(needed, ["linear", "notes", "rekinded"]);
+                assert_eq!(needed, to_log_in);
+                let kept = report["url_kept"].as_array().unwrap();
+                assert_eq!(kept.len(), if elsewhere { 2 } else { 0 });
             }
             if has == "nothing" {
                 assert_eq!(kept("linear"), None);
@@ -239,6 +258,8 @@ fn golden_v1_local_backup_with_logins_restores_all_else() {
                 assert_eq!(kept("linear").unwrap(), own, "{has}");
                 assert_eq!(kept("rekinded").unwrap(), own, "{has}");
             }
+            let config = std::fs::read_to_string(&paths.config_file).unwrap();
+            assert_eq!(config.contains("linear.example"), !elsewhere, "{config}");
             assert_eq!(kept("notes"), None);
             assert!(kept("openai").unwrap().contains("sk-golden-openai"));
         }

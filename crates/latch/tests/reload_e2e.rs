@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used)]
 //! Real-binary checks that a running daemon loads a config that `latch restore` and `latch receive`
-//! save: a login that comes with a new URL must never go to the old one.
+//! save: a login that comes with a new URL must never go to the old one. And one that is here already
+//! must not go to a new URL that comes without a login, unless a person says so.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::Stdio;
@@ -19,7 +20,7 @@ use serde_json::{Value, json};
 mod serve_env;
 use serve_env::Env;
 
-/// An MCP server that notes the access token of each request.
+/// An MCP server that notes the access token of each request, empty if it has none.
 struct Server {
     url: String,
     seen: Arc<Mutex<Vec<String>>>,
@@ -47,7 +48,7 @@ impl Server {
 
 fn answer(mut stream: std::net::TcpStream, noted: &Mutex<Vec<String>>) -> Option<()> {
     let mut reader = BufReader::new(stream.try_clone().ok()?);
-    let mut len = 0;
+    let (mut len, mut token) = (0, String::new());
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).ok()? == 0 {
@@ -60,10 +61,11 @@ fn answer(mut stream: std::net::TcpStream, noted: &Mutex<Vec<String>>) -> Option
         let (name, value) = line.split_once(": ").unwrap_or((line, ""));
         match name.to_ascii_lowercase().as_str() {
             "content-length" => len = value.parse().ok()?,
-            "authorization" => noted.lock().unwrap().push(value.to_owned()),
+            "authorization" => value.clone_into(&mut token),
             _ => {}
         }
     }
+    noted.lock().unwrap().push(token);
     let mut body = vec![0; len];
     reader.read_exact(&mut body).ok()?;
     let msg: Value = serde_json::from_slice(&body).ok()?;
@@ -136,18 +138,42 @@ fn output(env: &Env, args: &[&str]) -> std::process::Output {
 }
 
 fn run(env: &Env, args: &[&str]) {
-    let out = output(env, args);
-    assert!(out.status.success(), "{args:?}: {out:?}");
-    let said = String::from_utf8_lossy(&out.stderr);
-    assert!(!said.contains("warning"), "{args:?}: {said}");
+    fine(&output(env, args));
 }
 
-/// A backup of `env` with its login.
-fn archive(env: &Env) -> String {
-    let archive = env.tmp.join("out.latch").display().to_string();
-    let out = output(env, &["backup", &archive, "--move-oauth", PASS[0], PASS[1]]);
+fn fine(out: &std::process::Output) {
     assert!(out.status.success(), "{out:?}");
-    archive
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!said.contains("warning"), "{said}");
+}
+
+/// `latch send` from `env`, and what the other machine receives it with.
+fn send(env: &Env, more: &[&str]) -> (std::process::Child, String) {
+    let mut send = env
+        .cmd()
+        .args(["send", "--bind", "127.0.0.1:0"])
+        .args(more)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let said = BufReader::new(send.stderr.take().unwrap()).lines();
+    let target = said.map_while(Result::ok).find_map(|line| {
+        let (_, target) = line.split_once(" receive ")?;
+        Some(target.to_owned())
+    });
+    (send, target.unwrap())
+}
+
+/// What `to` says as it receives all that `from` has, its login too. If `to` takes nothing, the
+/// login goes back, so this can be done again.
+fn receive(from: &Env, to: &Env) -> std::process::Output {
+    let (mut send, target) = send(from, &["--move-oauth"]);
+    let out = output(to, &["receive", &target]);
+    let sent = send.wait().unwrap();
+    assert_eq!(sent.success(), out.status.success(), "{out:?}");
+    out
 }
 
 /// The token stored for `web`, if any.
@@ -166,8 +192,8 @@ fn config(env: &Env) -> String {
     std::fs::read_to_string(env.state.join(latch_kernel::brand::CONFIG_FILE)).unwrap()
 }
 
-/// A machine whose daemon has used the old URL gets the new one, with its login, by `get`.
-fn the_new_login_goes_to_the_new_url(get: impl FnOnce(&Env, &Env)) {
+#[test]
+fn a_running_daemon_uses_a_received_url() {
     let (old, new) = (Server::new(), Server::new());
     let (from, to) = (home(&new.url, "new"), home(&old.url, "old"));
     run(&to, &["up"]);
@@ -176,7 +202,7 @@ fn the_new_login_goes_to_the_new_url(get: impl FnOnce(&Env, &Env)) {
     let seen = old.seen();
     assert!(seen.contains(&"Bearer old".to_owned()), "{seen:?}");
 
-    get(&from, &to);
+    fine(&receive(&from, &to));
     run(&to, &call);
     assert_eq!(old.seen(), [""; 0], "sent to the old URL");
     let seen = new.seen();
@@ -186,40 +212,32 @@ fn the_new_login_goes_to_the_new_url(get: impl FnOnce(&Env, &Env)) {
     );
 }
 
+/// A backup has no login, so these routes need none.
 #[test]
 fn a_running_daemon_uses_a_restored_url() {
-    the_new_login_goes_to_the_new_url(|from, to| {
-        run(to, &["restore", &archive(from), PASS[0], PASS[1]]);
-    });
-}
+    let (old, new) = (Server::new(), Server::new());
+    let (from, to) = (home(&new.url, "new"), home(&old.url, "old"));
+    for env in [&from, &to] {
+        run(env, &["revoke", "web"]);
+        let path = env.state.join(latch_kernel::brand::CONFIG_FILE);
+        std::fs::write(path, config(env).replace("oauth2", "http")).unwrap();
+    }
+    run(&to, &["up"]);
+    let call = ["mcp", "call", "web.look"];
+    run(&to, &call);
+    assert!(!old.seen().is_empty());
 
-#[test]
-fn a_running_daemon_uses_a_received_url() {
-    the_new_login_goes_to_the_new_url(|from, to| {
-        let mut send = from
-            .cmd()
-            .args(["send", "--move-oauth", "--bind", "127.0.0.1:0"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let said = BufReader::new(send.stderr.take().unwrap()).lines();
-        let target = said.map_while(Result::ok).find_map(|line| {
-            let (_, target) = line.split_once(" receive ")?;
-            Some(target.to_owned())
-        });
-        run(to, &["receive", &target.unwrap()]);
-        assert!(send.wait().unwrap().success());
-    });
+    run(&to, &["restore", &copy(&from), PASS[0], PASS[1]]);
+    run(&to, &call);
+    assert_eq!(old.seen(), [""; 0], "sent to the old URL");
+    assert!(!new.seen().is_empty());
 }
 
 /// Calls that run all the while must not carry one server's login to the other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_new_login_never_goes_to_the_old_url_while_calls_run() {
     let servers = [Server::new(), Server::new()];
-    let homes = [home(&servers[0].url, "zero"), home(&servers[1].url, "one")];
-    let archives = [archive(&homes[0]), archive(&homes[1])];
+    let urls = [servers[0].url.clone(), servers[1].url.clone()];
     let to = home(&servers[1].url, "one");
     run(&to, &["up"]);
     let stop = Arc::new(AtomicBool::new(false));
@@ -244,7 +262,8 @@ async fn a_new_login_never_goes_to_the_old_url_while_calls_run() {
         .collect();
     let to = tokio::task::spawn_blocking(move || {
         for turn in 0..10 {
-            run(&to, &["restore", &archives[turn % 2], PASS[0], PASS[1]]);
+            let from = home(&urls[turn % 2], ["zero", "one"][turn % 2]);
+            fine(&receive(&from, &to));
             std::thread::sleep(Duration::from_millis(100));
         }
         to
@@ -273,16 +292,14 @@ fn signal(env: &Env, signal: &str) {
 
 /// A daemon that is stopped keeps the old URL, and gets no time without end to say so.
 #[test]
-fn a_restore_changes_nothing_for_a_stopped_daemon() {
+fn a_received_login_changes_nothing_for_a_stopped_daemon() {
     let (old, new) = (Server::new(), Server::new());
     let (from, to) = (home(&new.url, "new"), home(&old.url, "old"));
-    let restore = archive(&from);
-    let restore = ["restore", &restore, PASS[0], PASS[1]];
     run(&to, &["up"]);
     let before = config(&to);
     signal(&to, "-STOP");
     let start = Instant::now();
-    let out = output(&to, &restore);
+    let out = receive(&from, &to);
     let took = start.elapsed();
     signal(&to, "-CONT");
     let said = String::from_utf8_lossy(&out.stderr);
@@ -293,7 +310,7 @@ fn a_restore_changes_nothing_for_a_stopped_daemon() {
     assert!(took < Duration::from_secs(20), "{took:?}");
     assert_eq!(config(&to), before);
     assert_eq!(stored(&to).as_deref(), Some("old"));
-    run(&to, &restore);
+    fine(&receive(&from, &to));
     assert_eq!(stored(&to).as_deref(), Some("new"));
 }
 
@@ -302,15 +319,13 @@ fn a_restore_changes_nothing_for_a_stopped_daemon() {
 fn a_login_is_not_stored_until_the_daemon_can_load_its_url() {
     let (old, new) = (Server::new(), Server::new());
     let (from, to) = (home(&new.url, "new"), home(&old.url, "old"));
-    let restore = archive(&from);
-    let restore = ["restore", &restore, PASS[0], PASS[1]];
     run(&to, &["up"]);
     let db = rusqlite::Connection::open(to.state.join("state.db")).unwrap();
     db.execute_batch(
         "CREATE TRIGGER no BEFORE INSERT ON accounts BEGIN SELECT RAISE(ABORT, 'no luck'); END",
     )
     .unwrap();
-    let out = output(&to, &restore);
+    let out = receive(&from, &to);
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "{said}");
     for part in [
@@ -325,7 +340,7 @@ fn a_login_is_not_stored_until_the_daemon_can_load_its_url() {
     assert_eq!(old.seen(), [""; 0], "sent to the old URL");
 
     db.execute_batch("DROP TRIGGER no").unwrap();
-    run(&to, &restore);
+    fine(&receive(&from, &to));
     run(&to, &["mcp", "call", "web.look"]);
     assert!(new.seen().iter().all(|token| token == "Bearer new"));
     assert_eq!(old.seen(), [""; 0], "sent to the old URL");
@@ -333,7 +348,7 @@ fn a_login_is_not_stored_until_the_daemon_can_load_its_url() {
 
 /// The daemon has loaded the routes then: an inbox that can't listen has nothing to do with them.
 #[test]
-fn a_restore_does_not_depend_on_the_approval_inbox() {
+fn a_received_login_does_not_depend_on_the_approval_inbox() {
     let (old, new) = (Server::new(), Server::new());
     let (from, to) = (home(&new.url, "new"), home(&old.url, "old"));
     run(&to, &["up"]);
@@ -346,7 +361,138 @@ fn a_restore_does_not_depend_on_the_approval_inbox() {
         !reload.status.success(),
         "the inbox could listen: {reload:?}"
     );
-    run(&to, &["restore", &archive(&from), PASS[0], PASS[1]]);
+    fine(&receive(&from, &to));
     run(&to, &["mcp", "call", "web.look"]);
     assert!(new.seen().contains(&"Bearer new".to_owned()));
+}
+
+/// A backup of `env` as a person makes it to copy a machine: its routes, and no login.
+fn copy(env: &Env) -> String {
+    let archive = env.tmp.join("copy.latch").display().to_string();
+    let out = output(env, &["backup", &archive, PASS[0], PASS[1]]);
+    assert!(out.status.success(), "{out:?}");
+    archive
+}
+
+/// `to` after its login, saved for `old`, was not sent to `new`.
+fn kept(to: &Env, old: &Server, new: &Server) {
+    assert_eq!(stored(to).as_deref(), Some("old"));
+    run(to, &["mcp", "call", "web.look"]);
+    assert_eq!(new.seen(), [""; 0], "sent to the new URL");
+    let seen = old.seen();
+    assert!(seen.contains(&"Bearer old".to_owned()), "{seen:?}");
+}
+
+#[test]
+fn a_saved_login_does_not_go_to_a_restored_url_unasked() {
+    let (old, new) = (Server::new(), Server::new());
+    let (from, to) = (home(&new.url, "new"), home(&old.url, "old"));
+    let archive = copy(&from);
+    run(&to, &["up"]);
+    let before = config(&to);
+    for more in [&[][..], &["--json"], &["--replace"]] {
+        let args = [&["restore", &archive, PASS[0], PASS[1]], more].concat();
+        let out = output(&to, &args);
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{more:?}: {said}");
+        for part in [&old.url, &new.url, "nobody was there to ask"] {
+            assert!(said.contains(part), "{more:?}: no {part} in: {said}");
+        }
+        if more == ["--json"] {
+            let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+            let kept = json!([{"route": "web", "kept": old.url, "offered": new.url}]);
+            assert_eq!(report["url_kept"], kept);
+        }
+        assert!(config(&to).contains(&old.url), "{more:?}: {}", config(&to));
+        kept(&to, &old, &new);
+    }
+    // The config it can't read may have had any URL for the login.
+    std::fs::write(to.state.join(latch_kernel::brand::CONFIG_FILE), "not toml").unwrap();
+    let out = output(&to, &["restore", &archive, "--replace", PASS[0], PASS[1]]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(!config(&to).contains(&new.url), "{}", config(&to));
+    // Its own URL is no other one.
+    std::fs::write(to.state.join(latch_kernel::brand::CONFIG_FILE), before).unwrap();
+    run(&to, &["restore", &copy(&to), PASS[0], PASS[1]]);
+}
+
+/// What came can't draw over the address the person reads.
+#[test]
+fn an_address_is_shown_without_its_control_characters() {
+    let (old, new) = (Server::new(), Server::new());
+    let hidden = format!("{}\\u001b[2K\\r\\u202e", new.url);
+    let (from, to) = (home(&hidden, "new"), home(&old.url, "old"));
+    let out = output(&to, &["restore", &copy(&from), PASS[0], PASS[1]]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert!(
+        said.contains(&format!("{}\\u{{1b}}[2K\\r\\u{{202e}}", new.url)),
+        "{said}"
+    );
+    assert!(!said.contains(['\u{1b}', '\r', '\u{202e}']), "{said:?}");
+}
+
+#[test]
+fn a_saved_login_does_not_go_to_a_received_url_unasked() {
+    let (old, new) = (Server::new(), Server::new());
+    let (from, to) = (home(&new.url, "new"), home(&old.url, "old"));
+    run(&to, &["up"]);
+    let (mut send, target) = send(&from, &[]);
+    let out = output(&to, &["receive", &target]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(send.wait().unwrap().success());
+    kept(&to, &old, &new);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_person_may_send_a_saved_login_to_a_new_url() {
+    let (old, new) = (Server::new(), Server::new());
+    let (from, to) = (home(&new.url, "new"), home(&old.url, "old"));
+    let archive = copy(&from);
+    run(&to, &["up"]);
+    let restore = |answer: &str, agent: bool| {
+        let mut script = std::process::Command::new("/usr/bin/script");
+        let command = format!("{} restore {archive} {} {}", to.bin, PASS[0], PASS[1]);
+        script.args(["-qec", &command, "/dev/null"]).env_clear();
+        script.env("PATH", "/usr/bin:/bin");
+        script
+            .env(Env::home_key(), &to.state)
+            .env(Env::key_env(), &to.key);
+        script.env("TEST_PASSPHRASE", "correct horse battery");
+        if agent {
+            script.env("CLAUDECODE", "1");
+        }
+        script.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut child = script.spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(stdin, "{answer}").unwrap();
+        let out = child.wait_with_output().unwrap();
+        drop(stdin);
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    };
+    // An agent can't say yes for the person.
+    let (code, said) = restore("y", true);
+    assert!(
+        code == Some(1) && said.contains("nobody was there"),
+        "{said}"
+    );
+    kept(&to, &old, &new);
+    for answer in ["n", ""] {
+        let (code, said) = restore(answer, false);
+        assert!(code == Some(0) && said.contains("stays as it is"), "{said}");
+        kept(&to, &old, &new);
+    }
+    let (code, said) = restore("y", false);
+    assert!(
+        code == Some(0) && said.contains("restored 1 route(s)"),
+        "{said}"
+    );
+    run(&to, &["mcp", "call", "web.look"]);
+    assert_eq!(old.seen(), [""; 0], "sent to the old URL");
+    assert!(new.seen().contains(&"Bearer old".to_owned()));
+    assert_eq!(stored(&to).as_deref(), Some("old"));
 }
