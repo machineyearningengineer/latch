@@ -409,6 +409,22 @@ fn a_saved_login_does_not_go_to_a_restored_url_unasked() {
     run(&to, &["restore", &copy(&to), PASS[0], PASS[1]]);
 }
 
+/// What came can't draw over the address the person reads.
+#[test]
+fn an_address_is_shown_without_its_control_characters() {
+    let (old, new) = (Server::new(), Server::new());
+    let hidden = format!("{}\\u001b[2K\\r\\u202e", new.url);
+    let (from, to) = (home(&hidden, "new"), home(&old.url, "old"));
+    let out = output(&to, &["restore", &copy(&from), PASS[0], PASS[1]]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert!(
+        said.contains(&format!("{}\\u{{1b}}[2K\\r\\u{{202e}}", new.url)),
+        "{said}"
+    );
+    assert!(!said.contains(['\u{1b}', '\r', '\u{202e}']), "{said:?}");
+}
+
 #[test]
 fn a_saved_login_does_not_go_to_a_received_url_unasked() {
     let (old, new) = (Server::new(), Server::new());
