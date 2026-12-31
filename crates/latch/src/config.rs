@@ -14,7 +14,11 @@ use url::Url;
 use crate::action_card::ActionTemplate;
 use crate::argument_config::{ArgumentRuleConfig, compile_rules, rules_or_refusal};
 use crate::custody::OAuthStaticConfig;
+use crate::oidc::OidcError;
+use crate::oidc::store::Staged;
 use crate::trust::{ScopeConfig, scope_pattern_matches};
+
+mod edit;
 
 /// Configuration errors.
 #[derive(Debug, Error)]
@@ -526,22 +530,45 @@ impl UserConfig {
         Ok(())
     }
 
-    /// Writes `config.toml` atomically with `0600` permissions on Unix.
-    /// Refuses a config whose OIDC settings would not load.
+    /// Writes `config.toml` atomically with `0600` permissions on Unix, and changes in it only
+    /// what differs. Refuses a config whose OIDC settings would not load. After an error the file is
+    /// as it was.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
+        Self::commit(self.stage(path)?)
+    }
+
+    /// The part of [`Self::save`] that can run out of disk: `path` is as it was until the commit.
+    pub(crate) fn stage(&self, path: &Path) -> Result<Staged, ConfigError> {
         self.validate_oidc()?;
+        let path = &edit::linked_file(path)?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let encoded = toml::to_string_pretty(self)?;
-        let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, encoded)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        let edited = match std::fs::read_to_string(path) {
+            Ok(text) => edit::edited(&text, self)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        let encoded = match edited {
+            Some(text) => text,
+            None => toml::to_string_pretty(self)?,
+        };
+        Staged::write(path, encoded.as_bytes(), 0o600).map_err(|e| match e {
+            OidcError::Io(e) => ConfigError::Io(e),
+            e => ConfigError::Io(std::io::Error::other(e)),
+        })
+    }
+
+    pub(crate) fn commit(staged: Staged) -> Result<(), ConfigError> {
+        let path = staged.path().to_owned();
+        // Not an error: the config is the new one now, and a caller that stopped here would leave
+        // its new URL with the old key.
+        if let Err(e) = staged.commit()? {
+            eprintln!(
+                "warning: {} is saved, but its folder could not be synced, so a power cut now could undo that: {e}",
+                path.display()
+            );
         }
-        std::fs::rename(&tmp, path)?;
         Ok(())
     }
 }

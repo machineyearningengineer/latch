@@ -130,7 +130,7 @@ pub async fn cmd_doctor(args: &[String]) -> ExitCode {
                 .as_ref()
                 .and_then(|s| s.ensure_local_owner(now_unix_ms()).ok());
 
-            let held = match store.as_ref().map(super::custody::held) {
+            let held = match store.as_ref().map(|s| super::custody::held(s, Some(&cfg))) {
                 Some(Ok(held)) => held,
                 Some(Err(e)) => {
                     println!("custody: error ({e})");
@@ -139,9 +139,9 @@ pub async fn cmd_doctor(args: &[String]) -> ExitCode {
                 }
                 None => Vec::new(),
             };
-            for (route, command) in &held {
+            for super::custody::Held { route, settle, .. } in &held {
                 println!(
-                    "  {route}: login held, as a move to another machine was not confirmed (settle with {command})"
+                    "  {route}: login held, as a move to another machine was not confirmed (settle with {settle})"
                 );
                 issues += 1;
             }
@@ -181,7 +181,7 @@ pub async fn cmd_doctor(args: &[String]) -> ExitCode {
                                 .flatten()
                                 .and_then(|a| s.get_secret(a.id).ok().flatten())
                                 .is_some();
-                            if !has_tok && !held.iter().any(|(r, _)| r == name) {
+                            if !has_tok && !held.iter().any(|h| h.route == *name) {
                                 println!(
                                     "  {name}: auth required (run: {} login {name})",
                                     brand::APP_NAME

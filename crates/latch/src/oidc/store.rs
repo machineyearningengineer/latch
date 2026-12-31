@@ -81,32 +81,66 @@ fn private_dir(dir: &Path) -> Result<(), OidcError> {
 
 /// Writes `bytes` to `path` through a uniquely named temporary file in the
 /// same directory, so a reader sees the old file or the new one, never part.
+/// After an error the file may be the new one: its directory was not synced.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), OidcError> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| OidcError::Invalid(format!("{} has no directory", path.display())))?;
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| OidcError::Invalid(format!("{} has no file name", path.display())))?;
-    let mut nonce = [0u8; 8];
-    getrandom::fill(&mut nonce).map_err(|_| OidcError::Key("rng failed".to_owned()))?;
-    let suffix: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
-    let tmp = parent.join(format!(".{name}.{suffix}.tmp"));
-    let written = (|| {
+    Ok(replace(path, bytes, mode)??)
+}
+
+/// As [`write_atomic`], but tells the two errors apart. The outer one left the
+/// old file. With the inner one the new file is in place, and only a power
+/// cut could still undo that.
+fn replace(path: &Path, bytes: &[u8], mode: u32) -> Result<std::io::Result<()>, OidcError> {
+    Ok(Staged::write(path, bytes, mode)?.commit()?)
+}
+
+/// A new version of a file, written and synced beside it. Deleted if it is dropped before
+/// [`Self::commit`].
+pub(crate) struct Staged {
+    tmp: PathBuf,
+    path: PathBuf,
+}
+
+impl Staged {
+    pub(crate) fn write(path: &Path, bytes: &[u8], mode: u32) -> Result<Self, OidcError> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| OidcError::Invalid(format!("{} has no directory", path.display())))?;
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| OidcError::Invalid(format!("{} has no file name", path.display())))?;
+        let mut nonce = [0u8; 8];
+        getrandom::fill(&mut nonce).map_err(|_| OidcError::Key("rng failed".to_owned()))?;
+        let suffix: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+        let staged = Self {
+            tmp: parent.join(format!(".{name}.{suffix}.tmp")),
+            path: path.to_owned(),
+        };
         let mut file = OpenOptions::new()
             .create_new(true)
             .write(true)
             .mode(mode)
-            .open(&tmp)?;
+            .open(&staged.tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
-        fs::rename(&tmp, path)
-    })();
-    if let Err(e) = written {
-        let _ = fs::remove_file(&tmp);
-        return Err(e.into());
+        Ok(staged)
     }
-    File::open(parent)?.sync_all()?;
-    Ok(())
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Puts it in place. The errors are those of [`replace`].
+    pub(crate) fn commit(self) -> std::io::Result<std::io::Result<()>> {
+        fs::rename(&self.tmp, &self.path)?;
+        let parent = self.path.parent().unwrap_or(Path::new("."));
+        Ok(File::open(parent).and_then(|dir| dir.sync_all()))
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        // Gone already once it is in place.
+        let _ = fs::remove_file(&self.tmp);
+    }
 }

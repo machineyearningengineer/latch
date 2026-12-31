@@ -3,6 +3,8 @@
 
 use super::*;
 use crate::config::UserConfig;
+use crate::custody::new_url::tests::{daemon, done, failed};
+use crate::daemon::ipc::{CtlRequest, CtlResponse};
 use crate::store::UpsertAccount;
 
 const CODE: &str = "482-910";
@@ -14,7 +16,8 @@ struct Laptop {
 
 impl Laptop {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!("latch-peer-{}", uuid::Uuid::now_v7()));
+        // Unix socket paths are short on macOS, so this lives under /tmp.
+        let root = std::path::Path::new("/tmp").join(format!("lp-{}", uuid::Uuid::now_v7()));
         let paths = StatePaths::from_root(root, None);
         paths.ensure_dirs().unwrap();
         let key = MasterKey::generate().unwrap();
@@ -231,25 +234,73 @@ async fn a_login_that_was_never_sent_stays_in_use() {
 /// it back as the key it is, and the rest of the bundle is stored.
 #[tokio::test]
 async fn a_key_held_as_a_login_goes_back() {
-    let (from, to) = (Laptop::with_secrets(), Laptop::new());
+    let from = Laptop::with_secrets();
+    let (to, logged_in) = (Laptop::new(), Laptop::with_secrets());
     let mut store = Store::open(&from.paths.db_file).unwrap();
     let owner = store.ensure_local_owner(1).unwrap();
     let account = store.get_account(owner, "linear").unwrap().unwrap();
     let key = br#"{"value":"k","header_name":"authorization","header_prefix":""}"#;
     let sealed = from.key.seal(&account.id, key).unwrap();
     store.replace_secret(account.id, &sealed, 2).unwrap();
-    let there = Destination {
-        id: Store::open(&to.paths.db_file)
-            .unwrap()
-            .machine_id()
-            .unwrap(),
-        hub_alias: None,
+    let config = std::fs::read_to_string(&logged_in.paths.config_file).unwrap();
+    let config = config.replace("https://mcp.example", "https://own.example");
+    let config = config.replace("https://api.example", "https://old.example");
+    std::fs::write(&logged_in.paths.config_file, config).unwrap();
+    for to in [&to, &logged_in] {
+        let id = Store::open(&to.paths.db_file).unwrap().machine_id();
+        let there = Destination {
+            id: id.unwrap(),
+            hub_alias: None,
+        };
+        store.fence(&[account.id], &there, 2).unwrap();
+        let (sent, received) = send(&from, to).await;
+        let sent = sent.unwrap();
+        assert!(received && sent.oauth_moved.is_empty(), "{sent:?}");
+        assert_eq!(sent.oauth_not_moved[0].route, "linear");
+        assert!(from.has("linear") && from.holds_none());
+        assert!(to.has("openai"));
+    }
+    assert!(!to.has("linear"));
+    // It keeps its own login, and the URL that is for.
+    assert!(logged_in.has("linear"));
+    let config = UserConfig::load(&logged_in.paths.config_file).unwrap();
+    let url = |route: &str| config.routes[route].url.clone().unwrap();
+    assert_eq!(url("linear"), "https://own.example");
+    assert_eq!(url("openai"), "https://api.example");
+}
+
+type Answer = Box<dyn Fn(&CtlRequest) -> Option<CtlResponse> + Send>;
+
+/// A receiver whose daemon still has the old URL stores no login, so it must not say it took it.
+#[tokio::test]
+async fn a_receiver_whose_daemon_keeps_the_old_url_gives_the_login_back() {
+    let stuck = |request: &CtlRequest| match request {
+        CtlRequest::Reload => None,
+        _ => done(),
     };
-    store.fence(&[account.id], &there, 2).unwrap();
-    let (sent, received) = send(&from, &to).await;
-    let sent = sent.unwrap();
-    assert!(received && sent.oauth_moved.is_empty(), "{sent:?}");
-    assert_eq!(sent.oauth_not_moved[0].route, "linear");
-    assert!(from.has("linear") && from.holds_none());
-    assert!(!to.has("linear") && to.has("openai"));
+    let fails = |request: &CtlRequest| match request {
+        CtlRequest::Reload => failed("reload_failed"),
+        _ => done(),
+    };
+    let answers: [Answer; 3] = [
+        Box::new(fails),
+        Box::new(stuck),
+        Box::new(|_: &CtlRequest| None),
+    ];
+    for answer in answers {
+        let (from, to) = (Laptop::with_secrets(), Laptop::with_secrets());
+        let config = std::fs::read_to_string(&to.paths.config_file).unwrap();
+        let config = config.replace("https://mcp.example", "https://old.example");
+        std::fs::write(&to.paths.config_file, config).unwrap();
+        daemon(&to.paths, answer);
+        let (sent, received) = send(&from, &to).await;
+        let err = sent.unwrap_err();
+        assert!(!received);
+        assert!(err.contains("did not take it"), "{err}");
+        assert!(from.has("linear") && from.holds_none(), "{err}");
+        // Its own login stays only with the URL that is for.
+        let config = UserConfig::load(&to.paths.config_file).unwrap();
+        let old = config.routes["linear"].url.as_deref() == Some("https://old.example");
+        assert_eq!(to.has("linear"), old);
+    }
 }

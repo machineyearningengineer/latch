@@ -312,13 +312,22 @@ pub fn running_daemon_pid(root: &Path) -> Option<String> {
     }
 }
 
-/// Waits up to 10 s for the daemon to release its lock, so whatever runs after a stop never
-/// races the stopping daemon's tasks. True once it has.
+/// Waits for the daemon to release its lock, as long as a service manager lets it stop, so
+/// whatever runs after a stop never races the stopping daemon's tasks. True once it has, also if
+/// another daemon holds the lock by then: launchd starts one at once.
 pub async fn wait_daemon_exit(root: &Path) -> bool {
-    for _ in 0..200 {
-        if running_daemon_pid(root).is_none() {
+    let end = tokio::time::Instant::now() + service::STOP_TIMEOUT;
+    let mut stopping = None;
+    while tokio::time::Instant::now() < end {
+        // One that is just starting has yet to write its PID.
+        let pid = match running_daemon_pid(root) {
+            None => return true,
+            Some(pid) => Some(pid).filter(|pid| !pid.is_empty()),
+        };
+        if stopping.is_some() && pid.is_some() && pid != stopping {
             return true;
         }
+        stopping = stopping.or(pid);
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     running_daemon_pid(root).is_none()
@@ -385,13 +394,14 @@ async fn handle_ctl_conn(
             ipc_protocol: Some(crate::compat::IPC_PROTOCOL_VERSION),
         },
         Ok(CtlRequest::Reload) => {
-            let routes = router.reload_config().await.map_err(|e| e.to_string());
-            match routes.and(inbox.reload().await) {
+            let routes = router.reload_config().await;
+            let routes = routes.map_err(|e| ("reload_failed", e.to_string()));
+            match routes.and(inbox.reload().await.map_err(|e| (inbox::ERROR_CODE, e))) {
                 Ok(()) => CtlResponse::Ok {
                     message: "configuration reloaded".to_owned(),
                 },
-                Err(message) => CtlResponse::Error {
-                    code: "reload_failed".to_owned(),
+                Err((code, message)) => CtlResponse::Error {
+                    code: code.to_owned(),
                     message,
                 },
             }
@@ -399,7 +409,7 @@ async fn handle_ctl_conn(
         Ok(CtlRequest::Inbox { request }) => match inbox.ctl(peer, request) {
             Ok(message) => CtlResponse::Ok { message },
             Err(message) => CtlResponse::Error {
-                code: "inbox".to_owned(),
+                code: inbox::ERROR_CODE.to_owned(),
                 message,
             },
         },
@@ -701,6 +711,39 @@ mod tests {
         drop(first);
         assert!(running_daemon_pid(&root).is_none());
         acquire_daemon_lock(&root).expect("lock is free after the first daemon exits");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A daemon that is storing a refreshed login takes up to `REFRESH_DRAIN` to stop.
+    #[tokio::test(start_paused = true)]
+    async fn a_daemon_that_is_storing_a_login_is_waited_for() {
+        let root = temp_dir("drain");
+        let lock = acquire_daemon_lock(&root).expect("the daemon takes the lock");
+        tokio::spawn(async move {
+            tokio::time::sleep(crate::custody::refresh::REFRESH_DRAIN).await;
+            drop(lock);
+        });
+        assert!(wait_daemon_exit(&root).await);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// launchd starts another one as soon as the daemon has stopped, and may be quicker than a look
+    /// at the lock.
+    #[tokio::test(start_paused = true)]
+    async fn a_daemon_that_was_replaced_is_not_waited_for() {
+        let root = temp_dir("next");
+        let _lock = acquire_daemon_lock(&root).expect("the daemon takes the lock");
+        let pid_file = root.join(DAEMON_LOCK);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            // The next one has the lock, and has yet to write its PID.
+            std::fs::write(&pid_file, "").unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            std::fs::write(&pid_file, "1").unwrap();
+        });
+        let start = tokio::time::Instant::now();
+        assert!(wait_daemon_exit(&root).await);
+        assert!(start.elapsed().as_secs() < 8, "{:?}", start.elapsed());
         let _ = std::fs::remove_dir_all(&root);
     }
 

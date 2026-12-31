@@ -7,6 +7,8 @@
 //! The tables are kept out of `schema::SCHEMA_DDL`, so adding them needs no version bump. An
 //! older build finds no token for a fenced account and asks for a login; it never refreshes one.
 
+use std::collections::HashMap;
+
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -22,7 +24,7 @@ use super::{AccountRow, Store, StoreError, UpsertAccount};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Decision {
-    /// It stored the token, whatever it has done with it since.
+    /// It stored the token, whatever it has done with it since, or a newer credential in its place.
     Took,
     /// It did not, and never will.
     Refused,
@@ -57,6 +59,9 @@ pub struct Offered {
     pub account_id: [u8; 16],
     pub ciphertext: Vec<u8>,
 }
+
+/// An account and the ciphertext it had.
+type Aside = ([u8; 16], Vec<u8>);
 
 fn fence(row: &rusqlite::Row<'_>) -> rusqlite::Result<Fence> {
     Ok(Fence {
@@ -206,6 +211,24 @@ impl Store {
         receiving.commit()
     }
 
+    /// Deletes what is stored for each account and returns it, all or none. A token held for a move
+    /// stays held.
+    pub(crate) fn set_aside(&mut self, accounts: &[[u8; 16]]) -> Result<Vec<Aside>, StoreError> {
+        if accounts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tx = self.moves()?;
+        let mut old = Vec::new();
+        for account_id in accounts {
+            if let Some(ciphertext) = token(&tx, *account_id)? {
+                tx.execute(q::DELETE_ACCOUNT_SECRET, [account_id.as_slice()])?;
+                old.push((*account_id, ciphertext));
+            }
+        }
+        tx.commit()?;
+        Ok(old)
+    }
+
     /// Deletes whatever is stored for `account_id`, a key too, and a token fenced
     /// for a move included.
     pub fn delete_secret(&self, account_id: [u8; 16]) -> Result<bool, StoreError> {
@@ -293,7 +316,7 @@ impl Store {
 /// One push or bundle being stored: all of it on [`Self::commit`], none of it if dropped. Holds
 /// the store's write lock, so what is received is stored one at a time.
 pub(crate) struct Receiving<'a> {
-    tx: Transaction<'a>,
+    pub(super) tx: Transaction<'a>,
 }
 
 impl Receiving<'_> {
@@ -341,14 +364,39 @@ impl Receiving<'_> {
 
     /// Refuses a transfer not decided yet, for good, and says what it is.
     pub(crate) fn refuse(&self, transfer_id: Uuid, now_ms: i64) -> Result<Decision, StoreError> {
+        self.end(transfer_id, Decision::Refused, now_ms)
+    }
+
+    /// Ends each transfer not decided yet, for good, and says what each is. If a newer credential is
+    /// stored here in their place, they are `replaced` and count as taken: the source must not use
+    /// its token again, also when it asks later because this answer was lost. Called once everything
+    /// received is stored, or a token offered under one of them would be called taken and lost.
+    pub(crate) fn call_off(
+        &self,
+        transfers: &[Uuid],
+        replaced: bool,
+        now_ms: i64,
+    ) -> Result<HashMap<Uuid, Decision>, StoreError> {
+        let end = if replaced {
+            Decision::Took
+        } else {
+            Decision::Refused
+        };
+        transfers
+            .iter()
+            .map(|id| Ok((*id, self.end(*id, end, now_ms)?)))
+            .collect()
+    }
+
+    fn end(&self, transfer_id: Uuid, end: Decision, now_ms: i64) -> Result<Decision, StoreError> {
         if let Some(decision) = decided(&self.tx, transfer_id)? {
             return Ok(decision);
         }
         self.tx.execute(
             INSERT_DECISION,
-            params![transfer_id.as_bytes(), false, now_ms],
+            params![transfer_id.as_bytes(), end == Decision::Took, now_ms],
         )?;
-        Ok(Decision::Refused)
+        Ok(end)
     }
 
     pub(crate) fn commit(self) -> Result<(), StoreError> {

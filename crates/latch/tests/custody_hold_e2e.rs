@@ -160,10 +160,12 @@ fn a_held_login_is_shown_and_ended_only_by_command() {
     assert!(!out.contains("auth required"), "{out}");
     let (code, out) = latch(state, &["custody"]);
     assert!(code == 0 && out.contains(settle), "{out}");
+    assert!(out.contains("gone for good: latch login <route>"), "{out}");
 
     let (code, out) = latch(state, &["custody", "take-back", "linear"]);
     assert_eq!(code, 2, "{out}");
     assert!(out.contains("may end the login on both"), "{out}");
+    assert!(out.contains("latch login linear is the safe way"), "{out}");
     assert!(
         store.get_secret(home.account).unwrap().is_none(),
         "asked first"
@@ -184,6 +186,38 @@ fn a_held_login_whose_route_changed_kind_names_what_ends_it() {
     home.hold();
     let db = rusqlite::Connection::open(&home.paths.db_file).unwrap();
     db.execute("UPDATE accounts SET kind = 'http'", []).unwrap();
+    names_what_ends_it(&home);
+}
+
+/// The store has the old kind until a daemon loads the config, which login reads too.
+#[test]
+fn a_held_login_whose_route_changed_only_in_the_config_does_too() {
+    for config in [
+        "[routes.linear]\nkind = \"http\"\nurl = \"https://mcp.example/mcp\"\n",
+        "",
+    ] {
+        let home = Home::new();
+        home.hold();
+        std::fs::write(&home.paths.config_file, config).unwrap();
+        names_what_ends_it(&home);
+    }
+}
+
+/// A config that can't be read keeps nobody from their login.
+#[test]
+fn a_held_login_can_be_taken_back_with_a_broken_config() {
+    let home = Home::new();
+    home.hold();
+    std::fs::write(&home.paths.config_file, "[routes").unwrap();
+    let (code, out) = latch(&home.state, &["custody"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("  linear: settle with "), "{out}");
+    let (code, out) = latch(&home.state, &["custody", "take-back", "linear", "--yes"]);
+    assert_eq!(code, 0, "{out}");
+    home.assert_nothing_held();
+}
+
+fn names_what_ends_it(home: &Home) {
     for args in [
         &["doctor"][..],
         &["custody"],
@@ -193,7 +227,10 @@ fn a_held_login_whose_route_changed_kind_names_what_ends_it() {
         for command in ["`latch revoke linear`", "`latch custody take-back linear`"] {
             assert!(out.contains(command), "no {command} in: {out}");
         }
-        assert!(!out.contains("latch push"), "{out}");
+        // Neither works for a route of another kind.
+        for command in ["latch push", "latch login"] {
+            assert!(!out.contains(command), "{command} in: {out}");
+        }
     }
     let (code, out) = latch(&home.state, &["custody", "take-back", "linear", "--yes"]);
     assert_eq!(code, 0, "{out}");

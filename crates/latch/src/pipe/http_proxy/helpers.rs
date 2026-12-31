@@ -15,7 +15,7 @@ use serde_json::Value;
 use tokio::sync::{mpsc, watch};
 
 use crate::add::ApiKeySecret;
-use crate::config::RouteConfig;
+use crate::config::{RouteConfig, UserConfig};
 use crate::custody::oauth::now_unix_ms;
 use crate::pipe::http_proxy::HttpProxyState;
 use crate::pipe::mcp::protocol::parse_sse_events;
@@ -156,6 +156,29 @@ pub(super) async fn load_route_auth_header(
     if route_cfg.parsed_kind() == Some(crate::config::RouteKind::Http) {
         return Ok(None);
     }
+    let unchanged = || {
+        let now = UserConfig::load(&state.paths.config_file).map_err(|e| e.to_string())?;
+        let now = now.routes.get(route);
+        if now.is_none_or(|now| now.url != route_cfg.url) {
+            return Err(format!(
+                "route '{route}' changed during the request; send it again"
+            ));
+        }
+        Ok(())
+    };
+    unchanged()?;
+    let header = stored_auth_header(state, route, route_cfg).await?;
+    // A new URL is saved before its credential is stored. So where the URL is still the one this
+    // request goes to, the credential read above is for it.
+    unchanged()?;
+    Ok(header)
+}
+
+async fn stored_auth_header(
+    state: &HttpProxyState,
+    route: &str,
+    route_cfg: &RouteConfig,
+) -> Result<Option<(HeaderName, HeaderValue)>, String> {
     let store = Store::open(&state.paths.db_file).map_err(|e| e.to_string())?;
     let acct = store
         .get_account(state.owner_id, route)
@@ -419,6 +442,9 @@ mod tests {
     use std::future::poll_fn;
 
     use super::*;
+    use crate::add::{AddApiKeySpec, add_api_key_route};
+    use crate::config::StatePaths;
+    use crate::custody::crypto::MasterKey;
 
     async fn next(body: &mut ProxyBody) -> Option<Result<Frame<Bytes>, std::io::Error>> {
         poll_fn(|cx| Pin::new(&mut *body).poll_frame(cx)).await
@@ -541,5 +567,36 @@ mod tests {
             ]
         );
         assert_eq!(acting_for(&caller, false), None);
+    }
+
+    /// The key read last may be the one stored for a URL saved since the request began.
+    #[tokio::test]
+    async fn a_key_is_only_used_for_the_url_it_was_stored_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StatePaths::from_root(dir.path().join("s"), Some(dir.path().join("k")));
+        let key = MasterKey::generate().unwrap();
+        let state = HttpProxyState::new(paths.clone(), key.clone()).unwrap();
+        let add = |url: &str| {
+            let spec = AddApiKeySpec {
+                route_key: "web".to_owned(),
+                url: Some(url.to_owned()),
+                preset: None,
+                header_name: None,
+                header_prefix: None,
+            };
+            let secret = zeroize::Zeroizing::new("sk".to_owned());
+            add_api_key_route(&paths, &key, &spec, secret).unwrap();
+            UserConfig::load(&paths.config_file).unwrap().routes["web"].clone()
+        };
+        let old = add("https://old.example");
+        let header = load_route_auth_header(&state, "web", &old).await;
+        assert!(header.unwrap().is_some());
+        let new = add("https://new.example");
+        let refused = load_route_auth_header(&state, "web", &old)
+            .await
+            .unwrap_err();
+        assert!(refused.contains("changed during the request"), "{refused}");
+        let header = load_route_auth_header(&state, "web", &new).await;
+        assert!(header.unwrap().is_some());
     }
 }

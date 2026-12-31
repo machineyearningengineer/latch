@@ -3,6 +3,7 @@
 mod browser;
 mod calls;
 pub mod custody_moves;
+mod custody_pushes;
 pub mod inbox;
 pub mod ledger;
 pub mod m2;

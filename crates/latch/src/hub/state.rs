@@ -28,6 +28,7 @@ use crate::hub::backup::load_or_create_hub_identity;
 use crate::hub::config::HubConfig;
 use crate::hub::custody_ext::{MintedUpstreamToken, mint_github_app_token, sync_external_vault};
 use crate::hub::dpop::DpopVerifier;
+use crate::hub::push_url;
 use crate::hub::roles::{RevokeReport, revoke_principal_cascade, sync_config_principals};
 use crate::hub::spake2::PairingRegistry;
 use crate::hub::webhooks::HubEventBus;
@@ -211,6 +212,8 @@ impl HubState {
         sync_config_principals(&store, &cfg, now, &mut RevokeReport::default())
             .map_err(|e| e.to_string())?;
 
+        push_url::forget_unstarted(&mut store, &cfg).map_err(|e| e.to_string())?;
+
         if let Some(vault) = cfg.external_custody.as_ref()
             && let Err(e) = sync_external_vault(&mut store, &master_key, hub_owner_id, vault)
         {
@@ -366,7 +369,7 @@ impl HubState {
             return Ok(false);
         }
 
-        let store = Store::open(&self.db_path).map_err(|e| e.to_string())?;
+        let mut store = Store::open(&self.db_path).map_err(|e| e.to_string())?;
         let now = now_unix_ms();
         let mut report = RevokeReport::default();
         if let Err(e) = sync_config_principals(&store, &new_cfg, now, &mut report) {
@@ -382,6 +385,10 @@ impl HubState {
             .config_digest
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = new_digest;
+        // Not before: until now the file and the config in use could name different URLs.
+        if let Err(e) = push_url::forget_unstarted(&mut store, &self.current_config()) {
+            tracing::warn!(error = %e, "an undone push is still recorded");
+        }
 
         self.broadcast_report(&report, now);
         Ok(true)
