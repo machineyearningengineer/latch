@@ -390,9 +390,11 @@ async fn publish(paths: &StatePaths, own: Option<&str>) -> Result<String, String
             check_route(route, &next.origin)?;
         }
     }
-    // Relay's viewer moved with the machine's name; the browser's part of setup finds it again.
+    // Relay's viewer moved with the machine's name; the browser's part of setup finds it again. An
+    // address of the person's own says nothing of that name.
     let viewer_of = |origin: &str| origin.strip_suffix(&format!(":{PORT}")).map(str::to_owned);
     if let Some(old) = old.as_ref().filter(|old| old.origin != next.origin)
+        && next.served
         && next.viewer.is_some()
         && next.viewer == viewer_of(&old.origin)
     {
@@ -552,7 +554,11 @@ pub(super) async fn doctor(paths: &StatePaths) -> usize {
             notes.push(format!("latch stops when you log out. {LINGER}"));
         }
         notes.extend(agents::without(&home));
-        wrong.extend(relay::missing(paths));
+        match relay::missing(paths) {
+            Some(Err(line)) => wrong.push(line),
+            Some(Ok(line)) => notes.push(line),
+            None => {}
+        }
     }
     wrong.extend(answers(settings.port).await.err());
     if settings.left {

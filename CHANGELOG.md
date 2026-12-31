@@ -4,6 +4,10 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ## [Unreleased]
 
+### Fixed
+- With Browser Relay installed but not behind latch, `latch doctor` prints a note instead of counting a fault, and `latch up --setup` without a terminal no longer exits with 1 for it. A Relay that was behind latch and stopped working is still an error.
+- Moving the inbox from Tailscale to `--inbox-url` keeps the address of Browser Relay's viewer.
+
 ## [0.3.0] - 2026-12-26
 
 ### Added

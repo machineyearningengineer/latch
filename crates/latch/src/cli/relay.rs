@@ -222,6 +222,10 @@ fn join(
     let mut config = UserConfig::load(&paths.config_file).map_err(|e| text(&e))?;
     let name = config.routes.iter().find(|(_, route)| route.lease_channel);
     let name = name.map(|(name, _)| name.clone());
+    if name.is_none() && !person() {
+        browser.lines.push(Ok(ON_ITS_OWN.to_owned()));
+        return Ok(());
+    }
     if name.is_none() && config.routes.contains_key(ROUTE) {
         return Err(format!(
             "not set up: {} already has a route named {ROUTE}. Rename it, then run: latch up --setup",
@@ -377,6 +381,9 @@ fn agents(
     Ok((new, ended))
 }
 
+/// Relay works without latch, and has no route here: that is how the person has it.
+const ON_ITS_OWN: &str = "Browser Relay is not behind latch. To let agents use its browser through latch, a person has to read what that does first. In a terminal, run: latch up --setup";
+
 /// The viewer's address is not this machine's, as after a new name, or not taken up yet.
 const NO_LINK: &str =
     "steps only you can do have no link to the viewer. In a terminal, run: latch up --setup";
@@ -402,10 +409,14 @@ fn view(paths: &StatePaths, origin: Option<&str>) -> Option<String> {
     }
 }
 
-/// For `latch doctor`: Browser Relay is here, but agents do not reach it through latch.
-pub(super) fn missing(paths: &StatePaths) -> Option<String> {
+/// For `latch doctor`: Browser Relay is here, but agents do not reach it through latch. An error
+/// if they did before, and otherwise a note.
+pub(super) fn missing(paths: &StatePaths) -> Option<Result<String, String>> {
     let program = find_on_path(COMMAND)?;
     let config = UserConfig::load(&paths.config_file).ok()?;
+    if !config.routes.values().any(|route| route.lease_channel) {
+        return Some(Ok(ON_ITS_OWN.to_owned()));
+    }
     let store = Store::open(&paths.db_file).ok()?;
     store.ensure_browser_tables().ok()?;
     let key = browser::key(paths, &store).ok()?;
@@ -413,13 +424,13 @@ pub(super) fn missing(paths: &StatePaths) -> Option<String> {
         Ok(now) if now.on() => {
             let settings = Settings::load(&paths.root).ok()??;
             let unlinked = settings.served && settings.viewer.is_none();
-            (unlinked && now.relay.origin.is_some()).then(|| NO_LINK.to_owned())
+            (unlinked && now.relay.origin.is_some()).then(|| Err(NO_LINK.to_owned()))
         }
-        Err(e) => Some(format!("Browser Relay is installed, but {e}")),
-        Ok(_) => Some(
+        Err(e) => Some(Err(format!("Browser Relay is installed, but {e}"))),
+        Ok(_) => Some(Err(
             "Browser Relay is installed, but agents do not reach it through latch (in a terminal, run: latch up --setup)"
                 .to_owned(),
-        ),
+        )),
     }
 }
 
