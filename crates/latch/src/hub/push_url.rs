@@ -5,20 +5,24 @@
 //! read one before the push and the other after. So the push is first recorded in the store, with
 //! the URL the credential there is for. Until the new one is committed, it goes to no other.
 
+use std::collections::BTreeSet;
+
 use crate::hub::config::{HubConfig, HubRouteConfig};
 use crate::hub::custody_sync::{PushRouteSpec, moves_oauth};
 use crate::hub::state::HubState;
 use crate::store::{Store, StoreError};
 
 /// Records the routes of a push whose credential and URL both change. The caller holds
-/// `config_change`, and has not changed anything yet. `cfg` is the config in use.
+/// `config_change`, and has not changed anything yet. `cfg` is the config in use. The routes in
+/// `kept` don't change.
 pub(super) fn begin(
     store: &mut Store,
     cfg: &HubConfig,
     pushed: &[PushRouteSpec],
+    kept: &BTreeSet<String>,
 ) -> Result<(), StoreError> {
     let receiving = store.receive()?;
-    for spec in pushed {
+    for spec in pushed.iter().filter(|spec| !kept.contains(&spec.key)) {
         let has_secret = spec.secret_value.as_deref().is_some_and(|v| !v.is_empty());
         let url = cfg.route(&spec.key).map(|r| r.url.as_str());
         // A login's transfer that was decided before changes nothing now.
