@@ -192,3 +192,63 @@ fn a_yes_waits_for_a_command_that_changes_the_config() {
     let now = UserConfig::load(&here.paths.config_file).unwrap();
     assert!(now.routes.contains_key("other"));
 }
+
+fn api_key(route: &str) -> ClonedSecretEntry {
+    ClonedSecretEntry {
+        route_key: route.to_owned(),
+        kind: "api-key".to_owned(),
+        destination_origin: "https://new.example".to_owned(),
+        issuer: None,
+        token_origin: None,
+        config_json: "{}".to_owned(),
+        secret_value: r#"{"value":"k","header_name":"authorization","header_prefix":""}"#
+            .to_owned(),
+    }
+}
+
+/// The new URL is saved, and then the restore fails before the key that came with it is stored.
+#[test]
+fn a_held_login_does_not_come_back_with_a_new_url() {
+    let here = Here::new();
+    let there = Destination {
+        id: "there".to_owned(),
+        hub_alias: None,
+    };
+    let mut store = Store::open(&here.paths.db_file).unwrap();
+    let held = store.fence(&[here.account], &there, 2).unwrap().remove(0);
+    let bundle = LocalCloneBundle {
+        version: 1,
+        created_at_ms: 1,
+        config_toml: config("api-key", NEW),
+        // No file can have this name.
+        presets: BTreeMap::from([("x\0.toml".to_owned(), String::new())]),
+        static_secrets: vec![api_key("web")],
+        oauth_routes: Vec::new(),
+        oauth_secrets: Vec::new(),
+        transfers: HashMap::new(),
+    };
+    let said = apply_local_bundle(&here.paths, &here.key, &bundle, false).unwrap_err();
+    assert_eq!(here.url().as_deref(), Some(NEW));
+    // The other machine answers that it did not take the login.
+    let settled = store.settle_fence(here.account, held.transfer_id, Decision::Refused, 3);
+    assert!(!settled.unwrap(), "the login was still held");
+    assert!(store.get_secret(here.account).unwrap().is_none());
+    for part in [
+        "'web' has its new URL, but no key or login",
+        "The login of 'web' held for a move is deleted too",
+    ] {
+        assert!(said.contains(part), "no {part} in: {said}");
+    }
+}
+
+/// The person said yes to one URL, not to what the route has had since.
+#[test]
+fn a_yes_does_not_undo_a_change_made_meanwhile() {
+    let here = Here::new();
+    let new = here.restore(&config("oauth2", NEW), false).remove(0);
+    let third = "https://third.example/mcp";
+    std::fs::write(&here.paths.config_file, config("oauth2", third)).unwrap();
+    let said = new.take(&here.paths).unwrap_err();
+    assert_eq!(said, "route 'web' was changed meanwhile");
+    assert_eq!(here.url().as_deref(), Some(third));
+}

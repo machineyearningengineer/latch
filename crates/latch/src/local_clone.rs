@@ -120,7 +120,7 @@ pub struct LocalRestoreReport {
     /// Sent by a version that can't move a login safely, and not stored.
     #[serde(default)]
     pub oauth_refused: Vec<String>,
-    /// Routes that stay as they are here: the key or login saved for one would go to a new URL.
+    /// Routes that did not come: the key or login saved here for one would go to a new URL.
     #[serde(default)]
     pub url_kept: Vec<NewUrl>,
     pub presets_restored: usize,
@@ -133,6 +133,9 @@ pub struct NewUrl {
     /// The URL the saved key or login is for.
     pub kept: String,
     pub offered: String,
+    /// Whether the config here has the route, and keeps it as it is.
+    #[serde(skip)]
+    pub(crate) is_here: bool,
     /// The config that came with it.
     #[serde(skip)]
     incoming: UserConfig,
@@ -478,6 +481,7 @@ pub(crate) fn decide_local_bundle(
             route: route.clone(),
             kept: own.unwrap_or(account.destination_origin),
             offered,
+            is_here: before.routes.contains_key(route),
             incoming: incoming_cfg.clone(),
         });
     }

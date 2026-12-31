@@ -79,21 +79,30 @@ impl ConfigLock {
 type Account = (String, [u8; 16]);
 
 /// The routes whose new URL is saved, and in use by the daemon, but not yet their credential.
-#[derive(Debug)]
-pub(crate) struct Moved(Vec<String>);
+#[derive(Debug, Default)]
+pub(crate) struct Moved {
+    routes: Vec<String>,
+    /// Those of them whose login was held for a move, and is deleted.
+    held: Vec<String>,
+}
+
+fn names(routes: &[String]) -> String {
+    let routes: Vec<_> = routes.iter().map(|route| format!("'{route}'")).collect();
+    routes.join(", ")
+}
 
 impl Moved {
     /// The error for a credential that could not be stored after all.
     pub(crate) fn not_stored(&self, why: impl Display) -> AddError {
-        let routes: Vec<_> = self.0.iter().map(|route| format!("'{route}'")).collect();
-        let left = match routes.as_slice() {
+        let mut left = match self.routes.as_slice() {
             [] => "The new key or login was not stored".to_owned(),
-            [route] => format!("{route} has its new URL, but no key or login"),
-            _ => format!(
-                "{} have their new URL, but no key or login",
-                routes.join(", ")
-            ),
+            [route] => format!("'{route}' has its new URL, but no key or login"),
+            routes => format!("{} have their new URL, but no key or login", names(routes)),
         };
+        if !self.held.is_empty() {
+            let held = names(&self.held);
+            left += &format!(". The login of {held} held for a move is deleted too");
+        }
         AddError::NotStored(format!("{why}. {left}. Do this again"))
     }
 }
@@ -110,11 +119,11 @@ pub(crate) fn save_config<'a>(
     routes: impl IntoIterator<Item = &'a str>,
 ) -> Result<Moved, AddError> {
     let url = |config: &UserConfig, route: &str| config.routes.get(route)?.url.clone();
-    let mut moved = Moved(Vec::new());
+    let mut moved = Moved::default();
     let mut moving = Vec::new();
     for route in routes {
         if url(before, route) != url(after, route) {
-            moved.0.push(route.to_owned());
+            moved.routes.push(route.to_owned());
             if let Some(account) = store.get_account(owner_id, route)? {
                 moving.push((route.to_owned(), account.id));
             }
@@ -127,7 +136,7 @@ pub(crate) fn save_config<'a>(
     let locks = lock_all(&paths.lock_dir, &moving, wait)?;
     // On disk before anything is deleted, so a full disk changes nothing.
     let staged = after.stage(&paths.config_file)?;
-    delete_and(store, &moving, || UserConfig::commit(staged))?;
+    moved.held = delete_and(store, &moving, || UserConfig::commit(staged))?;
     drop(locks);
     reload_daemon(paths).map_err(|why| {
         moved.not_stored(format_args!(
@@ -192,30 +201,34 @@ async fn ask(paths: &StatePaths, request: &CtlRequest) -> Result<(), String> {
     }
 }
 
-/// Deletes what is stored for each account, then runs `save`. Puts it back if that fails.
+/// Deletes what is stored or held for each account, then runs `save`. Puts it back if that fails.
+/// Returns the routes whose login was held.
 fn delete_and(
     store: &mut Store,
     accounts: &[Account],
     save: impl FnOnce() -> Result<(), ConfigError>,
-) -> Result<(), AddError> {
+) -> Result<Vec<String>, AddError> {
+    let named = |id: [u8; 16]| {
+        let named = accounts.iter().filter(move |(_, account)| *account == id);
+        named.map(|(route, _)| route.clone())
+    };
     let ids: Vec<_> = accounts.iter().map(|(_, id)| *id).collect();
     let old = store.set_aside(&ids)?;
     let Err(saving) = save() else {
-        return Ok(());
+        let held = old.iter().filter(|old| old.was_held());
+        return Ok(held.flat_map(|old| named(old.account_id)).collect());
     };
     let mut lost: Option<(Vec<String>, StoreError)> = None;
-    for (id, ciphertext) in old {
-        // One stored meanwhile stays.
-        if let Err(why) = store.put_or_cas_secret(id, None, &ciphertext, now_unix_ms()) {
-            let named = accounts.iter().filter(|(_, account)| *account == id);
-            let named = named.map(|(route, _)| format!("'{route}'"));
+    for old in old {
+        if let Err(why) = store.put_back(&old, now_unix_ms()) {
+            let named = named(old.account_id);
             lost.get_or_insert((Vec::new(), why)).0.extend(named);
         }
     }
     Err(match lost {
         Some((routes, why)) => AddError::NotPutBack {
             saving: Box::new(saving),
-            routes: routes.join(", "),
+            routes: names(&routes),
             why: Box::new(why),
         },
         None => saving.into(),
@@ -269,6 +282,7 @@ pub(crate) mod tests {
     use crate::daemon::acquire_daemon_lock;
     use crate::local_clone::{ClonedSecretEntry, LocalCloneBundle, apply_local_bundle};
     use crate::store::UpsertAccount;
+    use crate::store::custody_moves::Destination;
 
     /// A daemon at `paths` that answers each request with `answer`, or never, for `None`.
     pub(crate) fn daemon(
@@ -428,12 +442,23 @@ pub(crate) mod tests {
     #[test]
     fn a_credential_is_put_back_or_named_as_lost() {
         let urls = [("a", "https://a.example"), ("b", "https://b.example")];
-        let mut home = Home::new(&config(&urls), &[]);
+        let mut home = Home::new(&config(&urls), &["held"]);
+        let there = Destination {
+            id: "there".to_owned(),
+            hub_alias: None,
+        };
+        let id = home.accounts[2].1;
+        let held = home.store.fence(&[id], &there, 2).unwrap().remove(0);
+        let still_held = |home: &Home| {
+            let now = home.store.fence_of(id).unwrap();
+            now.is_some_and(|now| now.transfer_id == held.transfer_id)
+        };
         let failed = || Err(ConfigError::Io(std::io::Error::other("no rename")));
         let accounts = home.accounts.clone();
         let saved = delete_and(&mut home.store, &accounts, failed);
         assert!(matches!(saved, Err(AddError::Config(_))), "{saved:?}");
-        assert!(home.has("a") && home.has("b"));
+        assert!(home.has("a") && home.has("b") && !home.has("held"));
+        assert!(still_held(&home));
 
         home.forbid("INSERT");
         let said = delete_and(&mut home.store, &accounts, failed);
@@ -446,7 +471,7 @@ pub(crate) mod tests {
         ] {
             assert!(said.contains(part), "no {part} in: {said}");
         }
-        assert!(!home.has("a") && !home.has("b"));
+        assert!(!home.has("a") && !home.has("b") && still_held(&home));
     }
 
     /// The refresh that holds the lock stores what the provider has rotated the login to. Deleted

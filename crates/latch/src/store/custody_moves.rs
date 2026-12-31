@@ -60,8 +60,20 @@ pub struct Offered {
     pub ciphertext: Vec<u8>,
 }
 
-/// An account and the ciphertext it had.
-type Aside = ([u8; 16], Vec<u8>);
+/// What an account had.
+#[derive(Debug)]
+pub(crate) struct Aside {
+    pub(crate) account_id: [u8; 16],
+    ciphertext: Option<Vec<u8>>,
+    held: Option<Fence>,
+}
+
+impl Aside {
+    /// Whether all it had was a token held for a move. One beside a newer login is of no use.
+    pub(crate) fn was_held(&self) -> bool {
+        self.held.is_some() && self.ciphertext.is_none()
+    }
+}
 
 fn fence(row: &rusqlite::Row<'_>) -> rusqlite::Result<Fence> {
     Ok(Fence {
@@ -99,6 +111,26 @@ fn token(tx: &Transaction<'_>, account_id: [u8; 16]) -> rusqlite::Result<Option<
     .optional()
 }
 
+/// The account's fence.
+fn held(tx: &Transaction<'_>, account_id: [u8; 16]) -> rusqlite::Result<Option<Fence>> {
+    tx.query_row(SELECT_FENCE, [account_id.as_slice()], fence)
+        .optional()
+}
+
+fn insert_fence(tx: &Transaction<'_>, new: &Fence) -> rusqlite::Result<usize> {
+    tx.execute(
+        INSERT_FENCE,
+        params![
+            new.account_id.as_slice(),
+            new.transfer_id.as_bytes(),
+            new.destination.id,
+            new.destination.hub_alias,
+            new.ciphertext,
+            new.created_at_ms
+        ],
+    )
+}
+
 impl Store {
     fn moves(&mut self) -> Result<Transaction<'_>, StoreError> {
         self.conn.execute_batch(MOVES_DDL)?;
@@ -132,23 +164,10 @@ impl Store {
                 };
                 // A fence beside a stored token is from before a new login.
                 tx.execute(DELETE_FENCE, [account_id.as_slice()])?;
-                tx.execute(
-                    INSERT_FENCE,
-                    params![
-                        account_id.as_slice(),
-                        new.transfer_id.as_bytes(),
-                        destination.id,
-                        destination.hub_alias,
-                        new.ciphertext,
-                        now_ms
-                    ],
-                )?;
+                insert_fence(&tx, &new)?;
                 tx.execute(q::DELETE_ACCOUNT_SECRET, [account_id.as_slice()])?;
                 fences.push(new);
-            } else if let Some(old) = tx
-                .query_row(SELECT_FENCE, [account_id.as_slice()], fence)
-                .optional()?
-            {
+            } else if let Some(old) = held(&tx, *account_id)? {
                 fences.push(old);
             }
         }
@@ -182,10 +201,7 @@ impl Store {
         now_ms: i64,
     ) -> Result<bool, StoreError> {
         let tx = self.moves()?;
-        let held = tx
-            .query_row(SELECT_FENCE, [account_id.as_slice()], fence)
-            .optional()?
-            .filter(|f| f.transfer_id == transfer_id);
+        let held = held(&tx, account_id)?.filter(|f| f.transfer_id == transfer_id);
         let Some(held) = held else { return Ok(false) };
         tx.execute(DELETE_FENCE, [account_id.as_slice()])?;
         // A login since then has its own token, which stays.
@@ -212,7 +228,7 @@ impl Store {
     }
 
     /// Deletes what is stored for each account and returns it, all or none. A token held for a move
-    /// stays held.
+    /// too: it could come back later, to a URL it is not for.
     pub(crate) fn set_aside(&mut self, accounts: &[[u8; 16]]) -> Result<Vec<Aside>, StoreError> {
         if accounts.is_empty() {
             return Ok(Vec::new());
@@ -220,13 +236,34 @@ impl Store {
         let tx = self.moves()?;
         let mut old = Vec::new();
         for account_id in accounts {
-            if let Some(ciphertext) = token(&tx, *account_id)? {
-                tx.execute(q::DELETE_ACCOUNT_SECRET, [account_id.as_slice()])?;
-                old.push((*account_id, ciphertext));
-            }
+            old.push(Aside {
+                account_id: *account_id,
+                ciphertext: token(&tx, *account_id)?,
+                held: held(&tx, *account_id)?,
+            });
+            tx.execute(q::DELETE_ACCOUNT_SECRET, [account_id.as_slice()])?;
+            tx.execute(DELETE_FENCE, [account_id.as_slice()])?;
         }
         tx.commit()?;
         Ok(old)
+    }
+
+    /// Undoes [`Self::set_aside`] for one account. One stored or held meanwhile stays instead.
+    pub(crate) fn put_back(&mut self, old: &Aside, now_ms: i64) -> Result<(), StoreError> {
+        let tx = self.moves()?;
+        if token(&tx, old.account_id)?.is_some() || held(&tx, old.account_id)?.is_some() {
+            return Ok(());
+        }
+        if let Some(ciphertext) = &old.ciphertext {
+            tx.execute(
+                q::INSERT_ACCOUNT_SECRET,
+                params![old.account_id.as_slice(), ciphertext, now_ms],
+            )?;
+        }
+        if let Some(held) = &old.held {
+            insert_fence(&tx, held)?;
+        }
+        Ok(tx.commit()?)
     }
 
     /// Deletes whatever is stored for `account_id`, a key too, and a token fenced

@@ -127,6 +127,9 @@ running Hub, or a second laptop's state.
   older login is held for it: the Hub records the older one as taken as it
   stores the new one, and the source deletes it, also if that answer is lost
   and a push asks again (`push_e2e.rs`).
+- A command that stores a new key or login at a new URL while the older login
+  is held: the hold goes before the URL is saved, and comes back if it can't be
+  saved (`custody/new_url.rs`, `local_clone_tests.rs`).
 - `latch custody take-back`, which a person uses to end a fence without an
   answer. It gives up `oneAuthority` if the other machine has the token, and
   says so (`custody_hold_e2e.rs`).
