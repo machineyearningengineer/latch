@@ -293,7 +293,7 @@ impl Store {
 /// One push or bundle being stored: all of it on [`Self::commit`], none of it if dropped. Holds
 /// the store's write lock, so what is received is stored one at a time.
 pub(crate) struct Receiving<'a> {
-    tx: Transaction<'a>,
+    pub(super) tx: Transaction<'a>,
 }
 
 impl Receiving<'_> {
