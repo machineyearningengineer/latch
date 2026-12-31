@@ -281,7 +281,7 @@ routes = ["*"]
     .unwrap();
 
     // 4. Non-owner (bob) MUST be rejected with 403 Forbidden on custody push.
-    let bob_err = push_routes_to_hub(&bob_paths, &bob_mk, "team", &[], false, false)
+    let bob_err = push_routes_to_hub(&bob_paths, &bob_mk, "team", &[], false, false, false)
         .await
         .unwrap_err();
     assert!(
@@ -290,7 +290,7 @@ routes = ["*"]
     );
 
     // 5. Owner dry-run preview does NOT mutate Hub and does NOT scrub local OAuth token.
-    let dry = push_routes_to_hub(&alice_paths, &alice_mk, "team", &[], true, false)
+    let dry = push_routes_to_hub(&alice_paths, &alice_mk, "team", &[], true, false, false)
         .await
         .unwrap();
     assert!(dry.dry_run);
@@ -337,7 +337,7 @@ routes = ["*"]
     assert!(hub_accounts.is_empty());
 
     // 6. Real push: Hub seals both routes, hands off linear OAuth (scrubbed locally), keeps openai local.
-    let pushed = push_routes_to_hub(&alice_paths, &alice_mk, "team", &[], false, false)
+    let pushed = push_routes_to_hub(&alice_paths, &alice_mk, "team", &[], false, false, false)
         .await
         .unwrap();
     assert_eq!(pushed.response.created, 2);
