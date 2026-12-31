@@ -6,6 +6,7 @@
 mod paired;
 
 use std::convert::Infallible;
+use std::os::unix::fs::PermissionsExt as _;
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -80,7 +81,17 @@ impl Upstream {
 }
 
 /// Pushes the route `moved` with this URL and credential.
-async fn push(team: &Paired, url: &str, (kind, secret): (&str, &str)) -> (StatusCode, String) {
+async fn push(team: &Paired, url: &str, credential: (&str, &str)) -> (StatusCode, String) {
+    let transfer = (credential.0 == "oauth2").then(uuid::Uuid::now_v7);
+    push_as(team, url, credential, transfer).await
+}
+
+async fn push_as(
+    team: &Paired,
+    url: &str,
+    (kind, secret): (&str, &str),
+    transfer: Option<uuid::Uuid>,
+) -> (StatusCode, String) {
     let body = serde_json::json!({ "routes": [{
         "key": "moved",
         "url": url,
@@ -88,7 +99,7 @@ async fn push(team: &Paired, url: &str, (kind, secret): (&str, &str)) -> (Status
         "allow_loopback": true,
         "credential_kind": kind,
         "secret_value": secret,
-        "transfer_id": (kind == "oauth2").then(uuid::Uuid::now_v7),
+        "transfer_id": transfer,
     }]});
     let body = ProxyBody::full(body.to_string());
     let request = team.signed(&team.lease, "POST", "/v1/custody/push", body);
@@ -131,6 +142,41 @@ fn stop_a_push_halfway(state: &Arc<HubState>) -> Sender<()> {
     resume
 }
 
+fn on_disk(team: &Paired) -> String {
+    std::fs::read_to_string(&team.hub.state.config_path).unwrap()
+}
+
+/// Waits until `hub.toml` has `url`.
+async fn replaced(team: &Paired, url: &str) {
+    let replaced = async {
+        while !on_disk(team).contains(url) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    within(20, replaced).await;
+}
+
+/// The folder of a Hub's `hub.toml` with other permissions, until dropped.
+struct Folder(std::path::PathBuf);
+
+impl Folder {
+    fn of(team: &Paired, mode: u32) -> Self {
+        let folder = Self(team.hub.state.config_path.parent().unwrap().to_owned());
+        folder.set(mode);
+        folder
+    }
+
+    fn set(&self, mode: u32) {
+        std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        self.set(0o700);
+    }
+}
+
 /// Threads for a Hub that a test stops, so that it stops nothing else.
 fn own_threads() -> tokio::runtime::Handle {
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -154,13 +200,7 @@ async fn a_hub_killed_halfway_through_a_push_sends_the_old_key_nowhere_new() {
         let (team, url) = (Arc::clone(&team), new.url.clone());
         tokio::spawn(async move { push(&team, &url, ("api-key", "new-key")).await })
     };
-    let on_disk = || std::fs::read_to_string(&team.hub.state.config_path).unwrap();
-    let replaced = async {
-        while !on_disk().contains(&new.url) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    };
-    within(20, replaced).await;
+    replaced(&team, &new.url).await;
     let killed = team.killed(|toml| toml).await;
     // As if killed just before `hub.toml` was replaced, and with one an operator edits after.
     let before = team.killed(|toml| toml.replace(&new.url, &old.url)).await;
@@ -195,6 +235,92 @@ async fn a_hub_killed_halfway_through_a_push_sends_the_old_key_nowhere_new() {
     before.hub.state.hot_reload_if_changed().unwrap();
     assert_eq!(call(&before).await.0, StatusCode::OK);
     assert_eq!(third.seen(), ["Bearer old-key"]);
+}
+
+/// A push can fail after `hub.toml` has the new URL: its folder can be written but not read, so
+/// the change can't be made durable. The Hub loads that file at its next reload.
+#[tokio::test]
+async fn a_push_that_fails_after_it_replaced_the_config_sends_the_old_key_nowhere_new() {
+    let (old, new, third) = tokio::join!(Upstream::start(), Upstream::start(), Upstream::start());
+    let team = Paired::start("").await;
+    let pushed = push(&team, &old.url, ("api-key", "old-key")).await;
+    assert_eq!(pushed.0, StatusCode::OK, "{pushed:?}");
+
+    // One that fails before it changes the file leaves the key as it was, for an edit by hand too.
+    let folder = Folder::of(&team, 0o500);
+    if std::fs::write(folder.0.join("probe"), "").is_ok() {
+        eprintln!("skipped: this user may write anywhere");
+        return;
+    }
+    let pushed = push(&team, &new.url, ("api-key", "new-key")).await;
+    assert_eq!(pushed.0, StatusCode::INTERNAL_SERVER_ERROR, "{pushed:?}");
+    drop(folder);
+    let text = on_disk(&team);
+    assert!(text.contains(&old.url), "{text}");
+    let config = &team.hub.state.config_path;
+    std::fs::write(config, text.replace(&old.url, &third.url)).unwrap();
+    team.hub.state.hot_reload_if_changed().unwrap();
+    assert_eq!(call(&team).await.0, StatusCode::OK);
+    assert_eq!(third.seen(), ["Bearer old-key"]);
+
+    let folder = Folder::of(&team, 0o300);
+    let pushed = push(&team, &new.url, ("api-key", "new-key")).await;
+    assert_eq!(pushed.0, StatusCode::INTERNAL_SERVER_ERROR, "{pushed:?}");
+    assert!(on_disk(&team).contains(&new.url), "it was replaced");
+    team.hub.state.hot_reload_if_changed().unwrap();
+    let (status, said) = call(&team).await;
+    assert_eq!(new.seen(), Vec::<String>::new(), "the old key went there");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{said}");
+
+    // Put back by hand, the URL is the key's own again, and stays so for a later edit.
+    let edit = |from: &Upstream, to: &Upstream| {
+        std::fs::write(config, on_disk(&team).replace(&from.url, &to.url)).unwrap();
+        team.hub.state.hot_reload_if_changed().unwrap();
+    };
+    edit(&new, &third);
+    assert_eq!(call(&team).await.0, StatusCode::OK);
+    edit(&third, &old);
+    assert_eq!(call(&team).await.0, StatusCode::OK);
+    assert_eq!(old.seen(), ["Bearer old-key"]);
+
+    let pushed = push(&team, &new.url, ("api-key", "new-key")).await;
+    assert_eq!(pushed.0, StatusCode::INTERNAL_SERVER_ERROR, "{pushed:?}");
+    drop(folder);
+    let pushed = push(&team, &new.url, ("api-key", "new-key")).await;
+    assert_eq!(pushed.0, StatusCode::OK, "{pushed:?}");
+    assert_eq!(call(&team).await.0, StatusCode::OK);
+    assert_eq!(new.seen(), ["Bearer new-key"]);
+}
+
+/// Only a login moves under a transfer ID. A key sent with one that was decided before is stored
+/// all the same, so its push is recorded all the same.
+#[tokio::test]
+async fn a_key_pushed_under_a_decided_transfer_is_recorded_too() {
+    let (old, new) = tokio::join!(Upstream::start(), Upstream::start());
+    let team = own_threads().spawn(Paired::start(""));
+    let team = Arc::new(team.await.unwrap());
+    let transfer = Some(uuid::Uuid::now_v7());
+    let first = login(&old.url, "a-0", i64::MAX);
+    let pushed = push_as(&team, &old.url, ("oauth2", &first), transfer).await;
+    assert_eq!(pushed.0, StatusCode::OK, "{pushed:?}");
+    let pushed = push(&team, &old.url, ("api-key", "old-key")).await;
+    assert_eq!(pushed.0, StatusCode::OK, "{pushed:?}");
+
+    let resume = stop_a_push_halfway(&team.hub.state);
+    let pushing = {
+        let (team, url) = (Arc::clone(&team), new.url.clone());
+        tokio::spawn(async move { push_as(&team, &url, ("api-key", "new-key"), transfer).await })
+    };
+    replaced(&team, &new.url).await;
+    let killed = team.killed(|toml| toml).await;
+    drop(resume);
+    let pushed = within(20, pushing).await.unwrap();
+    assert_eq!(pushed.0, StatusCode::OK, "{pushed:?}");
+    let (status, said) = call(&killed).await;
+    assert_eq!(new.seen(), Vec::<String>::new(), "the old key went there");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{said}");
+    assert_eq!(call(&team).await.0, StatusCode::OK);
+    assert_eq!(new.seen(), ["Bearer new-key"]);
 }
 
 /// A request that read the route before a push and gets its credential after.

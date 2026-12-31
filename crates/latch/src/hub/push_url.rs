@@ -6,7 +6,7 @@
 //! the URL the credential there is for. Until the new one is committed, it goes to no other.
 
 use crate::hub::config::{HubConfig, HubRouteConfig};
-use crate::hub::custody_sync::PushRouteSpec;
+use crate::hub::custody_sync::{PushRouteSpec, moves_oauth};
 use crate::hub::state::HubState;
 use crate::store::{Store, StoreError};
 
@@ -17,13 +17,12 @@ pub(super) fn begin(
     cfg: &HubConfig,
     pushed: &[PushRouteSpec],
 ) -> Result<(), StoreError> {
-    forget_unstarted(store, cfg)?;
     let receiving = store.receive()?;
     for spec in pushed {
         let has_secret = spec.secret_value.as_deref().is_some_and(|v| !v.is_empty());
         let url = cfg.route(&spec.key).map(|r| r.url.as_str());
-        // A transfer decided before changes nothing now.
-        let decided = match spec.transfer_id {
+        // A login's transfer that was decided before changes nothing now.
+        let decided = match spec.transfer_id.filter(|_| moves_oauth(spec)) {
             Some(id) => receiving.decided(id)?.is_some(),
             None => false,
         };
@@ -34,12 +33,36 @@ pub(super) fn begin(
     receiving.commit()
 }
 
-/// Forgets each push that never changed its route's URL, or whose change was undone: the
-/// credential is for the URL in `cfg`, the config in use. The caller holds `config_change`, or no
+/// Forgets what a push that failed has recorded, if it never changed `hub.toml` or undid that.
+/// The file is read again: a push may fail after it replaced it, and the config in use is then
+/// still the earlier one. The caller holds `config_change`.
+pub(super) fn forget_failed(store: &mut Store, state: &HubState) {
+    let forgotten = std::fs::read_to_string(&state.config_path)
+        .map_err(|e| e.to_string())
+        .and_then(|text| HubConfig::parse_str(&text).map_err(|e| e.to_string()))
+        .and_then(|file| {
+            forget(store, &[&file, &state.current_config()]).map_err(|e| e.to_string())
+        });
+    // If this fails, the credential is held back from every URL but its own.
+    if let Err(e) = forgotten {
+        tracing::warn!(error = %e, "a failed push is still recorded");
+    }
+}
+
+/// Forgets each push that never changed its route's URL, or whose change was undone. `cfg` is
+/// both what `hub.toml` has and the config in use. The caller holds `config_change`, or no
 /// request is served yet.
 pub(super) fn forget_unstarted(store: &mut Store, cfg: &HubConfig) -> Result<(), StoreError> {
+    forget(store, &[cfg])
+}
+
+/// Forgets each push whose credential is for the URL its route has in every one of `configs`.
+fn forget(store: &mut Store, configs: &[&HubConfig]) -> Result<(), StoreError> {
     let mut unfinished = store.unfinished_pushes()?;
-    unfinished.retain(|(key, url)| cfg.route(key).map(|r| &r.url) == url.as_ref());
+    unfinished.retain(|(key, url)| {
+        let has = |cfg: &&HubConfig| cfg.route(key).map(|r| &r.url) == url.as_ref();
+        configs.iter().all(has)
+    });
     if unfinished.is_empty() {
         return Ok(());
     }

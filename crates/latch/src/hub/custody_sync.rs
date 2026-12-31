@@ -516,10 +516,7 @@ pub async fn handle_custody_push(
     let cancelled = match saved.unwrap_or_else(|| Ok(HashMap::new())) {
         Ok(cancelled) => cancelled,
         Err(e) => {
-            // If this fails, the credential is held back from every URL but its own.
-            if let Err(e) = push_url::forget_unstarted(&mut store, &state.current_config()) {
-                tracing::warn!(error = %e, "a failed push is still recorded");
-            }
+            push_url::forget_failed(&mut store, state);
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e);
         }
     };
@@ -599,7 +596,7 @@ fn save(
     Ok(cancelled)
 }
 
-fn moves_oauth(spec: &PushRouteSpec) -> bool {
+pub(super) fn moves_oauth(spec: &PushRouteSpec) -> bool {
     spec.credential_kind == CredentialKind::Oauth2
         && spec.secret_value.as_deref().is_some_and(|v| !v.is_empty())
 }
