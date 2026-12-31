@@ -30,6 +30,7 @@ use crate::hub::config::HubRouteConfig;
 use crate::hub::config_edit;
 use crate::hub::proxy::{authenticate_dpop_request, json_error};
 use crate::hub::push_url;
+use crate::hub::replaces::{credential_versions, refuse_outdated};
 use crate::hub::state::HubState;
 use crate::pipe::http_proxy::ProxyBody;
 use crate::store::custody_moves::{Decision, Offered, Receiving};
@@ -82,6 +83,10 @@ pub struct HubMetaPullResponse {
     /// Whether this Hub decides each OAuth transfer once. An older one does not say.
     #[serde(default)]
     pub custody_transfers: bool,
+    /// Names what is stored for each route, for [`HubCustodyPushRequest::replaces`]. Only an owner
+    /// gets it. An older Hub does not send it, and checks nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_versions: Option<BTreeMap<String, String>>,
 }
 
 /// Typed credential kind carried on `POST /v1/custody/push` (invalid values fail deserialization).
@@ -166,6 +171,10 @@ pub struct HubCustodyPushRequest {
     /// yet is refused for good, or counts as taken if this request stores a newer credential.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cancel: Vec<Uuid>,
+    /// What each transfer may replace: the credential of this version, or none at all if null. The
+    /// Hub refuses it if its route has another by now. One not listed replaces whatever is there.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub replaces: HashMap<Uuid, Option<String>>,
 }
 
 /// Per-route outcome returned by `POST /v1/custody/push`.
@@ -178,6 +187,9 @@ pub struct PushRouteOutcome {
     /// What the Hub decided about the route's transfer, now or when it first saw it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decided: Option<Decision>,
+    /// The Hub refused the login and has another credential for the route.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept_other: bool,
 }
 
 /// Response returned by `POST /v1/custody/push`.
@@ -275,6 +287,12 @@ pub async fn handle_meta_pull(
         });
     }
 
+    let owner = caller.principal.role == PrincipalRole::Owner;
+    let versions = owner.then(|| credential_versions(&store, state.hub_owner_id));
+    let versions = match versions.transpose() {
+        Ok(versions) => versions,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
     let presets = load_custom_preset_files(&state.state_dir.join("presets"));
     let payload = HubMetaPullResponse {
         version: crate::compat::current_version().to_owned(),
@@ -285,6 +303,7 @@ pub async fn handle_meta_pull(
         routes: summaries,
         presets,
         custody_transfers: true,
+        credential_versions: versions,
     };
     json_ok(&payload)
 }
@@ -364,6 +383,16 @@ pub async fn handle_custody_push(
     {
         tracing::warn!(error = %e, "hub.toml not reloaded before a custody push");
     }
+    let stored = match credential_versions(&store, state.hub_owner_id) {
+        Ok(stored) => stored,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    // Before anything of the push is recorded: a refused login changes no URL either.
+    if !parsed.dry_run
+        && let Err(e) = refuse_outdated(&mut store, &parsed, &stored)
+    {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    }
     if !parsed.dry_run
         && let Err(e) = push_url::begin(&mut store, &state.current_config(), &parsed.routes)
     {
@@ -405,6 +434,7 @@ pub async fn handle_custody_push(
                     credential_kind: spec.credential_kind,
                     secret_sealed: decision == Decision::Took,
                     decided: Some(decision),
+                    kept_other: decision == Decision::Refused && stored.contains_key(&spec.key),
                 });
                 continue;
             }
@@ -509,6 +539,7 @@ pub async fn handle_custody_push(
             credential_kind: spec.credential_kind,
             secret_sealed,
             decided,
+            kept_other: false,
         });
     }
 
@@ -758,40 +789,5 @@ fn json_ok<T: Serialize>(val: &T) -> Response<ProxyBody> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_login_pushed_as_a_key_is_refused() {
-        let login = r#"{"access_token":"at","token_type":"Bearer","client_id":"c","token_endpoint":"https://mcp.example/token","token_endpoint_auth_method":"none","issuer":"https://mcp.example"}"#;
-        let check = |secret: &str| {
-            let spec = serde_json::json!({
-                "key": "linear",
-                "url": "https://mcp.example/mcp",
-                "credential_kind": "api-key",
-                "secret_value": secret,
-            });
-            validate_push_spec(&serde_json::from_value(spec).unwrap())
-        };
-        assert!(check(login).unwrap_err().contains("is a login"));
-        assert!(check("key-1").is_ok());
-        let unset = serde_json::json!({
-            "key": "linear", "url": "https://mcp.example/mcp", "secret_value": login,
-        });
-        assert!(validate_push_spec(&serde_json::from_value(unset).unwrap()).is_err());
-    }
-
-    /// A laptop pushes no argument rules, so the Hub's own must survive a push.
-    #[test]
-    fn a_push_keeps_the_hubs_argument_rules() {
-        let route = |toml: &str| toml::from_str::<HubRouteConfig>(toml).expect("route");
-        let on_hub = route(
-            "key='ci'\nurl='https://old.example'\n[[argument_rules]]\nname='env'\nargument='env'\nallow=['test']",
-        );
-        let pushed = route("key='ci'\nurl='https://new.example'");
-        let merged = merge_hub_route_cfg(&on_hub, &pushed);
-        assert_eq!(merged.url, "https://new.example");
-        assert_eq!(merged.argument_rules.len(), 1);
-        assert_eq!(merged.argument_rules, on_hub.argument_rules);
-    }
-}
+#[path = "custody_sync_tests.rs"]
+mod tests;

@@ -416,23 +416,72 @@ async fn a_held_login_does_not_replace_a_newer_credential_on_the_hub() {
     let _ = std::fs::remove_dir_all(&team.tmp);
 }
 
-/// A push that calls off a transfer it also offers, beside another credential, may only say that
-/// it took the login if it stored it: the laptop then deletes its own.
+/// Pairs one more laptop of the Hub's owner.
+async fn another_laptop(team: &Paired) -> (StatePaths, MasterKey) {
+    let state = &team.hub.state;
+    let (role, now) = ("owner".to_owned(), now_unix_ms());
+    let slot = state.pairings.lock().unwrap().create_slot(
+        "alice".to_owned(),
+        role,
+        &state.hub_pk(),
+        now,
+        Some("333-444"),
+    );
+    let home = team.tmp.join("other");
+    let key_file = home.join("master.key");
+    let paths = StatePaths::from_root(home.clone(), Some(key_file.clone()));
+    let code = format!("{}@127.0.0.1:{}", slot.unwrap().1, team.hub.addr.port());
+    pair_with_hub(&code, &paths, Some("team"), Some(&team.hub.cert_pem))
+        .await
+        .unwrap();
+    let mk = load_or_create_master_key(&home, Some(&key_file)).unwrap();
+    (paths, mk)
+}
+
+/// A login held on one laptop does not replace what another laptop put on the Hub since, under a
+/// transfer the Hub never saw. Both are kept, and only a push after that replaces the Hub's.
 #[tokio::test]
-async fn a_login_is_taken_only_once_it_is_stored() {
+async fn a_held_login_does_not_replace_one_from_another_laptop() {
+    let team = Paired::new("two").await;
+    let Paired { paths, mk, .. } = &team;
+    let (other, other_mk) = another_laptop(&team).await;
+    let account = log_in(paths, mk, "linear", "older");
+    hold(paths, account, &team.hub.state.hub_pk_b64());
+
+    // As `latch login --hub` does it. It has another URL, which has to stay too.
+    let url = "https://newer.example";
+    let spec = serde_json::json!({
+        "key": "linear", "url": url, "credential_kind": "oauth2", "secret_value": "newer",
+    });
+    let spec = serde_json::from_value(spec).unwrap();
+    push_single_route_to_hub(&other, &other_mk, "team", spec)
+        .await
+        .unwrap();
+
+    let push = || push_routes_to_hub(paths, mk, "team", &[], false, false);
+    let report = push().await.unwrap();
+    assert_eq!(team.on_hub("linear").unwrap().1, "newer");
+    assert_eq!(team.hub.state.current_config().routes[0].url, url);
+    let laptop = Store::open(&paths.db_file).unwrap();
+    assert!(laptop.get_secret(account).unwrap().is_some(), "{report:?}");
+    assert!(report.oauth_handed_off.is_empty(), "{report:?}");
+    let reason = &report.oauth_not_moved[0].reason;
+    assert!(reason.contains("may be newer"), "{reason}");
+    assert!(reason.contains("push team linear"), "{reason}");
+
+    assert_eq!(push().await.unwrap().oauth_handed_off, ["linear"]);
+    assert_eq!(team.on_hub("linear").unwrap().1, "older");
+    let _ = std::fs::remove_dir_all(&team.tmp);
+}
+
+/// Sends the Hub one custody push as it is, and returns the answer.
+async fn send(team: &Paired, push: &serde_json::Value) -> serde_json::Value {
     use base64::Engine as _;
-    let team = Paired::new("order").await;
     let sess = latch::pipe::tunnel::load_sealed_hub_session(&team.paths.root, &team.mk, "team")
         .unwrap()
         .unwrap();
     let seed = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&sess.device_seed_b64);
     let seed: [u8; 32] = seed.unwrap().try_into().unwrap();
-    let id = uuid::Uuid::now_v7();
-    let push = serde_json::json!({ "cancel": [id], "routes": [
-        { "key": "openai", "url": URL, "credential_kind": "api-key", "secret_value": "sk" },
-        { "key": "linear", "url": URL, "credential_kind": "oauth2", "secret_value": "login",
-          "transfer_id": id },
-    ]});
     let cert = Some(team.hub.cert_pem.as_ref());
     let reply = latch::pipe::tunnel::HubH2Client::connect(&sess.endpoint, cert)
         .await
@@ -448,7 +497,60 @@ async fn a_login_is_taken_only_once_it_is_stored() {
         .await
         .unwrap();
     let reply = http_body_util::BodyExt::collect(reply.into_body()).await;
-    let reply: serde_json::Value = serde_json::from_slice(&reply.unwrap().to_bytes()).unwrap();
+    serde_json::from_slice(&reply.unwrap().to_bytes()).unwrap()
+}
+
+/// A login names what it may replace. Under a transfer that arrives late, or is held since, it
+/// replaces nothing newer, and a repeat gets the same answer. One that names nothing, from an older
+/// laptop or a new sign-in, is stored as before.
+#[tokio::test]
+async fn a_late_login_replaces_only_what_its_sender_knew_of() {
+    let team = Paired::new("late").await;
+    let offer = |secret: &str, replaces: serde_json::Value| {
+        let id = uuid::Uuid::now_v7();
+        serde_json::json!({ "replaces": replaces.as_array().map(|v| {
+            serde_json::json!({ id.to_string(): v[0] })
+        }).unwrap_or_else(|| serde_json::json!({})), "routes": [
+            { "key": "linear", "url": URL, "credential_kind": "oauth2", "secret_value": secret,
+              "transfer_id": id },
+        ]})
+    };
+    let decided = |reply: &serde_json::Value| reply["results"][0]["decided"].clone();
+    let nothing = serde_json::json!([null]);
+
+    let late = offer("late", nothing.clone());
+    let first = offer("first", nothing);
+    let reply = send(&team, &first).await;
+    assert_eq!(decided(&reply), "took", "{reply}");
+    for _ in 0..2 {
+        let reply = send(&team, &late).await;
+        assert_eq!(decided(&reply), "refused", "{reply}");
+        assert_eq!(reply["results"][0]["kept_other"], true, "{reply}");
+        assert_eq!(team.on_hub("linear").unwrap().1, "first");
+    }
+    // Taken before, it stays taken, also with something newer in its place.
+    let reply = send(&team, &offer("second", serde_json::Value::Null)).await;
+    assert_eq!(decided(&reply), "took", "{reply}");
+    let reply = send(&team, &first).await;
+    assert_eq!(decided(&reply), "took", "{reply}");
+    let reply = send(&team, &offer("wrong", serde_json::json!(["another"]))).await;
+    assert_eq!(decided(&reply), "refused", "{reply}");
+    assert_eq!(team.on_hub("linear").unwrap().1, "second");
+    let _ = std::fs::remove_dir_all(&team.tmp);
+}
+
+/// A push that calls off a transfer it also offers, beside another credential, may only say that
+/// it took the login if it stored it: the laptop then deletes its own.
+#[tokio::test]
+async fn a_login_is_taken_only_once_it_is_stored() {
+    let team = Paired::new("order").await;
+    let id = uuid::Uuid::now_v7();
+    let push = serde_json::json!({ "cancel": [id], "routes": [
+        { "key": "openai", "url": URL, "credential_kind": "api-key", "secret_value": "sk" },
+        { "key": "linear", "url": URL, "credential_kind": "oauth2", "secret_value": "login",
+          "transfer_id": id },
+    ]});
+    let reply = send(&team, &push).await;
     assert_eq!(reply["results"][1]["decided"], "took", "{reply}");
     let stored = team.on_hub("linear").map(|(_, secret)| secret);
     assert_eq!(stored.as_deref(), Some("login"), "{reply}");

@@ -1,7 +1,7 @@
 //! Client-side Hub metadata pull (`latch hub pull`) and write-only custody push (`latch hub push`,
 //! `latch add --hub`, `latch login --hub`) over PQC TLS 1.3 + RFC 9449 DPoP.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::time::Duration;
 
@@ -137,6 +137,7 @@ pub async fn push_routes_to_hub(
     // One added since.
     moving.refuse_keys(paths, master_key)?;
     moving.leave_out(keys);
+    let mut replaces = HashMap::new();
     if keep_oauth {
         moving.skip_fenced(paths)?;
     } else if !moving.is_empty() {
@@ -145,7 +146,23 @@ pub async fn push_routes_to_hub(
             .await
             .map_err(|_| "the hub did not answer in time, and nothing was sent".to_owned())??;
         match destination(&hub, hub_alias)? {
-            Some(hub) => moving.fence(paths, &hub)?,
+            Some(to) => {
+                moving.fence(paths, &to)?;
+                moving.note_other(|route, fence| !fence.fresh && has_credential(&hub, route));
+                if let Some(there) = &hub.credential_versions {
+                    replaces = moving.replaces(there);
+                } else {
+                    // It would store a held login over a newer one, but not one called off.
+                    let held = moving.held_before(|route| has_credential(&hub, route));
+                    let mut decisions = call_off(&sess, held.clone()).await;
+                    if held.iter().any(|id| !decisions.contains_key(id)) {
+                        decisions.extend(moving.unsent());
+                        let (moved, not_moved) = moving.settle(paths, &decisions);
+                        let error = "the hub did not say what became of an earlier push, so nothing was sent";
+                        return Err(failed(error, &moved, &not_moved));
+                    }
+                }
+            }
             None => moving.decline(&format!(
                 "hub '{hub_alias}' runs {APP_NAME} {}, which can't move a login safely. Update {APP_NAME} there, then push again",
                 hub.version
@@ -175,6 +192,7 @@ pub async fn push_routes_to_hub(
                 dry_run,
                 routes,
                 cancel: Vec::new(),
+                replaces,
             };
             send_custody_push(&sess, &request, PUSH_TIMEOUT).await
         }
@@ -200,11 +218,9 @@ pub async fn push_routes_to_hub(
             oauth_kept_local = moving.copied();
             oauth_not_moved = moving.not_moved();
         } else {
-            let decided = |route: &str| {
-                let result = response.results.iter().find(|r| r.key == route);
-                result.and_then(|r| r.decided)
-            };
-            let decisions = moving.decided(decided);
+            let result = |route: &str| response.results.iter().find(|r| r.key == route);
+            moving.note_other(|route, _| result(route).is_some_and(|r| r.kept_other));
+            let decisions = moving.decided(|route| result(route)?.decided);
             (oauth_handed_off, oauth_not_moved) = moving.settle(paths, &decisions);
         }
         sess.routes = response.routes.clone();
@@ -232,6 +248,15 @@ fn destination(hub: &HubMetaPullResponse, alias: &str) -> Result<Option<Destinat
     }))
 }
 
+/// Whether the Hub had a credential for the route when it was asked. An older one says so only
+/// for the routes this laptop may use.
+fn has_credential(hub: &HubMetaPullResponse, route: &str) -> bool {
+    match &hub.credential_versions {
+        Some(there) => there.contains_key(route),
+        None => hub.routes.iter().any(|r| r.key == route && r.has_secret),
+    }
+}
+
 /// Asks the Hub to refuse the transfers of a push that failed. Its answer says which it had
 /// taken. None from where it stops answering.
 async fn call_off(sess: &PairedHubSession, transfers: Vec<Uuid>) -> Decisions {
@@ -241,6 +266,7 @@ async fn call_off(sess: &PairedHubSession, transfers: Vec<Uuid>) -> Decisions {
             dry_run: false,
             routes: Vec::new(),
             cancel: some.to_vec(),
+            replaces: HashMap::new(),
         };
         match send_custody_push(sess, &request, CANCEL_TIMEOUT).await {
             Ok(answer) => decisions.extend(answer.cancelled),
@@ -403,6 +429,7 @@ pub async fn push_single_route_to_hub(
         dry_run: false,
         routes: vec![spec],
         cancel: held.transfers(),
+        replaces: HashMap::new(),
     };
     let resp = send_custody_push(&sess, &request, PUSH_TIMEOUT).await?;
     // Whether the Hub had taken it or never will, the one it stored now is newer.
@@ -546,6 +573,22 @@ mod tests {
         assert_eq!(destination(&reply(""), "team").unwrap(), None);
         let hub = destination(&reply(r#","custody_transfers":true"#), "team").unwrap();
         assert_eq!(hub.unwrap().id, "pk");
+    }
+
+    /// One that names no versions still says which routes have a credential.
+    #[test]
+    fn a_credential_is_seen_on_an_older_hub_too() {
+        let reply = |more: &str| {
+            let json = format!(
+                r#"{{"version":"0.3.0","protocol":1,"hub_pk_b64":"pk","subject":"a","role":"owner","routes":[{{"key":"linear","kind":"http","url":"https://mcp.example","has_secret":true}},{{"key":"new","kind":"http","url":"https://mcp.example","has_secret":false}}]{more}}}"#
+            );
+            serde_json::from_str::<HubMetaPullResponse>(&json).unwrap()
+        };
+        let old = reply("");
+        assert!(old.credential_versions.is_none());
+        assert!(has_credential(&old, "linear") && !has_credential(&old, "new"));
+        let hub = reply(r#","credential_versions":{"hidden":"v"}"#);
+        assert!(has_credential(&hub, "hidden") && !has_credential(&hub, "linear"));
     }
 
     /// A login is never sent as a key, even when its route's kind was changed since.
