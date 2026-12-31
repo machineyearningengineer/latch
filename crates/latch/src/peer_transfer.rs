@@ -300,6 +300,7 @@ async fn run_peer_sender_loop(
             oauth_moved,
             oauth_not_moved,
             oauth_skipped: prepared.oauth_skipped,
+            keys_skipped: prepared.keys_skipped,
             presets_exported: prepared.bundle.presets.len(),
             bytes,
         });

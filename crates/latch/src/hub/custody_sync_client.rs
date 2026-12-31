@@ -18,7 +18,7 @@ use zeroize::Zeroizing;
 use crate::config::{RouteKind, StatePaths, UserConfig};
 use crate::custody::OAuthTokenSet;
 use crate::custody::crypto::MasterKey;
-use crate::custody::moving::{Decisions, Moving, failed};
+use crate::custody::moving::{Decisions, Moving, api_keys, failed, key_on_oauth_route};
 use crate::custody::oauth::now_unix_ms;
 use crate::hub::custody_sync::{
     CredentialKind, HubCustodyPushRequest, HubCustodyPushResponse, HubMetaPullResponse,
@@ -112,9 +112,19 @@ pub async fn push_routes_to_hub(
     keep_oauth: bool,
 ) -> Result<LocalPushReport, String> {
     let mut sess = load_paired_session_or_err(paths, master_key, hub_alias)?;
-    let cfg = UserConfig::load(&paths.config_file).map_err(|e| e.to_string())?;
+    let mut cfg = UserConfig::load(&paths.config_file).map_err(|e| e.to_string())?;
     let filter_set: BTreeSet<&str> = route_filter.iter().map(String::as_str).collect();
     let chosen = |key: &str| filter_set.is_empty() || filter_set.contains(key);
+    // A key on an `oauth2` route is an error if it was asked for, and else stays out of the push.
+    let keys = api_keys(
+        paths,
+        master_key,
+        cfg.routes.keys().filter(|key| chosen(key)),
+    )?;
+    if let Some(key) = keys.first().filter(|_| !route_filter.is_empty()) {
+        return Err(key_on_oauth_route(key));
+    }
+    cfg.routes.retain(|key, _| !keys.contains(key));
     let mut moving = if dry_run {
         Moving::default()
     } else {
@@ -124,7 +134,9 @@ pub async fn push_routes_to_hub(
         });
         Moving::lock(paths, pushed.map(|(key, _)| key)).await?
     };
+    // One added since.
     moving.refuse_keys(paths, master_key)?;
+    moving.leave_out(keys);
     if keep_oauth {
         moving.skip_fenced(paths)?;
     } else if !moving.is_empty() {
@@ -179,9 +191,11 @@ pub async fn push_routes_to_hub(
     };
 
     let mut oauth_handed_off = Vec::new();
-    let mut oauth_not_moved = Vec::new();
+    let oauth_not_moved;
     let mut oauth_kept_local = Vec::new();
-    if !dry_run {
+    if dry_run {
+        oauth_not_moved = moving.not_moved();
+    } else {
         if keep_oauth {
             oauth_kept_local = moving.copied();
             oauth_not_moved = moving.not_moved();

@@ -469,6 +469,7 @@ pub async fn cmd_local_backup(args: &[String]) -> ExitCode {
                         report.oauth_skipped.join(", ")
                     );
                 }
+                print_keys_skipped(&report.keys_skipped);
             }
             moved_or_not(&report.oauth_not_moved)
         }
@@ -603,6 +604,7 @@ pub async fn cmd_send(args: &[String]) -> ExitCode {
                         report.oauth_moved.join(", ")
                     );
                 }
+                print_keys_skipped(&report.keys_skipped);
             }
             moved_or_not(&report.oauth_not_moved)
         }
@@ -656,6 +658,15 @@ pub async fn cmd_receive(args: &[String]) -> ExitCode {
             eprintln!("error: {e}");
             ExitCode::from(1)
         }
+    }
+}
+
+fn print_keys_skipped(routes: &[String]) {
+    if !routes.is_empty() {
+        println!(
+            "  API keys omitted, as their routes are oauth2 now (change the kind back in the config to use them): {}",
+            routes.join(", ")
+        );
     }
 }
 
