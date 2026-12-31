@@ -48,7 +48,7 @@ pub enum AddError {
     },
     /// The daemon runs and does not answer. Nothing was changed.
     #[error(
-        "the running daemon does not answer ({0}), so nothing was changed. Run: {app} up --restart, then do this again",
+        "the running daemon does not answer ({0}), so nothing was changed. It may be starting or stopping: try again shortly. If it still does not answer, run: {app} up --restart",
         app = latch_kernel::brand::APP_NAME
     )]
     DaemonStuck(String),
