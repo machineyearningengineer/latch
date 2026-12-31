@@ -26,7 +26,7 @@ const REFRESH_SKEW_MS: i64 = 60_000;
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// How often a refresh tries again for the lock another one holds.
-const LOCK_RETRY: Duration = Duration::from_millis(25);
+pub(super) const LOCK_RETRY: Duration = Duration::from_millis(25);
 
 /// How long a stopping process waits for refreshes already sent: past the request's own
 /// timeout, with room for the address check before it and the store after it.
@@ -199,17 +199,7 @@ impl RefreshCoordinator {
     /// across a request to the provider. It tries again and again rather than block a thread:
     /// a blocked one could neither be cancelled nor let the process exit.
     async fn acquire_flock(&self, account_id: [u8; 16]) -> Result<std::fs::File, CustodyError> {
-        let mut hex = String::with_capacity(32);
-        for b in account_id {
-            hex.push_str(&format!("{b:02x}"));
-        }
-        let path = self.lock_dir.join(format!("{hex}.lock"));
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(path)?;
+        let file = lock_file(&self.lock_dir, account_id)?;
         loop {
             match file.try_lock() {
                 Ok(()) => return Ok(file),
@@ -218,6 +208,20 @@ impl RefreshCoordinator {
             }
         }
     }
+}
+
+/// The file that stands for the account's lock across processes, not locked yet.
+pub(super) fn lock_file(lock_dir: &Path, account_id: [u8; 16]) -> std::io::Result<std::fs::File> {
+    let mut hex = String::with_capacity(32);
+    for b in account_id {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(lock_dir.join(format!("{hex}.lock")))
 }
 
 /// The refresh itself, under the account's lock, from asking the provider to storing the new token.

@@ -12,6 +12,7 @@ use zeroize::Zeroizing;
 use crate::config::{ConfigError, RouteConfig, StatePaths, UserConfig};
 use crate::custody::CustodyError;
 use crate::custody::crypto::MasterKey;
+use crate::custody::new_url::save_config;
 use crate::custody::oauth::now_unix_ms;
 use crate::presets::PresetRegistry;
 use crate::store::{Store, StoreError, UpsertAccount};
@@ -35,6 +36,23 @@ pub enum AddError {
     Io(#[from] std::io::Error),
     #[error("config error: {0}")]
     Config(#[from] ConfigError),
+    #[error(
+        "config error: {saving}. The credential of {routes} is lost too: it was deleted first, and could not be put back ({why}). Enter its key again, or log in again"
+    )]
+    NotPutBack {
+        saving: Box<ConfigError>,
+        routes: String,
+        why: Box<StoreError>,
+    },
+    /// The daemon runs and does not answer. Nothing was changed.
+    #[error(
+        "the running daemon does not answer ({0}), so nothing was changed. Run: {app} up --restart, then do this again",
+        app = latch_kernel::brand::APP_NAME
+    )]
+    DaemonStuck(String),
+    /// The config was saved, and then the credential could not be stored.
+    #[error("{0}")]
+    NotStored(String),
     #[error("store error: {0}")]
     Store(#[from] StoreError),
     #[error("custody error: {0}")]
@@ -176,7 +194,8 @@ pub fn add_api_key_route(
     let owner_id = store.ensure_local_owner(now_unix_ms())?;
     let now_ms = now_unix_ms();
 
-    let mut cfg = UserConfig::load(&paths.config_file)?;
+    let before = UserConfig::load(&paths.config_file)?;
+    let mut cfg = before.clone();
     if let Some(existing) = cfg.routes.get(&spec.route_key) {
         route_cfg.blocked_tools = existing.blocked_tools.clone();
         route_cfg.gate_tools = existing.gate_tools.clone();
@@ -191,10 +210,11 @@ pub fn add_api_key_route(
     if !cfg.defaults.routes.contains(&spec.route_key) {
         cfg.defaults.routes.push(spec.route_key.clone());
     }
-    cfg.save(&paths.config_file)?;
+    let route = [spec.route_key.as_str()];
+    let moved = save_config(&mut store, owner_id, paths, (&before, &cfg), route)?;
 
     let config_json = serde_json::to_string(&route_cfg).unwrap_or_else(|_| "{}".to_owned());
-    let acct = store.upsert_account(&UpsertAccount {
+    let account = store.upsert_account(&UpsertAccount {
         owner_id,
         route_key: &spec.route_key,
         kind: "api-key",
@@ -203,7 +223,8 @@ pub fn add_api_key_route(
         token_origin: None,
         config_json: &config_json,
         now_ms,
-    })?;
+    });
+    let acct = account.map_err(|e| moved.not_stored(e))?;
 
     let payload = ApiKeySecret {
         value: trimmed.as_str().to_owned(),
@@ -211,8 +232,10 @@ pub fn add_api_key_route(
         header_prefix,
     };
     let encoded = Zeroizing::new(serde_json::to_vec(&payload).unwrap_or_default());
-    let sealed = master_key.seal(&acct.id, &encoded)?;
-    store.replace_secret(acct.id, &sealed, now_ms)?;
+    let sealed = master_key.seal(&acct.id, &encoded);
+    let sealed = sealed.map_err(|e| moved.not_stored(e))?;
+    let stored = store.replace_secret(acct.id, &sealed, now_ms);
+    stored.map_err(|e| moved.not_stored(e))?;
     Ok(())
 }
 

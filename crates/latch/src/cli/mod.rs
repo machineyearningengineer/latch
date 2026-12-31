@@ -237,6 +237,16 @@ async fn cmd_up(args: &[String]) -> ExitCode {
     }
 }
 
+/// Has a running daemon load the config a command has just saved.
+fn reload_running(paths: &StatePaths) {
+    if let Err(why) = crate::custody::new_url::reload_daemon(paths) {
+        eprintln!(
+            "warning: the running daemon still uses the old config ({why}). Run: {} up --reload",
+            brand::APP_NAME
+        );
+    }
+}
+
 async fn cmd_import(args: &[String]) -> ExitCode {
     if let Err(err) = ensure_not_inside_lease() {
         eprintln!("error: {err}");
@@ -270,9 +280,7 @@ async fn cmd_import(args: &[String]) -> ExitCode {
 
     match import_mcporter(&paths, &src_path) {
         Ok(report) => {
-            if is_daemon_alive(&paths.data_sock).await {
-                let _ = send_ctl(&paths.ctl_sock, &CtlRequest::Reload).await;
-            }
+            reload_running(&paths);
             println!(
                 "imported {} routes from {}",
                 report.imported.len(),

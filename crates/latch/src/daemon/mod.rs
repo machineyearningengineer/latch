@@ -394,13 +394,14 @@ async fn handle_ctl_conn(
             ipc_protocol: Some(crate::compat::IPC_PROTOCOL_VERSION),
         },
         Ok(CtlRequest::Reload) => {
-            let routes = router.reload_config().await.map_err(|e| e.to_string());
-            match routes.and(inbox.reload().await) {
+            let routes = router.reload_config().await;
+            let routes = routes.map_err(|e| ("reload_failed", e.to_string()));
+            match routes.and(inbox.reload().await.map_err(|e| (inbox::ERROR_CODE, e))) {
                 Ok(()) => CtlResponse::Ok {
                     message: "configuration reloaded".to_owned(),
                 },
-                Err(message) => CtlResponse::Error {
-                    code: "reload_failed".to_owned(),
+                Err((code, message)) => CtlResponse::Error {
+                    code: code.to_owned(),
                     message,
                 },
             }
@@ -408,7 +409,7 @@ async fn handle_ctl_conn(
         Ok(CtlRequest::Inbox { request }) => match inbox.ctl(peer, request) {
             Ok(message) => CtlResponse::Ok { message },
             Err(message) => CtlResponse::Error {
-                code: "inbox".to_owned(),
+                code: inbox::ERROR_CODE.to_owned(),
                 message,
             },
         },

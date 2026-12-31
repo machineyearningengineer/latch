@@ -60,6 +60,9 @@ pub struct Offered {
     pub ciphertext: Vec<u8>,
 }
 
+/// An account and the ciphertext it had.
+type Aside = ([u8; 16], Vec<u8>);
+
 fn fence(row: &rusqlite::Row<'_>) -> rusqlite::Result<Fence> {
     Ok(Fence {
         account_id: row.get(0)?,
@@ -206,6 +209,24 @@ impl Store {
         let receiving = self.receive()?;
         receiving.put_secret(account_id, ciphertext, now_ms)?;
         receiving.commit()
+    }
+
+    /// Deletes what is stored for each account and returns it, all or none. A token held for a move
+    /// stays held.
+    pub(crate) fn set_aside(&mut self, accounts: &[[u8; 16]]) -> Result<Vec<Aside>, StoreError> {
+        if accounts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tx = self.moves()?;
+        let mut old = Vec::new();
+        for account_id in accounts {
+            if let Some(ciphertext) = token(&tx, *account_id)? {
+                tx.execute(q::DELETE_ACCOUNT_SECRET, [account_id.as_slice()])?;
+                old.push((*account_id, ciphertext));
+            }
+        }
+        tx.commit()?;
+        Ok(old)
     }
 
     /// Deletes whatever is stored for `account_id`, a key too, and a token fenced

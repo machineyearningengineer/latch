@@ -4,6 +4,7 @@ pub(crate) mod client_auth;
 pub mod crypto;
 pub mod http;
 pub(crate) mod moving;
+pub(crate) mod new_url;
 pub mod oauth;
 pub mod refresh;
 #[cfg(not(target_os = "macos"))]
