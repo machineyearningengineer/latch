@@ -63,7 +63,7 @@ forward that address to the loopback port it names.
 | Remove a lost device | `latch inbox unpair <ID>`, or **Unpair** on another paired device |
 | Get a new recovery code | **New recovery code** in the inbox, with the passkey |
 | Stop an agent using the browser | `latch browser revoke agent <name>` |
-| Turn browser control off | `browser-relay latch off`, `browser-relay policy off`, `browser-relay down` |
+| Turn browser control off | `browser-relay latch off`, `browser-relay policy off`, `browser-relay down`, then remove the `browser` route from `~/.latch/config.toml` and run `latch up --restart` |
 | Close the inbox | `latch inbox off` |
 
 If the lost phone was your only device, open the inbox on a new one, tap

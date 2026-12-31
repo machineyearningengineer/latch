@@ -435,6 +435,8 @@ fn with_relay() -> Machine {
 }
 
 const VIEWER: &str = "https://box.tail.ts.net";
+/// Doctor does not count it as something to fix.
+const ON_ITS_OWN: &str = "  note: Browser Relay is not behind latch";
 
 /// Browser Relay goes behind latch's one server, after the person is told, and what they took
 /// back stays so.
@@ -445,11 +447,12 @@ fn the_browser_comes_with_it() {
     let (ok, said) = machine.at_terminal(&[]);
     assert!(!ok && said.contains("If it is an older version"), "{said}");
     assert!(!machine.read(config).contains("routes"), "{said}");
-    let (ok, said) = machine.latch(&["doctor"]);
-    assert!(
-        !ok && said.contains("Browser Relay is installed, but"),
-        "{said}"
-    );
+    // One that doesn't answer may be behind latch, so it is not called on its own.
+    for args in [&["up", "--setup"][..], &["doctor"]] {
+        let (ok, said) = machine.latch(args);
+        assert!(!ok && said.contains("If it is an older version"), "{said}");
+        assert!(!said.contains("not behind latch"), "{said}");
+    }
 
     let link = r#""https://box.tail.ts.net/#once""#;
     machine.write("relay", &relay_says(VIEWER, link, false));
@@ -525,8 +528,9 @@ fn the_browser_waits_for_a_person_who_can_read_the_notice() {
     let config = "home/.latch/config.toml";
     std::fs::remove_dir(machine.path("home/.cursor")).unwrap();
     machine.write("relay", &relay_says(VIEWER, "null", false));
-    let off = |(ok, said): (bool, String), what: &str| {
-        assert!(!ok && said.contains(what), "{said}");
+    // Relay on its own is as the person has it, so nothing is missing.
+    let off = |(ok, said): (bool, String), missing: bool, what: &str| {
+        assert!(ok != missing && said.contains(what), "{said}");
         assert!(
             said.contains("In a terminal, run: latch up --setup"),
             "{said}"
@@ -538,9 +542,11 @@ fn the_browser_waits_for_a_person_who_can_read_the_notice() {
             "{said}"
         );
     };
-    let first = "browser control is not turned on";
-    off(machine.latch(&["up", "--setup"]), first);
-    off(machine.at_terminal(&[("CLAUDECODE", "1")]), first);
+    let first = "Browser Relay is not behind latch";
+    off(machine.latch(&["up", "--setup"]), false, first);
+    off(machine.at_terminal(&[("CLAUDECODE", "1")]), false, first);
+    let (_, said) = machine.latch(&["doctor"]);
+    assert!(said.contains(ON_ITS_OWN), "{said}");
     assert!(!machine.path("relay-log").exists());
     assert!(!machine.read(config).contains("routes"));
 
@@ -555,6 +561,7 @@ fn the_browser_waits_for_a_person_who_can_read_the_notice() {
     let asked = machine.read("relay-log");
     off(
         machine.latch(&["up", "--setup"]),
+        true,
         "cursor may not use the browser yet",
     );
     assert_eq!(machine.read("relay-log"), asked);
@@ -602,6 +609,70 @@ fn a_browser_that_was_turned_off_is_told_of_again() {
     let (ok, said) = machine.at_terminal(&[]);
     assert!(ok && said.contains(NOTICE), "{said}");
     assert_eq!(machine.read(config), routes);
+
+    // Its route is gone, as after a run that stopped before its last step, and Relay still leaves
+    // its decisions to latch.
+    machine.write(config, "[defaults]\n");
+    let (ok, said) = machine.latch(&["up", "--setup"]);
+    assert!(
+        !ok && said.contains("browser control is not turned on"),
+        "{said}"
+    );
+    let (ok, said) = machine.latch(&["doctor"]);
+    assert!(
+        !ok && said.contains("agents do not reach it through latch"),
+        "{said}"
+    );
+    // With Relay's part of the notice's undo done too, it is on its own.
+    std::fs::remove_file(machine.path("relay-on")).unwrap();
+    let (_, said) = machine.latch(&["doctor"]);
+    assert!(said.contains(ON_ITS_OWN), "{said}");
+    let (ok, said) = machine.latch(&["up", "--setup"]);
+    assert!(ok && !machine.read(config).contains("routes"), "{said}");
+    machine.write(config, &routes);
+    machine.write("relay-on", "");
+
+    // An address of the person's own leaves the viewer where it is.
+    let own = ["up", "--setup", "--inbox-url", "https://latch.example.com"];
+    let (ok, said) = machine.latch(&own);
+    assert!(ok && !said.contains("have no link"), "{said}");
+    let inbox = "home/.latch/inbox.json";
+    let viewer = r#""viewer": "https://box.tail.ts.net""#;
+    assert!(machine.read(inbox).contains(viewer));
+    let kept = machine.read(inbox);
+    // Tailscale is off for now, so nothing says that the name is another.
+    machine.write("ts", "Stopped");
+    let (ok, said) = machine.latch(&own);
+    assert!(ok && machine.read(inbox) == kept, "{said}");
+    machine.write("ts", "Running");
+    // Not if the machine has another name by now: the old address leads nowhere. That holds as the
+    // inbox moves, and later when it stays where it is, named again or not.
+    let moving = kept
+        .replace("https://latch.example.com", "https://box.tail.ts.net:4732")
+        .replace(r#""served": false"#, r#""served": true"#);
+    machine.write("host", "new");
+    for (before, args) in [(&moving, &own[..]), (&kept, &own), (&kept, &own[..2])] {
+        machine.write(inbox, before);
+        let (ok, said) = machine.latch(args);
+        assert!(!ok && said.contains("have no link"), "{said}");
+        assert!(!machine.read(inbox).contains("viewer"), "{said}");
+    }
+    // One the person set is theirs, unless it has this machine's old name.
+    for (theirs, stays) in [
+        ("https://viewer.example.com", true),
+        ("https://box.tail.ts.net:8443", false),
+        ("https://new.tail.ts.net:8443", true),
+    ] {
+        machine.write(inbox, &kept.replace("https://box.tail.ts.net", theirs));
+        let (ok, said) = machine.latch(&own);
+        assert_eq!(
+            (ok, machine.read(inbox).contains(theirs)),
+            (stays, stays),
+            "{said}"
+        );
+    }
+    machine.write("host", "box");
+    machine.write(inbox, &kept);
 
     pair_a_phone(&machine.path("home"));
     let (ok, said) = machine.latch(&["inbox", "unpair", "phone-1"]);
