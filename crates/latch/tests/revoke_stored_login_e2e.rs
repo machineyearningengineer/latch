@@ -131,6 +131,17 @@ impl Drop for Home {
     }
 }
 
+/// A revoke with the master key missing still ends the login, and makes no key: a new one would
+/// open nothing that is stored.
+#[test]
+fn a_revoke_without_the_master_key_makes_none() {
+    let home = Home::new("oauth2");
+    home.store_login("old", None, "https://mcp.example/token");
+    std::fs::remove_file(home.state.join("k")).unwrap();
+    home.revoke();
+    assert!(!home.state.join("k").exists(), "a new key was made");
+}
+
 /// An expired login whose refresh has reached the provider, which has not answered.
 struct Refreshing {
     home: Home,
