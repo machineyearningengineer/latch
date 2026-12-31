@@ -162,8 +162,8 @@ pub struct HubCustodyPushRequest {
     #[serde(default)]
     pub dry_run: bool,
     pub routes: Vec<PushRouteSpec>,
-    /// Transfers to call off. One the Hub has not decided is refused for good, so a push of it
-    /// that arrives late does nothing.
+    /// Transfers to call off, so that a push of one that arrives late does nothing. One not decided
+    /// yet is refused for good, or counts as taken if this request stores a newer credential.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cancel: Vec<Uuid>,
 }
@@ -500,6 +500,9 @@ pub async fn handle_custody_push(
                 Ok(decided) => decided,
                 Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
             };
+            if let Err(e) = receiving.replace(&parsed.cancel, now) {
+                return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+            }
             secret_sealed = true;
         }
 
