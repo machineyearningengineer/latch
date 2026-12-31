@@ -18,6 +18,7 @@ use aws_lc_rs::pbkdf2;
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
 use serde::{Deserialize, Serialize};
+use url::Url;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -157,14 +158,10 @@ impl NewUrl {
     }
 }
 
-/// The URL that `route` sends its saved key or login to, if it uses one.
-fn url_for_a_secret(config: &UserConfig, route: &str) -> Option<String> {
-    let found = config.routes.get(route)?;
-    let unused = matches!(
-        found.parsed_kind(),
-        Some(RouteKind::Http | RouteKind::Stdio)
-    ) || config.oidc_exchange.contains_key(route);
-    found.url.clone().filter(|_| !unused)
+/// Whether both are the same URL. How the host is written, a default port and a missing path make no
+/// difference. One that can't be read is the same as itself only.
+fn same_url(a: &str, b: &str) -> bool {
+    a == b || matches!((Url::parse(a), Url::parse(b)), (Ok(a), Ok(b)) if a == b)
 }
 
 /// Makes `route` in `to` what it is in `from`, with its OIDC exchange, if any.
@@ -442,8 +439,10 @@ pub(crate) fn decide_local_bundle(
             continue;
         }
         // Refused below. A route of this machine stays as it is then, URL and login.
-        if is_key(entry) && before.routes.contains_key(route) {
-            copy_route(&mut merged_cfg, &before, route);
+        if is_key(entry) {
+            if before.routes.contains_key(route) {
+                copy_route(&mut merged_cfg, &before, route);
+            }
             continue;
         }
         new.push(route.as_str());
@@ -455,21 +454,21 @@ pub(crate) fn decide_local_bundle(
         .keys()
         .filter(|r| !new.contains(&r.as_str()))
     {
-        let Some(offered) = url_for_a_secret(&merged_cfg, route) else {
-            continue;
-        };
+        let offered = merged_cfg.routes.get(route).and_then(|r| r.url.clone());
+        let Some(offered) = offered else { continue };
         let account = store
             .get_account(owner_id, route)
             .map_err(|e| e.to_string())?;
         let Some(account) = account else { continue };
-        let secret = store.get_secret(account.id).map_err(|e| e.to_string())?;
+        // Whatever kind the route comes as: a later change of the kind asks nothing. One held for a
+        // move that is not confirmed may be used here again.
+        let saved = store
+            .get_secret(account.id)
+            .and_then(|secret| Ok(secret.is_some() || store.fence_of(account.id)?.is_some()))
+            .map_err(|e| e.to_string())?;
         // Where the config here has no URL for it, the store still has the origin it was for.
         let own = before.routes.get(route).and_then(|own| own.url.clone());
-        let same = match &own {
-            Some(own) => *own == offered,
-            None => account.destination_origin == incoming_cfg.routes[route].destination_origin(),
-        };
-        if secret.is_none() || same {
+        if !saved || own.as_ref().is_some_and(|own| same_url(own, &offered)) {
             continue;
         }
         copy_route(&mut merged_cfg, &before, route);
@@ -778,3 +777,7 @@ fn write_presets_dir(dir: &Path, presets: &BTreeMap<String, String>) -> Result<u
     }
     Ok(written)
 }
+
+#[cfg(test)]
+#[path = "local_clone_tests.rs"]
+mod tests;

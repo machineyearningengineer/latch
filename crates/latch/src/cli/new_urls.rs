@@ -1,6 +1,7 @@
 //! What `latch restore` and `latch receive` ask before a saved key or login goes to a new URL.
 
 use super::relay::person;
+use crate::action_card::escape_controls;
 use crate::config::StatePaths;
 use crate::custody::is_yes;
 use crate::local_clone::LocalRestoreReport;
@@ -11,9 +12,12 @@ pub(super) fn ask(paths: &StatePaths, report: &mut LocalRestoreReport, as_json: 
     let ask = !as_json && person();
     let mut settled = true;
     for new in std::mem::take(&mut report.url_kept) {
+        // A route and its URL are another machine's words.
+        let route = escape_controls(&new.route);
         eprintln!(
-            "'{}' came with another URL: {}\n  The key or login saved here is for {}",
-            new.route, new.offered, new.kept
+            "'{route}' came with another URL: {}\n  The key or login saved here is for {}",
+            escape_controls(&new.offered),
+            escape_controls(&new.kept)
         );
         if ask {
             eprint!("  Send it to the new URL from now on? [y/N] ");
@@ -22,7 +26,7 @@ pub(super) fn ask(paths: &StatePaths, report: &mut LocalRestoreReport, as_json: 
                 match new.take(paths) {
                     Ok(()) => report.routes_restored += 1,
                     Err(e) => {
-                        eprintln!("error: {e}");
+                        eprintln!("error: {}", escape_controls(&e));
                         settled = false;
                     }
                 }
@@ -31,7 +35,7 @@ pub(super) fn ask(paths: &StatePaths, report: &mut LocalRestoreReport, as_json: 
         } else {
             settled = false;
         }
-        eprintln!("  '{}' stays as it is here", new.route);
+        eprintln!("  '{route}' stays as it is here");
         report.url_kept.push(new);
     }
     if !ask && !report.url_kept.is_empty() {
