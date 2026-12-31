@@ -513,6 +513,13 @@ pub fn cmd_local_restore(args: &[String]) -> ExitCode {
                     brand::APP_NAME
                 );
             }
+            if !report.keys_skipped.is_empty() {
+                eprintln!(
+                    "warning: this archive has API keys, which were not restored, as their routes have a login here: {}. To use a key instead, add it again with `{} add`",
+                    report.keys_skipped.join(", "),
+                    brand::APP_NAME
+                );
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {

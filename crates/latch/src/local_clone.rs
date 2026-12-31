@@ -32,6 +32,8 @@ use crate::custody::oauth::now_unix_ms;
 use crate::store::custody_moves::{Decision, Destination, Offered, Receiving};
 use crate::store::{Store, UpsertAccount};
 
+mod older_archive;
+
 pub use crate::peer_transfer::{
     PeerTransferHandle, receive_peer_transfer, start_peer_transfer_server,
 };
@@ -124,6 +126,9 @@ pub struct LocalRestoreReport {
     /// stored.
     #[serde(default)]
     pub oauth_refused: Vec<String>,
+    /// Left in an older archive: an API key saved as a login, where this machine has a login.
+    #[serde(default)]
+    pub keys_skipped: Vec<String>,
     pub presets_restored: usize,
 }
 
@@ -439,6 +444,7 @@ pub(crate) fn decide_local_bundle(
         oauth_restored,
         oauth_reauth_needed,
         oauth_refused: Vec::new(),
+        keys_skipped: Vec::new(),
         presets_restored,
     };
     Ok((report, decisions))
@@ -585,21 +591,10 @@ pub fn restore_local_backup(
     let mut bundle: LocalCloneBundle =
         serde_json::from_slice(&plaintext).map_err(|e| format!("corrupted bundle JSON: {e}"))?;
 
-    // An earlier version put logins in archives. Another machine may have restored this one. It
-    // also archived an API key as a login if its route's kind had changed; that can be copied.
-    let mut logins = Vec::new();
-    bundle.oauth_secrets.retain(|entry| {
-        let is_key = ApiKeySecret::is_in(entry.secret_value.as_bytes());
-        if !is_key {
-            logins.push(entry.route_key.clone());
-            if !bundle.oauth_routes.contains(&entry.route_key) {
-                bundle.oauth_routes.push(entry.route_key.clone());
-            }
-        }
-        is_key
-    });
+    let left_out = older_archive::leave_out_logins(&mut bundle, target_paths, target_master_key)?;
     let mut report = apply_local_bundle(target_paths, target_master_key, &bundle, replace_config)?;
-    report.oauth_refused = logins;
+    report.oauth_refused = left_out.logins;
+    report.keys_skipped = left_out.keys;
     Ok(report)
 }
 
