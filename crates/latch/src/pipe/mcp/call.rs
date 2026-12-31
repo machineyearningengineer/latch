@@ -440,7 +440,6 @@ impl McpRouter {
         let owner = check.as_ref().map(super::session::SessionCheck::lease_id);
         let dispatch = self.dispatch_authorized(hop, &route_cfg, arguments, meta.as_ref(), owner);
         let dispatch = super::SESSION.scope(check.clone(), dispatch);
-        let dispatch = super::REVOKED.scope(revoked.clone(), dispatch);
         let dispatch = super::SENT.scope(std::sync::Arc::clone(&sent), dispatch);
         let result = match super::unless_revoked(revoked, dispatch).await {
             Some(result) => result,

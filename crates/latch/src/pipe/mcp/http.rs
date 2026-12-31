@@ -421,6 +421,9 @@ impl HttpMcpClient {
                 force_refresh,
             )
             .await?;
+        // A login stored for another URL is stored once this route has ended, so one read before
+        // that is for `cfg`'s.
+        super::check_route()?;
         let hv = sensitive_bearer_header(&token)?;
         Ok((Some(hv), Some(source)))
     }

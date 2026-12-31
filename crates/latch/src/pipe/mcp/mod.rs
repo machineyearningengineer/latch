@@ -189,7 +189,9 @@ pub(crate) fn check_route() -> Result<(), McpError> {
 }
 
 /// Runs `work` until it ends or the watched route is revoked, which drops it there: `None`.
+/// Within it, [`check_route`] knows the route.
 async fn unless_revoked<T>(mut route: Revoked, work: impl Future<Output = T>) -> Option<T> {
+    let work = REVOKED.scope(route.clone(), work);
     tokio::select! {
         biased;
         _ = route.changed() => None,

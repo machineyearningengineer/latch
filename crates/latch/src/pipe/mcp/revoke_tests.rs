@@ -421,3 +421,34 @@ async fn a_waiting_call_ends_once_its_route_has_another_url() {
     not_sent(waiting).await;
     assert_eq!(gates(), 0, "it could still be approved");
 }
+
+/// The route ends, and the next login is stored, while one step of the call reads the store. It is
+/// cut only at its next step, so the login read is not used.
+#[tokio::test]
+async fn a_login_read_after_the_route_ended_is_not_sent() {
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = Arc::clone(&asked);
+    let port = serve(move |asked| {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        (result_of(asked), None)
+    });
+    let url = format!("http://127.0.0.1:{port}/mcp");
+    let fix = Fixture::new(&format!("kind = \"oauth2\"\nurl = \"{url}\"\n"));
+    let (cfg, _, watched) = fix.router.route_snapshot(&fix.route, None).await.unwrap();
+    let router = &fix.router;
+    let listed = unless_revoked(watched, async {
+        http::note_route_revoked(&fix.route);
+        fix.log_in(&url);
+        let (db, key) = (&router.paths.db_file, &router.master_key);
+        let client = &router.http_client;
+        client
+            .list_tools(db, key, router.owner_id, &fix.route, &cfg)
+            .await
+    });
+    let listed = soon(listed).await;
+    assert!(
+        matches!(listed, Some(Err(McpError::RouteRevoked))),
+        "{listed:?}"
+    );
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
