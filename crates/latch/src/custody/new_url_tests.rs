@@ -13,6 +13,7 @@ use crate::daemon::acquire_daemon_lock;
 use crate::local_clone::{ClonedSecretEntry, LocalCloneBundle, apply_local_bundle};
 use crate::store::UpsertAccount;
 use crate::store::custody_moves::Destination;
+use crate::store::queries_custody::fail_secret;
 
 /// A daemon at `paths` that answers each request with `answer`, or never, for `None`.
 pub(crate) fn daemon(
@@ -126,10 +127,7 @@ impl Home {
     /// Makes every `what` on a stored credential fail.
     fn forbid(&self, what: &str) {
         let db = rusqlite::Connection::open(&self.paths.db_file).unwrap();
-        let trigger = format!(
-            "CREATE TRIGGER no BEFORE {what} ON account_secrets BEGIN SELECT RAISE(ABORT, 'disk is full'); END"
-        );
-        db.execute_batch(&trigger).unwrap();
+        db.execute_batch(&fail_secret(what)).unwrap();
     }
 }
 

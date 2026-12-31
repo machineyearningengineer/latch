@@ -118,3 +118,11 @@ pub const MOVE_QUERIES: &[RegisteredQuery] = &[
         explainable: true,
     },
 ];
+
+/// Makes every `what` (`INSERT`, `DELETE`) on a stored secret fail, as on a full disk.
+#[cfg(test)]
+pub(crate) fn fail_secret(what: &str) -> String {
+    format!(
+        "CREATE TRIGGER no BEFORE {what} ON account_secrets BEGIN SELECT RAISE(ABORT, 'disk is full'); END"
+    )
+}
