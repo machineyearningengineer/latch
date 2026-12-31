@@ -81,7 +81,19 @@ fn private_dir(dir: &Path) -> Result<(), OidcError> {
 
 /// Writes `bytes` to `path` through a uniquely named temporary file in the
 /// same directory, so a reader sees the old file or the new one, never part.
+/// After an error the file may be the new one: its directory was not synced.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), OidcError> {
+    Ok(replace(path, bytes, mode)??)
+}
+
+/// As [`write_atomic`], but tells the two errors apart. The outer one left the
+/// old file. With the inner one the new file is in place, and only a power
+/// cut could still undo that.
+pub(crate) fn replace(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+) -> Result<std::io::Result<()>, OidcError> {
     let parent = path
         .parent()
         .ok_or_else(|| OidcError::Invalid(format!("{} has no directory", path.display())))?;
@@ -107,6 +119,5 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), O
         let _ = fs::remove_file(&tmp);
         return Err(e.into());
     }
-    File::open(parent)?.sync_all()?;
-    Ok(())
+    Ok(File::open(parent).and_then(|dir| dir.sync_all()))
 }
