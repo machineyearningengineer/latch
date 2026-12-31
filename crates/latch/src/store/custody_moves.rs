@@ -378,6 +378,19 @@ impl Receiving<'_> {
         Ok(end)
     }
 
+    /// Counts each transfer not decided yet as taken, for good: a newer credential is stored here in
+    /// its place. The source must not use its token again, also when it asks later because this
+    /// answer was lost.
+    pub(crate) fn replace(&self, transfers: &[Uuid], now_ms: i64) -> Result<(), StoreError> {
+        for id in transfers {
+            if decided(&self.tx, *id)?.is_none() {
+                self.tx
+                    .execute(INSERT_DECISION, params![id.as_bytes(), true, now_ms])?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn commit(self) -> Result<(), StoreError> {
         Ok(self.tx.commit()?)
     }
