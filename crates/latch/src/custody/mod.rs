@@ -5,6 +5,7 @@ pub(crate) mod moving;
 pub(crate) mod new_url;
 pub mod oauth;
 pub mod refresh;
+pub(crate) mod renewal;
 
 use std::cell::LazyCell;
 use std::fmt;
@@ -15,7 +16,7 @@ use zeroize::Zeroizing;
 
 pub use crate::config::OAuthStaticConfig;
 use crate::config::RouteKind;
-pub use crate::crypto::{self, CustodyError};
+pub use crate::crypto::{self, CustodyError, NotRenewed};
 use crate::process::scrubbed_command;
 pub use crate::safe_http as http;
 use crate::store::{AccountRow, Store};
@@ -51,6 +52,10 @@ pub struct OAuthTokenSet {
     pub token_endpoint: String,
     pub token_endpoint_auth_method: String,
     pub issuer: String,
+    /// What the login named as the server the token is for (RFC 8707), to be named again at each
+    /// refresh. Builds up to 0.4.0 neither store it nor mind it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
 }
 
 impl OAuthTokenSet {
@@ -156,6 +161,7 @@ impl AuthPrompt for NonInteractivePrompt {
     fn present_auth_url(&self, route_key: &str, _url: &str) -> Result<(), CustodyError> {
         Err(CustodyError::AuthRequired {
             route_key: route_key.to_owned(),
+            why: None,
         })
     }
 }

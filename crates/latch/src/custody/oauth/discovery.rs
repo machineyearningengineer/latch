@@ -341,7 +341,7 @@ pub(crate) async fn discover_login(
 impl DiscoveredOAuth {
     /// What to call the server whose route has the URL `url`. A provider may refuse any other
     /// spelling, such as the route's URL with its query.
-    pub(super) fn resource_of<'a>(&'a self, url: &'a str) -> &'a str {
+    pub(crate) fn resource_of<'a>(&'a self, url: &'a str) -> &'a str {
         self.resource.as_deref().unwrap_or(url)
     }
 

@@ -215,6 +215,11 @@ fn show(service: &Service, name: &str, route: &str, before: bool, login: Option<
         if let Some(registers) = registers {
             rows.push(("Registers", format!("{APP_NAME} as an app at {registers}")));
         }
+        // The login is good for all of it, now and when it is renewed.
+        let resource = login.resource_of(service.url.as_str());
+        if resource != service.url.as_str() {
+            rows.push(("Access to", resource.to_owned()));
+        }
         rows.push(("Scopes", scopes_shown(&login.scopes_supported)));
     } else {
         rows.push(("Sign in", "none".to_owned()));

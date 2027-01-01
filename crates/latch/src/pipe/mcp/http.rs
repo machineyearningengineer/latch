@@ -262,9 +262,9 @@ impl HttpMcpClient {
                             )
                             .await;
                         // The call's answer stands: a failed refresh only means the next call
-                        // asks again.
-                        if refreshed.is_err() {
-                            tracing::debug!(route = route_key, "OAuth refresh after a 401 failed");
+                        // asks again. Why it failed says more than that a login is needed.
+                        if let Err(McpError::Custody(err)) = refreshed {
+                            return Err(McpError::Custody(err));
                         }
                     }
                     // Not resent: the refresh readies the next call, and the agent learns to log in.
@@ -410,6 +410,7 @@ impl HttpMcpClient {
         let Some(acct) = account else {
             return Err(McpError::Custody(CustodyError::AuthRequired {
                 route_key: route_key.to_owned(),
+                why: None,
             }));
         };
         let (token, source) = self

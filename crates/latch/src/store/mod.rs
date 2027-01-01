@@ -13,11 +13,13 @@ pub(crate) mod presence;
 pub mod queries;
 pub mod queries_custody;
 pub mod queries_inbox;
+mod renewals;
 pub mod schema;
 pub mod tasks;
 mod upstream_sessions;
 
 pub use calls::CalledTool;
+pub use renewals::FailedRenewal;
 
 pub(crate) use browser::valid_agent;
 pub use browser::{

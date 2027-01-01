@@ -152,6 +152,7 @@ pub(crate) fn log_in(paths: &StatePaths, key: &MasterKey, provider: SocketAddr) 
         token_endpoint: endpoint,
         token_endpoint_auth_method: "none".to_owned(),
         issuer: "https://idp.example".to_owned(),
+        resource: None,
     };
     let sealed = key
         .seal(&account.id, &serde_json::to_vec(&tokens).unwrap())

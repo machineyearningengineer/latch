@@ -51,6 +51,8 @@ struct Fake {
     says: Arc<Mutex<VecDeque<Value>>>,
     /// The status of what it says about the sign-in.
     metadata: Arc<Mutex<u16>>,
+    /// What it calls itself, one for each time it is asked, and nothing after that.
+    names: Arc<Mutex<VecDeque<String>>>,
     /// It lets in anybody.
     open: Arc<Mutex<bool>>,
 }
@@ -64,13 +66,14 @@ impl Fake {
             registry: Arc::new(Mutex::new((404, "{}".to_owned()))),
             registers_apps: Arc::new(Mutex::new(true)),
             says: Arc::default(),
+            names: Arc::default(),
             metadata: Arc::new(Mutex::new(200)),
             open: Arc::default(),
         };
         let (url, seen) = (fake.url.clone(), Arc::clone(&fake.seen));
         let registry = Arc::clone(&fake.registry);
         let registers = Arc::clone(&fake.registers_apps);
-        let says = Arc::clone(&fake.says);
+        let (says, names) = (Arc::clone(&fake.says), Arc::clone(&fake.names));
         let (metadata, open) = (Arc::clone(&fake.metadata), Arc::clone(&fake.open));
         std::thread::spawn(move || {
             let mut issued = 0;
@@ -83,7 +86,15 @@ impl Fake {
                     name.eq_ignore_ascii_case("authorization").then_some(value)
                 });
                 seen.lock().unwrap().push((path.to_owned(), body.clone()));
+                let name = || names.lock().unwrap().pop_front();
                 let (status, answer) = match path {
+                    "/.well-known/oauth-protected-resource/mcp" => match name() {
+                        Some(name) => {
+                            let meta = json!({"resource": name, "authorization_servers": [url]});
+                            (200, meta.to_string())
+                        }
+                        None => (404, "{}".to_owned()),
+                    },
                     "/.well-known/oauth-authorization-server" => {
                         let mut meta = json!({
                             "issuer": url,
@@ -240,6 +251,8 @@ impl Home {
 
     /// At a terminal, where `answer` is typed. The person signs in when asked to.
     fn at_terminal(&self, answer: &str, args: &[&str]) -> (bool, String) {
+        // It would open the browser of whoever runs the test.
+        assert!(args.contains(&"--no-open"), "{args:?}");
         let mut python = Command::new("python3");
         python.args(["-c", TERMINAL, answer, self.env.bin]);
         python
@@ -504,8 +517,8 @@ fn names_that_meant_something_before_still_do() {
     let config = UserConfig::load(&home.paths().config_file).unwrap();
     assert_eq!(config.routes["exa"].kind, "api-key");
     // Each names the command that stores a key, not the other.
-    for args in [["add", "exa"], ["login", "exa"]] {
-        let (done, text) = home.run(&args);
+    for args in [&["add", "exa", "--no-open"][..], &["login", "exa"]] {
+        let (done, text) = home.run(args);
         let says = text.contains("latch add exa --api-key-stdin --url <address>");
         assert!(!done && says && !text.contains("latch login"), "{text}");
     }
@@ -705,7 +718,11 @@ fn a_sign_in_that_was_not_finished_is_carried_on() {
         .put_oauth_pending("cut-short", "mine", b"x", now_unix_ms() - 1)
         .unwrap();
     home.declines = false;
+    // It names all of its server, and only once.
+    fake.names.lock().unwrap().push_back(fake.url.clone());
     let (added, shown) = add(&home);
+    let access = format!("  Access to   {}\n", fake.url);
+    assert!(shown.contains(&access), "{shown}");
     assert!(
         added && shown.contains("added before and not signed in"),
         "{shown}"
@@ -715,6 +732,26 @@ fn a_sign_in_that_was_not_finished_is_carried_on() {
         "{shown}"
     );
     assert_eq!((home.config(), pending(&home)), (config, 0));
+    // The login is for what was shown, and so is the renewal that the first call needs.
+    let (called, text) = home.run(&["mcp", "call", "mine.find", "--args", "{}"]);
+    assert!(called, "{text}");
+    let page = url::Url::parse(
+        shown
+            .lines()
+            .find(|l| l.contains("&state="))
+            .unwrap()
+            .trim(),
+    );
+    let mut forms = vec![page.unwrap().query().unwrap().to_owned()];
+    forms.extend(fake.asked_for("/token"));
+    assert_eq!(forms.len(), 3, "{forms:?}");
+    for form in forms {
+        let named: Vec<_> = url::form_urlencoded::parse(form.as_bytes())
+            .filter(|(key, _)| key == "resource")
+            .map(|(_, value)| value.into_owned())
+            .collect();
+        assert_eq!(named, [fake.url.as_str()], "{form}");
+    }
     let (added, shown) = add(&home);
     assert!(
         !added && shown.contains("there is a route 'mine' already"),
