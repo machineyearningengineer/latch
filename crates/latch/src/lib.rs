@@ -12,6 +12,7 @@ pub mod compat;
 pub mod config;
 pub mod custody;
 pub mod daemon;
+mod daemon_lock;
 pub mod gate;
 pub mod grant_bundle;
 pub mod hub;

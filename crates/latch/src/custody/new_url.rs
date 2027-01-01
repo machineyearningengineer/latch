@@ -26,7 +26,7 @@ use crate::custody::oauth::now_unix_ms;
 use crate::custody::refresh::{LOCK_RETRY, lock_file};
 use crate::daemon::inbox;
 use crate::daemon::ipc::{CtlRequest, CtlResponse, IpcError, send_ctl};
-use crate::daemon::running_daemon_pid;
+use crate::daemon_lock::running_daemon_pid;
 use crate::store::{Store, StoreError};
 use crate::upstream::base_url;
 
