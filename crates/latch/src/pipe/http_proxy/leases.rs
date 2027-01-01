@@ -140,6 +140,17 @@ impl Drop for Issuing<'_> {
     }
 }
 
+/// Temporary: when the lease was signalled, and when its body ended.
+pub static PROBE: Mutex<[Option<std::time::Instant>; 2]> = Mutex::new([None, None]);
+pub(super) fn mark(at: usize) {
+    lock_probe()[at].get_or_insert_with(std::time::Instant::now);
+}
+fn lock_probe() -> MutexGuard<'static, [Option<std::time::Instant>; 2]> {
+    PROBE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// A revoke that the store did not record.
 #[derive(Debug, thiserror::Error)]
 pub enum RevokeError {
@@ -375,6 +386,7 @@ impl HttpProxyState {
                 .map(|(id, _)| *id)
                 .collect()
         };
+        mark(0);
         // After the signal, so an exchange in flight sees it and caches nothing.
         self.oidc.purge(&ids);
         ids

@@ -140,6 +140,7 @@ impl Body for ProxyBody {
                 let next = rx.poll_recv(cx);
                 if revoked() {
                     *cut = true;
+                    super::leases::mark(1);
                     rx.close();
                     return Poll::Ready(Some(Err(cut_error())));
                 }

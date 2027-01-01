@@ -1,7 +1,7 @@
 //! Authenticated loopback HTTP/2 reverse proxy (`127.0.0.1:4731`) with `<100 ms` stream abort.
 
 pub(crate) mod helpers;
-mod leases;
+pub mod leases;
 mod oidc;
 pub(crate) mod stalled;
 

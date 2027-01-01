@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use latch::add::{AddApiKeySpec, add_api_key_route};
 use latch::config::StatePaths;
 use latch::custody::crypto::MasterKey;
+use latch::pipe::http_proxy::leases::PROBE;
 use latch::pipe::http_proxy::{HttpProxyState, MintLeaseRequest, MintedLease, bind_http_proxy};
 use latch::run::build_http_policy;
 use latch::store::Store;
@@ -47,7 +48,7 @@ fn say(name: &str, mut times: Vec<u64>) {
     times.sort_unstable();
     let at = |part: usize| times[(times.len() - 1) * part / 100] as f64 / 1000.0;
     let (half, most, max) = (at(50), at(95), at(100));
-    let line = format!("TIMING {name:<34} half {half:>7.1} ms, 95% {most:>7.1}, max {max:>7.1}\n");
+    let line = format!("TIMING {name:<42} half {half:>7.1} ms, 95% {most:>7.1}, max {max:>7.1}\n");
     std::io::stderr().write_all(line.as_bytes()).unwrap();
 }
 
@@ -99,13 +100,14 @@ async fn measure(load: &str) {
 
     let us = |since: Instant| u64::try_from(since.elapsed().as_micros()).unwrap();
     let client = reqwest::Client::new();
-    let mut parts: [Vec<u64>; 6] = Default::default();
+    let mut parts: [Vec<u64>; 10] = Default::default();
     for _ in 0..ROUNDS {
         let lease = mint(&state);
         let url = format!("http://{proxy}/l/{}/up/local/myapi/x", lease.token);
         let mut stream = client.get(url).send().await.unwrap();
         stream.chunk().await.unwrap().unwrap();
         pause.store(0, Ordering::Relaxed);
+        *PROBE.lock().unwrap() = [None, None];
         let start = Instant::now();
         let revoke = async {
             assert!(state.revoke_lease(lease.lease_id).await.unwrap());
@@ -113,12 +115,35 @@ async fn measure(load: &str) {
         };
         let end = async {
             while let Ok(Some(_)) = stream.chunk().await {}
-            us(start)
+            Instant::now()
         };
         let (stored, seen) = tokio::join!(revoke, end);
+        let [signalled, ended] = PROBE.lock().unwrap().map(Option::unwrap);
+        let between = |a: Instant, b: Instant| u64::try_from((b - a).as_micros()).unwrap();
         parts[0].push(stored);
-        parts[1].push(seen);
+        parts[1].push(between(start, seen));
         parts[2].push(pause.load(Ordering::Relaxed));
+        parts[6].push(between(start, signalled));
+        parts[7].push(between(signalled, ended));
+        parts[8].push(between(ended, seen));
+
+        // The same without latch: a task is told to close a connection, and its peer sees it.
+        let plain = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut peer = tokio::net::TcpStream::connect(plain.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut sock, _) = plain.accept().await.unwrap();
+        let (tell, mut told) = watch::channel(false);
+        tokio::spawn(async move {
+            sock.write_all(b"x").await.unwrap();
+            told.changed().await.unwrap();
+            drop(sock);
+        });
+        peer.read_exact(&mut [0u8; 1]).await.unwrap();
+        let start = Instant::now();
+        tell.send(true).unwrap();
+        let _ = peer.read(&mut [0u8; 1]).await;
+        parts[9].push(us(start));
 
         // What `revoke_lease` does with the store, step by step.
         let lease = mint(&state);
@@ -140,6 +165,10 @@ async fn measure(load: &str) {
         "  opening the store",
         "  writing the revoke",
         "  closing the store",
+        "  end: until the lease is signalled",
+        "  end: until its body ends",
+        "  end: until the client sees it",
+        "a plain connection, without latch",
     ];
     for (name, times) in names.into_iter().zip(parts) {
         say(&format!("{load} {name}"), times);
