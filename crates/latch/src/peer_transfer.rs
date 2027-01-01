@@ -24,15 +24,16 @@ use zeroize::Zeroizing;
 
 use crate::config::StatePaths;
 use crate::custody::crypto::MasterKey;
-use crate::custody::moving::{Decisions, failed};
+use crate::custody::moving::{Decisions, Moving, failed};
 use crate::custody::oauth::now_unix_ms;
 use crate::hub::spake2::{
     MAX_PAIRING_ATTEMPTS, SpakeClient, SpakeVerifier, generate_pairing_code,
     normalize_pairing_code, parse_pair_target,
 };
 use crate::local_clone::{
-    ExportTo, LocalCloneBundle, LocalExportOptions, LocalExportReport, LocalRestoreReport,
-    count_routes_in_toml, decide_local_bundle, exported_config, prepare_local_bundle,
+    Admit, ExportTo, LocalCloneBundle, LocalExportOptions, LocalExportReport, LocalRestoreReport,
+    PreparedBundle, count_routes_in_toml, decide_local_bundle, exported_config,
+    prepare_local_bundle,
 };
 use crate::store::Store;
 use crate::store::custody_moves::Destination;
@@ -78,14 +79,14 @@ struct Hello {
     machine_id: String,
 }
 
-#[derive(Serialize, Deserialize)]
-struct PeerBundleMsg {
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct PeerBundleMsg {
     nonce_b64: String,
     ciphertext_b64: String,
 }
 
 #[derive(Serialize, Deserialize)]
-struct PeerAckMsg {
+pub(crate) struct PeerAckMsg {
     ok: bool,
     /// The sealed [`Decisions`] about the tokens in the bundle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -264,46 +265,87 @@ async fn run_peer_sender_loop(
         let too_old = format!(
             "the other machine runs an older {APP_NAME}, which can't take a login safely. Update {APP_NAME} there, then send again"
         );
-        let to = ExportTo::Peer(receiver.as_ref().ok_or(&too_old));
-        let (prepared, moving) = prepare_local_bundle(&paths, &master_key, &opts, to).await?;
-        let sent = async {
-            let msg = seal(key, PEER_CONTEXT, &prepared.bundle)?;
-            write_json_line(reader.get_mut(), &msg)
+        let receiver = ExportTo::Peer(receiver.as_ref().ok_or(too_old.as_str()));
+        let offer = Offer::prepare(&paths, &master_key, &opts, key, receiver).await?;
+        let ack = async {
+            write_json_line(reader.get_mut(), &offer.sealed)
                 .await
                 .map_err(|e| format!("failed sending encrypted bundle: {e}"))?;
             let ack_line = read_bounded_line(&mut reader, MAX_ACK_BYTES)
                 .await
                 .map_err(|e| format!("receiver did not acknowledge transfer: {e}"))?;
-            let ack: PeerAckMsg = serde_json::from_str(&ack_line)
-                .map_err(|e| format!("invalid receiver ack: {e}"))?;
-            Ok::<_, String>((msg.ciphertext_b64.len() * 3 / 4, ack))
+            serde_json::from_str(&ack_line).map_err(|e| format!("invalid receiver ack: {e}"))
         }
         .await;
+        return offer.settle(&paths, ack);
+    }
+}
+
+/// A bundle sealed for the receiver, and the tokens in it: locked until it is settled, and held
+/// if it never is.
+pub(crate) struct Offer {
+    pub(crate) sealed: PeerBundleMsg,
+    key: Zeroizing<[u8; 32]>,
+    prepared: PreparedBundle,
+    moving: Moving,
+}
+
+impl Offer {
+    pub(crate) async fn prepare(
+        paths: &StatePaths,
+        master_key: &MasterKey,
+        opts: &LocalExportOptions,
+        key: &[u8; 32],
+        to: ExportTo<'_>,
+    ) -> Result<Self, String> {
+        let (prepared, moving) = prepare_local_bundle(paths, master_key, opts, to).await?;
+        match seal(key, PEER_CONTEXT, &prepared.bundle) {
+            Ok(sealed) => Ok(Self {
+                sealed,
+                key: Zeroizing::new(*key),
+                prepared,
+                moving,
+            }),
+            Err(e) => {
+                let unsent = moving.unsent();
+                let (moved, not_moved) = moving.settle(paths, &unsent);
+                Err(failed(&e, &moved, &not_moved))
+            }
+        }
+    }
+
+    /// Ends the offer by the receiver's answer, or by why there is none.
+    pub(crate) fn settle(
+        self,
+        paths: &StatePaths,
+        ack: Result<PeerAckMsg, String>,
+    ) -> Result<LocalExportReport, String> {
         // Only what the receiver sealed counts for the tokens.
-        let decisions = sent.as_ref().ok().and_then(|(_, ack)| {
+        let decisions = ack.as_ref().ok().and_then(|ack| {
             let decided = ack.decided.as_ref()?;
-            unseal::<Decisions>(key, ACK_AAD, decided).ok()
+            unseal::<Decisions>(&self.key, ACK_AAD, decided).ok()
         });
         let decisions = decisions.unwrap_or_default();
-        let (oauth_moved, oauth_not_moved) = moving.settle(&paths, &decisions);
-        let bytes = match sent {
-            Ok((bytes, ack)) if ack.ok => bytes,
+        let (oauth_moved, oauth_not_moved) = self.moving.settle(paths, &decisions);
+        match ack {
+            Ok(ack) if ack.ok => {}
             Ok(_) => {
                 let rejected = "receiver rejected transferred bundle";
                 return Err(failed(rejected, &oauth_moved, &oauth_not_moved));
             }
             Err(e) => return Err(failed(&e, &oauth_moved, &oauth_not_moved)),
-        };
-        return Ok(LocalExportReport {
-            routes_exported: count_routes_in_toml(&prepared.bundle.config_toml),
-            static_keys_exported: prepared.bundle.static_secrets.len(),
+        }
+        let bundle = &self.prepared.bundle;
+        Ok(LocalExportReport {
+            routes_exported: count_routes_in_toml(&bundle.config_toml),
+            static_keys_exported: bundle.static_secrets.len(),
             oauth_moved,
             oauth_not_moved,
-            oauth_skipped: prepared.oauth_skipped,
-            keys_skipped: prepared.keys_skipped,
-            presets_exported: prepared.bundle.presets.len(),
-            bytes,
-        });
+            oauth_skipped: self.prepared.oauth_skipped,
+            keys_skipped: self.prepared.keys_skipped,
+            presets_exported: bundle.presets.len(),
+            bytes: self.sealed.ciphertext_b64.len() * 3 / 4,
+        })
     }
 }
 
@@ -375,7 +417,29 @@ pub async fn receive_peer_transfer(
         .map_err(|e| format!("failed receiving encrypted bundle: {e}"))?;
     let bundle_msg: PeerBundleMsg =
         serde_json::from_str(&bundle_line).map_err(|e| format!("invalid bundle envelope: {e}"))?;
-    let mut bundle: LocalCloneBundle = unseal(key, PEER_CONTEXT, &bundle_msg)?;
+    let (applied, ack) = take(
+        target_paths,
+        target_master_key,
+        key,
+        &bundle_msg,
+        replace_config,
+        None,
+    )?;
+    let _ = write_json_line(reader.get_mut(), &ack).await;
+    applied
+}
+
+/// Stores a sealed bundle under this machine's key. Returns what came of it, and the answer the
+/// sender settles its tokens by. An error is from before anything was decided.
+pub(crate) fn take(
+    target_paths: &StatePaths,
+    target_master_key: &MasterKey,
+    key: &[u8; 32],
+    sealed: &PeerBundleMsg,
+    replace_config: bool,
+    admit: Option<&dyn Admit>,
+) -> Result<(Result<LocalRestoreReport, String>, PeerAckMsg), String> {
+    let mut bundle = open_bundle(key, sealed)?;
 
     // An older sender names no transfer. Refusing its tokens, and saying so, makes it keep them.
     let mut refused = Vec::new();
@@ -387,7 +451,13 @@ pub async fn receive_peer_transfer(
         named
     });
     let transfers: Vec<_> = bundle.transfers.values().copied().collect();
-    let applied = decide_local_bundle(target_paths, target_master_key, &bundle, replace_config);
+    let applied = decide_local_bundle(
+        target_paths,
+        target_master_key,
+        &bundle,
+        replace_config,
+        admit,
+    );
     let (applied, decisions) = match applied {
         Ok((mut report, decisions)) => {
             report.oauth_refused = refused;
@@ -401,12 +471,21 @@ pub async fn receive_peer_transfer(
             (Err(e), decided)
         }
     };
-    let ack = PeerAckMsg {
-        ok: applied.as_ref().is_ok_and(|r| r.oauth_refused.is_empty()),
-        decided: decisions.and_then(|d: Decisions| seal(key, ACK_AAD, &d).ok()),
-    };
-    let _ = write_json_line(reader.get_mut(), &ack).await;
-    applied
+    let ok = applied.as_ref().is_ok_and(|r| r.oauth_refused.is_empty());
+    Ok((applied, acknowledge(key, ok, decisions)))
+}
+
+pub(crate) fn open_bundle(
+    key: &[u8; 32],
+    sealed: &PeerBundleMsg,
+) -> Result<LocalCloneBundle, String> {
+    unseal(key, PEER_CONTEXT, sealed)
+}
+
+/// The answer a sender settles its tokens by. Without decisions it goes on holding them.
+pub(crate) fn acknowledge(key: &[u8; 32], ok: bool, decided: Option<Decisions>) -> PeerAckMsg {
+    let decided = decided.and_then(|d| seal(key, ACK_AAD, &d).ok());
+    PeerAckMsg { ok, decided }
 }
 
 async fn write_json_line<T: Serialize>(stream: &mut TcpStream, msg: &T) -> Result<(), String> {

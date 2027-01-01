@@ -583,7 +583,7 @@ impl StdioMcpPool {
         } else {
             // `on-demand` servers only launch for a real `tools/call`: listing is served from a
             // cache keyed on the launch spec + program binary, refreshed after `TOOL_CACHE_TTL`.
-            let cache_file = self.tool_cache_dir.join(format!("{route_key}.json"));
+            let cache_file = self.tool_cache_file(route_key);
             let fingerprint = launch_fingerprint(cfg);
             if let Some(tools) = read_tool_cache(&cache_file, &fingerprint) {
                 return Ok(tools);
@@ -595,6 +595,14 @@ impl StdioMcpPool {
             write_tool_cache(&cache_file, &fingerprint, &tools);
             Ok(tools)
         }
+    }
+
+    fn tool_cache_file(&self, route_key: &str) -> PathBuf {
+        self.tool_cache_dir.join(format!("{route_key}.json"))
+    }
+
+    pub(crate) fn forget_tools(&self, route_key: &str) {
+        let _ = std::fs::remove_file(self.tool_cache_file(route_key));
     }
 
     /// Invokes `tools/call` on a `stdio` MCP server.

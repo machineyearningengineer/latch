@@ -25,9 +25,9 @@ use crate::hub::custody_sync::{
     CredentialKind, PushRouteSpec, pull_hub_metadata, push_routes_to_hub, push_single_route_to_hub,
 };
 use crate::local_clone::{
-    LocalExportOptions, NO_LOGIN_IN_BACKUP, create_local_backup, receive_peer_transfer,
-    restore_local_backup, start_peer_transfer_server,
+    LocalExportOptions, NO_LOGIN_IN_BACKUP, create_local_backup, restore_local_backup,
 };
+use crate::peer_transfer::{receive_peer_transfer, start_peer_transfer_server};
 use crate::presets::PresetRegistry;
 use crate::process::ensure_not_inside_lease;
 use crate::store::Store;

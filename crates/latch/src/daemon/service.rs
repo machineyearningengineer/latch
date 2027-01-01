@@ -417,6 +417,7 @@ mod tests {
                     pid: if lives(old_pid) { old_pid } else { 1 },
                     version: None,
                     ipc_protocol: Some(crate::compat::IPC_PROTOCOL_VERSION),
+                    home: true,
                 });
                 let pong = format!("{}\n", pong.unwrap());
                 let _ = stream.write_all(pong.as_bytes()).await;

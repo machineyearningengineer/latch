@@ -91,6 +91,11 @@ pub async fn cmd_doctor(args: &[String]) -> ExitCode {
         None => {}
     }
     println!("state:   {}", paths.root.display());
+    // Agents here need nothing stored here then.
+    let away = crate::store::home::elsewhere(&paths.root);
+    if let Some(why) = &away {
+        println!("home:    {why}");
+    }
 
     let loaded_key = match load_or_create_master_key_with_backend(
         &paths.root,
@@ -164,7 +169,7 @@ pub async fn cmd_doctor(args: &[String]) -> ExitCode {
                                 .flatten()
                                 .and_then(|a| s.get_secret(a.id).ok().flatten())
                                 .is_some();
-                            if !has_key {
+                            if !has_key && away.is_none() {
                                 println!(
                                     "  {name}: API key missing (run: {} add {name} --web)",
                                     brand::APP_NAME
@@ -195,7 +200,8 @@ pub async fn cmd_doctor(args: &[String]) -> ExitCode {
                                 );
                                 issues += 1;
                             }
-                            if !has_tok && !held.iter().any(|h| h.route == *name) {
+                            if !has_tok && away.is_none() && !held.iter().any(|h| h.route == *name)
+                            {
                                 println!(
                                     "  {name}: auth required (run: {} login {name})",
                                     brand::APP_NAME
@@ -213,7 +219,7 @@ pub async fn cmd_doctor(args: &[String]) -> ExitCode {
                         issues += 1;
                     }
                 }
-                if check_tools {
+                if check_tools && away.is_none() {
                     issues += check_tool_names(&paths, name, route).await;
                 }
             }

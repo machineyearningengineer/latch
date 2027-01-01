@@ -100,7 +100,7 @@ Running inside Cloudflare Workers? Use Cloudflare's [`federated_credentials` bin
 
 ## Learn more
 
-[Agent setup](./docs/AGENT-SETUP.md) / [Install](./docs/INSTALL.md) / [Remote Hub](./docs/HUB.md) / [Cloud OIDC](./docs/OIDC.md) / [Commands](./docs/COMMANDS.md) / [Architecture](./ARCHITECTURE.md) /
+[Agent setup](./docs/AGENT-SETUP.md) / [Install](./docs/INSTALL.md) / [Remote Hub](./docs/HUB.md) / [One home for your machines](./docs/HOME.md) / [Cloud OIDC](./docs/OIDC.md) / [Commands](./docs/COMMANDS.md) / [Architecture](./ARCHITECTURE.md) /
 [Design](./DESIGN.md) / [Benchmarks](./bench/_pin_/v0.md) / [Security](./SECURITY.md) / [Contributing](./CONTRIBUTING.md) / [Changelog](./CHANGELOG.md)
 
 `crates/latch-kernel` is licensed under **Apache-2.0** ([LICENSE-APACHE](./LICENSE-APACHE)). `crates/latch` (`latch-cli` and `latch hub`) is licensed under **AGPL-3.0-only** ([LICENSE-AGPL-3.0](./LICENSE-AGPL-3.0)); programs and agents run through `latch` are not affected. See [TRADEMARKS.md](./TRADEMARKS.md) for brand usage.

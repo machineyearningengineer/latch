@@ -19,6 +19,7 @@ use crate::pipe::mcp::progress;
 use crate::pipe::mcp::protocol::{
     DEFAULT_INIT_PROTOCOL_VERSION, McpCallResult, SUPPORTED_PROTOCOL_VERSIONS,
 };
+use crate::store::home;
 
 mod admission;
 mod backend;
@@ -31,10 +32,10 @@ mod input;
 mod limit;
 mod modern;
 mod output;
-pub(crate) mod schema;
 mod skills;
 pub mod surface;
-use catalog::{Catalog, Dispatch, Seen};
+use crate::pipe::mcp::definition::Seen;
+use catalog::{Catalog, Dispatch};
 
 use admission::{Admission, Carried, Out, Refusal};
 use discovery::{Published, Shown, list_changed, stale};
@@ -79,7 +80,8 @@ pub(crate) async fn serve(
     surface.read_only |= read_only;
     let repo_blocked_vec: Vec<String> = repo_blocked.iter().cloned().collect();
     // Resumed, this session is the daemon's, even if the daemon is itself switching builds.
-    let use_daemon = resumed.is_some() || is_daemon_alive(&paths.data_sock).await;
+    let away = home::leads_away(&paths.data_sock);
+    let use_daemon = resumed.is_some() || away || is_daemon_alive(&paths.data_sock).await;
     let local_router: Option<Arc<McpRouter>> = if use_daemon {
         None
     } else {
@@ -151,7 +153,8 @@ pub(crate) async fn serve(
     // Set while this process switches builds, to end the open streams.
     let end_streams = tokio::sync::watch::Sender::new(false);
     let mut stdin = Input::start().map_err(|e| e.to_string())?;
-    let mut handover = Handover::watch(serve.local_router.is_none() && stdin.pausable());
+    // A new build here says nothing about home's daemon, and could not take over the link to it.
+    let mut handover = Handover::watch(serve.local_router.is_none() && !away && stdin.pausable());
 
     loop {
         // Nobody can read a reply once stdout fails: take on no more work. Checked first, so a

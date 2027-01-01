@@ -155,6 +155,12 @@ pub async fn execute_run(paths: &StatePaths, opts: RunOptions) -> Result<ExitCod
         );
     }
 
+    if target_hub == "local"
+        && let Some(why) = refuse_away(paths, &user_cfg, &effective_routes)
+    {
+        return Err(why);
+    }
+
     let mut route_keys = Vec::new();
     for r in &effective_routes {
         let rk = RouteKey::parse(r).map_err(|e| format!("invalid route '{r}': {e}"))?;
@@ -381,4 +387,26 @@ async fn start_ephemeral_proxy(
         addr.to_string(),
         Some((tx, handle)),
     ))
+}
+/// Why `latch run` can't run a command with `routes`, if home is elsewhere and a key it needs is
+/// not here. It proxies HTTP for a command on this machine, which home does not do.
+fn refuse_away(paths: &StatePaths, config: &UserConfig, routes: &[String]) -> Option<String> {
+    let why = crate::store::home::elsewhere(&paths.root)?;
+    let store = Store::open(&paths.db_file).ok()?;
+    let owner = store
+        .ensure_local_owner(crate::custody::oauth::now_unix_ms())
+        .ok()?;
+    let has = |route: &String| {
+        use crate::config::RouteKind::{ApiKey, Oauth2};
+        let kind = config.routes.get(route).and_then(|r| r.parsed_kind());
+        let account = store.get_account(owner, route).ok().flatten();
+        !matches!(kind, None | Some(ApiKey | Oauth2))
+            || account.is_some_and(|a| matches!(store.get_secret(a.id), Ok(Some(_))))
+    };
+    (routes.is_empty() || !routes.iter().all(has)).then(|| {
+        format!(
+            "{why}. `{} run` uses only keys stored on this machine: run it there, or use --hub",
+            latch_kernel::brand::APP_NAME
+        )
+    })
 }
