@@ -4,6 +4,9 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ## [Unreleased]
 
+### Changed
+- `latch backup` no longer takes `--move-oauth`: it fails before it writes or deletes anything. Two machines could restore the same archive and end the login on both (#189). Use `latch send --move-oauth` to move a login. `latch restore` leaves the logins of an older archive in the file, names their routes, and restores the rest. An API key that such an archive has as a login does not replace a login on this machine.
+
 ### Fixed
 - `latch login --hub` and `latch add --hub` end the hold on an older login that a `latch push` to the same Hub left on this machine. Before, repeating that push replaced the newer credential with the older one, also after the Hub's answer was lost (#229).
 - `latch push` no longer replaces a login that is already on the Hub, such as a newer one from another laptop. The Hub keeps its own, the login here keeps working, and the push says so and exits with code 1. To replace it, add `--replace`, also when you renew a Hub's login by signing in on this machine and pushing; `latch login --hub` needs no flag. An API key replaces a key on the Hub as before, and a login only with `--replace` (#260). A laptop with version 0.3.0 does not have this check, so update every laptop that pushes logins.

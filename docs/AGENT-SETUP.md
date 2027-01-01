@@ -106,10 +106,9 @@ latch login search-console --client-secret-stdin
 - Update a Hub or another machine before moving such a login to it. An older
   latch cannot refresh one whose provider wants `client_secret_basic`.
 - The secret moves with the sign-in. `latch push`, and `latch send` with
-  `--move-oauth`, delete it here once the other machine confirms that it has it;
-  `latch backup --move-oauth` deletes it once the archive is written. Without
-  `--move-oauth`, a send or backup leaves both out. `latch push --keep-oauth`
-  copies them and keeps them here.
+  `--move-oauth`, delete it here once the other machine confirms that it has it.
+  A backup, and a send without `--move-oauth`, leave both out.
+  `latch push --keep-oauth` copies them and keeps them here.
 - A push leaves a login that is already on the Hub. To renew that one, sign in
   with `latch login <route> --hub <hub>`, or sign in here and push the route
   with `--replace`.

@@ -428,20 +428,6 @@ impl Store {
         Ok(outcome)
     }
 
-    /// Deletes the account's secret only if it is still `ciphertext`. A login or refresh since
-    /// then has sealed another, which stays.
-    pub(crate) fn delete_secret_if(
-        &self,
-        account_id: [u8; 16],
-        ciphertext: &[u8],
-    ) -> Result<bool, StoreError> {
-        let affected = self.conn.execute(
-            queries::DELETE_THIS_ACCOUNT_SECRET,
-            params![account_id.as_slice(), ciphertext],
-        )?;
-        Ok(affected > 0)
-    }
-
     /// Records a pending OAuth PKCE authorization state.
     pub fn put_oauth_pending(
         &self,
