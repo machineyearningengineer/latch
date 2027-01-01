@@ -11,11 +11,11 @@
 use std::time::Duration;
 
 use latch_kernel::{AuthorizedHop, RequestTarget};
+use serde::Serialize;
 use serde_json::Value;
 use url::Url;
 
 use crate::crypto::CustodyError;
-use crate::pipe::mcp::protocol::{JsonRpcNotification, JsonRpcRequest};
 use crate::safe_http::{build_safe_client_without_deadline, build_safe_streaming_client};
 
 /// How long an upstream may send nothing before latch ends the request, on a laptop and on a Hub.
@@ -38,6 +38,48 @@ impl McpControl {
             Self::Initialized => "notifications/initialized",
             Self::ListTools => "tools/list",
             Self::Cancelled => "notifications/cancelled",
+        }
+    }
+}
+
+/// JSON-RPC 2.0 outbound request.
+#[derive(Debug, Clone, Serialize)]
+pub struct JsonRpcRequest {
+    pub jsonrpc: &'static str,
+    pub id: u64,
+    pub method: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub params: Option<Value>,
+}
+
+impl JsonRpcRequest {
+    #[must_use]
+    pub fn new(id: u64, method: impl Into<String>, params: Option<Value>) -> Self {
+        Self {
+            jsonrpc: "2.0",
+            id,
+            method: method.into(),
+            params,
+        }
+    }
+}
+
+/// JSON-RPC 2.0 outbound notification (no `id`).
+#[derive(Debug, Clone, Serialize)]
+pub struct JsonRpcNotification {
+    pub jsonrpc: &'static str,
+    pub method: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub params: Option<Value>,
+}
+
+impl JsonRpcNotification {
+    #[must_use]
+    pub fn new(method: impl Into<String>, params: Option<Value>) -> Self {
+        Self {
+            jsonrpc: "2.0",
+            method: method.into(),
+            params,
         }
     }
 }
