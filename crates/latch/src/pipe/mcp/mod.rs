@@ -353,12 +353,6 @@ impl McpRouter {
         Ok(router)
     }
 
-    /// Returns the shared [`GateBroker`] for operator gate approvals.
-    #[must_use]
-    pub fn gate_broker(&self) -> &GateBroker {
-        &self.gates
-    }
-
     /// Returns the MCP `events` extension hub.
     #[must_use]
     pub fn extensions(&self) -> &McpExtensions {

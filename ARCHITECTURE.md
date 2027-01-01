@@ -144,7 +144,7 @@ All persistent state lives in one `STRICT`, WAL-mode SQLite database (`0600`) de
 | **Operational** | `repo_trust`, `upstream_sessions`, `paired_hubs`, `oauth_pending` | TOFU manifest hashes, pinned `Mcp-Session-Id`s, paired Hub metadata, PKCE verifiers |
 | **Ledger** | `events`, `budget_counters`, `budget_holds` | UUIDv7 time-ordered audit log and hourly spend buckets and durable reservations |
 
-- **Mechanical CI gate (`cargo xtask gate`):** Enforces `rustfmt`, `clippy -D warnings` (forbidding `unsafe`, `unwrap`/`expect`/`panic`), tracked-file size/allowlist caps (`gate-repo`), kernel/env type boundaries (`gate-types`), `EXPLAIN QUERY PLAN` with `0 SCAN` / `0 OFFSET` / `0 TEMP B-TREE` across all 51 EXPLAIN-audited queries (67 registered in `queries.rs`), unit + cross-boundary E2E suites, and 80,000 kernel property tests.
+- **Mechanical CI gate (`cargo xtask gate`):** Enforces `rustfmt`, `clippy -D warnings` (forbidding `unsafe`, `unwrap`/`expect`/`panic`), tracked-file size/allowlist caps (`gate-repo`), kernel/env type boundaries (`gate-types`), `EXPLAIN QUERY PLAN` with `0 SCAN` / `0 OFFSET` / `0 TEMP B-TREE` across every EXPLAIN-audited query in `queries.rs`, unit + cross-boundary E2E suites, and 80,000 kernel property tests.
 - **Measured benchmarks:** See [bench/_pin_/v0.md](./bench/_pin_/v0.md).
 
 ## WebAssembly policy experiment

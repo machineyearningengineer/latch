@@ -35,15 +35,6 @@ pub const HUB_FEATURES: &[&str] = &[
     "custody_push",
 ];
 
-/// Capabilities advertised by this local daemon in `Pong` / `TopSnapshot`.
-pub const DAEMON_FEATURES: &[&str] = &[
-    "mcp_compact",
-    "mcp_gates",
-    "repo_blocked_tools",
-    "http_oauth2",
-    "top_leases",
-];
-
 /// Returns the running `latch` crate semver string (e.g. `"0.1.1"`).
 #[must_use]
 pub const fn current_version() -> &'static str {
