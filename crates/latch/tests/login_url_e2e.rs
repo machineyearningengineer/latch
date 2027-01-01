@@ -104,7 +104,8 @@ async fn a_login_does_not_replace_a_key_added_meanwhile() {
 }
 
 /// The command a person runs, not only what it calls.
-// On a Mac it would open the address in the browser of whoever runs the test.
+// Linux only: on a Mac nothing but `LATCH_NO_OPEN` would keep it out of the browser of whoever
+// runs the test.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_login_command_checks_the_url_again() {
@@ -162,19 +163,27 @@ async fn no_browser_is_opened_when_that_is_turned_off() {
     use std::os::unix::fs::PermissionsExt as _;
     use tokio::io::{AsyncBufReadExt as _, BufReader};
 
-    // Cargo sets it for every test.
-    assert!(std::env::var_os("LATCH_NO_OPEN").is_some());
+    let set = std::env::var_os("LATCH_NO_OPEN").is_some();
+    assert!(set, "cargo sets it for every test, from .cargo/config.toml");
     let provider = provider(Rules::default()).await;
-    for (setting, opens) in [(None, true), (Some("0"), true), (Some("1"), false)] {
+    let login = ["login", "google"].as_slice();
+    let web = ["add", "api", "--web"].as_slice();
+    for (args, setting, opens) in [
+        (login, None, true),
+        (login, Some("0"), true),
+        (login, Some("1"), false),
+        (web, None, true),
+        (web, Some("1"), false),
+    ] {
         let machine = Machine::new(&resource(&provider), static_client());
         let opener = machine.dir.join("xdg-open");
         let opened = machine.dir.join("opened");
         let script = format!("#!/bin/sh\necho \"$1\" > {}\n", opened.display());
         std::fs::write(&opener, script).unwrap();
         std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut login = tokio::process::Command::new(env!("CARGO_BIN_EXE_latch"));
-        login
-            .args(["login", "google"])
+        let mut latch = tokio::process::Command::new(env!("CARGO_BIN_EXE_latch"));
+        latch
+            .args(args)
             .env_clear()
             .env("PATH", &machine.dir)
             .env("HOME", &machine.dir)
@@ -184,12 +193,12 @@ async fn no_browser_is_opened_when_that_is_turned_off() {
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
         if let Some(setting) = setting {
-            login.env("LATCH_NO_OPEN", setting);
+            latch.env("LATCH_NO_OPEN", setting);
         }
-        let mut login = login.spawn().unwrap();
-        let mut stderr = BufReader::new(login.stderr.take().unwrap());
+        let mut latch = latch.spawn().unwrap();
+        let mut stderr = BufReader::new(latch.stderr.take().unwrap());
         let mut line = String::new();
-        while !line.contains("/authorize?") {
+        while !line.starts_with("  http://") {
             line.clear();
             assert_ne!(stderr.read_line(&mut line).await.unwrap(), 0, "no address");
         }
@@ -200,8 +209,8 @@ async fn no_browser_is_opened_when_that_is_turned_off() {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
         });
-        assert_eq!(noted.await.is_ok(), opens, "{setting:?}");
-        assert_eq!(opened.exists(), opens, "{setting:?}");
+        assert_eq!(noted.await.is_ok(), opens, "{args:?} {setting:?}");
+        assert_eq!(opened.exists(), opens, "{args:?} {setting:?}");
     }
 }
 
