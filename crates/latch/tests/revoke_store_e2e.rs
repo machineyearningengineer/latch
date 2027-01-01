@@ -3,8 +3,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::BTreeSet;
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -299,27 +301,53 @@ async fn a_daemon_that_is_replaced_stores_the_revoke_first() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let socket = || std::fs::metadata(&paths.ctl_sock).map(|m| (m.ino(), m.ctime_nsec()));
-    let first = socket().unwrap();
-    copy::binary(&bin, &new);
-    std::fs::rename(&new, &bin).unwrap();
-    while socket().is_ok_and(|socket| socket == first) {
-        assert!(start.elapsed() < Duration::from_secs(60), "not replaced");
+    let replace = || {
+        let running = socket().unwrap();
+        copy::binary(&bin, &new);
+        std::fs::rename(&new, &bin).unwrap();
+        running
+    };
+    let mut running = replace();
+    let mut stopped_meanwhile = false;
+    while !stopped_meanwhile {
+        assert!(start.elapsed() < Duration::from_secs(120), "not replaced");
+        if socket().is_ok_and(|socket| socket != running) && up().await {
+            // Between two revokes. Once more.
+            running = replace();
+        }
+        // One it does not serve: a stream it has to end would put the replacement off.
         let (lease, _) = proxy.lease();
         let target = uuid::Uuid::from_bytes(lease).to_string();
+        let revoke = serde_json::to_string(&CtlRequest::Revoke { target }).unwrap() + "\n";
         let held = Held::new(&proxy.db());
-        let (sock, asked) = (paths.ctl_sock.clone(), Instant::now());
-        tokio::spawn(async move { send_ctl(&sock, &CtlRequest::Revoke { target }).await });
-        while asked.elapsed() < Duration::from_secs(1) {
+        // Sent once. A client sends it again if the daemon says it was already stopping.
+        let Ok(mut client) = UnixStream::connect(&paths.ctl_sock) else {
+            continue;
+        };
+        let (sent, asked) = (client.write_all(revoke.as_bytes()), Instant::now());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if sent.is_err() || !up().await {
+            continue;
+        }
+        while !stopped_meanwhile && asked.elapsed() < Duration::from_secs(1) {
             tokio::time::sleep(Duration::from_millis(50)).await;
-            if !up().await {
-                // It gives its replies two seconds, and the store its lock five.
-                tokio::time::sleep(Duration::from_millis(2500)).await;
-                break;
-            }
+            stopped_meanwhile = !up().await;
+        }
+        if stopped_meanwhile {
+            // It gives its replies two seconds, and the store its lock five.
+            tokio::time::sleep(Duration::from_millis(2500)).await;
         }
         assert!(!is_revoked(&proxy.db(), lease));
         drop(held);
         becomes_revoked(&proxy.db(), lease).await;
+        while !up().await {
+            assert!(
+                start.elapsed() < Duration::from_secs(120),
+                "it never came back"
+            );
+        }
+        // Else it was only slow to answer.
+        stopped_meanwhile &= socket().unwrap() != running;
     }
 }
 
