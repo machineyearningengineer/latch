@@ -339,3 +339,28 @@ fn golden_hub_backup_with_an_issuer_restores_its_grants_and_signs() {
     };
     assert!(issuer.mint(&mk, &retired, 1_700_000_100).is_err());
 }
+
+/// A push as 0.4.0 sends it, and one that says every rule of its route's tools. Both are read by
+/// every later version, and the second is still written as it is here.
+#[test]
+fn golden_v1_custody_push_is_immutable() {
+    use latch::hub::custody_sync::HubCustodyPushRequest;
+    const OLDER: &str = r#"{"dry_run":false,"routes":[{"key":"linear","kind":"http","url":"https://mcp.example","allow_unpriced":false,"allow_loopback":false,"blocked_tools":["drop"],"credential_kind":"api-key","secret_value":"made-up","config_json":"{}"}]}"#;
+    const RULED: &str = r#"{"dry_run":false,"routes":[{"key":"linear","kind":"http","url":"https://mcp.example","allow_unpriced":false,"allow_loopback":false,"blocked_tools":["drop"],"credential_kind":"api-key","secret_value":"made-up","config_json":"{}","mcp":true,"tool_rules":{"blocked_tools":["drop"],"gate_tools":["send"],"ungated_operations":{"send":["list"]},"ungated_listing":["send"],"ungated_limits":{"send":{"per_minute":2,"per_day":5}},"allow_destructive":true,"require_env":["CI"],"argument_rules":[{"name":"env","tool":"deploy","argument":["to","env"],"allow":["test",1,true]},{"name":"region","path":"/v1","methods":["POST"],"argument":"region","match":["eu-*"],"optional":true}]}},{"key":"notion","kind":"http","url":"https://mcp.example","allow_unpriced":false,"allow_loopback":false,"blocked_tools":[],"credential_kind":"api-key","secret_value":"made-up","config_json":"{}","tool_rules_unchanged":true}]}"#;
+    for golden in [OLDER, RULED] {
+        let push: HubCustodyPushRequest = serde_json::from_str(golden).unwrap();
+        assert_eq!(serde_json::to_string(&push).unwrap(), golden);
+    }
+    let older: HubCustodyPushRequest = serde_json::from_str(OLDER).unwrap();
+    assert!(older.routes[0].tool_rules.is_none() && !older.routes[0].tool_rules_unchanged);
+}
+
+/// What a Hub's operator is told of routes that may lack rules.
+#[test]
+fn golden_v1_hub_status_decodes() {
+    use latch::hub::state::HubCtlResponse;
+    let status = r#"{"kind":"status","hub_pk_b64":"x","routes":[],"active_revocations":0,"tool_rules_unknown":["mcp"]}"#;
+    let status: HubCtlResponse = serde_json::from_str(status).unwrap();
+    let status = serde_json::to_value(status).unwrap();
+    assert_eq!(status["tool_rules_unknown"], serde_json::json!(["mcp"]));
+}

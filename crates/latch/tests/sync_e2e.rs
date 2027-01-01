@@ -85,6 +85,7 @@ fn seed_local_oauth_route(
         description: Some("Linear OAuth test".to_owned()),
         url: Some(url.to_owned()),
         command: None,
+        mcp: None,
         args: Vec::new(),
         cwd: None,
         lifecycle: "on-demand".to_owned(),

@@ -405,6 +405,7 @@ async fn http_proxy_oauth2_bearer_and_hub_gating_402_budget_attenuation_grant_e2
             needs: BTreeSet::new(),
             repo_scope_id: None,
             repo_budget_micros: None,
+            tool_routes: BTreeSet::new(),
             gate_wait_timeout: None,
         })
         .unwrap();

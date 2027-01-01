@@ -110,6 +110,7 @@ impl Laptop {
                 needs: BTreeSet::new(),
                 repo_scope_id: None,
                 repo_budget_micros: None,
+                tool_routes: BTreeSet::new(),
                 gate_wait_timeout: None,
             })
             .unwrap();

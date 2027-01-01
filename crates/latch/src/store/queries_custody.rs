@@ -52,6 +52,9 @@ pub const INSERT_PUSH: &str =
     "INSERT OR IGNORE INTO custody_pushes (route_key, url) VALUES (?1, ?2)";
 pub const SELECT_PUSH: &str = "SELECT url FROM custody_pushes WHERE route_key = ?1";
 pub const LIST_PUSHES: &str = "SELECT route_key, url FROM custody_pushes";
+pub const LIST_HOLDERS: &str = "SELECT a.owner_id FROM accounts a WHERE a.route_key = ?1 \
+     AND (EXISTS (SELECT 1 FROM account_secrets s WHERE s.account_id = a.id) \
+     OR EXISTS (SELECT 1 FROM custody_fences f WHERE f.account_id = a.id))";
 pub const DELETE_PUSH: &str = "DELETE FROM custody_pushes WHERE route_key = ?1";
 
 pub const PUT_HOME_MOVE: &str =
@@ -59,6 +62,12 @@ pub const PUT_HOME_MOVE: &str =
 pub const SELECT_HOME_MOVE: &str = "SELECT record FROM custody_home_move WHERE one = 1";
 
 pub const MOVE_QUERIES: &[RegisteredQuery] = &[
+    // Reads the whole table, which has a row for each person and route.
+    RegisteredQuery {
+        name: "LIST_HOLDERS",
+        sql: LIST_HOLDERS,
+        explainable: false,
+    },
     RegisteredQuery {
         name: "PUT_HOME_MOVE",
         sql: PUT_HOME_MOVE,

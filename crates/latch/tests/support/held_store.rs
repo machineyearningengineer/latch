@@ -134,6 +134,7 @@ pub async fn mint_as(paths: &StatePaths, asked: &CtlRequest) -> ([u8; 16], Strin
         lease_id,
         token,
         http_addr,
+        ..
     } = send_ctl(&paths.ctl_sock, asked).await.unwrap()
     else {
         unreachable!("no lease");

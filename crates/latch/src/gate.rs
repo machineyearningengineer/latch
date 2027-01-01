@@ -12,6 +12,7 @@ use tokio::sync::Notify;
 
 use crate::action_card::{ActionCard, stderr_supports_color};
 use crate::custody::oauth::now_unix_ms;
+use crate::pipe::mcp::UngatedCalls;
 use crate::process::{command_line, descends_from, parent_pid};
 use crate::store::m2::GateStatus;
 use crate::store::{Store, StoreError};
@@ -130,6 +131,8 @@ pub struct GateBroker {
     /// who decides. A durable task consumes only these: an approval written to the store by
     /// anything else (a stopped daemon's CLI fallback, an older daemon) was never checked here.
     checked: Arc<Mutex<BTreeSet<[u8; 16]>>>,
+    /// Calls that skipped a gate within their caps, however they were made.
+    pub(crate) ungated: Arc<UngatedCalls>,
 }
 
 /// Processes that asked the daemon for gated access. A gated agent runs beneath them.
@@ -157,6 +160,7 @@ impl GateBroker {
             notify: Arc::new(Notify::new()),
             requesters: Arc::default(),
             checked: Arc::default(),
+            ungated: Arc::default(),
         }
     }
 

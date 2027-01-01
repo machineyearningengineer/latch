@@ -1,5 +1,6 @@
 //! Authenticated loopback HTTP/2 reverse proxy (`127.0.0.1:4731`) with `<100 ms` stream abort.
 
+mod calls;
 pub(crate) mod helpers;
 mod leases;
 mod oidc;
@@ -43,6 +44,7 @@ use crate::pipe::http_proxy::helpers::{
 };
 use crate::pipe::http_proxy::leases::ActiveLease;
 use crate::pipe::http_proxy::stalled::{StreamExecutor, until_stalled};
+use crate::pipe::tool_calls::Carrier;
 use crate::presets::{TokenUsage, extract_usage};
 use crate::store::m2::BudgetScopeKind;
 use crate::upstream::join_url;
@@ -168,7 +170,7 @@ async fn handle_request(
     };
 
     let caller_headers = req.headers().clone();
-    let (open, body_bytes) = match active_lease.admit(&state, req.into_body()).await {
+    let (open, mut body_bytes) = match active_lease.admit(&state, req.into_body()).await {
         Ok(admitted) => admitted,
         Err((status, msg)) => return error_response(status, &msg),
     };
@@ -182,6 +184,27 @@ async fn handle_request(
         );
     };
     let to_hub = active_lease.ephemeral_hub_session.is_some() || hub_alias != "local";
+    let refuse = async |verdict: Verdict, (status, why): (StatusCode, String)| {
+        let (id, code) = (active_lease.lease_id, i64::from(status.as_u16()));
+        let (route, usage) = (route_key.as_str(), TokenUsage::default());
+        record_http_audit(&state, id, route, None, verdict, code, start, usage, 0).await;
+        error_response(status, &why)
+    };
+    let cfg = (!to_hub).then(|| UserConfig::load(&state.paths.config_file));
+    let mut cfg = match cfg.transpose() {
+        Ok(cfg) => cfg,
+        Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    let carrier = Carrier {
+        method,
+        query: raw_query.as_deref(),
+        headers: &caller_headers,
+        body: &body_bytes,
+    };
+    let call = calls::read(&active_lease, &route_key, cfg.as_ref(), &carrier);
+    if let (Ok(Some(call)), false) = (&call, to_hub) {
+        body_bytes = call.message.clone();
+    }
     let frame = RequestFrame::http(
         RequestTarget::Http {
             route: route_key.clone(),
@@ -204,7 +227,13 @@ async fn handle_request(
         None,
     ) {
         Ok(h) => h,
+        Err(AuthorizeError::GateRequired { .. }) if !matches!(call, Ok(None)) => {
+            let caller = calls::caller(&active_lease, &route_key);
+            let why = call.err().unwrap_or_else(|| caller.needs_approval(""));
+            return refuse(Verdict::Gate, why).await;
+        }
         Err(AuthorizeError::GateRequired { request_digest }) => {
+            cfg = None; // Read again after the wait.
             let route_actions = UserConfig::load(&state.paths.config_file)
                 .ok()
                 .and_then(|c| c.routes.get(route_key.as_str()).map(|r| r.actions.clone()));
@@ -245,55 +274,21 @@ async fn handle_request(
                 ) {
                     Ok(h) => h,
                     Err(e) => {
-                        record_http_audit(
-                            &state,
-                            active_lease.lease_id,
-                            route_key.as_str(),
-                            None,
-                            Verdict::Deny,
-                            403,
-                            start,
-                            TokenUsage::default(),
-                            0,
-                        )
-                        .await;
-                        return error_response(StatusCode::FORBIDDEN, &e.to_string());
+                        return refuse(Verdict::Deny, (StatusCode::FORBIDDEN, e.to_string())).await;
                     }
                 },
                 Err(e) => {
-                    record_http_audit(
-                        &state,
-                        active_lease.lease_id,
-                        route_key.as_str(),
-                        None,
-                        Verdict::Gate,
-                        403,
-                        start,
-                        TokenUsage::default(),
-                        0,
-                    )
-                    .await;
-                    return error_response(StatusCode::FORBIDDEN, &e.to_string());
+                    return refuse(Verdict::Gate, (StatusCode::FORBIDDEN, e.to_string())).await;
                 }
             }
         }
-        Err(e) => {
-            record_http_audit(
-                &state,
-                active_lease.lease_id,
-                route_key.as_str(),
-                None,
-                Verdict::Deny,
-                403,
-                start,
-                TokenUsage::default(),
-                0,
-            )
-            .await;
-            return error_response(StatusCode::FORBIDDEN, &e.to_string());
-        }
+        Err(e) => return refuse(Verdict::Deny, (StatusCode::FORBIDDEN, e.to_string())).await,
     };
 
+    let call = match call {
+        Ok(call) => call,
+        Err(why) => return refuse(Verdict::Deny, why).await,
+    };
     if *active_lease.revoke_rx.borrow()
         || active_lease.verified.expires_at_ms() <= u64::try_from(now_unix_ms()).unwrap_or(u64::MAX)
     {
@@ -356,10 +351,17 @@ async fn handle_request(
         .map(|body| body.holding(open));
     }
 
+    if let (Some(call), Some(cfg)) = (&call, &cfg)
+        && let Err(why) = calls::judge(&state, &active_lease, cfg, &hop, call).await
+    {
+        return refuse(Verdict::Deny, why).await;
+    }
+
     dispatch_authorized_http(
         hop,
         &active_lease,
         &state,
+        cfg,
         body_bytes.clone(),
         &upstream_path_raw,
         start,
@@ -374,6 +376,7 @@ async fn dispatch_authorized_http<'frame>(
     hop: AuthorizedHop<'frame>,
     active_lease: &ActiveLease,
     state: &Arc<HttpProxyState>,
+    cfg: Option<UserConfig>,
     mut body_bytes: Bytes,
     upstream_path_raw: &str,
     start: Instant,
@@ -390,7 +393,7 @@ async fn dispatch_authorized_http<'frame>(
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, "unexpected target");
     };
 
-    let cfg = match UserConfig::load(&state.paths.config_file) {
+    let cfg = match cfg.map_or_else(|| UserConfig::load(&state.paths.config_file), Ok) {
         Ok(c) => c,
         Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };

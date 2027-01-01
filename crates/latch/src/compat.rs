@@ -26,6 +26,19 @@ pub const HEADER_PROTOCOL: &str = "x-latch-protocol";
 /// HTTP header carrying the sender's semver binary version (observability only).
 pub const HEADER_VERSION: &str = "x-latch-version";
 
+/// HTTP header of a Hub's answer to a request at [`HUB_CALL_PATH`], which says that it knows it.
+pub const HEADER_TOOL_RULES: &str = "x-latch-tool-rules";
+
+/// Where a Hub takes requests for an upstream.
+pub const HUB_UP_PATH: &str = "/v1/up/";
+/// The same for a request that may be a tool call. A Hub up to 0.4.0 holds no raw call to its
+/// route's rules. It doesn't know this path either, so it sends such a request nowhere.
+pub const HUB_CALL_PATH: &str = "/v1/call/";
+/// Where a Hub takes custody pushes.
+pub const HUB_PUSH_PATH: &str = "/v1/custody/push";
+/// The same for a push with tool rules, which a Hub up to 0.4.0 would drop.
+pub const HUB_PUSH_RULES_PATH: &str = "/v1/custody/push-rules";
+
 /// Capabilities advertised by this Hub on `GET /v1/health`.
 pub const HUB_FEATURES: &[&str] = &[
     "dpop",
@@ -67,6 +80,12 @@ pub fn check_hub_protocol_header(headers: &HeaderMap) -> Result<u16, String> {
         ));
     }
     Ok(proto)
+}
+
+/// The version a Hub says it runs in an answer.
+pub(crate) fn version_in(headers: &HeaderMap) -> &str {
+    let version = headers.get(HEADER_VERSION).and_then(|v| v.to_str().ok());
+    version.unwrap_or("an older version")
 }
 
 /// Stamps `X-Latch-Protocol` and `X-Latch-Version` onto every outgoing Hub HTTP response.

@@ -9,9 +9,11 @@ pub mod mcp;
 pub(crate) mod revoking;
 pub mod spake2;
 pub mod tls;
+pub(crate) mod tool_calls;
 pub mod tunnel;
 
 pub use http_policy::build_http_policy;
+pub(crate) use http_policy::named_routes;
 
 /// Live active lease entry shown in `latch top`.
 #[derive(Debug, Clone, Serialize, Deserialize)]

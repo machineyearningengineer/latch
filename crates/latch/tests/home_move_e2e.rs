@@ -85,6 +85,63 @@ fn home_moves_with_everything_and_moves_back() {
     assert!(said.contains("this machine is home already"), "{said}");
 }
 
+/// Every setting of a route that decides which tool calls run.
+const TOOL_RULES: &str = r#"mcp = true
+blocked_tools = ["erase"]
+gate_tools = ["erase"]
+ungated_operations = { erase = ["look"] }
+ungated_listing = ["erase"]
+ungated_limits = { erase = { per_day = 3 } }
+allow_destructive = true
+require_env = ["TEAM"]
+argument_rules = [{ name = "own-folder", tool = "read", argument = "path", allow = ["/own"] }]
+"#;
+
+/// A move takes none of them away unasked, names each that differs, and brings them all. Then they
+/// hold for an agent on the other machine.
+#[test]
+fn every_rule_on_tools_moves_and_holds_for_the_other_machine() {
+    let net = two();
+    let config = |name: &str| net.paths(name).config_file;
+    let write = |name: &str, text: &str| {
+        std::fs::write(config(name), text).unwrap();
+        net.ok(name, &["up", "--reload"]);
+    };
+    let plain = std::fs::read_to_string(config("old")).unwrap();
+    let bare = plain.replace("gate_tools = [\"erase\"]\n", "");
+    let strict = plain.replace("gate_tools = [\"erase\"]\n", TOOL_RULES);
+    assert!(bare != plain && strict != plain, "{plain}");
+
+    write("old", &bare);
+    write("new", &strict);
+    let said = net.fails("old", &["home", "move", "me@new"]);
+    for rule in TOOL_RULES.lines() {
+        let setting = rule.split(" = ").next().unwrap();
+        assert!(said.contains(setting), "{setting}: {said}");
+    }
+    assert_eq!(std::fs::read_to_string(config("new")).unwrap(), strict);
+
+    write("old", &strict);
+    write("new", "");
+    net.ok("old", &["home", "move", "me@new"]);
+    let files = |name: &str| {
+        let config = UserConfig::load(&config(name)).unwrap();
+        toml::Table::try_from(&config.routes["files"]).unwrap()
+    };
+    assert_eq!(files("new"), files("old"));
+
+    // What its own config says counts for nothing now.
+    std::fs::write(config("old"), &bare).unwrap();
+    for (tool, why) in [
+        ("files.erase", "denied by policy"),
+        ("files.read", "need is not satisfied"),
+    ] {
+        let said = net.fails("old", &["mcp", "call", tool]);
+        assert!(said.contains(why), "{tool}: {said}");
+    }
+    assert!(!net.root.join("ran").exists(), "a refused tool ran");
+}
+
 /// An agent connected to the old home before it moved is told, and not answered from there.
 #[test]
 fn an_agent_still_connected_to_the_old_home_is_refused() {

@@ -7,7 +7,9 @@
 use rusqlite::{OptionalExtension, params};
 
 use super::custody_moves::Receiving;
-use super::queries_custody::{DELETE_PUSH, INSERT_PUSH, LIST_PUSHES, MOVES_DDL, SELECT_PUSH};
+use super::queries_custody::{
+    DELETE_PUSH, INSERT_PUSH, LIST_HOLDERS, LIST_PUSHES, MOVES_DDL, SELECT_PUSH,
+};
 use super::{Store, StoreError};
 
 impl Store {
@@ -29,6 +31,14 @@ impl Store {
         self.conn.execute_batch(MOVES_DDL)?;
         let mut stmt = self.conn.prepare(LIST_PUSHES)?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Everyone with a key or login for the route, also one held for a move.
+    pub(crate) fn credential_holders(&self, route_key: &str) -> Result<Vec<[u8; 16]>, StoreError> {
+        self.conn.execute_batch(MOVES_DDL)?;
+        let mut stmt = self.conn.prepare(LIST_HOLDERS)?;
+        let rows = stmt.query_map([route_key], |r| r.get(0))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 }

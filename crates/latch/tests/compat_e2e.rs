@@ -284,6 +284,7 @@ async fn p0_security_invariants_hub_pivot_empty_scope_child_attenuation_and_revo
             needs: BTreeSet::new(),
             repo_scope_id: None,
             repo_budget_micros: None,
+            tool_routes: BTreeSet::new(),
             gate_wait_timeout: None,
         })
         .unwrap();
@@ -325,6 +326,7 @@ async fn p0_security_invariants_hub_pivot_empty_scope_child_attenuation_and_revo
             needs: BTreeSet::new(),
             repo_scope_id: None,
             repo_budget_micros: None,
+            tool_routes: BTreeSet::new(),
             gate_wait_timeout: None,
         })
         .unwrap();

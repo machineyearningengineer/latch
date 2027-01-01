@@ -400,6 +400,7 @@ async fn handle_ctl_conn(
                     needs: need_set,
                     repo_scope_id: repo_scope.map(String::into_bytes),
                     repo_budget_micros,
+                    tool_routes: crate::pipe::named_routes(&blocked_tools),
                     gate_wait_timeout: None,
                 })?;
                 Ok((minted, http_addr.unwrap_or_default()))
@@ -409,6 +410,7 @@ async fn handle_ctl_conn(
                     lease_id: uuid::Uuid::from_bytes(minted.lease_id).to_string(),
                     token: minted.token,
                     http_addr: addr,
+                    tool_rules: true,
                 },
                 Err(e) => CtlResponse::Error {
                     code: "mint_failed".to_owned(),
