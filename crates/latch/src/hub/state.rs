@@ -100,6 +100,9 @@ pub enum HubCtlResponse {
         /// An older Hub does not say.
         #[serde(default)]
         pairing_stopped: bool,
+        /// Routes that take no tool calls until the Hub is told every rule on their tools.
+        #[serde(default)]
+        tool_rules_unknown: Vec<String>,
     },
     PairedSlot {
         pair_id: String,
@@ -152,6 +155,7 @@ pub struct HubState {
     /// Held from reading the config to replacing it, so that no change is lost to another.
     pub(super) config_change: Mutex<()>,
     pub pairings: Mutex<PairingRegistry>,
+    pub(super) tool_lists: crate::pipe::tool_calls::ToolLists,
     pub(super) open_requests: OpenLimit,
     pub(super) open_streams: OpenLimit,
     pub dpop: DpopVerifier,
@@ -238,6 +242,7 @@ impl HubState {
             config_digest: RwLock::new(digest),
             config_change: Mutex::new(()),
             pairings: Mutex::new(PairingRegistry::default()),
+            tool_lists: Default::default(),
             open_requests: OpenLimit::requests(),
             open_streams: OpenLimit::streams(),
             dpop: DpopVerifier::default(),

@@ -30,12 +30,14 @@ use crate::hub::config::HubRouteConfig;
 use crate::hub::config_edit;
 use crate::hub::proxy::{authenticate_dpop_request, json_error};
 use crate::hub::push_url;
-use crate::hub::replaces::{credential_versions, keep_stored};
+use crate::hub::replaces::{credential_versions, decided_before, keep_stored};
 use crate::hub::state::HubState;
+use crate::hub::tool_rules;
 use crate::pipe::http_proxy::ProxyBody;
 use crate::store::custody_moves::{Decision, Offered, Receiving};
 use crate::store::m4::PrincipalRole;
 use crate::store::{NewEvent, Store, UpsertAccount};
+use crate::tool_rules::ToolRules;
 
 pub use crate::hub::custody_sync_client::{
     pull_hub_metadata, push_routes_to_hub, push_single_route_to_hub,
@@ -142,6 +144,16 @@ pub struct PushRouteSpec {
     /// Names the transfer of an OAuth token, for the Hub to decide once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transfer_id: Option<Uuid>,
+    /// As in the sender's config, if it says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<bool>,
+    /// Every rule on the route's tools. An older version does not send them, so then the Hub
+    /// can't know that it has them all. It reads `blocked_tools`, and so does an older Hub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_rules: Option<ToolRules>,
+    /// The sender has no config for the route, so the Hub's own rules stand.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tool_rules_unchanged: bool,
 }
 
 impl std::fmt::Debug for PushRouteSpec {
@@ -388,6 +400,13 @@ pub async fn handle_custody_push(
     {
         tracing::warn!(error = %e, "hub.toml not reloaded before a custody push");
     }
+    if let Err((status, why)) = tool_rules::check_names(&state.current_config(), &parsed.routes) {
+        return json_error(status, &why);
+    }
+    let late = match decided_before(&mut store, &parsed.routes) {
+        Ok(late) => late,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
     // Before anything of the push is recorded: what is not taken changes no URL either.
     let kept = match keep_stored(&mut store, state.hub_owner_id, &parsed) {
         Ok(kept) => kept,
@@ -425,12 +444,30 @@ pub async fn handle_custody_push(
         };
         match earlier {
             Ok(None) => {}
-            // Nothing changes: the route may have another credential or URL since.
+            // The route may have another credential or URL since. Where the Hub keeps its own
+            // credential, it takes the rules alone.
             Ok(Some(decision)) => {
-                unchanged += 1;
+                let synced = cfg
+                    .route(&spec.key)
+                    .filter(|_| kept.contains(&spec.key))
+                    .map(|prev| {
+                        (
+                            prev,
+                            tool_rules::rules_only(prev, spec, late.contains(&spec.key)),
+                        )
+                    })
+                    .filter(|(prev, synced)| tool_rules::differs(prev, synced));
+                let action = if let Some((_, synced)) = synced {
+                    changed.push(synced);
+                    updated += 1;
+                    "update"
+                } else {
+                    unchanged += 1;
+                    "unchanged"
+                };
                 results.push(PushRouteOutcome {
                     key: spec.key.clone(),
-                    action: "unchanged".to_owned(),
+                    action: action.to_owned(),
                     credential_kind: spec.credential_kind,
                     secret_sealed: decision == Decision::Took,
                     decided: transfer_id.map(|_| decision),
@@ -440,37 +477,19 @@ pub async fn handle_custody_push(
             }
             Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
         }
-        let new_route_cfg = HubRouteConfig {
-            key: spec.key.clone(),
-            kind: spec.kind.clone(),
-            url: spec.url.clone(),
-            auth_header: spec.auth_header.clone(),
-            auth_prefix: spec.auth_prefix.clone(),
-            secret_env: None,
-            budget_micros: spec.budget_micros,
-            allow_methods: Vec::new(),
-            gate_methods: Vec::new(),
-            blocked_tools: spec.blocked_tools.clone(),
-            allow_unpriced: spec.allow_unpriced,
-            allow_loopback: spec.allow_loopback,
-            github_app: None,
-            oidc_exchange: None,
-            argument_rules: Vec::new(),
-        };
-
         let existing_idx = cfg.routes.iter().position(|r| r.key == spec.key);
         let has_secret_input = spec.secret_value.as_deref().is_some_and(|v| !v.is_empty());
 
         let action = match existing_idx {
             None => {
                 created += 1;
-                changed.push(new_route_cfg);
+                changed.push(tool_rules::pushed(spec));
                 "create"
             }
             Some(idx) => {
                 let prev = &cfg.routes[idx];
-                let merged = merge_hub_route_cfg(prev, &new_route_cfg);
-                let differs = route_cfg_differs(prev, &merged);
+                let merged = tool_rules::merge(prev, spec);
+                let differs = tool_rules::differs(prev, &merged);
                 if differs || has_secret_input {
                     updated += 1;
                     if differs {
@@ -694,51 +713,6 @@ fn validate_push_spec(spec: &PushRouteSpec) -> Result<(), String> {
         return Err(key_on_oauth_route(&spec.key));
     }
     Ok(())
-}
-
-/// The Hub's route with what a push carries in it. The rest stays the Hub's.
-pub(super) fn merge_hub_route_cfg(
-    prev: &HubRouteConfig,
-    incoming: &HubRouteConfig,
-) -> HubRouteConfig {
-    HubRouteConfig {
-        key: prev.key.clone(),
-        kind: incoming.kind.clone(),
-        url: incoming.url.clone(),
-        auth_header: incoming
-            .auth_header
-            .clone()
-            .or_else(|| prev.auth_header.clone()),
-        auth_prefix: incoming
-            .auth_prefix
-            .clone()
-            .or_else(|| prev.auth_prefix.clone()),
-        secret_env: prev.secret_env.clone(),
-        budget_micros: incoming.budget_micros.or(prev.budget_micros),
-        allow_methods: prev.allow_methods.clone(),
-        gate_methods: prev.gate_methods.clone(),
-        blocked_tools: if incoming.blocked_tools.is_empty() {
-            prev.blocked_tools.clone()
-        } else {
-            incoming.blocked_tools.clone()
-        },
-        allow_unpriced: incoming.allow_unpriced || prev.allow_unpriced,
-        allow_loopback: incoming.allow_loopback || prev.allow_loopback,
-        github_app: prev.github_app.clone(),
-        oidc_exchange: prev.oidc_exchange.clone(),
-        argument_rules: prev.argument_rules.clone(),
-    }
-}
-
-fn route_cfg_differs(a: &HubRouteConfig, b: &HubRouteConfig) -> bool {
-    a.kind != b.kind
-        || a.url != b.url
-        || a.auth_header != b.auth_header
-        || a.auth_prefix != b.auth_prefix
-        || a.budget_micros != b.budget_micros
-        || a.blocked_tools != b.blocked_tools
-        || a.allow_unpriced != b.allow_unpriced
-        || a.allow_loopback != b.allow_loopback
 }
 
 fn load_custom_preset_files(dir: &Path) -> BTreeMap<String, String> {

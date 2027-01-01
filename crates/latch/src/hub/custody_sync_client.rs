@@ -15,6 +15,7 @@ use latch_kernel::brand::APP_NAME;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::compat::{HUB_PUSH_PATH, HUB_PUSH_RULES_PATH, version_in};
 use crate::config::{RouteKind, StatePaths, UserConfig};
 use crate::custody::OAuthTokenSet;
 use crate::custody::crypto::MasterKey;
@@ -24,6 +25,7 @@ use crate::hub::custody_sync::{
     CredentialKind, HubCustodyPushRequest, HubCustodyPushResponse, HubMetaPullResponse,
     LocalPullReport, LocalPushReport, MAX_PUSH_ROUTES, PushRouteSpec, is_safe_preset_filename,
 };
+use crate::hub::tool_rules;
 use crate::pipe::tunnel::{
     HubH2Client, PairedHubSession, load_sealed_hub_session, save_sealed_hub_session,
 };
@@ -144,6 +146,12 @@ pub async fn push_routes_to_hub(
     if keep_oauth {
         moving.skip_fenced(paths)?;
     }
+    // Asked before anything is fenced, as the Hub may have another rule under the same name, or be
+    // too old to keep rules. It decides again when it takes the push.
+    let sent = cfg.routes.iter().filter(|(key, _)| chosen(key));
+    if let Some(rehearsal) = tool_rules::rehearsal(sent).filter(|_| !dry_run) {
+        send_custody_push(&sess, &rehearsal, CANCEL_TIMEOUT).await?;
+    }
     let hub = if dry_run || moving.is_empty() {
         None
     } else {
@@ -258,6 +266,23 @@ pub async fn push_routes_to_hub(
         oauth_not_moved,
         oauth_kept_local,
     })
+}
+
+/// Refuses to hand `route` to a Hub that would not take the rules this laptop has for it. Asked
+/// before anyone signs in.
+pub(crate) async fn check_hub_takes_rules(
+    paths: &StatePaths,
+    master_key: &MasterKey,
+    hub_alias: &str,
+    route: &str,
+) -> Result<(), String> {
+    let cfg = UserConfig::load(&paths.config_file).map_err(|e| e.to_string())?;
+    let Some(rehearsal) = tool_rules::rehearsal(cfg.routes.get_key_value(route).into_iter()) else {
+        return Ok(());
+    };
+    let sess = load_paired_session_or_err(paths, master_key, hub_alias)?;
+    send_custody_push(&sess, &rehearsal, CANCEL_TIMEOUT).await?;
+    Ok(())
 }
 
 /// The Hub as a token's destination, or None if it is too old to be one.
@@ -451,6 +476,9 @@ fn push_specs(
             token_origin,
             config_json,
             transfer_id,
+            mcp: route_cfg.mcp,
+            tool_rules: Some(route_cfg.tool_rules()),
+            tool_rules_unchanged: false,
         });
     }
 
@@ -469,6 +497,10 @@ pub async fn push_single_route_to_hub(
     let mut sess = load_paired_session_or_err(paths, master_key, hub_alias)?;
     if spec.credential_kind == CredentialKind::Oauth2 && spec.transfer_id.is_none() {
         spec.transfer_id = Some(Uuid::now_v7());
+    }
+    if spec.tool_rules.is_none() {
+        let cfg = UserConfig::load(&paths.config_file).map_err(|e| e.to_string())?;
+        tool_rules::add_rules(&mut spec, &cfg);
     }
     let held = if spec.secret_value.as_deref().is_some_and(|v| !v.is_empty()) {
         Moving::held_for(paths, &spec.key, &sess.hub_pk_b64).await?
@@ -511,6 +543,8 @@ async fn send_push(
     req: &HubCustodyPushRequest,
 ) -> Result<HubCustodyPushResponse, String> {
     let (signing_key, mut client) = connect_hub_for_session(sess).await?;
+    let ruled = req.routes.iter().filter(|spec| tool_rules::ruled(spec));
+    let ruled: Vec<&str> = ruled.map(|spec| spec.key.as_str()).collect();
     let payload = Zeroizing::new(serde_json::to_vec(req).map_err(|e| e.to_string())?);
     let mut hdrs = HeaderMap::new();
     hdrs.insert(
@@ -522,13 +556,25 @@ async fn send_push(
             &signing_key,
             &sess.lease_chain_b64,
             Method::POST,
-            "/v1/custody/push",
+            if ruled.is_empty() {
+                HUB_PUSH_PATH
+            } else {
+                HUB_PUSH_RULES_PATH
+            },
             Some(Bytes::copy_from_slice(&payload)),
             hdrs,
         )
         .await
         .map_err(|e| e.to_string())?;
     let status = resp.status();
+    if status == http::StatusCode::NOT_FOUND && !ruled.is_empty() {
+        return Err(format!(
+            "hub '{}' runs {APP_NAME} {}, which would not keep the tool rules of {}. Nothing was changed there. Update {APP_NAME} on it, then push again",
+            sess.alias,
+            version_in(resp.headers()),
+            ruled.join(", ")
+        ));
+    }
     let body = resp
         .into_body()
         .collect()

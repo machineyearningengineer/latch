@@ -19,6 +19,10 @@ use latch::store::{AccountRow, Store, UpsertAccount};
 
 #[path = "support/older_hub.rs"]
 mod older_hub;
+#[path = "support/push_tool_rules.rs"]
+mod push_tool_rules;
+#[path = "support/raw_mcp.rs"]
+mod raw_mcp;
 
 const URL: &str = "https://mcp.example";
 
@@ -189,7 +193,7 @@ async fn a_push_keeps_what_an_operator_wrote_in_hub_toml() {
     let on_disk = || std::fs::read_to_string(&team.hub_toml).unwrap();
     let start = on_disk();
     let written = format!(
-        "# Owned by the platform team.\n{start}note = \"on call: bob\"\n\n[[routes]]\nkey = \"linear\"\nurl = \"https://old.example\" # moves in May\nsecret_env = \"LINEAR\"\n\n[[routes.argument_rules]] # EU only\nname = \"region\"\nargument = \"region\"\nallow = [\"eu\"]\n"
+        "# Owned by the platform team.\n{start}note = \"on call: bob\"\n\n[[routes]]\nkey = \"linear\"\nurl = \"https://old.example\" # moves in May\nsecret_env = \"LINEAR\"\ntool_rules_complete = true\n\n[[routes.argument_rules]] # EU only\nname = \"region\"\nargument = \"region\"\nallow = [\"eu\"]\n"
     );
     std::fs::write(&team.hub_toml, &written).unwrap();
 
@@ -258,6 +262,9 @@ async fn a_repeated_transfer_leaves_a_newer_credential_alone() {
             token_origin: None,
             config_json: "{}".to_owned(),
             transfer_id,
+            mcp: None,
+            tool_rules: None,
+            tool_rules_unchanged: false,
         };
         push_single_route_to_hub(&team.paths, &team.mk, "team", spec)
     };

@@ -24,6 +24,7 @@ use crate::grant_bundle::ensure_private_file_mode;
 use crate::hub::custody_sync::{
     CredentialKind, PushRouteSpec, pull_hub_metadata, push_routes_to_hub, push_single_route_to_hub,
 };
+use crate::hub::custody_sync_client::check_hub_takes_rules;
 use crate::local_clone::{
     LocalExportOptions, NO_LOGIN_IN_BACKUP, create_local_backup, restore_local_backup,
 };
@@ -235,6 +236,9 @@ pub async fn push_api_key_to_hub_cli(
         token_origin: None,
         config_json: "{}".to_owned(),
         transfer_id: None,
+        mcp: None,
+        tool_rules: None,
+        tool_rules_unchanged: false,
     };
     match push_single_route_to_hub(paths, master_key, hub_alias, spec).await {
         Ok(resp) => {
@@ -291,6 +295,7 @@ pub async fn cmd_login_to_hub(
         .join(format!("{HANDOFF_DIR}{}", uuid::Uuid::now_v7()));
     let scratch_db = scratch_dir.join("tmp.db");
     let res = async {
+        check_hub_takes_rules(&paths, &mk, hub_alias, route).await?;
         let mut store = Store::open(&scratch_db).map_err(|e| e.to_string())?;
         let now = now_unix_ms();
         let owner_id = store.ensure_local_owner(now).map_err(|e| e.to_string())?;
@@ -362,6 +367,10 @@ pub async fn cmd_login_to_hub(
             token_origin: updated_acct.token_origin,
             config_json: updated_acct.config_json,
             transfer_id: None,
+            // Who signs in like this does so to an MCP server.
+            mcp: tmp_route.mcp.or(Some(true)),
+            tool_rules: None,
+            tool_rules_unchanged: false,
         };
         push_single_route_to_hub(&paths, &mk, hub_alias, spec).await
     }
