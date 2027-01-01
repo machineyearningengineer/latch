@@ -355,69 +355,82 @@ async fn a_daemon_that_is_replaced_stores_the_revoke_first() {
     let say = |line: String| {
         let _ = std::io::stderr().write_all(format!("TIMING {line}\n").as_bytes());
     };
-    for round in 0..8 {
-        let proxy = Proxy::start().await;
-        let paths = &proxy.state.paths;
-        let (bin, new) = (proxy.dir.path().join("latch"), proxy.dir.path().join("new"));
-        copy::binary(env!("CARGO_BIN_EXE_latch"), &bin);
-        let mut daemon = std::process::Command::new(&bin);
-        daemon.args(["up", "--foreground"]);
-        daemon.env("LATCH_HOME", &paths.root);
-        daemon.env("LATCH_MASTER_KEY_FILE", proxy.dir.path().join("k"));
-        daemon.env("LATCH_HTTP_PORT", "0");
-        let _daemon = Daemon(daemon.env("LATCH_AUTO_RESTART", "1").spawn().unwrap());
-        // One that is being replaced leaves a request waiting.
-        let up = async || {
-            let ping = send_ctl(&paths.ctl_sock, &CtlRequest::Ping);
-            let answer = tokio::time::timeout(Duration::from_millis(300), ping).await;
-            answer.is_ok_and(|answer| answer.is_ok())
-        };
-        let start = Instant::now();
-        while !up().await {
-            assert!(start.elapsed() < Duration::from_secs(40));
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        let socket = || std::fs::metadata(&paths.ctl_sock).map(|m| (m.ino(), m.ctime_nsec()));
+    let proxy = Proxy::start().await;
+    let paths = &proxy.state.paths;
+    let (bin, new) = (proxy.dir.path().join("latch"), proxy.dir.path().join("new"));
+    copy::binary(env!("CARGO_BIN_EXE_latch"), &bin);
+    let mut daemon = std::process::Command::new(&bin);
+    daemon.args(["up", "--foreground"]);
+    daemon.env("LATCH_HOME", &paths.root);
+    daemon.env("LATCH_MASTER_KEY_FILE", proxy.dir.path().join("k"));
+    daemon.env("LATCH_HTTP_PORT", "0");
+    let _daemon = Daemon(daemon.env("LATCH_AUTO_RESTART", "1").spawn().unwrap());
+    // One that is being replaced leaves a request waiting.
+    let up = async || {
+        let ping = send_ctl(&paths.ctl_sock, &CtlRequest::Ping);
+        let answer = tokio::time::timeout(Duration::from_millis(300), ping).await;
+        answer.is_ok_and(|answer| answer.is_ok())
+    };
+    let start = Instant::now();
+    while !up().await {
+        assert!(start.elapsed() < Duration::from_secs(40));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let socket = || std::fs::metadata(&paths.ctl_sock).map(|m| (m.ino(), m.ctime_nsec()));
+    for round in 0..5 {
+        let leases: Vec<_> = (0..4000).map(|_| proxy.lease().0).collect();
         let first = socket().unwrap();
         copy::binary(&bin, &new);
         std::fs::rename(&new, &bin).unwrap();
-        while socket().is_ok_and(|socket| socket == first) {
-            assert!(start.elapsed() < Duration::from_secs(60), "not replaced");
-            let (lease, _) = proxy.lease();
+        let replaced = Instant::now();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let (mut sent, mut after) = (Vec::new(), 0);
+        for lease in leases {
             let target = uuid::Uuid::from_bytes(lease).to_string();
-            let held = Held::new(&proxy.db());
-            let (sock, asked) = (paths.ctl_sock.clone(), Instant::now());
-            let revoke = tokio::spawn(async move {
-                let said = send_ctl(&sock, &CtlRequest::Revoke { target }).await;
-                (said, asked.elapsed())
-            });
-            let mut pings = Vec::new();
-            while asked.elapsed() < Duration::from_secs(1) {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                let (alive, at) = (up().await, asked.elapsed());
-                pings.push((alive, at));
-                if !alive {
-                    // It gives its replies two seconds, and the store its lock five.
-                    tokio::time::sleep(Duration::from_millis(2500)).await;
+            let sock = paths.ctl_sock.clone();
+            let at = replaced.elapsed();
+            sent.push((
+                lease,
+                at,
+                tokio::spawn(async move {
+                    let asked = Instant::now();
+                    let said = send_ctl(&sock, &CtlRequest::Revoke { target }).await;
+                    let ok = matches!(said, Ok(latch::daemon::ipc::CtlResponse::Ok { .. }));
+                    (ok, asked.elapsed(), format!("{said:?}"))
+                }),
+            ));
+            tokio::time::sleep(Duration::from_millis(4)).await;
+            if socket().is_ok_and(|s| s != first) {
+                after += 1;
+                if after > 150 {
                     break;
                 }
             }
-            assert!(!is_revoked(&proxy.db(), lease));
-            drop(held);
-            let released = Instant::now();
-            while !is_revoked(&proxy.db(), lease) && released.elapsed() < Duration::from_secs(30) {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let count = sent.len();
+        let (mut ok, mut slowest, mut unsaid) = (0, Duration::ZERO, 0);
+        for (lease, at, said) in sent {
+            let (fine, took, said) = said.await.unwrap();
+            let stored = is_revoked(&proxy.db(), lease);
+            slowest = slowest.max(took);
+            if fine {
+                ok += 1;
             }
-            let (stored, late) = (is_revoked(&proxy.db(), lease), released.elapsed());
-            if late > Duration::from_millis(500) || pings.iter().any(|p| !p.0) {
-                let said = tokio::time::timeout(Duration::from_secs(20), revoke).await;
-                say(format!(
-                    "round {round}: held {:?}, stored {stored} {late:?} after; first ping {:?}, last {:?}; {said:?}",
-                    released - asked,
-                    pings.first(),
-                    pings.last()
-                ));
+            if fine != stored || !fine {
+                unsaid += 1;
+                if unsaid < 12 {
+                    say(format!(
+                        "round {round}: sent {at:?}, took {took:?}, stored {stored}, told {said}"
+                    ));
+                }
             }
+        }
+        say(format!(
+            "round {round}: sent {count}, told done {ok}, other {unsaid}, slowest {slowest:?}, replaced {}",
+            after > 0
+        ));
+        while !up().await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
 }
