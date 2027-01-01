@@ -25,6 +25,9 @@ mod edit;
 pub enum ConfigError {
     #[error("cannot determine home directory")]
     NoHomeDir,
+    #[cfg(debug_assertions)]
+    #[error("a debug build leaves the latch folder of whoever built it alone. Set {0} to another")]
+    BuildersHome(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("TOML parse error: {0}")]
@@ -71,6 +74,11 @@ impl StatePaths {
             let home = std::env::var_os("HOME").ok_or(ConfigError::NoHomeDir)?;
             PathBuf::from(home).join(brand::CONFIG_DIR)
         };
+        // Tests run debug builds. One that forgets its own home must fail, not use this one.
+        #[cfg(debug_assertions)]
+        if option_env!("HOME").is_some_and(|h| root == Path::new(h).join(brand::CONFIG_DIR)) {
+            return Err(ConfigError::BuildersHome(env_override_key));
+        }
         let key_env = format!("{}_MASTER_KEY_FILE", brand::APP_NAME.to_ascii_uppercase());
         let master_key_override = std::env::var_os(&key_env).map(PathBuf::from);
         Ok(Self::from_root(root, master_key_override))

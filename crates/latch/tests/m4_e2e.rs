@@ -484,6 +484,8 @@ secret_inline = "whsec_m4_e2e_secret"
         }),
     );
     let oidc_ok = Command::new(latch_bin())
+        .env("LATCH_HOME", &edge_dir)
+        .env("LATCH_MASTER_KEY_FILE", &edge_mk_path)
         .args([
             "up",
             "--oidc",
@@ -502,6 +504,8 @@ secret_inline = "whsec_m4_e2e_secret"
         "CI OIDC failed: {}",
         String::from_utf8_lossy(&oidc_ok.stderr)
     );
+    // Kept in the test's own home, not in that of whoever runs it.
+    assert!(edge_dir.join("hubs/localhost.sealed").exists());
 
     let fork_ci_jwt = sign_ci_jwt(
         &ci_issuer_key,
@@ -517,6 +521,8 @@ secret_inline = "whsec_m4_e2e_secret"
         }),
     );
     let oidc_fork = Command::new(latch_bin())
+        .env("LATCH_HOME", &edge_dir)
+        .env("LATCH_MASTER_KEY_FILE", &edge_mk_path)
         .args([
             "up",
             "--oidc",

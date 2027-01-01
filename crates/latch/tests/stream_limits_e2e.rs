@@ -152,6 +152,17 @@ async fn answered(answers: &mut JoinSet<Answer>, count: usize) {
     }
 }
 
+/// Ends the open requests 32 at a time. Each connects to the upstream as it ends, and macOS refuses
+/// connections once 128 wait to be accepted.
+async fn end_all(mut open: BTreeMap<usize, Rest>, answers: &mut JoinSet<Answer>) {
+    while !open.is_empty() {
+        let ended: Vec<_> = std::iter::from_fn(|| open.pop_first()).take(32).collect();
+        let count = ended.len();
+        drop(ended);
+        answered(answers, count).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hub_lease_may_have_256_requests_open() {
     let paired = Paired::start("").await;
@@ -174,8 +185,8 @@ async fn a_hub_lease_may_have_256_requests_open() {
     let one_more = || paired.signed(&paired.lease, "POST", path, ProxyBody::full("four"));
     let text = until(StatusCode::OK, &mut client, one_more).await;
     assert_eq!(text, "4");
-    drop(open);
-    answered(&mut answers, 255).await;
+    assert_eq!(open.len(), 255);
+    end_all(open, &mut answers).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -200,8 +211,8 @@ async fn a_laptop_lease_may_have_256_requests_open() {
     let one_more = || laptop.request(&lease, "POST", "/x", ProxyBody::full("four"));
     let text = until(StatusCode::OK, &mut client, one_more).await;
     assert_eq!(text, "4");
-    drop(open);
-    answered(&mut answers, 255).await;
+    assert_eq!(open.len(), 255);
+    end_all(open, &mut answers).await;
 }
 
 /// A response counts for as long as it is being sent, and no longer than its reader stays.
