@@ -1,41 +1,46 @@
-//! What `latch restore` and `latch receive` ask before a saved key or login goes to a new URL.
-
-use url::Url;
+//! What `latch restore`, `latch receive` and `latch import` ask before a saved key or login goes to a
+//! new URL.
 
 use super::relay::person;
 use crate::action_card::escape_controls;
 use crate::config::{StatePaths, UserConfig};
 use crate::custody::is_yes;
-use crate::local_clone::LocalRestoreReport;
-
-/// `url` as it is used, so that its host can't look like another one. One that can't be read goes
-/// nowhere, and is shown with whatever is not plain ASCII escaped.
-fn shown(url: &str) -> String {
-    match Url::parse(url) {
-        Ok(url) => escape_controls(url.as_str()),
-        Err(_) => url.escape_default().to_string(),
-    }
-}
+use crate::custody::new_url::{NewUrl, same_url, shown};
 
 /// Asks about each route whose saved key or login would go to a new URL. A yes takes the route as it
-/// came. False if nobody was there to ask, or if one could not be taken.
-pub(super) fn ask(paths: &StatePaths, report: &mut LocalRestoreReport, as_json: bool) -> bool {
+/// came, out of `kept`, and counts it in `taken`. False if nobody was there to ask, or if one could
+/// not be taken.
+pub(super) fn ask(
+    paths: &StatePaths,
+    kept: &mut Vec<NewUrl>,
+    taken: &mut usize,
+    as_json: bool,
+) -> bool {
     let ask = !as_json && person();
     let mut settled = true;
-    for new in std::mem::take(&mut report.url_kept) {
+    let mut unasked = false;
+    for new in std::mem::take(kept) {
         // A route and its URL are another machine's words.
         let route = escape_controls(&new.route);
+        let (offered, own) = (shown(&new.offered), shown(&new.kept));
+        let unread = "one that can't be read";
         eprintln!(
             "'{route}' came with another URL: {}\n  The key or login saved here is for {}",
-            shown(&new.offered),
-            shown(&new.kept)
+            offered.as_deref().unwrap_or(unread),
+            own.as_deref().unwrap_or(unread)
         );
-        if ask {
+        if offered.is_some() && offered == own && !same_url(&new.offered, &new.kept) {
+            eprintln!("  They differ in a part that is not shown");
+        }
+        if offered.is_none() {
+            // Nothing can be sent there, so there is nothing to ask.
+            settled = false;
+        } else if ask {
             eprint!("  Send it to the new URL from now on? [y/N] ");
             let mut answer = String::new();
             if std::io::stdin().read_line(&mut answer).is_ok() && is_yes(&answer) {
                 match new.take(paths) {
-                    Ok(()) => report.routes_restored += 1,
+                    Ok(()) => *taken += 1,
                     Err(e) => {
                         eprintln!("error: {}", escape_controls(&e));
                         settled = false;
@@ -45,16 +50,20 @@ pub(super) fn ask(paths: &StatePaths, report: &mut LocalRestoreReport, as_json: 
             }
         } else {
             settled = false;
+            unasked = true;
         }
-        let config = UserConfig::load(&paths.config_file);
-        if config.is_ok_and(|config| config.routes.contains_key(&new.route)) {
-            eprintln!("  '{route}' stays as it is here");
-        } else {
-            eprintln!("  '{route}' is left out, as the config here does not have it");
+        match UserConfig::load(&paths.config_file) {
+            Ok(config) if config.routes.contains_key(&new.route) => {
+                eprintln!("  '{route}' stays as it is here");
+            }
+            Ok(_) => {
+                eprintln!("  '{route}' is left out, as the config here does not have it");
+            }
+            Err(_) => eprintln!("  '{route}' was not changed. The config here can't be read"),
         }
-        report.url_kept.push(new);
+        kept.push(new);
     }
-    if !ask && !report.url_kept.is_empty() {
+    if unasked {
         eprintln!("error: nobody was there to ask. Do this again in a terminal to be asked");
     }
     settled
@@ -81,14 +90,16 @@ mod tests {
                 "https://new.example/\u{200f}\u{200e}\u{61c}\u{202e}",
                 "https://new.example/%E2%80%8F%E2%80%8E%D8%9C%E2%80%AE",
             ),
-            // These can't be read.
-            (
-                "https://old.example:\u{200f}x",
-                "https://old.example:\\u{200f}x",
-            ),
-            ("old\u{1b}\\", "old\\u{1b}\\\\"),
         ] {
-            assert_eq!(shown(came), said);
+            assert_eq!(shown(came).as_deref(), Some(said));
+        }
+        for came in [
+            "https://old.example:\u{200f}x",
+            "old\u{1b}\\",
+            "https://",
+            "mailto:a",
+        ] {
+            assert_eq!(shown(came), None, "{came}");
         }
         assert_eq!(
             escape_controls("a\u{200e}\u{200f}\u{61c}"),

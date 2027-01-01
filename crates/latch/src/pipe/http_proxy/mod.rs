@@ -29,7 +29,6 @@ use latch_kernel::{
 use serde_json::Value;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
-use url::Url;
 
 use crate::action_card::{ActionCard, HttpActionInput};
 use crate::budget::{BudgetError, BudgetReservation, ScopeCap};
@@ -46,6 +45,7 @@ use crate::pipe::http_proxy::leases::ActiveLease;
 use crate::pipe::http_proxy::stalled::{StreamExecutor, until_stalled};
 use crate::presets::{TokenUsage, extract_usage};
 use crate::store::m2::BudgetScopeKind;
+use crate::upstream::join_url;
 
 const FORBIDDEN_BROWSER_HEADERS: &[&str] = &[
     "origin",
@@ -397,6 +397,10 @@ async fn dispatch_authorized_http<'frame>(
     let Some(base_url_str) = route_cfg.url.as_deref() else {
         return error_response(StatusCode::BAD_GATEWAY, "route has no HTTP base URL");
     };
+    let joined = match join_url(route.as_str(), base_url_str, path.as_str(), raw_query) {
+        Ok(url) => url,
+        Err(e) => return error_response(StatusCode::BAD_GATEWAY, &e),
+    };
     let preset = state.presets.provider(route.as_str()).cloned();
 
     let mut model_name: Option<String> = None;
@@ -499,18 +503,7 @@ async fn dispatch_authorized_http<'frame>(
         Err((status, e)) => return error_response(status, &e),
     };
     let (is_signed, is_bearer) = (signed.is_some(), oidc_header.is_some());
-    let base_trimmed = base_url_str.trim_end_matches('/');
-    let mut full_url = format!("{base_trimmed}{}", path.as_str());
-    if let Some(q) = raw_query {
-        full_url.push('?');
-        full_url.push_str(q);
-    }
-    let parsed = signed
-        .as_ref()
-        .map_or_else(|| Url::parse(&full_url).ok(), |s| Some(s.url.clone()));
-    let Some(upstream_url) = parsed else {
-        return error_response(StatusCode::BAD_REQUEST, "invalid upstream URL");
-    };
+    let upstream_url = signed.as_ref().map_or(joined, |s| s.url.clone());
     if let Err(e) = validate_outbound_url(&upstream_url, route_cfg.allows_loopback()).await {
         return error_response(StatusCode::FORBIDDEN, &e.to_string());
     }

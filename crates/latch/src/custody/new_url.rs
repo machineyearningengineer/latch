@@ -14,8 +14,11 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use latch_kernel::brand::APP_NAME;
+use serde::{Deserialize, Serialize, Serializer};
 use tokio::net::UnixStream;
+use url::Url;
 
+use crate::action_card::escape_controls;
 use crate::add::AddError;
 use crate::config::{ConfigError, StatePaths, UserConfig};
 use crate::custody::CustodyError;
@@ -25,6 +28,7 @@ use crate::daemon::inbox;
 use crate::daemon::ipc::{CtlRequest, CtlResponse, IpcError, send_ctl};
 use crate::daemon::running_daemon_pid;
 use crate::store::{Store, StoreError};
+use crate::upstream::base_url;
 
 /// The longest all of it waits: less than a sender waits for `latch receive` to say what it took.
 /// What the daemon does not use of it is for a refresh or a move of one of the logins, and is past
@@ -149,6 +153,123 @@ pub(crate) fn save_config<'a>(
 /// Has the daemon load the config, if one runs.
 pub(crate) fn reload_daemon(paths: &StatePaths) -> Result<(), String> {
     ask_daemon(paths, CtlRequest::Reload)
+}
+
+/// Another URL that came for a route, without a key or login for it.
+/// JSON has both URLs without what may be a secret in them, and empty if they can't be read.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewUrl {
+    pub route: String,
+    /// The URL the saved key or login is for.
+    #[serde(serialize_with = "as_shown")]
+    pub kept: String,
+    #[serde(serialize_with = "as_shown")]
+    pub offered: String,
+    /// The config that came with it.
+    #[serde(skip)]
+    incoming: UserConfig,
+}
+
+impl NewUrl {
+    /// Takes the route as it came. Its saved key or login goes to the new URL from then on, so only
+    /// a person may say so.
+    pub(crate) fn take(self, paths: &StatePaths) -> Result<(), String> {
+        let _lock = ConfigLock::take(paths).map_err(|e| e.to_string())?;
+        let mut config = UserConfig::load(&paths.config_file).map_err(|e| e.to_string())?;
+        let now = config.routes.get(&self.route).and_then(|r| r.url.as_ref());
+        if now.is_some_and(|url| *url != self.kept) {
+            return Err(format!("route '{}' was changed meanwhile", self.route));
+        }
+        copy_route(&mut config, &self.incoming, &self.route);
+        config.save(&paths.config_file).map_err(|e| e.to_string())?;
+        reload_daemon(paths).map_err(|why| {
+            format!(
+                "the running daemon still uses the old URL of '{}' ({why})",
+                self.route
+            )
+        })
+    }
+}
+
+/// Whether both are the same URL. How the host is written, a default port and a missing path make no
+/// difference. One that can't be read is the same as itself only.
+pub(crate) fn same_url(a: &str, b: &str) -> bool {
+    a == b || matches!((Url::parse(a), Url::parse(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Makes `route` in `to` what it is in `from`, with its OIDC exchange, if any.
+pub(crate) fn copy_route(to: &mut UserConfig, from: &UserConfig, route: &str) {
+    match from.routes.get(route) {
+        Some(config) => to.routes.insert(route.to_owned(), config.clone()),
+        None => to.routes.remove(route),
+    };
+    match from.oidc_exchange.get(route) {
+        Some(oidc) => to.oidc_exchange.insert(route.to_owned(), oidc.clone()),
+        None => to.oidc_exchange.remove(route),
+    };
+}
+
+/// Leaves each of `routes` in `after` as it is in `before`, if it came in `incoming` with another URL
+/// and a key or login is saved for it here.
+pub(crate) fn keep_urls<'a>(
+    store: &Store,
+    owner_id: [u8; 16],
+    (before, after): (&UserConfig, &mut UserConfig),
+    incoming: &UserConfig,
+    routes: impl IntoIterator<Item = &'a String>,
+) -> Result<Vec<NewUrl>, StoreError> {
+    let mut url_kept = Vec::new();
+    for route in routes {
+        let offered = after.routes.get(route).and_then(|r| r.url.clone());
+        let Some(offered) = offered else { continue };
+        let Some(account) = store.get_account(owner_id, route)? else {
+            continue;
+        };
+        // Whatever kind the route comes as: a later change of the kind asks nothing. One held for a
+        // move that is not confirmed may be used here again.
+        let saved =
+            store.get_secret(account.id)?.is_some() || store.fence_of(account.id)?.is_some();
+        // Where the config here has no URL for it, the store still has the origin it was for.
+        let own = before.routes.get(route).and_then(|own| own.url.clone());
+        if !saved || own.as_ref().is_some_and(|own| same_url(own, &offered)) {
+            continue;
+        }
+        copy_route(after, before, route);
+        url_kept.push(NewUrl {
+            route: route.clone(),
+            kept: own.unwrap_or(account.destination_origin),
+            offered,
+            incoming: incoming.clone(),
+        });
+    }
+    Ok(url_kept)
+}
+
+/// `url` as it is used, so that its host can't look like another one, and without what may be a
+/// secret in it. None if it can't be read.
+pub(crate) fn shown(url: &str) -> Option<String> {
+    const HIDDEN: &str = "***";
+    let mut url = base_url(url)?;
+    if !url.username().is_empty() || url.password().is_some() {
+        url.set_username(HIDDEN).ok()?;
+        url.set_password(None).ok()?;
+    }
+    if let Some(query) = url.query() {
+        let parts = query.split('&').map(|part| match part.split_once('=') {
+            Some((name, _)) => format!("{name}={HIDDEN}"),
+            None => HIDDEN.to_owned(),
+        });
+        let parts = parts.collect::<Vec<_>>().join("&");
+        url.set_query(Some(&parts));
+    }
+    if url.fragment().is_some() {
+        url.set_fragment(Some(HIDDEN));
+    }
+    Some(escape_controls(url.as_str()))
+}
+
+fn as_shown<S: Serializer>(url: &str, to: S) -> Result<S::Ok, S::Error> {
+    to.serialize_str(&shown(url).unwrap_or_default())
 }
 
 /// Sends `request` to the daemon and waits a limited time for it to be done. With no daemon there

@@ -457,6 +457,179 @@ fn a_saved_login_does_not_go_to_a_received_url_unasked() {
     kept(&to, &old, &new);
 }
 
+/// The file `latch import mcporter` reads, with `web` at `url`.
+fn servers(env: &Env, url: &str) -> String {
+    let file = env.tmp.join("mcporter.json");
+    let web = json!({"baseUrl": url, "auth": "oauth", "oauthClientId": "client",
+        "oauthClientSecret": "s"});
+    let more = json!({"baseUrl": "https://more.example/mcp"});
+    let servers = json!({"mcpServers": {"web": web, "more": more}});
+    std::fs::write(&file, servers.to_string()).unwrap();
+    file.display().to_string()
+}
+
+#[test]
+fn a_saved_login_does_not_go_to_an_imported_url_unasked() {
+    let (old, new) = (Server::new(), Server::new());
+    let to = home(&old.url, "old");
+    run(&to, &["up"]);
+    let out = output(&to, &["import", "mcporter", &servers(&to, &new.url)]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    kept(&to, &old, &new);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    for part in [&old.url, &new.url, "nobody was there to ask", "stays as it"] {
+        assert!(said.contains(part), "no {part} in: {said}");
+    }
+    assert!(!said.contains("client secret"), "{said}");
+    // The other server is imported all the same.
+    assert!(String::from_utf8_lossy(&out.stdout).contains("imported 1 routes"));
+    assert!(config(&to).contains("https://more.example/mcp"));
+    // Its own URL is no other one.
+    run(&to, &["import", "mcporter", &servers(&to, &old.url)]);
+    kept(&to, &old, &new);
+}
+
+/// A URL can have a password or a token in it, and what is printed is often kept.
+#[test]
+fn an_address_is_shown_without_its_secrets() {
+    let (from, to) = (
+        home(
+            "https://me:hush-1@new.example/mcp?key=hush-2&a=b&hush-3#hush-4",
+            "new",
+        ),
+        home("https://hush-5@old.example/mcp?token=hush-6", "old"),
+    );
+    let archive = copy(&from);
+    for more in [&[][..], &["--json"]] {
+        let args = [&["restore", &archive, PASS[0], PASS[1]], more].concat();
+        let out = output(&to, &args);
+        let said = format!("{out:?}");
+        assert_eq!(out.status.code(), Some(1), "{said}");
+        assert!(!said.contains("hush") && !said.contains("me:"), "{said}");
+        for part in [
+            "https://***@new.example/mcp?key=***&a=***&***#***",
+            "https://***@old.example/mcp?token=***",
+        ] {
+            assert!(said.contains(part), "no {part} in: {said}");
+        }
+        assert!(!said.contains("They differ"), "{said}");
+    }
+    let from = home("https://hush-7@old.example/mcp?token=hush-6", "new");
+    let out = output(&to, &["restore", &copy(&from), PASS[0], PASS[1]]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains("They differ in a part that is not shown"),
+        "{said}"
+    );
+    assert!(config(&to).contains("hush-5@old.example"));
+}
+
+/// What `latch` with `args` says in a terminal, and its exit code. `answer` is typed once it asks,
+/// after `meanwhile`.
+#[cfg(target_os = "linux")]
+fn in_terminal(
+    env: &Env,
+    args: &str,
+    (answer, agent): (&str, bool),
+    meanwhile: impl FnOnce(),
+) -> (Option<i32>, String) {
+    let mut script = std::process::Command::new("/usr/bin/script");
+    let command = format!("{} {args}", env.bin);
+    script.args(["-qec", &command, "/dev/null"]).env_clear();
+    script.env("PATH", "/usr/bin:/bin");
+    script
+        .env(Env::home_key(), &env.state)
+        .env(Env::key_env(), &env.key);
+    script.env("TEST_PASSPHRASE", "correct horse battery");
+    if agent {
+        script.env("CLAUDECODE", "1");
+    }
+    script.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut child = script.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let (mut said, mut byte) = (Vec::new(), [0]);
+    while !said.ends_with(b"[y/N] ") && stdout.read(&mut byte).unwrap() == 1 {
+        said.push(byte[0]);
+    }
+    meanwhile();
+    // It may have ended without asking.
+    let _ = writeln!(stdin, "{answer}");
+    stdout.read_to_end(&mut said).unwrap();
+    let status = child.wait().unwrap();
+    drop(stdin);
+    (status.code(), String::from_utf8_lossy(&said).into_owned())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_person_may_send_a_saved_login_to_an_imported_url() {
+    let (old, new) = (Server::new(), Server::new());
+    let to = home(&old.url, "old");
+    let import = format!("import mcporter {}", servers(&to, &new.url));
+    run(&to, &["up"]);
+    let (code, said) = in_terminal(&to, &import, ("n", false), || ());
+    assert!(
+        code == Some(0) && said.contains("imported 1 routes"),
+        "{said}"
+    );
+    kept(&to, &old, &new);
+    let (code, said) = in_terminal(&to, &import, ("y", false), || ());
+    assert!(
+        code == Some(0) && said.contains("imported 2 routes"),
+        "{said}"
+    );
+    assert!(
+        said.contains("web: its client secret was not copied"),
+        "{said}"
+    );
+    run(&to, &["mcp", "call", "web.look"]);
+    assert_eq!(old.seen(), [""; 0], "sent to the old URL");
+    assert!(new.seen().contains(&"Bearer old".to_owned()));
+}
+
+/// Nothing can be sent there, so a yes would only lose the URL that works.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_url_that_cannot_be_read_is_refused_without_asking() {
+    let (old, new) = (Server::new(), Server::new());
+    let to = home(&old.url, "old");
+    run(&to, &["up"]);
+    for bad in ["https://", "https:hush:hush", "hush"] {
+        let from = home(bad, "new");
+        let restore = format!("restore {} {} {}", copy(&from), PASS[0], PASS[1]);
+        let import = format!("import mcporter {}", servers(&to, bad));
+        for command in [restore, import] {
+            let (code, said) = in_terminal(&to, &command, ("y", false), || ());
+            assert_eq!(code, Some(1), "{said}");
+            assert!(
+                said.contains("another URL: one that can't be read"),
+                "{said}"
+            );
+            assert!(said.contains("stays as it is here"), "{said}");
+            for wrong in ["[y/N]", "nobody was there", "hush"] {
+                assert!(!said.contains(wrong), "{wrong} in: {said}");
+            }
+            kept(&to, &old, &new);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_config_that_cannot_be_read_is_not_said_to_lack_the_route() {
+    let (old, new) = (Server::new(), Server::new());
+    let (from, to) = (home(&new.url, "new"), home(&old.url, "old"));
+    let restore = format!("restore {} {} {}", copy(&from), PASS[0], PASS[1]);
+    let file = to.state.join(latch_kernel::brand::CONFIG_FILE);
+    let (_, said) = in_terminal(&to, &restore, ("n", false), || {
+        std::fs::write(&file, "not toml").unwrap();
+    });
+    assert!(said.contains("The config here can't be read"), "{said}");
+    assert!(!said.contains("is left out"), "{said}");
+    assert!(!said.contains("stays as it is"), "{said}");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_person_may_send_a_saved_login_to_a_new_url() {
@@ -464,29 +637,8 @@ fn a_person_may_send_a_saved_login_to_a_new_url() {
     let (from, to) = (home(&new.url, "new"), home(&old.url, "old"));
     let archive = copy(&from);
     run(&to, &["up"]);
-    let restore = |answer: &str, agent: bool| {
-        let mut script = std::process::Command::new("/usr/bin/script");
-        let command = format!("{} restore {archive} {} {}", to.bin, PASS[0], PASS[1]);
-        script.args(["-qec", &command, "/dev/null"]).env_clear();
-        script.env("PATH", "/usr/bin:/bin");
-        script
-            .env(Env::home_key(), &to.state)
-            .env(Env::key_env(), &to.key);
-        script.env("TEST_PASSPHRASE", "correct horse battery");
-        if agent {
-            script.env("CLAUDECODE", "1");
-        }
-        script.stdin(Stdio::piped()).stdout(Stdio::piped());
-        let mut child = script.spawn().unwrap();
-        let mut stdin = child.stdin.take().unwrap();
-        writeln!(stdin, "{answer}").unwrap();
-        let out = child.wait_with_output().unwrap();
-        drop(stdin);
-        (
-            out.status.code(),
-            String::from_utf8_lossy(&out.stdout).into_owned(),
-        )
-    };
+    let command = format!("restore {archive} {} {}", PASS[0], PASS[1]);
+    let restore = |answer: &str, agent: bool| in_terminal(&to, &command, (answer, agent), || ());
     // An agent can't say yes for the person.
     let (code, said) = restore("y", true);
     assert!(

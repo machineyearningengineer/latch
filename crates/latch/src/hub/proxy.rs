@@ -20,7 +20,6 @@ use latch_kernel::{
 };
 use serde_json::Value;
 use tokio::sync::mpsc;
-use url::Url;
 
 use crate::budget::{BudgetReservation, ScopeCap};
 use crate::custody::http::validate_outbound_url;
@@ -34,6 +33,7 @@ use crate::pipe::http_proxy::helpers::{expired, wait_ended};
 use crate::presets::{TokenUsage, extract_usage};
 use crate::store::Store;
 use crate::store::m2::BudgetScopeKind;
+use crate::upstream::join_url;
 use audit::record_hub_event;
 pub(crate) use revoke::{hub_body, wait_hub_revoked};
 
@@ -484,6 +484,12 @@ pub async fn handle_hub_upstream_proxy(
         }
     };
 
+    let (path, query) = (canonical_path.as_str(), hop.frame().query);
+    let joined = match join_url(route_key.as_str(), &route_cfg.url, path, query) {
+        Ok(url) => url,
+        Err(e) => return json_error(StatusCode::BAD_GATEWAY, &e),
+    };
+
     let account = match resolve_account_for_identity(
         &store,
         &resolved,
@@ -537,18 +543,7 @@ pub async fn handle_hub_upstream_proxy(
         return json_error(StatusCode::SERVICE_UNAVAILABLE, &e);
     }
 
-    let base_trimmed = route_cfg.url.trim_end_matches('/');
-    let mut full_url = format!("{base_trimmed}{}", canonical_path.as_str());
-    if let Some(q) = hop.frame().query {
-        full_url.push('?');
-        full_url.push_str(q);
-    }
-    let parsed = signed
-        .as_ref()
-        .map_or_else(|| Url::parse(&full_url).ok(), |s| Some(s.url.clone()));
-    let Some(upstream_url) = parsed else {
-        return json_error(StatusCode::BAD_REQUEST, "invalid upstream URL");
-    };
+    let upstream_url = signed.as_ref().map_or(joined, |s| s.url.clone());
     if let Err(e) = validate_outbound_url(&upstream_url, route_cfg.allow_loopback).await {
         return json_error(StatusCode::FORBIDDEN, &e.to_string());
     }

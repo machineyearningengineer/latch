@@ -124,6 +124,28 @@ impl AuthorizedHttpClient {
     }
 }
 
+/// The URL of a route, if it can be read and names a host.
+pub(crate) fn base_url(url: &str) -> Option<Url> {
+    Url::parse(url).ok().filter(Url::has_host)
+}
+
+/// The URL for a request to `path` on the route `key` at `base`. Without a host in `base`, the first
+/// part of `path` would be read as one.
+pub(crate) fn join_url(
+    key: &str,
+    base: &str,
+    path: &str,
+    query: Option<&str>,
+) -> Result<Url, String> {
+    let mut url = format!("{}{path}", base.trim_end_matches('/'));
+    if let Some(query) = query {
+        url = format!("{url}?{query}");
+    }
+    base_url(base)
+        .and_then(|_| Url::parse(&url).ok())
+        .ok_or_else(|| format!("the URL of route '{key}' can't be read; correct it in the config"))
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -137,6 +159,39 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_request_never_names_the_host_its_route_lacks() {
+        for base in [
+            "https://",
+            "https:",
+            "https:///",
+            "https:////",
+            "http://\\",
+            "",
+            "a.example",
+        ] {
+            let refused = join_url("web", base, "/evil.example/x", None).unwrap_err();
+            assert!(refused.contains("'web' can't be read"), "{base}: {refused}");
+        }
+        for (base, query, url) in [
+            ("https://a.example", None, "https://a.example/b/x"),
+            (
+                "https://a.example/",
+                Some("c=d"),
+                "https://a.example/b/x?c=d",
+            ),
+            (
+                "http://a.example:81/v1//",
+                None,
+                "http://a.example:81/v1/b/x",
+            ),
+            ("https:a.example", None, "https://a.example/b/x"),
+        ] {
+            let joined = join_url("web", base, "/b/x", query).unwrap();
+            assert_eq!(joined.as_str(), url);
+        }
+    }
 
     /// The body of a request the client built.
     fn body(request: reqwest::RequestBuilder) -> Value {

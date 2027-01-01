@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used)]
 use super::*;
+use crate::custody::new_url::same_url;
 
 const OLD: &str = "https://old.example/mcp";
 const NEW: &str = "https://new.example/mcp";
@@ -80,6 +81,46 @@ fn a_held_login_counts_as_saved() {
     assert!(store.get_secret(here.account).unwrap().is_none());
     assert_eq!(here.restore(&config("oauth2", NEW), false).len(), 1);
     assert_eq!(here.url().as_deref(), Some(OLD));
+}
+
+/// An import brings a URL and no login, as a bundle does.
+#[test]
+fn an_imported_url_is_asked_about() {
+    let here = Here::new();
+    let file = here.paths.root.join("mcporter.json");
+    let import = |server: serde_json::Value| {
+        let servers = serde_json::json!({"mcpServers": {"web": server}});
+        std::fs::write(&file, servers.to_string()).unwrap();
+        crate::import::import_mcporter(&here.paths, &file).unwrap()
+    };
+    let asked = |report: crate::import::ImportReport| {
+        assert_eq!(report.imported, [""; 0]);
+        assert_eq!(report.url_kept.len(), 1);
+        assert_eq!(report.url_kept[0].offered, NEW);
+    };
+    let new = serde_json::json!({"baseUrl": NEW});
+    asked(import(new.clone()));
+    assert_eq!(here.url().as_deref(), Some(OLD));
+    let store = Store::open(&here.paths.db_file).unwrap();
+    let owner = store.ensure_local_owner(1).unwrap();
+    let account = store.get_account(owner, "web").unwrap().unwrap();
+    assert_eq!(account.destination_origin, "https://old.example");
+    // Its own URL is no other one.
+    let same = import(serde_json::json!({"baseUrl": OLD}));
+    assert_eq!((same.imported.len(), same.url_kept.len()), (1, 0));
+
+    let there = Destination {
+        id: "there".to_owned(),
+        hub_alias: None,
+    };
+    let mut store = Store::open(&here.paths.db_file).unwrap();
+    store.fence(&[here.account], &there, 2).unwrap();
+    asked(import(new.clone()));
+    assert_eq!(here.url().as_deref(), Some(OLD));
+    // Nor through a route with no URL at all.
+    import(serde_json::json!({"command": "true"}));
+    asked(import(new));
+    assert_eq!(here.url(), None);
 }
 
 /// Two bundles could else bring the new URL first and its use of the login after.
