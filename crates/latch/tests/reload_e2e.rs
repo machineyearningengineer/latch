@@ -426,10 +426,23 @@ fn an_address_is_shown_without_its_control_characters() {
     let said = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{said}");
     assert!(
-        said.contains(&format!("{}\\u{{1b}}[2K\\r\\u{{202e}}", new.url)),
+        said.contains(&format!("{}%1B[2K%E2%80%AE\n", new.url)),
         "{said}"
     );
     assert!(!said.contains(['\u{1b}', '\r', '\u{202e}']), "{said:?}");
+}
+
+#[test]
+fn a_route_a_lost_config_no_longer_has_is_said_to_be_left_out() {
+    let (old, new) = (Server::new(), Server::new());
+    let (from, to) = (home(&new.url, "new"), home(&old.url, "old"));
+    std::fs::write(to.state.join("config.toml"), "not toml").unwrap();
+    let archive = copy(&from);
+    let out = output(&to, &["restore", &archive, PASS[0], PASS[1], "--replace"]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert!(said.contains("is left out"), "{said}");
+    assert!(!said.contains("stays as it is"), "{said}");
 }
 
 #[test]

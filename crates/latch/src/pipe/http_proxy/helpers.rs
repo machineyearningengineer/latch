@@ -156,6 +156,17 @@ pub(super) async fn load_route_auth_header(
     if route_cfg.parsed_kind() == Some(crate::config::RouteKind::Http) {
         return Ok(None);
     }
+    let read = stored_auth_header(state, route, route_cfg);
+    while_unchanged(state, route, route_cfg, read).await
+}
+
+/// What `read` gives, if the route has the URL of `route_cfg` both before and after it.
+async fn while_unchanged<T>(
+    state: &HttpProxyState,
+    route: &str,
+    route_cfg: &RouteConfig,
+    read: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
     let unchanged = || {
         let now = UserConfig::load(&state.paths.config_file).map_err(|e| e.to_string())?;
         let now = now.routes.get(route);
@@ -167,7 +178,7 @@ pub(super) async fn load_route_auth_header(
         Ok(())
     };
     unchanged()?;
-    let header = stored_auth_header(state, route, route_cfg).await?;
+    let header = read.await?;
     // A new URL is saved before its credential is stored. So where the URL is still the one this
     // request goes to, the credential read above is for it.
     unchanged()?;
@@ -598,5 +609,14 @@ mod tests {
         assert!(refused.contains("changed during the request"), "{refused}");
         let header = load_route_auth_header(&state, "web", &new).await;
         assert!(header.unwrap().is_some());
+        // The URL changes after the first look at it, and before the key is read.
+        let read = async {
+            add("https://newer.example");
+            stored_auth_header(&state, "web", &new).await
+        };
+        let refused = while_unchanged(&state, "web", &new, read)
+            .await
+            .unwrap_err();
+        assert!(refused.contains("changed during the request"), "{refused}");
     }
 }

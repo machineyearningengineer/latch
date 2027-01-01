@@ -79,6 +79,32 @@ fn an_older_build_sees_no_fenced_token() {
     assert!(store.fence_of(account).unwrap().is_none());
 }
 
+/// A held token comes back as held, for the same transfer, and never over a newer login.
+#[test]
+fn what_is_set_aside_comes_back_as_it_was() {
+    let (mut store, account) = store();
+    store.take(&[], &[(account, b"one".to_vec())], 1).unwrap();
+    let to = Destination {
+        id: "x".to_owned(),
+        hub_alias: Some("hub".to_owned()),
+    };
+    store.fence(&[account], &to, 2).unwrap();
+    let held = store.fence_of(account).unwrap();
+    let old = store.set_aside(&[account]).unwrap().remove(0);
+    assert!(old.was_held() && held.is_some());
+    assert_eq!(store.fence_of(account).unwrap(), None);
+    store.put_back(&old, 3).unwrap();
+    assert_eq!(store.fence_of(account).unwrap(), held);
+    assert!(store.get_secret(account).unwrap().is_none());
+
+    store.set_aside(&[account]).unwrap();
+    store.take(&[], &[(account, b"two".to_vec())], 4).unwrap();
+    store.put_back(&old, 5).unwrap();
+    assert_eq!(store.fence_of(account).unwrap(), None);
+    let now = store.get_secret(account).unwrap().unwrap();
+    assert_eq!(now.ciphertext, b"two");
+}
+
 #[test]
 fn a_machine_keeps_its_id() {
     let (store, _) = store();

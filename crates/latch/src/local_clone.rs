@@ -127,7 +127,7 @@ pub struct LocalRestoreReport {
     /// stored.
     #[serde(default)]
     pub oauth_refused: Vec<String>,
-    /// Routes that stay as they are here: the key or login saved for one would go to a new URL.
+    /// Routes that did not come: the key or login saved here for one would go to a new URL.
     #[serde(default)]
     pub url_kept: Vec<NewUrl>,
     /// Left in an older archive: an API key saved as a login, where this machine has a login.
