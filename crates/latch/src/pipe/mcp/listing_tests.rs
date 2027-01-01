@@ -182,7 +182,7 @@ async fn a_list_that_echoes_a_credential_is_audited() {
 async fn a_refused_selection_is_audited() {
     let tmp = tempfile::tempdir().unwrap();
     let router = stdio(tmp.path(), 2, "ping");
-    let selection = crate::mcp_serve::catalog::fingerprint(&json!({"type": "object"}), &None);
+    let selection = crate::pipe::mcp::definition::fingerprint(&json!({"type": "object"}), &None);
     let twice = call(&router, Some(&selection)).await.unwrap_err();
     assert!(twice.contains("not listed exactly once"), "{twice}");
     assert_eq!(statuses(tmp.path()), [403]);

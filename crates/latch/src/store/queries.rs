@@ -99,6 +99,8 @@ pub const INSERT_LEASE: &str = "INSERT INTO leases (id, root_lease_id, parent_id
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)";
 
 pub const EXPIRE_MCP_GATE: &str = "UPDATE gates SET expires_at_ms=?3 WHERE lease_id=?1 AND request_digest=?2 AND status=0 AND expires_at_ms>?3";
+pub const EXPIRE_GATES: &str =
+    "UPDATE gates SET expires_at_ms=?1 WHERE status=0 AND expires_at_ms>?1";
 pub const COUNT_ROOT_CHILDREN: &str =
     "SELECT COUNT(*) FROM leases WHERE root_lease_id=?1 AND id<>?1 AND revoked_at_ms IS NULL";
 pub const BIND_LEGACY_PARENT: &str = "UPDATE leases SET parent_id=?2 WHERE id=?1 AND parent_id IS NULL AND id<>root_lease_id AND revoked_at_ms IS NULL";
@@ -468,6 +470,11 @@ pub const REGISTERED_QUERIES: &[RegisteredQuery] = &[
     RegisteredQuery {
         name: "EXPIRE_MCP_GATE",
         sql: EXPIRE_MCP_GATE,
+        explainable: true,
+    },
+    RegisteredQuery {
+        name: "EXPIRE_GATES",
+        sql: EXPIRE_GATES,
         explainable: true,
     },
     RegisteredQuery {

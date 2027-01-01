@@ -2,7 +2,7 @@
 use super::eval::{DEFAULT_WALL_CLOCK_TIMEOUT, EvalError, EvalHost};
 use super::session::Caller;
 use super::*;
-use crate::mcp_serve::catalog::Seen;
+use crate::pipe::mcp::definition::Seen;
 use std::future::Future;
 use std::pin::Pin;
 impl McpRouter {
@@ -41,6 +41,7 @@ impl McpRouter {
         caller: Caller,
         seen: Seen,
     ) -> Result<(Value, Seen), McpError> {
+        self.ensure_home()?;
         struct RouterEvalHost {
             router: Arc<McpRouter>,
             caller: Caller,
@@ -93,16 +94,16 @@ impl McpRouter {
                         .into_iter()
                         .find(|t| t.wire_name == wire_tool)
                         .ok_or("tool not enabled")?;
-                    let selection = crate::mcp_serve::catalog::fingerprint(
+                    let selection = crate::pipe::mcp::definition::fingerprint(
                         &entry.input_schema,
                         &entry.annotations,
                     );
                     if self.seen.get(&wire_tool).is_some_and(|s| *s != selection) {
-                        return Err(crate::mcp_serve::catalog::CHANGED.into());
+                        return Err(crate::pipe::mcp::definition::CHANGED.into());
                     }
-                    crate::mcp_serve::catalog::normalize(&mut entry)
+                    crate::pipe::mcp::definition::normalize(&mut entry)
                         .map_err(|why| format!("tool '{wire_tool}' is hidden: {why}"))?;
-                    crate::mcp_serve::schema::check(&entry.input_schema, &arguments)?;
+                    crate::pipe::mcp::schema::check(&entry.input_schema, &arguments)?;
                     let res = self
                         .router
                         .call_as(
@@ -148,9 +149,11 @@ impl McpRouter {
                     }
                     let mut found = Seen::new();
                     tools.retain_mut(|t| {
-                        let selection =
-                            crate::mcp_serve::catalog::fingerprint(&t.input_schema, &t.annotations);
-                        let usable = crate::mcp_serve::catalog::normalize(t).is_ok();
+                        let selection = crate::pipe::mcp::definition::fingerprint(
+                            &t.input_schema,
+                            &t.annotations,
+                        );
+                        let usable = crate::pipe::mcp::definition::normalize(t).is_ok();
                         if usable {
                             found.insert(t.wire_name.clone(), selection);
                         }

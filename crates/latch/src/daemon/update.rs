@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use tokio::sync::OwnedRwLockWriteGuard;
 
+use crate::compat::STATE_FORM;
 use crate::compat::{IPC_PROTOCOL_VERSION, current_version, parse_semver};
 use crate::custody::oauth::now_unix_ms;
-use crate::mcp_serve::handover::STATE_FORM;
 use crate::pipe::http_proxy::HttpProxyState;
 use crate::process::scrubbed_command;
 use crate::store::{Store, schema::SCHEMA_VERSION};

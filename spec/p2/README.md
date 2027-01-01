@@ -138,6 +138,12 @@ running Hub, or a second laptop's state.
 - `latch custody take-back`, which a person uses to end a fence without an
   answer. It gives up `oneAuthority` if the other machine has the token, and
   says so (`custody_hold_e2e.rs`).
+- `latch home move`, which offers its logins as `latch send --move-oauth` does, under the same
+  fences. Its record adds two things. The destination takes an undecided transfer only if the
+  account still has what it had when the move began, and refuses it for good otherwise. A move
+  that fails asks the destination to refuse each undecided transfer, as the model's `callOff`
+  does, and each login it did take returns under a transfer of its own, which the old home takes
+  only into an empty account (`home_safety_e2e.rs`, and at random in `home_random_e2e.rs`).
 
 ## Known gaps
 

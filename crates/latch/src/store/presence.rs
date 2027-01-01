@@ -167,6 +167,7 @@ pub(crate) fn check_browser(
     request_id: uuid::Uuid,
     challenge: &[u8; 32],
 ) -> Result<bool, StoreError> {
+    super::home::ensure_enrolled(Some(db))?;
     let public = match load(db)? {
         None => return Ok(false),
         Some(Enrollment::Mac { public, .. }) => public,
@@ -204,6 +205,7 @@ pub(crate) fn discard(db: &Path, gate: &GateRow) -> Result<(), StoreError> {
 }
 
 pub(crate) fn check(db: Option<&Path>, gate: &GateRow, consume: bool) -> Result<(), StoreError> {
+    super::home::ensure_enrolled(db)?;
     let Some(db) = db else { return Ok(()) };
     let Some(key) = load(db)? else { return Ok(()) };
     let path = proof_path(db, gate);

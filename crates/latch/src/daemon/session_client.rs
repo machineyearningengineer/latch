@@ -506,6 +506,9 @@ impl DaemonSession {
                 *lock(&self.restarting) = Some(std::time::Instant::now());
                 return Err(IpcError::DaemonUnavailable);
             }
+            DataResponse::Error { code, message } if code == crate::store::home::CODE => {
+                return Err(IpcError::Home(message));
+            }
             DataResponse::Error { message, .. } => return Err(refused(&message)),
             _ => return Err(refused("unexpected daemon response")),
         };
@@ -549,7 +552,9 @@ impl DaemonSession {
         let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
         let heard: Heard = Arc::new(Mutex::new(std::time::Instant::now()));
         // The daemon's store is beside its socket.
-        let db = StatePaths::from_root(self.sock.with_file_name(""), None).db_file;
+        // Home's gates are not here to look up: its notes are passed on as they come.
+        let db = (!crate::store::home::leads_away(&self.sock))
+            .then(|| StatePaths::from_root(self.sock.with_file_name(""), None).db_file);
         tokio::spawn(read_replies(
             read,
             Arc::clone(&pending),
@@ -576,7 +581,7 @@ async fn read_replies(
     mut read: BufReader<tokio::net::unix::OwnedReadHalf>,
     pending: Pending,
     heard: Heard,
-    db: PathBuf,
+    db: Option<PathBuf>,
 ) {
     let mut line = String::new();
     loop {
@@ -594,7 +599,10 @@ async fn read_replies(
                     .and_then(|map| map.get(&report.progress))
                     .and_then(|w| w.progress.clone());
                 if let Some(to) = to {
-                    let gate = report.gate.and_then(|id| WaitingGate::parse(&db, &id));
+                    let gate = report
+                        .gate
+                        .zip(db.as_ref())
+                        .and_then(|(id, db)| WaitingGate::parse(db, &id));
                     to.relay(&report.params, gate);
                 }
                 continue;

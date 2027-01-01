@@ -2,8 +2,11 @@
 use serde_json::json;
 
 use super::*;
-use crate::mcp_serve::catalog::{CHANGED, Catalog, Dispatch, Seen};
+use crate::mcp_serve::catalog::{Catalog, Dispatch};
+use crate::pipe::mcp::definition::{CHANGED, Seen};
 use crate::pipe::mcp::protocol::McpToolAnnotationsWire;
+use crate::trust::virtual_tools::{plain_json, validate};
+use std::collections::BTreeMap;
 
 fn tool(name: &str, reads: Option<bool>) -> NamespacedTool {
     NamespacedTool {
@@ -97,7 +100,7 @@ fn a_virtual_call_becomes_the_upstream_one() {
         let real = tool("create_pull_request", Some(false));
         assert_eq!(
             selection,
-            crate::mcp_serve::catalog::fingerprint(&real.input_schema, &real.annotations)
+            crate::pipe::mcp::definition::fingerprint(&real.input_schema, &real.annotations)
         );
     }
 }
