@@ -432,7 +432,7 @@ pub fn print_hub_usage() {
          {app} hub serve [--config <hub.toml>] [--state-dir <dir>] [--bind <addr>] [--master-key-file <path>]\n  \
          {app} hub pair --subject <name> [--role owner|admin|member (default: from hub.toml)] [--code NNN-NNN] [--state-dir <dir>]\n  \
          {app} hub pull <alias> [--json]\n  \
-         {app} hub push <alias> [routes...] [--dry-run|--diff] [--keep-oauth] [--json]\n  \
+         {app} hub push <alias> [routes...] [--dry-run|--diff] [--keep-oauth] [--replace] [--json]\n  \
          {app} hub gate --enroll-passkey | <gate-id> --passkey\n  \
          {app} hub gate [gate-id] [--deny] [--yes] [-v] [--json] [--state-dir <dir>]\n  \
          {app} hub inbox pair [--label <name>] | devices | unpair <kid> [--state-dir <dir>]\n  \

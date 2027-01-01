@@ -5,7 +5,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -652,7 +651,7 @@ async fn a_localhost_redirect_is_sent_as_registered() {
 }
 
 #[tokio::test]
-async fn a_backup_holds_the_secret_only_when_the_login_moves() {
+async fn a_backup_never_holds_the_login_or_its_secret() {
     let p = provider(Rules {
         methods: Some(vec!["client_secret_post"]),
         secret: Some(SECRET),
@@ -661,38 +660,25 @@ async fn a_backup_holds_the_secret_only_when_the_login_moves() {
     .await;
     let from = Machine::new(&resource(&p), static_client());
     from.login(&p, Some(SECRET), None).await.unwrap();
-    for move_oauth in [false, true] {
-        let archive = from.dir.join("out.latch");
-        create_local_backup(
-            &from.paths,
-            &from.key,
-            "correct horse battery",
-            &archive,
-            &LocalExportOptions {
-                move_oauth,
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-        from.assert_nothing_readable();
-        assert_eq!(from.tokens().is_none(), move_oauth);
+    let archive = from.dir.join("out.latch");
+    let backup = async |move_oauth| {
+        let opts = LocalExportOptions {
+            move_oauth,
+            ..Default::default()
+        };
+        let pass = "correct horse battery";
+        create_local_backup(&from.paths, &from.key, pass, &archive, &opts).await
+    };
+    assert!(backup(true).await.is_err());
+    assert!(!archive.exists() && from.tokens().is_some());
 
-        let to = Machine::new(&resource(&p), static_client());
-        restore_local_backup(&archive, "correct horse battery", &to.paths, &to.key, true).unwrap();
-        to.assert_nothing_readable();
-        if move_oauth {
-            assert_eq!(
-                tokio::time::timeout(Duration::from_secs(10), to.refresh())
-                    .await
-                    .unwrap()
-                    .unwrap(),
-                b"at-2"
-            );
-        } else {
-            assert!(to.tokens().is_none());
-        }
-    }
+    backup(false).await.unwrap();
+    from.assert_nothing_readable();
+    assert!(from.tokens().is_some());
+    let to = Machine::new(&resource(&p), static_client());
+    restore_local_backup(&archive, "correct horse battery", &to.paths, &to.key, true).unwrap();
+    to.assert_nothing_readable();
+    assert!(to.tokens().is_none());
 }
 
 #[tokio::test]
@@ -759,7 +745,7 @@ async fn a_push_hands_the_secret_to_the_hub_which_refreshes_with_it() {
     .await
     .unwrap();
 
-    let pushed = push_routes_to_hub(&paired, &m.key, "team", &[], false, false)
+    let pushed = push_routes_to_hub(&paired, &m.key, "team", &[], false, false, false)
         .await
         .unwrap();
     assert_eq!(pushed.oauth_handed_off, ["google"]);

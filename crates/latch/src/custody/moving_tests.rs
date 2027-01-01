@@ -157,41 +157,14 @@ async fn a_refused_token_revoked_meanwhile_is_not_said_to_work() {
     let _ = std::fs::remove_dir_all(&paths.root);
 }
 
-/// An archive's tokens: only the copy that was read is deleted, and a route whose copy stays
-/// is not reported as moved.
+/// `latch push --keep-oauth` copies only what it has locked: a token stored since may be another.
 #[tokio::test]
-async fn an_archive_deletes_only_what_it_copied() {
-    let names = ["gone", "login", "unread"];
-    let (paths, ids) = laptop(&names);
-    let routes = names.map(str::to_owned);
-    let mut moving = Moving::lock(&paths, &routes).await.unwrap();
-    for id in &ids[..2] {
-        assert!(moving.copies(*id, b"sealed-1"));
-    }
-    assert!(!moving.copies([9; 16], b"sealed-1"), "it is not locked");
-    // A login during the move. The generation is 1 again; the secret is not the same.
-    log_in(&paths, ids[1]);
-    let (moved, not_moved) = moving.delete_copied(&paths);
-    assert_eq!(moved, ["gone"]);
-    assert_eq!(not_moved.len(), 1);
-    assert_eq!(not_moved[0].route, "login");
-    assert_eq!(held(&paths, ids[0]), None);
-    assert_eq!(held(&paths, ids[1]), Some(b"sealed-2".to_vec()));
-    assert_eq!(held(&paths, ids[2]), Some(b"sealed-1".to_vec()));
-    let _ = std::fs::remove_dir_all(&paths.root);
-}
-
-/// A copy that can't be deleted is reported as not moved, with what to do.
-#[tokio::test]
-async fn a_failed_delete_is_not_a_move() {
+async fn only_a_locked_token_is_copied() {
     let (paths, ids) = laptop(&["linear"]);
     let mut moving = Moving::lock(&paths, &["linear".to_owned()]).await.unwrap();
     assert!(moving.copies(ids[0], b"sealed-1"));
-    let mut broken = paths.clone();
-    broken.db_file.clone_from(&paths.root);
-    let (moved, not_moved) = moving.delete_copied(&broken);
-    assert!(moved.is_empty());
-    assert!(not_moved[0].reason.contains("revoke linear"));
+    assert!(!moving.copies([9; 16], b"sealed-1"), "it is not locked");
+    assert_eq!(moving.copied(), ["linear"]);
     let _ = std::fs::remove_dir_all(&paths.root);
 }
 
@@ -212,14 +185,12 @@ async fn an_api_key_does_not_move_as_a_login() {
         move_oauth: true,
         ..Default::default()
     };
-    for to in [ExportTo::Archive, ExportTo::Peer(Ok(&hub()))] {
-        let refused = prepare_local_bundle(&paths, &key, &opts, to).await;
-        assert!(refused.err().unwrap().contains("has an API key"));
-        assert!(store.fence_of(ids[0]).unwrap().is_none());
-        let row = store.get_secret(ids[0]).unwrap().unwrap();
-        // Held and put back, it would have a new time.
-        assert_eq!((row.ciphertext, row.rotated_at_ms), (sealed.clone(), 2));
-    }
+    let refused = prepare_local_bundle(&paths, &key, &opts, ExportTo::Peer(Ok(&hub()))).await;
+    assert!(refused.err().unwrap().contains("has an API key"));
+    assert!(store.fence_of(ids[0]).unwrap().is_none());
+    let row = store.get_secret(ids[0]).unwrap().unwrap();
+    // Held and put back, it would have a new time.
+    assert_eq!((row.ciphertext, row.rotated_at_ms), (sealed, 2));
     // A plain backup leaves it out, and does not call it a login.
     let copy = LocalExportOptions::default();
     let copied = prepare_local_bundle(&paths, &key, &copy, ExportTo::Archive).await;

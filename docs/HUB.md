@@ -230,6 +230,7 @@ Hub secrets are **write-only over the network**: no endpoint ever exports raw AP
 # 1. Push existing local routes & keys up to a Hub (owner-only, preview first with --dry-run)
 latch push team --dry-run
 latch push team                    # copies static API keys; hands off OAuth2 tokens (scrubbed locally)
+latch push team linear --replace   # also replaces the login the Hub has for linear
 
 # 2. Remote intake straight from your laptop's browser/CLI (zero local secret copy)
 latch add openai stripe --web --hub team
@@ -240,7 +241,7 @@ latch login linear --hub team --url https://mcp.linear.app/mcp
 latch pull team
 
 # 4. Laptop-to-laptop cloning (no always-on Hub needed):
-#    Static API keys + config + presets copy cleanly; OAuth routes stay per-machine unless --move-oauth
+#    Static API keys + config + presets copy cleanly; OAuth logins stay per-machine; only send --move-oauth moves them
 latch backup laptop.latch                               # encrypted 0600 archive
 latch restore laptop.latch                              # re-seals under target's own Keychain
 
@@ -251,6 +252,14 @@ latch receive 482-910@192.168.1.5:54321                 # PAKE-authenticated AEA
 A push edits only its own routes in `hub.toml`. Your comments, and settings a push does not carry, stay as they are. A list that a push replaces, such as `blocked_tools`, loses the comments inside it. If `hub.toml` is a symlink, a push puts a plain file in its place. While `hub.toml` has a mistake in it, a push that adds or changes a route is refused; run `latch hub reload` on the Hub to see the mistake.
 
 Only one machine may refresh an OAuth login, so a login that moves is held here first and deleted once the other machine confirms that it has it. If the connection breaks before that, `latch push` asks the Hub what became of the login and settles it. With no answer, or after `latch send`, the login stays held: requests that need it fail with the command to run, `latch doctor` and `latch custody` show it, and repeating the move settles it, whether or not the other machine had it. Nothing ends the hold by itself. If the other machine is gone for good, run `latch login <route>`.
+
+A push never replaces a login that is already on the Hub, as that one may be newer, for example from another laptop. Nor does a login replace an API key there. The Hub keeps its own, the login on this laptop keeps working, and `latch push` says so and exits with code 1. This holds for `--keep-oauth` too, and for a login held since an earlier push. To replace what the Hub has, add `--replace`. You need it to renew a Hub's login by signing in here and pushing:
+
+```sh
+latch login linear && latch push team linear --replace   # or in one step: latch login linear --hub team
+```
+
+`--replace` applies to every route the push names, so name the route. An API key replaces a key on the Hub without the flag, as every push copies the keys again. A laptop with version 0.3.0 does not have this check: update every laptop that pushes logins.
 
 A Hub restored from a backup has forgotten the moves it confirmed since. Before you repeat an unconfirmed move to it, log in again instead.
 

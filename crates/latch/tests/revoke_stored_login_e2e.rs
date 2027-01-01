@@ -281,6 +281,34 @@ fn a_backup_leaves_out_a_login_whose_route_changed_kind() {
     assert_eq!(home.stored(), None, "the archive had the login");
 }
 
+/// An archive can be restored on two machines, and a login must be on one. Refused before the
+/// passphrase is asked for, so nothing is written or deleted.
+#[test]
+fn a_backup_never_moves_a_login() {
+    let home = Home::new("oauth2");
+    home.store_login("mine", None, "http://127.0.0.1:1/token");
+    let login = home.stored();
+    let archive = home.state.join("out.latch");
+    std::fs::write(&archive, "an earlier backup").unwrap();
+    let path = archive.to_str().unwrap();
+    let pass = ["--passphrase-env", "TEST_PASSPHRASE"];
+    for args in [
+        &["backup", path, "--move-oauth"][..],
+        &["backup", "--move-oauth", path, pass[0], pass[1], "--json"],
+    ] {
+        let (code, out) = home.latch(args, "");
+        assert_eq!(code, 2, "{out}");
+        assert!(out.contains("latch send --move-oauth"), "{out}");
+        assert_eq!(std::fs::read(&archive).unwrap(), b"an earlier backup");
+        assert_eq!(home.stored(), login);
+    }
+
+    let (code, out) = home.latch(&["backup", path, pass[0], pass[1]], "");
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("Logins left out: linear."), "{out}");
+    assert_eq!(home.stored(), login, "a backup deletes no login");
+}
+
 /// An archive from an earlier version may have one among its keys.
 #[test]
 fn an_older_archive_does_not_bring_back_a_login_kept_as_a_key() {

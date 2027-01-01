@@ -119,15 +119,19 @@ struct Now {
     routed: bool,
 }
 
+/// What Relay says is on, which changes nothing.
+fn check(program: &Path, key: &str, quiet: bool) -> Result<State, String> {
+    ask(program, &["up", "--latch", key, "--check"], quiet)
+}
+
+/// Whether Relay works without latch and has no route here, which is how the person has it. One
+/// that is on leaves its decisions to latch, so there a missing route is a fault.
+fn on_its_own(relay: &State, config: &UserConfig) -> bool {
+    !relay.on && !config.routes.values().any(|route| route.lease_channel)
+}
+
 impl Now {
-    fn find(
-        store: &Store,
-        config: &UserConfig,
-        program: &Path,
-        key: &str,
-        quiet: bool,
-    ) -> Result<Self, String> {
-        let relay: State = ask(program, &["up", "--latch", key, "--check"], quiet)?;
+    fn find(store: &Store, config: &UserConfig, relay: State) -> Result<Self, String> {
         let mut trusted = false;
         if let Some(host) = relay.host_key.as_deref().and_then(|k| relay_host(k, 0)) {
             let known = store.relay_host(&host.kid).map_err(|e| e.to_string())?;
@@ -228,12 +232,17 @@ fn join(
     let config = UserConfig::load(&paths.config_file).map_err(|e| text(&e))?;
     let name = config.routes.iter().find(|(_, route)| route.lease_channel);
     let name = name.map(|(name, _)| name.clone());
+    let key = browser::key(paths, &store).map_err(|e| text(&e))?;
+    let relay = check(program, &key, false)?;
+    if on_its_own(&relay, &config) && !person() {
+        browser.lines.push(Ok(ON_ITS_OWN.to_owned()));
+        return Ok(());
+    }
     if name.is_none() && config.routes.contains_key(ROUTE) {
         return Err(name_taken(paths));
     }
-    let key = browser::key(paths, &store).map_err(|e| text(&e))?;
     let at = now_unix_ms();
-    let now = Now::find(&store, &config, program, &key, false)?;
+    let now = Now::find(&store, &config, relay)?;
     let (new, ended) = agents(&store, &agents::here(home), at).map_err(|e| text(&e))?;
     if !person() {
         if !now.on() || !new.is_empty() {
@@ -400,6 +409,9 @@ fn agents(
     Ok((new, ended))
 }
 
+/// See [`on_its_own`].
+const ON_ITS_OWN: &str = "Browser Relay is not behind latch. To let agents use its browser through latch, a person has to read what that does first. In a terminal, run: latch up --setup";
+
 /// The viewer's address is not this machine's, as after a new name, or not taken up yet.
 const NO_LINK: &str =
     "steps only you can do have no link to the viewer. In a terminal, run: latch up --setup";
@@ -425,24 +437,29 @@ fn view(paths: &StatePaths, origin: Option<&str>) -> Option<String> {
     }
 }
 
-/// For `latch doctor`: Browser Relay is here, but agents do not reach it through latch.
-pub(super) fn missing(paths: &StatePaths) -> Option<String> {
+/// For `latch doctor`: Browser Relay is here, but agents do not reach it through latch. A note if
+/// it is [`on_its_own`], and otherwise an error, also if it does not say.
+pub(super) fn missing(paths: &StatePaths) -> Option<Result<String, String>> {
     let program = find_on_path(COMMAND)?;
     let config = UserConfig::load(&paths.config_file).ok()?;
     let store = Store::open(&paths.db_file).ok()?;
     store.ensure_browser_tables().ok()?;
     let key = browser::key(paths, &store).ok()?;
-    match Now::find(&store, &config, &program, &key, true) {
+    let relay = check(&program, &key, true);
+    if relay.as_ref().is_ok_and(|relay| on_its_own(relay, &config)) {
+        return Some(Ok(ON_ITS_OWN.to_owned()));
+    }
+    match relay.and_then(|relay| Now::find(&store, &config, relay)) {
         Ok(now) if now.on() => {
             let settings = Settings::load(&paths.root).ok()??;
             let unlinked = settings.served && settings.viewer.is_none();
-            (unlinked && now.relay.origin.is_some()).then(|| NO_LINK.to_owned())
+            (unlinked && now.relay.origin.is_some()).then(|| Err(NO_LINK.to_owned()))
         }
-        Err(e) => Some(format!("Browser Relay is installed, but {e}")),
-        Ok(_) => Some(
+        Err(e) => Some(Err(format!("Browser Relay is installed, but {e}"))),
+        Ok(_) => Some(Err(
             "Browser Relay is installed, but agents do not reach it through latch (in a terminal, run: latch up --setup)"
                 .to_owned(),
-        ),
+        )),
     }
 }
 

@@ -1,5 +1,4 @@
-//! OAuth tokens on their way to another machine (`latch push`, `latch send --move-oauth`), or into
-//! an archive (`latch backup --move-oauth`).
+//! OAuth tokens on their way to another machine (`latch push`, `latch send --move-oauth`).
 //!
 //! Only one machine may refresh a token, as each refresh retires the token it was made with. A
 //! reply can be lost, so the source can't always tell whether the other machine has the token:
@@ -11,10 +10,11 @@
 //! 3. The source deletes its token if it was taken, and may use it again if it was refused.
 //!    With no answer it stays fenced, over restarts too, until the same command settles it, or
 //!    a newer credential for the route is put on the same Hub, which calls the transfer off.
+//!    Another laptop can't call it off. So a Hub is told what a token may replace, which is
+//!    nothing without `--replace`, and refuses one if the route has another credential.
 //!
 //! The account's refresh lock is held throughout, so requests wait for a move that ends soon.
-//! `spec/p2/p2.qnt` models this. An archive has no other side to ask: there the lock is held
-//! until this machine's copy is deleted, and #189 tracks the rest.
+//! `spec/p2/p2.qnt` models this. An archive has no other side to ask, so none has a token.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -114,6 +114,8 @@ struct Token {
     /// one stored value.
     copied: Option<Vec<u8>>,
     fence: Option<Fence>,
+    /// How to replace the credential that the destination has for the route and keeps.
+    kept_there: Option<&'static str>,
     _lock: AccountLock,
 }
 
@@ -184,6 +186,7 @@ impl Moving {
                 account_id,
                 copied: None,
                 fence: None,
+                kept_there: None,
                 _lock: lock,
             });
         }
@@ -306,6 +309,13 @@ impl Moving {
         decided.collect()
     }
 
+    /// Notes the `chosen` routes for which the destination keeps the credential it has.
+    pub(crate) fn note_kept(&mut self, chosen: impl Fn(&str) -> bool, advice: &'static str) {
+        for token in self.tokens.iter_mut().filter(|t| chosen(&t.route)) {
+            token.kept_there = Some(advice);
+        }
+    }
+
     pub(crate) fn not_moved(self) -> Vec<NotMoved> {
         self.not_moved
     }
@@ -341,6 +351,9 @@ impl Moving {
                     settle_command(&fence.destination, &token.route)
                 )
             };
+            let other = token.kept_there.map_or_else(String::new, |advice| {
+                format!(". The other machine kept the credential it has for this route, which may be newer. {advice}")
+            });
             let reason = match decisions.get(&fence.transfer_id) {
                 None => held(),
                 Some(decision) => {
@@ -360,13 +373,12 @@ impl Moving {
                             "the other machine did not take it, and nothing is stored here any more: it was revoked meanwhile. Log in again with `{APP_NAME} login {}`",
                             token.route
                         ),
-                        (Ok((false, true)), Decision::Refused) => {
-                            "the other machine did not take it. The login made here since stays"
-                                .to_owned()
-                        }
-                        (Ok((true, _)), Decision::Refused) => {
-                            "the other machine did not take it. It works here as before".to_owned()
-                        }
+                        (Ok((false, true)), Decision::Refused) => format!(
+                            "the other machine did not take it. The login made here since stays{other}"
+                        ),
+                        (Ok((true, _)), Decision::Refused) => format!(
+                            "the other machine did not take it. It works here as before{other}"
+                        ),
                         (Err(e), _) => format!("{e}; {}", held()),
                     }
                 }
@@ -393,33 +405,6 @@ impl Moving {
     pub(crate) fn copied(&self) -> Vec<String> {
         let copied = self.tokens.iter().filter(|t| t.copied.is_some());
         copied.map(|t| t.route.clone()).collect()
-    }
-
-    /// The archive has the copied tokens. Deletes this machine's copy of each, and says which
-    /// routes moved and which did not.
-    pub(crate) fn delete_copied(self, paths: &StatePaths) -> (Vec<String>, Vec<NotMoved>) {
-        let (mut moved, mut not_moved) = (Vec::new(), self.not_moved);
-        for token in self.tokens {
-            let Some(copied) = token.copied else { continue };
-            let deleted = Store::open(&paths.db_file)
-                .and_then(|store| store.delete_secret_if(token.account_id, &copied));
-            let reason = match deleted {
-                Ok(true) => {
-                    moved.push(token.route);
-                    continue;
-                }
-                Ok(false) => "the token stored here changed during the move, so it was kept. The archive has the earlier one".to_owned(),
-                Err(e) => format!(
-                    "this machine's copy could not be deleted: {e}. Delete the archive, or run `{APP_NAME} revoke {}` here before you restore it",
-                    token.route
-                ),
-            };
-            not_moved.push(NotMoved {
-                route: token.route,
-                reason,
-            });
-        }
-        (moved, not_moved)
     }
 }
 

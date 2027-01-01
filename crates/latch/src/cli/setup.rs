@@ -393,11 +393,10 @@ async fn publish(paths: &StatePaths, own: Option<&str>) -> Result<String, String
             check_route(route, &next.origin)?;
         }
     }
-    // Relay's viewer moved with the machine's name; the browser's part of setup finds it again.
-    let viewer_of = |origin: &str| origin.strip_suffix(&format!(":{PORT}")).map(str::to_owned);
-    if let Some(old) = old.as_ref().filter(|old| old.origin != next.origin)
-        && next.viewer.is_some()
-        && next.viewer == viewer_of(&old.origin)
+    // Relay's viewer moves with the machine's name; the browser's part of setup finds it again.
+    if let Some(viewer) = &next.viewer
+        && names_a_machine(viewer, old.as_ref())
+        && !still_named(&tailscale, viewer).await
     {
         next.viewer = None;
     }
@@ -444,6 +443,28 @@ async fn publish(paths: &StatePaths, own: Option<&str>) -> Result<String, String
             next.origin, next.port
         )
     })
+}
+
+fn host(address: &str) -> Option<String> {
+    let url = url::Url::parse(address).ok()?;
+    url.host_str().map(str::to_owned)
+}
+
+/// Whether the viewer's address is a Tailscale name: by its ending, or, for a tailnet with a domain
+/// of its own, as it is the one the inbox had there. Any other address is the person's.
+fn names_a_machine(viewer: &str, old: Option<&Settings>) -> bool {
+    let inbox = old.and_then(|old| old.origin.strip_suffix(&format!(":{PORT}")));
+    inbox == Some(viewer) || host(viewer).is_some_and(|host| host.ends_with(".ts.net"))
+}
+
+/// Whether Tailscale gives this machine the name in `viewer`. While it is not connected it does not
+/// say, and the name is taken to be the same.
+async fn still_named(tailscale: &Tailscale, viewer: &str) -> bool {
+    match tailscale.tailnet().await {
+        Tailnet::Connected(dns) => host(viewer).is_some_and(|host| host.eq_ignore_ascii_case(&dns)),
+        Tailnet::Disconnected => true,
+        Tailnet::Missing => false,
+    }
 }
 
 /// Takes back the route latch made for `settings`, and no other.
@@ -555,7 +576,11 @@ pub(super) async fn doctor(paths: &StatePaths) -> usize {
             notes.push(format!("latch stops when you log out. {LINGER}"));
         }
         notes.extend(agents::without(&home));
-        wrong.extend(relay::missing(paths));
+        match relay::missing(paths) {
+            Some(Err(line)) => wrong.push(line),
+            Some(Ok(line)) => notes.push(line),
+            None => {}
+        }
     }
     wrong.extend(answers(settings.port).await.err());
     if settings.left {

@@ -644,12 +644,12 @@ fn print_usage() {
            {app} revoke <route|lease-id>\n  {app} browser [grant <agent> --identity <a,b,prefix*> [--observe] [--direct] [--days <n>] | revoke <lease|agent|identity> <name> | key | trust <relay host public key> | untrust <key ID> | allow <device ID> [<relay host>] | revoke device <device ID>]\n  \
            {app} trust [--revoke] [path]\n\n\
          Clone & Inspect:\n  \
-           {app} backup <file> [--move-oauth] | restore <file> [--replace]\n  \
+           {app} backup <file> | restore <file> [--replace]\n  \
            {app} send [--move-oauth] | receive <code>@<host:port> [--replace]\n  {app} custody [take-back <route>]\n  \
            {app} spend [--by agent] [--tree | --pending | --settle <operation> <amount>] [--json]\n  {app} doctor [--hubs] [--tools] | top [--json] | log <route> [--limit N] [--stderr] | import mcporter\n\n\
          Remote Hub:\n  \
            {app} up <code>@<host> | --oidc --hub <url> | --grant-stdin | --grant-file <path>\n  \
-           {app} pull <alias> | push <alias> [routes...] [--dry-run] [--keep-oauth]\n  \
+           {app} pull <alias> | push <alias> [routes...] [--dry-run] [--keep-oauth] [--replace]\n  \
            {app} grant --hub <alias> [--route <r>] [--budget <amount>] [--read-only] [--ttl <secs>] [--holder-pk <pk> | --save-as <alias>]\n  \
            {app} hub <init|serve|pair|pull|push|spend|browser|gate|status|reload|revoke|sync-vault|backup|restore|install-service|stop>\n  \
            {app} oidc <init|publish|rotate|status> [--hub]",
