@@ -123,6 +123,7 @@ fn home(url: &str, access: &str) -> Env {
         token_endpoint: format!("{origin}/token"),
         token_endpoint_auth_method: "none".to_owned(),
         issuer: origin.to_owned(),
+        resource: None,
     };
     let login = serde_json::to_vec(&login).unwrap();
     let sealed = key.seal(&account, &login).unwrap();

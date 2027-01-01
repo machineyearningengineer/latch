@@ -23,6 +23,9 @@ const BASIC: &str = "client_secret_basic";
 /// Longest part of a provider's own error text that latch repeats.
 const MAX_ERROR_CHARS: usize = 300;
 
+/// Longest error code that latch repeats.
+const MAX_CODE_CHARS: usize = 64;
+
 /// Where a static client's secret came from, for the hint when the provider refuses it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SecretSource {
@@ -230,10 +233,10 @@ impl TokenError {
         })
     }
 
-    /// Whether only a new login helps, not another try.
+    /// Whether only a new login helps, not another try. AWS writes some of its codes in capitals.
     pub(crate) fn needs_login(&self) -> bool {
         matches!(
-            self.error.as_str(),
+            self.error.to_ascii_lowercase().as_str(),
             "invalid_grant"
                 | "invalid_client"
                 | "unauthorized_client"
@@ -242,6 +245,24 @@ impl TokenError {
                 | "bad_client_secret"
                 | "token_expired"
                 | "token_revoked"
+                | "user_credentials_changed"
+        )
+    }
+
+    /// Whether the provider found fault with the request or itself, which says nothing about
+    /// the login.
+    pub(crate) fn blames_request(&self) -> bool {
+        matches!(
+            self.error.to_ascii_lowercase().as_str(),
+            "invalid_request"
+                | "invalid_scope"
+                | "invalid_target"
+                | "unsupported_grant_type"
+                | "server_error"
+                | "temporarily_unavailable"
+                | "service_unavailable"
+                | "slow_down"
+                | "rate_exceeded"
         )
     }
 
@@ -258,18 +279,39 @@ impl TokenError {
             text.push_str(": ");
             text.push_str(detail);
         }
-        if let Some(secret) = client_secret {
-            let pair = Zeroizing::new(format!(
-                "{}:{}",
-                form_encode(client_id).as_str(),
-                form_encode(secret).as_str()
-            ));
-            let basic = Zeroizing::new(STANDARD.encode(pair.as_bytes()));
-            text = text.replace(basic.as_str(), "[redacted]");
-        }
-        let secrets: Vec<_> = client_secret.iter().chain(others).copied().collect();
-        repeated(text, &secrets)
+        without_secrets(text, client_id, client_secret, others)
     }
+
+    /// The provider's error code alone, as [`Self::describe`] would write it.
+    pub(crate) fn code(
+        &self,
+        client_id: &str,
+        client_secret: Option<&str>,
+        others: &[&str],
+    ) -> String {
+        let code = without_secrets(self.error.clone(), client_id, client_secret, others);
+        code.chars().take(MAX_CODE_CHARS).collect()
+    }
+}
+
+/// `text` without the client's secret or any of `others`, in any form they were sent in.
+fn without_secrets(
+    mut text: String,
+    client_id: &str,
+    client_secret: Option<&str>,
+    others: &[&str],
+) -> String {
+    if let Some(secret) = client_secret {
+        let pair = Zeroizing::new(format!(
+            "{}:{}",
+            form_encode(client_id).as_str(),
+            form_encode(secret).as_str()
+        ));
+        let basic = Zeroizing::new(STANDARD.encode(pair.as_bytes()));
+        text = text.replace(basic.as_str(), "[redacted]");
+    }
+    let secrets: Vec<_> = client_secret.iter().chain(others).copied().collect();
+    repeated(text, &secrets)
 }
 
 /// A provider's `text` as latch repeats it: short, and without `secrets` or control characters.

@@ -15,7 +15,7 @@ use crate::custody::crypto::MasterKey;
 use crate::custody::http::{build_safe_client, validate_outbound_url};
 use crate::custody::moving::settle_command;
 use crate::custody::oauth::now_unix_ms;
-use crate::custody::{CustodyError, OAuthTokenSet};
+use crate::custody::{CustodyError, NotRenewed, OAuthTokenSet, renewal};
 use crate::secret::SecretBytes;
 use crate::store::{CasOutcome, SealedSecretRow, Store};
 
@@ -234,16 +234,18 @@ async fn refresh_locked(
     (current, current_tokens): (SealedSecretRow, OAuthTokenSet),
     _lock: AccountLock,
 ) -> Result<(SecretBytes, Vec<u8>), CustodyError> {
-    let Some(refresh_token) = current_tokens.refresh_token.as_deref() else {
-        return Err(CustodyError::AuthRequired {
-            route_key: route_key.clone(),
-        });
-    };
-
     // Execute single upstream refresh request.
     // `_sent` holds a stopping process until the new token is stored.
+    let refresh_token = current_tokens.refresh_token.as_deref();
+    let renewed = match refresh_token.filter(|token| !token.is_empty()) {
+        Some(token) => execute_refresh(&current_tokens, token, &route_key, allow_loopback).await,
+        None => Err(CustodyError::AuthRequired {
+            route_key: route_key.clone(),
+            why: Some(NotRenewed::NoRefreshToken),
+        }),
+    };
     let (refreshed, _sent) =
-        execute_refresh(&current_tokens, refresh_token, &route_key, allow_loopback).await?;
+        renewed.inspect_err(|e| renewal::note(&db_path, account_id, &current, &route_key, e))?;
     let access_bytes = refreshed.access_token.as_bytes().to_vec();
 
     let serialized = Zeroizing::new(
@@ -265,6 +267,7 @@ async fn refresh_locked(
                     .get_secret(account_id)?
                     .ok_or_else(|| CustodyError::AuthRequired {
                         route_key: route_key.clone(),
+                        why: None,
                     })?;
             let winning = decode_tokens(&master_key, account_id, &latest.ciphertext)?;
             let token = SecretBytes::from_vec(winning.access_token.into_bytes());
@@ -351,7 +354,10 @@ fn no_token(store: &Store, account_id: [u8; 16], route_key: &str) -> CustodyErro
             settle: settle_command(&fence.destination, &route_key),
             route_key,
         },
-        Ok(None) => CustodyError::AuthRequired { route_key },
+        Ok(None) => CustodyError::AuthRequired {
+            route_key,
+            why: None,
+        },
         Err(e) => e.into(),
     }
 }
@@ -390,12 +396,17 @@ async fn execute_refresh(
     })?;
 
     let client = build_safe_client(REFRESH_TIMEOUT)?;
+    let mut form = vec![
+        ("grant_type", "refresh_token"),
+        ("refresh_token", refresh_token),
+    ];
+    // MCP wants it in every token request, and RFC 8707 has it in a refresh too.
+    if let Some(resource) = &current.resource {
+        form.push(("resource", resource));
+    }
     let request = token_request(
         client.post(url),
-        vec![
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh_token),
-        ],
+        form,
         &current.client_id,
         current.client_secret.as_deref(),
         &current.token_endpoint_auth_method,
@@ -406,41 +417,40 @@ async fn execute_refresh(
         .await
         .map_err(|e| CustodyError::Http(format!("token refresh failed: {e}")))?;
 
-    // The refresh token itself was refused.
-    if matches!(resp.status().as_u16(), 400 | 401) {
-        return Err(CustodyError::AuthRequired {
-            route_key: route_key.to_owned(),
-        });
-    }
-    if !resp.status().is_success() {
-        return Err(CustodyError::OAuth(format!(
-            "token refresh returned HTTP {}",
-            resp.status()
-        )));
-    }
-
-    let raw_body = Zeroizing::new(
-        resp.text()
-            .await
-            .map_err(|e| CustodyError::Http(format!("refresh body read failed: {e}")))?,
-    );
-    if let Some(refusal) = TokenError::parse(&raw_body) {
-        if refusal.needs_login() {
-            return Err(CustodyError::AuthRequired {
-                route_key: route_key.to_owned(),
-            });
+    let status = resp.status();
+    let body = resp.text().await;
+    let raw_body = Zeroizing::new(match body {
+        Ok(body) => body,
+        // The status says enough.
+        Err(_) if !status.is_success() => String::new(),
+        Err(e) => {
+            return Err(CustodyError::Http(format!("refresh body read failed: {e}")));
         }
-        return Err(CustodyError::OAuth(format!(
-            "token refresh refused: {}",
-            refusal.describe(
-                &current.client_id,
-                current.client_secret.as_deref(),
-                &[refresh_token]
+    });
+    let refusal = TokenError::parse(&raw_body);
+    if !status.is_success() || refusal.is_some() {
+        let id = &current.client_id;
+        let secret = current.client_secret.as_deref();
+        let others = [refresh_token, &current.access_token];
+        let said = refusal.as_ref().map_or_else(Default::default, |e| {
+            (
+                Some(e.code(id, secret, &others)),
+                e.describe(id, secret, &others),
             )
-        )));
+        });
+        return Err(renewal::refused(
+            route_key,
+            status.as_u16(),
+            refusal.as_ref(),
+            said,
+        ));
     }
-    let parsed: RefreshResponse = serde_json::from_str(&raw_body)
-        .map_err(|e| CustodyError::OAuth(format!("refresh JSON decode failed: {e}")))?;
+    // A parser's error can quote the answer, and so a token in it.
+    let parsed: RefreshResponse =
+        serde_json::from_str(&raw_body).map_err(|_| CustodyError::NotRenewed {
+            route_key: route_key.to_owned(),
+            why: NotRenewed::Unusable,
+        })?;
 
     let now_ms = now_unix_ms();
     let expires_at_ms = parsed
@@ -462,6 +472,7 @@ async fn execute_refresh(
         token_endpoint: current.token_endpoint.clone(),
         token_endpoint_auth_method: current.token_endpoint_auth_method.clone(),
         issuer: current.issuer.clone(),
+        resource: current.resource.clone(),
     };
     Ok((tokens, sent))
 }
@@ -545,6 +556,7 @@ mod tests {
             token_endpoint: format!("http://{addr}/token"),
             token_endpoint_auth_method: "none".to_owned(),
             issuer: format!("http://{addr}"),
+            resource: None,
         };
         let ct = key
             .seal(&acct.id, &serde_json::to_vec(&expired).unwrap())

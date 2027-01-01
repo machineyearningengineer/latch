@@ -12,11 +12,13 @@ pub mod m4;
 pub mod queries;
 pub mod queries_custody;
 pub mod queries_inbox;
+mod renewals;
 pub mod schema;
 pub mod tasks;
 mod upstream_sessions;
 
 pub use calls::CalledTool;
+pub use renewals::FailedRenewal;
 
 pub use browser::{
     AgentGrant, BrowserDecision, BrowserGate, BrowserGrant, BrowserLease, BrowserReceipt,

@@ -7,6 +7,7 @@ pub(crate) mod moving;
 pub(crate) mod new_url;
 pub mod oauth;
 pub mod refresh;
+pub(crate) mod renewal;
 #[cfg(not(target_os = "macos"))]
 mod service_key;
 
@@ -22,6 +23,8 @@ use crate::add::ApiKeySecret;
 use crate::process::scrubbed_command;
 use crate::store::{AccountRow, Store, StoreError};
 
+pub use renewal::NotRenewed;
+
 /// Distinct CLI exit code when a non-interactive call requires `latch login <server>`.
 pub const AUTH_REQUIRED_EXIT_CODE: u8 = 10;
 
@@ -29,10 +32,20 @@ pub const AUTH_REQUIRED_EXIT_CODE: u8 = 10;
 #[derive(Debug, Error)]
 pub enum CustodyError {
     #[error(
-        "authentication required for '{route_key}' — run: {} login {route_key}",
+        "authentication required for '{route_key}'{} — run: {} login {route_key}",
+        why.as_ref().map(|why| format!(": {why}")).unwrap_or_default(),
         latch_kernel::brand::APP_NAME
     )]
-    AuthRequired { route_key: String },
+    AuthRequired {
+        route_key: String,
+        /// Why the login there is can't be renewed.
+        why: Option<NotRenewed>,
+    },
+    #[error(
+        "the login for '{route_key}' was not renewed: {why}. It may still be good, so try again. If this goes on, run: {} login {route_key}",
+        latch_kernel::brand::APP_NAME
+    )]
+    NotRenewed { route_key: String, why: NotRenewed },
     #[error("the token for '{route_key}' is being refreshed or moved; try again")]
     Busy { route_key: String },
     #[error(
@@ -79,6 +92,10 @@ pub struct OAuthTokenSet {
     pub token_endpoint: String,
     pub token_endpoint_auth_method: String,
     pub issuer: String,
+    /// What the login named as the server the token is for (RFC 8707), to be named again at each
+    /// refresh. Builds up to 0.4.0 neither store it nor mind it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
 }
 
 impl OAuthTokenSet {
@@ -176,6 +193,7 @@ impl AuthPrompt for NonInteractivePrompt {
     fn present_auth_url(&self, route_key: &str, _url: &str) -> Result<(), CustodyError> {
         Err(CustodyError::AuthRequired {
             route_key: route_key.to_owned(),
+            why: None,
         })
     }
 }

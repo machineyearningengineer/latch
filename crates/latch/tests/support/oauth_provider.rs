@@ -46,6 +46,12 @@ pub struct Rules {
     pub resource: Option<&'static str>,
     /// The JSON of `scopes_supported` in its sign-in server metadata, left out when None.
     pub scopes: Option<&'static str>,
+    /// Refuses a refresh that names no `resource`, as it refuses any malformed request.
+    pub wants_resource: bool,
+    /// Gives no refresh token.
+    pub no_refresh_token: bool,
+    /// The status and body of every answer to a refresh.
+    pub on_refresh: Option<(u16, &'static str)>,
 }
 
 /// What the provider saw at its token endpoint: the form, and the Authorization header.
@@ -161,7 +167,19 @@ pub async fn provider(rules: Rules) -> Provider {
                         || (form["grant_type"] == "refresh_token"
                             && form["refresh_token"] != format!("rt-{issued}"));
                     let sent = form.get("client_secret").cloned().unwrap_or_default();
+                    let refresh = form["grant_type"] == "refresh_token";
+                    let on_refresh = match rules.on_refresh {
+                        _ if !refresh => None,
+                        None if rules.wants_resource && !form.contains_key("resource") => {
+                            Some((400, r#"{"error":"INVALID_REQUEST"}"#))
+                        }
+                        given => given,
+                    };
                     seen.lock().unwrap().push((form, auth));
+                    if let Some((status, body)) = on_refresh {
+                        let _ = sock.write_all(response(status, body).as_bytes()).await;
+                        continue;
+                    }
                     if let Some(detail) = rules.busy {
                         (
                             200,
@@ -188,6 +206,9 @@ pub async fn provider(rules: Rules) -> Provider {
                             "refresh_token": format!("rt-{issued}"),
                             "expires_in": 3600,
                         });
+                        if rules.no_refresh_token {
+                            tokens["refresh_token"] = serde_json::Value::Null;
+                        }
                         if let Some((key, value)) = rules.extra {
                             tokens[key] = value.into();
                         }
@@ -197,18 +218,17 @@ pub async fn provider(rules: Rules) -> Provider {
                 _ => (404, serde_json::json!({})),
             };
             let answer = answer.to_string();
-            let _ = sock
-                .write_all(
-                    format!(
-                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
-                        answer.len()
-                    )
-                    .as_bytes(),
-                )
-                .await;
+            let _ = sock.write_all(response(status, &answer).as_bytes()).await;
         }
     });
     provider
+}
+
+fn response(status: u16, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
 }
 
 pub fn header(head: &str, name: &str) -> Option<String> {

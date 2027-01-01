@@ -95,6 +95,7 @@ impl Home {
             token_endpoint: endpoint.to_owned(),
             token_endpoint_auth_method: "none".to_owned(),
             issuer: "https://mcp.example".to_owned(),
+            resource: None,
         };
         let login = serde_json::to_vec(&login).unwrap();
         self.key.seal(&self.account, &login).unwrap()

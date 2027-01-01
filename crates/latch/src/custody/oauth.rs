@@ -605,6 +605,7 @@ async fn exchange_authorization_code(
         token_endpoint: token_endpoint.to_owned(),
         token_endpoint_auth_method: auth_method.to_owned(),
         issuer: issuer.to_owned(),
+        resource: Some(resource_url.to_owned()),
     })
 }
 
