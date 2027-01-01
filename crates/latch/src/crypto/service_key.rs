@@ -15,8 +15,7 @@ use std::process::Stdio;
 use base64::Engine as _;
 use zeroize::Zeroizing;
 
-use super::CustodyError;
-use super::crypto::MasterKey;
+use super::{CustodyError, MasterKey};
 use crate::process::scrubbed_command;
 
 const NAME: &str = "--name=latch-master-key";

@@ -1,59 +1,26 @@
 //! Secret custody, AEAD sealing, and single-writer OAuth 2.1 lifecycle.
 
 pub(crate) mod client_auth;
-pub mod crypto;
-pub mod http;
 pub(crate) mod moving;
 pub(crate) mod new_url;
 pub mod oauth;
 pub mod refresh;
-#[cfg(not(target_os = "macos"))]
-mod service_key;
 
 use std::cell::LazyCell;
 use std::fmt;
 use std::io::{IsTerminal, Write};
 
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 use zeroize::Zeroizing;
 
 use crate::add::ApiKeySecret;
+pub use crate::crypto::{self, CustodyError};
 use crate::process::scrubbed_command;
-use crate::store::{AccountRow, Store, StoreError};
+pub use crate::safe_http as http;
+use crate::store::{AccountRow, Store};
 
 /// Distinct CLI exit code when a non-interactive call requires `latch login <server>`.
 pub const AUTH_REQUIRED_EXIT_CODE: u8 = 10;
-
-/// Custody and OAuth errors.
-#[derive(Debug, Error)]
-pub enum CustodyError {
-    #[error(
-        "authentication required for '{route_key}' — run: {} login {route_key}",
-        latch_kernel::brand::APP_NAME
-    )]
-    AuthRequired { route_key: String },
-    #[error("the token for '{route_key}' is being refreshed or moved; try again")]
-    Busy { route_key: String },
-    #[error(
-        "the token for '{route_key}' is held: its move to another machine was not confirmed. Settle it with {settle}"
-    )]
-    Held { route_key: String, settle: String },
-    #[error("store error: {0}")]
-    Store(#[from] StoreError),
-    #[error("io error: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("crypto error: {0}")]
-    Crypto(String),
-    #[error("keychain error: {0}")]
-    Keychain(String),
-    #[error("HTTP error: {0}")]
-    Http(String),
-    #[error("SSRF blocked: {0}")]
-    SsrfBlocked(String),
-    #[error("OAuth error: {0}")]
-    OAuth(String),
-}
 
 /// Optional static OAuth 2.1 client overrides (e.g., `porkbun` static client + redirect URI).
 /// It is written to the config, so a client secret never goes here: see `client_auth`.

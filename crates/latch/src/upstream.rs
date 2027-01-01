@@ -14,9 +14,9 @@ use latch_kernel::{AuthorizedHop, RequestTarget};
 use serde_json::Value;
 use url::Url;
 
-use crate::custody::CustodyError;
-use crate::custody::http::{build_safe_client_without_deadline, build_safe_streaming_client};
+use crate::crypto::CustodyError;
 use crate::pipe::mcp::protocol::{JsonRpcNotification, JsonRpcRequest};
+use crate::safe_http::{build_safe_client_without_deadline, build_safe_streaming_client};
 
 /// How long an upstream may send nothing before latch ends the request, on a laptop and on a Hub.
 pub(crate) const UPSTREAM_SILENCE: Duration = Duration::from_secs(300);

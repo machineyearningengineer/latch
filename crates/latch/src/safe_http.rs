@@ -7,7 +7,7 @@ use http::HeaderValue;
 use reqwest::redirect::Policy;
 use url::Url;
 
-use crate::custody::CustodyError;
+use crate::crypto::CustodyError;
 use crate::secret::SecretBytes;
 
 /// Builds an outbound `reqwest::Client` that never follows redirects automatically.

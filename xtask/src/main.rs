@@ -501,13 +501,13 @@ fn run_gate_types(root: &Path) -> Result<(), String> {
                     idx + 1
                 ));
             }
-            if rel != "crates/latch/src/custody/http.rs"
+            if rel != "crates/latch/src/safe_http.rs"
                 && (line.contains("reqwest::Client::new")
                     || line.contains("reqwest::Client::builder")
                     || line.contains("reqwest::get("))
             {
                 violations.push(format!(
-                    "{rel}:{}: raw reqwest client construction forbidden; use crate::custody::http::build_safe_client",
+                    "{rel}:{}: raw reqwest client construction forbidden; use crate::safe_http::build_safe_client",
                     idx + 1
                 ));
             }

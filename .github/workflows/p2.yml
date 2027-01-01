@@ -10,6 +10,8 @@ on:
       - .github/workflows/p2.yml
       # What it models: storing, refreshing and moving an OAuth token.
       - crates/latch/src/custody/**
+      - crates/latch/src/crypto.rs
+      - crates/latch/src/safe_http.rs
       - crates/latch/src/store/**
       - crates/latch/src/hub/**
       - crates/latch/src/local_clone.rs

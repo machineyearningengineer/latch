@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::OidcError;
-use crate::custody::crypto::MasterKey;
+use crate::crypto::MasterKey;
 
 /// Length of an uncompressed SEC1 P-256 point (`0x04 || x || y`).
 const POINT_LEN: usize = 65;

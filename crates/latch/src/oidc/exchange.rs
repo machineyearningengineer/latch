@@ -17,8 +17,8 @@ use zeroize::Zeroizing;
 
 use super::sts_xml::parse_assume_role;
 use super::{Issuer, OidcError, RoleArn, TokenRequest};
-use crate::custody::crypto::MasterKey;
-use crate::custody::http::validate_outbound_url;
+use crate::crypto::MasterKey;
+use crate::safe_http::validate_outbound_url;
 
 /// Requested AWS session length: the STS minimum, so a session latch has
 /// stopped using dies soonest.
