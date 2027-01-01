@@ -6,6 +6,7 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ### Changed
 - `latch backup` no longer takes `--move-oauth`: it fails before it writes or deletes anything. Two machines could restore the same archive and end the login on both (#189). Use `latch send --move-oauth` to move a login. `latch restore` leaves the logins of an older archive in the file, names their routes, and restores the rest. An API key that such an archive has as a login does not replace a login on this machine.
+- `latch restore` and `latch receive` ask before a key or login saved on this machine goes to a new URL. On no, the route keeps its URL. With nobody to ask, as in a script, it does too, and the command exits with 1. They show each URL as latch uses it, so a look-alike letter in a host appears as `xn--`.
 
 ### Fixed
 - `latch login --hub` and `latch add --hub` end the hold on an older login that a `latch push` to the same Hub left on this machine. Before, repeating that push replaced the newer credential with the older one, also after the Hub's answer was lost (#229).
@@ -23,6 +24,11 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - `latch custody` and `latch doctor` name commands that work for a held login whose route is no longer `oauth2`.
 - `latch up --setup` and `latch up --stop` wait up to 60 seconds for a daemon that is still storing a login, and so does `latch up --restart` when no service manager runs the daemon. Before, they gave up after 10.
 - When `latch add`, `latch receive` or `latch restore` gives a route another URL and a new key, the old key is deleted first. Before, a command killed between the two left the new URL with the old key.
+- When `latch receive` or `latch restore` gives a route another URL, a running daemon loads it before the new key or login is stored. Before, the daemon sent the new one to the old URL until `latch up --reload`. If the daemon doesn't answer within 6 seconds, `latch add`, `latch receive` and `latch restore` stop and change nothing.
+- Two latch commands that change `config.toml` at the same time no longer undo each other's change, or pair one's key with the other's URL (#267). The second waits up to 10 seconds.
+- A login held for a move no longer comes back with a new URL after `latch restore` or `latch receive` stopped halfway. It is now deleted before the new URL is saved, and the error says so.
+- `latch up --setup` keeps the command of a Browser Relay route that works. It replaces only one that is gone.
+- Approval cards show the invisible marks that change the direction of text as text.
 
 ## [0.3.0] - 2026-12-26
 
