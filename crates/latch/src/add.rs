@@ -107,27 +107,8 @@ pub fn add_api_key_route(
         .or_else(|| preset.map(|p| p.auth_prefix.clone()))
         .unwrap_or_else(|| "Bearer ".to_owned());
 
-    let mut route_cfg = RouteConfig {
-        kind: "api-key".to_owned(),
-        description: preset.map(|p| format!("{} API", p.name)),
-        url: Some(url),
-        command: None,
-        args: Vec::new(),
-        cwd: None,
-        lifecycle: "on-demand".to_owned(),
-        blocked_tools: Vec::new(),
-        gate_tools: Vec::new(),
-        ungated_operations: std::collections::BTreeMap::new(),
-        ungated_listing: std::collections::BTreeSet::new(),
-        ungated_limits: std::collections::BTreeMap::new(),
-        allow_destructive: false,
-        require_env: Vec::new(),
-        oauth: None,
-        actions: std::collections::BTreeMap::new(),
-        silence_secs: None,
-        lease_channel: false,
-        argument_rules: Vec::new(),
-    };
+    let mut route_cfg = RouteConfig::at("api-key", url);
+    route_cfg.description = preset.map(|p| format!("{} API", p.name));
 
     let mut store = Store::open(&paths.db_file)?;
     store.verify_or_seed_master_key(master_key)?;
@@ -138,6 +119,7 @@ pub fn add_api_key_route(
     let before = UserConfig::load(&paths.config_file)?;
     let mut cfg = before.clone();
     if let Some(existing) = cfg.routes.get(&spec.route_key) {
+        route_cfg.mcp = existing.mcp;
         route_cfg.blocked_tools = existing.blocked_tools.clone();
         route_cfg.gate_tools = existing.gate_tools.clone();
         route_cfg.allow_destructive = existing.allow_destructive;

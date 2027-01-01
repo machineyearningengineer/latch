@@ -22,6 +22,7 @@ pub mod session;
 pub mod stdio;
 pub mod tasks;
 mod ungated;
+pub(crate) use ungated::UngatedCalls;
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -142,7 +143,6 @@ pub struct McpRouter {
     gates: GateBroker,
     catalog: tokio::sync::Mutex<HashMap<CatalogKey, CatalogSlot>>,
     slow_routes: discovery::SlowRoutes,
-    ungated_calls: ungated::UngatedCalls,
     /// Open daemon connections per agent session: its upstream connections go once none is.
     attached: session::Attached,
     /// Each unsettled MCP task holds a clone.
@@ -345,7 +345,6 @@ impl McpRouter {
             gates,
             catalog: Default::default(),
             slow_routes: Default::default(),
-            ungated_calls: ungated::UngatedCalls::default(),
             attached: Default::default(),
             tasks: Arc::default(),
         });

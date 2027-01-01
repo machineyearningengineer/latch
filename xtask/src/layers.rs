@@ -11,6 +11,7 @@ const LAYERS: &[&str] = &[
     "secret",
     "action_card",
     "argument_config",
+    "tool_rules",
     "body",
     "open_limit",
     "presets",

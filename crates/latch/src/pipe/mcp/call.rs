@@ -231,7 +231,8 @@ impl McpRouter {
         let policy = if resumed_task.is_some() {
             route_cfg.compile_policy(&route_key, None)
         } else {
-            (self.ungated_calls).policy(&route_cfg, &route_key, route, tool, &arguments)
+            let rules = route_cfg.tool_rules();
+            (self.gates.ungated).policy(&rules, &route_key, route, tool, &arguments)
         };
         let mut approved = false;
         let ctx = current_env_context(&route_cfg);

@@ -5,6 +5,17 @@ use latch_kernel::{
     RouteMatcher, RuleMatcher, ToolId, ToolName, Verdict,
 };
 
+use crate::tool_rules::any_tool;
+
+/// The routes that `blocked_tools` names, as in `<route>__<tool>`.
+pub(crate) fn named_routes(blocked_tools: &[String]) -> BTreeSet<RouteKey> {
+    let named = blocked_tools.iter();
+    named
+        .filter_map(|entry| ToolId::parse_wire(entry).ok())
+        .map(|id| id.route().clone())
+        .collect()
+}
+
 /// Builds an HTTP policy from allowed routes, optional `gate_paths`, and `blocked_tools`.
 pub fn build_http_policy(
     routes: &[RouteKey],
@@ -24,6 +35,10 @@ pub fn build_http_policy(
                 methods: MethodMatcher::Any,
                 path_prefix: root_path.clone(),
             },
+            verdict: Verdict::Allow,
+        });
+        rules.push(PolicyRule {
+            matcher: any_tool(RouteMatcher::Exact(r.clone())),
             verdict: Verdict::Allow,
         });
     }

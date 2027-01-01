@@ -6,6 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 use latch_kernel::brand::APP_NAME;
 use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, TableLike, Value};
 
+use crate::argument_config::ArgumentRuleConfig;
 use crate::hub::config::{HubConfig, HubConfigError, HubRouteConfig};
 use crate::hub::state::HubState;
 use crate::oidc::store::write_atomic;
@@ -156,42 +157,64 @@ fn is_route(table: &dyn TableLike, key: &str) -> bool {
     table.get("key").and_then(Item::as_str) == Some(key)
 }
 
-/// What a push can set on a route, without what is at its default.
-fn fields(route: &HubRouteConfig) -> Result<[(&'static str, Option<Value>); 9], String> {
+/// What a push can set on a route, without what is at its default. Its argument rules come last.
+fn fields(route: &HubRouteConfig) -> Result<Vec<(&'static str, Option<Value>)>, String> {
     let budget = route
         .budget_micros
         .map(i64::try_from)
         .transpose()
         .map_err(|_| format!("the budget of '{}' is too large for hub.toml", route.key))?;
-    let blocked = &route.blocked_tools;
     let on = |flag: bool| flag.then(|| Value::from(true));
-    Ok([
+    let list = |items: &[String]| {
+        (!items.is_empty()).then(|| Value::from(items.iter().collect::<Array>()))
+    };
+    let listing: Vec<_> = route.ungated_listing.iter().cloned().collect();
+    Ok(vec![
         ("key", Some(route.key.as_str().into())),
         ("kind", Some(route.kind.as_str().into())),
         ("url", Some(route.url.as_str().into())),
+        ("mcp", route.mcp.map(Value::from)),
         ("auth_header", route.auth_header.as_deref().map(Value::from)),
         ("auth_prefix", route.auth_prefix.as_deref().map(Value::from)),
         ("budget_micros", budget.map(Value::from)),
-        (
-            "blocked_tools",
-            (!blocked.is_empty()).then(|| blocked.iter().collect::<Array>().into()),
-        ),
+        ("blocked_tools", list(&route.blocked_tools)),
+        ("gate_tools", list(&route.gate_tools)),
+        ("ungated_operations", inline(&route.ungated_operations)?),
+        ("ungated_listing", list(&listing)),
+        ("ungated_limits", inline(&route.ungated_limits)?),
+        ("allow_destructive", on(route.allow_destructive)),
+        ("require_env", list(&route.require_env)),
+        ("tool_rules_complete", on(route.tool_rules_complete)),
         ("allow_unpriced", on(route.allow_unpriced)),
         ("allow_loopback", on(route.allow_loopback)),
+        (RULES, inline(&route.argument_rules)?),
     ])
 }
 
-/// A push adds to a route or replaces what it has, and never takes a field away.
+const RULES: &str = "argument_rules";
+
+/// `part` written on one line, or nothing if it is empty.
+fn inline(part: &impl serde::Serialize) -> Result<Option<Value>, String> {
+    let bad = |_| "a pushed rule can't be written to hub.toml".to_owned();
+    let part = toml::Value::try_from(part).map_err(|e| bad(e.to_string()))?;
+    let empty = part.as_table().is_some_and(toml::Table::is_empty)
+        || part.as_array().is_some_and(Vec::is_empty);
+    let value = || part.to_string().parse().map_err(|_| bad(String::new()));
+    (!empty).then(value).transpose()
+}
+
+/// The fields that differ, each with its new value or none to take it away. Only what the merge
+/// dropped is taken away.
 fn changed_fields(
     prev: Option<&HubRouteConfig>,
     route: &HubRouteConfig,
-) -> Result<Vec<(&'static str, Value)>, String> {
+) -> Result<Vec<(&'static str, Option<Value>)>, String> {
     let before = prev.map(fields).transpose()?;
+    let text = |value: Option<&Value>| value.map(ToString::to_string);
     let mut out = Vec::new();
     for (i, (name, value)) in fields(route)?.into_iter().enumerate() {
-        let Some(value) = value else { continue };
         let had = before.as_ref().and_then(|b| b[i].1.as_ref());
-        if had.map(ToString::to_string) != Some(value.to_string()) {
+        if text(had) != text(value.as_ref()) {
             out.push((name, value));
         }
     }
@@ -201,29 +224,73 @@ fn changed_fields(
 fn set(
     table: Option<&mut dyn TableLike>,
     route: &HubRouteConfig,
-    fields: Vec<(&'static str, Value)>,
+    fields: Vec<(&'static str, Option<Value>)>,
 ) -> Result<(), String> {
     let table = table.ok_or_else(|| format!("route '{}' is not in hub.toml", route.key))?;
-    for (name, mut value) in fields {
-        if let Some(Item::Value(old)) = table.get_mut(name) {
-            // The space before it, and a comment after it.
-            *value.decor_mut() = old.decor().clone();
-            *old = value;
-        } else {
-            table.insert(name, Item::Value(value));
+    for (name, value) in fields {
+        let Some(mut value) = value else {
+            table.remove(name);
+            continue;
+        };
+        match table.get_mut(name) {
+            Some(Item::Value(old)) => {
+                // The space before it, and a comment after it.
+                *value.decor_mut() = old.decor().clone();
+                *old = value;
+            }
+            Some(Item::ArrayOfTables(rules)) if name == RULES => set_rules(rules, &value),
+            _ => {
+                table.insert(name, Item::Value(value));
+            }
         }
     }
     Ok(())
+}
+
+/// Updates the `[[routes.argument_rules]]` tables to `want`. Each rule that is the same stays as
+/// it was written, and a new one comes after the last. A push takes none away.
+fn set_rules(rules: &mut ArrayOfTables, want: &Value) {
+    let want = want.as_array().into_iter().flatten();
+    for (i, rule) in want.filter_map(Value::as_inline_table).enumerate() {
+        let new = rule.clone().into_table();
+        match rules.get_mut(i) {
+            Some(old) if rule_in(old) == rule_in(&new) => {}
+            Some(old) => {
+                let (decor, position) = (old.decor().clone(), old.position());
+                *old = new;
+                *old.decor_mut() = decor;
+                if let Some(position) = position {
+                    old.set_position(position);
+                }
+            }
+            None => rules.push(new),
+        }
+    }
+}
+
+fn rule_in(table: &Table) -> Option<ArgumentRuleConfig> {
+    toml::from_str(&table.to_string()).ok()
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    use crate::hub::custody_sync::merge_hub_route_cfg;
+    use crate::hub::custody_sync::PushRouteSpec;
+    use crate::hub::tool_rules::{merge, pushed};
 
     fn route(key: &str, rest: &str) -> HubRouteConfig {
         toml::from_str(&format!("key = '{key}'\n{rest}")).unwrap()
+    }
+
+    /// A push that says of a route what `route` does. Without `tool_rules_complete` it is an older
+    /// laptop's, which names only its blocked tools.
+    fn spec(route: &HubRouteConfig) -> PushRouteSpec {
+        let mut spec = serde_json::to_value(route).unwrap();
+        if route.tool_rules_complete {
+            spec["tool_rules"] = serde_json::to_value(route.tool_rules()).unwrap();
+        }
+        serde_json::from_value(spec).unwrap()
     }
 
     fn json(part: &impl serde::Serialize) -> serde_json::Value {
@@ -232,14 +299,14 @@ mod tests {
 
     /// The text after a push of `pushed`, merged as the Hub does it. It must load with each pushed
     /// route as merged and the rest as it was.
-    fn edit(text: &str, pushed: &[HubRouteConfig]) -> String {
+    fn edit(text: &str, routes: &[HubRouteConfig]) -> String {
         let before = HubConfig::parse_str(text).unwrap();
         let current = &before.routes;
         let merged = |p: &HubRouteConfig| match current.iter().find(|c| c.key == p.key) {
-            Some(prev) => merge_hub_route_cfg(prev, p),
-            None => p.clone(),
+            Some(prev) => merge(prev, &spec(p)),
+            None => pushed(&spec(p)),
         };
-        let changed = &pushed.iter().map(merged).collect::<Vec<_>>()[..];
+        let changed = &routes.iter().map(merged).collect::<Vec<_>>()[..];
         let out = with_routes(text, current, changed).unwrap();
         let loaded = HubConfig::parse_str(&out).unwrap();
         let after = &loaded.routes;
@@ -339,6 +406,49 @@ allow = ["eu"]
         );
         let before = HubConfig::parse_str(&text).unwrap();
         assert!(check_only_changed(&before, &[pushed], &out).is_err());
+    }
+
+    /// Rules are written in the operator's form, and what lets calls through goes when a push drops
+    /// it. A rule that is the same keeps its comments.
+    #[test]
+    fn a_push_writes_tool_rules() {
+        let text = "[[routes]]\nkey = \"ci\"\nurl = \"https://a.example\"\nallow_destructive = true # for now\n\n[routes.ungated_operations]\nold = [\"x\"]\n\n# Never prod.\n[[routes.argument_rules]]\nname = 'env' # ours\nargument = ['env']\nallow = ['test']\ntool = 'deploy'\n\n[[routes]]\nkey = \"b\"\nurl = \"https://b.example\"\n";
+        let rules = "url = 'https://a.example'
+tool_rules_complete = true
+gate_tools = ['send']
+ungated_operations.send = ['list']
+ungated_limits.send = { per_day = 9 }
+[[argument_rules]]
+name = 'env'
+argument = ['env']
+allow = ['test']
+tool = 'deploy'
+[[argument_rules]]
+name = 'region'
+argument = 'region'
+match = ['eu-*']";
+        let out = edit(text, &[route("ci", rules)]);
+        assert!(
+            out.contains("# Never prod.\n[[routes.argument_rules]]\nname = 'env' # ours\n"),
+            "{out}"
+        );
+        assert!(
+            !out.contains("allow_destructive") && !out.contains("old ="),
+            "{out}"
+        );
+        assert!(out.contains("tool_rules_complete = true"), "{out}");
+        assert_eq!(
+            HubConfig::parse_str(&out).unwrap().routes[0]
+                .argument_rules
+                .len(),
+            2
+        );
+        for text in [
+            "routes = [{ key = \"ci\", url = \"https://a.example\" }]\n",
+            "[[routes]]\nkey = \"other\"\nurl = \"https://b.example\"\n",
+        ] {
+            edit(text, &[route("ci", rules)]);
+        }
     }
 
     #[test]

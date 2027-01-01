@@ -215,6 +215,7 @@ async fn a_laptop_approval_for_one_user_never_releases_another() {
             needs: BTreeSet::new(),
             repo_scope_id: None,
             repo_budget_micros: None,
+            tool_routes: BTreeSet::new(),
             gate_wait_timeout: Some(Duration::from_secs(3)),
         })
         .unwrap();

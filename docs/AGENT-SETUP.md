@@ -191,8 +191,11 @@ for the named tools, so an agent can discover operations without a card. Leave
 a tool out if `{}` could run a default operation.
 
 `ungated_limits` caps those exempt calls per tool over a rolling minute and
-day. Past a cap, calls wait at the gate again rather than fail, until the
-window frees up. Counts are kept in memory, so restarting the daemon resets them.
+day. Past a cap, a call through `latch mcp` waits at the gate again until the
+window frees up. A program's own call is refused, as it can't wait for an
+approval. Counts are kept in memory: everything that goes through one daemon
+shares them, and a restart resets them. A `latch run` that uses a proxy of its
+own counts for itself, and so does a Hub.
 
 To limit what an argument may be, add a rule to the route:
 
@@ -211,10 +214,29 @@ passes. Patterns work as in [HUB.md](HUB.md#argument-rules).
 
 Without `tool`, a rule covers a query parameter of requests sent through
 `latch run`, optionally only for a `path` and `methods`. Each run uses the rules
-in place when it starts. A rule on a `tool` covers `latch mcp` calls only: a
-program that speaks MCP to the same server through `latch run` is not checked by
-it. Routes on a Hub use the Hub's own rules. An older latch ignores rules with at
-most a warning; set `min_version` if you rely on one.
+in place when it starts. Routes on a Hub use the Hub's own rules. An older latch
+ignores rules with at most a warning; set `min_version` if you rely on one.
+
+Every rule on a tool holds however it is called: through `latch mcp`, or by a
+program that sends its own `tools/call` through `latch run` or a Hub. But only
+`latch mcp` asks for approvals. A program's own call to a tool that needs one is
+refused: a person would have to approve a whole HTTP request, which could change
+before it is sent. Such a program must send each call alone, as plain UTF-8 JSON
+with no key twice. On a route with tool rules, or to an MCP server, latch
+refuses any body it can't read that way. A call is also refused if latch can't
+list the server's tools, as with servers that only speak the older SSE
+transport, or whose requests are signed for AWS: call those through `latch mcp`.
+
+`mcp = true` on a route says that it is an MCP server. Without it, latch goes by
+the route's URL: one with the word `mcp` in its host or path, or that ends in
+`/sse`. `latch login` and `latch import mcporter` set it where the URL does not
+show it, and leave a value that is there. If the URL is wrong about a plain API,
+set `mcp = false`; rules on tools still hold. On a route that is
+neither, latch checks a body only if all of it is a JSON-RPC `tools/call` that
+names a tool, or a batch with one. One without `jsonrpc` is held only to
+`require_env` and to `--block`. Latch does not look into compressed bodies, or
+several messages in a row. So if such a route does lead to an MCP server, set
+`mcp = true`.
 
 ### Expose only the tools a job needs
 

@@ -16,7 +16,8 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::cli::hub_ops::{
-    StopSignals, cmd_hub_gate, cmd_hub_init, cmd_hub_install_service, print_hub_usage,
+    StopSignals, cmd_hub_gate, cmd_hub_init, cmd_hub_install_service, print_hub_status,
+    print_hub_usage,
 };
 use crate::config::StatePaths;
 use crate::custody::crypto::{load_hub_master_key, load_or_create_master_key};
@@ -609,24 +610,8 @@ async fn cmd_hub_revoke(args: &[String]) -> ExitCode {
 async fn cmd_hub_ctl_simple(args: &[String], req: HubCtlRequest) -> ExitCode {
     let ctl_sock = resolve_hub_state_dir(args).join("hub-ctl.sock");
     match send_hub_ctl(&ctl_sock, &req).await {
-        Ok(HubCtlResponse::Status {
-            version,
-            protocol,
-            hub_pk_b64,
-            routes,
-            active_revocations,
-            pairing_stopped,
-        }) => {
-            if let Some(v) = version {
-                let p = protocol.unwrap_or(crate::compat::HUB_PROTOCOL_VERSION);
-                println!("version={v} (protocol v{p})");
-            }
-            println!("hub_pk={hub_pk_b64}");
-            println!("routes={}", routes.join(","));
-            println!("revoked_roots={active_revocations}");
-            if pairing_stopped {
-                println!("pairing=stopped (too many wrong codes; `hub pair` makes a new one)");
-            }
+        Ok(status @ HubCtlResponse::Status { .. }) => {
+            print_hub_status(status);
             ExitCode::SUCCESS
         }
         Ok(HubCtlResponse::Ok { message }) => {
