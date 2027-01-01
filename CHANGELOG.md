@@ -4,6 +4,17 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ## [Unreleased]
 
+## [0.4.0] - 2027-01-01
+
+### Upgrading from 0.3.0
+
+- **Run `latch up --setup` once on every machine after you update it.** The installed service then gives latch 60 seconds to stop, so a login that was just renewed is saved first. If you use only the service, run `latch up --install-agent` instead. On a Hub, write its unit again with `latch hub install-service`; for a Hub in a container, allow 60 seconds to stop, as [HUB.md](docs/HUB.md) shows.
+- **Backups no longer include logins.** `latch backup --move-oauth` now fails and changes nothing. Move a login with `latch send --move-oauth`. After a restore, sign in again to the routes `latch restore` names.
+- **A push no longer replaces a login that the Hub has.** Add `--replace` and name the route: `latch push <hub> <route> --replace`. Scripts that renew a Hub's login this way need the flag.
+- **Scripts:** `latch restore`, `latch receive` and `latch import mcporter` exit with 1 when they would have to ask about a new URL and nobody is there to answer.
+- **Known limit:** a script's running call to an HTTP MCP server can stay open for a while after its route is revoked (#290). See `latch revoke` below.
+- The state database and the formats sent between machines are the same as in 0.3.0, so machines and Hubs can be updated in any order. Update every laptop that pushes logins: a laptop on 0.3.0 can still replace a login that the Hub has.
+
 ### Changed
 - `latch backup` no longer takes `--move-oauth`: it fails before it writes or deletes anything. Two machines could restore the same archive and end the login on both (#189). Use `latch send --move-oauth` to move a login. `latch restore` leaves the logins of an older archive in the file, names their routes, and restores the rest. An API key that such an archive has as a login does not replace a login on this machine.
 - `latch restore` and `latch receive` ask before a key or login saved on this machine goes to a new URL. On no, the route keeps its URL. With nobody to ask, as in a script, it does too, and the command exits with 1. They show each URL as latch uses it, so a look-alike letter in a host appears as `xn--`.
