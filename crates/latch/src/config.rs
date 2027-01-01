@@ -1,7 +1,7 @@
 //! Global user configuration (`~/.latch/config.toml`) and runtime state paths.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use latch_kernel::{
     CanonicalPath, MethodMatcher, Policy, PolicyLayer, PolicyRule, RouteKey, RouteMatcher,
@@ -19,6 +19,9 @@ use crate::oidc::store::Staged;
 use crate::trust::{ScopeConfig, scope_pattern_matches};
 
 mod edit;
+mod paths;
+
+pub use paths::StatePaths;
 
 /// Configuration errors.
 #[derive(Debug, Error)]
@@ -48,77 +51,6 @@ pub enum ConfigError {
     InvalidLeaseChannel(String),
     #[error("invalid oidc_exchange: {0}")]
     InvalidOidc(String),
-}
-
-/// Canonical filesystem locations under `~/.latch/` (or `$LATCH_HOME` for isolated tests).
-#[derive(Debug, Clone)]
-pub struct StatePaths {
-    pub root: PathBuf,
-    pub config_file: PathBuf,
-    pub db_file: PathBuf,
-    pub ctl_sock: PathBuf,
-    pub data_sock: PathBuf,
-    pub lease_sock: PathBuf,
-    pub provider_sock: PathBuf,
-    pub lock_dir: PathBuf,
-    pub master_key_override: Option<PathBuf>,
-}
-
-impl StatePaths {
-    /// Resolves state paths from `LATCH_HOME` (if set) or `$HOME/.latch`.
-    pub fn resolve() -> Result<Self, ConfigError> {
-        let env_override_key = format!("{}_HOME", brand::APP_NAME.to_ascii_uppercase());
-        let root = if let Some(custom) = std::env::var_os(&env_override_key) {
-            PathBuf::from(custom)
-        } else {
-            let home = std::env::var_os("HOME").ok_or(ConfigError::NoHomeDir)?;
-            PathBuf::from(home).join(brand::CONFIG_DIR)
-        };
-        // Tests run debug builds. One that forgets its own home must fail, not use this one.
-        #[cfg(debug_assertions)]
-        if option_env!("HOME").is_some_and(|h| root == Path::new(h).join(brand::CONFIG_DIR)) {
-            return Err(ConfigError::BuildersHome(env_override_key));
-        }
-        let key_env = format!("{}_MASTER_KEY_FILE", brand::APP_NAME.to_ascii_uppercase());
-        let master_key_override = std::env::var_os(&key_env).map(PathBuf::from);
-        Ok(Self::from_root(root, master_key_override))
-    }
-
-    /// Builds paths rooted at `root`.
-    #[must_use]
-    pub fn from_root(root: PathBuf, master_key_override: Option<PathBuf>) -> Self {
-        Self {
-            config_file: root.join(brand::CONFIG_FILE),
-            db_file: root.join("state.db"),
-            ctl_sock: root.join(brand::CTL_SOCKET),
-            data_sock: root.join(brand::DATA_SOCKET),
-            lease_sock: root.join(brand::LEASE_SOCKET),
-            provider_sock: root.join(brand::PROVIDER_SOCKET),
-            lock_dir: root.join("locks"),
-            root,
-            master_key_override,
-        }
-    }
-
-    /// Cache of `on-demand` stdio tool lists (one `<route>.json` each).
-    #[must_use]
-    pub fn stdio_tool_cache_dir(&self) -> PathBuf {
-        self.root.join("cache").join("stdio-tools")
-    }
-
-    /// Ensures the state directory exists with `0700` permissions on Unix.
-    pub fn ensure_dirs(&self) -> Result<(), ConfigError> {
-        std::fs::create_dir_all(&self.root)?;
-        std::fs::create_dir_all(&self.lock_dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&self.root, std::fs::Permissions::from_mode(0o700));
-            let _ =
-                std::fs::set_permissions(&self.lock_dir, std::fs::Permissions::from_mode(0o700));
-        }
-        Ok(())
-    }
 }
 
 /// Top-level per-user config stored in `~/.latch/config.toml`.

@@ -747,14 +747,10 @@ pub(crate) fn resolve_hub_state_dir(args: &[String]) -> PathBuf {
     if let Some(dir) = flag_value(args, "--state-dir") {
         return PathBuf::from(dir);
     }
-    if let Ok(env_dir) = std::env::var(format!("{}_HUB_DIR", brand::APP_NAME.to_ascii_uppercase()))
-        && !env_dir.trim().is_empty()
-    {
-        return PathBuf::from(env_dir);
-    }
-    StatePaths::resolve()
-        .map(|p| p.root.join("hub"))
-        .unwrap_or_else(|_| PathBuf::from("./latch-hub"))
+    StatePaths::resolve_hub_dir().unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    })
 }
 
 fn read_passphrase(args: &[String]) -> Result<Zeroizing<String>, String> {

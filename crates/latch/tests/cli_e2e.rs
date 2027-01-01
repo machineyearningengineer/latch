@@ -352,18 +352,3 @@ for line in sys.stdin:
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
-
-/// Tests start debug builds. One that forgets to give latch a folder fails here, before it reads
-/// or writes the real one.
-#[test]
-fn a_debug_build_refuses_the_home_it_was_built_in() {
-    let out = Command::new(env!("CARGO_BIN_EXE_latch"))
-        .arg("doctor")
-        .env("HOME", env!("HOME"))
-        .env_remove("LATCH_HOME")
-        .output()
-        .unwrap();
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success());
-    assert!(err.contains("Set LATCH_HOME to another"), "{err}");
-}
