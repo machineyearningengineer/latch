@@ -293,7 +293,6 @@ pub(super) fn add_tasks_table(conn: &Connection) -> Result<(), StoreError> {
 }
 
 fn migrate(conn: &Connection, path: Option<&Path>, daemon_start: bool) -> Result<(), StoreError> {
-    conn.busy_timeout(std::time::Duration::from_secs(5))?;
     let current = check(conn, path, daemon_start)?;
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;

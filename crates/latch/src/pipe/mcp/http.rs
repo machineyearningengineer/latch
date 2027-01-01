@@ -30,7 +30,7 @@ use crate::upstream::{AuthorizedHttpClient, McpControl};
 mod body;
 mod cancel;
 pub(crate) use cancel::{
-    CANCEL_WAIT, Pending, drain_cancels, note_route_revoked, route_revokes, watch_route,
+    CANCEL_WAIT, Clearing, Pending, drain_cancels, note_route_revoked, route_revokes, watch_route,
 };
 mod reply;
 mod secrets;

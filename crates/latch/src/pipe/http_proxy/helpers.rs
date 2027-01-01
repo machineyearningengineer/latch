@@ -394,8 +394,9 @@ pub(crate) async fn send_last<R: std::future::Future>(
     }
 }
 
+/// Records it from now on. What this returns ends once it is recorded, if anything waits for that.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn record_http_audit(
+pub(super) fn record_http_audit(
     state: &HttpProxyState,
     lease_id: [u8; 16],
     route: &str,
@@ -405,7 +406,7 @@ pub(super) async fn record_http_audit(
     start: Instant,
     usage: TokenUsage,
     cost_micros: u64,
-) {
+) -> impl Future<Output = ()> + Send + use<> {
     let latency_us = i64::try_from(start.elapsed().as_micros()).unwrap_or(i64::MAX);
     let (db, principal_id) = (state.paths.db_file.clone(), state.owner_id);
     let (route, model) = (route.to_owned(), model.map(str::to_owned));
@@ -429,7 +430,6 @@ pub(super) async fn record_http_audit(
             pricing_ver: Some(&pricing),
         });
     })
-    .await;
 }
 
 pub(super) fn error_response(status: StatusCode, msg: &str) -> Response<ProxyBody> {

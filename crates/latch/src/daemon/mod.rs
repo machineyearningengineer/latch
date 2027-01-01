@@ -215,6 +215,7 @@ async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String
         } => {}
     }
 
+    let stopping = tokio::time::Instant::now();
     let _ = ctl_task.await;
     let _ = data_task.await;
     let _ = seam_task.await;
@@ -237,7 +238,8 @@ async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String
         }
     }
     // The next build would end a write that still waits for the store.
-    if !revoking::all_stored(revoking::STORE_WAIT).await {
+    let left = revoking::STORE_WAIT.saturating_sub(stopping.elapsed());
+    if !revoking::all_stored(left).await {
         eprintln!(
             "warning: a revoke or an audit record was still being stored when the daemon stopped"
         );

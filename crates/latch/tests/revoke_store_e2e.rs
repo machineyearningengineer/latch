@@ -3,121 +3,35 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::BTreeSet;
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use latch::config::{RouteConfig, StatePaths, UserConfig};
+use latch::config::StatePaths;
 use latch::custody::crypto::MasterKey;
-use latch::daemon::ipc::{CtlRequest, CtlResponse, send_ctl};
+use latch::daemon::ipc::{CtlRequest, send_ctl};
 use latch::daemon::wait_daemon_exit;
 use latch::pipe::http_proxy::{HttpProxyState, MintLeaseRequest, bind_http_proxy};
 use latch::run::build_http_policy;
-use latch::store::Store;
 use latch_kernel::RouteKey;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 #[path = "support/copy.rs"]
 mod copy;
+#[path = "support/held_store.rs"]
+mod held_store;
 #[path = "support/serve_env.rs"]
 mod serve_env;
+use held_store::{
+    Daemon, Held, becomes_revoked, config, ends, is_revoked, lease_request, mint, stream,
+};
 use serve_env::Env;
-
-/// Well under the 5 s the store waits for its lock.
-const SOON: Duration = Duration::from_secs(4);
-
-/// An upstream whose responses never end.
-fn endless() -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let mut stream = stream.unwrap();
-            std::thread::spawn(move || {
-                let mut head = BufReader::new(stream.try_clone().unwrap()).lines();
-                while head.next().is_some_and(|l| l.is_ok_and(|l| !l.is_empty())) {}
-                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
-                while stream.write_all(b"2\r\nhi\r\n").is_ok() {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-            });
-        }
-    });
-    url
-}
-
-/// Writes a config whose route `api` is an endless upstream.
-fn config(paths: &StatePaths) {
-    std::fs::create_dir_all(&paths.root).unwrap();
-    let mut config = UserConfig::default();
-    let route: RouteConfig = serde_json::from_value(serde_json::json!({
-        "kind": "http", "url": endless(), "allow_loopback": true,
-    }))
-    .unwrap();
-    config.routes.insert("api".to_owned(), route);
-    config.save(&paths.config_file).unwrap();
-}
-
-/// A connection that holds the store's lock, as another process might, until it is dropped.
-struct Held(rusqlite::Connection);
-
-impl Held {
-    fn new(db: &Path) -> Self {
-        let db = rusqlite::Connection::open(db).unwrap();
-        db.busy_timeout(Duration::from_secs(5)).unwrap();
-        db.execute_batch("BEGIN IMMEDIATE").unwrap();
-        Self(db)
-    }
-}
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        self.0.execute_batch("ROLLBACK").unwrap();
-    }
-}
-
-struct Daemon(std::process::Child);
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn is_revoked(db: &Path, lease: [u8; 16]) -> bool {
-    let row = Store::open(db).unwrap().get_lease(lease).unwrap().unwrap();
-    row.revoked_at_ms.is_some()
-}
-
-async fn becomes_revoked(db: &Path, lease: [u8; 16]) {
-    let start = Instant::now();
-    while !is_revoked(db, lease) {
-        assert!(start.elapsed() < SOON, "the revoke was never stored");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
-/// Opens a stream at `url`. What it returns resolves to when the stream ended.
-async fn stream(url: &str) -> JoinHandle<Instant> {
-    let mut response = reqwest::get(url).await.unwrap();
-    assert_eq!(response.status(), 200);
-    assert!(response.chunk().await.unwrap().is_some());
-    tokio::spawn(async move {
-        while let Ok(Some(_)) = response.chunk().await {}
-        Instant::now()
-    })
-}
-
-async fn ends(stream: JoinHandle<Instant>) -> Instant {
-    let end = tokio::time::timeout(SOON, stream).await;
-    end.expect("the stream outlived the revoke").unwrap()
-}
 
 async fn refused(url: &str) {
     let status = reqwest::get(url).await.unwrap().status();
@@ -252,6 +166,23 @@ async fn a_revoke_ends_every_stream_while_the_store_is_held() {
     }
 }
 
+/// One that has no answer yet: the client hears of the revoke before the audit log does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_still_waiting_for_its_answer_ends_at_once_too() {
+    let proxy = Proxy::start().await;
+    let (lease, path) = proxy.lease();
+    let silent = proxy.url(&format!("{}silent", path.strip_suffix('x').unwrap()));
+    let asked = tokio::spawn(async move { reqwest::get(silent).await.unwrap().status() });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!asked.is_finished());
+    let held = Held::new(&proxy.db());
+    let revoke = proxy.revoke(Revoke::Each, &[lease]).remove(0);
+    let answer = tokio::time::timeout(Duration::from_secs(1), asked).await;
+    assert_eq!(answer.expect("it waited for the store").unwrap(), 403);
+    drop(held);
+    revoke.await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_revoke_given_up_halfway_is_stored() {
     let proxy = Proxy::start().await;
@@ -370,27 +301,53 @@ async fn a_daemon_that_is_replaced_stores_the_revoke_first() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let socket = || std::fs::metadata(&paths.ctl_sock).map(|m| (m.ino(), m.ctime_nsec()));
-    let first = socket().unwrap();
-    copy::binary(&bin, &new);
-    std::fs::rename(&new, &bin).unwrap();
-    while socket().is_ok_and(|socket| socket == first) {
-        assert!(start.elapsed() < Duration::from_secs(60), "not replaced");
+    let replace = || {
+        let running = socket().unwrap();
+        copy::binary(&bin, &new);
+        std::fs::rename(&new, &bin).unwrap();
+        running
+    };
+    let mut running = replace();
+    let mut stopped_meanwhile = false;
+    while !stopped_meanwhile {
+        assert!(start.elapsed() < Duration::from_secs(120), "not replaced");
+        if socket().is_ok_and(|socket| socket != running) && up().await {
+            // Between two revokes. Once more.
+            running = replace();
+        }
+        // One it does not serve: a stream it has to end would put the replacement off.
         let (lease, _) = proxy.lease();
         let target = uuid::Uuid::from_bytes(lease).to_string();
+        let revoke = serde_json::to_string(&CtlRequest::Revoke { target }).unwrap() + "\n";
         let held = Held::new(&proxy.db());
-        let (sock, asked) = (paths.ctl_sock.clone(), Instant::now());
-        tokio::spawn(async move { send_ctl(&sock, &CtlRequest::Revoke { target }).await });
-        while asked.elapsed() < Duration::from_secs(1) {
+        // Sent once. A client sends it again if the daemon says it was already stopping.
+        let Ok(mut client) = UnixStream::connect(&paths.ctl_sock) else {
+            continue;
+        };
+        let (sent, asked) = (client.write_all(revoke.as_bytes()), Instant::now());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if sent.is_err() || !up().await {
+            continue;
+        }
+        while !stopped_meanwhile && asked.elapsed() < Duration::from_secs(1) {
             tokio::time::sleep(Duration::from_millis(50)).await;
-            if !up().await {
-                // It gives its replies two seconds, and the store its lock five.
-                tokio::time::sleep(Duration::from_millis(2500)).await;
-                break;
-            }
+            stopped_meanwhile = !up().await;
+        }
+        if stopped_meanwhile {
+            // It gives its replies two seconds, and the store its lock five.
+            tokio::time::sleep(Duration::from_millis(2500)).await;
         }
         assert!(!is_revoked(&proxy.db(), lease));
         drop(held);
         becomes_revoked(&proxy.db(), lease).await;
+        while !up().await {
+            assert!(
+                start.elapsed() < Duration::from_secs(120),
+                "it never came back"
+            );
+        }
+        // Else it was only slow to answer.
+        stopped_meanwhile &= socket().unwrap() != running;
     }
 }
 
@@ -418,34 +375,4 @@ async fn the_command_says_so_when_the_store_stays_held() {
     let out = env.run(&["revoke", "api"]);
     assert!(out.status.success());
     assert!(is_revoked(&paths.db_file, lease));
-}
-
-fn lease_request() -> CtlRequest {
-    CtlRequest::MintLease {
-        routes: vec!["api".to_owned()],
-        hub_alias: None,
-        budget_micros: None,
-        ttl_ms: 600_000,
-        needs: Vec::new(),
-        gate_paths: Vec::new(),
-        blocked_tools: Vec::new(),
-        allow_unpriced: true,
-        repo_scope: None,
-        repo_budget_micros: None,
-    }
-}
-
-/// A lease of the running daemon: its ID, as the command takes it too, and a URL on it.
-async fn mint(paths: &StatePaths) -> ([u8; 16], String, String) {
-    let CtlResponse::LeaseMinted {
-        lease_id,
-        token,
-        http_addr,
-    } = send_ctl(&paths.ctl_sock, &lease_request()).await.unwrap()
-    else {
-        unreachable!("no lease");
-    };
-    let lease = *uuid::Uuid::parse_str(&lease_id).unwrap().as_bytes();
-    let url = format!("http://{http_addr}/l/{token}/up/local/api/x");
-    (lease, lease_id, url)
 }

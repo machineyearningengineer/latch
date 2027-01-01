@@ -550,7 +550,8 @@ async fn dispatch_authorized_http<'frame>(
     let send_res = tokio::select! {
         biased;
         why = wait_ended(wait_revoked(&mut revoke_rx), expires) => {
-            record_http_audit(state, hop.lease_id().0, route.as_str(), model_name.as_deref(), Verdict::Deny, 499, start, TokenUsage::default(), 0).await;
+            // The client hears of it at once, however long that takes to record.
+            drop(record_http_audit(state, hop.lease_id().0, route.as_str(), model_name.as_deref(), Verdict::Deny, 499, start, TokenUsage::default(), 0));
             return error_response(StatusCode::FORBIDDEN, why);
         }
         res = BudgetReservation::send(reservation.as_mut(), builder) => res,

@@ -1,6 +1,6 @@
 //! Telling an HTTP MCP server a call it was sent is no longer wanted.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -86,6 +86,34 @@ pub(super) struct Abandoned {
 /// cancel never goes out after it, whatever the route kept in the store.
 static ROUTE_REVOKES: Mutex<Option<HashMap<String, watch::Sender<u64>>>> = Mutex::new(None);
 
+/// Routes whose revoke has yet to clear what the store keeps for them, such as a login, and how
+/// many such revokes run.
+static CLEARING: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
+
+/// Until this is dropped, nothing new on the route runs: it could still use what is being cleared.
+pub(crate) struct Clearing(String);
+
+impl Clearing {
+    /// Started before the route is marked revoked: what watches it is then either cut by that or
+    /// refused by this.
+    pub(crate) fn start(route: &str) -> Self {
+        *lock(&CLEARING).entry(route.to_owned()).or_default() += 1;
+        Self(route.to_owned())
+    }
+}
+
+impl Drop for Clearing {
+    fn drop(&mut self) {
+        let mut clearing = lock(&CLEARING);
+        if let Some(n) = clearing.get_mut(&self.0) {
+            *n -= 1;
+            if *n == 0 {
+                clearing.remove(&self.0);
+            }
+        }
+    }
+}
+
 /// How many times `route` was revoked in this process.
 pub(crate) fn route_revokes(route: &str) -> u64 {
     lock(&ROUTE_REVOKES)
@@ -106,14 +134,18 @@ pub(crate) fn note_route_revoked(route: &str) -> bool {
     count.receiver_count() > 0
 }
 
-/// Changes once `route` is revoked in this process after this. For configured routes only: each
-/// name asked for is kept.
+/// Changes once `route` is revoked in this process after this, and has changed already while a
+/// revoke of it runs. For configured routes only: each name asked for is kept.
 pub(crate) fn watch_route(route: &str) -> watch::Receiver<u64> {
-    lock(&ROUTE_REVOKES)
+    let mut revoked = lock(&ROUTE_REVOKES)
         .get_or_insert_with(HashMap::new)
         .entry(route.to_owned())
         .or_default()
-        .subscribe()
+        .subscribe();
+    if lock(&CLEARING).contains_key(route) {
+        revoked.mark_changed();
+    }
+    revoked
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

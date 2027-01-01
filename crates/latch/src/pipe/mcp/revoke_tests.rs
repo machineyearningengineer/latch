@@ -11,6 +11,7 @@ use super::*;
 use crate::custody::OAuthTokenSet;
 use crate::pipe::mcp::http::pin_tests::{result_of, serve};
 use crate::pipe::mcp::session::{SessionGrant, SessionKey};
+use crate::pipe::revoking;
 
 #[path = "../../../tests/support/held_server.rs"]
 mod held_server;
@@ -224,6 +225,24 @@ async fn revoke_ends_a_call_while_the_store_is_held() {
     db.execute_batch("ROLLBACK").unwrap();
     outcome_unknown(running).await;
     assert!(soon(revoke).await.unwrap().unwrap());
+}
+
+/// Also once its login is cleared, and before it clears what was pinned since.
+#[tokio::test]
+async fn a_process_that_ends_waits_for_all_of_a_revoke() {
+    let fix = Fixture::stdio(DIRECT, KEPT);
+    let db = rusqlite::Connection::open(fix.root.join("state.db")).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let (router, route) = (Arc::clone(&fix.router), fix.route.clone());
+    let revoke = tokio::spawn(async move { router.revoke_route(&route).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The second cut needs this.
+    let catalog = fix.router.catalog.lock().await;
+    db.execute_batch("ROLLBACK").unwrap();
+    assert!(!revoking::all_stored(Duration::from_secs(1)).await);
+    assert!(!revoke.is_finished());
+    drop(catalog);
+    soon(revoke).await.unwrap().unwrap();
 }
 
 /// A server started for one call is in no pool, and is stopped all the same.
