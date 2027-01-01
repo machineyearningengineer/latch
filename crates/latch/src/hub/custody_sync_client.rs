@@ -406,7 +406,7 @@ fn push_specs(
             };
             if let Some(ref txt) = unsealed
                 && a.parsed_kind() == Some(RouteKind::ApiKey)
-                && let Ok(parsed_key) = serde_json::from_str::<crate::add::ApiKeySecret>(txt)
+                && let Ok(parsed_key) = serde_json::from_str::<crate::custody::ApiKeySecret>(txt)
             {
                 auth_header = Some(parsed_key.header_name);
                 auth_prefix = Some(parsed_key.header_prefix);

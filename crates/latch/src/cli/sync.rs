@@ -11,9 +11,10 @@ use latch_kernel::brand;
 use zeroize::Zeroizing;
 
 use super::revoke::HANDOFF_DIR;
-use crate::add::{ApiKeySecret, read_hidden_tty_secret};
+use crate::add::read_hidden_tty_secret;
 use crate::cli::hub::flag_value;
 use crate::config::{RouteConfig, StatePaths, UserConfig};
+use crate::custody::ApiKeySecret;
 use crate::custody::crypto::load_or_create_master_key;
 use crate::custody::moving::NotMoved;
 use crate::custody::new_url::shown;

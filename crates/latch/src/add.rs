@@ -1,81 +1,20 @@
 //! Secret ingestion (`latch add <name>` and `latch add --from-env .env [--shred]`).
 
 use std::collections::HashSet;
-use std::io::{BufRead, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 
 use latch_kernel::RouteKey;
-use serde::{Deserialize, Serialize};
-use thiserror::Error;
 use zeroize::Zeroizing;
 
-use crate::config::{ConfigError, RouteConfig, StatePaths, UserConfig};
-use crate::custody::CustodyError;
+use crate::config::{RouteConfig, StatePaths, UserConfig};
 use crate::custody::crypto::MasterKey;
-use crate::custody::new_url::{ConfigLock, LockError, save_config};
+pub use crate::custody::new_url::AddError;
+use crate::custody::new_url::{ConfigLock, save_config};
 use crate::custody::oauth::now_unix_ms;
+use crate::custody::{ApiKeySecret, read_hidden_tty};
 use crate::presets::PresetRegistry;
-use crate::store::{Store, StoreError, UpsertAccount};
-
-/// Errors raised during `latch add`.
-#[derive(Debug, Error)]
-pub enum AddError {
-    #[error("invalid route name '{0}': {1}")]
-    InvalidRoute(String, String),
-    #[error("empty secret provided")]
-    EmptySecret,
-    #[error("missing --url or --preset for route '{0}'")]
-    MissingEndpoint(String),
-    #[error("unknown preset '{0}'")]
-    UnknownPreset(String),
-    /// Without the URL, which can have a secret in it.
-    #[error("invalid URL: {0}")]
-    InvalidUrl(String),
-    #[error("no matching environment variable for route '{0}' in {1}")]
-    MissingEnvVar(String, String),
-    #[error("io error: {0}")]
-    Io(#[from] std::io::Error),
-    #[error(transparent)]
-    Locked(#[from] LockError),
-    #[error("config error: {0}")]
-    Config(#[from] ConfigError),
-    #[error(
-        "config error: {saving}. The credential of {routes} is lost too: it was deleted first, and could not be put back ({why}). Enter its key again, or log in again"
-    )]
-    NotPutBack {
-        saving: Box<ConfigError>,
-        routes: String,
-        why: Box<StoreError>,
-    },
-    /// The daemon runs and does not answer. Nothing was changed.
-    #[error(
-        "the running daemon does not answer ({0}), so nothing was changed. It may be starting or stopping: try again shortly. If it still does not answer, run: {app} up --restart",
-        app = latch_kernel::brand::APP_NAME
-    )]
-    DaemonStuck(String),
-    /// The config was saved, and then the credential could not be stored.
-    #[error("{0}")]
-    NotStored(String),
-    #[error("store error: {0}")]
-    Store(#[from] StoreError),
-    #[error("custody error: {0}")]
-    Custody(#[from] CustodyError),
-}
-
-/// Sealed API key payload stored in `account_secrets.ciphertext` for `kind = "api-key"` routes.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ApiKeySecret {
-    pub value: String,
-    pub header_name: String,
-    pub header_prefix: String,
-}
-
-impl ApiKeySecret {
-    /// Whether an unsealed secret is an API key as `latch add` stores it.
-    pub(crate) fn is_in(secret: &[u8]) -> bool {
-        serde_json::from_slice::<Self>(secret).is_ok()
-    }
-}
+use crate::store::{Store, UpsertAccount};
 
 /// Options for adding a single API-key HTTP route.
 #[derive(Debug, Clone)]
@@ -241,62 +180,9 @@ pub fn add_api_key_route(
     Ok(())
 }
 
-/// Prompts for an API key on an interactive TTY with terminal echo disabled,
-/// unconditionally restoring echo on drop/error and zeroizing the read buffer.
+/// Prompts for an API key: see [`read_hidden_tty`].
 pub fn read_hidden_tty_secret(route_name: &str) -> std::io::Result<Zeroizing<String>> {
     read_hidden_tty(&format!("API key for {route_name}"))
-}
-
-/// As [`read_hidden_tty_secret`], for any secret `label` names.
-pub(crate) fn read_hidden_tty(label: &str) -> std::io::Result<Zeroizing<String>> {
-    struct EchoGuard {
-        disabled: bool,
-    }
-
-    impl Drop for EchoGuard {
-        fn drop(&mut self) {
-            if self.disabled {
-                let _ = set_tty_echo(true);
-            }
-        }
-    }
-
-    let mut stderr = std::io::stderr();
-    write!(stderr, "{label} (input hidden): ")?;
-    stderr.flush()?;
-
-    let disabled = set_tty_echo(false).is_ok();
-    let _guard = EchoGuard { disabled };
-
-    let mut raw = Zeroizing::new(String::new());
-    let mut reader = std::io::BufReader::new(std::io::stdin().lock());
-    reader.read_line(&mut raw)?;
-    drop(_guard);
-
-    let _ = writeln!(stderr);
-    let _ = stderr.flush();
-    Ok(raw)
-}
-
-#[cfg(unix)]
-fn set_tty_echo(enable: bool) -> std::io::Result<()> {
-    let tty = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/tty")?;
-    let flag = if enable { "echo" } else { "-echo" };
-    let status = crate::process::scrubbed_command("stty", Vec::<(&str, &str)>::new())
-        .map_err(std::io::Error::other)?
-        .arg(flag)
-        .stdin(std::process::Stdio::from(tty))
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(std::io::Error::other("stty failed to toggle terminal echo"))
-    }
 }
 
 #[cfg(not(unix))]

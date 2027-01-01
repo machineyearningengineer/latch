@@ -14,8 +14,8 @@ use latch_kernel::Verdict;
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
 
-use crate::add::ApiKeySecret;
 use crate::config::{RouteConfig, UserConfig};
+use crate::custody::ApiKeySecret;
 use crate::custody::oauth::now_unix_ms;
 use crate::pipe::http_proxy::HttpProxyState;
 use crate::pipe::mcp::protocol::parse_sse_events;
