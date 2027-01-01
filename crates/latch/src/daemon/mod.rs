@@ -33,11 +33,11 @@ use crate::config::StatePaths;
 use crate::custody::crypto::load_or_create_master_key;
 use crate::daemon::ipc::{CtlRequest, CtlResponse, DataRequest};
 use crate::gate::parse_gate_id;
+use crate::pipe::build_http_policy;
 use crate::pipe::http_proxy::{HttpProxyState, MintLeaseRequest, bind_http_proxy};
 use crate::pipe::mcp::McpRouter;
 use crate::pipe::revoking;
 use crate::process::{bind_private_socket, peer_pid};
-use crate::run::build_http_policy;
 use crate::store::Store;
 
 /// Runs the local daemon until shutdown is requested via `ctl.sock` or `SIGINT`/`SIGTERM`.

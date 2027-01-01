@@ -3,12 +3,15 @@
 use serde::{Deserialize, Serialize};
 
 pub mod dpop;
+mod http_policy;
 pub mod http_proxy;
 pub mod mcp;
 pub(crate) mod revoking;
 pub mod spake2;
 pub mod tls;
 pub mod tunnel;
+
+pub use http_policy::build_http_policy;
 
 /// Live active lease entry shown in `latch top`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
