@@ -4,7 +4,7 @@ use url::Url;
 
 use super::relay::person;
 use crate::action_card::escape_controls;
-use crate::config::StatePaths;
+use crate::config::{StatePaths, UserConfig};
 use crate::custody::is_yes;
 use crate::local_clone::LocalRestoreReport;
 
@@ -46,7 +46,8 @@ pub(super) fn ask(paths: &StatePaths, report: &mut LocalRestoreReport, as_json: 
         } else {
             settled = false;
         }
-        if new.is_here {
+        let config = UserConfig::load(&paths.config_file);
+        if config.is_ok_and(|config| config.routes.contains_key(&new.route)) {
             eprintln!("  '{route}' stays as it is here");
         } else {
             eprintln!("  '{route}' is left out, as the config here does not have it");
