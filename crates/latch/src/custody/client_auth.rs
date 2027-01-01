@@ -279,39 +279,30 @@ impl TokenError {
             text.push_str(": ");
             text.push_str(detail);
         }
-        without_secrets(text, client_id, client_secret, others)
+        if let Some(secret) = client_secret {
+            let pair = Zeroizing::new(format!(
+                "{}:{}",
+                form_encode(client_id).as_str(),
+                form_encode(secret).as_str()
+            ));
+            let basic = Zeroizing::new(STANDARD.encode(pair.as_bytes()));
+            text = text.replace(basic.as_str(), "[redacted]");
+        }
+        let secrets: Vec<_> = client_secret.iter().chain(others).copied().collect();
+        repeated(text, &secrets)
     }
 
-    /// The provider's error code alone, as [`Self::describe`] would write it.
-    pub(crate) fn code(
-        &self,
-        client_id: &str,
-        client_secret: Option<&str>,
-        others: &[&str],
-    ) -> String {
-        let code = without_secrets(self.error.clone(), client_id, client_secret, others);
-        code.chars().take(MAX_CODE_CHARS).collect()
+    /// The provider's error code, if it is written as one and is no part of any of `secrets`,
+    /// nor holds one. What a provider may repeat of a request in another spelling is not.
+    pub(crate) fn code(&self, secrets: &[&str]) -> Option<String> {
+        let code = self.error.as_str();
+        let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
+        let secret = |s: &&str| !s.is_empty() && (s.contains(code) || code.contains(*s));
+        let good = (1..=MAX_CODE_CHARS).contains(&code.len())
+            && code.chars().all(plain)
+            && !secrets.iter().any(secret);
+        good.then(|| code.to_owned())
     }
-}
-
-/// `text` without the client's secret or any of `others`, in any form they were sent in.
-fn without_secrets(
-    mut text: String,
-    client_id: &str,
-    client_secret: Option<&str>,
-    others: &[&str],
-) -> String {
-    if let Some(secret) = client_secret {
-        let pair = Zeroizing::new(format!(
-            "{}:{}",
-            form_encode(client_id).as_str(),
-            form_encode(secret).as_str()
-        ));
-        let basic = Zeroizing::new(STANDARD.encode(pair.as_bytes()));
-        text = text.replace(basic.as_str(), "[redacted]");
-    }
-    let secrets: Vec<_> = client_secret.iter().chain(others).copied().collect();
-    repeated(text, &secrets)
 }
 
 /// A provider's `text` as latch repeats it: short, and without `secrets` or control characters.

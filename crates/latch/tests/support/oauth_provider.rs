@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
@@ -52,6 +53,10 @@ pub struct Rules {
     pub no_refresh_token: bool,
     /// The status and body of every answer to a refresh.
     pub on_refresh: Option<(u16, &'static str)>,
+    /// Hangs up on a refresh without an answer.
+    pub hangs_up: bool,
+    /// Is an MCP server too, whose one tool answers every call with 401.
+    pub refuses_calls: bool,
 }
 
 /// What the provider saw at its token endpoint: the form, and the Authorization header.
@@ -62,6 +67,8 @@ pub struct Provider {
     pub rules: Arc<Mutex<Rules>>,
     pub seen: Arc<Mutex<Seen>>,
     pub challenge: Arc<Mutex<String>>,
+    /// How many `tools/call` it was sent.
+    pub calls: Arc<AtomicUsize>,
 }
 
 pub fn refused(form: &HashMap<String, String>, auth: Option<&str>, rules: &Rules) -> bool {
@@ -88,7 +95,9 @@ pub async fn provider(rules: Rules) -> Provider {
         rules: Arc::new(Mutex::new(rules)),
         seen: Arc::default(),
         challenge: Arc::default(),
+        calls: Arc::default(),
     };
+    let calls = Arc::clone(&provider.calls);
     let (rules, seen, challenge) = (
         Arc::clone(&provider.rules),
         Arc::clone(&provider.seen),
@@ -176,6 +185,9 @@ pub async fn provider(rules: Rules) -> Provider {
                         given => given,
                     };
                     seen.lock().unwrap().push((form, auth));
+                    if refresh && rules.hangs_up {
+                        continue;
+                    }
                     if let Some((status, body)) = on_refresh {
                         let _ = sock.write_all(response(status, body).as_bytes()).await;
                         continue;
@@ -213,6 +225,27 @@ pub async fn provider(rules: Rules) -> Provider {
                             tokens[key] = value.into();
                         }
                         (200, tokens)
+                    }
+                }
+                "/mcp" if rules.refuses_calls && !body.is_empty() => {
+                    let ask: serde_json::Value = serde_json::from_str(&body).unwrap();
+                    let result = match ask["method"].as_str().unwrap() {
+                        "initialize" => serde_json::json!({
+                            "protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "mock", "version": "1"},
+                        }),
+                        "tools/list" => serde_json::json!({"tools": [{
+                            "name": "read", "inputSchema": {"type": "object"},
+                            "annotations": {"readOnlyHint": true},
+                        }]}),
+                        _ => serde_json::Value::Null,
+                    };
+                    if ask["method"] == "tools/call" {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        (401, serde_json::json!({}))
+                    } else {
+                        let answer = serde_json::json!({"jsonrpc": "2.0", "id": ask["id"], "result": result});
+                        (200, answer)
                     }
                 }
                 _ => (404, serde_json::json!({})),

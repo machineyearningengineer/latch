@@ -376,7 +376,8 @@ fn decode_tokens(
 ) -> Result<OAuthTokenSet, CustodyError> {
     let raw = master_key.unseal(&account_id, ciphertext)?;
     serde_json::from_slice(raw.as_slice())
-        .map_err(|e| CustodyError::OAuth(format!("stored token decode failed: {e}")))
+        // The parser's error can quote a token.
+        .map_err(|_| CustodyError::OAuth("the stored login can't be read".to_owned()))
 }
 
 async fn execute_refresh(
@@ -412,10 +413,11 @@ async fn execute_refresh(
         &current.token_endpoint_auth_method,
     );
 
-    let resp = request
-        .send()
-        .await
-        .map_err(|e| CustodyError::Http(format!("token refresh failed: {e}")))?;
+    let no_answer = || CustodyError::NotRenewed {
+        route_key: route_key.to_owned(),
+        why: NotRenewed::NoAnswer,
+    };
+    let resp = request.send().await.map_err(|_| no_answer())?;
 
     let status = resp.status();
     let body = resp.text().await;
@@ -423,26 +425,21 @@ async fn execute_refresh(
         Ok(body) => body,
         // The status says enough.
         Err(_) if !status.is_success() => String::new(),
-        Err(e) => {
-            return Err(CustodyError::Http(format!("refresh body read failed: {e}")));
-        }
+        Err(_) => return Err(no_answer()),
     });
     let refusal = TokenError::parse(&raw_body);
     if !status.is_success() || refusal.is_some() {
-        let id = &current.client_id;
-        let secret = current.client_secret.as_deref();
-        let others = [refresh_token, &current.access_token];
-        let said = refusal.as_ref().map_or_else(Default::default, |e| {
-            (
-                Some(e.code(id, secret, &others)),
-                e.describe(id, secret, &others),
-            )
-        });
+        let secrets = [
+            refresh_token,
+            &current.access_token,
+            current.client_secret.as_deref().unwrap_or_default(),
+            current.resource.as_deref().unwrap_or_default(),
+        ];
         return Err(renewal::refused(
             route_key,
             status.as_u16(),
             refusal.as_ref(),
-            said,
+            &secrets,
         ));
     }
     // A parser's error can quote the answer, and so a token in it.

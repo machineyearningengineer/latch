@@ -11,6 +11,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::process::{Command, Output};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use latch::custody::crypto::load_or_create_master_key;
@@ -107,7 +108,6 @@ async fn a_login_stored_by_an_older_build_is_renewed_as_before() {
     );
 }
 
-/// The access token's text and the refresh token's are in no answer latch repeats.
 #[tokio::test]
 async fn a_failed_refresh_says_why_and_doctor_names_the_route() {
     // (status, answer, whether only a login helps, what is said of it)
@@ -132,7 +132,7 @@ async fn a_failed_refresh_says_why_and_doctor_names_the_route() {
         ),
         // Codes latch doesn't know, and none: as before.
         (400, r#"{"error":"odd"}"#, true, "HTTP 400, odd"),
-        (401, "", true, "HTTP 401, no error code"),
+        (401, "", true, "HTTP 401, no usable error code"),
         // The request is at fault, or the provider.
         (
             400,
@@ -158,21 +158,19 @@ async fn a_failed_refresh_says_why_and_doctor_names_the_route() {
             false,
             "HTTP 429, rate_exceeded",
         ),
-        (503, "<html>", false, "HTTP 503, no error code"),
+        (503, "<html>", false, "HTTP 503, no usable error code"),
         (
             200,
             r#"{"error":"server_error"}"#,
             false,
             "HTTP 200, server_error",
         ),
-        // Never repeated.
         (
-            400,
-            r#"{"error":"at-1 rt-1"}"#,
-            true,
-            "HTTP 400, [redacted] [redacted]",
+            200,
+            r#"{"access_token":["at-9"]}"#,
+            false,
+            "answer can't be read",
         ),
-        (200, r#"{"access_token":["at-9"]}"#, false, "no token in it"),
     ] {
         let p = provider(Rules::default()).await;
         let m = machine(&p, "/mcp");
@@ -180,48 +178,180 @@ async fn a_failed_refresh_says_why_and_doctor_names_the_route() {
         assert_eq!(doctor(&m), "");
 
         p.rules.lock().unwrap().on_refresh = Some((status, body));
-        let err = m.refresh().await.unwrap_err();
-        let needs_login = matches!(err, CustodyError::AuthRequired { .. });
-        assert_eq!(needs_login, login, "{body}: {err}");
-        let err = err.to_string();
-        let told = doctor(&m);
-        for text in [&err, &told] {
-            assert!(text.contains(said), "{body}: {text}");
-            assert!(text.contains("latch login google"), "{text}");
-            assert!(!text.contains("at-") && !text.contains("rt-"), "{text}");
-            assert_eq!(
-                text.contains("if this goes on") || text.contains("If this goes on"),
-                !login
-            );
-        }
+        let told = failed(&m, login).await;
+        assert!(told.iter().all(|text| text.contains(said)), "{told:?}");
+        assert!(!told.concat().contains("at-9"), "{told:?}");
 
         // Once it is renewed, by any build, or signed in again, there is nothing to say.
         p.rules.lock().unwrap().on_refresh = None;
         m.refresh().await.unwrap();
         assert_eq!(doctor(&m), "");
     }
-}
 
-#[tokio::test]
-async fn a_login_without_a_refresh_token_is_told_apart() {
     let p = provider(Rules {
-        no_refresh_token: true,
+        hangs_up: true,
         ..Rules::default()
     })
     .await;
     let m = machine(&p, "/mcp");
     m.login(&p, None, None).await.unwrap();
+    let told = failed(&m, false).await;
+    assert!(
+        told.iter().all(|text| text.contains("did not answer")),
+        "{told:?}"
+    );
+}
+
+/// What the caller and `latch doctor` are told of a refresh that fails.
+async fn failed(m: &Machine, login: bool) -> [String; 2] {
     let err = m.refresh().await.unwrap_err();
-    let why = Some(NotRenewed::NoRefreshToken);
-    assert!(matches!(&err, CustodyError::AuthRequired { why: w, .. } if *w == why));
-    for text in [err.to_string(), doctor(&m)] {
+    let needs_login = matches!(err, CustodyError::AuthRequired { .. });
+    assert_eq!(needs_login, login, "{err}");
+    let told = [err.to_string(), doctor(m)];
+    for text in &told {
+        assert!(text.contains("latch login google"), "{text}");
+        let may_be_good = text.to_lowercase().contains("if this goes on");
+        assert_eq!(may_be_good, !login, "{text}");
+    }
+    told
+}
+
+/// A provider may repeat what it was sent, in whatever spelling and field. Of its words only a
+/// plain error code is repeated, so the tokens, the client's secret and a key in the route's URL
+/// are not.
+#[tokio::test]
+async fn nothing_a_provider_repeats_of_a_refresh_is_told() {
+    let mut echoes = Vec::new();
+    for echo in [
+        "1//0gSECRET+x=",
+        "1%2f%2f0gSECRET%2Bx%3D",
+        r"1\/\/0gSECRET+x=",
+        "1//0gSECRET x=",
+        "0gSECRET",
+        "plainSECRETtoken",
+        "plainSECRET",
+        "x-plainSECRETtoken",
+        "hushSECRET",
+        "http://h/mcp?key=qSECRET",
+        "qSECRET",
+    ] {
+        echoes.push(format!(r#"{{"error":"{echo}"}}"#));
+        echoes.push(format!(
+            r#"{{"error":"invalid_target","error_description":"no {echo}"}}"#
+        ));
+    }
+    for body in echoes {
+        let p = provider(Rules::default()).await;
+        let m = machine(&p, "/mcp?key=qSECRET");
+        m.login(&p, None, None).await.unwrap();
+        store(&m, |tokens| {
+            tokens.refresh_token = Some("1//0gSECRET+x=".to_owned());
+            tokens.access_token = "plainSECRETtoken".to_owned();
+            tokens.client_secret = Some("hushSECRET".to_owned());
+        });
+        p.rules.lock().unwrap().on_refresh = Some((400, String::leak(body.clone())));
+        let told = failed(&m, !body.contains("invalid_target")).await;
+        assert!(!told.concat().contains("SECRET"), "{body}: {told:?}");
+        let db = std::fs::read(&m.paths.db_file).unwrap();
+        let wal = std::fs::read(m.paths.db_file.with_extension("db-wal")).unwrap_or_default();
+        let kept = String::from_utf8_lossy(&[db, wal].concat()).into_owned();
+        assert!(kept.contains("the provider refused the refresh"));
+        // The route's own URL is in the database as part of its config.
         assert!(
-            text.contains("the provider gave no refresh token"),
-            "{text}"
+            !kept.replace("/mcp?key=qSECRET", "").contains("SECRET"),
+            "{body}"
         );
     }
-    // Nothing was asked of the provider.
-    assert_eq!(p.seen.lock().unwrap().len(), 1);
+}
+
+/// The call is not sent again, and its caller learns why the login was not renewed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_answered_401_says_why_the_login_was_not_renewed() {
+    for (rules, exit, said) in [
+        (
+            Rules {
+                on_refresh: Some((400, r#"{"error":"invalid_grant"}"#)),
+                ..Rules::default()
+            },
+            10,
+            "HTTP 400, invalid_grant",
+        ),
+        (
+            Rules {
+                on_refresh: Some((400, r#"{"error":"invalid_request"}"#)),
+                ..Rules::default()
+            },
+            1,
+            "HTTP 400, invalid_request",
+        ),
+        (
+            Rules {
+                hangs_up: true,
+                ..Rules::default()
+            },
+            1,
+            "did not answer",
+        ),
+        // Renewed, for the next call.
+        (Rules::default(), 10, "authentication required"),
+    ] {
+        let p = provider(Rules {
+            refuses_calls: true,
+            ..rules
+        })
+        .await;
+        let m = machine(&p, "/mcp");
+        m.login(&p, None, None).await.unwrap();
+        let out = latch(&m, &["mcp", "call", "google.read"]);
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(exit), "{err}");
+        let last = err.lines().last().unwrap();
+        assert!(last.starts_with("error: ") && last.contains(said), "{err}");
+        assert_eq!(p.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(p.seen.lock().unwrap().len(), 2, "one login, one refresh");
+    }
+}
+
+/// A parser's error quotes what it can't read.
+#[tokio::test]
+async fn a_sign_in_answer_that_cannot_be_read_is_not_quoted() {
+    let p = provider(Rules {
+        extra: Some(("expires_in", "at-SECRET")),
+        ..Rules::default()
+    })
+    .await;
+    let m = machine(&p, "/mcp");
+    let err = m.login(&p, None, None).await.unwrap_err().to_string();
+    assert!(
+        err.contains("can't be read") && !err.contains("SECRET"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn a_login_without_a_refresh_token_is_told_apart() {
+    for rules in [
+        Rules {
+            no_refresh_token: true,
+            ..Rules::default()
+        },
+        Rules {
+            extra: Some(("refresh_token", "")),
+            ..Rules::default()
+        },
+    ] {
+        let p = provider(rules).await;
+        let m = machine(&p, "/mcp");
+        m.login(&p, None, None).await.unwrap();
+        for text in failed(&m, true).await {
+            assert!(
+                text.contains("the provider gave no refresh token"),
+                "{text}"
+            );
+        }
+        // Nothing was asked of the provider.
+        assert_eq!(p.seen.lock().unwrap().len(), 1);
+    }
 }
 
 /// Logged without `RUST_LOG`, and once: an agent may try again and again.
@@ -266,14 +396,14 @@ fn result(renewed: Result<Vec<u8>, CustodyError>) -> String {
             CustodyError::AuthRequired { why: Some(why), .. }
             | CustodyError::NotRenewed { why, .. },
         ) => match why {
-            NotRenewed::Refused { status, code, .. } => {
-                let code = code.unwrap_or_else(|| "no error code".to_owned());
+            NotRenewed::Refused { status, code } => {
+                let code = code.unwrap_or_else(|| "no usable error code".to_owned());
                 format!("refused, HTTP {status}, {code}")
             }
             NotRenewed::NoRefreshToken => "not tried, as there is no refresh token".to_owned(),
-            NotRenewed::Unusable => "answered without a token".to_owned(),
+            NotRenewed::NoAnswer => "no answer".to_owned(),
+            NotRenewed::Unusable => "answered without a usable token".to_owned(),
         },
-        Err(CustodyError::Http(_)) => "no answer".to_owned(),
         Err(_) => "not sent".to_owned(),
     }
 }
