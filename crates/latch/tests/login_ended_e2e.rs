@@ -157,7 +157,7 @@ async fn an_ended_login_is_told_once_until_someone_signs_in() {
     agent.call("send_mail");
     net.mail.down.store(false, Ordering::SeqCst);
     phone.no_push().await;
-    assert_eq!(phone.logins().await, [login.clone()]);
+    assert_eq!(phone.logins().await, std::slice::from_ref(&login));
     let doctor = net.latch("home", &["doctor"]).1;
     assert!(
         doctor.contains("HTTP 400, invalid_grant (run: latch login mail)"),

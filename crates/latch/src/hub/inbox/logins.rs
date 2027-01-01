@@ -98,9 +98,9 @@ mod tests {
         // Until a push reached someone, the next goes a minute later; then none.
         let announced = |now| to_announce(&*state, &store, now).unwrap();
         let id = listed[0]["id"].as_str().unwrap().to_owned();
-        assert_eq!(announced(5), [id.clone()]);
+        assert_eq!(announced(5), std::slice::from_ref(&id));
         assert!(announced(4 + LOGIN_RETRY_MS).is_empty());
-        assert_eq!(announced(5 + LOGIN_RETRY_MS), [id.clone()]);
+        assert_eq!(announced(5 + LOGIN_RETRY_MS), std::slice::from_ref(&id));
         store.login_notice_sent(&id).unwrap();
         let later = 5 + 100 * crate::store::inbox::NOTIFIED_KEEP_MS;
         store.mark_inbox_notified("another", later).unwrap();
