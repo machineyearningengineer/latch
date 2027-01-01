@@ -17,7 +17,7 @@ use crate::daemon::ipc::{CtlRequest, CtlResponse, is_daemon_alive, send_ctl};
 pub use crate::pipe::build_http_policy;
 use crate::pipe::http_proxy::{HttpProxyState, MintLeaseRequest, bind_http_proxy};
 use crate::pipe::tunnel::load_sealed_hub_session;
-use crate::presets::PresetRegistry;
+use crate::presets::{PresetRegistry, base_url_env};
 use crate::process::{Ended, scoped_run_command, wait_through_signals};
 use crate::store::Store;
 use crate::trust::{RepoManifest, compose_narrowing_scopes, verify_repo_if_present};
@@ -273,8 +273,7 @@ pub async fn execute_run(paths: &StatePaths, opts: RunOptions) -> Result<ExitCod
 
     for route in &effective_routes {
         let proxy_base = format!("http://{http_addr}/l/{token}/up/{target_hub}/{route}");
-        let route_env_prefix = route.to_ascii_uppercase().replace('-', "_");
-        extra_env.push((format!("{route_env_prefix}_BASE_URL"), proxy_base.clone()));
+        extra_env.push((base_url_env(route), proxy_base.clone()));
         if let Some(preset) = presets.provider(route) {
             if !preset.base_url_env.is_empty() {
                 extra_env.push((preset.base_url_env.clone(), proxy_base));

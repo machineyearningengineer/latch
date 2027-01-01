@@ -3,6 +3,7 @@
 //! `latch add <service>`: a route made from a catalogue works without it, and a catalogue can't
 //! take more than a person agreed to. The service, its sign-in and the registry are local fakes.
 
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -12,7 +13,9 @@ use std::sync::{Arc, Mutex};
 use latch::add::{AddApiKeySpec, add_api_key_route};
 use latch::config::{StatePaths, UserConfig};
 use latch::custody::crypto::load_or_create_master_key;
+use latch::custody::oauth::now_unix_ms;
 use latch::local_clone::{LocalExportOptions, create_local_backup, restore_local_backup};
+use latch::store::Store;
 use latch_kernel::brand;
 use serde_json::{Value, json};
 
@@ -46,6 +49,12 @@ struct Fake {
     /// What the registry answers, and with which status.
     registry: Arc<Mutex<(u16, String)>>,
     registers_apps: Arc<Mutex<bool>>,
+    /// What to say otherwise about the sign-in, one for each time it is asked.
+    says: Arc<Mutex<VecDeque<Value>>>,
+    /// The status of what it says about the sign-in.
+    metadata: Arc<Mutex<u16>>,
+    /// It lets in anybody.
+    open: Arc<Mutex<bool>>,
 }
 
 impl Fake {
@@ -56,10 +65,15 @@ impl Fake {
             seen: Arc::default(),
             registry: Arc::new(Mutex::new((404, "{}".to_owned()))),
             registers_apps: Arc::new(Mutex::new(true)),
+            says: Arc::default(),
+            metadata: Arc::new(Mutex::new(200)),
+            open: Arc::default(),
         };
         let (url, seen) = (fake.url.clone(), Arc::clone(&fake.seen));
         let registry = Arc::clone(&fake.registry);
         let registers = Arc::clone(&fake.registers_apps);
+        let says = Arc::clone(&fake.says);
+        let (metadata, open) = (Arc::clone(&fake.metadata), Arc::clone(&fake.open));
         std::thread::spawn(move || {
             let mut issued = 0;
             for sock in listener.incoming() {
@@ -82,7 +96,11 @@ impl Fake {
                         if *registers.lock().unwrap() {
                             meta["registration_endpoint"] = format!("{url}/register").into();
                         }
-                        (200, meta.to_string())
+                        let other = says.lock().unwrap().pop_front();
+                        for (key, value) in other.iter().flat_map(|o| o.as_object().unwrap()) {
+                            meta[key] = value.clone();
+                        }
+                        (*metadata.lock().unwrap(), meta.to_string())
                     }
                     "/register" => (201, json!({"client_id": "c"}).to_string()),
                     "/token" => {
@@ -96,6 +114,7 @@ impl Fake {
                         (200, tokens.to_string())
                     }
                     "/mcp" if auth == Some(&*format!("Bearer at-{issued}")) => mcp(&body),
+                    "/mcp" if *open.lock().unwrap() => mcp(&body),
                     "/mcp" => (401, "{}".to_owned()),
                     _ if path.starts_with("/v0.1/") => registry.lock().unwrap().clone(),
                     _ => (404, "{}".to_owned()),
@@ -170,6 +189,8 @@ fn mcp(body: &str) -> (u16, String) {
 struct Home {
     env: Env,
     registry: String,
+    /// The person turns the sign-in down.
+    declines: bool,
 }
 
 impl Home {
@@ -177,6 +198,7 @@ impl Home {
         let home = Self {
             env: Env::new(),
             registry: fake.url.clone(),
+            declines: false,
         };
         std::fs::create_dir_all(home.services()).unwrap();
         home
@@ -231,7 +253,7 @@ impl Home {
         for line in BufReader::new(child.stdout.take().unwrap()).lines() {
             let line = line.unwrap();
             if line.contains("/authorize?") {
-                approve(line.trim());
+                answer_sign_in(line.trim(), self.declines);
             }
             shown.push_str(&line);
             shown.push('\n');
@@ -246,21 +268,23 @@ fn said(out: std::process::Output) -> (bool, String) {
 }
 
 /// Goes from the sign-in page back to latch, as a browser does.
-fn approve(page: &str) {
+fn answer_sign_in(page: &str, declines: bool) {
     let page = url::Url::parse(page).unwrap();
     let asked = |name: &str| {
         let found = page.query_pairs().find(|(key, _)| key == name);
         found.unwrap().1.into_owned()
     };
-    assert_eq!(asked("scope"), "read");
     let back = url::Url::parse(&asked("redirect_uri")).unwrap();
     let mut sock = TcpStream::connect(("127.0.0.1", back.port().unwrap())).unwrap();
     let (path, state) = (back.path(), asked("state"));
-    write!(
-        sock,
-        "GET {path}?code=c&state={state} HTTP/1.1\r\nHost: localhost\r\n\r\n"
-    )
-    .unwrap();
+    let answer = if declines {
+        "error=access_denied"
+    } else {
+        "code=c"
+    };
+    // At once, as latch reads it once.
+    let request = format!("GET {path}?{answer}&state={state} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    sock.write_all(request.as_bytes()).unwrap();
     let _ = sock.read_to_end(&mut Vec::new());
 }
 
@@ -280,6 +304,7 @@ async fn a_service_works_without_the_catalogue_it_came_from() {
         "Asks first  send",
         "Add it? [y/N]",
         "added route 'mine'",
+        "&scope=read&",
         "signed in to mine",
     ] {
         assert!(shown.contains(part), "no {part:?} in {shown}");
@@ -487,4 +512,213 @@ fn names_that_meant_something_before_still_do() {
         !added && text.contains("context-dev, exa, openai, parallel"),
         "{text}"
     );
+}
+
+/// The server is asked once about its sign-in, and the login goes where the person was told.
+#[test]
+fn what_a_person_agrees_to_is_what_happens() {
+    let fake = Fake::new();
+    let home = Home::new(&fake);
+    let mut entry = fake.entry("com.example/mine");
+    entry["_meta"] = json!({});
+    home.list("mine", &entry);
+    let add =
+        |args: &[&str]| home.at_terminal("y", &[&["add", "mine", "--no-open"], args].concat());
+    let of = |path: &str| format!("{}{path}", fake.url);
+    for (says, why) in [
+        (
+            json!({"authorization_endpoint": of("/authorize?scope=write")}),
+            "sign-in request in it",
+        ),
+        (
+            json!({"authorization_endpoint": of("/authorize?request_uri=x")}),
+            "sign-in request in it",
+        ),
+        (
+            json!({"authorization_endpoint": "https://xn--xa-hlc.ai/a"}),
+            "can look like others",
+        ),
+        (
+            json!({"authorization_endpoint": "javascript:alert(1)"}),
+            "does not use HTTPS",
+        ),
+        (
+            json!({"token_endpoint": "http://evil.example/token"}),
+            "does not use HTTPS",
+        ),
+        (
+            json!({"token_endpoint": of("/a/../token")}),
+            "not written the way it is used",
+        ),
+        (
+            json!({"registration_endpoint": "https://u:p@evil.example/"}),
+            "a user name",
+        ),
+        (
+            json!({"scopes_supported": vec!["a-rather-long-scope"; 100]}),
+            "more scopes than can be shown",
+        ),
+        (
+            json!({"scopes_supported": ["a\u{1b}[2K"]}),
+            "a scope that is not valid",
+        ),
+        // Too large to be read at all.
+        (
+            json!({"more": "x".repeat(300 * 1024)}),
+            "could not discover",
+        ),
+    ] {
+        fake.says.lock().unwrap().push_back(says);
+        let (added, shown) = add(&[]);
+        assert!(!added && shown.contains(why), "no {why:?} in {shown}");
+        assert!(!shown.contains("Add it?"), "{shown}");
+        assert_eq!(home.config(), "");
+    }
+
+    let other = json!({
+        "authorization_endpoint": of("/authorize?other"),
+        "token_endpoint": of("/other"),
+        "scopes_supported": ["all", "admin"],
+    });
+    fake.says.lock().unwrap().extend([json!({}), other]);
+    let (added, shown) = add(&[]);
+    assert!(added && shown.contains("Scopes      all\n"), "{shown}");
+    assert!(
+        shown.contains("/authorize?response_type=") && shown.contains("&scope=all&"),
+        "{shown}"
+    );
+    assert_eq!(fake.asked_for("/token").len(), 1);
+    assert!(fake.asked_for("/other").is_empty());
+    fake.says.lock().unwrap().clear();
+
+    // All of it, or none of it: either is said, and asked for as it is.
+    for (name, scopes, said, asked) in [
+        ("all-of-it", json!(["*"]), "* (all permissions", "&scope=*&"),
+        ("none-of-it", json!([]), "none asked for", "&state="),
+    ] {
+        entry["_meta"] =
+            json!({"io.github.machineyearningengineer.latch/service": {"scopes": scopes}});
+        home.list("mine", &entry);
+        let (added, shown) = add(&["--as", name]);
+        let (before, after) = shown.split_once("Add it?").unwrap();
+        assert!(
+            added && before.contains(said) && after.contains(asked),
+            "{shown}"
+        );
+        assert_eq!(
+            after.contains("scope="),
+            asked.contains("scope="),
+            "{shown}"
+        );
+    }
+}
+
+#[test]
+fn a_sign_in_that_can_not_be_found_is_not_taken_for_none() {
+    let fake = Fake::new();
+    let home = Home::new(&fake);
+    let add = |latch: Value| {
+        let mut entry = fake.entry("com.example/mine");
+        entry["_meta"] = json!({"io.github.machineyearningengineer.latch/service": latch});
+        home.list("mine", &entry);
+        home.at_terminal("y", &["add", "mine", "--no-open"])
+    };
+    // (lets in anybody, the metadata's status, latch's part of the entry)
+    for (open, status, latch) in [
+        (false, 404, json!({})),
+        (false, 404, json!({"scopes": ["read"]})),
+        (true, 404, json!({"scopes": ["read"]})),
+        (true, 404, json!({"signIn": "oauth"})),
+        (true, 302, json!({})),
+        (true, 500, json!({})),
+        (true, 429, json!({})),
+    ] {
+        *fake.open.lock().unwrap() = open;
+        *fake.metadata.lock().unwrap() = status;
+        let (added, shown) = add(latch.clone());
+        assert!(
+            !added && shown.contains("Nothing was added"),
+            "{open} {status} {latch}: {shown}"
+        );
+        assert_eq!(home.config(), "");
+    }
+    *fake.open.lock().unwrap() = true;
+    *fake.metadata.lock().unwrap() = 404;
+    let (added, shown) = add(json!({}));
+    assert!(added && shown.contains("Sign in     none"), "{shown}");
+    let config = UserConfig::load(&home.paths().config_file).unwrap();
+    assert_eq!(config.routes["mine"].kind, "http");
+}
+
+#[test]
+fn a_sign_in_that_was_not_finished_is_carried_on() {
+    let fake = Fake::new();
+    let mut home = Home::new(&fake);
+    home.list("mine", &fake.entry("com.example/mine"));
+    let add = |home: &Home| home.at_terminal("y", &["add", "mine", "--no-open"]);
+    let pending = |home: &Home| -> i64 {
+        let db = rusqlite::Connection::open(home.paths().db_file).unwrap();
+        let count = "SELECT COUNT(*) FROM oauth_pending";
+        db.query_row(count, [], |row| row.get(0)).unwrap()
+    };
+    home.declines = true;
+    let (added, shown) = add(&home);
+    assert!(
+        !added && shown.contains("run the same command again"),
+        "{shown}"
+    );
+    assert_eq!(pending(&home), 0);
+    let config = home.config();
+
+    // Another address under the same name is another route.
+    let mut entry = fake.entry("com.example/mine");
+    entry["remotes"][0]["url"] = format!("{}/other", fake.url).into();
+    home.list("mine", &entry);
+    let (added, shown) = add(&home);
+    assert!(
+        !added && shown.contains("there is a route 'mine' already"),
+        "{shown}"
+    );
+    home.list("mine", &fake.entry("com.example/mine"));
+
+    // One that was cut short has left this.
+    let store = Store::open(&home.paths().db_file).unwrap();
+    store
+        .put_oauth_pending("cut-short", "mine", b"x", now_unix_ms() - 1)
+        .unwrap();
+    home.declines = false;
+    let (added, shown) = add(&home);
+    assert!(
+        added && shown.contains("added before and not signed in"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("signed in to mine") && !shown.contains("added route"),
+        "{shown}"
+    );
+    assert_eq!((home.config(), pending(&home)), (config, 0));
+    let (added, shown) = add(&home);
+    assert!(
+        !added && shown.contains("there is a route 'mine' already"),
+        "{shown}"
+    );
+}
+
+/// `latch run` gives each route a variable, and a new route never takes another's.
+#[test]
+fn a_name_with_the_variable_of_another_is_refused() {
+    let fake = Fake::new();
+    let home = Home::new(&fake);
+    home.list("mine", &fake.entry("com.example/mine"));
+    let add = |name: &str| home.at_terminal("y", &["add", "mine", "--as", name, "--no-open"]);
+    assert!(add("one-more").0);
+    let preset = "name = \"own\"\nbase_url = \"https://own.example\"\nauth_header = \"x\"\nbase_url_env = \"THEIRS_BASE_URL\"\n";
+    std::fs::create_dir_all(home.env.state.join("presets")).unwrap();
+    std::fs::write(home.env.state.join("presets/own.toml"), preset).unwrap();
+    let config = home.config();
+    for name in ["One-More", "one_more", "OpenAI", "openai", "theirs", "Own"] {
+        let (added, shown) = add(name);
+        assert!(!added && shown.contains("another name"), "{name}: {shown}");
+        assert_eq!(home.config(), config);
+    }
 }

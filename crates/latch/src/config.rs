@@ -35,14 +35,15 @@ pub enum ConfigError {
     BuildersHome(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
-    #[error("TOML parse error: {0}")]
+    /// Without the line itself, which can have a secret in it.
+    #[error("{}", place_of(.0))]
     TomlRead(#[from] toml::de::Error),
     #[error("TOML encode error: {0}")]
     TomlWrite(#[from] toml::ser::Error),
     #[error("invalid route key '{0}': {1}")]
     InvalidRouteKey(String, String),
-    #[error("invalid route kind '{1}' on route '{0}' (expected stdio|http|api-key|oauth2|mcp)")]
-    InvalidRouteKind(String, String),
+    #[error("invalid route kind on route '{0}' (expected stdio|http|api-key|oauth2|mcp)")]
+    InvalidRouteKind(String),
     #[error("invalid scope/profile '{0}': {1}")]
     InvalidScope(String, String),
     #[error("{0}")]
@@ -53,6 +54,20 @@ pub enum ConfigError {
     InvalidLeaseChannel(String),
     #[error("invalid oidc_exchange: {0}")]
     InvalidOidc(String),
+}
+
+/// Where a file could not be read, and which setting it lacks, if that is why.
+fn place_of(e: &toml::de::Error) -> String {
+    let said = e.to_string();
+    let place = said
+        .lines()
+        .next()
+        .filter(|l| l.starts_with("TOML parse error at line"));
+    let place = place.unwrap_or("TOML parse error");
+    match e.message() {
+        lacks if lacks.starts_with("missing field") => format!("{place}: {lacks}"),
+        _ => place.to_owned(),
+    }
 }
 
 /// Top-level per-user config stored in `~/.latch/config.toml`.
@@ -417,10 +432,7 @@ impl UserConfig {
             compile_rules(&route_key, &route.argument_rules)
                 .map_err(|e| ConfigError::InvalidArgumentRule(key.clone(), e))?;
             if route.parsed_kind().is_none() {
-                return Err(ConfigError::InvalidRouteKind(
-                    key.clone(),
-                    route.kind.clone(),
-                ));
+                return Err(ConfigError::InvalidRouteKind(key.clone()));
             }
             // Its lease belongs to one session, so its server must live as long as the session.
             if route.lease_channel && !(route.kind == "stdio" && route.is_keep_alive()) {
@@ -520,6 +532,22 @@ mod tests {
     use super::*;
     use latch_kernel::{EvalContext, RequestTarget, ToolAnnotations};
     use serde_json::json;
+
+    #[test]
+    fn an_error_has_nothing_of_the_file_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        for (text, why) in [
+            ("[routes.a]\nurl = \"u\"", "missing field `kind`"),
+            ("[routes.a]\nkind = \"http\"\nheader = \"hush", "at line 3"),
+            ("[routes.a]\nkind = \"http\"\nargs = \"hush\"", "at line 3"),
+            ("[routes.a]\nkind = \"hush\"", "on route 'a'"),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let said = UserConfig::load(&path).unwrap_err().to_string();
+            assert!(said.contains(why) && !said.contains("hush"), "{said}");
+        }
+    }
 
     #[test]
     fn a_lease_channel_needs_a_server_that_stays_up() {

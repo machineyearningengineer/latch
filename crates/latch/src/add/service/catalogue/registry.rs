@@ -8,7 +8,7 @@ use serde::Deserialize;
 use url::Url;
 
 use super::{MAX_BYTES, ServerJson, Service, Source, check, names_loopback, unreadable};
-use crate::safe_http::{build_pinned_client, resolve_outbound_url};
+use crate::safe_http::{client_for, read_limited};
 
 const OFFICIAL: &str = "https://registry.modelcontextprotocol.io";
 
@@ -83,28 +83,19 @@ fn from_answer(name: &str, body: &[u8], source: Source) -> Result<Service, Strin
 
 /// What is at `url`, or None if nothing is.
 async fn get(url: &Url) -> Result<Option<Vec<u8>>, String> {
-    let addresses = resolve_outbound_url(url, names_loopback(url)).await;
-    let addresses = addresses.map_err(|e| e.to_string())?;
-    let host = url.host_str().unwrap_or_default();
-    let client = build_pinned_client(Duration::from_secs(15), host, &addresses);
+    let client = client_for(url, Duration::from_secs(15), names_loopback(url)).await;
     let client = client.map_err(|e| e.to_string())?;
     let unreached = |e: reqwest::Error| format!("can't be reached: {}", e.without_url());
     let request = client.get(url.clone()).header("Accept", "application/json");
-    let mut reply = request.send().await.map_err(unreached)?;
+    let reply = request.send().await.map_err(unreached)?;
     if reply.status() == http::StatusCode::NOT_FOUND {
         return Ok(None);
     }
     if !reply.status().is_success() {
         return Err(format!("answered HTTP {}", reply.status()));
     }
-    let mut body = Vec::new();
-    while let Some(part) = reply.chunk().await.map_err(unreached)? {
-        if body.len() + part.len() > MAX_BYTES {
-            return Err("the answer is too large".to_owned());
-        }
-        body.extend_from_slice(&part);
-    }
-    Ok(Some(body))
+    let body = read_limited(reply, MAX_BYTES).await;
+    body.map(Some).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

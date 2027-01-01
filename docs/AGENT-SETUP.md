@@ -78,8 +78,10 @@ latch add crm                     # from ~/.latch/services/crm.json
 ```
 
 latch shows the address, the sign-in page and the scopes, writes the route and
-opens the sign-in. Only the services that come with latch are added without
-asking. For the others, a person at a terminal has to agree. If the provider only
+opens the sign-in. It signs in as shown and nowhere else. Only the services that
+come with latch are added without asking. For the others, a person at a terminal
+has to agree. Parallel has one scope, `*`, which is all your account can do there.
+If you don't finish the sign-in, run the same command again. If the provider only
 accepts apps registered with it beforehand, latch says so and adds nothing: see
 [Connect MCP servers](#connect-mcp-servers).
 
@@ -116,8 +118,10 @@ optional:
 }
 ```
 
-- `signIn` is `oauth` or `none`. Without it, latch asks the server.
-- `scopes` are those to ask for. Without them, the server decides.
+- `signIn` is `oauth` or `none`. Without it, latch asks the server, and adds
+  nothing if it can't find out.
+- `scopes` are those to ask for. Without them, latch asks for those the server
+  names. An empty list asks for none.
 - `gateTools` wait for your approval. An entry can't loosen a rule.
 
 latch refuses an entry that starts a program, needs a key in a header, or has an
@@ -126,7 +130,13 @@ have an `http://127.0.0.1` address.
 
 To use your servers in a client without latch, run `latch mcp export`. It prints
 the `mcpServers` JSON that Claude Code (`.mcp.json`), Cursor and VS Code's Copilot
-read, without any login, so each client signs in again.
+read, without any login, so each client signs in again. In `.vscode/mcp.json`, VS
+Code calls the same object `servers`: rename it there.
+
+Some servers put a key in their URL. latch prints a URL only if it belongs to a
+service that comes with latch, or has just a usual path such as `/mcp` after the
+host. It names the others. Look at each, and add it with `--include <route>` if it
+holds no key.
 
 ### Connect MCP servers
 

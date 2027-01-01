@@ -302,7 +302,7 @@ pub async fn cmd_add(args: &[String]) -> ExitCode {
     if given_name.is_some() {
         eprintln!(
             "error: --as names the route of one service from the list: {}",
-            super::add_service::listed(&paths)
+            crate::add::service::listed(&paths)
         );
         return ExitCode::from(2);
     }
@@ -430,7 +430,7 @@ pub async fn cmd_add(args: &[String]) -> ExitCode {
             brand::APP_NAME,
             brand::APP_NAME,
             brand::APP_NAME,
-            super::add_service::listed(&paths)
+            crate::add::service::listed(&paths)
         );
         return ExitCode::from(2);
     };

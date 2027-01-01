@@ -1,6 +1,6 @@
 //! The services `latch add <service>` knows: files and the MCP Registry, both in the registry's
-//! `server.json` form. Only `cli/add_service.rs` may read them (`cargo xtask gate-types`): it
-//! copies what a route needs, so a catalogue can be replaced or deleted at any time.
+//! `server.json` form. Only `add::service` can read them, as this is private to it: it copies what
+//! a route needs, so a catalogue can be replaced or deleted at any time.
 //!
 //! A catalogue is untrusted. What it says is checked here, and shown to a person before it is used.
 
@@ -20,9 +20,12 @@ use crate::config::StatePaths;
 
 /// The services that come with latch.
 const BUNDLED: [(&str, &str); 3] = [
-    ("context-dev", include_str!("../services/context-dev.json")),
-    ("exa", include_str!("../services/exa.json")),
-    ("parallel", include_str!("../services/parallel.json")),
+    (
+        "context-dev",
+        include_str!("../../../services/context-dev.json"),
+    ),
+    ("exa", include_str!("../../../services/exa.json")),
+    ("parallel", include_str!("../../../services/parallel.json")),
 ];
 
 /// The user's own, `<name>.json` each, in latch's folder.
@@ -59,7 +62,8 @@ pub(crate) struct Service {
     pub(crate) url: Url,
     /// None if the entry doesn't say, as in the registry: the server is asked.
     pub(crate) sign_in: Option<SignIn>,
-    pub(crate) scopes: Vec<String>,
+    /// None if the entry doesn't say. An empty list asks for none.
+    pub(crate) scopes: Option<Vec<String>>,
     /// Tools that wait for a person.
     pub(crate) gate_tools: Vec<String>,
     /// Its publisher advises against it.
@@ -115,7 +119,7 @@ const EXTENSION: &str = "io.github.machineyearningengineer.latch/service";
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 struct Extension {
     sign_in: Option<SignIn>,
-    scopes: Vec<String>,
+    scopes: Option<Vec<String>>,
     gate_tools: Vec<String>,
 }
 
@@ -146,6 +150,13 @@ pub(crate) async fn find(paths: &StatePaths, name: &str) -> Result<Option<Servic
     bundled
         .map(|(_, text)| read(text, Source::Bundled))
         .transpose()
+}
+
+/// Whether `url` is the address of a service that comes with latch.
+pub(crate) fn is_bundled(url: &str) -> bool {
+    BUNDLED.iter().any(|(_, text)| {
+        read(text, Source::Bundled).is_ok_and(|service| service.url.as_str() == url)
+    })
 }
 
 /// The names [`find`] takes, without those in the registry.
@@ -212,7 +223,7 @@ fn check(mut server: ServerJson, source: Source) -> Result<Service, String> {
         Source::File(_) => true,
         Source::Registry(registry) => names_loopback(registry),
     };
-    let url = address(&remote.url, on_this_machine)?;
+    let url = address(&remote.url, on_this_machine).map_err(|why| format!("its address {why}"))?;
     if let Some(header) = remote.headers.iter().find(|header| header.is_required) {
         return Err(format!(
             "it needs the header {}, and an MCP server in latch signs in with OAuth or not at all",
@@ -224,14 +235,13 @@ fn check(mut server: ServerJson, source: Source) -> Result<Service, String> {
         Some(value) => Extension::deserialize(value).map_err(|e| unreadable(&e))?,
         None => Extension::default(),
     };
-    // RFC 6749, section 3.3.
-    let in_scope = |b: u8| matches!(b, 0x21 | 0x23..=0x5b | 0x5d..=0x7e);
-    let scope = |s: &String| !s.is_empty() && s.bytes().all(in_scope);
-    if !extension.scopes.iter().all(scope) {
-        return Err("one of its scopes is not valid".to_owned());
-    }
-    if extension.sign_in == Some(SignIn::None) && !extension.scopes.is_empty() {
-        return Err("it has scopes, but no sign-in".to_owned());
+    let mut sign_in = extension.sign_in;
+    if let Some(scopes) = &extension.scopes {
+        check_scopes(scopes).map_err(|why| format!("it {why}"))?;
+        // Only a sign-in has any.
+        if *sign_in.get_or_insert(SignIn::Oauth) == SignIn::None {
+            return Err("it has scopes, but no sign-in".to_owned());
+        }
     }
     if !extension
         .gate_tools
@@ -240,13 +250,8 @@ fn check(mut server: ServerJson, source: Source) -> Result<Service, String> {
     {
         return Err("one of its tools has a name that is not valid".to_owned());
     }
-    for (what, list) in [
-        ("scopes", &extension.scopes),
-        ("tools", &extension.gate_tools),
-    ] {
-        if list.iter().map(|one| one.len() + 1).sum::<usize>() > MAX_SHOWN {
-            return Err(format!("its list of {what} is too long"));
-        }
+    if !fits(&extension.gate_tools) {
+        return Err("its list of tools is too long".to_owned());
     }
     let title = server.title.unwrap_or(server.name);
     Ok(Service {
@@ -256,7 +261,7 @@ fn check(mut server: ServerJson, source: Source) -> Result<Service, String> {
             .map(|text| plain_text("description", text))
             .transpose()?,
         url,
-        sign_in: extension.sign_in,
+        sign_in,
         scopes: extension.scopes,
         gate_tools: extension.gate_tools,
         deprecated: false,
@@ -264,37 +269,54 @@ fn check(mut server: ServerJson, source: Source) -> Result<Service, String> {
     })
 }
 
-/// The address `raw`, if it can't be taken for another: it is written as it is used, and its host
-/// in plain letters. HTTPS, unless it is on this machine and so is the catalogue.
-fn address(raw: &str, on_this_machine: bool) -> Result<Url, String> {
-    if raw.contains(['{', '}']) {
-        return Err("its address has parts to fill in, which latch does not support".to_owned());
+fn fits(list: &[String]) -> bool {
+    list.iter().map(|one| one.len() + 1).sum::<usize>() <= MAX_SHOWN
+}
+
+/// Why `scopes` can't be shown to a person as they are asked for, if they can't.
+pub(crate) fn check_scopes(scopes: &[String]) -> Result<(), &'static str> {
+    // RFC 6749, section 3.3.
+    let in_scope = |b: u8| matches!(b, 0x21 | 0x23..=0x5b | 0x5d..=0x7e);
+    let valid = |s: &String| !s.is_empty() && s.bytes().all(in_scope);
+    if !scopes.iter().all(valid) {
+        return Err("has a scope that is not valid");
     }
-    let refused = |why: &str| Err(format!("its address {why}"));
+    if !fits(scopes) {
+        return Err("has more scopes than can be shown");
+    }
+    Ok(())
+}
+
+/// The address `raw`, if it can't be taken for another: it is written as it is used, and its host
+/// in plain letters. HTTPS, unless it is on this machine and so is what names it.
+pub(crate) fn address(raw: &str, on_this_machine: bool) -> Result<Url, &'static str> {
+    if raw.contains(['{', '}']) {
+        return Err("has parts to fill in, which latch does not support");
+    }
     let Ok(url) = Url::parse(raw) else {
-        return refused("can't be read");
+        return Err("can't be read");
     };
     let written = url.as_str() == raw || url.as_str().strip_suffix('/') == Some(raw);
     if !written || raw.len() > MAX_SHOWN {
-        return refused("is not written the way it is used");
+        return Err("is not written the way it is used");
     }
     if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
-        return refused("has a user name, a password or a fragment");
+        return Err("has a user name, a password or a fragment");
     }
     if let Some(Host::Domain(host)) = url.host()
         && host.split('.').any(|label| label.starts_with("xn--"))
     {
-        return refused("has letters in its host that can look like others");
+        return Err("has letters in its host that can look like others");
     }
     if names_loopback(&url) {
         return if on_this_machine {
             Ok(url)
         } else {
-            refused("is on this machine, and the list is not")
+            Err("is on this machine, and what names it is not")
         };
     }
     if url.scheme() != "https" {
-        return refused("does not use HTTPS");
+        return Err("does not use HTTPS");
     }
     Ok(url)
 }
@@ -328,5 +350,4 @@ impl std::fmt::Display for Source {
 }
 
 #[cfg(test)]
-#[path = "catalogue/tests.rs"]
 mod tests;

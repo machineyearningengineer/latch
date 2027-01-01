@@ -27,6 +27,7 @@ fn at(url: &str) -> Result<Service, String> {
 fn the_bundled_services_pass_the_checks() {
     for (name, text) in BUNDLED {
         let service = read(text, Source::Bundled).unwrap();
+        assert!(is_bundled(service.url.as_str()) && !is_bundled("https://mcp.exa.ai/mcp?x"));
         assert!(RouteKey::parse(name).is_ok());
         assert_eq!(service.sign_in, Some(SignIn::Oauth), "{name}");
         // The schema wants a version as well.
@@ -39,7 +40,13 @@ fn the_bundled_services_pass_the_checks() {
 fn an_entry_is_read() {
     let service = entry(|_| {}).unwrap();
     assert_eq!(service.title, "Example");
-    assert_eq!(service.scopes, ["read"]);
+    assert_eq!(service.scopes, Some(vec!["read".to_owned()]));
+    // An empty list is one too, and scopes are for a sign-in.
+    let none = entry(|e| e["_meta"][EXTENSION] = json!({"scopes": []})).unwrap();
+    assert_eq!(
+        (none.scopes, none.sign_in),
+        (Some(vec![]), Some(SignIn::Oauth))
+    );
     assert_eq!(service.gate_tools, ["send"]);
     // As the registry has it: without latch's part, and with parts latch doesn't know.
     let plain = entry(|e| {

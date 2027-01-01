@@ -28,12 +28,13 @@ use std::process::ExitCode;
 
 use latch_kernel::brand;
 
+use crate::add::service::Agreed;
 use crate::cli::hub::{cmd_grant, cmd_hub, cmd_up_oidc, cmd_up_pair};
 use crate::cli::m2::{cmd_add, cmd_approve, cmd_gate, cmd_run, cmd_trust};
 use crate::cli::mcp::{cmd_mcp, fetch_routes_via_daemon_or_local, print_route_table};
 use crate::config::{StatePaths, UserConfig};
 use crate::custody::crypto::load_or_create_master_key;
-use crate::custody::oauth::{now_unix_ms, run_interactive_login};
+use crate::custody::oauth::{discover_login, login_at, now_unix_ms};
 use crate::custody::{AuthPrompt, CustodyError, InteractiveBrowserPrompt, OAuthStaticConfig};
 use crate::daemon::ipc::{
     CtlRequest, CtlResponse, DataRequest, DataResponse, is_daemon_alive, send_ctl, send_data,
@@ -318,10 +319,11 @@ impl AuthPrompt for PrintedPrompt {
 }
 
 async fn cmd_login(args: &[String]) -> ExitCode {
-    sign_in(args, false).await
+    sign_in(args, false, None).await
 }
 
-async fn sign_in(args: &[String], no_open: bool) -> ExitCode {
+/// `agreed` is what the person was shown before this, if they were: nothing else is used then.
+async fn sign_in(args: &[String], no_open: bool, agreed: Option<&Agreed>) -> ExitCode {
     if let Err(err) = ensure_not_inside_lease() {
         eprintln!("error: {err}");
         return ExitCode::from(2);
@@ -373,6 +375,10 @@ async fn sign_in(args: &[String], no_open: bool) -> ExitCode {
         eprintln!("error: route '{route}' not found");
         return ExitCode::from(1);
     };
+    if agreed.is_some_and(|agreed| !agreed.is_for(route_cfg)) {
+        eprintln!("error: route '{route}' was changed meanwhile");
+        return ExitCode::from(1);
+    }
     if route_cfg.kind != "oauth2" {
         eprintln!(
             "error: route '{route}' does not use OAuth ({}). Set its kind to \"oauth2\" to sign in, or store a key with `{} add {route}`",
@@ -445,19 +451,30 @@ async fn sign_in(args: &[String], no_open: bool) -> ExitCode {
         &InteractiveBrowserPrompt
     };
 
-    match run_interactive_login(
-        &mut store,
-        &master_key,
-        &account,
-        url,
-        &static_cfg,
-        client_secret,
-        prompt,
-        route_cfg.allows_loopback(),
-        Some(&paths),
-    )
-    .await
-    {
+    let here = route_cfg.allows_loopback();
+    let login = match agreed {
+        Some(agreed) => Ok(agreed.login.clone()),
+        None => discover_login(url, here).await,
+    };
+    let signed_in = match login {
+        Ok(login) => {
+            login_at(
+                login,
+                &mut store,
+                &master_key,
+                &account,
+                url,
+                &static_cfg,
+                client_secret,
+                prompt,
+                here,
+                Some(&paths),
+            )
+            .await
+        }
+        Err(e) => Err(e),
+    };
+    match signed_in {
         Ok(_) => {
             println!("signed in to {route}");
             ExitCode::SUCCESS
