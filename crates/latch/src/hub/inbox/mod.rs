@@ -13,6 +13,7 @@ mod api;
 mod browser;
 mod device;
 mod listing;
+mod logins;
 mod pairing;
 mod push;
 mod recovery;
@@ -24,10 +25,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use http::{Method, Request, Response, StatusCode};
 use hyper::body::Incoming;
+use latch_kernel::brand::APP_NAME;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use super::state::HubState;
+use crate::config::RouteKind;
 use crate::custody::oauth::now_unix_ms;
 use crate::gate::GateBroker;
 use crate::pipe::http_proxy::ProxyBody;
@@ -49,6 +52,9 @@ pub(crate) trait Host: Send + Sync {
     /// Whether push subscriptions may name this machine. Tests only.
     fn push_loopback(&self) -> bool;
     fn stopping(&self) -> watch::Receiver<bool>;
+    /// The machine that holds the login for `route`, and the command that signs in again. None if
+    /// no agent uses that login, so nobody need sign in.
+    fn sign_in(&self, route: &str) -> Option<(String, String)>;
     /// The command that manages this inbox, as the page tells the person to type it.
     fn command(&self) -> &'static str;
 }
@@ -84,6 +90,17 @@ impl Host for HubState {
     }
     fn stopping(&self) -> watch::Receiver<bool> {
         self.shutdown_tx.subscribe()
+    }
+    fn sign_in(&self, route: &str) -> Option<(String, String)> {
+        let config = self.current_config();
+        let route = config.routes.iter().find(|r| r.key == route)?;
+        if RouteKind::parse(&route.kind) != Some(RouteKind::Oauth2) {
+            return None;
+        }
+        let origin = url::Url::parse(&self.origin().ok()?).ok()?;
+        // Each laptop has its own name for the Hub, which the Hub doesn't know.
+        let command = format!("{APP_NAME} login {} --hub <hub>", route.key);
+        Some((format!("the Hub {}", origin.host_str()?), command))
     }
     fn command(&self) -> &'static str {
         "latch hub inbox"

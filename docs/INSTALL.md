@@ -50,6 +50,9 @@ From then on an agent's risky step reaches the phone, and you approve it with
 the passkey. Until a passkey exists you approve with `latch gate`; after that,
 only the passkey approves.
 
+The phone also hears once when a saved login ends and only a new sign-in helps.
+The inbox then shows the route, the machine and the command to run there.
+
 Run it again whenever you like: it changes nothing that is in place. If
 something is missing, such as Tailscale, it says what to do and finishes the
 rest. `latch doctor` names the same things later. To use an HTTPS address of

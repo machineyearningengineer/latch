@@ -4,6 +4,9 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ## [Unreleased]
 
+### Added
+- When a saved login ends and only a new sign-in helps, the paired phone says so once: which route, on which machine, why, and the command to run. Before, only the agent, the log and `latch doctor` said it. It goes away once you sign in again, or the login is renewed, revoked or moved. If no daemon ran when the login ended, the phone hears of it when one starts. A Hub tells its owner the same of the logins it shares, not of a member's own.
+
 ## [0.5.0] - 2027-01-01
 
 ### Upgrading from 0.4.0
