@@ -3,6 +3,9 @@
 All notable changes to `latch` are documented here. This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+### Fixed
+- A login is kept when latch can't read what the provider says of a new token besides the token itself, such as its life or scope. Before, such a refresh failed after the provider had used up the old refresh token, so the login was lost. A life written as `"3600"` or `3600.0` is now read, an absurdly long one no longer makes a token look expired, and an empty new refresh token no longer replaces the stored one.
+- A Hub workload whose `ttl_secs` is too large to count gets the default of 15 minutes.
 
 ### Added
 - `latch add <service>` adds a listed MCP server and signs in to it. Exa, Parallel and Context.dev come with latch. `latch add ai.exa/exa` takes one from the MCP Registry, and files in `~/.latch/services/` are your own list. `--as <name>` adds a second account. The route is a copy, so the list can be changed or deleted without touching it. Unless the service comes with latch, a person has to agree to its address first. latch signs in where it said, with the scopes it said. Names and flags that stored a key before still do. See [Add a listed service](docs/AGENT-SETUP.md#add-a-listed-service).
