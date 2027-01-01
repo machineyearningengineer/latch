@@ -1,7 +1,8 @@
 //! Agents here that use the logins of another machine, home, over SSH, and moving home
 //! (`latch home`). Which machine is home is in [`crate::store::home`].
 //!
-//! Nothing of home is stored on the other machine ([`link`], [`serve`]). Moving home is the fenced
+//! No login or key of home is stored on the other machine ([`link`], [`serve`]). What runs there
+//! without one stays its own (`config/own.rs`). Moving home is the fenced
 //! transfer of `latch send --move-oauth`, driven over the same kind of connection ([`end`],
 //! [`moving`]).
 

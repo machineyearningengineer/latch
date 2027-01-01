@@ -15,6 +15,7 @@ use crate::daemon::ipc::{DataRequest, DataResponse, IpcError};
 use crate::pipe::mcp::events::{EventNote, Refused, policy_name};
 use crate::pipe::mcp::session::SessionGrant;
 use crate::pipe::mcp::stdio::SUBSCRIPTION_KEY;
+use crate::store::home;
 
 /// Events waiting for this client's stdout, one stream's.
 const MAX_WAITING: usize = 256;
@@ -113,13 +114,12 @@ impl Serve {
     /// Every event this client may hear. A route that cannot say in time is left out.
     pub(super) async fn list_events(&self, id: &Value) -> Value {
         let config = UserConfig::load(&self.paths.config_file).unwrap_or_default();
-        let routes: Vec<String> = config
-            .routes
-            .iter()
-            .filter(|(_, cfg)| cfg.kind == "stdio" && cfg.is_keep_alive())
-            .map(|(route, _)| route.clone())
-            .filter(|r| self.allowed_set.as_ref().is_none_or(|a| a.contains(r)))
-            .collect();
+        let here = config.routes.iter();
+        let here = here.filter(|(_, cfg)| cfg.kind == "stdio" && cfg.is_keep_alive());
+        // Home says itself which of its routes have events.
+        let mut routes = home::names(&self.paths.root).unwrap_or_default();
+        routes.extend(here.map(|(route, _)| route.clone()));
+        routes.retain(|r| self.allowed_set.as_ref().is_none_or(|a| a.contains(r)));
         let listing: Vec<_> = routes.iter().map(|r| self.route_events(r)).collect();
         let listed = futures_util::future::join_all(listing).await;
         let mut events = Vec::new();
@@ -138,7 +138,8 @@ impl Serve {
     }
 
     async fn route_events(&self, route: &str) -> Vec<Value> {
-        let session = match (&self.link, &self.local_router) {
+        let side = self.side(route);
+        let session = match (side.link, side.router) {
             (SessionLink::Daemon(session), _) => session,
             (link, Some(router)) => {
                 let session = link.grant().map(SessionGrant::lease_id);
@@ -164,7 +165,8 @@ impl Serve {
 
     async fn poll(&self, params: &Value) -> Result<Value, Refused> {
         let (route, event) = self.event_named(params)?;
-        let mut result = match (&self.link, &self.local_router) {
+        let side = self.side(&route);
+        let mut result = match (side.link, side.router) {
             (SessionLink::Local { grant, .. }, Some(router)) => {
                 router.poll_events(&route, &event, params, grant).await?
             }
@@ -208,7 +210,8 @@ impl Serve {
             }
         };
         let streaming = async {
-            match (&self.link, &self.local_router) {
+            let side = self.side(&route);
+            match (side.link, side.router) {
                 (SessionLink::Local { grant, .. }, Some(router)) => {
                     let streaming = router.stream_events(&route, &event, params, grant, notes, ());
                     streaming.await

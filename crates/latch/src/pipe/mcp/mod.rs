@@ -106,6 +106,9 @@ pub struct RouteSummary {
     pub description: Option<String>,
     pub has_token: bool,
     pub blocked_tools: usize,
+    /// It is this machine's own, while its home is another one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own: bool,
 }
 
 /// Tool entry returned in search or aggregated listings (always namespaced `<route>__<tool>`).
@@ -286,7 +289,9 @@ impl McpRouter {
     /// too, and one may ask on the terminal.
     pub fn new(paths: StatePaths, master_key: MasterKey) -> Result<Arc<Self>, McpError> {
         // Nothing here answers in home's place.
-        if let Some(why) = crate::store::home::elsewhere(&paths.root) {
+        if crate::store::home::leads_away(&paths.data_sock)
+            && let Some(why) = crate::store::home::elsewhere(&paths.root)
+        {
             return Err(McpError::Home(why));
         }
         let gates = GateBroker::new(paths.db_file.clone());
@@ -361,9 +366,30 @@ impl McpRouter {
         Ok(router)
     }
 
-    /// Fails once home is another machine, which this router may have been started before.
-    pub(crate) fn ensure_home(&self) -> Result<(), McpError> {
-        crate::store::home::refuse(&self.paths.root).map_or(Ok(()), |why| Err(McpError::Home(why)))
+    /// Fails once home is another machine, which this router may have been started before. Only
+    /// `route` may still be used then, if it is this machine's own, and only by a session that
+    /// was opened for such routes: an older one may mean home's.
+    pub(crate) async fn ensure_home(
+        &self,
+        route: Option<&str>,
+        session: Option<&session::SessionGrant>,
+    ) -> Result<(), McpError> {
+        let Some(why) = crate::store::home::refuse(&self.paths.root) else {
+            return Ok(());
+        };
+        let may = match (session.map(|session| session.own), route) {
+            (Some(false), _) | (None, None) => false,
+            (Some(true), None) => true,
+            (_, Some(route)) => (self.own_routes().await).is_none_or(|own| own.contains(route)),
+        };
+        may.then_some(()).ok_or(McpError::Home(why))
+    }
+
+    /// This machine's own routes, if its home is another one.
+    pub(crate) async fn own_routes(&self) -> Option<BTreeSet<String>> {
+        crate::store::home::elsewhere(&self.paths.root)?;
+        let own = (self.config.read().await).own(&self.paths.root, &self.paths.db_file);
+        Some(own.map(|own| own.routes).unwrap_or_default())
     }
 
     /// Returns the MCP `events` extension hub.
@@ -436,6 +462,7 @@ impl McpRouter {
                 description: route_cfg.description.clone(),
                 has_token,
                 blocked_tools: route_cfg.blocked_tools.len(),
+                own: false,
             });
         }
         Ok(out)

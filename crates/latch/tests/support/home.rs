@@ -34,7 +34,7 @@ machine = root + "/" + dest.split("@")[1]
 if os.path.exists(machine + "/down"):
     sys.stderr.write("ssh: connect to host port 22: Connection refused\n")
     sys.exit(255)
-env = {"HOME": machine, "PATH": root + "/bin:/usr/bin:/bin", "LATCH_HOME": machine + "/s",
+env = {"HOME": machine, "PATH": machine + "/bin:" + root + "/bin:/usr/bin:/bin", "LATCH_HOME": machine + "/s",
        "LATCH_MASTER_KEY_FILE": machine + "/k", "LATCH_HTTP_PORT": "0"}
 if os.path.exists(machine + "/restricted"):
     command = "latch home serve"
@@ -129,6 +129,15 @@ pub struct Mail {
     pub lists: Arc<AtomicUsize>,
     /// Every refresh token used, and whether it was the newest.
     pub refreshed: Arc<Mutex<Vec<(String, bool)>>>,
+    pub site: Arc<Site>,
+}
+
+/// An MCP server without a key, at `/site` of the same address.
+pub struct Site {
+    /// How many more times it lists its tools.
+    pub lists: AtomicUsize,
+    /// The tools that ran.
+    pub ran: Mutex<Vec<String>>,
 }
 
 impl Mail {
@@ -140,12 +149,17 @@ impl Mail {
             taken: Arc::new(AtomicUsize::new(1)),
             lists: Arc::new(AtomicUsize::new(usize::MAX)),
             refreshed: Arc::default(),
+            site: Arc::new(Site {
+                lists: AtomicUsize::new(usize::MAX),
+                ran: Mutex::default(),
+            }),
         };
         let (newest, lists) = (Arc::clone(&mail.newest), Arc::clone(&mail.lists));
         let (refreshed, taken) = (Arc::clone(&mail.refreshed), Arc::clone(&mail.taken));
+        let site = Arc::clone(&mail.site);
         std::thread::spawn(move || {
             for stream in listener.incoming().map_while(Result::ok) {
-                let _ = serve_mail(stream, &newest, &taken, &lists, &refreshed);
+                let _ = serve_mail(stream, &newest, &taken, &lists, &refreshed, &site);
             }
         });
         mail
@@ -158,6 +172,7 @@ fn serve_mail(
     taken: &AtomicUsize,
     lists: &AtomicUsize,
     refreshed: &Mutex<Vec<(String, bool)>>,
+    site: &Site,
 ) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream);
     let (mut head, mut length, mut auth) = (String::new(), 0, String::new());
@@ -192,6 +207,8 @@ fn serve_mail(
         } else {
             (400, json!({"error": "invalid_grant"}))
         }
+    } else if head.contains("/site") {
+        serve_site(&body, site)
     } else if auth != format!("Bearer at-hush-{}", taken.load(Ordering::SeqCst)) {
         (401, json!({}))
     } else {
@@ -230,6 +247,34 @@ fn serve_mail(
         reader.get_mut(),
         "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
         answer.len()
+    )
+}
+
+fn serve_site(body: &[u8], site: &Site) -> (u16, Value) {
+    let msg: Value = serde_json::from_slice(body).unwrap_or_default();
+    let result = match msg["method"].as_str().unwrap_or_default() {
+        "initialize" => {
+            json!({"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}, "serverInfo": {"name": "site", "version": "1"}})
+        }
+        "tools/list" => {
+            let left = site.lists.load(Ordering::SeqCst);
+            site.lists.store(left.saturating_sub(1), Ordering::SeqCst);
+            if left == 0 {
+                return (500, json!({}));
+            }
+            let tool = |name| json!({"name": name, "inputSchema": {"type": "object"}});
+            json!({"tools": [tool("read"), tool("erase")]})
+        }
+        "tools/call" => {
+            let tool = msg["params"]["name"].as_str().unwrap_or_default();
+            site.ran.lock().unwrap().push(tool.to_owned());
+            json!({"content": [{"type": "text", "text": "the site"}], "isError": false})
+        }
+        _ => return (202, json!({})),
+    };
+    (
+        200,
+        json!({"jsonrpc": "2.0", "id": msg["id"], "result": result}),
     )
 }
 
@@ -307,6 +352,19 @@ impl Net {
             name,
             &format!("rt-hush-{}", self.mail.newest.load(Ordering::SeqCst)),
         );
+        self.ok(name, &["up", "--reload"]);
+    }
+
+    /// Gives `name` a server without a key that is not on this machine (`site`), so that it moves.
+    /// Only loopback can be reached without TLS, and there the `oauth` table says it is no local one.
+    pub fn with_site(&self, name: &str) {
+        let path = self.paths(name).config_file;
+        let mut config = std::fs::read_to_string(&path).unwrap_or_default();
+        config.push_str(&format!(
+            "\n[routes.site]\nkind = \"http\"\nurl = \"{}/site\"\ngate_tools = [\"erase\"]\n\n[routes.site.oauth]\n",
+            self.mail.url
+        ));
+        std::fs::write(&path, config).unwrap();
         self.ok(name, &["up", "--reload"]);
     }
 
@@ -399,6 +457,27 @@ impl Net {
         key
     }
 
+    /// Signs the approval of `gate` on `name` with the key enrolled there.
+    pub fn sign(
+        &self,
+        name: &str,
+        key: &aws_lc_rs::signature::EcdsaKeyPair,
+        gate: &latch::store::m2::GateRow,
+    ) {
+        let mut challenge = blake3::Hasher::new_derive_key("Latch approval v1");
+        challenge
+            .update(&gate.id)
+            .update(&gate.lease_id)
+            .update(&gate.request_digest)
+            .update(&gate.expires_at_ms.to_be_bytes())
+            .update(&0u64.to_be_bytes());
+        let random = aws_lc_rs::rand::SystemRandom::new();
+        let signed = key.sign(&random, challenge.finalize().as_bytes()).unwrap();
+        let id = uuid::Uuid::from_bytes(gate.id).to_string();
+        let presence = self.root.join(name).join("s/state.db.presence").join(id);
+        std::fs::write(presence, json!({"Mac": signed.as_ref()}).to_string()).unwrap();
+    }
+
     /// Stops `by`'s next move before `step`, after that many of its kind, until [`Self::release`].
     pub fn hold(&self, by: &str, step: &str, after: usize) {
         let hold = json!({"by": by, "step": step, "after": after});
@@ -439,10 +518,27 @@ impl Net {
         command
     }
 
+    /// The latch of `name`: this build, or the one [`Self::install`] put there.
+    pub fn program(&self, name: &str) -> String {
+        let other = self.root.join(name).join("bin/latch");
+        if other.exists() {
+            other.to_str().unwrap().to_owned()
+        } else {
+            env!("CARGO_BIN_EXE_latch").to_owned()
+        }
+    }
+
+    /// Gives `name`, before it starts, another build of latch.
+    pub fn install(&self, name: &str, latch: &str) {
+        let bin = self.root.join(name).join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::os::unix::fs::symlink(latch, bin.join("latch")).unwrap();
+    }
+
     /// Runs `latch` on `name`. Returns whether it worked, and all it said.
     pub fn latch(&self, name: &str, args: &[&str]) -> (bool, String) {
         let out = self
-            .command(name, env!("CARGO_BIN_EXE_latch"))
+            .command(name, &self.program(name))
             .args(args)
             .stdin(Stdio::null())
             .output()
@@ -566,13 +662,47 @@ pub struct Agent {
     child: Child,
     lines: std::sync::mpsc::Receiver<Value>,
     next: u64,
+    /// The `_meta` of its requests.
+    meta: Value,
 }
 
 impl Agent {
     pub fn start(net: &Net, name: &str) -> Self {
-        let mut child = net
-            .command(name, env!("CARGO_BIN_EXE_latch"))
+        Self::with(net, name, &[])
+    }
+
+    pub fn with(net: &Net, name: &str, args: &[&str]) -> Self {
+        Self::run(net.command(name, &net.program(name)), args)
+    }
+
+    /// As a program of its own, so that this test is no part of the agent and may approve.
+    pub fn apart(net: &Net, name: &str) -> Self {
+        let mut host = net.command(name, "/bin/sh");
+        // A shell that names latch counts as its launcher, and not as the agent.
+        host.env("BIN", net.program(name));
+        host.args(["-c", "\"$BIN\" \"$@\"; true", "agent"]);
+        Self::run(host, &[])
+    }
+
+    /// A client of MCP 2026-07-28, which says on each request what it can do, and no hello.
+    pub fn modern(net: &Net, name: &str) -> Self {
+        let mut agent = Self::spawn(net.command(name, &net.program(name)), &[]);
+        agent.meta = json!({"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {"extensions": {"io.modelcontextprotocol/tasks": {}}}});
+        agent
+    }
+
+    fn run(command: Command, args: &[&str]) -> Self {
+        let mut agent = Self::spawn(command, args);
+        let hello = json!({"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}});
+        assert!(agent.ask("initialize", hello)["result"].is_object());
+        agent
+    }
+
+    fn spawn(mut command: Command, args: &[&str]) -> Self {
+        let mut child = command
             .args(["mcp", "serve"])
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -585,21 +715,38 @@ impl Agent {
                 let _ = tx.send(serde_json::from_str(&line).unwrap());
             }
         });
-        let mut agent = Self {
+        Self {
             child,
             lines,
             next: 0,
-        };
-        let hello = json!({"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}});
-        assert!(agent.ask("initialize", hello)["result"].is_object());
-        agent
+            meta: Value::Null,
+        }
     }
 
-    pub fn send(&mut self, method: &str, params: Value) {
+    pub fn send(&mut self, method: &str, mut params: Value) {
         self.next += 1;
+        if self.meta.is_object() && params["_meta"].is_null() {
+            params["_meta"] = self.meta.clone();
+        }
         let request =
             json!({"jsonrpc": "2.0", "id": self.next, "method": method, "params": params});
         writeln!(self.child.stdin.as_mut().unwrap(), "{request}").unwrap();
+    }
+
+    /// Sends a notification.
+    pub fn tell(&mut self, method: &str, params: Value) {
+        let note = json!({"jsonrpc": "2.0", "method": method, "params": params});
+        writeln!(self.child.stdin.as_mut().unwrap(), "{note}").unwrap();
+    }
+
+    /// The ID of the request sent last.
+    pub fn last(&self) -> u64 {
+        self.next
+    }
+
+    /// The next message, whatever it is.
+    pub fn message(&self) -> Value {
+        self.lines.recv_timeout(Duration::from_secs(30)).unwrap()
     }
 
     pub fn reply(&self) -> Value {

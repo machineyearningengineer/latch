@@ -171,6 +171,9 @@ pub struct Opening {
     /// `*_events` requests only to a daemon that says it answers them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub events: bool,
+    /// The session is for this machine's own routes, as its home is another one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own: bool,
 }
 
 /// Stops the request with this id: it gets no reply. Whatever it waited on is let go, and a
@@ -623,7 +626,7 @@ async fn open(
         None => router.open_session(presenter, scope(opening.routes), asked),
     };
     let named = grant.and_then(|grant| Ok((router.session_agent(&grant)?, grant)));
-    let (agent, grant) = match named {
+    let (agent, mut grant) = match named {
         // A session keeps the agent it was opened for: another's would bring another's browsers.
         Ok((Some(agent), _)) if asked.is_some_and(|asked| asked != agent) => {
             let _ = write_line(write, &refused("the session is another agent's")).await;
@@ -635,6 +638,7 @@ async fn open(
             return None;
         }
     };
+    grant.own = opening.own;
     let opened = DataResponse::SessionOpened {
         lease: grant.token(),
         lease_id: uuid::Uuid::from_bytes(grant.lease_id()).to_string(),

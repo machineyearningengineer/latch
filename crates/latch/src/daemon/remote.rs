@@ -94,11 +94,12 @@ pub(super) fn withdraw(db: &Path) -> Result<String, String> {
     Ok(said)
 }
 
-/// Why `request` is not answered here, if it is not.
+/// Why `request` is not answered here, if it is not. `session` says whether the session it came
+/// on, if any, is for this machine's own routes.
 pub(super) fn refused(
     db: &Path,
     request: &DataRequest,
-    in_session: bool,
+    session: Option<bool>,
     remote: bool,
 ) -> Option<DataResponse> {
     if remote && !remote_may(request) {
@@ -107,7 +108,18 @@ pub(super) fn refused(
             message: "not for other machines".to_owned(),
         });
     }
-    let why = refuse_agent(db, request, in_session)?;
+    let why = refuse_agent(db, request, session.is_some())?;
+    // The router answers these for this machine's own routes alone.
+    let asks_own = matches!(
+        request,
+        DataRequest::CallTool { .. }
+            | DataRequest::StartTask { .. }
+            | DataRequest::GetTask { .. }
+            | DataRequest::CancelTask { .. }
+    );
+    if !remote && session.unwrap_or(asks_own) {
+        return None;
+    }
     // What to do on this machine is no help on that one.
     let why = match db.parent().and_then(home::where_else) {
         Some(moved) if remote => format!("{moved}. Restart this agent"),
@@ -195,6 +207,26 @@ async fn greet(sock: &Path) -> Result<Option<UnixStream>, String> {
     }
 }
 
+/// Asks home, which `paths` leads to, for the names of its routes, and keeps them: a route here of
+/// the same name is not used. An error is why home can't be used.
+pub(crate) async fn learn(paths: &StatePaths) -> Result<(), String> {
+    let asked = super::ipc::send_data(&paths.data_sock, &DataRequest::ListRoutes);
+    let routes = match asked.await.map_err(|e| e.to_string())? {
+        DataResponse::Routes { routes } => routes,
+        DataResponse::Error { message, .. } => return Err(message),
+        _ => return Err("unexpected daemon response".to_owned()),
+    };
+    let named = routes.into_iter().map(|r| r.route);
+    let names = named.filter(|name| latch_kernel::RouteKey::parse(name).is_ok());
+    let names = Some(names.collect());
+    if home::names(&paths.root) != names
+        && let (Some(at), Some(names)) = (home::load(&paths.root)?, names)
+    {
+        Changing::take(&paths.root)?.save_names(at.machine_id(), &names)?;
+    }
+    Ok(())
+}
+
 /// Why the daemon here can't serve. One from before this could be approved by an agent.
 pub(crate) async fn ready(paths: &StatePaths) -> Result<(), String> {
     let asked = super::ipc::send_data(&paths.data_sock, &DataRequest::Ping);
@@ -251,19 +283,22 @@ mod tests {
             limit: 1,
         };
         for request in [logs, DataRequest::Top, DataRequest::Remote] {
-            assert!(refused(&db, &request, false, true).is_some());
-            assert!(refused(&db, &request, true, true).is_some());
-            assert!(refused(&db, &request, false, false).is_none());
+            assert!(refused(&db, &request, None, true).is_some());
+            assert!(refused(&db, &request, Some(true), true).is_some());
+            assert!(refused(&db, &request, None, false).is_none());
         }
         let list = DataRequest::ListTools {
             route: "x".into(),
             refresh: false,
         };
-        assert!(refused(&db, &list, true, true).is_none());
+        assert!(refused(&db, &list, Some(false), true).is_none());
 
         // Home is elsewhere, perhaps: only the move's own check is answered.
         std::fs::write(dir.path().join("home.json"), "?").unwrap();
-        assert!(refused(&db, &list, true, false).is_some());
-        assert!(refused(&db, &list, false, false).is_none());
+        assert!(refused(&db, &list, Some(false), false).is_some());
+        assert!(refused(&db, &list, None, false).is_none());
+        // A session for this machine's own routes is the router's to answer, if it is from here.
+        assert!(refused(&db, &list, Some(true), false).is_none());
+        assert!(refused(&db, &list, Some(true), true).is_some());
     }
 }

@@ -63,6 +63,40 @@ fn everything_moves_to_an_empty_machine() {
     );
 }
 
+/// What runs on the old home alone stays. A server elsewhere moves, without a credential too, and
+/// so does all that a build says nothing of.
+#[test]
+fn only_what_runs_there_without_a_credential_stays() {
+    let config: crate::config::UserConfig = toml::from_str(
+        "[routes.app]\nkind = \"stdio\"\ncommand = \"app\"\n[routes.keyed]\nkind = \"stdio\"\ncommand = \"app\"\n[routes.both]\nkind = \"stdio\"\ncommand = \"app\"\n[routes.far]\nkind = \"http\"\nurl = \"https://far.example.test/mcp\"\n",
+    )
+    .unwrap();
+    let routes = ["app", "both", "far", "keyed"].map(|name| {
+        let has = if name == "keyed" {
+            key("k")
+        } else {
+            Has::Nothing
+        };
+        (name, has)
+    });
+    let mut from = machine("a", routes.to_vec());
+    let to = machine("b", vec![("both", Has::Nothing)]);
+    let older = plan(&from, &to, &Options::default()).unwrap();
+    assert_eq!(older.routes.len(), 4);
+    assert!(older.local.is_empty() && older.taken.is_empty());
+
+    for (name, route) in &mut from.routes {
+        route.local = config.runs_here(name);
+    }
+    let plan = plan(&from, &to, &Options::default()).unwrap();
+    let moves: Vec<_> = plan.routes.iter().map(|(n, w)| (n.as_str(), *w)).collect();
+    assert_eq!(moves, [("far", What::Settings), ("keyed", What::Key)]);
+    assert_eq!(
+        (plan.local, plan.taken),
+        (vec!["app".into()], vec!["both".into()])
+    );
+}
+
 #[test]
 fn another_credential_there_stops_the_move_unless_it_is_replaced() {
     let from = machine("a", vec![("api", key("k")), ("mail", login("l"))]);

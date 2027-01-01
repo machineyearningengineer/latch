@@ -62,18 +62,14 @@ pub fn negotiate(
     }))
 }
 
-/// Replies to the methods this era adds or removes; `None` for shared methods.
-pub async fn handle(
-    id: &Value,
-    method: &str,
-    params: &Value,
-    data_sock: Option<&Path>,
-) -> Option<Value> {
+/// Replies to the methods this era adds or removes; `None` for shared methods. A task is looked
+/// for at each of `socks`.
+pub async fn handle(id: &Value, method: &str, params: &Value, socks: &[&Path]) -> Option<Value> {
     let task_id = params["taskId"].as_str().unwrap_or_default().to_owned();
-    let result = match (method, data_sock) {
-        ("server/discover", _) => {
+    let result = match method {
+        "server/discover" => {
             let mut capabilities = McpExtensions::capabilities_json();
-            if data_sock.is_some() {
+            if !socks.is_empty() {
                 capabilities["extensions"][TASKS_EXTENSION] = json!({});
             }
             let mut versions = vec![MODERN_PROTOCOL_VERSION];
@@ -85,18 +81,15 @@ pub async fn handle(
                 "cacheScope": "private",
             }))
         }
-        ("ping", _) => return Some(error(id, -32601, "ping was removed in 2026-07-28", None)),
-        ("tasks/get", Some(sock)) => daemon_task(sock, DataRequest::GetTask { task_id }).await,
+        "ping" => return Some(error(id, -32601, "ping was removed in 2026-07-28", None)),
+        "tasks/get" => daemon_task(socks, DataRequest::GetTask { task_id }).await,
         // Input responses never settle a task: a gate is decided only by the operator.
-        ("tasks/update", Some(sock)) => daemon_task(sock, DataRequest::GetTask { task_id })
+        "tasks/update" => daemon_task(socks, DataRequest::GetTask { task_id })
             .await
             .map(|_| json!({})),
-        ("tasks/cancel", Some(sock)) => daemon_task(sock, DataRequest::CancelTask { task_id })
+        "tasks/cancel" => daemon_task(socks, DataRequest::CancelTask { task_id })
             .await
             .map(|_| json!({})),
-        ("tasks/get" | "tasks/update" | "tasks/cancel", None) => {
-            Err(format!("unknown task '{task_id}'"))
-        }
         _ => return None,
     };
     Some(match result {
@@ -150,15 +143,17 @@ fn as_create_task(mut task: Value) -> Value {
     task
 }
 
-async fn daemon_task(data_sock: &Path, request: DataRequest) -> Result<Value, String> {
-    match send_data(data_sock, &request)
-        .await
-        .map_err(|e| e.to_string())?
-    {
-        DataResponse::Task { task } => Ok(task),
-        DataResponse::Error { message, .. } => Err(message),
-        _ => Err("unexpected daemon response".to_owned()),
+async fn daemon_task(socks: &[&Path], request: DataRequest) -> Result<Value, String> {
+    let mut why = "unknown task".to_owned();
+    for sock in socks {
+        why = match send_data(sock, &request).await {
+            Ok(DataResponse::Task { task }) => return Ok(task),
+            Ok(DataResponse::Error { message, .. }) => message,
+            Ok(_) => "unexpected daemon response".to_owned(),
+            Err(e) => e.to_string(),
+        };
     }
+    Err(why)
 }
 
 fn error(id: &Value, code: i32, message: &str, data: Option<Value>) -> Value {

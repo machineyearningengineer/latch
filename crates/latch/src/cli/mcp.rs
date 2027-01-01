@@ -14,6 +14,7 @@ use crate::custody::oauth::now_unix_ms;
 use crate::custody::{AUTH_REQUIRED_EXIT_CODE, CustodyError};
 use crate::daemon::ipc::{DataRequest, DataResponse, is_daemon_alive, send_data};
 use crate::gate::{GATE_WAIT, format_gate_id};
+use crate::home::link::{Reached, reach};
 
 use crate::pipe::mcp::protocol::McpCallResult;
 use crate::pipe::mcp::{McpError, McpRouter, NamespacedTool, RouteSummary};
@@ -38,21 +39,22 @@ pub async fn cmd_mcp(args: &[String]) -> ExitCode {
         }
     };
 
-    // From here on `paths` leads to home's daemon, if home is another machine.
-    let (paths, _link) = match sub {
-        "list" | "call" | "serve" => match crate::home::link::reach(paths).await {
-            Ok(reached) => reached,
-            Err(e) => {
-                eprintln!("error: {e}");
-                return ExitCode::from(1);
-            }
-        },
-        _ => (paths, None),
+    // Leads to home's daemon, if home is another machine.
+    let reached = match sub {
+        "list" | "call" | "serve" => reach(paths.clone()).await,
+        _ => Ok(Reached::here(paths.clone())),
+    };
+    let reached = match reached {
+        Ok(reached) => reached,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
     };
 
     match sub {
-        "list" => cmd_mcp_list(&paths, &args[1..]).await,
-        "call" => cmd_mcp_call(&paths, &args[1..]).await,
+        "list" => cmd_mcp_list(&reached, &args[1..]).await,
+        "call" => cmd_mcp_call(&reached, &args[1..]).await,
         "export" => super::mcp_export::command(&paths, &args[1..]),
         "serve" | "nanocode" => {
             let mut compact = false;
@@ -167,8 +169,14 @@ pub async fn cmd_mcp(args: &[String]) -> ExitCode {
                     servers = Some(list);
                 }
             }
+            for why in reached.notes() {
+                eprintln!("latch: {why}");
+            }
+            let own = reached.here.clone().map(|here| (here, reached.own.clone()));
+            let paths = reached.paths.clone();
             let served =
-                crate::mcp_serve::serve(paths, compact, servers, profile, read_only, agent).await;
+                crate::mcp_serve::serve(paths, own, compact, servers, profile, read_only, agent);
+            let served = served.await;
             match served {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
@@ -184,7 +192,7 @@ pub async fn cmd_mcp(args: &[String]) -> ExitCode {
     }
 }
 
-async fn cmd_mcp_list(paths: &StatePaths, args: &[String]) -> ExitCode {
+async fn cmd_mcp_list(reached: &Reached, args: &[String]) -> ExitCode {
     let mut server: Option<&str> = None;
     let mut show_schema = false;
     let mut as_json = false;
@@ -204,6 +212,10 @@ async fn cmd_mcp_list(paths: &StatePaths, args: &[String]) -> ExitCode {
     }
 
     if let Some(route) = server {
+        let paths = match used_at(reached, route) {
+            Ok(paths) => paths,
+            Err(failed) => return failed,
+        };
         // Drop the cached `on-demand` tool list so this listing relaunches the server.
         if refresh && latch_kernel::RouteKey::parse(route).is_ok() {
             let _ =
@@ -227,7 +239,7 @@ async fn cmd_mcp_list(paths: &StatePaths, args: &[String]) -> ExitCode {
             }
         }
     } else {
-        match fetch_routes_via_daemon_or_local(paths).await {
+        match fetch_all_routes(reached).await {
             Ok(routes) => {
                 if as_json {
                     println!(
@@ -237,7 +249,10 @@ async fn cmd_mcp_list(paths: &StatePaths, args: &[String]) -> ExitCode {
                 } else {
                     print_route_table(&routes);
                 }
-                ExitCode::SUCCESS
+                for why in reached.notes() {
+                    eprintln!("latch: {why}");
+                }
+                ExitCode::from(u8::from(reached.down.is_some()))
             }
             Err(msg) => {
                 eprintln!("error: {msg}");
@@ -247,7 +262,7 @@ async fn cmd_mcp_list(paths: &StatePaths, args: &[String]) -> ExitCode {
     }
 }
 
-async fn cmd_mcp_call(paths: &StatePaths, args: &[String]) -> ExitCode {
+async fn cmd_mcp_call(reached: &Reached, args: &[String]) -> ExitCode {
     let Some(target) = args.first() else {
         eprintln!(
             "usage: {} mcp call <server>.<tool> [--args '<json>'] [--json]",
@@ -300,6 +315,10 @@ async fn cmd_mcp_call(paths: &StatePaths, args: &[String]) -> ExitCode {
         None => serde_json::json!({}),
     };
 
+    let paths = match used_at(reached, route) {
+        Ok(paths) => paths,
+        Err(failed) => return failed,
+    };
     match call_tool_via_daemon_or_local(paths, route, tool, arguments).await {
         Ok(res) => {
             if as_json {
@@ -321,6 +340,32 @@ async fn cmd_mcp_call(paths: &StatePaths, args: &[String]) -> ExitCode {
             ExitCode::from(code)
         }
     }
+}
+
+/// Where `route` is used. Says so if the one here is not.
+fn used_at<'a>(reached: &'a Reached, route: &str) -> Result<&'a StatePaths, ExitCode> {
+    if reached.own.taken.contains(route) {
+        eprintln!("latch: {}", crate::store::home::taken(route));
+    }
+    reached.at(route).map_err(|why| {
+        eprintln!("error: {why}");
+        ExitCode::from(1)
+    })
+}
+
+/// Home's routes, and this machine's own.
+async fn fetch_all_routes(reached: &Reached) -> Result<Vec<RouteSummary>, String> {
+    let mut routes = match reached.down {
+        Some(_) => Vec::new(),
+        None => fetch_routes_via_daemon_or_local(&reached.paths).await?,
+    };
+    if let Some(here) = &reached.here {
+        let mut own = fetch_routes_via_daemon_or_local(here).await?;
+        own.retain(|r| reached.own.routes.contains(&r.route));
+        own.iter_mut().for_each(|r| r.own = true);
+        routes.append(&mut own);
+    }
+    Ok(routes)
 }
 
 pub async fn fetch_routes_via_daemon_or_local(
@@ -505,7 +550,9 @@ pub fn print_route_table(routes: &[RouteSummary]) {
         return;
     }
     for r in routes {
-        let note = if !r.has_token {
+        let note = if r.own {
+            "  on this machine"
+        } else if !r.has_token {
             "  auth required"
         } else if r.blocked_tools > 0 {
             "  filtered"

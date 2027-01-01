@@ -4,7 +4,7 @@ use std::process::ExitCode;
 
 use latch_kernel::brand::APP_NAME;
 
-use crate::config::StatePaths;
+use crate::config::{StatePaths, UserConfig};
 use crate::custody::oauth::now_unix_ms;
 use crate::daemon::ipc::{CtlRequest, CtlResponse, IpcError};
 use crate::daemon::remote;
@@ -86,9 +86,13 @@ fn options(args: &[&str]) -> Option<Options> {
 
 fn show(paths: &StatePaths) -> Result<(), String> {
     match load(&paths.root)? {
-        Some(Home::At { ssh, .. }) => println!("home is {ssh}"),
+        Some(Home::At { ssh, .. }) => {
+            println!("home is {ssh}");
+            own(paths).iter().for_each(|line| println!("{line}"));
+        }
         Some(Home::Moved { to, .. }) => {
             println!("home moved to {to}. To use it from here: {APP_NAME} home <user@host>");
+            own(paths).iter().for_each(|line| println!("{line}"));
         }
         None => {
             let used = if shared(&paths.root) {
@@ -117,6 +121,27 @@ fn show(paths: &StatePaths) -> Result<(), String> {
         println!("{}", record.busy(&me));
     }
     Ok(())
+}
+
+/// What agents here use of this machine's own, though its home is another one.
+pub(super) fn own(paths: &StatePaths) -> Vec<String> {
+    let own = UserConfig::load(&paths.config_file)
+        .map_err(|e| e.to_string())
+        .and_then(|c| {
+            c.own(&paths.root, &paths.db_file)
+                .map_err(|e| e.to_string())
+        });
+    let own = match own {
+        Ok(own) => own,
+        Err(why) => return vec![format!("this machine's own routes can't be used: {why}")],
+    };
+    let mut lines = Vec::new();
+    if !own.routes.is_empty() {
+        let routes = Vec::from_iter(own.routes).join(", ");
+        lines.push(format!("agents here also use this machine's own: {routes}"));
+    }
+    lines.extend(own.taken.iter().map(|route| home::taken(route)));
+    lines
 }
 
 /// The start of an `authorized_keys` line for a key that can run `latch home serve` alone.

@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinSet;
 
-use crate::config::{StatePaths, UserConfig};
+use crate::config::{Own, StatePaths, UserConfig};
 use crate::custody::crypto::load_or_create_master_key;
 use crate::daemon::ipc::{DataRequest, DataResponse, is_daemon_alive};
 use crate::pipe::mcp::McpRouter;
@@ -23,7 +23,7 @@ use crate::store::home;
 
 mod admission;
 mod backend;
-use backend::{EvalFailed, SessionLink};
+use backend::{EvalFailed, SessionLink, Side};
 pub(crate) mod catalog;
 mod discovery;
 mod events;
@@ -32,6 +32,7 @@ mod input;
 mod limit;
 mod modern;
 mod output;
+mod own;
 mod skills;
 pub mod surface;
 use crate::pipe::mcp::definition::Seen;
@@ -42,6 +43,7 @@ use discovery::{Published, Shown, list_changed, stale};
 use handover::{Handover, State};
 use input::Input;
 use output::{Output, progress_to};
+use own::Here;
 use surface::Surface;
 
 /// Serves an aggregated MCP JSON-RPC 2.0 server over stdio.
@@ -56,11 +58,14 @@ pub async fn run_mcp_stdio_server(
     servers: Option<Vec<String>>,
     profile: Option<String>,
 ) -> Result<(), String> {
-    serve(paths, compact, servers, profile, false, None).await
+    serve(paths, None, compact, servers, profile, false, None).await
 }
 
+/// [`run_mcp_stdio_server`]. `paths` leads to home. If that is another machine, `own` are this
+/// machine's own routes.
 pub(crate) async fn serve(
     paths: StatePaths,
+    own: Option<(StatePaths, Own)>,
     compact: bool,
     servers: Option<Vec<String>>,
     profile: Option<String>,
@@ -111,7 +116,18 @@ pub(crate) async fn serve(
         ),
         None => (None, false, None, Seen::new()),
     };
+    let here = match own {
+        Some(own) => {
+            let routes = effective_servers.as_ref();
+            Some(Here::open(own, routes, &lease_scope, agent.clone()).await?)
+        }
+        None => None,
+    };
     let link = match held {
+        // Home may be down, and the routes here are used all the same.
+        None if here.is_some() => {
+            SessionLink::later(&paths, effective_servers.as_ref(), agent, false)?
+        }
         Some(held) => SessionLink::resume(&paths, effective_servers.as_ref(), agent, held).await?,
         None => {
             SessionLink::open(
@@ -134,6 +150,7 @@ pub(crate) async fn serve(
         refresh: tokio::sync::Mutex::default(),
         waiting: Notify::default(),
         local_router,
+        here,
         local_ext,
         compact,
         shown_compact,
@@ -297,9 +314,11 @@ pub(crate) async fn serve(
     // A stream ends only when its client closes it, so its client leaving does.
     streams.shutdown().await;
     while handlers.join_next().await.is_some() {}
-    serve.link.flush().await;
+    for side in serve.sides() {
+        side.link.flush().await;
+    }
     output.finish().await;
-    if let Some(router) = &serve.local_router {
+    for (router, link) in (serve.sides().iter()).filter_map(|s| Some((s.router?, s.link))) {
         // A hung server must not keep the session alive after its client has gone.
         // A credential refresh the client's cancel left running still stores its result.
         use crate::custody::refresh::{REFRESH_DRAIN, close_refreshes};
@@ -309,7 +328,7 @@ pub(crate) async fn serve(
             eprintln!("warning: a token refresh was still running when latch stopped");
         }
         let _ = tokio::time::timeout(Duration::from_secs(5), async {
-            serve.link.end(router).await;
+            link.end(router).await;
             router.shutdown().await;
         })
         .await;
@@ -337,6 +356,8 @@ struct Serve {
     /// Woken when a catalog is published with a route missing.
     waiting: Notify,
     local_router: Option<Arc<McpRouter>>,
+    /// This machine, for its own routes, if home is another one.
+    here: Option<Here>,
     /// This session's principal: its own key and the lease delegated to it.
     link: SessionLink,
     local_ext: McpExtensions,
@@ -390,12 +411,11 @@ impl Serve {
         let local_router = &self.local_router;
         let compact = self.compact;
         let no_eval = self.surface.limits();
-        let allowed_set = &self.allowed_set;
-        let effective_servers = &self.effective_servers;
         let repo_blocked = &self.repo_blocked;
-        let repo_blocked_vec = &self.repo_blocked_vec;
         let lease_scope = &self.lease_scope;
-        let task_sock = local_router.is_none().then_some(paths.data_sock.as_path());
+        let sides = self.sides();
+        let daemons = sides.iter().filter(|side| side.router.is_none());
+        let task_socks: Vec<_> = daemons.map(|s| s.paths.data_sock.as_path()).collect();
         let ext_ref = local_router
             .as_ref()
             .map_or(&self.local_ext, |r| r.extensions());
@@ -404,7 +424,7 @@ impl Serve {
 
         let (era, mut early) = match negotiated {
             Ok(Some(era)) => {
-                let early = modern::handle(&id, method, &params, task_sock).await;
+                let early = modern::handle(&id, method, &params, &task_socks).await;
                 (Some(era), early)
             }
             Ok(None) => (None, None),
@@ -498,24 +518,7 @@ impl Serve {
                     json!({"jsonrpc":"2.0","id":id,"result":{"tools":view.listed}})
                 }
                 "tools/call" => {
-                    handle_tools_call(
-                        paths,
-                        local_router.as_ref(),
-                        &self.link,
-                        compact,
-                        no_eval,
-                        view,
-                        seen,
-                        &mut received,
-                        allowed_set.as_ref(),
-                        effective_servers.as_deref(),
-                        repo_blocked,
-                        repo_blocked_vec,
-                        &id,
-                        &params,
-                        tasks,
-                    )
-                    .await
+                    handle_tools_call(self, view, seen, &mut received, &id, &params, tasks).await
                 }
                 "events/list" if era.is_some() => self.list_events(&id).await,
                 "events/poll" if params["name"].is_string() => self.poll_events(&id, &params).await,
@@ -583,7 +586,11 @@ impl Serve {
         };
         let mut reply = reply;
         if matches!(method, "initialize" | "server/discover") && reply["result"].is_object() {
-            reply["result"]["instructions"] = json!(view.instructions());
+            let mut instructions = view.instructions();
+            if let Some(down) = self.down() {
+                instructions.push_str(&format!(" Home's tools are missing: {down}"));
+            }
+            reply["result"]["instructions"] = json!(instructions);
         }
         if method == "initialize" && reply["result"].is_object() {
             reply["result"]["capabilities"]["tools"] = json!({ "listChanged": true });
@@ -607,24 +614,17 @@ impl Serve {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_tools_call(
-    paths: &StatePaths,
-    local_router: Option<&Arc<McpRouter>>,
-    link: &SessionLink,
-    compact: bool,
-    no_eval: bool,
+    serve: &Serve,
     catalog: &Catalog,
     seen: &Seen,
     received: &mut Seen,
-    allowed_set: Option<&BTreeSet<String>>,
-    allowed_slice: Option<&[String]>,
-    repo_blocked: &BTreeSet<String>,
-    repo_blocked_vec: &[String],
     id: &Value,
     params: &Value,
     tasks: bool,
 ) -> Value {
+    let (compact, no_eval) = (serve.compact, serve.surface.limits());
+    let repo_blocked = &serve.repo_blocked;
     let tool_name = params
         .get("name")
         .and_then(Value::as_str)
@@ -640,14 +640,15 @@ async fn handle_tools_call(
             return rpc_error(id, -32602, "eval requires string argument 'script'");
         };
         let acp = crate::pipe::mcp::caller_meta::acp_session(params);
-        let blocked = repo_blocked_vec;
+        let runs = match serve.script(script) {
+            Ok(runs) => runs,
+            Err(why) => return rpc_error(id, -32602, &why),
+        };
         return match backend::run_eval_luau(
-            paths,
-            local_router,
-            link,
+            runs.side,
             script,
-            allowed_slice,
-            blocked,
+            runs.allowed.as_deref(),
+            &serve.repo_blocked_vec,
             acp,
             seen,
         )
@@ -656,11 +657,12 @@ async fn handle_tools_call(
             Ok((val, shown)) => {
                 *received = shown;
                 let text = serde_json::to_string(&val).unwrap_or_else(|_| "null".to_owned());
+                let content: Vec<_> = std::iter::once(text).chain(runs.note).collect();
                 json!({
                     "jsonrpc": "2.0",
                     "id": id,
                     "result": {
-                        "content": [{ "type": "text", "text": text }],
+                        "content": content.iter().map(|text| json!({ "type": "text", "text": text })).collect::<Vec<_>>(),
                         "structuredContent": val,
                         "isError": false
                     }
@@ -678,7 +680,13 @@ async fn handle_tools_call(
     let (wire_target, call_args, selection, listed_as) =
         match catalog.resolve(tool_name, args, compact, seen) {
             Ok(Dispatch::Call(target, args, selection, name)) => (target, args, selection, name),
-            Err(why) => return rpc_error(id, -32602, &why),
+            Err(mut why) => {
+                // It may be one of home's, which could not be listed.
+                if let Some(down) = serve.down() {
+                    why.push_str(&format!(" Home's tools are missing: {down}"));
+                }
+                return rpc_error(id, -32602, &why);
+            }
             Ok(Dispatch::Search(result, shown)) => {
                 *received = shown;
                 return json!({"jsonrpc":"2.0","id":id,"result":result});
@@ -692,7 +700,7 @@ async fn handle_tools_call(
         );
     };
 
-    if let Some(allow) = allowed_set
+    if let Some(allow) = &serve.allowed_set
         && !allow.contains(tool_id.route().as_str())
     {
         return rpc_error(
@@ -717,9 +725,7 @@ async fn handle_tools_call(
     }
 
     match backend::call_tool(
-        paths,
-        local_router,
-        link,
+        serve.side(tool_id.route().as_str()),
         &tool_id,
         call_args,
         selection,

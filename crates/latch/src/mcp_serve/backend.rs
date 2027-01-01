@@ -15,6 +15,15 @@ use crate::pipe::mcp::protocol::McpCallResult;
 use crate::pipe::mcp::session::{Attachment, Caller, SessionGrant, SessionKey};
 use crate::pipe::mcp::{McpError, McpRouter};
 
+/// Where a route's calls go: home, or this machine for its own routes.
+#[derive(Clone, Copy)]
+pub(super) struct Side<'a> {
+    pub(super) paths: &'a StatePaths,
+    /// This process's router, if no daemon runs there.
+    pub(super) router: Option<&'a Arc<McpRouter>>,
+    pub(super) link: &'a SessionLink,
+}
+
 /// A served session's principal: its lease, held here or by the daemon connection.
 pub(super) enum SessionLink {
     /// No daemon: this process's router issued the lease to a key generated here, which this
@@ -55,6 +64,24 @@ impl SessionLink {
                 .map(Self::Daemon)
                 .map_err(|e| e.to_string()),
         }
+    }
+
+    /// A session with a daemon that the first request opens. `own` is for this machine's own routes.
+    pub(super) fn later(
+        paths: &StatePaths,
+        routes: Option<&Vec<String>>,
+        agent: Option<String>,
+        own: bool,
+    ) -> Result<Self, String> {
+        DaemonSession::later(paths.data_sock.clone(), routes.cloned(), agent, own).map(Self::Daemon)
+    }
+
+    /// Limits a session held here to this machine's own routes.
+    pub(super) fn for_own(mut self) -> Self {
+        if let Self::Local { grant, .. } = &mut self {
+            grant.own = true;
+        }
+        self
     }
 
     /// Goes on with the session the last build of this process had.
@@ -123,9 +150,11 @@ impl SessionLink {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn call_tool(
-    paths: &StatePaths,
-    local_router: Option<&Arc<McpRouter>>,
-    link: &SessionLink,
+    Side {
+        paths,
+        router: local_router,
+        link,
+    }: Side<'_>,
     target: &ToolId,
     arguments: Value,
     selection: String,
@@ -197,9 +226,11 @@ pub(super) async fn call_tool(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_eval_luau(
-    paths: &StatePaths,
-    local_router: Option<&Arc<McpRouter>>,
-    link: &SessionLink,
+    Side {
+        paths,
+        router: local_router,
+        link,
+    }: Side<'_>,
     script: &str,
     allowed_slice: Option<&[String]>,
     blocked_tools: &[String],

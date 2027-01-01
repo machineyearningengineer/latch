@@ -95,6 +95,9 @@ pub async fn cmd_doctor(args: &[String]) -> ExitCode {
     let away = crate::store::home::elsewhere(&paths.root);
     if let Some(why) = &away {
         println!("home:    {why}");
+        for line in super::home::own(&paths) {
+            println!("  {line}");
+        }
     }
 
     let loaded_key = match load_or_create_master_key_with_backend(
@@ -151,6 +154,8 @@ pub async fn cmd_doctor(args: &[String]) -> ExitCode {
                 issues += 1;
             }
 
+            let own = cfg.own(&paths.root, &paths.db_file).unwrap_or_default();
+            let own = own.routes;
             for (name, route) in &cfg.routes {
                 match route.parsed_kind() {
                     Some(crate::config::RouteKind::Stdio) => {
@@ -219,7 +224,7 @@ pub async fn cmd_doctor(args: &[String]) -> ExitCode {
                         issues += 1;
                     }
                 }
-                if check_tools && away.is_none() {
+                if check_tools && (away.is_none() || own.contains(name)) {
                     issues += check_tool_names(&paths, name, route).await;
                 }
             }
