@@ -13,6 +13,7 @@ pub mod http;
 mod listing;
 pub mod progress;
 pub mod protocol;
+mod revoke;
 #[cfg(test)]
 mod revoke_tests;
 pub mod session;
@@ -49,6 +50,7 @@ use crate::pipe::mcp::extensions::{McpExtensions, SkillEntry, load_lease_filtere
 use crate::pipe::mcp::http::HttpMcpClient;
 use crate::pipe::mcp::protocol::{McpCallResult, McpToolDef};
 use crate::pipe::mcp::stdio::StdioMcpPool;
+use crate::pipe::revoking;
 use crate::store::{NewEvent, Store, StoreError, UpsertAccount};
 
 /// Errors produced by the MCP router and transports.
@@ -385,8 +387,12 @@ impl McpRouter {
         let _reloading = self.reloading.lock().await;
         let cfg = UserConfig::load(&self.paths.config_file)
             .map_err(|e| McpError::Config(e.to_string()))?;
-        let store = Store::open(&self.paths.db_file)?;
-        sync_accounts(&store, self.owner_id, &cfg)?;
+        let (db, owner_id) = (self.paths.db_file.clone(), self.owner_id);
+        let cfg = revoking::store(move || {
+            sync_accounts(&Store::open(&db)?, owner_id, &cfg)?;
+            Ok::<_, McpError>(cfg)
+        })
+        .await?;
         let mut current = self.config.write().await;
         self.catalog.lock().await.clear();
         self.slow_routes.clear();
@@ -635,56 +641,6 @@ impl McpRouter {
         self.stdio_pool.active_keepalive_count().await
     }
 
-    /// Revokes a route immediately: cuts its running calls, kills its stdio children, clears pinned
-    /// sessions, and clears cached OAuth session tokens while preserving operator-sealed `api-key`
-    /// secrets. A call that may have reached its server ends as an unknown outcome.
-    pub async fn revoke_route(&self, route: &str) -> Result<bool, McpError> {
-        let (cut, mut processes) = self.cut_route(route).await;
-        let cleared = self.clear_route(route);
-        // Again, for what started meanwhile with the login just cleared.
-        let (cut_again, started) = self.cut_route(route).await;
-        processes.extend(started);
-        // A call cut only now may have pinned a session since. A login made since stays.
-        let pinned = Store::open(&self.paths.db_file)
-            .and_then(|store| store.delete_route_upstream_sessions(route));
-        // Waited for last, and even if the store failed.
-        let killed = self.stdio_pool.kill(processes).await;
-        Ok(cleared? | (pinned? > 0) | cut | cut_again | killed)
-    }
-
-    /// Cuts every call, listing and event request now on `route`, and takes its processes out of
-    /// the pool. All under the catalog lock: a call holding the route's old catalog entry is
-    /// refused, and one that found its entry still there is cut.
-    async fn cut_route(&self, route: &str) -> (bool, Vec<Arc<stdio::Proc>>) {
-        let mut catalog = self.catalog.lock().await;
-        catalog.retain(|(r, _), _| r != route);
-        let cut = http::note_route_revoked(route);
-        (cut, self.stdio_pool.take_route(route).await)
-    }
-
-    /// Clears what the store keeps for `route`'s calls. True if there was anything.
-    fn clear_route(&self, route: &str) -> Result<bool, McpError> {
-        let store = Store::open(&self.paths.db_file)?;
-        // The login goes first, and a step that fails holds up no other.
-        let login = store
-            .get_account(self.owner_id, route)
-            .map_err(McpError::from)
-            .and_then(|account| match account {
-                Some(account) => Ok(crate::custody::revoke_login(&store, &account, || {
-                    Ok(self.master_key.clone())
-                })?),
-                None => Ok(false),
-            });
-        // Every session's pin on the route, not only the shared one.
-        let sessions = store.delete_route_upstream_sessions(route);
-        // A restarted daemon would wait for their approval again.
-        let cancelled = store.cancel_route_tasks(route, now_unix_ms());
-        if !matches!(cancelled, Ok(0)) {
-            self.gates.notify_update();
-        }
-        Ok(login? | (sessions? > 0) | (cancelled? > 0))
-    }
-
     /// Reaps all pooled child processes cleanly, once every credential refresh running in this
     /// process has stored its result.
     pub async fn shutdown(&self) {
@@ -736,7 +692,7 @@ impl McpRouter {
         }
     }
 
-    fn record_audit(
+    async fn record_audit(
         &self,
         lease_id: [u8; 16],
         route: &str,
@@ -744,40 +700,51 @@ impl McpRouter {
         status: i64,
         start: Instant,
     ) {
-        if let Ok(store) = Store::open(&self.paths.db_file) {
-            let _ = self.audit_event(&store, lease_id, route, decision, status, start);
+        let (db, owner_id) = (self.paths.db_file.clone(), self.owner_id);
+        let route = route.to_owned();
+        let write = move || {
+            if let Ok(store) = Store::open(&db) {
+                let _ = audit_event(&store, owner_id, lease_id, &route, decision, status, start);
+            }
+        };
+        if eval::on_script_thread() {
+            // That thread ends no stream. Left here, it would send the script's next call before
+            // the script hears that this one failed.
+            write();
+        } else {
+            revoking::store(write).await;
         }
     }
+}
 
-    /// Records one audit event; an error says it was not recorded.
-    fn audit_event(
-        &self,
-        store: &Store,
-        lease_id: [u8; 16],
-        route: &str,
-        decision: i64,
-        status: i64,
-        start: Instant,
-    ) -> Result<(), crate::store::StoreError> {
-        let latency_us = i64::try_from(start.elapsed().as_micros()).unwrap_or(i64::MAX);
-        store.record_event(&NewEvent {
-            lease_id,
-            principal_id: self.owner_id,
-            on_behalf_of_id: None,
-            route,
-            model: None,
-            decision,
-            status,
-            latency_us,
-            input_tokens: 0,
-            output_tokens: 0,
-            cache_read_tokens: 0,
-            cache_write_tokens: 0,
-            cost_micros: 0,
-            pricing_ver: None,
-        })?;
-        Ok(())
-    }
+/// Records one audit event; an error says it was not recorded.
+fn audit_event(
+    store: &Store,
+    owner_id: [u8; 16],
+    lease_id: [u8; 16],
+    route: &str,
+    decision: i64,
+    status: i64,
+    start: Instant,
+) -> Result<(), crate::store::StoreError> {
+    let latency_us = i64::try_from(start.elapsed().as_micros()).unwrap_or(i64::MAX);
+    store.record_event(&NewEvent {
+        lease_id,
+        principal_id: owner_id,
+        on_behalf_of_id: None,
+        route,
+        model: None,
+        decision,
+        status,
+        latency_us,
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        cost_micros: 0,
+        pricing_ver: None,
+    })?;
+    Ok(())
 }
 
 fn sync_accounts(store: &Store, owner_id: [u8; 16], cfg: &UserConfig) -> Result<(), McpError> {

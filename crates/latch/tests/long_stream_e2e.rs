@@ -363,7 +363,7 @@ async fn a_revoke_cuts_a_stream_older_than_the_limit() {
     while start.elapsed() < SILENCE.mul_f32(1.5) {
         assert!(reply.chunk().await.unwrap().is_some());
     }
-    assert!(laptop.state.revoke_lease(lease).unwrap());
+    assert!(laptop.state.revoke_lease(lease).await.unwrap());
     let (clean, took) = drain(reply).await;
     assert!(!clean, "a cut is never a clean end");
     assert!(took < Duration::from_secs(1), "{took:?}");

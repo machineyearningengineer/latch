@@ -382,18 +382,21 @@ async fn m2_http_proxy_attacks_gate_replay_budget_burst_and_sub100ms_revoke() {
     assert!(String::from_utf8_lossy(&first_chunk).contains("\"chunk\":1"));
 
     let revoke_start = Instant::now();
-    assert!(state.revoke_lease(minted.lease_id).unwrap());
-    // Stream must terminate with error/EOF in <100 ms (upstream would sleep 5s).
-    let next = slow_resp.chunk().await;
-    let elapsed = revoke_start.elapsed();
+    let revoke = async {
+        assert!(state.revoke_lease(minted.lease_id).await.unwrap());
+        revoke_start.elapsed()
+    };
+    // Stream must terminate with error/EOF in <100 ms (upstream would sleep 5s), however long the
+    // store takes to record it (`revoke_store_e2e.rs`).
+    let end = async { (slow_resp.chunk().await, revoke_start.elapsed()) };
+    let (stored, (next, elapsed)) = tokio::join!(revoke, end);
     assert!(
         next.is_err() || matches!(next, Ok(None)),
         "stream should abort on revoke, got {next:?}"
     );
     assert!(
         elapsed < Duration::from_millis(100),
-        "revoke took {:?} (>= 100ms)",
-        elapsed
+        "revoke took {elapsed:?} (>= 100ms); it was stored after {stored:?}"
     );
 
     let incomplete = client

@@ -208,6 +208,24 @@ async fn revoke_after_write_is_outcome_unknown() {
     assert_eq!(fix.logged("call queued"), 0);
 }
 
+/// Another process may hold the store for seconds. With threads to spare, as the daemon has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revoke_ends_a_call_while_the_store_is_held() {
+    let fix = Fixture::stdio(DIRECT, KEPT);
+    fix.hold("running");
+    let running = fix.call(&fix.session(), "running");
+    fix.logs("held running", 1).await;
+    let db = rusqlite::Connection::open(fix.root.join("state.db")).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let (router, route) = (Arc::clone(&fix.router), fix.route.clone());
+    let revoke = tokio::spawn(async move { router.revoke_route(&route).await });
+    assert!(fix.stops().await, "the server still runs");
+    assert!(!revoke.is_finished(), "the store was not held");
+    db.execute_batch("ROLLBACK").unwrap();
+    outcome_unknown(running).await;
+    assert!(soon(revoke).await.unwrap().unwrap());
+}
+
 /// A server started for one call is in no pool, and is stopped all the same.
 #[tokio::test]
 async fn revoke_kills_on_demand_child() {

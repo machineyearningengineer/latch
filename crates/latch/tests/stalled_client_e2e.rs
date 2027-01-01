@@ -142,7 +142,7 @@ async fn a_revoke_resets_only_its_own_stream_when_the_client_grants_no_window() 
     let mut kept = bodies.pop().unwrap();
     let mut cut = bodies.pop().unwrap();
 
-    assert!(laptop.state.revoke_lease(revoked).unwrap());
+    assert!(laptop.state.revoke_lease(revoked).await.unwrap());
     let end = tokio::time::timeout(SOON, cut.frame())
         .await
         .expect("the revoked stream stayed open");
@@ -163,7 +163,7 @@ async fn a_revoke_closes_an_http1_connection_whose_client_never_reads() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     client.write_all(b"G").await.unwrap();
 
-    assert!(laptop.state.revoke_lease(lease).unwrap());
+    assert!(laptop.state.revoke_lease(lease).await.unwrap());
     // Only a closed connection refuses what the client writes.
     let closed = async {
         while client.write_all(b"E").await.is_ok() {
@@ -303,7 +303,11 @@ async fn a_route_revoke_the_store_refuses_cuts_every_lease_and_is_an_error() {
     db.execute_batch(refuse).unwrap();
     assert_eq!(laptop.state.active_lease_summaries().len(), 2);
 
-    let failed = laptop.state.revoke_leases_for_route("api").unwrap_err();
+    let failed = laptop
+        .state
+        .revoke_leases_for_route("api")
+        .await
+        .unwrap_err();
     assert!(failed.to_string().contains("the disk said no"), "{failed}");
     assert!(laptop.state.active_lease_summaries().is_empty());
 }

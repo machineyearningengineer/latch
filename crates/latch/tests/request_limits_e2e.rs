@@ -187,7 +187,7 @@ async fn a_laptop_stops_reading_a_request_when_its_lease_ends() {
         let end = async {
             tokio::time::sleep(Duration::from_secs(1)).await;
             if revoke {
-                assert!(laptop.state.revoke_lease(lease.lease_id).unwrap());
+                assert!(laptop.state.revoke_lease(lease.lease_id).await.unwrap());
             }
         };
         let (answer, ()) = tokio::join!(within(8, ask(&mut client, request)), end);

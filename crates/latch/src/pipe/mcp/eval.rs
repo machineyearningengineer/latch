@@ -90,6 +90,10 @@ impl Timer {
     }
 }
 tokio::task_local! { static TIMER: tokio::sync::watch::Sender<Timer>; }
+/// Whether this is a script's call: it runs on the script's own thread, with the script's others.
+pub(crate) fn on_script_thread() -> bool {
+    TIMER.try_with(|_| ()).is_ok()
+}
 pub(crate) struct WaitGuard(bool);
 impl WaitGuard {
     pub(crate) fn enter(gate: bool) -> Self {

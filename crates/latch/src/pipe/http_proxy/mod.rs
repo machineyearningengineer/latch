@@ -255,7 +255,8 @@ async fn handle_request(
                             start,
                             TokenUsage::default(),
                             0,
-                        );
+                        )
+                        .await;
                         return error_response(StatusCode::FORBIDDEN, &e.to_string());
                     }
                 },
@@ -270,7 +271,8 @@ async fn handle_request(
                         start,
                         TokenUsage::default(),
                         0,
-                    );
+                    )
+                    .await;
                     return error_response(StatusCode::FORBIDDEN, &e.to_string());
                 }
             }
@@ -286,7 +288,8 @@ async fn handle_request(
                 start,
                 TokenUsage::default(),
                 0,
-            );
+            )
+            .await;
             return error_response(StatusCode::FORBIDDEN, &e.to_string());
         }
     };
@@ -457,7 +460,8 @@ async fn dispatch_authorized_http<'frame>(
                 start,
                 TokenUsage::default(),
                 0,
-            );
+            )
+            .await;
             return error_response(
                 StatusCode::PAYMENT_REQUIRED,
                 &format!("unpriced model '{model}' blocked on budgeted lease"),
@@ -474,7 +478,8 @@ async fn dispatch_authorized_http<'frame>(
                 start,
                 TokenUsage::default(),
                 0,
-            );
+            )
+            .await;
             return error_response(e.status(), &e.to_string());
         }
     };
@@ -545,7 +550,7 @@ async fn dispatch_authorized_http<'frame>(
     let send_res = tokio::select! {
         biased;
         why = wait_ended(wait_revoked(&mut revoke_rx), expires) => {
-            record_http_audit(state, hop.lease_id().0, route.as_str(), model_name.as_deref(), Verdict::Deny, 499, start, TokenUsage::default(), 0);
+            record_http_audit(state, hop.lease_id().0, route.as_str(), model_name.as_deref(), Verdict::Deny, 499, start, TokenUsage::default(), 0).await;
             return error_response(StatusCode::FORBIDDEN, why);
         }
         res = BudgetReservation::send(reservation.as_mut(), builder) => res,
@@ -564,7 +569,8 @@ async fn dispatch_authorized_http<'frame>(
                 start,
                 TokenUsage::default(),
                 0,
-            );
+            )
+            .await;
             return error_response(StatusCode::BAD_GATEWAY, &format!("upstream error: {e}"));
         }
     };
@@ -709,7 +715,8 @@ async fn dispatch_authorized_http<'frame>(
             start,
             usage,
             actual_cost,
-        );
+        )
+        .await;
     });
 
     let revoke = active_lease.revoke_rx.clone();

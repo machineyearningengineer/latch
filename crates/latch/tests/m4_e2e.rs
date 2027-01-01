@@ -644,6 +644,7 @@ secret_inline = "whsec_m4_e2e_secret"
         ])
         .output()
         .unwrap();
+    let answered = revoke_start.elapsed();
     assert!(rev_out.status.success());
 
     // Wait for revocation watcher and stream abort.
@@ -654,12 +655,13 @@ secret_inline = "whsec_m4_e2e_secret"
     })
     .await
     .expect("remote revocation watcher did not fire in time");
+    let told = revoke_start.elapsed();
 
     while let Some(Ok(_)) = slow_body.frame().await {}
     let kill_elapsed = revoke_start.elapsed();
     assert!(
         kill_elapsed < Duration::from_millis(250),
-        "remote kill took too long: {kill_elapsed:?}"
+        "remote kill took too long: {kill_elapsed:?}; `hub revoke` ended after {answered:?}, the watcher knew after {told:?}"
     );
 
     // 8. `latch hub backup` & `latch hub restore` DR test.
