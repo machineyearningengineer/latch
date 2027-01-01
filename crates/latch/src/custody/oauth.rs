@@ -13,7 +13,7 @@ use tokio::net::TcpListener;
 use url::Url;
 use zeroize::Zeroizing;
 
-use crate::config::{StatePaths, UserConfig};
+use crate::config::{RouteConfig, StatePaths, UserConfig};
 use crate::custody::client_auth::{
     self, SecretSource, TokenError, non_empty_token, static_client_auth, token_request,
 };
@@ -382,7 +382,7 @@ pub async fn run_interactive_login(
     );
     let sealed = master_key.seal(&account.id, &serialized)?;
     // Held until the login is stored. Not before: a person may take minutes to sign in.
-    let _lock = config
+    let now = config
         .map(|paths| unchanged(paths, &account.route_key, resource_url))
         .transpose()?;
     store.replace_secret(account.id, &sealed, now_unix_ms())?;
@@ -391,41 +391,56 @@ pub async fn run_interactive_login(
     let token_origin = Url::parse(&discovered.token_endpoint)
         .ok()
         .map(|u| u.origin().ascii_serialization());
+    // `account` is from before the sign-in: another command may have changed the rest of its route.
+    let mut row = account.clone();
+    if let Some((_lock, route)) = &now {
+        row.kind.clone_from(&route.kind);
+        row.destination_origin = route.destination_origin();
+        row.config_json = serde_json::to_string(route).unwrap_or(row.config_json);
+    }
     let _ = store.upsert_account(&crate::store::UpsertAccount {
-        owner_id: account.owner_id,
-        route_key: &account.route_key,
-        kind: &account.kind,
-        destination_origin: &account.destination_origin,
+        owner_id: row.owner_id,
+        route_key: &row.route_key,
+        kind: &row.kind,
+        destination_origin: &row.destination_origin,
         issuer: Some(&discovered.issuer),
         token_origin: token_origin.as_deref(),
-        config_json: &account.config_json,
+        config_json: &row.config_json,
         now_ms: now_unix_ms(),
     });
 
     Ok(token_set)
 }
 
-/// Keeps the config as it is, if `route` still has the URL `url` in it. A running daemon has loaded
-/// it when this returns, as it would else send the login to the URL it had before.
-fn unchanged(paths: &StatePaths, route: &str, url: &str) -> Result<ConfigLock, CustodyError> {
-    let not_stored = |why: &str| {
-        CustodyError::OAuth(format!("{why}, so the login was not stored. Log in again"))
-    };
+/// Keeps the config as it is, if `route` still signs in with OAuth at the URL `url` in it, and
+/// returns the route. A running daemon has loaded it by then, as it would else send the login to
+/// the URL it had before.
+fn unchanged(
+    paths: &StatePaths,
+    route: &str,
+    url: &str,
+) -> Result<(ConfigLock, RouteConfig), CustodyError> {
+    let not_stored = |why: &str| CustodyError::OAuth(format!("the login was not stored: {why}"));
     let lock = ConfigLock::take(paths).map_err(|e| not_stored(&e.to_string()))?;
     // Its error can quote the file, and so a secret in it.
-    let config =
+    let mut config =
         UserConfig::load(&paths.config_file).map_err(|_| not_stored("the config can't be read"))?;
-    let now = config.routes.get(route).and_then(|r| r.url.as_deref());
-    if !now.is_some_and(|now| same_url(now, url)) {
-        let why = format!("the URL of '{route}' changed during the sign-in");
+    let now = config.routes.remove(route);
+    let same = |now: &RouteConfig| now.url.as_deref().is_some_and(|now| same_url(now, url));
+    let Some(now) = now.filter(same) else {
+        let why = format!("the URL of '{route}' changed during the sign-in. Log in again");
+        return Err(not_stored(&why));
+    };
+    if now.kind != "oauth2" {
+        let why = format!("'{route}' stopped using OAuth during the sign-in");
         return Err(not_stored(&why));
     }
     reload_daemon(paths).map_err(|why| {
-        CustodyError::OAuth(format!(
-            "the running daemon did not load the config ({why}), so the login was not stored. Run: {APP_NAME} up --restart, then log in again"
+        not_stored(&format!(
+            "the running daemon did not load the config ({why}). Run: {APP_NAME} up --restart, then log in again"
         ))
     })?;
-    Ok(lock)
+    Ok((lock, now))
 }
 
 async fn register_dynamic_client(
@@ -511,7 +526,10 @@ async fn exchange_authorization_code(
     let refusal = TokenError::parse(&raw_body);
     if !status.is_success() || refusal.is_some() {
         let detail = refusal.map_or_else(String::new, |e| {
-            let detail = e.describe(client_id, client_secret, &[code, code_verifier]);
+            // The URL may come back as it was sent or as a URL library writes it.
+            let read = Url::parse(resource_url).map_or_else(|_| String::new(), String::from);
+            let sent = [code, code_verifier, resource_url, &read];
+            let detail = e.describe(client_id, client_secret, &sent);
             format!(": {detail}")
         });
         return Err(CustodyError::OAuth(format!(
@@ -545,7 +563,7 @@ async fn bind_callback_listener(
 ) -> Result<(TcpListener, String, String), CustodyError> {
     if let Some(raw) = configured_redirect {
         let parsed = Url::parse(raw)
-            .map_err(|e| CustodyError::OAuth(format!("invalid redirect_url '{raw}': {e}")))?;
+            .map_err(|e| CustodyError::OAuth(format!("invalid redirect_url: {e}")))?;
         let port = parsed.port().unwrap_or(0);
         let path = parsed.path().to_owned();
         let bind_addr = SocketAddr::from(([127, 0, 0, 1], port));

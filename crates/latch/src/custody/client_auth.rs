@@ -267,7 +267,10 @@ impl TokenError {
             let basic = Zeroizing::new(STANDARD.encode(pair.as_bytes()));
             text = text.replace(basic.as_str(), "[redacted]");
         }
-        for secret in client_secret.iter().chain(others).filter(|s| !s.is_empty()) {
+        let mut secrets: Vec<_> = client_secret.iter().chain(others).collect();
+        // One may be part of another: the rest of that would stay.
+        secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+        for secret in secrets.into_iter().filter(|s| !s.is_empty()) {
             text = text
                 .replace(form_encode(secret).as_str(), "[redacted]")
                 .replace(secret, "[redacted]");
@@ -330,6 +333,11 @@ mod tests {
         assert_eq!(
             err.describe("id 1", Some("hush:1/"), &["c/1"]),
             "bad: client_secret=[redacted] Basic [redacted] code=[redacted]"
+        );
+        let err = TokenError::parse(r#"{"error":"no http://a/?k=hush&b=c"}"#).unwrap();
+        assert_eq!(
+            err.describe("id", Some("hush"), &["http://a/?k=hush&b=c"]),
+            "no [redacted]"
         );
         assert!(TokenError::parse(r#"{"error":"","access_token":"at"}"#).is_none());
         assert!(TokenError::parse(r#"{"error":"invalid_grant","access_token":""}"#).is_some());

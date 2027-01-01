@@ -208,6 +208,19 @@ pub struct Approves {
     pub meanwhile: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
+impl Approves {
+    pub fn while_running(provider: &Provider, other: impl Fn() + Send + Sync + 'static) -> Self {
+        Self {
+            challenge: Arc::clone(&provider.challenge),
+            redirect: Mutex::default(),
+            asked: None,
+            told: Mutex::default(),
+            declines: false,
+            meanwhile: Some(Box::new(other)),
+        }
+    }
+}
+
 impl AuthPrompt for Approves {
     fn confirm_secret_destination(&self, _route: &str, origin: &str) -> Result<(), CustodyError> {
         *self.told.lock().unwrap() = Some(origin.to_owned());
@@ -403,14 +416,7 @@ impl Machine {
         provider: &Provider,
         meanwhile: impl Fn() + Send + Sync + 'static,
     ) -> Result<OAuthTokenSet, CustodyError> {
-        let prompt = Approves {
-            challenge: Arc::clone(&provider.challenge),
-            redirect: Mutex::default(),
-            asked: None,
-            told: Mutex::default(),
-            declines: false,
-            meanwhile: Some(Box::new(meanwhile)),
-        };
+        let prompt = Approves::while_running(provider, meanwhile);
         let mut store = Store::open(&self.paths.db_file).unwrap();
         run_interactive_login(
             &mut store,
