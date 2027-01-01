@@ -168,26 +168,30 @@ pub struct NewUrl {
     /// The config that came with it.
     #[serde(skip)]
     incoming: UserConfig,
+    /// Whether a yes adds it to the default routes too, as an import does.
+    #[serde(skip)]
+    pub(crate) by_default: bool,
 }
 
 impl NewUrl {
     /// Takes the route as it came. Its saved key or login goes to the new URL from then on, so only
-    /// a person may say so.
-    pub(crate) fn take(self, paths: &StatePaths) -> Result<(), String> {
+    /// a person may say so. A running daemon has the old one until it reloads.
+    pub(crate) fn take(&self, paths: &StatePaths) -> Result<(), String> {
         let _lock = ConfigLock::take(paths).map_err(|e| e.to_string())?;
-        let mut config = UserConfig::load(&paths.config_file).map_err(|e| e.to_string())?;
+        // Its error can quote the file, and so a secret in it.
+        let mut config = UserConfig::load(&paths.config_file)
+            .map_err(|_| "the config here can't be read".to_owned())?;
         let now = config.routes.get(&self.route).and_then(|r| r.url.as_ref());
         if now.is_some_and(|url| *url != self.kept) {
             return Err(format!("route '{}' was changed meanwhile", self.route));
         }
         copy_route(&mut config, &self.incoming, &self.route);
-        config.save(&paths.config_file).map_err(|e| e.to_string())?;
-        reload_daemon(paths).map_err(|why| {
-            format!(
-                "the running daemon still uses the old URL of '{}' ({why})",
-                self.route
-            )
-        })
+        // An empty list means all routes.
+        let defaults = &mut config.defaults.routes;
+        if self.by_default && !defaults.is_empty() && !defaults.contains(&self.route) {
+            defaults.push(self.route.clone());
+        }
+        config.save(&paths.config_file).map_err(|e| e.to_string())
     }
 }
 
@@ -240,6 +244,7 @@ pub(crate) fn keep_urls<'a>(
             kept: own.unwrap_or(account.destination_origin),
             offered,
             incoming: incoming.clone(),
+            by_default: false,
         });
     }
     Ok(url_kept)
@@ -256,8 +261,9 @@ pub(crate) fn shown(url: &str) -> Option<String> {
     }
     if let Some(query) = url.query() {
         let parts = query.split('&').map(|part| match part.split_once('=') {
-            Some((name, _)) => format!("{name}={HIDDEN}"),
-            None => HIDDEN.to_owned(),
+            // With nothing but `=` after it, the name may be a secret in base64.
+            Some((name, value)) if value.contains(|c| c != '=') => format!("{name}={HIDDEN}"),
+            _ => HIDDEN.to_owned(),
         });
         let parts = parts.collect::<Vec<_>>().join("&");
         url.set_query(Some(&parts));

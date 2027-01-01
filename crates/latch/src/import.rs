@@ -180,17 +180,28 @@ pub fn import_mcporter(
 
         cfg.routes.insert(name.clone(), route_cfg);
         cfg.oidc_exchange.remove(&name);
-        if !cfg.defaults.routes.contains(&name) {
-            cfg.defaults.routes.push(name.clone());
-        }
         imported.push(name);
     }
 
     let store = Store::open(&paths.db_file)?;
     let owner_id = store.ensure_local_owner(now_unix_ms())?;
     let incoming = cfg.clone();
-    let url_kept = keep_urls(&store, owner_id, (&before, &mut cfg), &incoming, &imported)?;
+    let mut url_kept = keep_urls(&store, owner_id, (&before, &mut cfg), &incoming, &imported)?;
     imported.retain(|name| !url_kept.iter().any(|kept| kept.route == *name));
+    for kept in &mut url_kept {
+        kept.by_default = true;
+    }
+    if !imported.is_empty() {
+        // An empty list means all routes, so one that is here and was not taken was in it.
+        let all = before.defaults.routes.is_empty();
+        let here = url_kept.iter().map(|kept| &kept.route);
+        let here = here.filter(|route| all && before.routes.contains_key(*route));
+        for name in imported.iter().chain(here) {
+            if !cfg.defaults.routes.contains(name) {
+                cfg.defaults.routes.push(name.clone());
+            }
+        }
+    }
     cfg.save(&paths.config_file)?;
 
     // Sync into SQLite accounts immediately.

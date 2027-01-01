@@ -494,7 +494,7 @@ fn a_saved_login_does_not_go_to_an_imported_url_unasked() {
 fn an_address_is_shown_without_its_secrets() {
     let (from, to) = (
         home(
-            "https://me:hush-1@new.example/mcp?key=hush-2&a=b&hush-3#hush-4",
+            "https://me:hush-1@new.example/mcp?key=hush-2&a=b&hush-3&hush-8==&hush-9=#hush-4",
             "new",
         ),
         home("https://hush-5@old.example/mcp?token=hush-6", "old"),
@@ -507,7 +507,7 @@ fn an_address_is_shown_without_its_secrets() {
         assert_eq!(out.status.code(), Some(1), "{said}");
         assert!(!said.contains("hush") && !said.contains("me:"), "{said}");
         for part in [
-            "https://***@new.example/mcp?key=***&a=***&***#***",
+            "https://***@new.example/mcp?key=***&a=***&***&***&***#***",
             "https://***@old.example/mcp?token=***",
         ] {
             assert!(said.contains(part), "no {part} in: {said}");
@@ -612,6 +612,38 @@ fn a_url_that_cannot_be_read_is_refused_without_asking() {
             }
             kept(&to, &old, &new);
         }
+    }
+}
+
+/// The config changes, or breaks, while the person reads the question.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_yes_that_cannot_be_carried_out_imports_nothing() {
+    let (old, new) = (Server::new(), Server::new());
+    let to = home(&old.url, "old");
+    let import = format!("import mcporter {}", servers(&to, &new.url));
+    let file = to.state.join(latch_kernel::brand::CONFIG_FILE);
+    let before = config(&to);
+    for (text, why) in [
+        (
+            before.replace(&old.url, "https://third.example"),
+            "was changed meanwhile",
+        ),
+        (
+            "key = \"hush\" oops".to_owned(),
+            "the config here can't be read",
+        ),
+    ] {
+        std::fs::write(&file, &before).unwrap();
+        let (code, said) = in_terminal(&to, &import, ("y", false), || {
+            std::fs::write(&file, &text).unwrap();
+        });
+        assert!(code == Some(1) && said.contains(why), "{said}");
+        assert!(said.contains("imported 1 routes"), "{said}");
+        for wrong in ["client secret", "hush"] {
+            assert!(!said.contains(wrong), "{wrong} in: {said}");
+        }
+        assert_eq!(config(&to), text);
     }
 }
 

@@ -5,11 +5,11 @@ use super::relay::person;
 use crate::action_card::escape_controls;
 use crate::config::{StatePaths, UserConfig};
 use crate::custody::is_yes;
-use crate::custody::new_url::{NewUrl, same_url, shown};
+use crate::custody::new_url::{NewUrl, reload_daemon, same_url, shown};
 
 /// Asks about each route whose saved key or login would go to a new URL. A yes takes the route as it
-/// came, out of `kept`, and counts it in `taken`. False if nobody was there to ask, or if one could
-/// not be taken.
+/// came, out of `kept`, and counts it in `taken`. False if nobody was there to ask, if one could not
+/// be read or taken, or if the daemon could not load it.
 pub(super) fn ask(
     paths: &StatePaths,
     kept: &mut Vec<NewUrl>,
@@ -39,12 +39,19 @@ pub(super) fn ask(
             eprint!("  Send it to the new URL from now on? [y/N] ");
             let mut answer = String::new();
             if std::io::stdin().read_line(&mut answer).is_ok() && is_yes(&answer) {
-                match new.take(paths) {
-                    Ok(()) => *taken += 1,
-                    Err(e) => {
-                        eprintln!("error: {}", escape_controls(&e));
-                        settled = false;
-                    }
+                if let Err(e) = new.take(paths) {
+                    eprintln!("error: {}", escape_controls(&e));
+                    settled = false;
+                    kept.push(new);
+                    continue;
+                }
+                *taken += 1;
+                if let Err(why) = reload_daemon(paths) {
+                    let why = escape_controls(&why);
+                    eprintln!(
+                        "error: the running daemon still uses the old URL of '{route}' ({why})"
+                    );
+                    settled = false;
                 }
                 continue;
             }
