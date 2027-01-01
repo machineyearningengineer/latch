@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::argument_config::{ArgumentRuleConfig, compile_rules, rules_or_refusal};
+use crate::config::CallCap;
 use latch_kernel::{
     CanonicalPath, HttpMethod, MethodMatcher, Policy, PolicyLayer, PolicyRule, RouteKey,
     RouteMatcher, RuleMatcher, ToolMatcher, Verdict,
@@ -154,6 +155,25 @@ pub struct HubRouteConfig {
     pub gate_methods: Vec<String>,
     #[serde(default)]
     pub blocked_tools: Vec<String>,
+    /// Whether the URL is an MCP server. Unset, latch goes by the URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gate_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ungated_operations: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub ungated_listing: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ungated_limits: BTreeMap<String, CallCap>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_destructive: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub require_env: Vec<String>,
+    /// The rules above and the argument rules are all there are. Until then no tool is called
+    /// here: a push from an older version may have left some out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tool_rules_complete: bool,
     #[serde(default)]
     pub allow_unpriced: bool,
     #[serde(default)]
@@ -162,7 +182,7 @@ pub struct HubRouteConfig {
     pub github_app: Option<GitHubAppRouteConfig>,
     #[serde(default)]
     pub oidc_exchange: Option<OidcUpstreamConfig>,
-    /// What query parameters may be (`[[routes.argument_rules]]`).
+    /// What a tool's arguments or query parameters may be (`[[routes.argument_rules]]`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub argument_rules: Vec<ArgumentRuleConfig>,
 }
@@ -295,14 +315,6 @@ impl HubConfig {
                 return Err(HubConfigError::Invalid(format!(
                     "duplicate route key '{}'",
                     route.key
-                )));
-            }
-            // A Hub authorizes an MCP server's calls as HTTP requests, so such
-            // a rule would never apply.
-            if let Some(rule) = route.argument_rules.iter().find(|r| r.tool.is_some()) {
-                return Err(HubConfigError::Invalid(format!(
-                    "route '{}': argument rule '{}' names a tool; a Hub checks query parameters only",
-                    route.key, rule.name
                 )));
             }
             if let Some(oidc) = route.oidc_exchange.as_ref() {

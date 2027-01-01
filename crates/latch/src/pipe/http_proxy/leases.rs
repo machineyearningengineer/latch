@@ -26,6 +26,7 @@ use crate::open_limit::{OpenLimit, Permit};
 use crate::pipe::ActiveLeaseSummary;
 use crate::pipe::http_proxy::helpers::unless_ended;
 use crate::pipe::revoking;
+use crate::pipe::tool_calls::ToolLists;
 use crate::presets::PresetRegistry;
 use crate::store::m2::{BudgetScopeKind, NewLease};
 use crate::store::{Store, StoreError};
@@ -46,6 +47,8 @@ pub struct MintLeaseRequest {
     pub repo_scope_id: Option<Vec<u8>>,
     pub repo_budget_micros: Option<u64>,
     pub gate_wait_timeout: Option<Duration>,
+    /// Routes whose tools the lease has rules for by name.
+    pub tool_routes: BTreeSet<RouteKey>,
 }
 
 /// Newly minted capability token + UUIDv7 lease identifier.
@@ -68,6 +71,7 @@ pub(super) struct ActiveLease {
     pub(super) repo_scope_id: Option<Vec<u8>>,
     pub(super) repo_budget_micros: Option<u64>,
     pub(super) gate_wait_timeout: Duration,
+    pub(super) tool_routes: BTreeSet<RouteKey>,
     pub(super) revoke_tx: watch::Sender<bool>,
     pub(super) revoke_rx: watch::Receiver<bool>,
 }
@@ -112,6 +116,7 @@ pub struct HttpProxyState {
     pub client: AuthorizedHttpClient,
     /// Cloud credentials from OIDC exchanges, cached per lease.
     pub(crate) oidc: crate::oidc::Exchanger,
+    pub(super) tool_lists: ToolLists,
     open_requests: OpenLimit,
     leases: Arc<Mutex<Leases>>,
 }
@@ -190,6 +195,7 @@ impl HttpProxyState {
             root_key: SigningKey::from_bytes(&seed),
             presets,
             client,
+            tool_lists: ToolLists::default(),
             open_requests: OpenLimit::requests(),
             leases: Arc::default(),
         }))
@@ -288,6 +294,7 @@ impl HttpProxyState {
             policy,
             repo_scope_id: req.repo_scope_id,
             repo_budget_micros: req.repo_budget_micros,
+            tool_routes: req.tool_routes,
             gate_wait_timeout: req.gate_wait_timeout.unwrap_or(GATE_WAIT_TIMEOUT),
             revoke_tx,
             revoke_rx,
@@ -524,6 +531,7 @@ mod tests {
             needs: BTreeSet::new(),
             repo_scope_id: None,
             repo_budget_micros: None,
+            tool_routes: BTreeSet::new(),
             gate_wait_timeout: None,
         })
     }

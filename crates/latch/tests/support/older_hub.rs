@@ -7,13 +7,25 @@ use latch::pipe::tunnel::{load_sealed_hub_session, save_sealed_hub_session};
 
 use super::Paired;
 
+type Json = serde_json::Map<String, serde_json::Value>;
+
+/// What `list` says of each route.
+fn routes<'a>(message: &'a mut Json, list: &str) -> impl Iterator<Item = &'a mut Json> {
+    let list = message.get_mut(list).and_then(|l| l.as_array_mut());
+    list.into_iter().flatten().filter_map(|r| r.as_object_mut())
+}
+
 /// Puts a relay in front of the Hub that makes it look like 0.3.0: it names no versions, and
-/// knows nothing of what a push says of them. Returns how many times a push called off transfers.
+/// knows nothing of what a push says of them, or of tool rules. Returns how many times a push called off transfers.
 pub async fn as_an_older_hub(team: &Paired) -> Arc<AtomicUsize> {
+    relay(team, Arc::new(AtomicUsize::new(0))).await
+}
+
+/// The same once `newer` more connections were made. Until then the Hub is as it is.
+pub async fn relay(team: &Paired, newer: Arc<AtomicUsize>) -> Arc<AtomicUsize> {
     use http_body_util::{BodyExt, Full};
     use hyper_util::rt::{TokioExecutor, TokioIo};
     use latch::hub::tls::{build_hub_client_config, build_hub_server_config};
-    type Json = serde_json::Map<String, serde_json::Value>;
 
     let pem = team.hub.cert_pem.clone();
     let key = std::fs::read(team.tmp.join("hub-state/hub-tls.key")).unwrap();
@@ -33,6 +45,10 @@ pub async fn as_an_older_hub(team: &Paired) -> Arc<AtomicUsize> {
         while let Ok((sock, _)) = listener.accept().await {
             let connector =
                 tokio_rustls::TlsConnector::from(build_hub_client_config(Some(&pem)).unwrap());
+            // Only this loop counts down.
+            let left = newer.load(Relaxed);
+            newer.store(left.saturating_sub(1), Relaxed);
+            let older = left == 0;
             let Ok(client) = acceptor.accept(sock).await else {
                 continue;
             };
@@ -46,16 +62,36 @@ pub async fn as_an_older_hub(team: &Paired) -> Arc<AtomicUsize> {
                     .await
                     .unwrap();
             tokio::spawn(conn);
-            let counted = counted.clone();
+            let (counted, older) = (counted.clone(), older);
             let relay =
                 hyper::service::service_fn(move |req: http::Request<hyper::body::Incoming>| {
                     let (mut sender, counted) = (sender.clone(), counted.clone());
                     async move {
                         let (mut head, body) = req.into_parts();
                         let mut body = body.collect().await?.to_bytes();
+                        if !older {
+                            let req = http::Request::from_parts(head, Full::new(body));
+                            let (head, body) = sender.send_request(req).await?.into_parts();
+                            let body = Full::new(body.collect().await?.to_bytes());
+                            return Ok(http::Response::from_parts(head, body));
+                        }
+                        // As every version up to 0.4.0 answers what it does not know.
+                        let path = head.uri.path();
+                        if path.starts_with("/v1/call/") || path == "/v1/custody/push-rules" {
+                            let why = Full::new(r#"{"error":"unknown hub endpoint"}"#.into());
+                            let mut answer = http::Response::new(why);
+                            *answer.status_mut() = http::StatusCode::NOT_FOUND;
+                            let version = http::HeaderValue::from_static("0.4.0");
+                            answer.headers_mut().insert("x-latch-version", version);
+                            return Ok(answer);
+                        }
                         if let Ok(mut push) = serde_json::from_slice::<Json>(&body) {
                             push.remove("replaces");
                             push.remove("no_replace");
+                            for route in routes(&mut push, "routes") {
+                                route.remove("tool_rules");
+                                route.remove("tool_rules_unchanged");
+                            }
                             counted.fetch_add(push.contains_key("cancel").into(), Relaxed);
                             body = serde_json::to_vec(&push).unwrap().into();
                         }
@@ -65,12 +101,8 @@ pub async fn as_an_older_hub(team: &Paired) -> Arc<AtomicUsize> {
                         let mut body = body.collect().await?.to_bytes();
                         if let Ok(mut answer) = serde_json::from_slice::<Json>(&body) {
                             answer.remove("credential_versions");
-                            for result in answer
-                                .get_mut("results")
-                                .into_iter()
-                                .flat_map(|r| r.as_array_mut().unwrap())
-                            {
-                                result.as_object_mut().unwrap().remove("kept_other");
+                            for result in routes(&mut answer, "results") {
+                                result.remove("kept_other");
                             }
                             body = serde_json::to_vec(&answer).unwrap().into();
                         }

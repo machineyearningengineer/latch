@@ -5,7 +5,7 @@ use std::path::Path;
 
 use latch_kernel::{
     CanonicalPath, MethodMatcher, Policy, PolicyLayer, PolicyRule, RouteKey, RouteMatcher,
-    RouteScope, RuleMatcher, ToolId, ToolMatcher, ToolName, Verdict, brand,
+    RouteScope, RuleMatcher, Verdict, brand,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -15,6 +15,8 @@ use crate::action_card::ActionTemplate;
 use crate::argument_config::{ArgumentRuleConfig, compile_rules, rules_or_refusal};
 use crate::oidc::OidcError;
 use crate::oidc::store::Staged;
+pub use crate::tool_rules::CallCap;
+use crate::tool_rules::{ToolRules, any_tool};
 use crate::trust::{ScopeConfig, scope_pattern_matches};
 
 mod oauth;
@@ -130,6 +132,9 @@ pub struct RouteConfig {
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
+    /// Whether the URL is an MCP server. Unset, latch goes by the URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -173,16 +178,6 @@ pub struct RouteConfig {
     pub argument_rules: Vec<ArgumentRuleConfig>,
 }
 
-/// Most ungated calls one tool may make in a rolling minute and day.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CallCap {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub per_minute: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub per_day: Option<u32>,
-}
-
 fn default_lifecycle() -> String {
     "on-demand".to_owned()
 }
@@ -192,6 +187,38 @@ const fn is_false(v: &bool) -> bool {
 }
 
 impl RouteConfig {
+    /// A route to `url` with nothing else set.
+    pub(crate) fn at(kind: &str, url: String) -> Self {
+        Self {
+            kind: kind.to_owned(),
+            description: None,
+            url: Some(url),
+            command: None,
+            mcp: None,
+            args: Vec::new(),
+            cwd: None,
+            lifecycle: default_lifecycle(),
+            blocked_tools: Vec::new(),
+            gate_tools: Vec::new(),
+            ungated_operations: BTreeMap::new(),
+            ungated_listing: BTreeSet::new(),
+            ungated_limits: BTreeMap::new(),
+            allow_destructive: false,
+            require_env: Vec::new(),
+            oauth: None,
+            actions: BTreeMap::new(),
+            silence_secs: None,
+            lease_channel: false,
+            argument_rules: Vec::new(),
+        }
+    }
+
+    /// Whether this route is an MCP server.
+    pub(crate) fn is_mcp(&self) -> bool {
+        let url = self.url.as_deref().unwrap_or_default();
+        crate::tool_rules::is_mcp(self.mcp, &self.kind, url)
+    }
+
     /// Parses the route's typed [`RouteKind`].
     #[must_use]
     pub fn parsed_kind(&self) -> Option<RouteKind> {
@@ -259,85 +286,27 @@ impl RouteConfig {
         tool: &str,
         arguments: &serde_json::Value,
     ) -> Policy {
-        self.compile_policy(route_key, self.ungated(tool, arguments).then_some(tool))
+        let rules = self.tool_rules();
+        rules.compile_policy(route_key, rules.ungated(tool, arguments).then_some(tool))
     }
 
-    /// Whether this exact call is one of the tool's ungated operations, or its opted-in `{}` listing.
-    pub(crate) fn ungated(&self, tool: &str, arguments: &serde_json::Value) -> bool {
-        if self.ungated_listing.contains(tool)
-            && arguments.as_object().is_some_and(serde_json::Map::is_empty)
-        {
-            return true;
+    /// The rules on this route's tools, as a push carries them to a Hub.
+    pub(crate) fn tool_rules(&self) -> ToolRules {
+        ToolRules {
+            blocked_tools: self.blocked_tools.clone(),
+            gate_tools: self.gate_tools.clone(),
+            ungated_operations: self.ungated_operations.clone(),
+            ungated_listing: self.ungated_listing.clone(),
+            ungated_limits: self.ungated_limits.clone(),
+            allow_destructive: self.allow_destructive,
+            require_env: self.require_env.clone(),
+            argument_rules: self.argument_rules.clone(),
+            unknown: BTreeMap::new(),
         }
-        self.ungated_operations.get(tool).is_some_and(|allowed| {
-            let Some(args) = arguments.as_object() else {
-                return false;
-            };
-            args.keys()
-                .all(|key| matches!(key.as_str(), "operation" | "input"))
-                && args.get("input").is_none_or(serde_json::Value::is_object)
-                && args
-                    .get("operation")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|op| !op.trim().is_empty() && allowed.contains(op))
-        })
     }
 
     pub(crate) fn compile_policy(&self, route_key: &RouteKey, exempt: Option<&str>) -> Policy {
-        let mut blocked_tools = BTreeSet::new();
-        for raw_tool in &self.blocked_tools {
-            if let Ok(tool_name) = ToolName::parse(raw_tool) {
-                blocked_tools.insert(ToolId::new(route_key.clone(), tool_name));
-            }
-        }
-        let mut rules = vec![PolicyRule {
-            matcher: RuleMatcher::McpTool {
-                route: RouteMatcher::Exact(route_key.clone()),
-                tool: ToolMatcher::Any,
-                require_read_only: false,
-                reject_destructive: false,
-                require_destructive: false,
-            },
-            verdict: Verdict::Allow,
-        }];
-        if !self.allow_destructive {
-            rules.push(PolicyRule {
-                matcher: RuleMatcher::McpTool {
-                    route: RouteMatcher::Exact(route_key.clone()),
-                    tool: ToolMatcher::Any,
-                    require_read_only: false,
-                    reject_destructive: false,
-                    require_destructive: true,
-                },
-                verdict: Verdict::Gate,
-            });
-        }
-        for raw_tool in &self.gate_tools {
-            if Some(raw_tool.as_str()) == exempt {
-                continue;
-            }
-            if let Ok(tool_name) = ToolName::parse(raw_tool) {
-                rules.push(PolicyRule {
-                    matcher: RuleMatcher::McpTool {
-                        route: RouteMatcher::Exact(route_key.clone()),
-                        tool: ToolMatcher::Exact(tool_name),
-                        require_read_only: false,
-                        reject_destructive: false,
-                        require_destructive: false,
-                    },
-                    verdict: Verdict::Gate,
-                });
-            }
-        }
-        let needs: BTreeSet<String> = self.require_env.iter().cloned().collect();
-        Policy::from_layer(PolicyLayer {
-            rules,
-            blocked_tools,
-            needs,
-            max_budget_micros: None,
-            allow_unpriced: true,
-            argument_rules: rules_or_refusal(route_key, &self.argument_rules),
-        })
+        self.tool_rules().compile_policy(route_key, exempt)
     }
 }
 
@@ -357,14 +326,19 @@ impl UserConfig {
             return None;
         }
         Some(Policy::from_layer(PolicyLayer {
-            rules: vec![PolicyRule {
-                matcher: RuleMatcher::Http {
+            rules: [
+                RuleMatcher::Http {
                     route: RouteMatcher::Any,
                     methods: MethodMatcher::Any,
                     path_prefix: CanonicalPath::root(),
                 },
+                any_tool(RouteMatcher::Any),
+            ]
+            .map(|matcher| PolicyRule {
+                matcher,
                 verdict: Verdict::Allow,
-            }],
+            })
+            .into(),
             allow_unpriced: true,
             argument_rules,
             ..PolicyLayer::default()
@@ -518,7 +492,7 @@ impl UserConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use latch_kernel::{EvalContext, RequestTarget, ToolAnnotations};
+    use latch_kernel::{EvalContext, RequestTarget, ToolAnnotations, ToolName};
     use serde_json::json;
 
     #[test]

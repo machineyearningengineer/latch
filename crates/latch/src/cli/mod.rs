@@ -445,6 +445,9 @@ async fn cmd_login(args: &[String]) -> ExitCode {
     {
         Ok(_) => {
             println!("signed in to {route}");
+            if let Err(e) = crate::custody::new_url::note_mcp(&paths, route) {
+                eprintln!("warning: {route} was not marked as an MCP server: {e}");
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {

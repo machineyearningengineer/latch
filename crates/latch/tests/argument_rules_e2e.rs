@@ -192,13 +192,6 @@ fn hub_toml_refuses_a_bad_rule_and_keeps_a_good_one() {
     assert!(err.contains("two argument rules are named"), "{err}");
 }
 
-#[test]
-fn hub_toml_refuses_a_rule_on_a_tool() {
-    let toml = hub_toml("127.0.0.1:1").replace("path = \"/deploy\"", "tool = \"deploy\"");
-    let err = HubConfig::parse_str(&toml).unwrap_err().to_string();
-    assert!(err.contains("a Hub checks query parameters only"), "{err}");
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn the_laptops_proxy_refuses_a_forbidden_argument() {
     let dir = tempfile::tempdir().unwrap();
@@ -245,6 +238,7 @@ async fn the_laptops_proxy_refuses_a_forbidden_argument() {
             needs,
             repo_scope_id: None,
             repo_budget_micros: None,
+            tool_routes: BTreeSet::new(),
             gate_wait_timeout: None,
         })
         .unwrap();

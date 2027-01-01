@@ -192,6 +192,13 @@ allow_loopback = true
                 std::fs::copy(entry.path(), state.join(name)).unwrap();
             }
         }
+        if let Ok(entries) = std::fs::read_dir(self.hub.state.state_dir.join("presets")) {
+            std::fs::create_dir(state.join("presets")).unwrap();
+            for entry in entries.map(Result::unwrap) {
+                let to = state.join("presets").join(entry.file_name());
+                std::fs::copy(entry.path(), to).unwrap();
+            }
+        }
         let toml = dir.path().join("hub.toml");
         let text = std::fs::read_to_string(&toml).unwrap();
         std::fs::write(&toml, edit(text)).unwrap();
@@ -209,6 +216,14 @@ allow_loopback = true
             },
             _dir: dir,
         }
+    }
+
+    /// The paired laptop's state, with the key it is sealed with.
+    pub fn on_disk(&self) -> (StatePaths, MasterKey) {
+        let key = self._dir.path().join("laptop.key");
+        let paths = StatePaths::from_root(self._dir.path().join("laptop"), Some(key.clone()));
+        let key = std::fs::read_to_string(key).unwrap();
+        (paths, MasterKey::parse_hex(key.trim()).unwrap())
     }
 
     /// What `latch` with `args` says on the paired laptop.
@@ -320,6 +335,7 @@ impl Laptop {
                 needs: BTreeSet::new(),
                 repo_scope_id: None,
                 repo_budget_micros: None,
+                tool_routes: BTreeSet::new(),
                 gate_wait_timeout: None,
             })
             .unwrap()

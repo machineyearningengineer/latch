@@ -209,7 +209,8 @@ impl World {
         let mut conn = match (&mut self.mover, relay) {
             (_, Some(mut relay)) => relay.next().await,
             (Mover::Hub { relay }, _) => {
-                // First the push asks whether the Hub knows transfers.
+                // First the push asks whether the Hub would take it, and whether it knows transfers.
+                relay.next().await.set(Gate::Open);
                 relay.next().await.set(Gate::Open);
                 relay.next().await
             }

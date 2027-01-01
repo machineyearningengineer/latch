@@ -424,6 +424,38 @@ fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
+/// What `latch hub status` prints of a running Hub.
+pub(super) fn print_hub_status(status: HubCtlResponse) {
+    let HubCtlResponse::Status {
+        version,
+        protocol,
+        hub_pk_b64,
+        routes,
+        active_revocations,
+        pairing_stopped,
+        tool_rules_unknown,
+    } = status
+    else {
+        return;
+    };
+    if let Some(v) = version {
+        let p = protocol.unwrap_or(crate::compat::HUB_PROTOCOL_VERSION);
+        println!("version={v} (protocol v{p})");
+    }
+    println!("hub_pk={hub_pk_b64}");
+    println!("routes={}", routes.join(","));
+    println!("revoked_roots={active_revocations}");
+    if pairing_stopped {
+        println!("pairing=stopped (too many wrong codes; `hub pair` makes a new one)");
+    }
+    if !tool_rules_unknown.is_empty() {
+        println!(
+            "tool_calls_refused={} (the hub may lack their tool rules; a plain API needs none, and for an MCP server push the route again or set tool_rules_complete = true in hub.toml)",
+            tool_rules_unknown.join(",")
+        );
+    }
+}
+
 pub fn print_hub_usage() {
     let app = brand::APP_NAME;
     println!(

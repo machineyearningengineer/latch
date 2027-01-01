@@ -573,3 +573,24 @@ fn a_command_waits_for_one_that_changes_the_config() {
         );
     }
 }
+
+#[test]
+fn a_login_marks_its_route_unless_the_config_or_its_url_says_what_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = StatePaths::from_root(dir.path().join("s"), None);
+    paths.ensure_dirs().unwrap();
+    let mut cfg = config(&[
+        ("new", "https://a.example"),
+        ("plain", "https://a.example"),
+        ("shown", "https://a.example/mcp"),
+    ]);
+    cfg.routes.get_mut("plain").unwrap().mcp = Some(false);
+    cfg.save(&paths.config_file).unwrap();
+    for route in ["new", "plain", "shown", "not there"] {
+        note_mcp(&paths, route).unwrap();
+    }
+    let cfg = UserConfig::load(&paths.config_file).unwrap();
+    assert_eq!(cfg.routes["new"].mcp, Some(true));
+    assert_eq!(cfg.routes["plain"].mcp, Some(false));
+    assert_eq!(cfg.routes["shown"].mcp, None);
+}

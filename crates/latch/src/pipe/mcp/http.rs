@@ -32,6 +32,8 @@ pub(crate) use cancel::{
     CANCEL_WAIT, Clearing, Pending, drain_cancels, note_route_revoked, route_revokes, watch_route,
 };
 mod exchange;
+mod lister;
+pub(crate) use lister::list_tools_at;
 mod reply;
 mod secrets;
 use exchange::{Answer, Exchange};
@@ -685,9 +687,8 @@ impl HttpMcpClient {
     }
 }
 
-/// Where this process's request ids start: at random, below 2^30 so they fit the signed 32 bits
-/// some servers keep. AWS answers a larger one under another number. Two processes calling one
-/// server without a session of their own never cancel each other's calls by a shared id.
+/// Where this process's request ids start: at random, so two processes never cancel each other's
+/// calls, and below 2^30 to fit the signed 32 bits some servers keep (AWS renumbers larger ones).
 fn first_request_id() -> u64 {
     let mut seed = [0u8; 8];
     let _ = getrandom::fill(&mut seed);
