@@ -10,9 +10,9 @@ use super::Host;
 use crate::action_card::ActionCard;
 use crate::custody::oauth::now_unix_ms;
 use crate::gate::format_gate_id;
-use crate::presence;
 use crate::store::Store;
 use crate::store::inbox::Cursor;
+use crate::store::presence;
 
 const PAGE: i64 = 50;
 

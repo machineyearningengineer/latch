@@ -229,8 +229,8 @@ fn decode(raw: &str) -> Result<Vec<u8>, OidcError> {
 }
 
 #[cfg(target_os = "macos")]
-fn enclave(wrapped: &[u8], message: &[u8]) -> Result<crate::presence::Signed, OidcError> {
-    crate::presence::run_enclave_script(include_str!("issuer.swift"), wrapped, message)?
+fn enclave(wrapped: &[u8], message: &[u8]) -> Result<crate::store::presence::Signed, OidcError> {
+    crate::store::presence::run_enclave_script(include_str!("issuer.swift"), wrapped, message)?
         .ok_or_else(|| {
             OidcError::Key(
                 "Secure Enclave signing failed. Check the Xcode Command Line Tools, or use --key software."
@@ -240,7 +240,7 @@ fn enclave(wrapped: &[u8], message: &[u8]) -> Result<crate::presence::Signed, Oi
 }
 
 #[cfg(not(target_os = "macos"))]
-fn enclave(_: &[u8], _: &[u8]) -> Result<crate::presence::Signed, OidcError> {
+fn enclave(_: &[u8], _: &[u8]) -> Result<crate::store::presence::Signed, OidcError> {
     Err(OidcError::Key(
         "Secure Enclave keys need macOS; use --key software".to_owned(),
     ))

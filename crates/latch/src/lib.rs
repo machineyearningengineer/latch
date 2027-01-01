@@ -23,7 +23,6 @@ pub mod oidc;
 mod open_limit;
 pub mod peer_transfer;
 pub mod pipe;
-mod presence;
 pub mod presets;
 pub mod process;
 pub mod run;

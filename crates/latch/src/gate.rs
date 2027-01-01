@@ -440,7 +440,7 @@ impl GateBroker {
                 .ok_or(BrowserPolicyError::AlreadySettled)?;
             let challenge = card::challenge(&gate, remember, &[], 0);
             let id = uuid::Uuid::parse_str(request_id)?;
-            if crate::presence::check_browser(&self.db_path, id, &challenge)? {
+            if crate::store::presence::check_browser(&self.db_path, id, &challenge)? {
                 by = By::Verified;
             }
         }

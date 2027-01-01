@@ -6,15 +6,16 @@ use crate::{
     custody::oauth::now_unix_ms,
     gate::parse_gate_id,
     pipe::http_proxy::ProxyBody,
-    presence::{self, Enrollment, Proof},
-    store::{Store, StoreError, m2::GateRow},
+    store::{
+        Store, StoreError,
+        m2::GateRow,
+        presence::{self, Enrollment, Proof, relying_party},
+    },
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use http::{Method, Request, Response, StatusCode};
 use hyper::body::Incoming;
-use passkey_auth::{
-    Attachment, AuthenticationState, Challenge, PasskeyCredential, RegistrationState, Webauthn,
-};
+use passkey_auth::{Challenge, RegistrationState};
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Mutex, time::Instant};
 
@@ -35,19 +36,6 @@ enum Operation {
     },
 }
 
-pub(super) fn relying_party(origin: &str) -> Result<Webauthn, StoreError> {
-    let url = url::Url::parse(origin).map_err(|_| StoreError::Presence)?;
-    if url.scheme() != "https" || url.origin().ascii_serialization() != origin {
-        return Err(StoreError::Presence);
-    }
-    Ok(
-        Webauthn::new(url.domain().ok_or(StoreError::Presence)?, "Latch", origin)
-            .authenticator_attachment(Attachment::Any)
-            .require_user_verification(true)
-            .strict_base64(true),
-    )
-}
-
 pub(super) fn configured_origin(state: &HubState) -> Result<String, StoreError> {
     let url = state
         .current_config()
@@ -55,26 +43,6 @@ pub(super) fn configured_origin(state: &HubState) -> Result<String, StoreError> 
         .public_url
         .ok_or(StoreError::Presence)?;
     Ok(url.trim_end_matches('/').to_owned())
-}
-
-pub(crate) fn verify(
-    origin: &str,
-    key: &PasskeyCredential,
-    digest: [u8; 32],
-    issued: u64,
-    response: &Value,
-) -> Result<(), StoreError> {
-    let state = AuthenticationState {
-        challenge: Challenge(digest.into()),
-        allow_credentials: vec![key.id.clone()],
-        created_at: issued,
-        user_handle: None,
-    };
-    let response = serde_json::from_value(response.clone()).map_err(|_| StoreError::Presence)?;
-    relying_party(origin)?
-        .finish_authentication(&state, &response, key)
-        .map_err(|_| StoreError::Presence)?;
-    Ok(())
 }
 
 pub(super) fn start(state: &HubState, id: Option<String>) -> HubCtlResponse {

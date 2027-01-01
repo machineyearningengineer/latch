@@ -9,6 +9,7 @@ pub mod inbox;
 pub mod ledger;
 pub mod m2;
 pub mod m4;
+pub(crate) mod presence;
 pub mod queries;
 pub mod queries_custody;
 pub mod queries_inbox;

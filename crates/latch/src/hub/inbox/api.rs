@@ -16,10 +16,9 @@ use super::browser;
 use super::device::Call;
 use crate::custody::oauth::now_unix_ms;
 use crate::gate::{format_gate_id, parse_gate_id};
-use crate::hub::passkey::relying_party;
-use crate::presence::{self, Enrollment, Proof};
 use crate::store::inbox::PushSubscription;
 use crate::store::m2::{GateRow, GateStatus};
+use crate::store::presence::{self, Enrollment, Proof, relying_party, verify_passkey};
 use crate::store::{BrowserGate, Store, StoreError};
 
 /// How long a started ceremony may take.
@@ -321,7 +320,7 @@ fn recovery_finish(state: &dyn Host, kid: &str, ticket: &str, response: &Value) 
     else {
         return Err(fail(StatusCode::GONE, "this has ended; start again"));
     };
-    crate::hub::passkey::verify(&ceremony.origin, &credential, digest, issued, response)
+    verify_passkey(&ceremony.origin, &credential, digest, issued, response)
         .map_err(|_| fail(StatusCode::FORBIDDEN, "the passkey did not confirm this"))?;
     let code = super::recovery::replace(state).map_err(unavailable)?;
     Ok(json!({ "recovery": code }))
@@ -370,7 +369,7 @@ fn approve(state: &dyn Host, kid: &str, ticket: &str, response: Value) -> Reply 
             issued,
         } => {
             let digest = browser::challenge(&gate, remember, &nonce, issued);
-            crate::hub::passkey::verify(&ceremony.origin, &credential, digest, issued, &response)
+            verify_passkey(&ceremony.origin, &credential, digest, issued, &response)
                 .map_err(|_| refused())?;
             // A gate row never changes except to settle it, so this answers what was signed.
             return browser::answer(state, &gate.request_id, true, remember);
