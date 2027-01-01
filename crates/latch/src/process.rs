@@ -253,6 +253,12 @@ pub(crate) fn find_on_path(program: &str) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
+/// Whether a page may be opened in the person's browser, not only its link printed. Setting
+/// `LATCH_NO_OPEN`, other than to `0`, turns that off.
+pub(crate) fn may_open_browser() -> bool {
+    std::env::var_os("LATCH_NO_OPEN").is_none_or(|v| v.is_empty() || v == "0")
+}
+
 /// Builds a child [`Command`] with a cleared environment, inheriting only a minimal
 /// baseline and stripping every key in [`brand::SCRUBBED_ENV_KEYS`].
 pub fn scrubbed_command<S, K, V>(

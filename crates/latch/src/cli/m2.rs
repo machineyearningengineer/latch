@@ -309,7 +309,7 @@ pub async fn cmd_add(args: &[String]) -> ExitCode {
         };
         eprintln!("Open this one-time local page to seal credentials:");
         eprintln!("  {}", intake.url);
-        if !no_open {
+        if !no_open && crate::process::may_open_browser() {
             let opener = if cfg!(target_os = "macos") {
                 "open"
             } else {

@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 pub use crate::config::OAuthStaticConfig;
 use crate::config::RouteKind;
 pub use crate::crypto::{self, CustodyError, NotRenewed};
-use crate::process::scrubbed_command;
+use crate::process::{may_open_browser, scrubbed_command};
 pub use crate::safe_http as http;
 use crate::store::{AccountRow, Store};
 
@@ -254,6 +254,9 @@ impl AuthPrompt for InteractiveBrowserPrompt {
 
     fn present_auth_url(&self, route_key: &str, url: &str) -> Result<(), CustodyError> {
         let _ = writeln!(std::io::stderr(), "Sign in to {route_key}:\n  {url}");
+        if !may_open_browser() {
+            return Ok(());
+        }
         #[cfg(target_os = "macos")]
         {
             if let Ok(mut cmd) = scrubbed_command("/usr/bin/open", Vec::<(&str, &str)>::new()) {

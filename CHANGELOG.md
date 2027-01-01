@@ -4,6 +4,9 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ## [Unreleased]
 
+### Added
+- With `LATCH_NO_OPEN=1` set, `latch login` and `latch add --web` print their link and open no browser. Without it nothing changes.
+
 ### Fixed
 - `latch revoke` now also ends a script's running call to an HTTP MCP server at once while other calls of that script wait for the state database. Before, its connection could stay open for up to about 5 seconds for each waiting call (#290).
 - `latch login` names the server as the server names itself (RFC 9728 `resource`), if that is the route's URL or a parent of it. Before, it always sent the route's URL, so AWS refused the sign-in with "400 Bad Request" for a URL ending in `?oauth=initialize`. It does not use a name with a fragment, user info or a query that the route doesn't have, nor one that other software could read as another address.

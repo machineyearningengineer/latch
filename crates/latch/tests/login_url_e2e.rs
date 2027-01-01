@@ -119,7 +119,7 @@ async fn the_login_command_checks_the_url_again() {
         let mut login = tokio::process::Command::new(env!("CARGO_BIN_EXE_latch"))
             .args(["login", "google"])
             .env_clear()
-            // So it finds no browser to open.
+            .env("LATCH_NO_OPEN", "1")
             .env("PATH", &machine.dir)
             .env("HOME", &machine.dir)
             .env(format!("{app}_HOME"), &machine.paths.root)
@@ -152,6 +152,56 @@ async fn the_login_command_checks_the_url_again() {
         let stored = store.get_secret(machine.account.id).unwrap().is_some();
         assert_eq!((code, stored), (Some(i32::from(moves)), !moves), "{said}");
         assert_eq!(said.contains("the URL of 'google' changed"), moves);
+    }
+}
+
+/// A stand-in for the browser opener notes what it was given.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn no_browser_is_opened_when_that_is_turned_off() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use tokio::io::{AsyncBufReadExt as _, BufReader};
+
+    // Cargo sets it for every test.
+    assert!(std::env::var_os("LATCH_NO_OPEN").is_some());
+    let provider = provider(Rules::default()).await;
+    for (setting, opens) in [(None, true), (Some("0"), true), (Some("1"), false)] {
+        let machine = Machine::new(&resource(&provider), static_client());
+        let opener = machine.dir.join("xdg-open");
+        let opened = machine.dir.join("opened");
+        let script = format!("#!/bin/sh\necho \"$1\" > {}\n", opened.display());
+        std::fs::write(&opener, script).unwrap();
+        std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut login = tokio::process::Command::new(env!("CARGO_BIN_EXE_latch"));
+        login
+            .args(["login", "google"])
+            .env_clear()
+            .env("PATH", &machine.dir)
+            .env("HOME", &machine.dir)
+            .env("LATCH_HOME", &machine.paths.root)
+            .env("LATCH_MASTER_KEY_FILE", machine.dir.join("k"))
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        if let Some(setting) = setting {
+            login.env("LATCH_NO_OPEN", setting);
+        }
+        let mut login = login.spawn().unwrap();
+        let mut stderr = BufReader::new(login.stderr.take().unwrap());
+        let mut line = String::new();
+        while !line.contains("/authorize?") {
+            line.clear();
+            assert_ne!(stderr.read_line(&mut line).await.unwrap(), 0, "no address");
+        }
+        // The opener starts right after the address is printed.
+        let wait = std::time::Duration::from_secs(if opens { 20 } else { 1 });
+        let noted = tokio::time::timeout(wait, async {
+            while std::fs::read_to_string(&opened).unwrap_or_default() != line.trim_start() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        });
+        assert_eq!(noted.await.is_ok(), opens, "{setting:?}");
+        assert_eq!(opened.exists(), opens, "{setting:?}");
     }
 }
 
