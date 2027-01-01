@@ -27,11 +27,10 @@ use zeroize::Zeroizing;
 use crate::config::StatePaths;
 use crate::custody::crypto::{MasterKey, load_or_create_master_key};
 use crate::custody::oauth::now_unix_ms;
-use crate::hub::dpop::create_dpop_proof;
-use crate::hub::spake2::{SpakeClient, pairing_context, pairing_slot_id, parse_pair_target};
-use crate::hub::state::RevocationNotice;
-use crate::hub::tls::build_hub_client_config;
+use crate::pipe::dpop::create_dpop_proof;
 use crate::pipe::http_proxy::helpers::unless_ended;
+use crate::pipe::spake2::{SpakeClient, pairing_context, pairing_slot_id, parse_pair_target};
+use crate::pipe::tls::build_hub_client_config;
 use crate::store::Store;
 
 mod health;
@@ -57,6 +56,13 @@ pub enum TunnelError {
     Pairing(String),
     #[error("store/crypto error: {0}")]
     Storage(String),
+}
+
+/// Live revocation notification pushed over `/v1/leases/revocations` SSE stream.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevocationNotice {
+    pub root_lease_id: String,
+    pub revoked_at_ms: i64,
 }
 
 /// Result of a CI OIDC exchange (`latch up --oidc`).

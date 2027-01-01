@@ -33,6 +33,7 @@ use crate::hub::roles::{RevokeReport, revoke_principal_cascade, sync_config_prin
 use crate::hub::spake2::PairingRegistry;
 use crate::hub::webhooks::HubEventBus;
 use crate::open_limit::OpenLimit;
+use crate::pipe::tunnel::RevocationNotice;
 use crate::presets::PresetRegistry;
 use crate::store::Store;
 use crate::store::m4::{NewHubLease, PrincipalRow};
@@ -136,13 +137,6 @@ pub async fn send_hub_ctl(ctl_sock: &Path, req: &HubCtlRequest) -> Result<HubCtl
         .await
         .map_err(|e| e.to_string())?;
     serde_json::from_str(line.trim()).map_err(|e| format!("invalid hub-ctl response: {e}"))
-}
-
-/// Live revocation notification pushed over `/v1/leases/revocations` SSE stream.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RevocationNotice {
-    pub root_lease_id: String,
-    pub revoked_at_ms: i64,
 }
 
 /// Runtime state shared across all Hub HTTP/2 handlers and background watchers.
