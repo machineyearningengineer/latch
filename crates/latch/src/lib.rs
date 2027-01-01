@@ -32,6 +32,7 @@ pub mod safe_http;
 pub mod secret;
 pub mod store;
 mod tailscale;
+pub mod tool_rules;
 pub mod trust;
 pub mod upstream;
 pub mod web_intake;
