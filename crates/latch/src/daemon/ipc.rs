@@ -114,6 +114,9 @@ pub enum CtlResponse {
         lease_id: String,
         token: String,
         http_addr: String,
+        /// Whether the daemon holds raw tool calls to their rules. An older one does not say.
+        #[serde(default)]
+        tool_rules: bool,
     },
     Ok {
         message: String,

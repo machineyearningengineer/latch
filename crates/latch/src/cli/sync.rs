@@ -294,27 +294,8 @@ pub async fn cmd_login_to_hub(
         let mut store = Store::open(&scratch_db).map_err(|e| e.to_string())?;
         let now = now_unix_ms();
         let owner_id = store.ensure_local_owner(now).map_err(|e| e.to_string())?;
-        let tmp_route = route_cfg.cloned().unwrap_or(RouteConfig {
-            kind: "oauth2".to_owned(),
-            description: None,
-            url: Some(url_str.clone()),
-            command: None,
-            args: Vec::new(),
-            cwd: None,
-            lifecycle: "on-demand".to_owned(),
-            blocked_tools: Vec::new(),
-            gate_tools: Vec::new(),
-            ungated_operations: std::collections::BTreeMap::new(),
-            ungated_listing: std::collections::BTreeSet::new(),
-            ungated_limits: std::collections::BTreeMap::new(),
-            allow_destructive: false,
-            require_env: Vec::new(),
-            oauth: None,
-            actions: std::collections::BTreeMap::new(),
-            silence_secs: None,
-            lease_channel: false,
-            argument_rules: Vec::new(),
-        });
+        let tmp_route =
+            (route_cfg.cloned()).unwrap_or_else(|| RouteConfig::at("oauth2", url_str.clone()));
         let config_json = serde_json::to_string(&tmp_route).unwrap_or_else(|_| "{}".to_owned());
         let acct = store
             .upsert_account(&crate::store::UpsertAccount {

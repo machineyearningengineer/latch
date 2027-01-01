@@ -48,6 +48,13 @@ pub struct OidcUpstreamConfig {
     pub region: Option<String>,
 }
 
+impl OidcUpstreamConfig {
+    /// Whether requests are signed rather than given a header.
+    pub(crate) fn signs_requests(&self) -> bool {
+        Provider::parse(&self.provider).ok() == Some(Provider::Aws)
+    }
+}
+
 /// One route's OIDC settings with the route fields they depend on.
 #[derive(Debug, Clone, Copy)]
 pub struct OidcRoute<'a> {
@@ -126,7 +133,7 @@ impl OidcRoute<'_> {
     /// Whether requests on this route are signed rather than given a header.
     #[must_use]
     pub fn is_aws(&self) -> bool {
-        Provider::parse(&self.cfg.provider).ok() == Some(Provider::Aws)
+        self.cfg.signs_requests()
     }
 
     /// For an AWS route, the request checked and ready to sign; `None` for

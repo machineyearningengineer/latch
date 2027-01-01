@@ -150,6 +150,7 @@ async fn m2_http_proxy_attacks_gate_replay_budget_burst_and_sub100ms_revoke() {
             needs: BTreeSet::new(),
             repo_scope_id: None,
             repo_budget_micros: None,
+            tool_routes: BTreeSet::new(),
             gate_wait_timeout: Some(Duration::from_millis(800)),
         })
         .unwrap();
@@ -282,6 +283,7 @@ async fn m2_http_proxy_attacks_gate_replay_budget_burst_and_sub100ms_revoke() {
         needs: BTreeSet::new(),
         repo_scope_id: None,
         repo_budget_micros: None,
+        tool_routes: BTreeSet::new(),
         gate_wait_timeout: None,
     };
     let budgeted = state.mint_lease(budget_request.clone()).unwrap();
@@ -611,6 +613,7 @@ async fn a_route_with_no_host_in_its_url_is_refused_before_its_key_is_read() {
         needs: BTreeSet::new(),
         repo_scope_id: None,
         repo_budget_micros: None,
+        tool_routes: BTreeSet::new(),
         gate_wait_timeout: None,
     };
     let token = state.mint_lease(lease).unwrap().token;

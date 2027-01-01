@@ -15,6 +15,7 @@ use crate::action_card::ActionTemplate;
 use crate::argument_config::{ArgumentRuleConfig, compile_rules, rules_or_refusal};
 use crate::oidc::OidcError;
 use crate::oidc::store::Staged;
+pub use crate::tool_rules::CallCap;
 use crate::tool_rules::{ToolRules, any_tool};
 use crate::trust::{ScopeConfig, scope_pattern_matches};
 
@@ -131,6 +132,9 @@ pub struct RouteConfig {
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
+    /// Whether the URL is an MCP server. Unset, latch goes by the URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -174,16 +178,6 @@ pub struct RouteConfig {
     pub argument_rules: Vec<ArgumentRuleConfig>,
 }
 
-/// Most ungated calls one tool may make in a rolling minute and day.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CallCap {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub per_minute: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub per_day: Option<u32>,
-}
-
 fn default_lifecycle() -> String {
     "on-demand".to_owned()
 }
@@ -193,6 +187,38 @@ const fn is_false(v: &bool) -> bool {
 }
 
 impl RouteConfig {
+    /// A route to `url` with nothing else set.
+    pub(crate) fn at(kind: &str, url: String) -> Self {
+        Self {
+            kind: kind.to_owned(),
+            description: None,
+            url: Some(url),
+            command: None,
+            mcp: None,
+            args: Vec::new(),
+            cwd: None,
+            lifecycle: default_lifecycle(),
+            blocked_tools: Vec::new(),
+            gate_tools: Vec::new(),
+            ungated_operations: BTreeMap::new(),
+            ungated_listing: BTreeSet::new(),
+            ungated_limits: BTreeMap::new(),
+            allow_destructive: false,
+            require_env: Vec::new(),
+            oauth: None,
+            actions: BTreeMap::new(),
+            silence_secs: None,
+            lease_channel: false,
+            argument_rules: Vec::new(),
+        }
+    }
+
+    /// Whether this route is an MCP server.
+    pub(crate) fn is_mcp(&self) -> bool {
+        let url = self.url.as_deref().unwrap_or_default();
+        crate::tool_rules::is_mcp(self.mcp, &self.kind, url)
+    }
+
     /// Parses the route's typed [`RouteKind`].
     #[must_use]
     pub fn parsed_kind(&self) -> Option<RouteKind> {

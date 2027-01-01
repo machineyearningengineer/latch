@@ -123,6 +123,18 @@ impl ConfigLock {
     }
 }
 
+/// Marks a route that someone signed in to as an MCP server, unless its config says what it is:
+/// a login is found and made as MCP servers have it.
+pub(crate) fn note_mcp(paths: &StatePaths, route: &str) -> Result<(), ConfigError> {
+    let _lock = ConfigLock::take(paths).map_err(|e| std::io::Error::other(e.to_string()))?;
+    let mut cfg = UserConfig::load(&paths.config_file)?;
+    match cfg.routes.get_mut(route) {
+        Some(route) if route.mcp.is_none() => route.mcp = Some(true),
+        _ => return Ok(()),
+    }
+    cfg.save(&paths.config_file)
+}
+
 /// A route and its account.
 type Account = (String, [u8; 16]);
 

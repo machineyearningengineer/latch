@@ -716,6 +716,7 @@ impl World {
                 needs: BTreeSet::new(),
                 repo_scope_id: None,
                 repo_budget_micros: None,
+                tool_routes: BTreeSet::new(),
                 gate_wait_timeout: Some(Duration::from_millis(800)),
             })
             .unwrap();

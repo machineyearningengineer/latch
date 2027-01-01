@@ -60,6 +60,7 @@ for raw in sys.stdin:
                 description: None,
                 url: None,
                 command: Some("python3".to_owned()),
+                mcp: None,
                 args,
                 cwd: None,
                 lifecycle: "on-demand".to_owned(),

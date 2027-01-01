@@ -11,7 +11,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::argument_config::{ArgumentRuleConfig, rules_or_refusal};
-use crate::config::CallCap;
+
+/// Most ungated calls one tool may make in a rolling minute and day.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallCap {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_minute: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_day: Option<u32>,
+}
 
 /// Every rule of a route on its tools. The fields mean what they do in
 /// [`RouteConfig`](crate::config::RouteConfig).
@@ -40,6 +49,26 @@ pub struct ToolRules {
     pub unknown: BTreeMap<String, Value>,
 }
 
+/// Whether a route is an MCP server: as its `mcp` setting says, or else as its kind or its own URL
+/// does. What a caller sends is never asked.
+pub(crate) fn is_mcp(setting: Option<bool>, kind: &str, url: &str) -> bool {
+    setting.unwrap_or_else(|| kind == "mcp" || names_mcp(url))
+}
+
+fn names_mcp(url: &str) -> bool {
+    let Some(url) = url::Url::parse(url).ok().filter(url::Url::has_host) else {
+        return false;
+    };
+    let named = |text: &str| {
+        text.split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| word.eq_ignore_ascii_case("mcp"))
+    };
+    let last = url.path().trim_end_matches('/').rsplit('/').next();
+    url.host_str().is_some_and(named)
+        || named(url.path())
+        || last.is_some_and(|s| s.eq_ignore_ascii_case("sse"))
+}
+
 /// Matches every tool of `route`.
 pub(crate) fn any_tool(route: RouteMatcher) -> RuleMatcher {
     RuleMatcher::McpTool {
@@ -52,11 +81,10 @@ pub(crate) fn any_tool(route: RouteMatcher) -> RuleMatcher {
 }
 
 impl ToolRules {
-    /// Whether any rule here keeps a tool call back. Without one, only a destructive tool waits.
-    pub(crate) fn restrict(&self) -> bool {
+    /// Whether any rule here means that the route has tools.
+    pub(crate) fn name_tools(&self) -> bool {
         !self.blocked_tools.is_empty()
             || !self.gate_tools.is_empty()
-            || !self.require_env.is_empty()
             || self.argument_rules.iter().any(|rule| rule.tool.is_some())
     }
 
@@ -130,5 +158,34 @@ impl ToolRules {
             allow_unpriced: true,
             argument_rules: rules_or_refusal(route_key, &self.argument_rules),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_mcp_server_is_known_by_what_the_operator_says() {
+        for url in [
+            "https://mcp.linear.app",
+            "https://docs.mcp.example.com/x",
+            "https://my-mcp.example.com",
+            "https://api.example.com/v1/mcp/",
+            "https://api.example.com/mcp-server",
+            "https://api.example.com/SSE",
+        ] {
+            assert!(is_mcp(None, "http", url), "{url}");
+            assert!(!is_mcp(Some(false), "http", url), "{url}");
+        }
+        for url in [
+            "https://api.openai.com/v1",
+            "https://mcpherson.example.com",
+            "not a url",
+        ] {
+            assert!(!is_mcp(None, "http", url), "{url}");
+            assert!(is_mcp(Some(true), "http", url), "{url}");
+            assert!(is_mcp(None, "mcp", url), "{url}");
+        }
     }
 }

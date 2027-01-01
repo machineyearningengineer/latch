@@ -33,6 +33,7 @@ use crate::pipe::spake2::{SpakeClient, pairing_context, pairing_slot_id, parse_p
 use crate::pipe::tls::build_hub_client_config;
 use crate::store::Store;
 
+mod calls;
 mod health;
 mod session;
 pub use health::{HubHealthInfo, probe_hub_health};
@@ -709,29 +710,33 @@ pub async fn forward_via_hub_session(
     let Ok(method) = Method::from_bytes(method_str.as_bytes()) else {
         return err_resp(StatusCode::METHOD_NOT_ALLOWED, "invalid method");
     };
-    let mut path_and_query = format!("/v1/up/{route}{upstream_path}");
+    let Some(fwd_headers) = crate::pipe::http_proxy::helpers::hub_headers(headers, acting_for)
+    else {
+        return err_resp(StatusCode::BAD_REQUEST, "invalid request header");
+    };
+    let mut path_and_query = format!("{route}{upstream_path}");
     if let Some(q) = raw_query {
         path_and_query.push('?');
         path_and_query.push_str(q);
     }
 
-    let Some(fwd_headers) = crate::pipe::http_proxy::helpers::hub_headers(headers, acting_for)
-    else {
-        return err_resp(StatusCode::BAD_REQUEST, "invalid request header");
+    let sender = calls::Sender {
+        hub: session,
+        key: &run.holder,
+        chain: &lease_chain_b64,
+        route,
     };
-
-    let send = client.send_dpop_request(
-        &run.holder,
-        &lease_chain_b64,
+    let send = sender.send(
+        &mut client,
         method,
         &path_and_query,
-        (!body_bytes.is_empty()).then_some(body_bytes),
         fwd_headers,
+        body_bytes,
     );
     let resp = match unless_ended(&mut revoke_rx, expires, send).await {
         Err(why) => return err_resp(StatusCode::FORBIDDEN, why),
         Ok(Ok(r)) => r,
-        Ok(Err(e)) => return err_resp(StatusCode::BAD_GATEWAY, &e.to_string()),
+        Ok(Err((status, why))) => return err_resp(status, &why),
     };
 
     let status = resp.status();

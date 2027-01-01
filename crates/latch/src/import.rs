@@ -156,11 +156,13 @@ pub fn import_mcporter(
             .filter(|l| l == "keep-alive" || l == "idle" || l == "on-demand")
             .unwrap_or_else(|| "on-demand".to_owned());
 
+        let mcp = url.is_some().then_some(true);
         let route_cfg = RouteConfig {
             kind,
             description: srv.description,
             url,
             command,
+            mcp,
             args: srv.args,
             cwd: srv.cwd,
             lifecycle,
@@ -289,6 +291,9 @@ mod tests {
             loaded.routes["systems-learning"].blocked_tools,
             vec!["decide_proposal"]
         );
+        // Each of these is an MCP server. A command has no URL to say that of.
+        assert_eq!(loaded.routes["search"].mcp, Some(true));
+        assert_eq!(loaded.routes["systems-learning"].mcp, None);
         let porkbun_oauth = loaded.routes["porkbun"].oauth.as_ref().unwrap();
         assert_eq!(porkbun_oauth.client_id.as_deref(), Some("cid-1"));
         assert_eq!(

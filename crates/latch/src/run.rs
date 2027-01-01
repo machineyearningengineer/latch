@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::{ExitCode, ExitStatus};
 use std::time::Duration;
 
-use latch_kernel::{CurrencyCode, Policy, RouteKey, brand, ensure_currency_matches};
+use latch_kernel::{CurrencyCode, RouteKey, brand, ensure_currency_matches};
 use tokio::sync::watch;
 
 use crate::config::{StatePaths, UserConfig};
@@ -201,64 +201,65 @@ pub async fn execute_run(paths: &StatePaths, opts: RunOptions) -> Result<ExitCod
     )?;
 
     // 3. Mint lease on running daemon (ctl.sock) OR spin up an ephemeral in-process HTTP pipe.
-    let (lease_id, token, http_addr, ephemeral_guard) = if ephemeral_grant_session.is_none()
+    let mut minted = None;
+    if ephemeral_grant_session.is_none()
         && is_daemon_alive(&paths.data_sock).await
         && std::env::var_os(brand::LEASE_ENV).is_none()
     {
-        match send_ctl(
-            &paths.ctl_sock,
-            &CtlRequest::MintLease {
-                routes: effective_routes.clone(),
-                hub_alias: Some(target_hub.clone()),
-                budget_micros: effective_budget,
-                ttl_ms: DEFAULT_RUN_TTL_MS,
-                needs: needs.iter().cloned().collect(),
-                gate_paths: gate_specs.clone(),
-                blocked_tools: repo_blocked_tools.clone(),
-                allow_unpriced,
-                repo_scope: trusted_repo.as_ref().map(|r| r.canonical_repo_path.clone()),
-                repo_budget_micros: repo_budget,
-            },
-        )
-        .await
+        let mint = CtlRequest::MintLease {
+            routes: effective_routes.clone(),
+            hub_alias: Some(target_hub.clone()),
+            budget_micros: effective_budget,
+            ttl_ms: DEFAULT_RUN_TTL_MS,
+            needs: needs.iter().cloned().collect(),
+            gate_paths: gate_specs.clone(),
+            blocked_tools: repo_blocked_tools.clone(),
+            allow_unpriced,
+            repo_scope: trusted_repo.as_ref().map(|r| r.canonical_repo_path.clone()),
+            repo_budget_micros: repo_budget,
+        };
+        if let Ok(CtlResponse::LeaseMinted {
+            lease_id,
+            token,
+            http_addr,
+            tool_rules,
+        }) = send_ctl(&paths.ctl_sock, &mint).await
         {
-            Ok(CtlResponse::LeaseMinted {
-                lease_id,
-                token,
-                http_addr,
-            }) => (lease_id, token, http_addr, None),
-            _ => {
-                start_ephemeral_proxy(
-                    paths,
-                    route_keys,
-                    target_hub.clone(),
-                    None,
-                    policy,
-                    effective_budget,
-                    needs,
-                    trusted_repo
-                        .as_ref()
-                        .map(|r| r.canonical_repo_path.as_bytes().to_vec()),
-                    repo_budget,
-                )
-                .await?
+            if tool_rules {
+                minted = Some((lease_id, token, http_addr, None));
+            } else {
+                eprintln!(
+                    "the running daemon is an older version that does not hold raw tool calls to their rules, so this command gets a proxy of its own. To replace the daemon, run: {} up --restart",
+                    brand::APP_NAME
+                );
+                let unused = CtlRequest::Revoke { target: lease_id };
+                let _ = tokio::time::timeout(REVOKE_WAIT, send_ctl(&paths.ctl_sock, &unused)).await;
             }
         }
-    } else {
-        start_ephemeral_proxy(
-            paths,
-            route_keys,
-            target_hub.clone(),
-            ephemeral_grant_session,
-            policy,
-            effective_budget,
-            needs,
-            trusted_repo
-                .as_ref()
-                .map(|r| r.canonical_repo_path.as_bytes().to_vec()),
-            repo_budget,
-        )
-        .await?
+    }
+    let (lease_id, token, http_addr, ephemeral_guard) = match minted {
+        Some(minted) => minted,
+        None => {
+            start_ephemeral_proxy(
+                paths,
+                MintLeaseRequest {
+                    routes: route_keys,
+                    hub_alias: Some(target_hub.clone()),
+                    ephemeral_hub_session: ephemeral_grant_session,
+                    policy,
+                    budget_micros: effective_budget,
+                    ttl_ms: DEFAULT_RUN_TTL_MS,
+                    needs,
+                    repo_scope_id: trusted_repo
+                        .as_ref()
+                        .map(|r| r.canonical_repo_path.as_bytes().to_vec()),
+                    repo_budget_micros: repo_budget,
+                    gate_wait_timeout: None,
+                    tool_routes: crate::pipe::named_routes(&repo_blocked_tools),
+                },
+            )
+            .await?
+        }
     };
 
     // 4. Emit token-MAC'd OSC 7577 resume sequence (never includes raw secrets; token stripped from child).
@@ -344,19 +345,11 @@ pub fn format_osc7577_resume(osc_token: &str, lease_id: &str, pid: u32) -> Strin
 
 type EphemeralGuard = Option<(watch::Sender<bool>, tokio::task::JoinHandle<()>)>;
 
-#[allow(clippy::too_many_arguments)]
 async fn start_ephemeral_proxy(
     paths: &StatePaths,
-    route_keys: Vec<RouteKey>,
-    hub_alias: String,
-    ephemeral_hub_session: Option<crate::pipe::tunnel::PairedHubSession>,
-    policy: Policy,
-    budget_micros: Option<u64>,
-    needs: BTreeSet<String>,
-    repo_scope_id: Option<Vec<u8>>,
-    repo_budget_micros: Option<u64>,
+    lease: MintLeaseRequest,
 ) -> Result<(String, String, String, EphemeralGuard), String> {
-    let master_key = if ephemeral_hub_session.is_some() {
+    let master_key = if lease.ephemeral_hub_session.is_some() {
         let mut raw = [0u8; 32];
         getrandom::fill(&mut raw).map_err(|e| format!("rng failed: {e}"))?;
         crate::custody::crypto::MasterKey::from_bytes(raw)
@@ -365,18 +358,7 @@ async fn start_ephemeral_proxy(
             .map_err(|e| e.to_string())?
     };
     let state = HttpProxyState::new(paths.clone(), master_key)?;
-    let minted = state.mint_lease(MintLeaseRequest {
-        routes: route_keys,
-        hub_alias: Some(hub_alias),
-        ephemeral_hub_session,
-        policy,
-        budget_micros,
-        ttl_ms: DEFAULT_RUN_TTL_MS,
-        needs,
-        repo_scope_id,
-        repo_budget_micros,
-        gate_wait_timeout: None,
-    })?;
+    let minted = state.mint_lease(lease)?;
     let (tx, rx) = watch::channel(false);
     state.follow_store_revocations(rx.clone());
     let (addr, handle) = bind_http_proxy(SocketAddr::from(([127, 0, 0, 1], 0)), state, rx).await?;
