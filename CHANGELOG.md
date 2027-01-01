@@ -4,6 +4,18 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ## [Unreleased]
 
+## [0.4.0] - 2027-01-01
+
+### Upgrading from 0.3.0
+
+- **Run `latch up --setup` once on every machine where latch runs as a service, after you update it.** The service then gives latch 60 seconds to stop, so a login that was just renewed is saved first. Setup also connects your agents and opens the approval inbox, as in 0.3.0. To change only the service, run `latch up --install-agent` instead.
+- **On a Hub that runs under systemd, give it the same 60 seconds:** add `TimeoutStopSec=60` to the `[Service]` part of its unit, then run `sudo systemctl daemon-reload`. If you write the unit again with `latch hub install-service` instead, use the same `--state-dir`, `--config` and `--out` as before, and put back any line you added, such as the one for the master key: the Hub can't start without its key. For a Hub in a container, set the time to stop as [HUB.md](docs/HUB.md) shows.
+- **Backups no longer include logins.** `latch backup --move-oauth` now fails and changes nothing. Move a login with `latch send --move-oauth`. After a restore, sign in again to the routes `latch restore` names.
+- **A push no longer replaces a login that the Hub has.** Add `--replace` and name the route: `latch push <hub> <route> --replace`. Scripts that renew a Hub's login this way need the flag.
+- **Scripts:** `latch restore`, `latch receive` and `latch import mcporter` exit with 1 when they would have to ask about a new URL and nobody is there to answer.
+- **Known limit:** a script's running call to an HTTP MCP server can stay open for a while after its route is revoked (#290). See `latch revoke` below.
+- The state database and the formats sent between machines are compatible with 0.3.0, so machines and Hubs can be updated in any order, and you can go back to 0.3.0. Update every laptop that pushes logins: a laptop on 0.3.0 can still replace a login that the Hub has.
+
 ### Changed
 - `latch backup` no longer takes `--move-oauth`: it fails before it writes or deletes anything. Two machines could restore the same archive and end the login on both (#189). Use `latch send --move-oauth` to move a login. `latch restore` leaves the logins of an older archive in the file, names their routes, and restores the rest. An API key that such an archive has as a login does not replace a login on this machine.
 - `latch restore` and `latch receive` ask before a key or login saved on this machine goes to a new URL. On no, the route keeps its URL. With nobody to ask, as in a script, it does too, and the command exits with 1. They show each URL as latch uses it, so a look-alike letter in a host appears as `xn--`.
@@ -12,7 +24,7 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 ### Fixed
 - `latch login --hub` and `latch add --hub` end the hold on an older login that a `latch push` to the same Hub left on this machine. Before, repeating that push replaced the newer credential with the older one, also after the Hub's answer was lost (#229).
 - `latch push` no longer replaces a login that is already on the Hub, such as a newer one from another laptop. The Hub keeps its own, the login here keeps working, and the push says so and exits with code 1. To replace it, add `--replace`, also when you renew a Hub's login by signing in on this machine and pushing; `latch login --hub` needs no flag. An API key replaces a key on the Hub as before, and a login only with `--replace` (#260). A laptop with version 0.3.0 does not have this check, so update every laptop that pushes logins.
-- The LaunchAgent and both systemd units give latch 60 seconds to stop, so it can store a login that the provider has just replaced. Before, a shorter system default could kill it first, and the route then needed another sign-in (#230). A service that is already installed gets this when you run `latch up --setup` or `latch up --install-agent` again. For a Hub, write its unit again.
+- The LaunchAgent and both systemd units give latch 60 seconds to stop, so it can store a login that the provider has just replaced. Before, a shorter system default could kill it first, and the route then needed another sign-in (#230). A service that is already installed gets this when you run `latch up --setup` or `latch up --install-agent` again. For a Hub, see [Upgrading from 0.3.0](#upgrading-from-030).
 - A Hub killed while a push changed a route's URL sent the old credential to the new URL after a restart. Now it answers 503 for that route until the push is repeated. A request that such a push overtakes is answered 503 too, not sent to the old URL with the new credential (#199).
 - On Linux, `latch hub restore` refuses a folder whose `master.key.cred` holds another key, or one it can't read, before it writes anything. Before, it restored beside that key, and the Hub then used it and could not open its credentials (#231).
 - A script that ran out of time just as one of its calls went out could be told it had only timed out. It now hears that the call may have run, so an agent doesn't repeat it.
