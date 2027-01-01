@@ -9,7 +9,7 @@ use tokio::task::JoinHandle;
 
 use super::*;
 use crate::custody::OAuthTokenSet;
-use crate::pipe::mcp::http::pin_tests::{result_of, serve};
+use crate::pipe::mcp::http::pin_tests::{listen, result_of, serve};
 use crate::pipe::mcp::session::{SessionGrant, SessionKey};
 use crate::pipe::revoking;
 
@@ -58,6 +58,12 @@ impl Fixture {
 
     fn stdio(launch: &str, lifecycle: &str) -> Self {
         Self::new(&format!("kind = \"stdio\"\n{launch}{lifecycle}"))
+    }
+
+    /// The settings that serve this one's server to another fixture, as its route `beside`.
+    fn as_route(&self) -> String {
+        let root = self.root.display().to_string();
+        format!("[routes.beside]\nkind = \"stdio\"\n{DIRECT}{KEPT}").replace("ROOT", &root)
     }
 
     fn session(&self) -> SessionGrant {
@@ -172,6 +178,37 @@ async fn answered(call: Called) {
     assert!(!result.is_error, "{result:?}");
 }
 
+/// Runs a script that makes the call `running` on `fix`'s route, and `sibling`, which is held, on
+/// `beside`'s.
+fn running_beside(fix: &Fixture, beside: &Fixture) -> JoinHandle<Result<Value, McpError>> {
+    beside.hold("sibling");
+    let script = format!(
+        "return latch.map({{1, 2}}, function(i)
+            if i == 1 then return latch.call('{}__ping', {{name = 'running'}}) end
+            return latch.call('beside__ping', {{name = 'sibling'}})
+        end)",
+        fix.route
+    );
+    let router = Arc::clone(&fix.router);
+    tokio::spawn(async move { router.eval_luau(&script, None, vec![]).await })
+}
+
+/// Holds the store, which stops the script's thread, and revokes the route.
+async fn revoke_while_the_script_waits(
+    fix: &Fixture,
+    beside: &Fixture,
+) -> (rusqlite::Connection, JoinHandle<Result<bool, McpError>>) {
+    let db = rusqlite::Connection::open(fix.root.join("state.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    // Answered now, it has an audit record to write.
+    beside.let_go("sibling");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (router, route) = (Arc::clone(&fix.router), fix.route.clone());
+    let revoke = tokio::spawn(async move { router.revoke_route(&route).await });
+    (db, revoke)
+}
+
 /// A call whose server is still starting is never sent, and nothing starts the server again.
 #[tokio::test]
 async fn revoke_before_write_never_respawns() {
@@ -237,44 +274,86 @@ async fn revoke_stops_a_server_whose_script_waits_for_the_store() {
         (KEPT, "initialize"),
     ] {
         let beside = Fixture::stdio(DIRECT, KEPT);
-        let other = beside.root.display();
-        let other =
-            format!("command = \"python3\"\nargs = [\"{other}/server.py\", \"{other}\"]\n{KEPT}");
-        let fix = Fixture::stdio(
-            DIRECT,
-            &format!("{lifecycle}[routes.beside]\nkind = \"stdio\"\n{other}"),
-        );
+        let fix = Fixture::stdio(DIRECT, &format!("{lifecycle}{}", beside.as_route()));
         // Listed first, so that only the call starts a server.
         fix.router.list_tools(&fix.route).await.unwrap();
         fix.router.list_tools("beside").await.unwrap();
         fix.router.stdio_pool.shutdown_all().await;
         fix.hold(held);
-        beside.hold("sibling");
-        let script = format!(
-            "return latch.map({{1, 2}}, function(i)
-                if i == 1 then return latch.call('{}__ping', {{name = 'running'}}) end
-                return latch.call('beside__ping', {{name = 'sibling'}})
-            end)",
-            fix.route
-        );
-        let router = Arc::clone(&fix.router);
-        let script = tokio::spawn(async move { router.eval_luau(&script, None, vec![]).await });
+        let script = running_beside(&fix, &beside);
         fix.logs(&format!("held {held}"), 1).await;
         beside.logs("held sibling", 1).await;
-        let db = rusqlite::Connection::open(fix.root.join("state.db")).unwrap();
-        db.busy_timeout(Duration::from_secs(5)).unwrap();
-        db.execute_batch("BEGIN IMMEDIATE").unwrap();
-        // Answered now, it has an audit record to write.
-        beside.let_go("sibling");
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let (router, route) = (Arc::clone(&fix.router), fix.route.clone());
-        let revoke = tokio::spawn(async move { router.revoke_route(&route).await });
+        let (db, revoke) = revoke_while_the_script_waits(&fix, &beside).await;
         assert!(fix.stops().await, "{held}: the server still runs");
         assert!(!script.is_finished() && !revoke.is_finished());
         db.execute_batch("ROLLBACK").unwrap();
         assert!(soon(revoke).await.unwrap().unwrap());
         // Nothing stops its thread, which would write its records to a folder that is gone.
         let _ = soon(script).await.unwrap();
+    }
+}
+
+/// The same over HTTP: the connection closes while the script's thread is stopped, whether the
+/// server has yet to answer, streams its answer, or has yet to open the call's session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revoke_closes_the_connection_of_a_script_that_waits_for_the_store() {
+    for held in [
+        "tools/call",
+        "streamed",
+        "initialize",
+        "notifications/initialized",
+    ] {
+        let (heard, mut on) = tokio::sync::mpsc::unbounded_channel();
+        let holding = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hold = Arc::clone(&holding);
+        let port = listen(move |asked, mut stream| {
+            use std::io::{Read as _, Write as _};
+            let method = asked["method"].as_str().unwrap().to_owned();
+            let waits = method == held || held == "streamed" && method == "tools/call";
+            if !(waits && hold.load(std::sync::atomic::Ordering::SeqCst)) {
+                let result = result_of(&asked);
+                let body = json!({"jsonrpc": "2.0", "id": asked["id"], "result": result});
+                let body = body.to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                return;
+            }
+            if held == "streamed" {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n: open\n\n",
+                );
+            }
+            heard.send("held").unwrap();
+            // Ends once the connection is closed.
+            let _ = stream.read(&mut [0]);
+            heard.send("closed").unwrap();
+        });
+        let beside = Fixture::stdio(DIRECT, KEPT);
+        let fix = Fixture::new(&format!(
+            "kind = \"http\"\nurl = \"http://127.0.0.1:{port}/mcp\"\n{}",
+            beside.as_route()
+        ));
+        fix.router.list_tools(&fix.route).await.unwrap();
+        fix.router.list_tools("beside").await.unwrap();
+        holding.store(true, std::sync::atomic::Ordering::SeqCst);
+        let script = running_beside(&fix, &beside);
+        assert_eq!(soon(on.recv()).await, Some("held"));
+        beside.logs("held sibling", 1).await;
+        let (db, revoke) = revoke_while_the_script_waits(&fix, &beside).await;
+        let closed = tokio::time::timeout(Duration::from_secs(1), on.recv()).await;
+        assert_eq!(closed, Ok(Some("closed")), "{held}: still open");
+        assert!(!script.is_finished() && !revoke.is_finished(), "{held}");
+        db.execute_batch("ROLLBACK").unwrap();
+        assert!(soon(revoke).await.unwrap().unwrap());
+        let ended = soon(script).await.unwrap();
+        let unknown = matches!(&ended, Err(McpError::OutcomeUnknown(_)));
+        assert_eq!(unknown, !held.contains("initialize"), "{held}: {ended:?}");
+        // Nothing more is sent, not even a cancel.
+        assert!(on.try_recv().is_err(), "{held}");
     }
 }
 

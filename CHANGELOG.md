@@ -4,6 +4,9 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ## [Unreleased]
 
+### Fixed
+- `latch revoke` now also ends a script's running call to an HTTP MCP server at once while other calls of that script wait for the state database. Before, its connection could stay open for up to about 5 seconds for each waiting call (#290).
+
 ## [0.4.0] - 2027-01-01
 
 ### Upgrading from 0.3.0

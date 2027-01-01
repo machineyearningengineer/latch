@@ -17,12 +17,30 @@ use crate::store::Store;
 pub(in crate::pipe::mcp) fn serve(
     answer: impl Fn(&Value) -> (Value, Option<&'static str>) + Send + Sync + 'static,
 ) -> u16 {
+    listen(move |asked, mut stream| {
+        let (result, session) = answer(&asked);
+        let session = session.map_or(String::new(), |s| format!("mcp-session-id: {s}\r\n"));
+        let body = json!({"jsonrpc": "2.0", "id": asked["id"], "result": result});
+        let body = body.to_string();
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n{session}\
+             content-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+    })
+}
+
+/// Gives each HTTP request's message to `answer`, on a thread of its own, with its connection.
+pub(in crate::pipe::mcp) fn listen(
+    answer: impl Fn(Value, std::net::TcpStream) + Send + Sync + 'static,
+) -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let answer = Arc::new(answer);
     std::thread::spawn(move || {
         for stream in listener.incoming() {
-            let (mut stream, answer) = (stream.unwrap(), Arc::clone(&answer));
+            let (stream, answer) = (stream.unwrap(), Arc::clone(&answer));
             std::thread::spawn(move || {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut len = 0;
@@ -40,17 +58,7 @@ pub(in crate::pipe::mcp) fn serve(
                 }
                 let mut body = vec![0; len];
                 reader.read_exact(&mut body).unwrap();
-                let asked: Value = serde_json::from_slice(&body).unwrap();
-                let (result, session) = answer(&asked);
-                let session = session.map_or(String::new(), |s| format!("mcp-session-id: {s}\r\n"));
-                let body = json!({"jsonrpc": "2.0", "id": asked["id"], "result": result});
-                let body = body.to_string();
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n{session}\
-                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                );
+                answer(serde_json::from_slice(&body).unwrap(), stream);
             });
         }
     });

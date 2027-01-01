@@ -123,6 +123,18 @@ pub(crate) fn dispatch_recheck() -> Option<impl Fn() -> Result<(), &'static str>
     Some(move || mark.may_leave())
 }
 
+/// Runs `work` as a call of a script that has stopped since the call was marked.
+#[cfg(test)]
+pub(crate) async fn once_stopped<T>(work: impl Future<Output = T>) -> T {
+    let mark = CallMark {
+        ledger: Arc::default(),
+        dispatched: AtomicBool::new(true),
+        item: None,
+    };
+    let _ = mark.ledger.stop();
+    DISPATCH.scope(Arc::new(mark), work).await
+}
+
 const UNKNOWN_BEFORE: &str = "an earlier call's outcome is unknown; no further calls run";
 const STOPPED: &str = "the script has stopped; no further calls run";
 const SIBLING_FAILED: &str = "another parallel item failed; no further calls run";

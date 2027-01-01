@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use http::header::CONTENT_TYPE;
 use http::{HeaderValue, StatusCode};
 use latch_kernel::{AuthorizedHop, RequestTarget};
 use serde_json::{Value, json};
@@ -32,8 +31,10 @@ mod cancel;
 pub(crate) use cancel::{
     CANCEL_WAIT, Clearing, Pending, drain_cancels, note_route_revoked, route_revokes, watch_route,
 };
+mod exchange;
 mod reply;
 mod secrets;
+use exchange::{Answer, Exchange};
 use reply::{answer_to_call, build_mcp_headers, names_dead_session};
 use secrets::Secrets;
 
@@ -557,7 +558,7 @@ impl HttpMcpClient {
             .mcp_control(message, url.clone(), None, params)
             .headers(headers)
             .send();
-        let _ = tokio::time::timeout(silence, sent).await;
+        exchange::apart(tokio::time::timeout(silence, sent)).await;
         Ok(())
     }
 
@@ -613,7 +614,7 @@ impl HttpMcpClient {
         id: u64,
         dispatched: &AtomicBool,
     ) -> Result<(Value, Option<String>), McpError> {
-        let (url, silence) = (&to.url, to.silence);
+        let url = &to.url;
         let params = super::ask_progress(ask.method(), params, id);
         let request = match ask {
             Ask::Control(message) => {
@@ -628,73 +629,24 @@ impl HttpMcpClient {
                 })?,
         };
         let headers = build_mcp_headers(auth_header, session_id, protocol_ver)?;
-        // A `tools/call` may act before its reply is lost. Past the connect, report that as
-        // `OutcomeUnknown` so nothing sends it again. Errors never name the URL: it may hold
-        // credentials.
         let acts = ask.acts();
-        let lost = |what: String| {
-            if acts {
-                McpError::OutcomeUnknown(what)
-            } else {
-                McpError::Transport(what)
-            }
+        let exchange = Exchange {
+            request: request.headers(headers),
+            id,
+            silence: to.silence,
+            in_session: session_id.is_some(),
+            call: acts.then(|| Secrets::of(url, auth_header)),
         };
-
         if acts {
             super::mark_dispatch()?;
             dispatched.store(true, Ordering::SeqCst);
         }
-        let silent = || {
-            lost(format!(
-                "the upstream went silent for {}s",
-                silence.as_secs()
-            ))
-        };
-        let sent = request.headers(headers).send();
-        let mut resp = tokio::time::timeout(silence, sent)
-            .await
-            .map_err(|_| silent())?
-            .map_err(|e| {
-                let connect = e.is_connect();
-                let what = format!("HTTP POST failed: {}", e.without_url());
-                if connect {
-                    McpError::Transport(what)
-                } else {
-                    lost(what)
-                }
-            })?;
-
-        let status = resp.status();
-        let resp_sid = resp
-            .headers()
-            .get("mcp-session-id")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
-        let content_type = resp
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("application/json")
-            .to_owned();
-
-        if !acts {
-            if status == StatusCode::UNAUTHORIZED {
-                return Err(McpError::Unauthorized);
-            }
-            if status == StatusCode::NOT_FOUND && session_id.is_some() {
-                return Err(McpError::SessionExpired);
-            }
-        }
-
-        let streamed = content_type.contains("text/event-stream");
-        let forward = acts.then(|| Secrets::of(url, auth_header));
-        let body = body::read_body(&mut resp, streamed, id, silence, forward.as_ref())
-            .await
-            .map_err(|e| match e {
-                body::BodyError::Silent => silent(),
-                body::BodyError::TooLarge => lost("response too large".to_owned()),
-                body::BodyError::Read(e) => lost(format!("response read failed: {e}")),
-            })?;
+        let Answer {
+            status,
+            session: resp_sid,
+            content_type,
+            body,
+        } = exchange.run().await?;
 
         if acts {
             let result = answer_to_call(status, session_id.is_some(), &content_type, &body, id)?;

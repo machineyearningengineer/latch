@@ -27,6 +27,8 @@ use tokio::time::Instant;
 use super::protocol::McpCallResult;
 
 mod ledger;
+#[cfg(test)]
+pub(crate) use ledger::once_stopped;
 use ledger::{CallLedger, CallMark, DISPATCH, ITEM, InFlightCall, ItemState, refuse_reason};
 pub(crate) use ledger::{dispatch_recheck, note_dispatch};
 
