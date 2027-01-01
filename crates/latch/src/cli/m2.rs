@@ -202,6 +202,7 @@ pub async fn cmd_add(args: &[String]) -> ExitCode {
     let mut header_name: Option<String> = None;
     let mut header_prefix: Option<String> = None;
     let mut target_hub: Option<String> = None;
+    let mut given_name: Option<String> = None;
     let mut api_key_stdin = false;
     let mut web_mode = false;
     let mut no_open = false;
@@ -230,7 +231,7 @@ pub async fn cmd_add(args: &[String]) -> ExitCode {
                 }
             }
             "--shred" => shred = true,
-            "--url" | "--preset" | "--header" | "--hub" => {
+            "--url" | "--preset" | "--header" | "--hub" | "--as" => {
                 let flag = args[i].as_str();
                 i += 1;
                 let Some(v) = args.get(i).filter(|v| !v.starts_with('-')) else {
@@ -241,6 +242,7 @@ pub async fn cmd_add(args: &[String]) -> ExitCode {
                     "--url" => url = Some(v.clone()),
                     "--preset" => preset = Some(v.clone()),
                     "--header" => header_name = Some(v.clone()),
+                    "--as" => given_name = Some(v.clone()),
                     _ => target_hub = Some(v.clone()),
                 }
             }
@@ -278,6 +280,31 @@ pub async fn cmd_add(args: &[String]) -> ExitCode {
             }
         }
         i += 1;
+    }
+
+    // Each of these says that the route has a key.
+    let has_key = api_key_stdin
+        || web_mode
+        || from_env.is_some()
+        || env_var.is_some()
+        || url.is_some()
+        || preset.is_some()
+        || header_name.is_some()
+        || header_prefix.is_some()
+        || target_hub.is_some();
+    if !has_key
+        && let [name] = route_names.as_slice()
+        && let Some(code) =
+            super::add_service::add(&paths, name, given_name.as_deref(), no_open).await
+    {
+        return code;
+    }
+    if given_name.is_some() {
+        eprintln!(
+            "error: --as names the route of one service from the list: {}",
+            crate::add::service::listed(&paths)
+        );
+        return ExitCode::from(2);
     }
 
     if web_mode {
@@ -398,10 +425,12 @@ pub async fn cmd_add(args: &[String]) -> ExitCode {
 
     let Some(name) = route_name else {
         eprintln!(
-            "usage: {} add <name> [--api-key-stdin] [--preset <p> | --url <u>] | {} add [routes...] --web | {} add [name] --from-env <.env> [--env-var <VAR>] [--shred]",
+            "usage: {} add <service> [--as <name>] [--no-open] | {} add <name> [--api-key-stdin] [--preset <p> | --url <u>] | {} add [routes...] --web | {} add [name] --from-env <.env> [--env-var <VAR>] [--shred]\nservices: {}, or a name in the MCP Registry such as ai.exa/exa",
             brand::APP_NAME,
             brand::APP_NAME,
-            brand::APP_NAME
+            brand::APP_NAME,
+            brand::APP_NAME,
+            crate::add::service::listed(&paths)
         );
         return ExitCode::from(2);
     };

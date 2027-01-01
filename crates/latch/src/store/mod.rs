@@ -143,6 +143,8 @@ pub struct UpstreamSessionRow {
     pub session_id: String,
     pub protocol_ver: String,
     pub updated_at_ms: i64,
+    /// Where the session is. None if an older latch pinned it.
+    pub url: Option<String>,
 }
 
 /// Pending OAuth PKCE authorization state.
@@ -416,6 +418,13 @@ impl Store {
         Ok(())
     }
 
+    /// Deletes the pending OAuth PKCE states that have expired.
+    pub fn sweep_oauth_pending(&self, now_ms: i64) -> Result<(), StoreError> {
+        self.conn
+            .execute(queries::SWEEP_OAUTH_PENDING, params![now_ms])?;
+        Ok(())
+    }
+
     /// Atomically consumes a pending OAuth PKCE state if present and unexpired.
     pub fn take_oauth_pending(
         &mut self,
@@ -658,6 +667,7 @@ mod tests {
             .upsert_upstream_session(
                 "executor-google",
                 "default",
+                "https://h.example/mcp",
                 "sess-abc",
                 "2025-11-25",
                 2_000,

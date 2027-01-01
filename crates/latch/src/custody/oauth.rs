@@ -1,4 +1,4 @@
-//! OAuth 2.1 discovery (RFC 9728 / RFC 8414), DCR (RFC 7591), static overrides, CIMD, and PKCE login.
+//! OAuth 2.1 DCR (RFC 7591), static overrides, CIMD, and PKCE login.
 
 use std::net::SocketAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use latch_kernel::brand::APP_NAME;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -19,59 +19,17 @@ use crate::custody::client_auth::{
     token_request,
 };
 use crate::custody::crypto::MasterKey;
-use crate::custody::http::{build_safe_client, validate_outbound_url};
-use crate::custody::new_url::{ConfigLock, reload_daemon, same_url, shown};
+use crate::custody::http::{client_for, read_limited};
+use crate::custody::new_url::{ConfigLock, reload_daemon, same_url};
 use crate::custody::{AuthPrompt, CustodyError, OAuthStaticConfig, OAuthTokenSet};
 use crate::store::{AccountRow, Store};
 
+mod discovery;
+use discovery::MAX_ANSWER;
+pub use discovery::{DiscoveredOAuth, discover_oauth};
+pub(crate) use discovery::{discover_login, find_login};
+
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
-
-/// Discovered OAuth 2.1 server endpoints pinned to an issuer.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DiscoveredOAuth {
-    /// What the server calls itself, if that covers the route's URL (RFC 9728 `resource`).
-    pub resource: Option<String>,
-    pub issuer: String,
-    pub authorization_endpoint: String,
-    pub token_endpoint: String,
-    pub registration_endpoint: Option<String>,
-    pub scopes_supported: Vec<String>,
-    pub client_id_metadata_document_supported: bool,
-    #[serde(default)]
-    pub token_endpoint_auth_methods_supported: Option<Vec<String>>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ProtectedResourceMeta {
-    #[serde(default, deserialize_with = "if_well_formed")]
-    resource: Option<String>,
-    authorization_servers: Option<Vec<String>>,
-    scopes_supported: Option<serde_json::Value>,
-}
-
-/// A field that login can do without. In the wrong form it is left out, so that it doesn't cost
-/// the endpoints beside it.
-fn if_well_formed<'de, D, T>(from: D) -> Result<Option<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: serde::de::DeserializeOwned,
-{
-    let value = serde_json::Value::deserialize(from)?;
-    Ok(serde_json::from_value(value).ok())
-}
-
-#[derive(Debug, Deserialize)]
-struct AuthServerMeta {
-    issuer: Option<String>,
-    authorization_endpoint: String,
-    token_endpoint: String,
-    registration_endpoint: Option<String>,
-    #[serde(default, deserialize_with = "if_well_formed")]
-    scopes_supported: Option<Vec<String>>,
-    #[serde(default)]
-    client_id_metadata_document_supported: bool,
-    token_endpoint_auth_methods_supported: Option<Vec<String>>,
-}
 
 #[derive(Deserialize)]
 struct DcrResponse {
@@ -90,197 +48,41 @@ struct TokenEndpointResponse {
     scope: Option<String>,
 }
 
-/// Discovers OAuth 2.1 metadata for a protected MCP resource URL via RFC 9728 + RFC 8414.
-pub async fn discover_oauth(
-    resource_url: &str,
-    www_authenticate_resource_meta: Option<&str>,
-    allow_loopback: bool,
-) -> Result<DiscoveredOAuth, CustodyError> {
-    let client = build_safe_client(Duration::from_secs(15))?;
-    let parsed_resource =
-        Url::parse(resource_url).map_err(|e| CustodyError::OAuth(format!("invalid URL: {e}")))?;
-
-    // 1. Try RFC 9728 Protected Resource Metadata.
-    let mut prm_candidates = Vec::new();
-    if let Some(hint) = www_authenticate_resource_meta {
-        prm_candidates.push(hint.to_owned());
-    }
-    let origin = parsed_resource.origin().ascii_serialization();
-    let path = parsed_resource.path().trim_matches('/');
-    if !path.is_empty() {
-        prm_candidates.push(format!(
-            "{origin}/.well-known/oauth-protected-resource/{path}"
-        ));
-    }
-    prm_candidates.push(format!("{origin}/.well-known/oauth-protected-resource"));
-
-    let mut auth_server_issuer: Option<String> = None;
-    let mut prm_scopes: Option<Vec<String>> = None;
-    let mut resource = None;
-
-    for candidate in prm_candidates {
-        if let Ok(url) = Url::parse(&candidate)
-            && validate_outbound_url(&url, allow_loopback).await.is_ok()
-            && let Ok(resp) = client.get(url).send().await
-            && resp.status().is_success()
-            && let Ok(meta) = resp.json::<ProtectedResourceMeta>().await
-        {
-            if let Some(servers) = meta.authorization_servers
-                && let Some(first) = servers.into_iter().next()
-            {
-                auth_server_issuer = Some(first);
-            }
-            if let Some(scopes) = meta.scopes_supported {
-                // A malformed list still says that the server has its own, so none are asked for
-                // rather than all that the sign-in server has.
-                prm_scopes = match serde_json::from_value::<Vec<String>>(scopes) {
-                    Ok(scopes) => (!scopes.is_empty()).then_some(scopes),
-                    Err(_) => Some(Vec::new()),
-                };
-            }
-            if auth_server_issuer.is_some() {
-                resource = meta.resource.filter(|r| covers(r, &parsed_resource));
-                break;
-            }
-        }
-    }
-
-    let issuer_base = auth_server_issuer.unwrap_or_else(|| origin.clone());
-    let issuer_url = Url::parse(&issuer_base)
-        .map_err(|e| CustodyError::OAuth(format!("invalid issuer URL: {e}")))?;
-    let issuer_origin = issuer_url.origin().ascii_serialization();
-    let issuer_path = issuer_url.path().trim_matches('/');
-
-    // 2. Try RFC 8414 Authorization Server Metadata + OIDC fallback.
-    let mut as_candidates = Vec::new();
-    if !issuer_path.is_empty() {
-        as_candidates.push(format!(
-            "{issuer_origin}/.well-known/oauth-authorization-server/{issuer_path}"
-        ));
-        as_candidates.push(format!(
-            "{issuer_origin}/.well-known/openid-configuration/{issuer_path}"
-        ));
-        as_candidates.push(format!(
-            "{issuer_origin}/{issuer_path}/.well-known/openid-configuration"
-        ));
-    }
-    as_candidates.push(format!(
-        "{issuer_origin}/.well-known/oauth-authorization-server"
-    ));
-    as_candidates.push(format!("{issuer_origin}/.well-known/openid-configuration"));
-
-    for candidate in as_candidates {
-        if let Ok(url) = Url::parse(&candidate)
-            && validate_outbound_url(&url, allow_loopback).await.is_ok()
-            && let Ok(resp) = client.get(url).send().await
-            && resp.status().is_success()
-            && let Ok(meta) = resp.json::<AuthServerMeta>().await
-        {
-            // Prefer resource-scoped PRM scopes over broad authorization-server scopes
-            // (e.g., executor-google PRM scopes `mcp offline_access` vs AS `mcp executor desktop offline_access`).
-            let scopes = prm_scopes.unwrap_or_else(|| meta.scopes_supported.unwrap_or_default());
-            return Ok(DiscoveredOAuth {
-                resource,
-                issuer: meta.issuer.unwrap_or(issuer_base),
-                authorization_endpoint: meta.authorization_endpoint,
-                token_endpoint: meta.token_endpoint,
-                registration_endpoint: meta.registration_endpoint,
-                scopes_supported: scopes,
-                client_id_metadata_document_supported: meta.client_id_metadata_document_supported,
-                token_endpoint_auth_methods_supported: meta.token_endpoint_auth_methods_supported,
-            });
-        }
-    }
-
-    Err(CustodyError::OAuth(format!(
-        "could not discover OAuth metadata for {}",
-        shown(resource_url).unwrap_or_else(|| "a URL that can't be read".to_owned())
-    )))
-}
-
-/// Whether `resource`, as a server names itself, is `url` or a parent of it on the same origin.
-/// Any other name could ask for a token meant for somewhere else. So could one with a query the
-/// URL doesn't have. A name has no user info, nor a fragment (RFC 8707).
-///
-/// The sign-in server gets the name as it was written. It must be written as `Url` writes it, or
-/// that server could read another host in it: to some, `https://a\@b/` is on `b`.
-fn covers(resource: &str, url: &Url) -> bool {
-    Url::parse(resource).is_ok_and(|r| {
-        let parent = r.path().trim_end_matches('/');
-        let plain = r.as_str() == resource || r.as_str().strip_suffix('/') == Some(resource);
-        plain
-            && r.origin() == url.origin()
-            && r.username().is_empty()
-            && r.password().is_none()
-            && r.fragment().is_none()
-            && (r.query().is_none() || r.query() == url.query())
-            && url
-                .path()
-                .strip_prefix(parent)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-    })
-}
-
-/// Probes `resource_url` without credentials to extract `resource_metadata` and `scope`
-/// hints from an RFC 9728 `WWW-Authenticate: Bearer ...` challenge header.
-async fn probe_www_authenticate(
-    resource_url: &str,
-    allow_loopback: bool,
-) -> (Option<String>, Option<String>) {
-    let Ok(url) = Url::parse(resource_url) else {
-        return (None, None);
-    };
-    if validate_outbound_url(&url, allow_loopback).await.is_err() {
-        return (None, None);
-    }
-    let Ok(client) = build_safe_client(Duration::from_secs(10)) else {
-        return (None, None);
-    };
-    let body = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2025-11-25",
-            "capabilities": {},
-            "clientInfo": { "name": latch_kernel::brand::APP_NAME, "version": env!("CARGO_PKG_VERSION") }
-        }
-    });
-    let Ok(resp) = client
-        .post(url)
-        .header("Accept", "application/json, text/event-stream")
-        .json(&body)
-        .send()
-        .await
-    else {
-        return (None, None);
-    };
-    let Some(hdr) = resp
-        .headers()
-        .get(http::header::WWW_AUTHENTICATE)
-        .and_then(|v| v.to_str().ok())
-    else {
-        return (None, None);
-    };
-    (
-        extract_auth_param(hdr, "resource_metadata"),
-        extract_auth_param(hdr, "scope"),
-    )
-}
-
-fn extract_auth_param(header: &str, key: &str) -> Option<String> {
-    let needle = format!("{key}=\"");
-    let start = header.find(&needle)? + needle.len();
-    let rest = &header[start..];
-    let end = rest.find('"')?;
-    Some(rest[..end].to_owned())
-}
-
 /// Runs an interactive OAuth 2.1 PKCE login flow for `account` and seals the resulting tokens.
 /// `client_secret` is the one just entered for a static client, sealed with them. `config` is where
 /// the route is, if another command could change its URL meanwhile: then nothing is stored.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_interactive_login(
+    store: &mut Store,
+    master_key: &MasterKey,
+    account: &AccountRow,
+    resource_url: &str,
+    static_cfg: &OAuthStaticConfig,
+    client_secret: Option<Zeroizing<String>>,
+    prompt: &dyn AuthPrompt,
+    allow_loopback: bool,
+    config: Option<&StatePaths>,
+) -> Result<OAuthTokenSet, CustodyError> {
+    let discovered = discover_login(resource_url, allow_loopback).await?;
+    login_at(
+        discovered,
+        store,
+        master_key,
+        account,
+        resource_url,
+        static_cfg,
+        client_secret,
+        prompt,
+        allow_loopback,
+        config,
+    )
+    .await
+}
+
+/// As [`run_interactive_login`], where `discovered` says and nowhere else.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn login_at(
+    discovered: DiscoveredOAuth,
     store: &mut Store,
     master_key: &MasterKey,
     account: &AccountRow,
@@ -297,10 +99,8 @@ pub async fn run_interactive_login(
             account.route_key
         )));
     }
-    let (www_prm, www_scope) = probe_www_authenticate(resource_url, allow_loopback).await;
-    let discovered = discover_oauth(resource_url, www_prm.as_deref(), allow_loopback).await?;
-    // A provider may refuse any other spelling, such as the route's URL with its query.
-    let resource = discovered.resource.as_deref().unwrap_or(resource_url);
+    let mut auth_url = discovered.sign_in_page(resource_url)?;
+    let resource = discovered.resource_of(resource_url);
 
     // Bind local loopback callback listener (honoring static redirect_url port/path like porkbun).
     let (listener, redirect_uri, expected_path) =
@@ -361,6 +161,8 @@ pub async fn run_interactive_login(
         format!("oauth_pending:{state}").as_bytes(),
         verifier.as_bytes(),
     )?;
+    // Those of sign-ins that were cut short.
+    store.sweep_oauth_pending(now_ms)?;
     store.put_oauth_pending(
         &state,
         &account.route_key,
@@ -368,35 +170,40 @@ pub async fn run_interactive_login(
         now_ms + 300_000,
     )?;
 
-    let mut auth_url = Url::parse(&discovered.authorization_endpoint)
-        .map_err(|e| CustodyError::OAuth(format!("invalid authorization_endpoint: {e}")))?;
+    let there = |name: &str| auth_url.query_pairs().any(|(there, _)| there == name);
+    let (has_type, has_resource) = (there("response_type"), there("resource"));
     {
         let mut q = auth_url.query_pairs_mut();
-        q.append_pair("response_type", "code");
+        if !has_type {
+            q.append_pair("response_type", "code");
+        }
         q.append_pair("client_id", &client_id);
         q.append_pair("redirect_uri", &redirect_uri);
         q.append_pair("code_challenge", &challenge);
         q.append_pair("code_challenge_method", "S256");
         q.append_pair("state", &state);
-        if let Some(scope) = &static_cfg.requested_scope {
-            q.append_pair("scope", scope);
-        } else if let Some(scope) = &www_scope {
-            q.append_pair("scope", scope);
-        } else if !discovered.scopes_supported.is_empty() {
-            q.append_pair("scope", &discovered.scopes_supported.join(" "));
+        let scope = static_cfg.requested_scope.clone();
+        let scope = scope.unwrap_or_else(|| discovered.scopes_supported.join(" "));
+        if !scope.is_empty() {
+            q.append_pair("scope", &scope);
         }
-        q.append_pair("resource", resource);
+        if !has_resource {
+            q.append_pair("resource", resource);
+        }
     }
 
-    prompt.present_auth_url(&account.route_key, auth_url.as_str())?;
-
-    let (code, returned_state) = wait_for_callback(listener, &expected_path, resource_url).await?;
+    let answered = async {
+        prompt.present_auth_url(&account.route_key, auth_url.as_str())?;
+        wait_for_callback(listener, &expected_path, resource_url).await
+    };
+    let answered = answered.await;
+    // However it ended, this is of no more use.
+    let pending = store.take_oauth_pending(&state, now_unix_ms());
+    let (code, returned_state) = answered?;
     if returned_state != state {
         return Err(CustodyError::OAuth("OAuth state mismatch".to_owned()));
     }
-
-    let pending = store
-        .take_oauth_pending(&state, now_unix_ms())?
+    let pending = pending?
         .ok_or_else(|| CustodyError::OAuth("OAuth pending state missing or expired".to_owned()))?;
     let unsealed_verifier = master_key.unseal(
         format!("oauth_pending:{state}").as_bytes(),
@@ -504,9 +311,7 @@ async fn register_dynamic_client(
 ) -> Result<(String, Option<String>), CustodyError> {
     let url = Url::parse(registration_endpoint)
         .map_err(|e| CustodyError::OAuth(format!("invalid registration_endpoint: {e}")))?;
-    validate_outbound_url(&url, allow_loopback).await?;
-
-    let client = build_safe_client(Duration::from_secs(15))?;
+    let client = client_for(&url, Duration::from_secs(15), allow_loopback).await?;
     let body = serde_json::json!({
         "client_name": latch_kernel::brand::APP_NAME,
         "redirect_uris": [redirect_uri],
@@ -526,10 +331,10 @@ async fn register_dynamic_client(
             resp.status()
         )));
     }
-    let reg: DcrResponse = resp
-        .json()
-        .await
-        .map_err(|e| CustodyError::OAuth(format!("DCR response parse failed: {e}")))?;
+    let body = Zeroizing::new(read_limited(resp, MAX_ANSWER).await?);
+    // A parser's error can quote the answer, and so a secret in it.
+    let reg: DcrResponse = serde_json::from_slice(&body)
+        .map_err(|_| CustodyError::OAuth("the DCR response can't be read".to_owned()))?;
     Ok((reg.client_id, reg.client_secret))
 }
 
@@ -548,9 +353,7 @@ async fn exchange_authorization_code(
 ) -> Result<OAuthTokenSet, CustodyError> {
     let url = Url::parse(token_endpoint)
         .map_err(|e| CustodyError::OAuth(format!("invalid token_endpoint: {e}")))?;
-    validate_outbound_url(&url, allow_loopback).await?;
-
-    let client = build_safe_client(Duration::from_secs(20))?;
+    let client = client_for(&url, Duration::from_secs(20), allow_loopback).await?;
     let form = vec![
         ("grant_type", "authorization_code"),
         ("code", code),
@@ -571,11 +374,8 @@ async fn exchange_authorization_code(
         .await
         .map_err(|e| CustodyError::Http(format!("token exchange failed: {e}")))?;
     let status = resp.status();
-    let raw_body = Zeroizing::new(
-        resp.text()
-            .await
-            .map_err(|e| CustodyError::Http(format!("token body read failed: {e}")))?,
-    );
+    let raw_body = Zeroizing::new(read_limited(resp, MAX_ANSWER).await?);
+    let raw_body = Zeroizing::new(String::from_utf8_lossy(&raw_body).into_owned());
     let refusal = TokenError::parse(&raw_body);
     if !status.is_success() || refusal.is_some() {
         let detail = refusal.map_or_else(String::new, |e| {
@@ -736,40 +536,4 @@ pub fn now_unix_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
         .unwrap_or(0)
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use super::*;
-
-    /// A server's name for itself is used for the route it covers, and only then.
-    #[test]
-    fn a_name_covers_its_url_and_what_is_below_it() {
-        let url = Url::parse("https://h.example/a/mcp?oauth=initialize").unwrap();
-        for (name, used) in [
-            ("https://h.example/a/mcp", true),
-            ("https://h.example/a/mcp/", true),
-            ("https://h.example/a/mcp?oauth=initialize", true),
-            ("https://h.example", true),
-            ("https://h.example/a/mc", false),
-            ("https://h.example/a/mcp/../../b", false),
-            ("https://h.example:8443/a/mcp", false),
-            ("http://h.example/a/mcp", false),
-            ("https://h.example@evil.example/a/mcp", false),
-            ("https://h.example/a/mcp?tenant=b", false),
-            ("https://h.example/a/mcp#part", false),
-            ("https://user@h.example/a/mcp", false),
-            ("https://:word@h.example/a/mcp", false),
-            (r"https://h.example\@evil.example/../a/mcp", false),
-            (r"https://h.example\a\mcp", false),
-            ("https:h.example/a/mcp", false),
-            ("https://h.exa\tmple/a/mcp", false),
-            (" https://h.example/a/mcp", false),
-            ("https://@h.example/a/mcp", false),
-            ("a/mcp", false),
-        ] {
-            assert_eq!(covers(name, &url), used, "{name}");
-        }
-    }
 }

@@ -245,7 +245,8 @@ async fn off(paths: &StatePaths) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether `args` would add a login or key here while home is elsewhere, and says so.
+/// Whether `args` would add a login or key here, or list the routes here, while home is elsewhere,
+/// and says so.
 pub(super) fn refuses(args: &[String]) -> bool {
     let why = StatePaths::resolve()
         .ok()

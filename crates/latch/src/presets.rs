@@ -115,6 +115,12 @@ impl TokenUsage {
     }
 }
 
+/// The variable with the address of `route` that `latch run` gives a command.
+pub(crate) fn base_url_env(route: &str) -> String {
+    let route = route.to_ascii_uppercase().replace('-', "_");
+    format!("{route}_BASE_URL")
+}
+
 /// Cascading preset & pricing registry: built-in -> `~/.latch/presets/` -> repo `.latch/presets/` (extractor-only).
 #[derive(Debug, Clone)]
 pub struct PresetRegistry {
