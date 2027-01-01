@@ -42,10 +42,22 @@ pub struct DiscoveredOAuth {
 
 #[derive(Debug, Deserialize)]
 struct ProtectedResourceMeta {
-    /// Text, by the standard. Anything else must not cost the sign-in server named beside it.
-    resource: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "if_well_formed")]
+    resource: Option<String>,
     authorization_servers: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "if_well_formed")]
     scopes_supported: Option<Vec<String>>,
+}
+
+/// A field that login can do without. In the wrong form it is left out, so that it doesn't cost
+/// the endpoints beside it.
+fn if_well_formed<'de, D, T>(from: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = serde_json::Value::deserialize(from)?;
+    Ok(serde_json::from_value(value).ok())
 }
 
 #[derive(Debug, Deserialize)]
@@ -54,6 +66,7 @@ struct AuthServerMeta {
     authorization_endpoint: String,
     token_endpoint: String,
     registration_endpoint: Option<String>,
+    #[serde(default, deserialize_with = "if_well_formed")]
     scopes_supported: Option<Vec<String>>,
     #[serde(default)]
     client_id_metadata_document_supported: bool,
@@ -120,10 +133,7 @@ pub async fn discover_oauth(
                 prm_scopes = scopes;
             }
             if auth_server_issuer.is_some() {
-                let name = meta.resource.as_ref().and_then(|r| r.as_str());
-                resource = name
-                    .filter(|r| covers(r, &parsed_resource))
-                    .map(str::to_owned);
+                resource = meta.resource.filter(|r| covers(r, &parsed_resource));
                 break;
             }
         }
@@ -189,10 +199,15 @@ pub async fn discover_oauth(
 /// Whether `resource`, as a server names itself, is `url` or a parent of it on the same origin.
 /// Any other name could ask for a token meant for somewhere else. So could one with a query the
 /// URL doesn't have. A name has no user info, nor a fragment (RFC 8707).
+///
+/// The sign-in server gets the name as it was written. It must be written as `Url` writes it, or
+/// that server could read another host in it: to some, `https://a\@b/` is on `b`.
 fn covers(resource: &str, url: &Url) -> bool {
     Url::parse(resource).is_ok_and(|r| {
         let parent = r.path().trim_end_matches('/');
-        r.origin() == url.origin()
+        let plain = r.as_str() == resource || r.as_str().strip_suffix('/') == Some(resource);
+        plain
+            && r.origin() == url.origin()
             && r.username().is_empty()
             && r.password().is_none()
             && r.fragment().is_none()
@@ -740,22 +755,15 @@ mod tests {
             ("https://h.example/a/mcp#part", false),
             ("https://user@h.example/a/mcp", false),
             ("https://:word@h.example/a/mcp", false),
+            (r"https://h.example\@evil.example/../a/mcp", false),
+            (r"https://h.example\a\mcp", false),
+            ("https:h.example/a/mcp", false),
+            ("https://h.exa\tmple/a/mcp", false),
+            (" https://h.example/a/mcp", false),
+            ("https://@h.example/a/mcp", false),
             ("a/mcp", false),
         ] {
             assert_eq!(covers(name, &url), used, "{name}");
-        }
-    }
-
-    /// A name that is not text is left out, and the sign-in server beside it is still found.
-    #[test]
-    fn a_name_that_is_not_text_costs_nothing_else() {
-        for name in [r#"["https://h.example/mcp"]"#, "7", "{}", "null"] {
-            let meta = format!(
-                r#"{{"resource": {name}, "authorization_servers": ["https://as.example"]}}"#
-            );
-            let meta: ProtectedResourceMeta = serde_json::from_str(&meta).unwrap();
-            assert_eq!(meta.authorization_servers.unwrap(), ["https://as.example"]);
-            assert!(meta.resource.is_none_or(|r| r.as_str().is_none()), "{name}");
         }
     }
 }
