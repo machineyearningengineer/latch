@@ -39,6 +39,8 @@ pub struct Rules {
     pub extra: Option<(&'static str, &'static str)>,
     /// Sent with HTTP 200 instead of any token answer.
     pub busy: Option<&'static str>,
+    /// The `error` the browser comes back with, form-encoded, instead of a code.
+    pub denies: Option<&'static str>,
 }
 
 /// What the provider saw at its token endpoint: the form, and the Authorization header.
@@ -206,6 +208,7 @@ pub struct Approves {
     pub declines: bool,
     /// Another command, run while the sign-in is open.
     pub meanwhile: Option<Box<dyn Fn() + Send + Sync>>,
+    pub denies: Option<&'static str>,
 }
 
 impl Approves {
@@ -217,6 +220,7 @@ impl Approves {
             told: Mutex::default(),
             declines: false,
             meanwhile: Some(Box::new(other)),
+            denies: provider.rules.lock().unwrap().denies,
         }
     }
 }
@@ -241,7 +245,10 @@ impl AuthPrompt for Approves {
             meanwhile();
         }
         let back = url::Url::parse(&q["redirect_uri"]).unwrap();
-        let target = format!("{}?code=code-1&state={}", back.path(), q["state"]);
+        let answer = self
+            .denies
+            .map_or_else(|| "code=code-1".to_owned(), |e| format!("error={e}"));
+        let target = format!("{}?{answer}&state={}", back.path(), q["state"]);
         let port = back.port().unwrap();
         tokio::spawn(async move {
             let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port))
@@ -328,6 +335,7 @@ impl Machine {
             told: Mutex::default(),
             declines: secret == Some(DECLINED),
             meanwhile: None,
+            denies: provider.rules.lock().unwrap().denies,
         };
         let mut store = Store::open(&self.paths.db_file).unwrap();
         run_interactive_login(

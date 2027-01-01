@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 
 use crate::config::{RouteConfig, StatePaths, UserConfig};
 use crate::custody::client_auth::{
-    self, SecretSource, TokenError, non_empty_token, static_client_auth, token_request,
+    self, SecretSource, TokenError, non_empty_token, repeated, static_client_auth, token_request,
 };
 use crate::custody::crypto::MasterKey;
 use crate::custody::http::{build_safe_client, validate_outbound_url};
@@ -343,7 +343,7 @@ pub async fn run_interactive_login(
 
     prompt.present_auth_url(&account.route_key, auth_url.as_str())?;
 
-    let (code, returned_state) = wait_for_callback(listener, &expected_path).await?;
+    let (code, returned_state) = wait_for_callback(listener, &expected_path, resource_url).await?;
     if returned_state != state {
         return Err(CustodyError::OAuth("OAuth state mismatch".to_owned()));
     }
@@ -423,8 +423,12 @@ fn unchanged(
     let not_stored = |why: &str| CustodyError::OAuth(format!("the login was not stored: {why}"));
     let lock = ConfigLock::take(paths).map_err(|e| not_stored(&e.to_string()))?;
     // Its error can quote the file, and so a secret in it.
-    let mut config =
-        UserConfig::load(&paths.config_file).map_err(|_| not_stored("the config can't be read"))?;
+    let mut config = UserConfig::load(&paths.config_file).map_err(|_| {
+        let file = paths.config_file.display();
+        not_stored(&format!(
+            "the config can't be read. Correct {file}, then log in again"
+        ))
+    })?;
     let now = config.routes.remove(route);
     let same = |now: &RouteConfig| now.url.as_deref().is_some_and(|now| same_url(now, url));
     let Some(now) = now.filter(same) else {
@@ -432,7 +436,9 @@ fn unchanged(
         return Err(not_stored(&why));
     };
     if now.kind != "oauth2" {
-        let why = format!("'{route}' stopped using OAuth during the sign-in");
+        let why = format!(
+            "'{route}' stopped using OAuth during the sign-in. If it should use it, set its kind to \"oauth2\", then log in again"
+        );
         return Err(not_stored(&why));
     }
     reload_daemon(paths).map_err(|why| {
@@ -526,8 +532,7 @@ async fn exchange_authorization_code(
     let refusal = TokenError::parse(&raw_body);
     if !status.is_success() || refusal.is_some() {
         let detail = refusal.map_or_else(String::new, |e| {
-            // The URL may come back as it was sent or as a URL library writes it.
-            let read = Url::parse(resource_url).map_or_else(|_| String::new(), String::from);
+            let read = as_read(resource_url);
             let sent = [code, code_verifier, resource_url, &read];
             let detail = e.describe(client_id, client_secret, &sent);
             format!(": {detail}")
@@ -556,6 +561,11 @@ async fn exchange_authorization_code(
         token_endpoint_auth_method: auth_method.to_owned(),
         issuer: issuer.to_owned(),
     })
+}
+
+/// `url` as a URL library writes it: a provider may repeat it so, not as it was sent.
+fn as_read(url: &str) -> String {
+    Url::parse(url).map_or_else(|_| String::new(), String::from)
 }
 
 async fn bind_callback_listener(
@@ -588,6 +598,7 @@ async fn bind_callback_listener(
 async fn wait_for_callback(
     listener: TcpListener,
     expected_path: &str,
+    resource_url: &str,
 ) -> Result<(String, String), CustodyError> {
     let deadline = tokio::time::Instant::now() + CALLBACK_TIMEOUT;
     loop {
@@ -638,6 +649,7 @@ async fn wait_for_callback(
                 body.len()
             );
             let _ = stream.write_all(resp.as_bytes()).await;
+            let err = repeated(err, &[resource_url, &as_read(resource_url)]);
             return Err(CustodyError::OAuth(format!("authorization error: {err}")));
         }
 

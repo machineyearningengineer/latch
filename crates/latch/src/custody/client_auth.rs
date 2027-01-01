@@ -267,19 +267,25 @@ impl TokenError {
             let basic = Zeroizing::new(STANDARD.encode(pair.as_bytes()));
             text = text.replace(basic.as_str(), "[redacted]");
         }
-        let mut secrets: Vec<_> = client_secret.iter().chain(others).collect();
-        // One may be part of another: the rest of that would stay.
-        secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
-        for secret in secrets.into_iter().filter(|s| !s.is_empty()) {
-            text = text
-                .replace(form_encode(secret).as_str(), "[redacted]")
-                .replace(secret, "[redacted]");
-        }
-        text.chars()
-            .filter(|c| !c.is_control())
-            .take(MAX_ERROR_CHARS)
-            .collect()
+        let secrets: Vec<_> = client_secret.iter().chain(others).copied().collect();
+        repeated(text, &secrets)
     }
+}
+
+/// A provider's `text` as latch repeats it: short, and without `secrets` or control characters.
+pub(crate) fn repeated(mut text: String, secrets: &[&str]) -> String {
+    let mut secrets = secrets.to_vec();
+    // One may be part of another: the rest of that would stay.
+    secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+    for secret in secrets.into_iter().filter(|s| !s.is_empty()) {
+        text = text
+            .replace(form_encode(secret).as_str(), "[redacted]")
+            .replace(secret, "[redacted]");
+    }
+    text.chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_ERROR_CHARS)
+        .collect()
 }
 
 #[cfg(test)]
