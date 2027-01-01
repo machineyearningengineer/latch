@@ -41,6 +41,9 @@ pub struct Rules {
     pub busy: Option<&'static str>,
     /// The `error` the browser comes back with, form-encoded, instead of a code.
     pub denies: Option<&'static str>,
+    /// The `resource` in its protected resource metadata, which it has only then. Starting with a
+    /// slash, it is on the provider's own origin.
+    pub resource: Option<&'static str>,
 }
 
 /// What the provider saw at its token endpoint: the form, and the Authorization header.
@@ -125,6 +128,17 @@ pub async fn provider(rules: Rules) -> Provider {
                     }
                     (200, meta)
                 }
+                "/.well-known/oauth-protected-resource" if rules.resource.is_some() => {
+                    let name = rules.resource.unwrap_or_default();
+                    let base = if name.starts_with('/') { &*url } else { "" };
+                    (
+                        200,
+                        serde_json::json!({
+                            "resource": format!("{base}{name}"),
+                            "authorization_servers": [url],
+                        }),
+                    )
+                }
                 "/register" => (
                     201,
                     serde_json::json!({"client_id": CLIENT, "client_secret": rules.dcr_secret}),
@@ -203,6 +217,7 @@ pub fn header(head: &str, name: &str) -> Option<String> {
 pub struct Approves {
     pub challenge: Arc<Mutex<String>>,
     pub redirect: Mutex<String>,
+    pub resource: Mutex<String>,
     pub asked: Option<&'static str>,
     pub told: Mutex<Option<String>>,
     pub declines: bool,
@@ -216,6 +231,7 @@ impl Approves {
         Self {
             challenge: Arc::clone(&provider.challenge),
             redirect: Mutex::default(),
+            resource: Mutex::default(),
             asked: None,
             told: Mutex::default(),
             declines: false,
@@ -241,6 +257,7 @@ impl AuthPrompt for Approves {
         assert_eq!(q["code_challenge_method"], "S256");
         q["code_challenge"].clone_into(&mut self.challenge.lock().unwrap());
         q["redirect_uri"].clone_into(&mut self.redirect.lock().unwrap());
+        q["resource"].clone_into(&mut self.resource.lock().unwrap());
         if let Some(meanwhile) = &self.meanwhile {
             meanwhile();
         }
@@ -331,6 +348,7 @@ impl Machine {
         let prompt = Approves {
             challenge: Arc::clone(&provider.challenge),
             redirect: Mutex::default(),
+            resource: Mutex::default(),
             asked,
             told: Mutex::default(),
             declines: secret == Some(DECLINED),
@@ -350,6 +368,9 @@ impl Machine {
             Some(&self.paths),
         )
         .await?;
+        // The sign-in and the exchange name the same resource.
+        let exchanged = provider.seen.lock().unwrap().last().unwrap().0["resource"].clone();
+        assert_eq!(*prompt.resource.lock().unwrap(), exchanged);
         // Told where the secret goes whenever one was just entered.
         let told = prompt.told.lock().unwrap().clone();
         let entered = secret.is_some() || asked.is_some();

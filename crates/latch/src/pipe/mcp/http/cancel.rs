@@ -576,6 +576,6 @@ mod tests {
         let first = super::super::first_request_id;
         let starts: std::collections::BTreeSet<_> = (0..64).map(|_| first()).collect();
         assert_eq!(starts.len(), 64);
-        assert!(starts.iter().all(|id| (1..1 << 40).contains(id)));
+        assert!(starts.iter().all(|id| (1..1 << 30).contains(id)));
     }
 }

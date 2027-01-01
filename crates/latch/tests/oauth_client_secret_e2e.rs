@@ -85,6 +85,33 @@ async fn public_and_registered_clients_send_what_they_sent_before() {
 }
 
 #[tokio::test]
+async fn a_login_names_the_resource_as_the_server_does() {
+    // (what the server calls itself, whether that is used)
+    for (name, used) in [
+        ("/mcp", true),
+        ("/", true),
+        ("/mc", false),
+        ("/other", false),
+        ("https://elsewhere.example/mcp", false),
+    ] {
+        let p = provider(Rules {
+            resource: Some(name),
+            ..Rules::default()
+        })
+        .await;
+        let route = format!("{}/mcp?oauth=initialize", p.url);
+        let m = Machine::new(&route, static_client());
+        m.login(&p, None, None).await.unwrap();
+        let want = if used {
+            format!("{}{name}", p.url)
+        } else {
+            route
+        };
+        assert_eq!(p.seen.lock().unwrap()[0].0["resource"], want, "{name}");
+    }
+}
+
+#[tokio::test]
 async fn a_later_login_uses_the_stored_secret_until_a_new_one_is_entered() {
     let p = provider(Rules {
         methods: Some(vec!["client_secret_post"]),
