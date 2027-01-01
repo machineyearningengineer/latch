@@ -88,14 +88,24 @@ fn the_steps_of_a_move_keep_their_form() {
         r#"{{"what":"login","transfer":"{id}","back":"{back}","offered":false,"had":null,"arrived":null}}"#
     );
     let record = format!(
-        r#"{{"id":"{id}","from":{{"id":"m","name":"a"}},"to":{{"id":"n","name":"b"}},"ssh":"me@b","phase":"begun","routes":{{"r":{item}}}}}"#
+        r#"{{"id":"{id}","from":{{"id":"m","name":"a"}},"to":{{"id":"n","name":"b"}},"ssh":"me@b","phase":"begun","routes":{{"r":{item}}},"settings":{{"r":{{"url":"f"}}}}}}"#
+    );
+    let routes = ["nothing", r#"{"key":"f"}"#, r#"{"login":"f"}"#, "held"].map(|has| {
+        let has = if has.starts_with('{') {
+            has.to_owned()
+        } else {
+            format!("\"{has}\"")
+        };
+        format!(r#"{{"lists":true,"signs_in":true,"has":{has},"misfit":false}}"#)
+    });
+    let [a, b, c, d] = routes;
+    let look = format!(
+        r#""machine_id":"m","enrolled":false,"home":null,"moving":{record},"took":["r"],"routes":{{"a":{a},"b":{b},"c":{c},"d":{d}}},"settings":{{"a":{{"url":"f"}}}}"#
     );
     for text in [
         format!(r#"{{"ask":"look","key":{key}}}"#),
         r#"{"ask":"check","routes":["a"]}"#.to_owned(),
-        format!(
-            r#"{{"ask":"begin","key":{key},"record":{record},"seen":{{"a":"nothing","b":{{"key":"f"}},"c":{{"login":"f"}},"d":"held"}}}}"#
-        ),
+        format!(r#"{{"ask":"begin","key":{key},"record":{record},"seen":{{{look}}}}}"#),
         format!(r#"{{"ask":"offer","key":{key},"id":"{id}","routes":["a"],"logins":true}}"#),
         format!(r#"{{"ask":"settle","ack":{{"ok":true,"decided":{sealed}}}}}"#),
         format!(r#"{{"ask":"take","key":{key},"id":"{id}","sealed":{sealed}}}"#),
@@ -110,15 +120,11 @@ fn the_steps_of_a_move_keep_their_form() {
         let ask: Ask = serde_json::from_str(&text).unwrap();
         assert_eq!(serde_json::to_string(&ask).unwrap(), text);
     }
-    let route = r#""settings":"s","lists":true,"signs_in":true,"exchange":false,"has":{"login":"f"},"misfit":false"#;
     for text in [
-        format!(
-            r#"{{"said":"looked","machine_id":"m","enrolled":false,"home":null,"moving":{record},"routes":{{"a":{{{route}}}}}}}"#
-        ),
+        format!(r#"{{"said":"looked",{look}}}"#),
         r#"{"said":"checked","routes":{"a":"works","b":"no-login","c":{"fails":"why"}}}"#
             .to_owned(),
         format!(r#"{{"said":"offered","sealed":{sealed}}}"#),
-        r#"{"said":"settled","error":null}"#.to_owned(),
         r#"{"said":"taken","ack":{"ok":false},"error":"why"}"#.to_owned(),
         format!(r#"{{"said":"decided","decided":{{"{id}":"refused"}}}}"#),
         r#"{"said":"retired","left":["a"]}"#.to_owned(),

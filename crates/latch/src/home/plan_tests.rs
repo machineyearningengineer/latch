@@ -5,11 +5,14 @@ use crate::store::home_move::Machine;
 
 fn route(has: Has) -> Route {
     Route {
-        settings: Some("same".into()),
         lists: true,
         has,
         ..Route::default()
     }
+}
+
+fn set(what: &str, to: &str) -> BTreeMap<String, String> {
+    BTreeMap::from([(what.to_owned(), to.to_owned())])
 }
 
 fn machine(id: &str, routes: Vec<(&str, Has)>) -> Look {
@@ -18,6 +21,11 @@ fn machine(id: &str, routes: Vec<(&str, Has)>) -> Look {
         enrolled: true,
         home: None,
         moving: None,
+        took: BTreeSet::new(),
+        settings: routes
+            .iter()
+            .map(|(name, _)| ((*name).to_owned(), set("url", "same")))
+            .collect(),
         routes: routes
             .into_iter()
             .map(|(name, has)| (name.to_owned(), route(has)))
@@ -95,11 +103,16 @@ fn a_credential_there_keeps_the_settings_it_is_for() {
     let from = machine("a", vec![("api", Has::Nothing)]);
     let mut to = machine("b", vec![("api", key("k"))]);
     assert!(plan(&from, &to, &Options::default()).is_ok());
-    to.routes.get_mut("api").unwrap().settings = Some("other".into());
+    to.settings.insert("api".into(), set("url", "other"));
     assert!(plan(&from, &to, &Options::default()).is_err());
     to.routes.get_mut("api").unwrap().has = Has::Nothing;
-    let plan = plan(&from, &to, &Options::default()).unwrap();
-    assert_eq!(plan.changed, ["api"]);
+    let wrong = plan(&from, &to, &Options::default()).unwrap_err();
+    assert!(wrong[0].contains("'api' (url)"), "{wrong:?}");
+    let replace = Options {
+        replace: true,
+        ..Options::default()
+    };
+    assert_eq!(plan(&from, &to, &replace).unwrap().changed, ["api"]);
 }
 
 fn record(id: u128, from: &str, to: &str, phase: Phase) -> Record {
@@ -114,6 +127,7 @@ fn record(id: u128, from: &str, to: &str, phase: Phase) -> Record {
         ssh: None,
         phase,
         routes: BTreeMap::new(),
+        settings: BTreeMap::new(),
     }
 }
 
@@ -122,6 +136,9 @@ fn only_the_move_both_know_is_gone_on_with() {
     let found = |old: Option<Record>, new: Option<Record>| {
         let (mut a, mut b) = (machine("a", vec![]), machine("b", vec![]));
         (a.moving, b.moving) = (old, new);
+        if only_begun(&a, &b).is_some() {
+            a.moving = None;
+        }
         under_way(("a", &a), ("b", &b)).map(|r| r.map(|r| r.phase))
     };
     let ours = |id, phase| Some(record(id, "a", "b", phase));
@@ -134,15 +151,15 @@ fn only_the_move_both_know_is_gone_on_with() {
     for (old, new) in [
         (Phase::Moving, Phase::Moving),
         (Phase::Moving, Phase::Taken),
-        (Phase::Ended, Phase::Taken),
         (Phase::Ended, Phase::Back),
     ] {
         assert_eq!(found(ours(1, old), ours(1, new)), Ok(Some(new)));
     }
     let begun = found(ours(1, Phase::Begun), None);
-    assert_eq!(begun, Ok(Some(Phase::Begun)));
+    assert_eq!(begun, Ok(None));
     // Ended by a person on one side, or another move.
     assert!(found(ours(1, Phase::Moving), ours(1, Phase::Ended)).is_err());
+    assert!(found(ours(1, Phase::Ended), ours(1, Phase::Taken)).is_err());
     assert!(found(ours(1, Phase::Ended), ours(1, Phase::Moving)).is_err());
     assert!(found(ours(1, Phase::Moving), ours(2, Phase::Moving)).is_err());
     assert!(found(None, ours(1, Phase::Moving)).is_err());
@@ -155,7 +172,7 @@ fn only_the_move_both_know_is_gone_on_with() {
 fn what_cannot_move_is_named_before_anything_does() {
     let mut from = machine("a", vec![("api", key("k")), ("aws", Has::Nothing)]);
     from.routes.get_mut("api").unwrap().misfit = true;
-    from.routes.get_mut("aws").unwrap().exchange = true;
+    from.settings.insert("aws".into(), set(EXCHANGE, "own"));
     let to = machine("b", vec![]);
     let wrong = plan(&from, &to, &Options::default()).unwrap_err();
     assert!(

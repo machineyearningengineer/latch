@@ -38,17 +38,19 @@ latch home move here
 
 Run it on one of the two machines: on home, with the new machine's SSH destination, or as `here` on the machine that becomes home, once it uses the old one (`latch home me@box`). `here` is also how you move back. A third machine can't run it, because it could read every login on the way. The SSH login must have a shell on the other machine.
 
-1. Nothing starts while a route does not work at home, a login is held by another move, the new machine has a credential of its own for a route, or nobody can approve there. Each is named, with what to do. `--without mail` leaves a route behind, where agents can no longer use it. `--replace` replaces the credentials the new machine has now. `--no-approver` moves without an enrolled phone or Touch ID.
+1. Nothing starts while a route does not work at home, a login is held by another move, the new machine has a credential or other settings of its own for a route, or nobody can approve there. Each is named, with what to do. `--without mail` leaves a route behind, where agents can no longer use it. `--replace` replaces the credentials and settings the new machine has now: a route's rules, such as `gate_tools`, and a profile, folder scope or preset of the same name. `--no-approver` moves without an enrolled phone or Touch ID.
 2. The routes, their rules and the API keys are copied. Each MCP server without a login must list its tools there.
 3. The logins move. Each is held on the old home, taken once by the new one, and deleted on the old home only when the new one confirms.
 4. Each login must list its tools on the new home, asked afresh. No tool is run.
 5. The new home takes over. The old one deletes the API keys that moved, and its agents use the new home.
 
-If a check fails, every login goes back, the copied keys are deleted, and home stays where it is. The message names anything that could not go back, such as a login that a newer one has taken the place of. The copied routes stay on the new machine, without a credential.
+If a check fails, every login goes back, the copied keys are deleted, and home stays where it is. If a login could not go back, for example because someone signed in on the old home meanwhile, the message says where each one is and what to do about it. The copied routes stay on the new machine, without a credential.
 
 If the connection breaks, the message says where home and each login are. Both machines keep a record of the move, and the same command goes on from it. Until then no other move can start on either, and a login whose move was not confirmed can't be used. If the other machine is gone for good, `latch home off` ends the move here, and [`latch custody`](COMMANDS.md) settles the logins that are held.
 
-Nothing is overwritten on the way. A login or key that someone stores on either machine during a move stays there.
+Nothing is overwritten on the way. A login or key that someone stores on either machine during a move stays there, and so does a rule that someone changes on the new one: the move is turned back.
+
+Once home has moved, running the command again changes nothing. Only a login or key that stayed behind still moves, with its route.
 
 Afterwards, restart agents that were running on the old home. They are refused, and not answered, until you do. If you moved with `here`, the old home knows that home moved, but not how to reach it: run `latch home <user@host>` there, and on each other machine that used it.
 

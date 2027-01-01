@@ -20,13 +20,13 @@ use latch_kernel::brand::APP_NAME;
 use uuid::Uuid;
 
 use super::end::{Ask, Checked, End, Has, Key, Look, Said, read_line};
-use super::plan::{Options, ensure_fit, home_is, plan, points_to, under_way};
+use super::plan::{Options, ensure_fit, home_is, only_begun, plan, points_to, under_way};
 use super::serve::write_line;
 use super::ssh::{self, By, Remote, Role};
 use super::this_machine;
 use crate::action_card::escape_controls;
 use crate::config::StatePaths;
-use crate::store::home::{Home, elsewhere, how_to_enroll, how_to_enroll_there, load};
+use crate::store::home::{Home, elsewhere, how_to_enroll, load};
 use crate::store::home_move::{Item, Machine, Phase, Record, What};
 
 /// Longest one step takes: a server that starts for the first time, and a login being refreshed.
@@ -207,13 +207,9 @@ pub(crate) async fn run(
         ),
         (None, None) => return Err("there is no machine to move to".to_owned()),
     };
-    let mut pair = Pair {
-        from,
-        to,
-        stay: Vec::new(),
-    };
+    let mut pair = Pair { from, to };
     let key = Key::new()?;
-    let (old, new) = pair.look(&key).await.map_err(Stop::why)?;
+    let (mut old, new) = pair.look(&key).await.map_err(Stop::why)?;
     let other = if source.is_some() {
         (&pair.from, &old)
     } else {
@@ -227,15 +223,20 @@ pub(crate) async fn run(
     }
     ensure_fit((&pair.from.name, &old), (&pair.to.name, &new))?;
     println!("from {} to {}", pair.from.name, pair.to.name);
-    let cut = under_way((&pair.from.name, &old), (&pair.to.name, &new))?;
-    if let Some(record) = cut {
-        if record.phase != Phase::Begun {
-            return pair.resume(record, options).await;
-        }
+    if let Some(id) = only_begun(&old, &new) {
         if !options.dry_run {
-            let ended = pair.from.done(Ask::Finish { id: record.id }).await;
+            let ended = pair.from.done(Ask::Finish { id }).await;
             ended.map_err(Stop::why)?;
         }
+        if let Some(begun) = &mut old.moving {
+            begun.phase = Phase::Ended;
+        }
+    }
+    let ends = ((&*pair.from.name, &old), (&*pair.to.name, &new));
+    match under_way(ends.0, ends.1) {
+        Ok(None) => {}
+        Ok(Some(record)) => return pair.resume(record, options).await,
+        Err(why) => return Err(format!("{why}\n{}", home_is(ends.0, ends.1))),
     }
     pair.start((&old, &new), &key, options).await
 }
@@ -244,8 +245,6 @@ pub(crate) async fn run(
 struct Pair {
     from: Side,
     to: Side,
-    /// Routes whose credentials stay on the old home, which was said.
-    stay: Vec<String>,
 }
 
 fn row(name: &str, what: What, state: &str) {
@@ -293,14 +292,21 @@ impl Pair {
             format!("nothing was moved:{}", lines.collect::<String>())
         };
         let plan = plan(old, new, options).map_err(|wrong| nothing(&wrong))?;
+        if plan.routes.is_empty() {
+            let (from, to) = (&self.from.name, &self.to.name);
+            if points_to(old.home.as_ref(), &new.machine_id) {
+                println!("home is already {to}. Nothing was moved");
+                return Ok(());
+            }
+            return Err(format!(
+                "there is nothing to move. To use the logins on {to}, run on {from}: {APP_NAME} home <user@host>"
+            ));
+        }
         if !new.enrolled {
-            let how = match &self.to.ssh {
-                Some(_) => how_to_enroll_there(),
-                None => how_to_enroll(),
-            };
             let why = format!(
-                "no key that approves is enrolled on {}, so calls that need approval would be refused there. Run there first: {how}",
-                self.to.name
+                "no key that approves is enrolled on {}, so calls that need approval would be refused there. Run there first: {}",
+                self.to.name,
+                how_to_enroll()
             );
             if !options.dry_run && !options.no_approver {
                 let why = format!("{why}. To move without one, add --no-approver");
@@ -344,7 +350,6 @@ impl Pair {
                 plan.stay.join(", ")
             );
         }
-        self.stay.clone_from(&plan.stay);
         if options.dry_run {
             for (name, what) in &plan.routes {
                 row(name, *what, &state(checked.get(name)));
@@ -375,6 +380,7 @@ impl Pair {
             ssh: None,
             phase: Phase::Begun,
             routes: routes.collect(),
+            settings: BTreeMap::new(),
         };
         let begin = |look: &Look, ssh: &Option<String>| Ask::Begin {
             key: key.clone(),
@@ -382,11 +388,7 @@ impl Pair {
                 ssh: ssh.clone(),
                 ..record.clone()
             },
-            seen: record
-                .routes
-                .keys()
-                .filter_map(|name| Some((name.clone(), look.routes.get(name)?.has.clone())))
-                .collect(),
+            seen: Box::new(look.clone()),
         };
         let (asked, other) = (begin(old, &self.to.ssh), begin(new, &self.from.ssh));
         let began = self.from.done(asked).await;
@@ -436,8 +438,11 @@ impl Pair {
         for _ in 0..2 {
             match stopped {
                 Some(Stop::Failed(why)) => return self.undo(&record, why).await,
-                Some(Stop::Cut(_)) if !self.taken(&record).await => break,
-                _ => {}
+                Some(Stop::Cut(_)) => match self.now(&record).await {
+                    Some((Phase::Taken, _) | (Phase::Ended, true)) => {}
+                    _ => break,
+                },
+                None => {}
             }
             stopped = match self.complete(&record).await {
                 Ok(()) => return Ok(()),
@@ -449,23 +454,16 @@ impl Pair {
         Err(format!("{why}\n{}", self.where_now(&record).await))
     }
 
-    /// Whether the new home has recorded that it took over.
-    async fn taken(&mut self, record: &Record) -> bool {
+    /// The new home's phase, asked again, and whether the old one uses it.
+    async fn now(&mut self, record: &Record) -> Option<(Phase, bool)> {
         self.from.again().await;
         self.to.again().await;
-        let Ok(key) = Key::new() else { return false };
-        let Ok(new) = self.to.look(&key).await else {
-            return false;
-        };
-        match new.moving.filter(|r| r.id == record.id).map(|r| r.phase) {
-            Some(Phase::Taken) => true,
-            Some(Phase::Ended) => self
-                .from
-                .look(&key)
-                .await
-                .is_ok_and(|old| points_to(old.home.as_ref(), &record.to.id)),
-            _ => false,
-        }
+        let key = Key::new().ok()?;
+        let moving = self.to.look(&key).await.ok()?.moving;
+        let phase = moving.filter(|r| r.id == record.id)?.phase;
+        let old = self.from.look(&key).await;
+        let moved = old.is_ok_and(|old| points_to(old.home.as_ref(), &record.to.id));
+        Some((phase, moved))
     }
 
     /// Steps 2 to 5: everything is on the new home, was checked there, and it has taken over.
@@ -500,7 +498,7 @@ impl Pair {
             let (Some(was), Some(is)) = (old.routes.get(*name), new.routes.get(*name)) else {
                 return false;
             };
-            was.settings == is.settings
+            old.settings.get(*name) == new.settings.get(*name)
                 && match item.what {
                     What::Settings => was.has == Has::Nothing,
                     What::Key => was.has == is.has,
@@ -532,14 +530,13 @@ impl Pair {
                 machine_id: record.to.id.clone(),
             },
         };
-        let Said::Retired { mut left } = self.from.ask(Ask::Retire { id, home }).await? else {
+        let Said::Retired { left } = self.from.ask(Ask::Retire { id, home }).await? else {
             return Err(self.from.confused());
         };
         self.to.done(Ask::Finish { id }).await?;
-        left.retain(|name| !self.stay.contains(name));
         if !left.is_empty() {
             println!(
-                "{} still has other credentials, which did not move and which agents can no longer use: {}",
+                "{} still has credentials that did not move, and that agents can no longer use: {}",
                 self.from.name,
                 left.join(", ")
             );
@@ -557,26 +554,22 @@ impl Pair {
         self.from.again().await;
         self.to.again().await;
         let back = self.back(record).await;
-        let now = match back {
-            Ok(()) => self.returned(record).await,
-            // The answer that was lost was the last one.
-            Err(Stop::Cut(_)) if self.over(record).await => self.returned(record).await,
-            Err(stop) => format!(
-                "Taking everything back failed too: {}\n{}",
-                stop.why(),
+        let failed = match back {
+            // The answer that was lost may have been the last one.
+            Err(Stop::Cut(why)) => match self.now(record).await {
+                Some((Phase::Ended, _)) => None,
+                _ => Some(why),
+            },
+            back => back.err().map(Stop::why),
+        };
+        let now = match failed {
+            None => self.returned(record).await,
+            Some(why) => format!(
+                "Taking everything back failed too: {why}\n{}",
                 self.where_now(record).await
             ),
         };
         Err(format!("{why}\n{now}"))
-    }
-
-    /// Whether the new home has ended its part, which is the last step.
-    async fn over(&mut self, record: &Record) -> bool {
-        self.to.again().await;
-        let Ok(key) = Key::new() else { return false };
-        let look = self.to.look(&key).await.ok();
-        let moving = look.and_then(|look| look.moving);
-        moving.is_some_and(|r| r.id == record.id && !r.under_way())
     }
 
     async fn back(&mut self, record: &Record) -> Result<(), Stop> {
@@ -606,47 +599,52 @@ impl Pair {
         };
         let (old, new) = match looks {
             Ok(looks) => looks,
-            Err(why) => return format!("Everything was taken back. {why}"),
+            Err(why) => return format!("The move was turned back. {why}"),
         };
         let (from, to) = (&self.from.name, &self.to.name);
-        let mut lines = Vec::new();
+        let delete = format!("To delete that one, run there: {APP_NAME} revoke");
+        let settle = format!("To settle it, run there: {APP_NAME} custody");
+        let mut all = true;
+        let mut lines = String::new();
         for (name, item) in &record.routes {
             let here = old.routes.get(name).map_or(&Has::Nothing, |r| &r.has);
             let there = new.routes.get(name).map_or(&Has::Nothing, |r| &r.has);
-            let had = new
-                .moving
-                .as_ref()
-                .and_then(|r| r.routes.get(name)?.had.as_ref());
+            let theirs = new.moving.as_ref().and_then(|r| r.routes.get(name));
+            let had = theirs.is_some_and(|item| item.had.is_some());
+            all &= item.what != What::Login
+                || (matches!(here, Has::Login(_)) && *there == Has::Nothing);
             let line = match (item.what, here, there) {
                 (What::Settings, ..) => continue,
-                (What::Login, Has::Login(_), Has::Login(_) | Has::Held) if had.is_none() => {
-                    format!("{from} has a newer login, so the one that moved stays on {to}")
-                }
-                (What::Login, Has::Nothing | Has::Held, _) => place(here, there, (from, to)),
                 (What::Key, Has::Nothing, _) => format!("the key was deleted on {from} meanwhile"),
-                (_, _, Has::Nothing) if had.is_some() => {
+                (What::Login, Has::Nothing, Has::Login(_)) => {
+                    format!(
+                        "on {to} alone. To log in on {from}, run there: {APP_NAME} login {name}"
+                    )
+                }
+                (What::Login, Has::Nothing, Has::Held) => format!("held on {to}. {settle}"),
+                (What::Login, Has::Held, _) => format!("held on {from}. {settle}"),
+                (What::Login, Has::Nothing, _) => place(here, there, (from, to)),
+                (_, _, Has::Nothing) if had => {
                     format!("{to} had its own, which was replaced as asked and is gone")
                 }
                 (_, _, Has::Nothing) => continue,
-                _ => format!("{to} has its own, which stays"),
+                (What::Login, _, Has::Held) => {
+                    format!("on {from}, and another one held on {to}. {settle}")
+                }
+                (What::Login, ..) => {
+                    format!("on {from}, and another one on {to}. {delete} {name}")
+                }
+                (What::Key, ..) => format!("{to} has its own, which stays"),
             };
-            lines.push(format!("\n  {name:<22} {line}"));
+            lines.push_str(&format!("\n  {name:<22} {line}"));
         }
-        let logins = record.routes.iter().filter(|(_, i)| i.what == What::Login);
-        let all = logins.clone().all(|(name, _)| {
-            let has = old.routes.get(name).map(|r| &r.has);
-            matches!(has, Some(Has::Login(_)))
-        });
         let back = if all {
-            format!("Every login is back on {from}. No key of it stays on {to}")
+            format!("Every login is back on {from}. No key of it stays on {to}, but the routes do")
         } else {
-            "Not every login is back".to_owned()
+            format!("The move was turned back. The routes stay on {to}")
         };
         let still = home_is((from, &old), (to, &new));
-        format!(
-            "{back}, but the routes do, unused\n{still}{}",
-            lines.concat()
-        )
+        format!("{back}, unused\n{still}{lines}")
     }
 
     /// Where home and each login are after a move that was cut, and what to do about it.
@@ -688,14 +686,18 @@ impl Pair {
             };
             text.push_str(&format!("\n  {name:<22} {place}"));
         }
-        let ended = [&old, &new].into_iter().flatten().all(|look| {
-            let moving = look.moving.as_ref();
-            moving.is_none_or(|r| r.id != record.id || !r.under_way())
-        });
-        if !ended {
-            text.push_str("\nRun the same command again to go on");
-        }
-        text
+        let cut = match (&old, &new) {
+            (Some(old), Some(new)) if only_begun(old, new).is_none() => {
+                under_way((from, old), (to, new)).map(|cut| cut.is_some())
+            }
+            _ => Ok(true),
+        };
+        let advice = match cut {
+            Ok(true) => "\nRun the same command again to go on".to_owned(),
+            Ok(false) => String::new(),
+            Err(why) => format!("\n{why}"),
+        };
+        text + &advice
     }
 }
 
@@ -716,10 +718,25 @@ async fn transfer(
     from: &mut Side,
     to: &mut Side,
     id: Uuid,
-    routes: Vec<String>,
+    mut routes: Vec<String>,
     logins: bool,
 ) -> Result<(), Stop> {
     let key = Key::new().map_err(Stop::Failed)?;
+    if logins {
+        // Taken there, and never offered by the record here: an older one was put back, and the
+        // login here is another. It would be deleted for the answer about the first.
+        let (record, took) = (from.look(&key).await?.moving, to.look(&key).await?.took);
+        let record = record.as_ref();
+        let offered = |name: &String| {
+            record
+                .and_then(|r| r.routes.get(name))
+                .is_some_and(|i| i.offered)
+        };
+        routes.retain(|name| offered(name) || !took.contains(name));
+        if routes.is_empty() {
+            return Ok(());
+        }
+    }
     let offer = Ask::Offer {
         key: key.clone(),
         id,
@@ -741,11 +758,7 @@ async fn transfer(
         Err(why) => (None, Err(why)),
     };
     // Asked whatever happened there: with no answer, the logins stay held.
-    let settled = from.ask(Ask::Settle { ack }).await;
+    let settled = from.done(Ask::Settle { ack }).await;
     arrived?;
-    match settled? {
-        // A login the other side keeps its own in place of is named when all is done.
-        Said::Settled { .. } => Ok(()),
-        _ => Err(from.confused()),
-    }
+    settled
 }

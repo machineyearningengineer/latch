@@ -77,6 +77,9 @@ pub(crate) struct Record {
     pub(crate) ssh: Option<String>,
     pub(crate) phase: Phase,
     pub(crate) routes: BTreeMap<String, Item>,
+    /// Names each setting this machine had when the move began, if it is the new home.
+    #[serde(default)]
+    pub(crate) settings: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl Record {

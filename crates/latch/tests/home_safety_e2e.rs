@@ -377,8 +377,7 @@ fn a_login_held_by_a_cut_move_is_settled_by_that_move() {
     }
 }
 
-/// A config that needs a newer latch says so on the new home too, and a route without a credential
-/// moves after home did.
+/// A config that needs a newer latch says so on the new home too.
 #[test]
 fn all_of_the_config_moves() {
     let net = two();
@@ -389,11 +388,236 @@ fn all_of_the_config_moves() {
     net.ok("old", MOVE);
     let there = || std::fs::read_to_string(net.paths("new").config_file).unwrap();
     assert!(there().contains("min_version = \"0.4.0\""), "{}", there());
+}
 
-    let mut config = std::fs::read_to_string(&path).unwrap();
-    config.push_str("\n[routes.later]\nkind = \"http\"\nurl = \"https://later.example.test\"\n");
-    config = config.replace("kind = \"http\"", "kind = \"api-key\"");
-    std::fs::write(&path, config).unwrap();
+/// Writes `to` in place of `from` in the config of `name`, whose daemon reads it.
+fn edit(net: &Net, name: &str, from: &str, to: &str) {
+    let path = net.paths(name).config_file;
+    let config = std::fs::read_to_string(&path).unwrap();
+    assert!(config.contains(from), "{config}");
+    std::fs::write(&path, config.replace(from, to)).unwrap();
+    net.ok(name, &["up", "--reload"]);
+}
+
+const LOOSE: &str = "gate_tools = [\"erase\"]";
+const STRICT: &str = "gate_tools = [\"erase\", \"read\"]";
+
+fn config(net: &Net, name: &str) -> latch::config::UserConfig {
+    latch::config::UserConfig::load(&net.paths(name).config_file).unwrap()
+}
+
+#[test]
+fn a_finished_move_run_again_changes_nothing() {
+    let net = two();
+    net.ok("old", &[MOVE, &["--without", "mail"]].concat());
+    edit(&net, "new", LOOSE, STRICT);
+    let before = net.settings("new");
+    for args in [
+        &["--without", "mail"][..],
+        &["--without", "mail", "--replace"],
+    ] {
+        let said = net.ok("old", &[MOVE, args].concat());
+        assert!(said.contains("home is already me@new"), "{said}");
+        assert_eq!(net.settings("new"), before, "{said}");
+    }
+    // What stayed can still go. Nothing else does.
     net.ok("old", MOVE);
-    assert!(there().contains("later.example.test"), "{}", there());
+    assert_eq!(net.login("new"), Login::Usable);
+    assert_eq!(
+        config(&net, "new").routes["files"].gate_tools,
+        ["erase", "read"]
+    );
+    let said = net.ok("old", MOVE);
+    assert!(said.contains("home is already me@new"), "{said}");
+}
+
+#[test]
+fn a_rule_there_is_replaced_only_when_asked() {
+    let net = two();
+    std::fs::copy(net.paths("old").config_file, net.paths("new").config_file).unwrap();
+    edit(&net, "new", LOOSE, STRICT);
+    edit(&net, "new", "[\"files\", \"mail\"]", "[\"files\"]");
+    let before = net.settings("new");
+    for more in [&[][..], &["--dry-run"]] {
+        let said = net.fails("old", &[MOVE, more].concat());
+        for named in ["'files'", "gate_tools", "profile 'work'", "--replace"] {
+            assert!(said.contains(named), "{named}: {said}");
+        }
+        assert!(said.contains("nothing was moved"), "{said}");
+        assert_eq!(net.settings("new"), before);
+    }
+    let said = net.ok("old", &[MOVE, &["--replace"]].concat());
+    assert!(
+        said.contains("files") && said.contains("profile 'work'"),
+        "{said}"
+    );
+    assert_eq!(config(&net, "new").routes["files"].gate_tools, ["erase"]);
+}
+
+/// The rule was made after the move began, so nobody agreed to replace it.
+#[test]
+fn a_rule_made_there_during_a_move_stays() {
+    for (after, replace) in [(0, false), (1, false), (0, true)] {
+        let net = two();
+        std::fs::copy(net.paths("old").config_file, net.paths("new").config_file).unwrap();
+        let args = [MOVE, if replace { &["--replace"] } else { &[] }].concat();
+        net.cut("take", after, "request");
+        net.fails("old", &args);
+        assert!(net.was_cut());
+        edit(&net, "new", "[\"erase\"]", "[\"erase\", \"read\"]");
+        let said = net.fails("old", &args);
+        assert!(
+            said.contains("files") && said.contains("home is still"),
+            "{said}"
+        );
+        assert_eq!(
+            config(&net, "new").routes["files"].gate_tools,
+            ["erase", "read"]
+        );
+        assert_eq!(net.logins("old"), (some("rt-hush-1"), None), "{said}");
+        assert_eq!(net.stored("new"), [""; 0], "{said}");
+    }
+}
+
+/// No machine is left in a move.
+fn assert_over(net: &Net, said: &str) {
+    for name in ["old", "new"] {
+        let home = net.ok(name, &["home"]);
+        assert!(!home.contains("not finished"), "{name}: {home}: {said}");
+    }
+}
+
+#[test]
+fn a_move_of_nothing_does_not_begin() {
+    let net = two();
+    for more in [&[][..], &["--dry-run"]] {
+        let args = [MOVE, &["--without", "api,mail,files"], more].concat();
+        let said = net.fails("old", &args);
+        assert!(said.contains("there is nothing to move"), "{said}");
+        assert!(!said.contains("Run the same command again"), "{said}");
+        assert_over(&net, &said);
+    }
+    net.ok("old", MOVE);
+    assert_eq!(net.login("new"), Login::Usable);
+}
+
+/// Each way at once, where the other machine has no route, or one of its own.
+#[test]
+fn two_opposite_moves_get_in_no_ones_way() {
+    for own in [false, true] {
+        let net = two();
+        if own {
+            let other = "[routes.other]\nkind = \"api-key\"\nurl = \"https://o.example.test\"\n";
+            std::fs::write(net.paths("new").config_file, other).unwrap();
+        }
+        let back = &["home", "move", "me@old"];
+        let start = std::sync::Barrier::new(2);
+        let said = std::thread::scope(|scope| {
+            let run = |name, args: &'static [&str]| {
+                start.wait();
+                net.latch(name, args)
+            };
+            let first = scope.spawn(move || run("old", MOVE));
+            let second = scope.spawn(move || run("new", back));
+            format!("{:?} {:?}", first.join().unwrap(), second.join().unwrap())
+        });
+        assert_over(&net, &said);
+        assert_eq!(all_logins(&net, &["old", "new"]), ["rt-hush-1"], "{said}");
+    }
+}
+
+/// Cut before the other machine knew of it. That one is told how to go on, and it is so.
+#[test]
+fn a_move_that_only_began_is_in_the_way_until_it_is_run_again() {
+    let net = two();
+    let other = "[routes.other]\nkind = \"api-key\"\nurl = \"https://o.example.test\"\n";
+    std::fs::write(net.paths("new").config_file, other).unwrap();
+    net.cut("begin", 0, "request");
+    net.fails("old", MOVE);
+    let said = net.fails("new", &["home", "move", "me@old"]);
+    assert!(said.contains("with `latch home move me@new`"), "{said}");
+    assert!(!said.contains("Run the same command again"), "{said}");
+    net.ok("old", MOVE);
+    assert_over(&net, &said);
+}
+
+/// The new home took over, and a person ended the move on the old one before it knew.
+#[test]
+fn a_move_ended_on_one_side_says_what_ends_it() {
+    let net = two();
+    net.ok("new", &["home", "me@old"]);
+    net.hold("new", "retire", 0);
+    std::thread::scope(|scope| {
+        let moving = scope.spawn(|| net.latch("new", HERE));
+        net.wait_held();
+        net.ok("old", &["home", "off"]);
+        net.release();
+        let (_, said) = moving.join().unwrap();
+        assert!(!said.contains("Run the same command again"), "{said}");
+        assert!(
+            said.contains("End it on") && said.contains("latch home off"),
+            "{said}"
+        );
+    });
+    net.ok("new", &["home", "off"]);
+    assert_over(&net, "");
+    assert_eq!(all_logins(&net, &["old", "new"]), ["rt-hush-1"]);
+}
+
+/// A newer login on the old home keeps the moved one from coming back.
+#[test]
+fn a_login_that_did_not_come_back_is_not_said_to_be() {
+    for in_return in [false, true] {
+        let net = two();
+        let args = if in_return {
+            net.mail.lists.store(1, Ordering::SeqCst);
+            net.cut("offer", 0, "reply");
+            [MOVE, &["--without", "mail"]].concat()
+        } else {
+            net.cut("check", 1, "request");
+            MOVE.to_vec()
+        };
+        net.fails("old", MOVE);
+        assert!(net.was_cut());
+        net.sign_in("old", "login-old");
+        net.mail.lists.store(usize::MAX, Ordering::SeqCst);
+        let said = net.fails("old", &args);
+        assert!(!said.contains("Every login is back"), "{said}");
+        let line = said.lines().rfind(|l| l.trim_start().starts_with("mail"));
+        let line = line.unwrap_or_else(|| unreachable!("{said}"));
+        assert!(line.contains("another one on me@new"), "{said}");
+        assert!(line.contains("latch revoke mail"), "{said}");
+        assert_eq!(
+            all_logins(&net, &["old", "new"]),
+            ["login-old", "rt-hush-1"]
+        );
+        // And that does it.
+        net.ok("new", &["revoke", "mail"]);
+        net.ok("old", MOVE);
+        assert_eq!(net.logins("new").0, some("login-old"));
+    }
+}
+
+/// The old home's record of the move is older than the move, as from a restored disk.
+#[test]
+fn an_older_record_gives_no_newer_login_away() {
+    let net = two();
+    let record = |name: &str| rusqlite::Connection::open(net.paths(name).db_file).unwrap();
+    net.cut("take", 0, "request");
+    net.fails("old", MOVE);
+    let select = "SELECT record FROM custody_home_move";
+    let earlier: String = record("old").query_row(select, [], |r| r.get(0)).unwrap();
+    net.cut("check", 1, "request");
+    net.fails("old", MOVE);
+    assert!(net.was_cut());
+    net.sign_in("old", "login-old");
+    let update = "UPDATE custody_home_move SET record = ?1";
+    record("old").execute(update, [earlier]).unwrap();
+    let said = net.fails("old", MOVE);
+    assert_eq!(
+        all_logins(&net, &["old", "new"]),
+        ["login-old", "rt-hush-1"],
+        "{said}"
+    );
+    assert_over(&net, &said);
 }

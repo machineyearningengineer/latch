@@ -4,7 +4,7 @@
 //! Secrets cross only inside the sealed bundle of [`crate::peer_transfer`]. What else is said
 //! names them by a fingerprint under a key made for this move.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use futures_util::future::join_all;
@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt as _, BufReader};
 use uuid::Uuid;
 
+use super::arriving::{Arriving, Settings, changed, settings};
 use super::serve::{hello, write_line};
 use super::ssh::Role;
 use crate::config::{RouteConfig, RouteKind, StatePaths, UserConfig};
@@ -22,7 +23,7 @@ use crate::custody::new_url::reload_daemon;
 use crate::custody::oauth::now_unix_ms;
 use crate::daemon::ipc::{CtlRequest, CtlResponse, DataRequest, DataResponse, send_ctl, send_data};
 use crate::daemon::remote;
-use crate::local_clone::{Admit, ClonedSecretEntry, ExportTo, LocalExportOptions, sealed_entry};
+use crate::local_clone::{ExportTo, LocalExportOptions, load_presets_dir, sealed_entry};
 use crate::peer_transfer::{Offer, PeerAckMsg, PeerBundleMsg, acknowledge, open_bundle, take};
 use crate::store::custody_moves::{Decision, Destination, Offered, Receiving};
 use crate::store::home::{Changing, Home, load};
@@ -45,8 +46,13 @@ impl Key {
         Ok(Self(key))
     }
 
-    /// Names a secret to the other end, which has the same key.
-    fn fingerprint(&self, route: &str, secret: &[u8]) -> String {
+    /// The one this machine keeps to itself for the move `id`.
+    pub(super) fn of(id: Uuid) -> Self {
+        Self(*blake3::hash(id.as_bytes()).as_bytes())
+    }
+
+    /// Names a secret or a setting to the other end, which has the same key.
+    pub(super) fn fingerprint(&self, route: &str, secret: &[u8]) -> String {
         let mut hash = blake3::Hasher::new_keyed(&self.0);
         hash.update(route.as_bytes());
         hash.update(&[0]);
@@ -62,11 +68,11 @@ pub(super) enum Ask {
     Look { key: Key },
     /// Has the daemon list each route's tools. None is run.
     Check { routes: Vec<String> },
-    /// Takes part in the move, if this machine still has what was `seen` of each of its routes.
+    /// Takes part in the move, if this machine is still as it was `seen`.
     Begin {
         key: Key,
         record: Record,
-        seen: BTreeMap<String, Has>,
+        seen: Box<Look>,
     },
     /// Seals `routes` for the other machine, with their logins or their API keys.
     Offer {
@@ -104,9 +110,6 @@ pub(super) enum Said {
     Offered {
         sealed: PeerBundleMsg,
     },
-    Settled {
-        error: Option<String>,
-    },
     Taken {
         ack: PeerAckMsg,
         error: Option<String>,
@@ -131,20 +134,19 @@ pub(super) struct Look {
     pub(super) home: Option<Home>,
     /// The last move it took part in.
     pub(super) moving: Option<Record>,
+    /// The routes whose logins it took in that move.
+    pub(super) took: BTreeSet<String>,
     pub(super) routes: BTreeMap<String, Route>,
+    pub(super) settings: Settings,
 }
 
 /// A route, or a login or key whose route is gone.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Route {
-    /// A fingerprint of its settings. None if it is not in the config.
-    pub(super) settings: Option<String>,
     /// Whether its tools can be listed without an agent.
     pub(super) lists: bool,
     /// It takes a login.
     pub(super) signs_in: bool,
-    /// It gets cloud credentials with this machine's own issuer, which stays.
-    pub(super) exchange: bool,
     pub(super) has: Has,
     /// Its kind and what is stored do not fit, so a transfer leaves it out.
     pub(super) misfit: bool,
@@ -230,23 +232,25 @@ impl End {
         read().map_err(|e: crate::store::StoreError| e.to_string())
     }
 
-    fn look(&self, key: &Key) -> Result<Look, String> {
+    fn config(&self, key: &Key) -> Result<(UserConfig, Settings), String> {
         let config = UserConfig::load(&self.paths.config_file).map_err(|e| e.to_string())?;
+        let presets = load_presets_dir(&self.paths.root.join("presets"));
+        let settings = settings(key, &config, &presets)?;
+        Ok((config, settings))
+    }
+
+    fn look(&self, key: &Key) -> Result<Look, String> {
+        let (config, settings) = self.config(key)?;
         let mut routes = BTreeMap::new();
         for (name, route) in &config.routes {
-            let settings = toml::to_string(route).map_err(|e| e.to_string())?;
-            routes.insert(
-                name.clone(),
-                Route {
-                    settings: Some(key.fingerprint(name, settings.as_bytes())),
-                    lists: lists(route),
-                    signs_in: route.parsed_kind() == Some(RouteKind::Oauth2),
-                    exchange: config.oidc_exchange.contains_key(name),
-                    ..Route::default()
-                },
-            );
+            let route = Route {
+                lists: lists(route),
+                signs_in: route.parsed_kind() == Some(RouteKind::Oauth2),
+                ..Route::default()
+            };
+            routes.insert(name.clone(), route);
         }
-        let (store, accounts) = self.store()?;
+        let (mut store, accounts) = self.store()?;
         for account in accounts {
             let name = &account.route_key;
             let stored = store.get_secret(account.id).map_err(|e| e.to_string())?;
@@ -265,14 +269,29 @@ impl End {
             let route = routes.entry(name.clone()).or_default();
             (route.has, route.misfit) = (has, misfit);
         }
+        let text = |e: crate::store::StoreError| e.to_string();
+        let machine_id = store.machine_id().map_err(text)?;
+        let moving = store.home_move().map_err(text)?;
+        let mut took = BTreeSet::new();
+        let receiving = store.receive().map_err(text)?;
+        for (name, item) in moving.iter().flat_map(|record| &record.routes) {
+            let arrives = moving.as_ref().is_some_and(|r| r.to.id == machine_id);
+            let id = if arrives { item.transfer } else { item.back };
+            if receiving.decided(id).map_err(text)? == Some(Decision::Took) {
+                took.insert(name.clone());
+            }
+        }
+        drop(receiving);
         Ok(Look {
-            machine_id: store.machine_id().map_err(|e| e.to_string())?,
+            machine_id,
             enrolled: crate::store::presence::load(&self.paths.db_file)
                 .map_err(|e| e.to_string())?
                 .is_some(),
             home: load(&self.paths.root)?,
-            moving: store.home_move().map_err(|e| e.to_string())?,
+            moving,
+            took,
             routes,
+            settings,
         })
     }
 
@@ -338,20 +357,19 @@ impl End {
         id.map_err(|e| e.to_string())
     }
 
-    fn begin(
-        &self,
-        key: &Key,
-        mut record: Record,
-        seen: &BTreeMap<String, Has>,
-    ) -> Result<Said, String> {
+    fn begin(&self, key: &Key, mut record: Record, seen: &Look) -> Result<Said, String> {
         let me = self.me()?;
         let text = |e: crate::store::StoreError| e.to_string();
         let _changing = Changing::take(&self.paths.root)?;
+        if self.config(key)?.1 != seen.settings {
+            return Err("its settings were changed meanwhile".to_owned());
+        }
         let other = if record.from.id == me {
             record.phase = Phase::Begun;
             &record.to
         } else {
             record.phase = Phase::Moving;
+            record.settings = self.config(&Key::of(record.id))?.1;
             &record.from
         };
         if let Some(home) = load(&self.paths.root)?
@@ -378,7 +396,7 @@ impl End {
                 }) => self.has(key, route, *account_id, sealed)?,
                 _ => Has::Nothing,
             };
-            let was = seen.get(route).unwrap_or(&Has::Nothing);
+            let was = seen.routes.get(route).map_or(&Has::Nothing, |r| &r.has);
             // The daemon may have refreshed the login that leaves, which is the newest then.
             let leaves = record.phase == Phase::Begun
                 && matches!((was, &has), (Has::Login(_), Has::Login(_)));
@@ -439,18 +457,13 @@ impl End {
         Ok(Said::Offered { sealed })
     }
 
+    /// A login the other end keeps its own in place of is named when all is done.
     fn settle(&mut self, ack: Option<PeerAckMsg>) -> Said {
         let ack = ack.ok_or_else(|| "the other machine did not answer".to_owned());
-        let error = match self.offer.take().map(|o| o.settle(&self.paths, ack)) {
-            None => Some("nothing was offered".to_owned()),
-            Some(Err(why)) => Some(why),
-            Some(Ok(report)) => {
-                let left = report.oauth_not_moved.iter();
-                let left: Vec<_> = left.map(|token| token.reason.clone()).collect();
-                (!left.is_empty()).then(|| left.join("; "))
-            }
-        };
-        Said::Settled { error }
+        if let Some(offer) = self.offer.take() {
+            let _ = offer.settle(&self.paths, ack);
+        }
+        Said::Done
     }
 
     fn take(&self, key: &Key, id: Uuid, sealed: &PeerBundleMsg) -> Result<Said, String> {
@@ -562,18 +575,9 @@ impl End {
             record.phase = Phase::Ended;
             Ok(())
         })?;
-        let (store, accounts) = self.store()?;
-        let mut left = Vec::new();
-        for account in accounts {
-            let stored = store.get_secret(account.id).map(|row| row.is_some());
-            let held = store.fence_of(account.id).map(|fence| fence.is_some());
-            if stored
-                .and_then(|stored| Ok(stored || held?))
-                .map_err(|e| e.to_string())?
-            {
-                left.push(account.route_key);
-            }
-        }
+        let routes = self.look(&Key::of(id))?.routes.into_iter();
+        let left = routes.filter(|(_, route)| route.has != Has::Nothing);
+        let left = left.map(|(name, _)| name).collect();
         // The daemon drops what it read, and the connections it opened with it.
         reload_daemon(&self.paths)?;
         Ok(Said::Retired { left })
@@ -641,73 +645,6 @@ impl End {
         })?;
         reload_daemon(&self.paths)?;
         Ok(Said::Done)
-    }
-}
-
-fn changed(route: &str) -> String {
-    format!("the credential for '{route}' was changed there since the move began")
-}
-
-/// Lets in what the move brings, in place of what was there when it began and nothing else.
-struct Arriving(Uuid);
-
-impl Arriving {
-    fn record(&self, receiving: &Receiving<'_>) -> Result<Record, String> {
-        let record = receiving.home_move().map_err(|e| e.to_string())?;
-        record
-            .filter(|record| record.id == self.0 && record.phase == Phase::Moving)
-            .ok_or_else(|| "the move has gone on without this step".to_owned())
-    }
-}
-
-impl Admit for Arriving {
-    fn admits(
-        &self,
-        receiving: &Receiving<'_>,
-        master_key: &MasterKey,
-        owner_id: [u8; 16],
-        entry: &ClonedSecretEntry,
-    ) -> Result<bool, String> {
-        let record = self.record(receiving)?;
-        let route = &entry.route_key;
-        let item = record
-            .routes
-            .get(route)
-            .ok_or_else(|| format!("'{route}' is no part of this move"))?;
-        let here = receiving.credential(owner_id, route);
-        let here = here.map_err(|e| e.to_string())?;
-        if here.as_ref().is_some_and(|here| here.held.is_some()) {
-            return Err(changed(route));
-        }
-        let sealed = here.and_then(|here| Some((here.account_id, here.sealed?)));
-        let now = sealed.as_ref().map(|(_, sealed)| name_of(sealed));
-        if item.arrived.is_some() && now == item.arrived {
-            return Ok(false);
-        }
-        if item.arrived.is_some() || now != item.had {
-            return Err(changed(route));
-        }
-        // The same key was there before: it is not this move's to delete.
-        let same = sealed.is_some_and(|(id, sealed)| {
-            let secret = master_key.unseal(&id, &sealed);
-            secret.is_ok_and(|s| s.as_slice() == entry.secret_value.as_bytes())
-        });
-        Ok(!(same && item.what == What::Key))
-    }
-
-    fn stored(
-        &self,
-        receiving: &Receiving<'_>,
-        entry: &ClonedSecretEntry,
-        sealed: &[u8],
-    ) -> Result<(), String> {
-        let mut record = self.record(receiving)?;
-        if let Some(item) = record.routes.get_mut(&entry.route_key)
-            && item.what == What::Key
-        {
-            item.arrived = Some(name_of(sealed));
-        }
-        receiving.put_home_move(&record).map_err(|e| e.to_string())
     }
 }
 

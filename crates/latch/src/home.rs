@@ -5,6 +5,7 @@
 //! transfer of `latch send --move-oauth`, driven over the same kind of connection ([`end`],
 //! [`moving`]).
 
+pub(crate) mod arriving;
 pub(crate) mod end;
 pub(crate) mod link;
 pub(crate) mod moving;

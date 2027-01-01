@@ -198,17 +198,8 @@ pub(crate) fn refuse(root: &Path) -> Option<String> {
     elsewhere(root).map(|why| format!("{why}. Restart this agent to use them"))
 }
 
-/// How a person enrolls a key that approves, on this machine.
+/// How a person enrolls a key that approves, on a machine of any kind.
 pub(crate) fn how_to_enroll() -> String {
-    if cfg!(target_os = "macos") {
-        format!("`{APP_NAME} gate --enroll` (Touch ID) or `{APP_NAME} up --setup` (a phone)")
-    } else {
-        format!("`{APP_NAME} up --setup` (a phone)")
-    }
-}
-
-/// The same, on a machine that may be of any kind.
-pub(crate) fn how_to_enroll_there() -> String {
     format!("`{APP_NAME} up --setup` (a phone), or on a Mac `{APP_NAME} gate --enroll` (Touch ID)")
 }
 

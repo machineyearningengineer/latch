@@ -143,6 +143,14 @@ pub(crate) enum ExportTo<'a> {
 /// Says what may be stored of a bundle, for a receiver that expects certain credentials. Asked
 /// in the transaction that stores them.
 pub(crate) trait Admit {
+    /// Fails if the config and presets that came would replace settings here that they may not.
+    fn replaces(
+        &self,
+        receiving: &Receiving<'_>,
+        here: (&UserConfig, &BTreeMap<String, String>),
+        came: (&UserConfig, &BTreeMap<String, String>),
+    ) -> Result<(), String>;
+
     /// Whether to store it. False if it is there already. An error refuses the whole bundle.
     fn admits(
         &self,
@@ -414,6 +422,11 @@ pub(crate) fn decide_local_bundle(
 
     let mut new = Vec::new();
     let receiving = store.receive().map_err(|e| e.to_string())?;
+    if let Some(admit) = admit {
+        let presets = load_presets_dir(&paths.root.join("presets"));
+        let came = (&incoming_cfg, &bundle.presets);
+        admit.replaces(&receiving, (&before, &presets), came)?;
+    }
     for entry in stored.clone() {
         let route = &entry.route_key;
         // A transfer already decided stores nothing, so what is there stays.
@@ -706,7 +719,7 @@ pub(crate) fn count_routes_in_toml(raw: &str) -> usize {
         .unwrap_or(0)
 }
 
-fn load_presets_dir(dir: &Path) -> BTreeMap<String, String> {
+pub(crate) fn load_presets_dir(dir: &Path) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return out;

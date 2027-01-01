@@ -67,7 +67,7 @@ fn home_moves_with_everything_and_moves_back() {
     assert!(kept.starts_with("# mine"), "{kept}");
     assert!(net.ok("old", &["home"]).contains("home is me@new"));
     let said = net.ok("old", &["home", "move", "me@new"]);
-    assert!(said.contains("home is now me@new"), "{said}");
+    assert!(said.contains("home is already me@new"), "{said}");
 
     // The new machine refreshes the login, and the old one gets the newest back.
     net.mail.taken.store(0, Ordering::SeqCst);

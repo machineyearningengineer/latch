@@ -6,7 +6,7 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ### Added
 - **One machine can hold the logins for all of yours.** `latch home <user@host>` tells a machine which one that is. Its agents keep their settings, and `latch mcp serve`, `list` and `call` then use that machine's daemon over SSH. No login or key is stored on the other machine. If home can't be used, a call fails and names it, and nothing else answers. See [HOME.md](docs/HOME.md).
-- `latch home move <user@host|here>` moves every login, API key and route to another machine, checks there that every MCP server lists its tools, without running one, and then makes that machine home. Keys for plain HTTP APIs are copied and not tried. If a check fails, everything goes back. After a cut, the same command goes on. A login or key that someone stores on either machine meanwhile is kept. `--dry-run` shows what would move.
+- `latch home move <user@host|here>` moves every login, API key and route to another machine, checks there that every MCP server lists its tools, without running one, and then makes that machine home. Keys for plain HTTP APIs are copied and not tried. If a check fails, everything goes back. After a cut, the same command goes on. A login or key that someone stores on either machine meanwhile is kept. A credential, rule, profile, scope or preset that the other machine has of its own is named, and replaced only with `--replace`. `--dry-run` shows what would move.
 - On a machine that others use as home, every approval needs an enrolled key (`latch gate --enroll` or a paired phone), also for calls made on that machine. With none enrolled, a call that needs approval is refused at once.
 
 ### Fixed
