@@ -570,3 +570,60 @@ async fn m2_real_binary_run_zero_secret_child_osc7577_and_repo_trust_e2e() {
     upstream_task.abort();
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// A URL left unfinished is not completed by the path of a request.
+#[tokio::test]
+async fn a_route_with_no_host_in_its_url_is_refused_before_its_key_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = StatePaths::from_root(dir.path().join("s"), Some(dir.path().join("k")));
+    let master_key = MasterKey::generate().unwrap();
+    let (upstream, hits, _task) = spawn_mock_upstream().await;
+    let url = format!("http://{upstream}");
+    for route_key in ["bad", "good"] {
+        let spec = AddApiKeySpec {
+            route_key: route_key.to_owned(),
+            url: Some(url.clone()),
+            preset: None,
+            header_name: None,
+            header_prefix: None,
+        };
+        add_api_key_route(&paths, &master_key, &spec, Zeroizing::new("sk".to_owned())).unwrap();
+    }
+    let good = latch::config::UserConfig::load(&paths.config_file).unwrap();
+    let state = HttpProxyState::new(paths.clone(), master_key).unwrap();
+    let (_stop, stopped) = watch::channel(false);
+    let any = SocketAddr::from(([127, 0, 0, 1], 0));
+    let (proxy, _task) = bind_http_proxy(any, Arc::clone(&state), stopped)
+        .await
+        .unwrap();
+    let routes = ["bad", "good"].map(|key| RouteKey::parse(key).unwrap());
+    let policy = build_http_policy(&routes, &[], &[], &BTreeSet::new(), None, true).unwrap();
+    let lease = MintLeaseRequest {
+        routes: routes.to_vec(),
+        hub_alias: None,
+        ephemeral_hub_session: None,
+        policy,
+        budget_micros: None,
+        ttl_ms: 600_000,
+        needs: BTreeSet::new(),
+        repo_scope_id: None,
+        repo_budget_micros: None,
+        gate_wait_timeout: None,
+    };
+    let token = state.mint_lease(lease).unwrap().token;
+    let get = async |route: &str, path: &str| {
+        let url = format!("http://{proxy}/l/{token}/up/local/{route}/{path}");
+        let answer = reqwest::get(url).await.unwrap();
+        (answer.status().as_u16(), answer.text().await.unwrap())
+    };
+    for bad in ["https://", "http:", "http:///"] {
+        let mut config = good.clone();
+        config.routes.get_mut("bad").unwrap().url = Some(bad.to_owned());
+        config.save(&paths.config_file).unwrap();
+        let (status, said) = get("bad", &format!("{upstream}/v1/ok")).await;
+        assert_eq!(status, 502, "{bad}: {said}");
+        assert!(said.contains("URL of route 'bad' can't be read"), "{said}");
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "{bad}: it was sent");
+    }
+    assert_eq!(get("good", "v1/ok").await.0, 200);
+}

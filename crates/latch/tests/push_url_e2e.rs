@@ -353,3 +353,36 @@ async fn a_request_that_a_push_overtakes_does_not_send_the_new_login_to_the_old_
     assert_eq!(call(&team).await.0, StatusCode::OK);
     assert_eq!(new.seen(), ["Bearer new-0"]);
 }
+
+/// A URL an operator left unfinished is not completed by the path of a request.
+#[tokio::test]
+async fn a_hub_route_with_no_host_in_its_url_sends_its_key_nowhere() {
+    let upstream = Upstream::start().await;
+    let team = Paired::start("").await;
+    let pushed = push(&team, &upstream.url, ("api-key", "key")).await;
+    assert_eq!(pushed.0, StatusCode::OK, "{pushed:?}");
+    let config = &team.hub.state.config_path;
+    let good = on_disk(&team);
+    let host = upstream.url.trim_start_matches("http://");
+    for bad in ["http://", "http:", "http:///"] {
+        std::fs::write(config, good.replace(&upstream.url, bad)).unwrap();
+        team.hub.state.hot_reload_if_changed().unwrap();
+        let path = format!("/v1/up/moved/{host}/x");
+        let request = team.signed(&team.lease, "GET", &path, ProxyBody::full(""));
+        let (status, said) = ask(&mut team.dial().await, request).await;
+        assert_eq!(upstream.seen(), Vec::<String>::new(), "{bad}: the key went");
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{bad}: {said}");
+        assert!(
+            said.contains("URL of route 'moved' can't be read"),
+            "{said}"
+        );
+        // The other routes still work.
+        let request = team.signed(&team.lease, "GET", "/v1/up/api/x", ProxyBody::full(""));
+        let (status, said) = ask(&mut team.dial().await, request).await;
+        assert_eq!(status, StatusCode::OK, "{bad}: {said}");
+    }
+    std::fs::write(config, good).unwrap();
+    team.hub.state.hot_reload_if_changed().unwrap();
+    assert_eq!(call(&team).await.0, StatusCode::OK);
+    assert_eq!(upstream.seen(), ["Bearer key"]);
+}

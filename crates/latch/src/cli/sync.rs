@@ -506,7 +506,8 @@ pub fn cmd_local_restore(args: &[String]) -> ExitCode {
     };
     match restore_local_backup(&PathBuf::from(&in_file), &passphrase, &paths, &mk, replace) {
         Ok(mut report) => {
-            let settled = super::new_urls::ask(&paths, &mut report, as_json);
+            let (kept, taken) = (&mut report.url_kept, &mut report.routes_restored);
+            let settled = super::new_urls::ask(&paths, kept, taken, as_json);
             print_restore_report(&report, as_json);
             if !report.oauth_refused.is_empty() {
                 eprintln!(
@@ -653,7 +654,8 @@ pub async fn cmd_receive(args: &[String]) -> ExitCode {
     };
     match receive_peer_transfer(&target, &paths, &mk, replace).await {
         Ok(mut report) => {
-            let settled = super::new_urls::ask(&paths, &mut report, as_json);
+            let (kept, taken) = (&mut report.url_kept, &mut report.routes_restored);
+            let settled = super::new_urls::ask(&paths, kept, taken, as_json);
             print_restore_report(&report, as_json);
             if report.oauth_refused.is_empty() {
                 return ExitCode::from(u8::from(!settled));

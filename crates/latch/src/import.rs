@@ -9,7 +9,7 @@ use thiserror::Error;
 
 use crate::config::{ConfigError, RouteConfig, StatePaths, UserConfig};
 use crate::custody::OAuthStaticConfig;
-use crate::custody::new_url::{ConfigLock, LockError};
+use crate::custody::new_url::{ConfigLock, LockError, NewUrl, keep_urls};
 use crate::custody::oauth::now_unix_ms;
 use crate::store::{Store, StoreError, UpsertAccount};
 
@@ -71,6 +71,8 @@ pub struct ImportReport {
     pub skipped: Vec<(String, String)>,
     /// OAuth servers whose client secret must be entered at login.
     pub needs_client_secret: Vec<String>,
+    /// Servers not imported: the key or login saved here for one would go to a new URL.
+    pub url_kept: Vec<NewUrl>,
 }
 
 /// Default path `~/.mcporter/mcporter.json`.
@@ -92,7 +94,8 @@ pub fn import_mcporter(
     let parsed: McporterFile = serde_json::from_str(&raw)?;
 
     let _lock = ConfigLock::take(paths)?;
-    let mut cfg = UserConfig::load(&paths.config_file)?;
+    let before = UserConfig::load(&paths.config_file)?;
+    let mut cfg = before.clone();
     let mut imported = Vec::new();
     let mut skipped = Vec::new();
     let mut needs_client_secret = Vec::new();
@@ -177,17 +180,31 @@ pub fn import_mcporter(
 
         cfg.routes.insert(name.clone(), route_cfg);
         cfg.oidc_exchange.remove(&name);
-        if !cfg.defaults.routes.contains(&name) {
-            cfg.defaults.routes.push(name.clone());
-        }
         imported.push(name);
     }
 
+    let store = Store::open(&paths.db_file)?;
+    let owner_id = store.ensure_local_owner(now_unix_ms())?;
+    let incoming = cfg.clone();
+    let mut url_kept = keep_urls(&store, owner_id, (&before, &mut cfg), &incoming, &imported)?;
+    imported.retain(|name| !url_kept.iter().any(|kept| kept.route == *name));
+    for kept in &mut url_kept {
+        kept.by_default = true;
+    }
+    if !imported.is_empty() {
+        // An empty list means all routes, so one that is here and was not taken was in it.
+        let all = before.defaults.routes.is_empty();
+        let here = url_kept.iter().map(|kept| &kept.route);
+        let here = here.filter(|route| all && before.routes.contains_key(*route));
+        for name in imported.iter().chain(here) {
+            if !cfg.defaults.routes.contains(name) {
+                cfg.defaults.routes.push(name.clone());
+            }
+        }
+    }
     cfg.save(&paths.config_file)?;
 
     // Sync into SQLite accounts immediately.
-    let store = Store::open(&paths.db_file)?;
-    let owner_id = store.ensure_local_owner(now_unix_ms())?;
     let now_ms = now_unix_ms();
     for (route_key, route_cfg) in &cfg.routes {
         let config_json = serde_json::to_string(route_cfg)?;
@@ -207,6 +224,7 @@ pub fn import_mcporter(
         imported,
         skipped,
         needs_client_secret,
+        url_kept,
     })
 }
 

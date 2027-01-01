@@ -19,7 +19,6 @@ use aws_lc_rs::pbkdf2;
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
 use serde::{Deserialize, Serialize};
-use url::Url;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -28,7 +27,7 @@ use crate::config::{RouteKind, StatePaths, UserConfig};
 use crate::custody::OAuthTokenSet;
 use crate::custody::crypto::MasterKey;
 use crate::custody::moving::{Decisions, Moving, NotMoved, failed};
-use crate::custody::new_url::{ConfigLock, reload_daemon, save_config};
+use crate::custody::new_url::{ConfigLock, NewUrl, copy_route, keep_urls, save_config};
 use crate::custody::oauth::now_unix_ms;
 use crate::store::custody_moves::{Decision, Destination, Offered, Receiving};
 use crate::store::{Store, UpsertAccount};
@@ -134,57 +133,6 @@ pub struct LocalRestoreReport {
     #[serde(default)]
     pub keys_skipped: Vec<String>,
     pub presets_restored: usize,
-}
-
-/// Another URL that came for a route, without a key or login for it.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NewUrl {
-    pub route: String,
-    /// The URL the saved key or login is for.
-    pub kept: String,
-    pub offered: String,
-    /// The config that came with it.
-    #[serde(skip)]
-    incoming: UserConfig,
-}
-
-impl NewUrl {
-    /// Takes the route as it came. Its saved key or login goes to the new URL from then on, so only
-    /// a person may say so.
-    pub(crate) fn take(self, paths: &StatePaths) -> Result<(), String> {
-        let _lock = ConfigLock::take(paths).map_err(|e| e.to_string())?;
-        let mut config = UserConfig::load(&paths.config_file).map_err(|e| e.to_string())?;
-        let now = config.routes.get(&self.route).and_then(|r| r.url.as_ref());
-        if now.is_some_and(|url| *url != self.kept) {
-            return Err(format!("route '{}' was changed meanwhile", self.route));
-        }
-        copy_route(&mut config, &self.incoming, &self.route);
-        config.save(&paths.config_file).map_err(|e| e.to_string())?;
-        reload_daemon(paths).map_err(|why| {
-            format!(
-                "the running daemon still uses the old URL of '{}' ({why})",
-                self.route
-            )
-        })
-    }
-}
-
-/// Whether both are the same URL. How the host is written, a default port and a missing path make no
-/// difference. One that can't be read is the same as itself only.
-fn same_url(a: &str, b: &str) -> bool {
-    a == b || matches!((Url::parse(a), Url::parse(b)), (Ok(a), Ok(b)) if a == b)
-}
-
-/// Makes `route` in `to` what it is in `from`, with its OIDC exchange, if any.
-fn copy_route(to: &mut UserConfig, from: &UserConfig, route: &str) {
-    match from.routes.get(route) {
-        Some(config) => to.routes.insert(route.to_owned(), config.clone()),
-        None => to.routes.remove(route),
-    };
-    match from.oidc_exchange.get(route) {
-        Some(oidc) => to.oidc_exchange.insert(route.to_owned(), oidc.clone()),
-        None => to.oidc_exchange.remove(route),
-    };
 }
 
 /// Where an export goes.
@@ -457,37 +405,11 @@ pub(crate) fn decide_local_bundle(
         new.push(route.as_str());
     }
     drop(receiving);
-    let mut url_kept = Vec::new();
-    for route in incoming_cfg
-        .routes
-        .keys()
-        .filter(|r| !new.contains(&r.as_str()))
-    {
-        let offered = merged_cfg.routes.get(route).and_then(|r| r.url.clone());
-        let Some(offered) = offered else { continue };
-        let account = store
-            .get_account(owner_id, route)
-            .map_err(|e| e.to_string())?;
-        let Some(account) = account else { continue };
-        // Whatever kind the route comes as: a later change of the kind asks nothing. One held for a
-        // move that is not confirmed may be used here again.
-        let saved = store
-            .get_secret(account.id)
-            .and_then(|secret| Ok(secret.is_some() || store.fence_of(account.id)?.is_some()))
-            .map_err(|e| e.to_string())?;
-        // Where the config here has no URL for it, the store still has the origin it was for.
-        let own = before.routes.get(route).and_then(|own| own.url.clone());
-        if !saved || own.as_ref().is_some_and(|own| same_url(own, &offered)) {
-            continue;
-        }
-        copy_route(&mut merged_cfg, &before, route);
-        url_kept.push(NewUrl {
-            route: route.clone(),
-            kept: own.unwrap_or(account.destination_origin),
-            offered,
-            incoming: incoming_cfg.clone(),
-        });
-    }
+    let without = incoming_cfg.routes.keys();
+    let without = without.filter(|route| !new.contains(&route.as_str()));
+    let configs = (&before, &mut merged_cfg);
+    let url_kept =
+        keep_urls(&store, owner_id, configs, &incoming_cfg, without).map_err(|e| e.to_string())?;
     let moved = save_config(
         &lock,
         &mut store,

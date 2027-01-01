@@ -280,13 +280,13 @@ async fn cmd_import(args: &[String]) -> ExitCode {
     };
 
     match import_mcporter(&paths, &src_path) {
-        Ok(report) => {
+        Ok(mut report) => {
             reload_running(&paths);
-            println!(
-                "imported {} routes from {}",
-                report.imported.len(),
-                src_path.display()
-            );
+            let mut imported = report.imported.len();
+            let settled = new_urls::ask(&paths, &mut report.url_kept, &mut imported, false);
+            println!("imported {imported} routes from {}", src_path.display());
+            let kept = |name: &String| report.url_kept.iter().any(|kept| kept.route == *name);
+            report.needs_client_secret.retain(|name| !kept(name));
             for name in report.needs_client_secret {
                 eprintln!(
                     "{name}: its client secret was not copied; enter it with: {} login {name} --client-secret-stdin",
@@ -296,7 +296,7 @@ async fn cmd_import(args: &[String]) -> ExitCode {
             for (name, reason) in report.skipped {
                 eprintln!("skipped {name}: {reason}");
             }
-            ExitCode::SUCCESS
+            ExitCode::from(u8::from(!settled))
         }
         Err(e) => {
             eprintln!("error: {e}");

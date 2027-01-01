@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used)]
 use super::*;
+use crate::custody::new_url::same_url;
 
 const OLD: &str = "https://old.example/mcp";
 const NEW: &str = "https://new.example/mcp";
@@ -80,6 +81,101 @@ fn a_held_login_counts_as_saved() {
     assert!(store.get_secret(here.account).unwrap().is_none());
     assert_eq!(here.restore(&config("oauth2", NEW), false).len(), 1);
     assert_eq!(here.url().as_deref(), Some(OLD));
+}
+
+/// An import brings a URL and no login, as a bundle does.
+#[test]
+fn an_imported_url_is_asked_about() {
+    let here = Here::new();
+    let file = here.paths.root.join("mcporter.json");
+    let import = |server: serde_json::Value| {
+        let servers = serde_json::json!({"mcpServers": {"web": server}});
+        std::fs::write(&file, servers.to_string()).unwrap();
+        crate::import::import_mcporter(&here.paths, &file).unwrap()
+    };
+    let asked = |report: crate::import::ImportReport| {
+        assert_eq!(report.imported, [""; 0]);
+        assert_eq!(report.url_kept.len(), 1);
+        assert_eq!(report.url_kept[0].offered, NEW);
+    };
+    let new = serde_json::json!({"baseUrl": NEW});
+    asked(import(new.clone()));
+    assert_eq!(here.url().as_deref(), Some(OLD));
+    let store = Store::open(&here.paths.db_file).unwrap();
+    let owner = store.ensure_local_owner(1).unwrap();
+    let account = store.get_account(owner, "web").unwrap().unwrap();
+    assert_eq!(account.destination_origin, "https://old.example");
+    // Its own URL is no other one.
+    let same = import(serde_json::json!({"baseUrl": OLD}));
+    assert_eq!((same.imported.len(), same.url_kept.len()), (1, 0));
+
+    let there = Destination {
+        id: "there".to_owned(),
+        hub_alias: None,
+    };
+    let mut store = Store::open(&here.paths.db_file).unwrap();
+    store.fence(&[here.account], &there, 2).unwrap();
+    asked(import(new.clone()));
+    assert_eq!(here.url().as_deref(), Some(OLD));
+    // Nor through a route with no URL at all.
+    import(serde_json::json!({"command": "true"}));
+    asked(import(new));
+    assert_eq!(here.url(), None);
+}
+
+/// A route that was not taken is no more in use by default than before.
+#[test]
+fn a_refused_import_leaves_the_default_routes() {
+    let other = "[routes.other]\nkind = \"http\"\nurl = \"https://other.example\"\n";
+    // What is there, what an import that is refused `web` and brings `more` makes of it, and a yes.
+    for (had, refused, yes) in [
+        (
+            &["other"][..],
+            &["other", "more"][..],
+            &["other", "more", "web"][..],
+        ),
+        (&["web"], &["web", "more"], &["web", "more"]),
+        // All of them.
+        (&[], &["more", "web"], &["more", "web"]),
+    ] {
+        let here = Here::new();
+        let list = format!("[defaults]\nroutes = {had:?}\n");
+        let text = config("oauth2", OLD) + other + &list;
+        std::fs::write(&here.paths.config_file, text).unwrap();
+        let defaults = || {
+            let now = UserConfig::load(&here.paths.config_file).unwrap();
+            now.defaults.routes
+        };
+        let file = here.paths.root.join("mcporter.json");
+        let import = |servers: serde_json::Value| {
+            let servers = serde_json::json!({ "mcpServers": servers });
+            std::fs::write(&file, servers.to_string()).unwrap();
+            crate::import::import_mcporter(&here.paths, &file).unwrap()
+        };
+        let web = serde_json::json!({"baseUrl": NEW});
+        // On its own it changes nothing, and a yes to it leaves all of them all.
+        let alone = import(serde_json::json!({"web": web})).url_kept.remove(0);
+        assert_eq!(defaults(), had);
+        if had.is_empty() {
+            alone.take(&here.paths).unwrap();
+            assert_eq!(defaults(), had);
+            std::fs::write(&here.paths.config_file, config("oauth2", OLD) + other).unwrap();
+        }
+        let more = serde_json::json!({"baseUrl": "https://more.example"});
+        let report = import(serde_json::json!({"web": web, "more": more}));
+        assert_eq!(defaults(), refused);
+        report.url_kept[0].take(&here.paths).unwrap();
+        assert_eq!(defaults(), yes);
+        assert_eq!(here.url().as_deref(), Some(NEW));
+    }
+    // A restore adds none to a list that is there, so a yes to it doesn't either.
+    let here = Here::new();
+    let text = config("oauth2", OLD) + other + "[defaults]\nroutes = [\"other\"]\n";
+    std::fs::write(&here.paths.config_file, text).unwrap();
+    let new = here.restore(&config("oauth2", NEW), false).remove(0);
+    new.take(&here.paths).unwrap();
+    let now = UserConfig::load(&here.paths.config_file).unwrap();
+    assert_eq!(now.defaults.routes, ["other"]);
 }
 
 /// Two bundles could else bring the new URL first and its use of the login after.
