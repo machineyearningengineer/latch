@@ -72,7 +72,6 @@ const BROWSER_USERS: &[&str] = &[
     "crates/latch/src/cli/m2/browser_gates.rs",
     "crates/latch/src/cli/relay.rs",
     "crates/latch/src/daemon/mod.rs",
-    "crates/latch/src/gate.rs",
     "crates/latch/src/hub/inbox/browser.rs",
     "crates/latch/src/pipe/mcp/mod.rs",
     "crates/latch/src/pipe/mcp/stdio.rs",
@@ -674,7 +673,10 @@ mod tests {
     fn only_listed_files_reach_the_browser_module() {
         let line = "use crate::browser::policy;";
         assert!(crosses_browser_fence("crates/latch/src/budget.rs", line));
-        assert!(!crosses_browser_fence("crates/latch/src/gate.rs", line));
+        assert!(!crosses_browser_fence(
+            "crates/latch/src/daemon/mod.rs",
+            line
+        ));
         assert!(!crosses_browser_fence(
             "crates/latch/src/browser/card.rs",
             line
