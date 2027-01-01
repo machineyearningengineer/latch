@@ -34,7 +34,9 @@ use crate::hub::tls::build_hub_client_config;
 use crate::pipe::http_proxy::helpers::unless_ended;
 use crate::store::Store;
 
+mod health;
 mod session;
+pub use health::{HubHealthInfo, probe_hub_health};
 pub use session::{PairedHubSession, load_sealed_hub_session, save_sealed_hub_session};
 
 /// How long a Hub has to accept a connection: TCP, TLS and HTTP/2.

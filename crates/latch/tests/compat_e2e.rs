@@ -8,10 +8,11 @@ use std::path::PathBuf;
 
 use http::header::{HeaderMap, HeaderName, HeaderValue};
 use http::{Method, StatusCode};
-use latch::compat::{HEADER_PROTOCOL, HEADER_VERSION, HUB_PROTOCOL_VERSION, probe_hub_health};
+use latch::compat::{HEADER_PROTOCOL, HEADER_VERSION, HUB_PROTOCOL_VERSION};
 use latch::config::UserConfig;
 use latch::hub::server::start_hub_server;
 use latch::pipe::tunnel::HubH2Client;
+use latch::pipe::tunnel::probe_hub_health;
 use latch::store::{Store, StoreError};
 use latch::trust::RepoManifest;
 
