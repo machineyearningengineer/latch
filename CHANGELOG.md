@@ -4,10 +4,24 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ## [Unreleased]
 
+### Upgrading from 0.4.0
+
+- **Update your Hubs first, then the laptops, then push the routes again.** A 0.4.0 Hub holds a raw `tools/call` to none of its route's rules. So an updated laptop sends it none, and pushes it no route with tool rules. Plain API requests to it work as before. A laptop that still runs 0.4.0 sends its calls to such a Hub unchecked.
+- **On every Hub, check what `latch hub status` lists under `tool_calls_refused` after the update.** These are the routes it had before, as it may lack some of their tool rules. It refuses tool calls there. Plain API requests work as before, so a route to a plain API needs nothing. For an MCP server, push the route again from a laptop you have updated: `latch push <hub> <route>`. If no laptop has the route, as after `latch add --hub`, or you wrote its rules in `hub.toml` yourself, check them there and add the line `tool_rules_complete = true` to it.
+- **Until then a compressed tool call can pass on such a route if nothing says that it is an MCP server:** 0.4.0 dropped its rules, and its URL does not have `mcp` in it. Push those routes first, or add `mcp = true` to them in `hub.toml`.
+- **Run `latch up --restart` after an update.** `latch run` uses a proxy of its own, and says so, while an older daemon is still running.
+- **Say `mcp = true` on a route to an MCP server whose URL does not show it.** `latch login` and `latch import mcporter` do that for you. See [Tool rules](docs/HUB.md#tool-rules) for what is not checked without it.
+
+### Security
+- Rules on a tool now hold for every call to it. Before, `blocked_tools`, `gate_tools`, `argument_rules` with a `tool`, and the approval for destructive tools covered `latch mcp` only: a program that sent its own `tools/call` through `latch run` or a Hub could run a blocked tool, or one that needs an approval. Now a raw call to a blocked tool is refused, and so is one to a tool that needs an approval. It does not wait for one, as the person would have to approve a whole HTTP request, which could change before it is sent. Call such a tool with `latch mcp`, which asks as before. On a route with tool rules, or to an MCP server, latch also refuses what it can't read with certainty: batches, a key that is there twice, and bodies that are compressed or not UTF-8 JSON. On every other route a JSON-RPC `tools/call` is still held to the rules, and all other bodies are passed on as they came.
+- `latch push`, `latch login --hub` and `latch add --hub` carry every tool rule of a route. Before, a push sent `blocked_tools` only and dropped the others without a word. A push no longer takes away a tool rule that holds calls back on the Hub: to loosen one, edit `hub.toml`. If it has another argument rule under the name of one there, the Hub refuses it and changes nothing, and no login leaves the laptop. Rules are also updated where the Hub keeps its own login. A push from an older laptop is still accepted and removes no rule, but the Hub then refuses tool calls to that route until its rules are pushed again.
+
 ### Added
 - **One machine can hold the logins for all of yours.** `latch home <user@host>` tells a machine which one that is. Its agents keep their settings, and `latch mcp serve`, `list` and `call` then use that machine's daemon over SSH. No login or key is stored on the other machine. If home can't be used, a call fails and names it, and nothing else answers. See [HOME.md](docs/HOME.md).
 - `latch home move <user@host|here>` moves every login, API key and route to another machine, checks there that every MCP server lists its tools, without running one, and then makes that machine home. Keys for plain HTTP APIs are copied and not tried. If a check fails, everything goes back. After a cut, the same command goes on. A login or key that someone stores on either machine meanwhile is kept. A credential, rule, profile, scope or preset that the other machine has of its own is named, and replaced only with `--replace`. `--dry-run` shows what would move.
 - On a machine that others use as home, every approval needs an enrolled key (`latch gate --enroll` or a paired phone), also for calls made on that machine. With none enrolled, a call that needs approval is refused at once.
+- Routes take `mcp = true` or `mcp = false`, which says whether the route is an MCP server. Without it, latch goes by the route's URL.
+- Routes in `hub.toml` take `gate_tools`, `ungated_operations`, `ungated_listing`, `ungated_limits`, `allow_destructive`, `require_env` and argument rules with a `tool`, as on a laptop. See [Tool rules](docs/HUB.md#tool-rules).
 
 ### Fixed
 - `latch revoke` now also ends a script's running call to an HTTP MCP server at once while other calls of that script wait for the state database. Before, its connection could stay open for up to about 5 seconds for each waiting call (#290).

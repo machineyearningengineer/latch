@@ -57,7 +57,37 @@ A request that breaks a rule gets a 403 naming the rule. It is refused before an
 
 In `match`, `**` stands for any text, and `*` for any text without spaces or `/ \ ? # @ : %`. A value with a `..` path segment never matches.
 
-Rules read the query only, not request bodies, so they don't cover the tools of an MCP server behind the Hub. A Hub older than this feature ignores them with at most a warning: set `min_version` if you rely on one.
+With `tool` in place of `path` and `methods`, a rule covers an argument of that MCP tool, as on a laptop. Apart from that, rules read the query only, not request bodies. A Hub older than this feature ignores them with at most a warning: set `min_version` if you rely on one.
+
+### Tool rules
+
+A route to an MCP server takes the same rules on its tools as a laptop's route does (see [AGENT-SETUP.md](AGENT-SETUP.md#connect-mcp-servers)), and `latch push` carries them:
+
+```toml
+[[routes]]
+key = "linear"
+url = "https://mcp.linear.app/mcp"
+blocked_tools = ["delete_issue"]
+gate_tools = ["create_comment"]  # refused here, as it needs an approval
+tool_rules_complete = true       # these are all the rules there are
+```
+
+The others are `ungated_operations`, `ungated_listing`, `ungated_limits`, `allow_destructive` and `require_env`, which is checked on the Hub. A tool the server marks destructive needs an approval unless the route has `allow_destructive = true`.
+
+A Hub does not ask for the approval of a tool call. It refuses a call that needs one, and the answer names the setting that would allow it. So does `gate_methods` with `POST` on such a route.
+
+Up to version 0.4.0 a push carried `blocked_tools` only and dropped the other rules without a word. So the Hub sends no tool calls to a route until it knows that it has every rule. Everything else on the route works as before, and a plain API needs nothing more. This covers each route that was on the Hub before its update, and each one that an older laptop pushes. `latch hub status` lists them under `tool_calls_refused`. To fix one that is an MCP server, do either:
+
+- Push it again from a laptop with a version after 0.4.0: `latch push team linear`.
+- Check its rules in `hub.toml` and add the line `tool_rules_complete = true` to it. Do this if no laptop has the route, as after `latch add --hub`.
+
+Do it soon if the route has neither `mcp` in its URL nor a tool rule on the Hub. The Hub takes it for a plain API, so it does not see a tool call in a compressed body, or one without `jsonrpc`, even to a tool whose rule was dropped. `mcp = true` on the route stops that at once.
+
+A push adds rules and never takes away one that holds calls back, as you may have added it on the Hub. To loosen those, edit `hub.toml`. If it has an argument rule that differs from the Hub's rule of the same name, the Hub refuses the whole push and names the rule: rename one, or make them the same. What lets calls through (`allow_destructive` and the `ungated_` settings) becomes what the pushing laptop has. A laptop does not push a route with rules to a Hub that is too old to keep them: it stops before any login moves, as it does if a rule differs. So update the Hub first.
+
+`mcp = true` says that a route is an MCP server, and a push carries it. Without it, the Hub goes by the route's URL, as a laptop [does](AGENT-SETUP.md#connect-mcp-servers). On a route that is not one and has no rules on tools, only a plain JSON-RPC `tools/call` is held to the rules, and nothing else in a body is looked at.
+
+A Hub with version 0.4.0 or older does not hold the raw `tools/call` of a program to any rule on tools, its own `blocked_tools` included. A newer laptop sends each request that may be a tool call to a path such a Hub does not know, so it gets no raw calls. An older laptop does not. So update the Hub first, then push its routes again.
 
 ## 2. Deploy the Hub
 
