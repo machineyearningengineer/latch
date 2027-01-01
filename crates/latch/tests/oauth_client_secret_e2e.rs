@@ -4,13 +4,14 @@
 
 use latch::config::StatePaths;
 use latch::custody::crypto::{MasterKey, load_or_create_master_key};
-use latch::custody::oauth::now_unix_ms;
+use latch::custody::oauth::{discover_oauth, now_unix_ms};
 use latch::custody::{CustodyError, OAuthStaticConfig};
 use latch::hub::custody_sync::{pull_hub_metadata, push_routes_to_hub};
 use latch::hub::server::start_hub_server;
 use latch::local_clone::{LocalExportOptions, create_local_backup, restore_local_backup};
 use latch::pipe::tunnel::pair_with_hub;
 use latch::store::Store;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[path = "support/oauth_provider.rs"]
 mod oauth_provider;
@@ -92,6 +93,8 @@ async fn a_login_names_the_resource_as_the_server_does() {
         ("/", true),
         ("/mc", false),
         ("/other", false),
+        ("/mcp?tenant=b", false),
+        ("/mcp#part", false),
         ("https://elsewhere.example/mcp", false),
     ] {
         let p = provider(Rules {
@@ -108,6 +111,55 @@ async fn a_login_names_the_resource_as_the_server_does() {
             route
         };
         assert_eq!(p.seen.lock().unwrap()[0].0["resource"], want, "{name}");
+    }
+}
+
+/// The MCP server and the sign-in server are on different hosts, so a login needs the metadata.
+#[tokio::test]
+async fn a_malformed_name_or_scope_list_does_not_hide_the_sign_in_server() {
+    let all: &[&str] = &["a", "admin"];
+    // (`resource`, the MCP server's scopes, the sign-in server's scopes, those asked for)
+    for (resource, scopes, offered, want) in [
+        ("7", r#"["a"]"#, r#"["a","admin"]"#, &all[..1]),
+        (
+            r#"["https://h.example/mcp"]"#,
+            "null",
+            r#"["a","admin"]"#,
+            all,
+        ),
+        ("null", "[]", r#"["a","admin"]"#, all),
+        // Never more than the server may have meant.
+        ("null", r#""a""#, r#"["a","admin"]"#, &[]),
+        ("null", r#"["a",7]"#, r#"["a","admin"]"#, &[]),
+        ("null", "null", r#""a admin""#, &[]),
+    ] {
+        let p = provider(Rules {
+            scopes: Some(offered),
+            ..Rules::default()
+        })
+        .await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let route = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let body = format!(
+            r#"{{"resource":{resource},"authorization_servers":["{}"],"scopes_supported":{scopes}}}"#,
+            p.url
+        );
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let _ = sock.read(&mut [0; 4096]).await;
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(answer.as_bytes()).await;
+            }
+        });
+        let found = discover_oauth(&route, None, true).await.unwrap();
+        assert_eq!(found.issuer, p.url);
+        assert_eq!(found.resource, None);
+        assert_eq!(found.scopes_supported, want, "{scopes} {offered}");
+        server.abort();
     }
 }
 

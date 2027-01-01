@@ -44,6 +44,8 @@ pub struct Rules {
     /// The `resource` in its protected resource metadata, which it has only then. Starting with a
     /// slash, it is on the provider's own origin.
     pub resource: Option<&'static str>,
+    /// The JSON of `scopes_supported` in its sign-in server metadata, left out when None.
+    pub scopes: Option<&'static str>,
 }
 
 /// What the provider saw at its token endpoint: the form, and the Authorization header.
@@ -122,6 +124,9 @@ pub async fn provider(rules: Rules) -> Provider {
                     });
                     if let Some(methods) = &rules.methods {
                         meta["token_endpoint_auth_methods_supported"] = serde_json::json!(methods);
+                    }
+                    if let Some(scopes) = rules.scopes {
+                        meta["scopes_supported"] = serde_json::from_str(scopes).unwrap();
                     }
                     if rules.dcr_secret.is_some() {
                         meta["registration_endpoint"] = format!("{url}/register").into();

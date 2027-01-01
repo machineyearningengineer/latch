@@ -42,9 +42,21 @@ pub struct DiscoveredOAuth {
 
 #[derive(Debug, Deserialize)]
 struct ProtectedResourceMeta {
+    #[serde(default, deserialize_with = "if_well_formed")]
     resource: Option<String>,
     authorization_servers: Option<Vec<String>>,
-    scopes_supported: Option<Vec<String>>,
+    scopes_supported: Option<serde_json::Value>,
+}
+
+/// A field that login can do without. In the wrong form it is left out, so that it doesn't cost
+/// the endpoints beside it.
+fn if_well_formed<'de, D, T>(from: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = serde_json::Value::deserialize(from)?;
+    Ok(serde_json::from_value(value).ok())
 }
 
 #[derive(Debug, Deserialize)]
@@ -53,6 +65,7 @@ struct AuthServerMeta {
     authorization_endpoint: String,
     token_endpoint: String,
     registration_endpoint: Option<String>,
+    #[serde(default, deserialize_with = "if_well_formed")]
     scopes_supported: Option<Vec<String>>,
     #[serde(default)]
     client_id_metadata_document_supported: bool,
@@ -100,7 +113,7 @@ pub async fn discover_oauth(
     prm_candidates.push(format!("{origin}/.well-known/oauth-protected-resource"));
 
     let mut auth_server_issuer: Option<String> = None;
-    let mut prm_scopes: Vec<String> = Vec::new();
+    let mut prm_scopes: Option<Vec<String>> = None;
     let mut resource = None;
 
     for candidate in prm_candidates {
@@ -116,7 +129,12 @@ pub async fn discover_oauth(
                 auth_server_issuer = Some(first);
             }
             if let Some(scopes) = meta.scopes_supported {
-                prm_scopes = scopes;
+                // A malformed list still says that the server has its own, so none are asked for
+                // rather than all that the sign-in server has.
+                prm_scopes = match serde_json::from_value::<Vec<String>>(scopes) {
+                    Ok(scopes) => (!scopes.is_empty()).then_some(scopes),
+                    Err(_) => Some(Vec::new()),
+                };
             }
             if auth_server_issuer.is_some() {
                 resource = meta.resource.filter(|r| covers(r, &parsed_resource));
@@ -158,11 +176,7 @@ pub async fn discover_oauth(
         {
             // Prefer resource-scoped PRM scopes over broad authorization-server scopes
             // (e.g., executor-google PRM scopes `mcp offline_access` vs AS `mcp executor desktop offline_access`).
-            let scopes = if !prm_scopes.is_empty() {
-                prm_scopes
-            } else {
-                meta.scopes_supported.unwrap_or_default()
-            };
+            let scopes = prm_scopes.unwrap_or_else(|| meta.scopes_supported.unwrap_or_default());
             return Ok(DiscoveredOAuth {
                 resource,
                 issuer: meta.issuer.unwrap_or(issuer_base),
@@ -183,11 +197,21 @@ pub async fn discover_oauth(
 }
 
 /// Whether `resource`, as a server names itself, is `url` or a parent of it on the same origin.
-/// Any other name could ask for a token meant for somewhere else.
+/// Any other name could ask for a token meant for somewhere else. So could one with a query the
+/// URL doesn't have. A name has no user info, nor a fragment (RFC 8707).
+///
+/// The sign-in server gets the name as it was written. It must be written as `Url` writes it, or
+/// that server could read another host in it: to some, `https://a\@b/` is on `b`.
 fn covers(resource: &str, url: &Url) -> bool {
     Url::parse(resource).is_ok_and(|r| {
         let parent = r.path().trim_end_matches('/');
-        r.origin() == url.origin()
+        let plain = r.as_str() == resource || r.as_str().strip_suffix('/') == Some(resource);
+        plain
+            && r.origin() == url.origin()
+            && r.username().is_empty()
+            && r.password().is_none()
+            && r.fragment().is_none()
+            && (r.query().is_none() || r.query() == url.query())
             && url
                 .path()
                 .strip_prefix(parent)
@@ -706,4 +730,40 @@ pub fn now_unix_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// A server's name for itself is used for the route it covers, and only then.
+    #[test]
+    fn a_name_covers_its_url_and_what_is_below_it() {
+        let url = Url::parse("https://h.example/a/mcp?oauth=initialize").unwrap();
+        for (name, used) in [
+            ("https://h.example/a/mcp", true),
+            ("https://h.example/a/mcp/", true),
+            ("https://h.example/a/mcp?oauth=initialize", true),
+            ("https://h.example", true),
+            ("https://h.example/a/mc", false),
+            ("https://h.example/a/mcp/../../b", false),
+            ("https://h.example:8443/a/mcp", false),
+            ("http://h.example/a/mcp", false),
+            ("https://h.example@evil.example/a/mcp", false),
+            ("https://h.example/a/mcp?tenant=b", false),
+            ("https://h.example/a/mcp#part", false),
+            ("https://user@h.example/a/mcp", false),
+            ("https://:word@h.example/a/mcp", false),
+            (r"https://h.example\@evil.example/../a/mcp", false),
+            (r"https://h.example\a\mcp", false),
+            ("https:h.example/a/mcp", false),
+            ("https://h.exa\tmple/a/mcp", false),
+            (" https://h.example/a/mcp", false),
+            ("https://@h.example/a/mcp", false),
+            ("a/mcp", false),
+        ] {
+            assert_eq!(covers(name, &url), used, "{name}");
+        }
+    }
 }

@@ -6,7 +6,8 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ### Fixed
 - `latch revoke` now also ends a script's running call to an HTTP MCP server at once while other calls of that script wait for the state database. Before, its connection could stay open for up to about 5 seconds for each waiting call (#290).
-- `latch login` names the server as the server names itself (RFC 9728 `resource`), if that is the route's URL or a parent of it. Before, it always sent the route's URL, so AWS refused the sign-in with "400 Bad Request" for a URL ending in `?oauth=initialize`.
+- `latch login` names the server as the server names itself (RFC 9728 `resource`), if that is the route's URL or a parent of it. Before, it always sent the route's URL, so AWS refused the sign-in with "400 Bad Request" for a URL ending in `?oauth=initialize`. It does not use a name with a fragment, user info or a query that the route doesn't have, nor one that other software could read as another address.
+- `latch login` still finds the sign-in server when the server's list of scopes is malformed. It then asks for no scopes, rather than for more than the server may have meant. If such a login gets too little access, set `requested_scope` under `[routes.<name>.oauth]` and sign in again.
 - Calls to an HTTP MCP server number their requests within 32 bits. AWS answered larger numbers under a different one, so every AWS tool call ended as "Outcome unknown", though AWS had run it.
 
 ## [0.4.0] - 2027-01-01
