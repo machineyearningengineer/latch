@@ -242,8 +242,10 @@ fn inexact(value: &Value) -> bool {
 struct Found {
     /// Something in it has the method `tools/call`.
     call: bool,
-    /// The whole body is one JSON-RPC message, or a batch, with such a call.
+    /// The whole body is one JSON-RPC message, or a batch, with such a call that names a tool.
     rpc: bool,
+    /// The last thing read is an object with a string `name`.
+    named: bool,
 }
 
 /// Looks through the top of each message in a body, or nothing if it is not JSON to its end.
@@ -276,10 +278,16 @@ impl<'de> Visitor<'de> for Messages<'_> {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-        let (mut call, mut rpc) = (false, false);
+        let (mut call, mut rpc, mut tool, mut named) = (false, false, false, false);
         while let Some(key) = map.next_key::<String>()? {
             match &*fold(&key) {
                 "method" => call |= map.next_value::<Value>()?.as_str().is_some_and(is_call),
+                "name" => named |= map.next_value::<Value>()?.is_string(),
+                "params" => {
+                    let mut params = Found::default();
+                    map.next_value_seed(Messages(&mut params))?;
+                    tool |= params.named;
+                }
                 name => {
                     rpc |= name == "jsonrpc";
                     map.next_value::<IgnoredAny>()?;
@@ -287,12 +295,14 @@ impl<'de> Visitor<'de> for Messages<'_> {
             }
         }
         self.0.call |= call;
-        self.0.rpc |= call && rpc;
+        self.0.rpc |= call && rpc && tool;
+        self.0.named = named;
         Ok(())
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> Result<(), A::Error> {
         while list.next_element_seed(Messages(self.0))?.is_some() {}
+        self.0.named = false;
         Ok(())
     }
 

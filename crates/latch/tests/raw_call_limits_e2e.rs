@@ -27,7 +27,9 @@ async fn a_path_or_a_rule_on_requests_makes_no_mcp_server() {
     let log = r#"{"at":1,"method":"tools/call","params":{"name":"hidden"}}"#;
     let list = format!("[{log},{log}]");
     let lines = format!("{log}\n{log}\n");
-    let sent: [(&str, &[u8]); 7] = [
+    let record = r#"{"at":1,"jsonrpc":"2.0","method":"tools/call","duration_ms":87,"status":200}"#;
+    let line = format!("{record}\n");
+    let sent: [(&str, &[u8]); 9] = [
         (
             "multipart/form-data; boundary=x",
             b"--x\r\n\r\na\r\n--x--\r\n",
@@ -38,6 +40,8 @@ async fn a_path_or_a_rule_on_requests_makes_no_mcp_server() {
         ("application/json", log.as_bytes()),
         ("application/json", list.as_bytes()),
         ("application/x-ndjson", lines.as_bytes()),
+        ("application/json", record.as_bytes()),
+        ("application/x-ndjson", line.as_bytes()),
     ];
     let rules = json!({"require_env": ["PATH"], "argument_rules": [
         {"name": "region", "path": "/v1", "argument": "region", "allow": ["eu"]}]});

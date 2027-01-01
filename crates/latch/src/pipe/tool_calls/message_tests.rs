@@ -177,6 +177,9 @@ fn what_is_no_call_passes_as_it_came() {
         format!("[{log},{log}]"),
         format!("{log}\n{rpc}\n"),
         format!("{{\"messages\":[{rpc}]}}"),
+        rpc.replace("\"params\"", "\"at\""),
+        rpc.replace("\"send\"", "5"),
+        rpc.replace("{\"name\":\"send\"}", "[{\"name\":\"send\"}]"),
     ] {
         assert!(with(body.clone(), Care::Plain).unwrap().is_none(), "{body}");
     }
