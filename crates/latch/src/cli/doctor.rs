@@ -180,12 +180,26 @@ pub async fn cmd_doctor(args: &[String]) -> ExitCode {
                     }
                     Some(crate::config::RouteKind::Oauth2) => {
                         if let (Some(s), Some(oid)) = (store.as_ref(), owner_id) {
-                            let has_tok = s
-                                .get_account(oid, name)
-                                .ok()
-                                .flatten()
+                            let account = s.get_account(oid, name).ok().flatten();
+                            let has_tok = account
+                                .as_ref()
                                 .and_then(|a| s.get_secret(a.id).ok().flatten())
                                 .is_some();
+                            if let Some(failed) =
+                                account.and_then(|a| s.failed_renewal(a.id).ok().flatten())
+                            {
+                                let when = if failed.needs_login {
+                                    ""
+                                } else {
+                                    "if this goes on, "
+                                };
+                                println!(
+                                    "  {name}: login not renewed, {} ({when}run: {} login {name})",
+                                    failed.why,
+                                    brand::APP_NAME
+                                );
+                                issues += 1;
+                            }
                             if !has_tok && away.is_none() && !held.iter().any(|h| h.route == *name)
                             {
                                 println!(

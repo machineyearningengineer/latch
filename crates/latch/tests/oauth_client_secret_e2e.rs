@@ -325,7 +325,7 @@ async fn an_answer_with_http_200_is_judged_by_what_it_holds() {
     // The provider's words cannot turn a passing fault into a lost login.
     p.rules.lock().unwrap().busy = Some("upstream gave HTTP 401");
     let err = m.refresh().await.unwrap_err();
-    assert!(matches!(err, CustodyError::OAuth(_)), "{err}");
+    assert!(matches!(err, CustodyError::NotRenewed { .. }), "{err}");
     p.rules.lock().unwrap().busy = None;
     assert_eq!(m.refresh().await.unwrap(), b"at-3");
 

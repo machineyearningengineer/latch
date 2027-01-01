@@ -135,7 +135,34 @@ pub const MOVE_QUERIES: &[RegisteredQuery] = &[
         sql: DELETE_PUSH,
         explainable: true,
     },
+    RegisteredQuery {
+        name: "PUT_FAILED_RENEWAL",
+        sql: PUT_FAILED_RENEWAL,
+        explainable: false,
+    },
+    RegisteredQuery {
+        name: "SELECT_FAILED_RENEWAL",
+        sql: SELECT_FAILED_RENEWAL,
+        explainable: true,
+    },
 ];
+
+/// The last failed renewal of each login, for the sealed login it was about. Made when first
+/// written, and kept out of `SCHEMA_DDL` so adding it needs no version bump.
+pub(crate) const RENEWALS_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS failed_renewals (
+  account_id    BLOB PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+  secret_sha256 BLOB NOT NULL,
+  why           TEXT NOT NULL,
+  needs_login   INTEGER NOT NULL CHECK (needs_login IN (0, 1)),
+  at_ms         INTEGER NOT NULL
+) STRICT;
+"#;
+
+pub(crate) const PUT_FAILED_RENEWAL: &str = "INSERT OR REPLACE INTO failed_renewals
+ (account_id, secret_sha256, why, needs_login, at_ms) VALUES (?1, ?2, ?3, ?4, ?5)";
+pub(crate) const SELECT_FAILED_RENEWAL: &str = "SELECT secret_sha256, why, needs_login, at_ms
+ FROM failed_renewals WHERE account_id = ?1";
 
 /// Makes every `what` (`INSERT`, `DELETE`) on a stored secret fail, as on a full disk.
 #[cfg(test)]

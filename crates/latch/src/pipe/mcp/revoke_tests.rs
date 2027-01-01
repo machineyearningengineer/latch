@@ -99,6 +99,7 @@ impl Fixture {
             token_endpoint: format!("{url}/token"),
             token_endpoint_auth_method: "none".to_owned(),
             issuer: url.to_owned(),
+            resource: None,
         };
         let sealed = self
             .key

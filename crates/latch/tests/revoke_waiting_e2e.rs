@@ -179,6 +179,7 @@ impl Few {
             token_endpoint: format!("{}/token", self.server),
             token_endpoint_auth_method: "none".to_owned(),
             issuer: self.server.clone(),
+            resource: None,
         };
         let sealed = key.seal(&account, &serde_json::to_vec(&login).unwrap());
         let stored = store.put_or_cas_secret(account, None, &sealed.unwrap(), 1);

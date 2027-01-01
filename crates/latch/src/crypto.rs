@@ -28,14 +28,62 @@ const KEYCHAIN_ACCOUNT: &str = "master-wrapping-key";
 #[cfg(target_os = "macos")]
 const ERR_SEC_ITEM_NOT_FOUND: i32 = 44;
 
+/// Why a stored login was not renewed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotRenewed {
+    /// The provider never gave a refresh token, so there was nothing to ask it with.
+    NoRefreshToken,
+    /// The provider answered with an error.
+    Refused {
+        status: u16,
+        /// Its error code (RFC 6749 section 5.2) if latch knows it, or else that it does not.
+        /// These are latch's own words: the provider's may hold what it was sent.
+        code: &'static str,
+    },
+    /// The provider could not be found or reached, or did not answer in time.
+    NoAnswer,
+    /// Its address is one that latch sends nothing to, such as a private one.
+    Blocked,
+    /// The provider's answer was no error, but held no usable token either.
+    Unusable,
+}
+
+impl fmt::Display for NotRenewed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoRefreshToken => f.write_str(
+                "its access token no longer works, and the provider gave no refresh token",
+            ),
+            Self::Refused { status, code } => {
+                write!(f, "the provider refused the refresh: HTTP {status}, {code}")
+            }
+            Self::NoAnswer => f.write_str("the provider can't be reached, or did not answer"),
+            Self::Blocked => f.write_str(
+                "the provider's address is private or otherwise blocked, so nothing was sent",
+            ),
+            Self::Unusable => f.write_str("the provider's answer can't be read"),
+        }
+    }
+}
+
 /// Custody and OAuth errors.
 #[derive(Debug, Error)]
 pub enum CustodyError {
     #[error(
-        "authentication required for '{route_key}' — run: {} login {route_key}",
+        "authentication required for '{route_key}'{} — run: {} login {route_key}",
+        why.as_ref().map(|why| format!(": {why}")).unwrap_or_default(),
         latch_kernel::brand::APP_NAME
     )]
-    AuthRequired { route_key: String },
+    AuthRequired {
+        route_key: String,
+        /// Why the login there is can't be renewed.
+        why: Option<NotRenewed>,
+    },
+    #[error(
+        "the login for '{route_key}' was not renewed: {why}. It may still be good, so try again. If this goes on, run: {} login {route_key}",
+        latch_kernel::brand::APP_NAME
+    )]
+    NotRenewed { route_key: String, why: NotRenewed },
     #[error("the token for '{route_key}' is being refreshed or moved; try again")]
     Busy { route_key: String },
     #[error(

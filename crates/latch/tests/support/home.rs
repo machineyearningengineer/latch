@@ -325,6 +325,7 @@ impl Net {
             token_endpoint: format!("{}/token", self.mail.url),
             token_endpoint_auth_method: "none".into(),
             issuer: self.mail.url.clone(),
+            resource: None,
         };
         let mut store = Store::open(&paths.db_file).unwrap();
         let owner_id = store.ensure_local_owner(now_unix_ms()).unwrap();
