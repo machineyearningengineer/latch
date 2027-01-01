@@ -31,7 +31,8 @@ use latch::custody::oauth::now_unix_ms;
 use latch::custody::refresh::RefreshCoordinator;
 use latch::hub::custody_sync::push_routes_to_hub;
 use latch::hub::server::start_hub_server;
-use latch::local_clone::{LocalExportOptions, receive_peer_transfer, start_peer_transfer_server};
+use latch::local_clone::LocalExportOptions;
+use latch::peer_transfer::{receive_peer_transfer, start_peer_transfer_server};
 use latch::pipe::tunnel::pair_with_hub;
 use quint_connect::{Driver, Result, State, Step, quint_run, switch};
 use serde::Deserialize;
@@ -208,7 +209,8 @@ impl World {
         let mut conn = match (&mut self.mover, relay) {
             (_, Some(mut relay)) => relay.next().await,
             (Mover::Hub { relay }, _) => {
-                // First the push asks whether the Hub knows transfers.
+                // First the push asks whether the Hub would take it, and whether it knows transfers.
+                relay.next().await.set(Gate::Open);
                 relay.next().await.set(Gate::Open);
                 relay.next().await
             }

@@ -21,6 +21,7 @@ pub mod roles;
 pub mod server;
 pub mod state;
 mod streams;
+mod tool_rules;
 pub mod webhooks;
 
 pub use crate::pipe::{dpop, spake2, tls};

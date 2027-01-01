@@ -99,6 +99,7 @@ async fn an_approval_never_sends_a_request_with_another_query() {
             needs: BTreeSet::new(),
             repo_scope_id: None,
             repo_budget_micros: None,
+            tool_routes: BTreeSet::new(),
             gate_wait_timeout: Some(Duration::from_secs(3)),
         })
         .unwrap();

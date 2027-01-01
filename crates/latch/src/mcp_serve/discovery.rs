@@ -204,6 +204,7 @@ async fn fetch_all_visible_tools(
     repo_blocked: &BTreeSet<String>,
 ) -> Result<Found, String> {
     let (mut tools, unavailable) = if let Some(router) = local_router {
+        router.ensure_home().map_err(|e| e.to_string())?;
         let (tools, unavailable) = router
             .discover(
                 "",

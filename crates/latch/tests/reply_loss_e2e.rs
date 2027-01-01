@@ -78,6 +78,7 @@ fn route(kind: &str, lifecycle: &str) -> RouteConfig {
         description: None,
         url: None,
         command: None,
+        mcp: None,
         args: Vec::new(),
         cwd: None,
         lifecycle: lifecycle.to_owned(),

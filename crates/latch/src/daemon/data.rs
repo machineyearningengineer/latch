@@ -9,6 +9,7 @@ use super::ipc::{
     DataRequest, DataResponse, PendingGateSummary, TopEventRow, TopSnapshot, map_mcp_err,
     task_reply,
 };
+use super::remote::{pong, refused};
 use crate::custody::oauth::now_unix_ms;
 use crate::gate::format_gate_id;
 use crate::pipe::http_proxy::HttpProxyState;
@@ -25,6 +26,8 @@ pub(super) struct DataCtx {
     pub http_addr: Option<String>,
     /// The connecting process, for the gate broker.
     pub peer: Option<u32>,
+    /// It is for an agent on another machine.
+    pub remote: bool,
 }
 
 /// The reply to `request`. Calls on a session run under its lease (`session`).
@@ -39,8 +42,14 @@ pub(super) async fn answer(
         db_path,
         http_addr,
         peer,
+        remote,
     } = ctx;
     let peer = *peer;
+    if let Ok(request) = &request
+        && let Some(refusal) = refused(db_path, request, session.is_some(), *remote)
+    {
+        return refusal;
+    }
     let http_addr = http_addr.clone();
     if let (
         Ok(
@@ -57,12 +66,7 @@ pub(super) async fn answer(
     }
     let session_id = session.map(SessionGrant::lease_id);
     match request {
-        Ok(DataRequest::Ping) => DataResponse::Pong {
-            schema: Some(crate::store::schema::SCHEMA_VERSION),
-            pid: std::process::id(),
-            version: Some(crate::compat::current_version().to_owned()),
-            ipc_protocol: Some(crate::compat::IPC_PROTOCOL_VERSION),
-        },
+        Ok(DataRequest::Ping) => pong(),
         Ok(DataRequest::ListRoutes) => match router.list_routes().await {
             Ok(routes) => DataResponse::Routes { routes },
             Err(e) => map_mcp_err(e),
@@ -230,9 +234,9 @@ pub(super) async fn answer(
                 brand::APP_NAME
             ),
         },
-        Ok(DataRequest::OpenSession(_)) => DataResponse::Error {
+        Ok(DataRequest::OpenSession(_) | DataRequest::Remote) => DataResponse::Error {
             code: "bad_request".to_owned(),
-            message: "a session opens only as a connection's first request".to_owned(),
+            message: "this opens a connection, and comes first".to_owned(),
         },
     }
 }

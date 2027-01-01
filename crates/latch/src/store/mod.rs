@@ -5,6 +5,8 @@ pub(crate) mod busy;
 mod calls;
 pub mod custody_moves;
 mod custody_pushes;
+pub(crate) mod home;
+pub(crate) mod home_move;
 pub mod inbox;
 pub mod ledger;
 pub mod m2;
@@ -44,8 +46,14 @@ pub enum StoreError {
         "another process changed this credential at the same time; nothing was stored, try again"
     )]
     SecretChanged,
+    #[error("the move of home that is recorded here is another one, or can't be read")]
+    HomeMove,
     #[error("gate requires valid operator presence for this request (Hub operators use --passkey)")]
     Presence,
+    #[error(
+        "other machines use the logins here, so an approval needs a key that no agent can use, and none is enrolled. Enroll one on this machine: {0}"
+    )]
+    NotEnrolled(String),
     #[error(
         "this key was removed, which is final. Give the relay host a new key, then trust that one"
     )]

@@ -6,6 +6,7 @@ mod browser;
 mod custody;
 mod doctor;
 mod grant_args;
+mod home;
 mod hub;
 mod hub_ops;
 mod inbox;
@@ -74,9 +75,17 @@ pub async fn dispatch(args: Vec<String>) -> ExitCode {
                 unknown_command(cmd)
             }
         }
+        "login" | "add" | "import" | "receive" | "restore" if home::refuses(&args) => {
+            ExitCode::from(1)
+        }
+        // Its list would be of the routes here, which no agent uses.
+        "mcp" if args.get(1).is_some_and(|sub| sub == "export") && home::refuses(&args) => {
+            ExitCode::from(1)
+        }
         "up" => cmd_up(&args[1..]).await,
         "import" => cmd_import(&args[1..]).await,
         "mcp" => cmd_mcp(&args[1..]).await,
+        "home" => home::command(&args[1..]).await,
         "login" => cmd_login(&args[1..]).await,
         "doctor" => doctor::cmd_doctor(&args[1..]).await,
         "logs" | "log" => cmd_logs(&args[1..]).await,
@@ -104,9 +113,9 @@ pub async fn dispatch(args: Vec<String>) -> ExitCode {
 /// The commands that print the usage when asked for help. One missing here answers
 /// `--help` as an unknown command does; it still does not run.
 const COMMANDS: &[&str] = &[
-    "up", "import", "mcp", "login", "doctor", "logs", "log", "browser", "inbox", "spend", "top",
-    "revoke", "custody", "trust", "add", "gate", "approve", "grant", "pull", "push", "backup",
-    "restore", "send", "receive",
+    "up", "import", "mcp", "home", "login", "doctor", "logs", "log", "browser", "inbox", "spend",
+    "top", "revoke", "custody", "trust", "add", "gate", "approve", "grant", "pull", "push",
+    "backup", "restore", "send", "receive",
 ];
 
 fn unknown_command(cmd: &str) -> ExitCode {
@@ -477,6 +486,9 @@ async fn sign_in(args: &[String], no_open: bool, agreed: Option<&Agreed>) -> Exi
     match signed_in {
         Ok(_) => {
             println!("signed in to {route}");
+            if let Err(e) = crate::custody::new_url::note_mcp(&paths, route) {
+                eprintln!("warning: {route} was not marked as an MCP server: {e}");
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -675,6 +687,7 @@ fn print_usage() {
            {app} add <service> [--as <name>] | [routes...] --web [--hub <alias>] | <name> [--hub <alias>] [--api-key-stdin] | --from-env <.env>\n  \
            {app} run [--profile <name>] [--hub <alias>] [--budget <amount>] [--route <r>] -- <cmd>\n  \
            {app} mcp <list|call|serve|nanocode|export> [--servers <a,b>] [--profile <name>] [--compact] [--json]\n  \
+           {app} home [<user@host> | off | move <user@host|here> [--dry-run] [--without <a,b>] [--replace] [--no-approver]]\n  \
            {app} login <server> [--hub <alias>] [--url <url>] [--client-secret-stdin]\n  \
            {app} gate --enroll | --unenroll\n  \
            {app} inbox [pair | devices | unpair <kid> | off]\n  \

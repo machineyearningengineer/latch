@@ -3,6 +3,7 @@
 mod data;
 pub mod inbox;
 pub mod ipc;
+pub(crate) mod remote;
 mod revoke;
 pub mod service;
 pub(crate) mod session;
@@ -399,6 +400,7 @@ async fn handle_ctl_conn(
                     needs: need_set,
                     repo_scope_id: repo_scope.map(String::into_bytes),
                     repo_budget_micros,
+                    tool_routes: crate::pipe::named_routes(&blocked_tools),
                     gate_wait_timeout: None,
                 })?;
                 Ok((minted, http_addr.unwrap_or_default()))
@@ -408,6 +410,7 @@ async fn handle_ctl_conn(
                     lease_id: uuid::Uuid::from_bytes(minted.lease_id).to_string(),
                     token: minted.token,
                     http_addr: addr,
+                    tool_rules: true,
                 },
                 Err(e) => CtlResponse::Error {
                     code: "mint_failed".to_owned(),
@@ -419,6 +422,23 @@ async fn handle_ctl_conn(
             Ok(()) => CtlResponse::Ok {
                 message: String::new(),
             },
+            Err(e) => CtlResponse::Error {
+                code: "not_operator".into(),
+                message: e.to_string(),
+            },
+        },
+        Ok(CtlRequest::HomeOff) => match http_state.gates.ensure_operator(peer) {
+            Ok(()) => {
+                let db = http_state.gates.db_path.clone();
+                let off = tokio::task::spawn_blocking(move || remote::withdraw(&db)).await;
+                match off.unwrap_or_else(|e| Err(e.to_string())) {
+                    Ok(message) => CtlResponse::Ok { message },
+                    Err(message) => CtlResponse::Error {
+                        code: crate::store::home::CODE.to_owned(),
+                        message,
+                    },
+                }
+            }
             Err(e) => CtlResponse::Error {
                 code: "not_operator".into(),
                 message: e.to_string(),
@@ -485,17 +505,29 @@ async fn handle_data_conn(
 ) {
     let peer = peer_pid(&stream);
     let mut reader = BufReader::new(stream);
-    let Some(line) = first_line(&mut reader, FIRST_LINE_WAIT).await else {
+    let Some(mut line) = first_line(&mut reader, FIRST_LINE_WAIT).await else {
         return;
     };
-
-    let request = serde_json::from_str::<DataRequest>(line.trim());
+    let mut remote = None;
+    let mut request = serde_json::from_str::<DataRequest>(line.trim());
+    if matches!(request, Ok(DataRequest::Remote)) {
+        remote = remote::admit(&mut reader, &db_path).await;
+        if remote.is_none() {
+            return;
+        }
+        match first_line(&mut reader, FIRST_LINE_WAIT).await {
+            Some(next) => line = next,
+            None => return,
+        }
+        request = serde_json::from_str(line.trim());
+    }
     let ctx = Arc::new(data::DataCtx {
         router,
         http_state,
         db_path,
         http_addr,
         peer,
+        remote: remote.is_some(),
     });
     if let Ok(DataRequest::OpenSession(opening)) = request {
         let router = Arc::clone(&ctx.router);

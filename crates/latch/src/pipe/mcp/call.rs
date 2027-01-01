@@ -103,6 +103,7 @@ impl McpRouter {
         session: Option<&SessionGrant>,
         on_gate: OnGate,
     ) -> Result<Option<McpCallResult>, McpError> {
+        self.ensure_home()?;
         let start = Instant::now();
         // Only a valid ACP session tag is shown on an approval card or forwarded upstream.
         let acp_session = acp_session.and_then(super::caller_meta::caller_tag);
@@ -198,7 +199,7 @@ impl McpRouter {
         // Approval reads the listed annotations. A tool the catalog lacks (never listed, or
         // withheld because its list echoed a credential) has none to read, and one listed twice
         // has two: neither runs.
-        let changed = || McpError::Config(crate::mcp_serve::catalog::CHANGED.into());
+        let changed = || McpError::Config(crate::pipe::mcp::definition::CHANGED.into());
         let mut listed = catalog.iter().filter(|t| t.name == tool);
         let def = match (listed.next(), listed.next()) {
             (Some(def), None) => def,
@@ -211,7 +212,7 @@ impl McpRouter {
                 .await;
             }
         };
-        if selection.is_some_and(|s| !crate::mcp_serve::catalog::matches_selection(def, s)) {
+        if selection.is_some_and(|s| !crate::pipe::mcp::definition::matches_selection(def, s)) {
             return refused(changed()).await;
         }
         let cached_annotations = def.kernel_annotations();
@@ -230,7 +231,8 @@ impl McpRouter {
         let policy = if resumed_task.is_some() {
             route_cfg.compile_policy(&route_key, None)
         } else {
-            (self.ungated_calls).policy(&route_cfg, &route_key, route, tool, &arguments)
+            let rules = route_cfg.tool_rules();
+            (self.gates.ungated).policy(&rules, &route_key, route, tool, &arguments)
         };
         let mut approved = false;
         let ctx = current_env_context(&route_cfg);
@@ -318,6 +320,7 @@ impl McpRouter {
                 match waited {
                     Ok(proof) => {
                         approved = true;
+                        self.ensure_home()?;
                         // The approval may have taken long: it stands only for the tool as it
                         // was when it was asked for.
                         let now = match self

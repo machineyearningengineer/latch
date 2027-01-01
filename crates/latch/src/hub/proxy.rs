@@ -2,6 +2,7 @@
 //! RFC 9449 DPoP (`jti` replay protection), OBO (`bot ∩ user`), `min()` budgets, and `<100 ms` revoke.
 
 mod audit;
+mod calls;
 mod lineage;
 mod revoke;
 
@@ -30,6 +31,7 @@ use crate::hub::push_url;
 use crate::hub::state::HubState;
 use crate::pipe::http_proxy::ProxyBody;
 use crate::pipe::http_proxy::helpers::{expired, wait_ended};
+use crate::pipe::tool_calls::Carrier;
 use crate::presets::{TokenUsage, extract_usage};
 use crate::store::Store;
 use crate::store::m2::BudgetScopeKind;
@@ -195,7 +197,7 @@ pub async fn handle_hub_upstream_proxy(
         return json_error(StatusCode::BAD_REQUEST, "disallowed path or traversal");
     };
 
-    let (open, body_bytes) = match revoke::admit(req.into_body(), &state, &caller).await {
+    let (open, mut body_bytes) = match revoke::admit(req.into_body(), &state, &caller).await {
         Ok(admitted) => admitted,
         Err((status, msg)) => return json_error(status, &msg),
     };
@@ -225,6 +227,41 @@ pub async fn handle_hub_upstream_proxy(
         Ok(r) => r,
         Err(e) => return json_error(StatusCode::FORBIDDEN, &e.to_string()),
     };
+
+    let refuse = |(status, why): (StatusCode, String)| {
+        record_hub_event(
+            &state,
+            caller.lease.jti().0,
+            resolved.principal.id,
+            resolved.obo_user.as_ref().map(|u| u.id),
+            route_key.as_str(),
+            None,
+            Verdict::Deny,
+            i64::from(status.as_u16()),
+            start,
+            TokenUsage::default(),
+            0,
+        );
+        json_error(status, &why)
+    };
+    let sender = calls::Sender {
+        state: &state,
+        lease: &caller.lease,
+        lineage: &caller.lineage,
+        who: &resolved,
+        route: &route_key,
+        route_cfg: &route_cfg,
+    };
+    let carrier = Carrier {
+        method,
+        query: raw_query.as_deref(),
+        headers: &caller_headers,
+        body: &body_bytes,
+    };
+    let call = sender.read(&carrier);
+    if let Ok(Some(call)) = &call {
+        body_bytes = call.message.clone();
+    }
 
     // What is forwarded is what is authorized: the digest binds the query
     // and these headers, and the request below reads both from the hop (#62).
@@ -256,6 +293,11 @@ pub async fn handle_hub_upstream_proxy(
         None,
     ) {
         Ok(h) => h,
+        Err(latch_kernel::AuthorizeError::GateRequired { .. }) if !matches!(call, Ok(None)) => {
+            let change = "take POST out of gate_methods";
+            let why = call.err();
+            return refuse(why.unwrap_or_else(|| sender.caller().needs_approval(change)));
+        }
         Err(latch_kernel::AuthorizeError::GateRequired { request_digest }) => {
             if let Some(row) = &caller.accounting.transient
                 && let Err((status, message)) = lineage::remember(&store, row)
@@ -299,22 +341,7 @@ pub async fn handle_hub_upstream_proxy(
                     Some(&proof),
                 ) {
                     Ok(h) => h,
-                    Err(e) => {
-                        record_hub_event(
-                            &state,
-                            caller.lease.jti().0,
-                            resolved.principal.id,
-                            resolved.obo_user.as_ref().map(|u| u.id),
-                            route_key.as_str(),
-                            None,
-                            Verdict::Deny,
-                            403,
-                            start,
-                            TokenUsage::default(),
-                            0,
-                        );
-                        return json_error(StatusCode::FORBIDDEN, &e.to_string());
-                    }
+                    Err(e) => return refuse((StatusCode::FORBIDDEN, e.to_string())),
                 },
                 Err(e) => {
                     record_hub_event(
@@ -334,23 +361,18 @@ pub async fn handle_hub_upstream_proxy(
                 }
             }
         }
-        Err(e) => {
-            record_hub_event(
-                &state,
-                caller.lease.jti().0,
-                resolved.principal.id,
-                resolved.obo_user.as_ref().map(|u| u.id),
-                route_key.as_str(),
-                None,
-                Verdict::Deny,
-                403,
-                start,
-                TokenUsage::default(),
-                0,
-            );
-            return json_error(StatusCode::FORBIDDEN, &e.to_string());
-        }
+        Err(e) => return refuse((StatusCode::FORBIDDEN, e.to_string())),
     };
+
+    match call {
+        Ok(None) => {}
+        Ok(Some(call)) => {
+            if let Err(why) = sender.judge(&hop, &call).await {
+                return refuse(why);
+            }
+        }
+        Err(why) => return refuse(why),
+    }
 
     // Reserve hierarchical `min()` budget across route + principal + lease.
     let preset = state.presets.provider(route_key.as_str()).cloned();

@@ -12,6 +12,7 @@ use tokio::sync::Notify;
 
 use crate::action_card::{ActionCard, stderr_supports_color};
 use crate::custody::oauth::now_unix_ms;
+use crate::pipe::mcp::UngatedCalls;
 use crate::process::{command_line, descends_from, parent_pid};
 use crate::store::m2::GateStatus;
 use crate::store::{Store, StoreError};
@@ -33,6 +34,8 @@ pub enum GateError {
     Declined,
     #[error("approval timed out")]
     TimedOut,
+    #[error("{0}")]
+    Moved(String),
     #[error("too many approvals already pending on this route")]
     TooManyPending,
     #[error("gate not found or already decided")]
@@ -128,6 +131,8 @@ pub struct GateBroker {
     /// who decides. A durable task consumes only these: an approval written to the store by
     /// anything else (a stopped daemon's CLI fallback, an older daemon) was never checked here.
     checked: Arc<Mutex<BTreeSet<[u8; 16]>>>,
+    /// Calls that skipped a gate within their caps, however they were made.
+    pub(crate) ungated: Arc<UngatedCalls>,
 }
 
 /// Processes that asked the daemon for gated access. A gated agent runs beneath them.
@@ -155,6 +160,7 @@ impl GateBroker {
             notify: Arc::new(Notify::new()),
             requesters: Arc::default(),
             checked: Arc::default(),
+            ungated: Arc::default(),
         }
     }
 
@@ -280,6 +286,8 @@ impl GateBroker {
         request_digest: [u8; 32],
         display_summary: &str,
     ) -> Result<(), GateError> {
+        // Nobody could approve it: say so now, and not when the wait is over.
+        crate::store::home::ensure_enrolled(Some(&self.db_path))?;
         let now_ms = now_unix_ms();
         Store::open(&self.db_path)?
             .create_or_get_gate(
@@ -382,7 +390,9 @@ impl GateBroker {
                         return Err(GateError::Declined);
                     }
                     if row.expires_at_ms <= now {
-                        return Err(GateError::TimedOut);
+                        // Home moved, which ends what waits.
+                        let moved = self.db_path.parent().and_then(crate::store::home::refuse);
+                        return Err(moved.map_or(GateError::TimedOut, GateError::Moved));
                     }
                 }
             }

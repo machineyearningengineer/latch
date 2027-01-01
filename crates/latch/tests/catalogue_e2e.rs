@@ -22,6 +22,12 @@ use serde_json::{Value, json};
 #[path = "support/serve_env.rs"]
 mod serve_env;
 use serve_env::Env;
+#[path = "support/catalogue_elsewhere.rs"]
+mod elsewhere;
+#[path = "support/home.rs"]
+mod machines;
+#[path = "support/paired.rs"]
+mod paired;
 
 /// Runs a command on a terminal, where `argv[1]` is typed.
 const TERMINAL: &str = r#"
@@ -122,9 +128,13 @@ impl Fake {
                         });
                         (200, tokens.to_string())
                     }
-                    "/mcp" if auth == Some(&*format!("Bearer at-{issued}")) => mcp(&body),
-                    "/mcp" if *open.lock().unwrap() => mcp(&body),
-                    "/mcp" => (401, "{}".to_owned()),
+                    "/mcp" | "/tools" | "/tools/"
+                        if auth == Some(&*format!("Bearer at-{issued}")) =>
+                    {
+                        mcp(&body)
+                    }
+                    "/mcp" | "/tools" | "/tools/" if *open.lock().unwrap() => mcp(&body),
+                    "/mcp" | "/tools" | "/tools/" => (401, "{}".to_owned()),
                     _ if path.starts_with("/v0.1/") => registry.lock().unwrap().clone(),
                     _ => (404, "{}".to_owned()),
                 };

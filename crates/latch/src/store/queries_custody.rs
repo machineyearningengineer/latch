@@ -1,5 +1,5 @@
-//! Registered queries and tables for OAuth tokens moving between machines (`custody_moves.rs`)
-//! and for pushes that change a route's URL (`custody_pushes.rs`).
+//! Registered queries and tables for OAuth tokens moving between machines (`custody_moves.rs`),
+//! for pushes that change a route's URL (`custody_pushes.rs`), and for moves of home (`home_move.rs`).
 
 use super::queries::RegisteredQuery;
 
@@ -25,6 +25,10 @@ CREATE TABLE IF NOT EXISTS custody_pushes (
   route_key TEXT PRIMARY KEY,
   url       TEXT
 ) STRICT;
+CREATE TABLE IF NOT EXISTS custody_home_move (
+  one    INTEGER PRIMARY KEY CHECK (one = 1),
+  record TEXT NOT NULL
+) STRICT;
 ";
 
 pub const REPLACE_ACCOUNT_SECRET: &str = "INSERT INTO account_secrets (account_id, generation, ciphertext, rotated_at_ms) \
@@ -48,9 +52,32 @@ pub const INSERT_PUSH: &str =
     "INSERT OR IGNORE INTO custody_pushes (route_key, url) VALUES (?1, ?2)";
 pub const SELECT_PUSH: &str = "SELECT url FROM custody_pushes WHERE route_key = ?1";
 pub const LIST_PUSHES: &str = "SELECT route_key, url FROM custody_pushes";
+pub const LIST_HOLDERS: &str = "SELECT a.owner_id FROM accounts a WHERE a.route_key = ?1 \
+     AND (EXISTS (SELECT 1 FROM account_secrets s WHERE s.account_id = a.id) \
+     OR EXISTS (SELECT 1 FROM custody_fences f WHERE f.account_id = a.id))";
 pub const DELETE_PUSH: &str = "DELETE FROM custody_pushes WHERE route_key = ?1";
 
+pub const PUT_HOME_MOVE: &str =
+    "INSERT OR REPLACE INTO custody_home_move (one, record) VALUES (1, ?1)";
+pub const SELECT_HOME_MOVE: &str = "SELECT record FROM custody_home_move WHERE one = 1";
+
 pub const MOVE_QUERIES: &[RegisteredQuery] = &[
+    // Reads the whole table, which has a row for each person and route.
+    RegisteredQuery {
+        name: "LIST_HOLDERS",
+        sql: LIST_HOLDERS,
+        explainable: false,
+    },
+    RegisteredQuery {
+        name: "PUT_HOME_MOVE",
+        sql: PUT_HOME_MOVE,
+        explainable: false,
+    },
+    RegisteredQuery {
+        name: "SELECT_HOME_MOVE",
+        sql: SELECT_HOME_MOVE,
+        explainable: true,
+    },
     RegisteredQuery {
         name: "REPLACE_ACCOUNT_SECRET",
         sql: REPLACE_ACCOUNT_SECRET,

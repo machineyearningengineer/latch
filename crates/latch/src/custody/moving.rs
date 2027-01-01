@@ -55,6 +55,15 @@ pub(crate) fn settle_command(destination: &Destination, route: &str) -> String {
     }
 }
 
+/// [`settle_command`] for what `store` holds: a move of home has a command of its own.
+pub(crate) fn how_to_settle(store: &Store, fence: &Fence, route: &str) -> String {
+    let of_home = store.home_move_of(fence).ok().flatten();
+    match (of_home, store.machine_id()) {
+        (Some(record), Ok(me)) => record.command(&me),
+        _ => settle_command(&fence.destination, route),
+    }
+}
+
 /// Why a key does not move as a login: the other machine could not use it, and this one would
 /// delete its copy.
 pub(crate) fn key_on_oauth_route(route: &str) -> String {
@@ -63,10 +72,10 @@ pub(crate) fn key_on_oauth_route(route: &str) -> String {
     )
 }
 
-fn earlier_move(destination: &Destination, route: &str) -> String {
+fn earlier_move(store: &Store, fence: &Fence, route: &str) -> String {
     format!(
         "an earlier move to another machine was not confirmed. Settle that first with {}",
-        settle_command(destination, route)
+        how_to_settle(store, fence, route)
     )
 }
 
@@ -253,9 +262,12 @@ impl Moving {
             return Ok(());
         }
         let ids: Vec<[u8; 16]> = self.tokens.iter().map(|t| t.account_id).collect();
-        let fences = Store::open(&paths.db_file)
-            .and_then(|mut store| store.fence(&ids, destination, now_unix_ms()))
-            .map_err(|e| format!("could not record the move, so nothing was sent: {e}"))?;
+        let unrecorded =
+            |e: StoreError| format!("could not record the move, so nothing was sent: {e}");
+        let mut store = Store::open(&paths.db_file).map_err(unrecorded)?;
+        let fences = store
+            .fence(&ids, destination, now_unix_ms())
+            .map_err(unrecorded)?;
         for mut token in std::mem::take(&mut self.tokens) {
             let fence = fences.iter().find(|f| f.account_id == token.account_id);
             // Its token may have been revoked since it was locked.
@@ -265,11 +277,31 @@ impl Moving {
                 self.tokens.push(token);
             } else {
                 self.not_moved.push(NotMoved {
-                    reason: earlier_move(&fence.destination, &token.route),
+                    reason: earlier_move(&store, fence, &token.route),
                     route: token.route,
                 });
             }
         }
+        Ok(())
+    }
+
+    /// Fences the tokens for the move of home under way, each under the ID its record has. One
+    /// that is no part of it any more is left out.
+    pub(crate) fn fence_for_home(
+        &mut self,
+        paths: &StatePaths,
+        destination: &Destination,
+    ) -> Result<(), String> {
+        let accounts = self.tokens.iter().map(|t| (t.account_id, t.route.clone()));
+        let accounts: Vec<_> = accounts.collect();
+        let fences = Store::open(&paths.db_file)
+            .and_then(|mut store| store.fence_for_home(&accounts, destination, now_unix_ms()))
+            .map_err(|e| format!("could not record the move, so nothing was sent: {e}"))?;
+        self.tokens.retain_mut(|token| {
+            let fence = fences.iter().find(|f| f.account_id == token.account_id);
+            token.fence = fence.cloned();
+            token.fence.is_some()
+        });
         Ok(())
     }
 
@@ -284,7 +316,7 @@ impl Moving {
             let fence = store.fence_of(token.account_id);
             match (stored, fence) {
                 (Ok(None), Ok(Some(fence))) => self.not_moved.push(NotMoved {
-                    reason: earlier_move(&fence.destination, &token.route),
+                    reason: earlier_move(&store, &fence, &token.route),
                     route: token.route,
                 }),
                 (Ok(_), Ok(_)) => self.tokens.push(token),

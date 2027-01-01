@@ -24,13 +24,15 @@ use crate::grant_bundle::ensure_private_file_mode;
 use crate::hub::custody_sync::{
     CredentialKind, PushRouteSpec, pull_hub_metadata, push_routes_to_hub, push_single_route_to_hub,
 };
+use crate::hub::custody_sync_client::check_hub_takes_login;
 use crate::local_clone::{
-    LocalExportOptions, NO_LOGIN_IN_BACKUP, create_local_backup, receive_peer_transfer,
-    restore_local_backup, start_peer_transfer_server,
+    LocalExportOptions, NO_LOGIN_IN_BACKUP, create_local_backup, restore_local_backup,
 };
+use crate::peer_transfer::{receive_peer_transfer, start_peer_transfer_server};
 use crate::presets::PresetRegistry;
 use crate::process::ensure_not_inside_lease;
 use crate::store::Store;
+use crate::tool_rules::marked_mcp;
 
 /// Handles `latch hub pull <alias> [--json]` (and `latch pull <alias>`).
 pub async fn cmd_hub_pull(args: &[String]) -> ExitCode {
@@ -235,6 +237,9 @@ pub async fn push_api_key_to_hub_cli(
         token_origin: None,
         config_json: "{}".to_owned(),
         transfer_id: None,
+        mcp: None,
+        tool_rules: None,
+        tool_rules_unchanged: false,
     };
     match push_single_route_to_hub(paths, master_key, hub_alias, spec).await {
         Ok(resp) => {
@@ -291,30 +296,12 @@ pub async fn cmd_login_to_hub(
         .join(format!("{HANDOFF_DIR}{}", uuid::Uuid::now_v7()));
     let scratch_db = scratch_dir.join("tmp.db");
     let res = async {
+        check_hub_takes_login(&paths, &mk, hub_alias, route, &url_str).await?;
         let mut store = Store::open(&scratch_db).map_err(|e| e.to_string())?;
         let now = now_unix_ms();
         let owner_id = store.ensure_local_owner(now).map_err(|e| e.to_string())?;
-        let tmp_route = route_cfg.cloned().unwrap_or(RouteConfig {
-            kind: "oauth2".to_owned(),
-            description: None,
-            url: Some(url_str.clone()),
-            command: None,
-            args: Vec::new(),
-            cwd: None,
-            lifecycle: "on-demand".to_owned(),
-            blocked_tools: Vec::new(),
-            gate_tools: Vec::new(),
-            ungated_operations: std::collections::BTreeMap::new(),
-            ungated_listing: std::collections::BTreeSet::new(),
-            ungated_limits: std::collections::BTreeMap::new(),
-            allow_destructive: false,
-            require_env: Vec::new(),
-            oauth: None,
-            actions: std::collections::BTreeMap::new(),
-            silence_secs: None,
-            lease_channel: false,
-            argument_rules: Vec::new(),
-        });
+        let tmp_route =
+            (route_cfg.cloned()).unwrap_or_else(|| RouteConfig::at("oauth2", url_str.clone()));
         let config_json = serde_json::to_string(&tmp_route).unwrap_or_else(|_| "{}".to_owned());
         let acct = store
             .upsert_account(&crate::store::UpsertAccount {
@@ -381,6 +368,10 @@ pub async fn cmd_login_to_hub(
             token_origin: updated_acct.token_origin,
             config_json: updated_acct.config_json,
             transfer_id: None,
+            // Who signs in like this does so to an MCP server. The Hub goes by what it gets here.
+            mcp: marked_mcp(tmp_route.mcp, "http", &url_str),
+            tool_rules: None,
+            tool_rules_unchanged: false,
         };
         push_single_route_to_hub(&paths, &mk, hub_alias, spec).await
     }

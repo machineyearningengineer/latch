@@ -90,6 +90,10 @@ pub enum CustodyError {
         "the token for '{route_key}' is held: its move to another machine was not confirmed. Settle it with {settle}"
     )]
     Held { route_key: String, settle: String },
+    #[error(
+        "home is being moved to another machine, and the login for '{route_key}' with it. Try again when that is done. If it was cut, go on with {settle}"
+    )]
+    Moving { route_key: String, settle: String },
     #[error("store error: {0}")]
     Store(#[from] StoreError),
     #[error("io error: {0}")]

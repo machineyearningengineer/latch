@@ -38,6 +38,18 @@ pub async fn cmd_mcp(args: &[String]) -> ExitCode {
         }
     };
 
+    // From here on `paths` leads to home's daemon, if home is another machine.
+    let (paths, _link) = match sub {
+        "list" | "call" | "serve" => match crate::home::link::reach(paths).await {
+            Ok(reached) => reached,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(1);
+            }
+        },
+        _ => (paths, None),
+    };
+
     match sub {
         "list" => cmd_mcp_list(&paths, &args[1..]).await,
         "call" => cmd_mcp_call(&paths, &args[1..]).await,

@@ -20,6 +20,9 @@ use tokio::net::{TcpListener, UnixListener, UnixStream};
 use tokio_rustls::TlsAcceptor;
 use uuid::Uuid;
 
+use crate::compat::{
+    HEADER_TOOL_RULES, HUB_CALL_PATH, HUB_PUSH_PATH, HUB_PUSH_RULES_PATH, HUB_UP_PATH,
+};
 use crate::custody::oauth::now_unix_ms;
 use crate::hub::custody_ext::sync_external_vault;
 use crate::hub::dpop::ed25519_jwk_thumbprint;
@@ -223,6 +226,7 @@ async fn handle_hub_ctl_conn(stream: UnixStream, state: Arc<HubState>) {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .stopped(),
+                tool_rules_unknown: crate::hub::tool_rules::not_known(&cfg),
             }
         }
         Ok(HubCtlRequest::Reload) => match state.hot_reload_if_changed() {
@@ -385,7 +389,7 @@ async fn handle_hub_http(
             (Method::GET, "/v1/meta/pull") => {
                 crate::hub::custody_sync::handle_meta_pull(req, &state, &request_url).await
             }
-            (Method::POST, "/v1/custody/push") => {
+            (Method::POST, HUB_PUSH_PATH | HUB_PUSH_RULES_PATH) => {
                 crate::hub::custody_sync::handle_custody_push(req, &state, &request_url).await
             }
             (Method::GET, "/v1/events/stream") => {
@@ -398,13 +402,21 @@ async fn handle_hub_http(
                 let name = p.trim_start_matches("/v1/webhooks/");
                 handle_webhook_ingest(req, &state, name).await
             }
-            (_, p) if p.starts_with("/v1/up/") => {
-                let rest = p.trim_start_matches("/v1/up/");
+            (_, p) if p.starts_with(HUB_UP_PATH) || p.starts_with(HUB_CALL_PATH) => {
+                let calls = p.strip_prefix(HUB_CALL_PATH);
+                let rest = calls.unwrap_or_else(|| p.trim_start_matches(HUB_UP_PATH));
                 let (route, upstream_path) = match rest.split_once('/') {
                     Some((r, tail)) => (r, format!("/{tail}")),
                     None => (rest, "/".to_owned()),
                 };
-                handle_hub_upstream_proxy(req, state, route, &upstream_path, &request_url).await
+                let mut resp =
+                    handle_hub_upstream_proxy(req, state, route, &upstream_path, &request_url)
+                        .await;
+                if calls.is_some() {
+                    let yes = http::HeaderValue::from_static("1");
+                    resp.headers_mut().insert(HEADER_TOOL_RULES, yes);
+                }
+                resp
             }
             _ => json_error(StatusCode::NOT_FOUND, "unknown hub endpoint"),
         }

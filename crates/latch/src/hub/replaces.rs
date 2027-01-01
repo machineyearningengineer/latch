@@ -12,7 +12,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::config::RouteKind;
 use crate::custody::oauth::now_unix_ms;
-use crate::hub::custody_sync::{HubCustodyPushRequest, moves_oauth};
+use crate::hub::custody_sync::{HubCustodyPushRequest, PushRouteSpec, moves_oauth};
 use crate::store::custody_moves::Decision;
 use crate::store::{Store, StoreError};
 
@@ -30,6 +30,23 @@ pub(super) fn credential_versions(
         }
     }
     Ok(versions)
+}
+
+/// The pushed routes whose login was decided before this push came: it was sent twice, or called off.
+pub(super) fn decided_before(
+    store: &mut Store,
+    pushed: &[PushRouteSpec],
+) -> Result<BTreeSet<String>, StoreError> {
+    let receiving = store.receive()?;
+    let mut decided = BTreeSet::new();
+    for spec in pushed {
+        if let Some(id) = spec.transfer_id
+            && receiving.decided(id)?.is_some()
+        {
+            decided.insert(spec.key.clone());
+        }
+    }
+    Ok(decided)
 }
 
 /// The pushed routes whose stored credential stays. Refuses, for good, each login that would replace

@@ -5,7 +5,6 @@
 
 mod catalogue;
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use latch_kernel::RouteKey;
@@ -19,6 +18,7 @@ use crate::custody::{OAuthStaticConfig, is_yes};
 use crate::presets::{PresetRegistry, base_url_env};
 use crate::safe_http::validate_outbound_url;
 use crate::store::{Store, StoreError};
+use crate::tool_rules::marked_mcp;
 use catalogue::{Service, SignIn, Source};
 
 pub(crate) use catalogue::is_bundled;
@@ -262,30 +262,16 @@ fn route_of(service: &Service, sign_in: SignIn) -> RouteConfig {
         SignIn::Oauth => "oauth2",
         SignIn::None => "http",
     };
-    RouteConfig {
-        kind: kind.to_owned(),
-        description: service.description.clone(),
-        url: Some(service.url.to_string()),
-        command: None,
-        args: Vec::new(),
-        cwd: None,
-        lifecycle: "on-demand".to_owned(),
-        blocked_tools: Vec::new(),
-        gate_tools: service.gate_tools.clone(),
-        ungated_operations: BTreeMap::new(),
-        ungated_listing: BTreeSet::new(),
-        ungated_limits: BTreeMap::new(),
-        allow_destructive: false,
-        require_env: Vec::new(),
-        oauth: service.scopes.as_ref().map(|scopes| OAuthStaticConfig {
-            requested_scope: Some(scopes.join(" ")),
-            ..OAuthStaticConfig::default()
-        }),
-        actions: BTreeMap::new(),
-        silence_secs: None,
-        lease_channel: false,
-        argument_rules: Vec::new(),
-    }
+    let url = service.url.as_str();
+    let mut route = RouteConfig::at(kind, url.to_owned());
+    route.mcp = marked_mcp(None, kind, url);
+    route.description = service.description.clone();
+    route.gate_tools = service.gate_tools.clone();
+    route.oauth = service.scopes.as_ref().map(|scopes| OAuthStaticConfig {
+        requested_scope: Some(scopes.join(" ")),
+        ..OAuthStaticConfig::default()
+    });
+    route
 }
 
 fn same(a: &RouteConfig, b: &RouteConfig) -> bool {

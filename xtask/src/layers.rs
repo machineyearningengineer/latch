@@ -11,6 +11,7 @@ const LAYERS: &[&str] = &[
     "secret",
     "action_card",
     "argument_config",
+    "tool_rules",
     "body",
     "open_limit",
     "presets",
@@ -44,12 +45,13 @@ const LAYERS: &[&str] = &[
     "web_intake",
     "local_clone",
     "peer_transfer",
+    "home",
     "cli",
 ];
 
 /// Upward imports that are still there: the file, what it uses, and why. Only ever remove from it,
 /// and lower its length.
-const STILL_UPWARD: [(&str, &str, &str); 9] = [
+const STILL_UPWARD: [(&str, &str, &str); 3] = [
     (
         "clock.rs",
         "custody",
@@ -61,39 +63,9 @@ const STILL_UPWARD: [(&str, &str, &str); 9] = [
         "a login tells the running daemon of its new URL before it stores the token",
     ),
     (
-        "daemon/update.rs",
-        "mcp_serve",
-        "`STATE_FORM` is in mcp_serve/handover.rs",
-    ),
-    (
         "gate.rs",
         "pipe",
         "a wait pauses the script's time limit and tells the agent, both kept in pipe/mcp",
-    ),
-    (
-        "local_clone.rs",
-        "peer_transfer",
-        "a clone is sent by peer_transfer, which reads and writes the clone",
-    ),
-    (
-        "pipe/mcp/call.rs",
-        "mcp_serve",
-        "the tool catalog is in mcp_serve/catalog.rs",
-    ),
-    (
-        "pipe/mcp/eval_host.rs",
-        "mcp_serve",
-        "the tool catalog and schema check are in mcp_serve",
-    ),
-    (
-        "pipe/mcp/mod.rs",
-        "mcp_serve",
-        "the tool catalog is in mcp_serve/catalog.rs",
-    ),
-    (
-        "trust.rs",
-        "mcp_serve",
-        "`VirtualTool`, a setting of latch.toml, is in mcp_serve/surface.rs",
     ),
 ];
 
