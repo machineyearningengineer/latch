@@ -250,25 +250,47 @@ async fn a_hub_that_was_put_back_is_sent_no_raw_call() {
         "{why}"
     );
     assert_eq!(upstream.seen().len(), before);
-    let log = r#"{"at":1,"method":"tools/call"}"#;
-    let gzip = [("content-encoding", "gzip")];
-    let plain = r#"{"model":"m"}"#;
-    for (headers, body) in [(&[][..], log), (&[], plain), (&gzip, "zip")] {
-        let post = http::Method::POST;
-        let (status, why) = laptop.send(post, "/v1/x", headers, body).await;
-        assert_eq!(status, 200, "{why}");
-        assert_eq!(upstream.seen().pop().unwrap().body, body);
+    let bare = look.replace(r#""jsonrpc":"2.0","#, "");
+    let bom = format!("\u{feff}{look}");
+    let log = r#"{"at":1,"jsonrpc":"2.0","method":"tools/call"}"#;
+    let gzip = ("content-encoding", "gzip");
+    let text = ("content-type", "text/plain");
+    let form = ("content-type", "application/x-www-form-urlencoded");
+    let named = ("mcp-method", "tools/call");
+    // What an updated Hub refuses too where the route has tools.
+    let unclear = [
+        ("/", None, log),
+        ("/", Some(gzip), "zip"),
+        ("/", Some(text), "[INFO] started"),
+        ("/", Some(text), &bom),
+        ("/", Some(form), "method=tools%2Fcall&name=look"),
+        ("/", Some(named), ""),
+        ("/?method=tools%2Fcall&name=look", None, ""),
+    ];
+    let post = async |(path, header, body): (&str, Option<(&str, &str)>, &str)| {
+        let headers = header.as_slice();
+        laptop.send(http::Method::POST, path, headers, body).await
+    };
+    for sent in unclear
+        .into_iter()
+        .chain([("/v1/x", None, r#"{"model":"m"}"#)])
+    {
+        let (status, why) = post(sent).await;
+        assert_eq!(status, 200, "{sent:?}: {why}");
+        let got = upstream.seen().pop().unwrap();
+        assert_eq!((got.path, &*got.body), (format!("/api{}", sent.0), sent.2));
     }
 
     // Where the route is known to have tools, nothing goes that could hide a call.
     route("/mcp").await;
     let before = upstream.seen().len();
-    let bare = look.replace(r#""jsonrpc":"2.0","#, "");
-    for (headers, body) in [(&[][..], log), (&[], &bare), (&gzip, "zip")] {
-        let post = http::Method::POST;
-        let (status, why) = laptop.send(post, "/", headers, body).await;
-        assert_eq!(status, 403, "{why}");
+    for sent in unclear.into_iter().chain([("/", None, &*bare)]) {
+        let (status, why) = post(sent).await;
+        assert_eq!(status, 403, "{sent:?}: {why}");
+        assert!(why.contains("Update latch there"), "{why}");
     }
+    let list = r#"{"id":1,"jsonrpc":"2.0","method":"tools/list"}"#;
+    assert_eq!(post(("/", None, list)).await.0, 200);
     assert_eq!(upstream.seen().len(), before);
     let _ = std::fs::remove_dir_all(&team.tmp);
 }

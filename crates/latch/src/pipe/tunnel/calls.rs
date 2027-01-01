@@ -37,7 +37,8 @@ impl Sender<'_> {
         headers: HeaderMap,
         body: Bytes,
     ) -> Result<Response<Incoming>, Refused> {
-        let looks = looks(&headers, &body);
+        let query = route_path.split_once('?').map(|(_, query)| query);
+        let looks = looks(query, &headers, &body);
         let body = (!body.is_empty()).then_some(body);
         if looks != Looks::Harmless {
             let at = format!("{HUB_CALL_PATH}{route_path}");

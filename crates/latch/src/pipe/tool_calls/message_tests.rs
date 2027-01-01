@@ -220,30 +220,49 @@ fn a_call_without_jsonrpc_is_uncertain() {
     assert!(with(bare, Care::Strict).unwrap().unwrap().certain);
 }
 
+/// Before its route is known, a request is harmless only if a strict route takes it for no call.
 #[test]
-fn what_a_lenient_server_might_call_is_not_harmless() {
+fn what_a_strict_route_refuses_is_not_harmless() {
     let json = ("content-type", "application/json");
+    let text = ("content-type", "text/plain");
     let gzip = ("content-encoding", "gzip");
     let rpc = r#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"send"}}"#;
     let bare = rpc.replace("\"jsonrpc\":\"2.0\",", "");
-    for (pairs, body, want) in [
-        (vec![json], rpc, Looks::Call),
-        (vec![], rpc, Looks::Call),
-        (vec![json, gzip], rpc, Looks::Call),
-        (vec![json], &*bare, Looks::Unsure),
-        (vec![json, gzip], "zip", Looks::Unsure),
-        (vec![json], "{'a':1}", Looks::Unsure),
+    let bom = format!("\u{feff}{rpc}");
+    let wide: String = rpc.chars().flat_map(|c| [c, '\0']).collect();
+    let named = ("mcp-method", "tools/call");
+    let list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+    for (query, pairs, body, want) in [
+        (None, vec![json], rpc, Looks::Call),
+        (None, vec![], rpc, Looks::Call),
+        (None, vec![json, gzip], rpc, Looks::Call),
+        (None, vec![json], &*bare, Looks::Unsure),
+        (None, vec![json, gzip], "zip", Looks::Unsure),
+        (None, vec![json], "{'a':1}", Looks::Unsure),
+        (None, vec![text], "[INFO] a", Looks::Unsure),
+        (None, vec![text], &*bom, Looks::Unsure),
+        (None, vec![text], &*wide, Looks::Unsure),
+        (None, vec![], "method=tools%2Fcall&name=send", Looks::Unsure),
+        (None, vec![named], "", Looks::Unsure),
+        (Some("method=tools%2Fcall"), vec![], "", Looks::Unsure),
+        (Some("method=tools/call"), vec![json], list, Looks::Unsure),
+        (Some("session=1"), vec![], "", Looks::Harmless),
+        (None, vec![json], list, Looks::Harmless),
         (
-            vec![("content-type", "text/plain")],
-            "[INFO] a",
+            None,
+            vec![json],
+            r#"{"input":"tools/call"}"#,
             Looks::Harmless,
         ),
-        (vec![json], r#"{"input":"tools/call"}"#, Looks::Harmless),
-        (vec![json, gzip], "", Looks::Harmless),
+        (None, vec![json, gzip], "", Looks::Harmless),
     ] {
-        assert!(
-            looks(&headers(&pairs), body.as_bytes()) == want,
-            "{pairs:?} {body}"
+        let (headers, bytes) = (headers(&pairs), Bytes::from(body.to_owned()));
+        assert_eq!(
+            looks(query, &headers, &bytes),
+            want,
+            "{query:?} {pairs:?} {body}"
         );
+        let strict = read(query, &headers, &bytes, Care::Strict);
+        assert_eq!(matches!(strict, Ok(None)), want == Looks::Harmless);
     }
 }

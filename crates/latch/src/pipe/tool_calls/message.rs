@@ -7,7 +7,7 @@
 use std::fmt;
 
 use bytes::Bytes;
-use http::{HeaderMap, HeaderValue, StatusCode};
+use http::{HeaderMap, StatusCode};
 use latch_kernel::ToolName;
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -50,7 +50,16 @@ pub(super) fn read(
     body: &Bytes,
     care: Care,
 ) -> Result<Option<ToolCall>, Refused> {
-    let found = scan(body).unwrap_or_default();
+    read_as(scan(body).unwrap_or_default(), query, headers, body, care)
+}
+
+fn read_as(
+    found: Found,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    body: &[u8],
+    care: Care,
+) -> Result<Option<ToolCall>, Refused> {
     if care == Care::Plain {
         if !found.rpc {
             return Ok(if found.call { uncertain(body) } else { None });
@@ -96,31 +105,24 @@ fn uncertain(body: &[u8]) -> Option<ToolCall> {
     })
 }
 
-/// What a body looks like before its route is known.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// What a request looks like before its route is known.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Looks {
-    /// No MCP server finds a call in it.
+    /// It may pass on any route.
     Harmless,
-    /// A lenient one might: it is encoded, JSON that latch can't read, or a call in some other
-    /// form than JSON-RPC.
+    /// A route with tools refuses it, or finds a call in it.
     Unsure,
     Call,
 }
 
-pub(crate) fn looks(headers: &HeaderMap, body: &[u8]) -> Looks {
-    if body.is_empty() {
-        return Looks::Harmless;
+pub(crate) fn looks(query: Option<&str>, headers: &HeaderMap, body: &[u8]) -> Looks {
+    let found = scan(body).unwrap_or_default();
+    if found.rpc {
+        return Looks::Call;
     }
-    let json = |kind: &HeaderValue| kind.to_str().is_ok_and(|kind| fold(kind).contains("json"));
-    let unsure = match scan(body) {
-        Some(found) if found.rpc => return Looks::Call,
-        Some(found) => found.call,
-        None => headers.get_all("content-type").iter().any(json),
-    };
-    if unsure || unencoded(headers).is_err() {
-        Looks::Unsure
-    } else {
-        Looks::Harmless
+    match read_as(found, query, headers, body, Care::Strict) {
+        Ok(None) => Looks::Harmless,
+        _ => Looks::Unsure,
     }
 }
 
