@@ -11,6 +11,7 @@ mod inbox;
 mod login_args;
 mod m2;
 mod mcp;
+mod new_urls;
 mod oidc;
 mod pair_args;
 mod relay;
