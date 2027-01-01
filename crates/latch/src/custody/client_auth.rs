@@ -23,6 +23,63 @@ const BASIC: &str = "client_secret_basic";
 /// Longest part of a provider's own error text that latch repeats.
 const MAX_ERROR_CHARS: usize = 300;
 
+/// What a token endpoint's error code says is at fault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Fault {
+    /// Only a new login helps, not another try.
+    Login,
+    /// The request or the provider, which says nothing about the login.
+    Request,
+    Unclear,
+}
+
+/// The error codes latch knows, in lower case: AWS writes some of its codes in capitals. They
+/// are those of OAuth (RFC 6749, 6750, 8628 and 8707) and OpenID Connect, all that AWS lists for
+/// its sign-in service, and the common ones of GitHub, Google and Slack.
+const CODES: &[(&str, Fault)] = &[
+    ("invalid_grant", Fault::Login),
+    ("invalid_client", Fault::Login),
+    ("unauthorized_client", Fault::Login),
+    ("invalid_refresh_token", Fault::Login),
+    ("invalid_client_id", Fault::Login),
+    ("bad_client_secret", Fault::Login),
+    ("token_expired", Fault::Login),
+    ("token_revoked", Fault::Login),
+    ("user_credentials_changed", Fault::Login),
+    ("invalid_request", Fault::Request),
+    ("invalid_scope", Fault::Request),
+    ("invalid_target", Fault::Request),
+    ("unsupported_grant_type", Fault::Request),
+    ("server_error", Fault::Request),
+    ("temporarily_unavailable", Fault::Request),
+    ("service_unavailable", Fault::Request),
+    ("slow_down", Fault::Request),
+    ("rate_exceeded", Fault::Request),
+    ("access_denied", Fault::Unclear),
+    ("account_inactive", Fault::Unclear),
+    ("admin_policy_enforced", Fault::Unclear),
+    ("authcode_expired", Fault::Unclear),
+    ("bad_refresh_token", Fault::Unclear),
+    ("conflict", Fault::Unclear),
+    ("consent_required", Fault::Unclear),
+    ("expired_token", Fault::Unclear),
+    ("fatal_error", Fault::Unclear),
+    ("incorrect_client_credentials", Fault::Unclear),
+    ("insufficient_permissions", Fault::Unclear),
+    ("insufficient_scope", Fault::Unclear),
+    ("interaction_required", Fault::Unclear),
+    ("internal_error", Fault::Unclear),
+    ("internal_failure", Fault::Unclear),
+    ("invalid_auth", Fault::Unclear),
+    ("invalid_token", Fault::Unclear),
+    ("login_required", Fault::Unclear),
+    ("org_internal", Fault::Unclear),
+    ("rate_limit_exceeded", Fault::Unclear),
+    ("ratelimited", Fault::Unclear),
+    ("resource_not_found", Fault::Unclear),
+    ("service_quota_exceeded", Fault::Unclear),
+];
+
 /// Where a static client's secret came from, for the hint when the provider refuses it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SecretSource {
@@ -230,19 +287,11 @@ impl TokenError {
         })
     }
 
-    /// Whether only a new login helps, not another try.
-    pub(crate) fn needs_login(&self) -> bool {
-        matches!(
-            self.error.as_str(),
-            "invalid_grant"
-                | "invalid_client"
-                | "unauthorized_client"
-                | "invalid_refresh_token"
-                | "invalid_client_id"
-                | "bad_client_secret"
-                | "token_expired"
-                | "token_revoked"
-        )
+    /// The provider's error code as latch's own list has it, and what is at fault. None for a code
+    /// latch doesn't know, which may hold what the provider was sent.
+    pub(crate) fn code(&self) -> Option<(&'static str, Fault)> {
+        let known = |(code, _): &&(&str, Fault)| self.error.eq_ignore_ascii_case(code);
+        CODES.iter().find(known).copied()
     }
 
     /// The provider's words, without the client's secret or any of `others`, in any form they
@@ -325,7 +374,7 @@ mod tests {
             r#"{"error":"invalid_client","error_description":"bad \u001b[31mhush-1"}"#,
         )
         .unwrap();
-        assert!(err.needs_login());
+        assert_eq!(err.code(), Some(("invalid_client", Fault::Login)));
         assert_eq!(
             err.describe("id", Some("hush-1"), &[""]),
             "invalid_client: bad [31m[redacted]"
@@ -349,6 +398,6 @@ mod tests {
         assert!(TokenError::parse(r#"{"error":"invalid_grant","access_token":""}"#).is_some());
         assert!(TokenError::parse("<html>").is_none());
         let busy = TokenError::parse(r#"{"ok":false,"error":"ratelimited"}"#).unwrap();
-        assert!(!busy.needs_login());
+        assert_eq!(busy.code(), Some(("ratelimited", Fault::Unclear)));
     }
 }

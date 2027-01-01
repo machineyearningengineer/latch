@@ -132,6 +132,7 @@ fn seed_local_oauth_route(
         token_endpoint: "https://api.linear.app/oauth/token".to_owned(),
         token_endpoint_auth_method: "none".to_owned(),
         issuer: "https://linear.app".to_owned(),
+        resource: None,
     };
     let json = serde_json::to_vec(&token_set).unwrap();
     let ct = mk.seal(&acct.id, &json).unwrap();

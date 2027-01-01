@@ -586,8 +586,10 @@ async fn exchange_authorization_code(
             "token exchange failed (HTTP {status}){detail}"
         )));
     }
-    let parsed: TokenEndpointResponse = serde_json::from_str(&raw_body)
-        .map_err(|e| CustodyError::OAuth(format!("token JSON parse failed: {e}")))?;
+    // A parser's error can quote the answer, and so a token in it.
+    let parsed: TokenEndpointResponse = serde_json::from_str(&raw_body).map_err(|_| {
+        CustodyError::OAuth("the provider's answer to the sign-in can't be read".to_owned())
+    })?;
 
     let now_ms = now_unix_ms();
     let expires_at_ms = parsed
@@ -605,6 +607,7 @@ async fn exchange_authorization_code(
         token_endpoint: token_endpoint.to_owned(),
         token_endpoint_auth_method: auth_method.to_owned(),
         issuer: issuer.to_owned(),
+        resource: Some(resource_url.to_owned()),
     })
 }
 

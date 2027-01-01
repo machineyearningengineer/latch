@@ -358,6 +358,7 @@ async fn http_proxy_oauth2_bearer_and_hub_gating_402_budget_attenuation_grant_e2
             expires_at_ms: Some(now_unix_ms() + 3_600_000),
             scope: None,
             issuer: format!("http://{upstream_addr}"),
+            resource: None,
             token_endpoint: format!("http://{upstream_addr}/token"),
             client_id: "test-client".to_owned(),
             client_secret: None,

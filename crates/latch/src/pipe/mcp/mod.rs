@@ -502,6 +502,7 @@ impl McpRouter {
                     Err(McpError::Unauthorized) => {
                         return Err(McpError::Custody(CustodyError::AuthRequired {
                             route_key: route.to_owned(),
+                            why: None,
                         }));
                     }
                     Err(err) => return Err(err),
@@ -614,6 +615,7 @@ impl McpRouter {
                     Err(McpError::Unauthorized) => {
                         Err(McpError::Custody(CustodyError::AuthRequired {
                             route_key: route.as_str().to_owned(),
+                            why: None,
                         }))
                     }
                     Err(err) => Err(err),

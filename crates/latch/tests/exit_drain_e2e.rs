@@ -123,6 +123,7 @@ fn log_in(env: &Env, origin: &str) -> impl Fn() -> String + use<> {
         token_endpoint: format!("{origin}/token"),
         token_endpoint_auth_method: "none".to_owned(),
         issuer: origin.to_owned(),
+        resource: None,
     };
     let sealed = key
         .seal(&account, &serde_json::to_vec(&tokens).unwrap())
