@@ -92,6 +92,8 @@ async fn a_login_names_the_resource_as_the_server_does() {
         ("/", true),
         ("/mc", false),
         ("/other", false),
+        ("/mcp?tenant=b", false),
+        ("/mcp#part", false),
         ("https://elsewhere.example/mcp", false),
     ] {
         let p = provider(Rules {

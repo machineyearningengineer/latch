@@ -42,7 +42,8 @@ pub struct DiscoveredOAuth {
 
 #[derive(Debug, Deserialize)]
 struct ProtectedResourceMeta {
-    resource: Option<String>,
+    /// Text, by the standard. Anything else must not cost the sign-in server named beside it.
+    resource: Option<serde_json::Value>,
     authorization_servers: Option<Vec<String>>,
     scopes_supported: Option<Vec<String>>,
 }
@@ -119,7 +120,10 @@ pub async fn discover_oauth(
                 prm_scopes = scopes;
             }
             if auth_server_issuer.is_some() {
-                resource = meta.resource.filter(|r| covers(r, &parsed_resource));
+                let name = meta.resource.as_ref().and_then(|r| r.as_str());
+                resource = name
+                    .filter(|r| covers(r, &parsed_resource))
+                    .map(str::to_owned);
                 break;
             }
         }
@@ -183,11 +187,16 @@ pub async fn discover_oauth(
 }
 
 /// Whether `resource`, as a server names itself, is `url` or a parent of it on the same origin.
-/// Any other name could ask for a token meant for somewhere else.
+/// Any other name could ask for a token meant for somewhere else. So could one with a query the
+/// URL doesn't have. A name has no user info, nor a fragment (RFC 8707).
 fn covers(resource: &str, url: &Url) -> bool {
     Url::parse(resource).is_ok_and(|r| {
         let parent = r.path().trim_end_matches('/');
         r.origin() == url.origin()
+            && r.username().is_empty()
+            && r.password().is_none()
+            && r.fragment().is_none()
+            && (r.query().is_none() || r.query() == url.query())
             && url
                 .path()
                 .strip_prefix(parent)
@@ -706,4 +715,47 @@ pub fn now_unix_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// A server's name for itself is used for the route it covers, and only then.
+    #[test]
+    fn a_name_covers_its_url_and_what_is_below_it() {
+        let url = Url::parse("https://h.example/a/mcp?oauth=initialize").unwrap();
+        for (name, used) in [
+            ("https://h.example/a/mcp", true),
+            ("https://h.example/a/mcp/", true),
+            ("https://h.example/a/mcp?oauth=initialize", true),
+            ("https://h.example", true),
+            ("https://h.example/a/mc", false),
+            ("https://h.example/a/mcp/../../b", false),
+            ("https://h.example:8443/a/mcp", false),
+            ("http://h.example/a/mcp", false),
+            ("https://h.example@evil.example/a/mcp", false),
+            ("https://h.example/a/mcp?tenant=b", false),
+            ("https://h.example/a/mcp#part", false),
+            ("https://user@h.example/a/mcp", false),
+            ("https://:word@h.example/a/mcp", false),
+            ("a/mcp", false),
+        ] {
+            assert_eq!(covers(name, &url), used, "{name}");
+        }
+    }
+
+    /// A name that is not text is left out, and the sign-in server beside it is still found.
+    #[test]
+    fn a_name_that_is_not_text_costs_nothing_else() {
+        for name in [r#"["https://h.example/mcp"]"#, "7", "{}", "null"] {
+            let meta = format!(
+                r#"{{"resource": {name}, "authorization_servers": ["https://as.example"]}}"#
+            );
+            let meta: ProtectedResourceMeta = serde_json::from_str(&meta).unwrap();
+            assert_eq!(meta.authorization_servers.unwrap(), ["https://as.example"]);
+            assert!(meta.resource.is_none_or(|r| r.as_str().is_none()), "{name}");
+        }
+    }
 }
