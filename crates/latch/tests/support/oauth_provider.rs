@@ -51,6 +51,8 @@ pub struct Rules {
     pub wants_resource: bool,
     /// Gives no refresh token.
     pub no_refresh_token: bool,
+    /// The body of every answer to a sign-in.
+    pub on_sign_in: Option<&'static str>,
     /// The status and body of every answer to a refresh.
     pub on_refresh: Option<(u16, &'static str)>,
     /// Hangs up in the middle of the body of `on_refresh`.
@@ -180,7 +182,7 @@ pub async fn provider(rules: Rules) -> Provider {
                     let sent = form.get("client_secret").cloned().unwrap_or_default();
                     let refresh = form["grant_type"] == "refresh_token";
                     let on_refresh = match rules.on_refresh {
-                        _ if !refresh => None,
+                        _ if !refresh => rules.on_sign_in.map(|body| (200, body)),
                         None if rules.wants_resource && !form.contains_key("resource") => {
                             Some((400, r#"{"error":"INVALID_REQUEST"}"#))
                         }

@@ -11,6 +11,8 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - A login is renewed for the server it was made for: each refresh now names it (RFC 8707 `resource`), as the MCP specification asks and as the sign-in already did. A login from an earlier version is renewed as before, without the name. Sign in again to add it.
 - A login that can't be renewed says why, in the error, the daemon's log and `latch doctor`: the provider's error code if latch knows it, that the provider gave no refresh token, or that it can't be reached. Before, most refusals were only "authentication required", with nothing in the log.
 - A refresh that the provider refuses as a bad request (such as `invalid_request`), or doesn't answer, no longer counts as a lost login. Such a call now exits with 1, not 10.
+- A login is kept when latch can't read what the provider says of a new token besides the token itself, such as its life or scope. Before, such a refresh failed after the provider had used up the old refresh token, so the login was lost. A life written as `"3600"` or `3600.0` is now read, an absurdly long one no longer makes a token look expired, and an empty new refresh token no longer replaces the stored one.
+- A Hub workload whose `ttl_secs` is too large to count gets the default of 15 minutes.
 - Calls to an HTTP MCP server number their requests within 32 bits. AWS answered larger numbers under a different one, so every AWS tool call ended as "Outcome unknown", though AWS had run it.
 
 ## [0.4.0] - 2027-01-01

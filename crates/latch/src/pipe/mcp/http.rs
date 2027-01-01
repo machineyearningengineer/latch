@@ -263,8 +263,8 @@ impl HttpMcpClient {
                             .await;
                         // The call's answer stands: a failed refresh only means the next call
                         // asks again. Why it failed says more than that a login is needed.
-                        if let Err(McpError::Custody(err)) = refreshed {
-                            return Err(McpError::Custody(err));
+                        if let Err(err @ (McpError::Custody(_) | McpError::Store(_))) = refreshed {
+                            return Err(err);
                         }
                     }
                     // Not resent: the refresh readies the next call, and the agent learns to log in.

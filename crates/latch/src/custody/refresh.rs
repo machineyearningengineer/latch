@@ -6,15 +6,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde::Deserialize;
 use url::Url;
 use zeroize::Zeroizing;
 
-use crate::custody::client_auth::{TokenError, non_empty_token, token_request};
+use crate::custody::client_auth::{RefreshResponse, TokenError, token_request};
 use crate::custody::crypto::MasterKey;
 use crate::custody::http::{build_safe_client, validate_outbound_url};
 use crate::custody::moving::settle_command;
-use crate::custody::oauth::now_unix_ms;
+use crate::custody::oauth::{expires_at_ms, now_unix_ms};
 use crate::custody::{CustodyError, NotRenewed, OAuthTokenSet, renewal};
 use crate::secret::SecretBytes;
 use crate::store::{CasOutcome, SealedSecretRow, Store};
@@ -31,16 +30,6 @@ pub(super) const LOCK_RETRY: Duration = Duration::from_millis(25);
 /// How long a stopping process waits for refreshes already sent: past the request's own
 /// timeout, with room for the address check before it and the store after it.
 pub const REFRESH_DRAIN: Duration = Duration::from_secs(45);
-
-#[derive(Deserialize)]
-struct RefreshResponse {
-    #[serde(deserialize_with = "non_empty_token")]
-    access_token: String,
-    refresh_token: Option<String>,
-    expires_in: Option<u64>,
-    token_type: Option<String>,
-    scope: Option<String>,
-}
 
 /// How long a request waits for a refresh or a move of its token that is under way: past the
 /// provider's time to answer, so that a slow refresh is waited for.
@@ -444,20 +433,16 @@ async fn execute_refresh(
         return Err(renewal::refused(route_key, status, refusal.as_ref()));
     }
     // A parser's error can quote the answer, and so a token in it.
-    let parsed: RefreshResponse =
-        serde_json::from_str(&raw_body).map_err(|_| not_renewed(NotRenewed::Unusable))?;
-
-    let now_ms = now_unix_ms();
-    let expires_at_ms = parsed
-        .expires_in
-        .map(|secs| now_ms.saturating_add(i64::try_from(secs).unwrap_or(3600) * 1000));
+    let parsed =
+        RefreshResponse::parse(&raw_body).map_err(|_| not_renewed(NotRenewed::Unusable))?;
 
     let tokens = OAuthTokenSet {
         access_token: parsed.access_token,
         refresh_token: parsed
             .refresh_token
+            .filter(|token| !token.is_empty())
             .or_else(|| current.refresh_token.clone()),
-        expires_at_ms,
+        expires_at_ms: parsed.expires_in.map(expires_at_ms),
         token_type: parsed
             .token_type
             .unwrap_or_else(|| current.token_type.clone()),

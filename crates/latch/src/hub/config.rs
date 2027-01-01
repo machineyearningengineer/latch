@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::argument_config::{ArgumentRuleConfig, compile_rules, rules_or_refusal};
+use crate::custody::oauth::now_unix_ms;
 use latch_kernel::{
     CanonicalPath, HttpMethod, MethodMatcher, Policy, PolicyLayer, PolicyRule, RouteKey,
     RouteMatcher, RuleMatcher, ToolMatcher, Verdict,
@@ -216,6 +217,17 @@ pub struct HubWorkloadConfig {
 
 fn default_ci_ttl_secs() -> u64 {
     900
+}
+
+impl HubWorkloadConfig {
+    /// How long its lease lasts, in milliseconds. One too long to count gets the default.
+    pub(crate) fn ttl_ms(&self) -> i64 {
+        let ms = |secs: u64| i64::try_from(secs).ok()?.checked_mul(1_000);
+        ms(self.ttl_secs)
+            .filter(|ms| now_unix_ms().checked_add(*ms).is_some())
+            .or_else(|| ms(default_ci_ttl_secs()))
+            .unwrap_or(0)
+    }
 }
 
 /// Inbound signed webhook bridge rule (`[[webhooks]]`).
@@ -481,6 +493,25 @@ impl HubConfig {
 mod tests {
     use super::*;
     use latch_kernel::{EvalContext, RequestTarget, ToolAnnotations, ToolName};
+
+    #[test]
+    fn a_lease_too_long_to_count_gets_the_default() {
+        for (secs, ms) in [
+            (600, 600_000),
+            (9_000_000_000_000_000, 9_000_000_000_000_000_000),
+            // It has an end only without the time it starts at.
+            (9_223_372_036_854_775, 900_000),
+            (10_000_000_000_000_000, 900_000),
+            (i64::MAX as u64, 900_000),
+        ] {
+            let toml = format!(
+                "[[workloads]]\nname = \"w\"\nissuer = \"i\"\naudience = \"a\"\n\
+                 repository_id = \"1\"\nworkflow_ref = \"r\"\nttl_secs = {secs}"
+            );
+            let cfg: HubConfig = toml::from_str(&toml).unwrap();
+            assert_eq!(cfg.workloads[0].ttl_ms(), ms, "{secs}");
+        }
+    }
 
     #[test]
     fn a_blocked_tool_that_reads_two_ways_is_blocked_both_ways() {
