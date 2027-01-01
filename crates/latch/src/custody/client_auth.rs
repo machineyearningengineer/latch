@@ -316,6 +316,10 @@ struct NewTokens {
 
 impl RefreshResponse {
     pub(super) fn parse(body: &str) -> serde_json::Result<Self> {
+        // A list would be read as the fields in their order, and replace a login that works.
+        if !body.trim_start().starts_with('{') {
+            return Err(serde_json::Error::custom("not an object"));
+        }
         serde_json::from_str(body).or_else(|_| {
             let new: NewTokens = serde_json::from_str(body)?;
             Ok(Self {

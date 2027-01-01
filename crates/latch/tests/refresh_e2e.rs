@@ -430,6 +430,26 @@ async fn an_empty_new_refresh_token_does_not_replace_the_stored_one() {
     assert_eq!(stored.as_deref(), Some("rt-1"));
 }
 
+/// A list holds no tokens, whatever its items are.
+#[tokio::test]
+async fn a_list_is_not_read_as_new_tokens() {
+    for said in [
+        r#"["invalid_grant","gone"]"#,
+        r#" ["at-9","rt-9",3600,"Bearer","s"]"#,
+    ] {
+        let p = provider(Rules {
+            on_refresh: Some((200, said)),
+            ..Rules::default()
+        })
+        .await;
+        let m = machine(&p, "/mcp");
+        m.login(&p, None, None).await.unwrap();
+        assert!(m.refresh().await.is_err(), "{said}");
+        let stored = m.tokens().unwrap().refresh_token;
+        assert_eq!(stored.as_deref(), Some("rt-1"), "{said}");
+    }
+}
+
 /// A parser's error quotes what it can't read.
 #[tokio::test]
 async fn a_sign_in_answer_that_cannot_be_read_is_not_quoted() {
