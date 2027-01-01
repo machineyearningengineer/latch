@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 use crate::custody::client_auth::{TokenError, non_empty_token, token_request};
 use crate::custody::crypto::MasterKey;
 use crate::custody::http::{build_safe_client, validate_outbound_url};
-use crate::custody::moving::settle_command;
+use crate::custody::moving::how_to_settle;
 use crate::custody::oauth::now_unix_ms;
 use crate::custody::{CustodyError, OAuthTokenSet};
 use crate::secret::SecretBytes;
@@ -348,7 +348,7 @@ fn no_token(store: &Store, account_id: [u8; 16], route_key: &str) -> CustodyErro
     let route_key = route_key.to_owned();
     match store.fence_of(account_id) {
         Ok(Some(fence)) => CustodyError::Held {
-            settle: settle_command(&fence.destination, &route_key),
+            settle: how_to_settle(store, &fence, &route_key),
             route_key,
         },
         Ok(None) => CustodyError::AuthRequired { route_key },

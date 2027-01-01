@@ -16,6 +16,7 @@ pub mod daemon;
 mod daemon_lock;
 pub mod gate;
 pub mod grant_bundle;
+pub(crate) mod home;
 pub mod hub;
 pub mod import;
 pub mod local_clone;

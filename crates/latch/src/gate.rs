@@ -280,6 +280,8 @@ impl GateBroker {
         request_digest: [u8; 32],
         display_summary: &str,
     ) -> Result<(), GateError> {
+        // Nobody could approve it: say so now, and not when the wait is over.
+        crate::store::home::ensure_enrolled(Some(&self.db_path))?;
         let now_ms = now_unix_ms();
         Store::open(&self.db_path)?
             .create_or_get_gate(

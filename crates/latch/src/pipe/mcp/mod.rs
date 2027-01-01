@@ -4,6 +4,7 @@ mod call;
 pub(crate) mod caller_meta;
 #[cfg(test)]
 mod catalog_tests;
+pub(crate) mod definition;
 mod discovery;
 pub mod eval;
 mod eval_host;
@@ -16,6 +17,7 @@ pub mod protocol;
 mod revoke;
 #[cfg(test)]
 mod revoke_tests;
+pub(crate) mod schema;
 pub mod session;
 pub mod stdio;
 pub mod tasks;
@@ -89,6 +91,9 @@ pub enum McpError {
     /// The call was never sent.
     #[error("config error: route revoked or reloaded during request")]
     RouteRevoked,
+    /// The logins are on another machine. Nothing ran.
+    #[error("{0}")]
+    Home(String),
 }
 
 /// Summary row for a configured route (`latch mcp list` / `latch top`).
@@ -280,6 +285,10 @@ impl McpRouter {
     /// stdio servers stay in the command's process group: Ctrl-C and a closed terminal stop them
     /// too, and one may ask on the terminal.
     pub fn new(paths: StatePaths, master_key: MasterKey) -> Result<Arc<Self>, McpError> {
+        // Nothing here answers in home's place.
+        if let Some(why) = crate::store::home::elsewhere(&paths.root) {
+            return Err(McpError::Home(why));
+        }
         let gates = GateBroker::new(paths.db_file.clone());
         Self::build(paths, master_key, gates, false)
     }
@@ -351,6 +360,11 @@ impl McpRouter {
             });
         }
         Ok(router)
+    }
+
+    /// Fails once home is another machine, which this router may have been started before.
+    pub(crate) fn ensure_home(&self) -> Result<(), McpError> {
+        crate::store::home::refuse(&self.paths.root).map_or(Ok(()), |why| Err(McpError::Home(why)))
     }
 
     /// Returns the MCP `events` extension hub.
@@ -648,7 +662,7 @@ impl McpRouter {
     /// All compact definitions before session narrowing.
     #[must_use]
     pub fn compact_tool_schemas() -> Vec<McpToolDef> {
-        crate::mcp_serve::catalog::compact_definitions()
+        crate::pipe::mcp::definition::compact_definitions()
     }
 
     /// A route's settings, its catalog entry, and what changes once it is revoked after this.
@@ -675,7 +689,9 @@ impl McpRouter {
         Ok((route_cfg, slot, revoked))
     }
 
+    /// Has the next listing of `route` ask its server, whatever was kept of an earlier one.
     pub(crate) async fn refresh_catalog(&self, route: &str) {
+        self.stdio_pool.forget_tools(route);
         let entries: Vec<_> = {
             let catalog = self.catalog.lock().await;
             let of_route = catalog.iter().filter(|((r, _), _)| r == route);

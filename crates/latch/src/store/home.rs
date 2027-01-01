@@ -1,0 +1,231 @@
+//! Home: the one machine that holds the logins agents on other machines use (`latch home`).
+//!
+//! Another machine reaches it over SSH and keeps no login or key (`crate::home`).
+//!
+//! `home.json` in the state directory says where home is, if not here. `home-shared` says that
+//! other machines have used the logins here, so that every approval needs an enrolled key.
+
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+use latch_kernel::brand::APP_NAME;
+use serde::{Deserialize, Serialize};
+
+use super::home_move::{Phase, Record};
+use super::{Store, StoreError, presence};
+
+const FILE: &str = "home.json";
+const SHARED: &str = "home-shared";
+/// The directory of the sockets that lead to home, apart from the daemon's lock, which says
+/// nothing about home.
+pub(crate) const LINKS: &str = "home";
+
+/// The code of an error about home itself: nothing ran, here or there.
+pub(crate) const CODE: &str = "home";
+
+/// Where home is, if not here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "home", rename_all = "kebab-case")]
+pub(crate) enum Home {
+    /// Its agents use the logins on another machine.
+    At {
+        /// The SSH destination, as a person typed it.
+        ssh: String,
+        /// That machine's [`Store::machine_id`].
+        machine_id: String,
+    },
+    /// Its logins moved to a machine it has no SSH destination for.
+    Moved { to: String, machine_id: String },
+}
+
+impl Home {
+    pub(crate) fn machine_id(&self) -> &str {
+        match self {
+            Self::At { machine_id, .. } | Self::Moved { machine_id, .. } => machine_id,
+        }
+    }
+}
+
+/// Where the home of `root` is. A file that can't be read is an error: it may say that home is elsewhere.
+pub(crate) fn load(root: &Path) -> Result<Option<Home>, String> {
+    let path = root.join(FILE);
+    let unreadable = |e: &dyn std::fmt::Display| format!("cannot read {}: {e}", path.display());
+    match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|e| unreadable(&e)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(unreadable(&e)),
+    }
+}
+
+/// Why agents must not be answered from this machine, if its home is elsewhere.
+pub(crate) fn elsewhere(root: &Path) -> Option<String> {
+    match load(root) {
+        Ok(None) => None,
+        Ok(Some(Home::At { ssh, .. })) => Some(format!("the logins are on {ssh}, not here")),
+        Ok(Some(Home::Moved { to, .. })) => Some(format!(
+            "the logins moved from here to {to}. To use them from this machine: {APP_NAME} home <user@host>"
+        )),
+        Err(why) => Some(why),
+    }
+}
+
+/// Held while what this machine is changes, so that a connection from another machine and a
+/// command here can't undo each other's change.
+pub(crate) struct Changing {
+    root: PathBuf,
+    _file: std::fs::File,
+}
+
+impl Changing {
+    pub(crate) fn take(root: &Path) -> Result<Self, String> {
+        let lock = || {
+            let file = std::fs::File::create(root.join("locks").join("home.lock"))?;
+            file.lock()?;
+            Ok(file)
+        };
+        let file = lock().map_err(|e: std::io::Error| format!("cannot lock home: {e}"))?;
+        Ok(Self {
+            root: root.to_owned(),
+            _file: file,
+        })
+    }
+
+    pub(crate) fn save(&self, home: Option<&Home>) -> Result<(), String> {
+        let path = self.root.join(FILE);
+        let Some(home) = home else {
+            return remove(&path);
+        };
+        let bytes = serde_json::to_vec_pretty(home).map_err(|e| e.to_string())?;
+        write(&path, &bytes)
+    }
+
+    /// Another machine is about to use the logins here. Fails if they are elsewhere.
+    pub(crate) fn share(&self) -> Result<(), String> {
+        if let Some(why) = elsewhere(&self.root) {
+            return Err(why);
+        }
+        if shared(&self.root) {
+            return Ok(());
+        }
+        let path = self.root.join(SHARED);
+        write(&path, b"")
+    }
+
+    /// This machine is home, to its own agents alone.
+    pub(crate) fn withdraw(&self) -> Result<(), String> {
+        remove(&self.root.join(FILE))?;
+        remove(&self.root.join(SHARED))
+    }
+}
+
+fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let next = path.with_extension("next");
+    let write = || {
+        remove(&next).map_err(std::io::Error::other)?;
+        let mut options = std::fs::OpenOptions::new();
+        let mut file = options
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&next)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&next, path)?;
+        std::fs::File::open(path.parent().unwrap_or(Path::new(".")))?.sync_all()
+    };
+    write().map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+fn remove(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+        _ => Ok(()),
+    }
+}
+
+/// `latch home off`: this machine is home, to its own agents alone, and takes part in no move.
+/// Says so.
+pub(crate) fn off(changing: &Changing, db: &Path) -> Result<String, String> {
+    let root = &changing.root;
+    let (was, was_shared) = (load(root), shared(root));
+    let mut store = Store::open(db).map_err(|e| e.to_string())?;
+    let ended = end_move(&mut store).map_err(|e| e.to_string())?;
+    changing.withdraw()?;
+    let mut said = "home is this machine".to_owned();
+    if was_shared && !matches!(was, Ok(Some(_))) {
+        said.push_str(", for its own agents. A machine that connects again is still let in: to stop it, remove its key from ~/.ssh/authorized_keys");
+    }
+    if let Some(record) = ended {
+        let other = if store.machine_id().is_ok_and(|me| me == record.from.id) {
+            record.to
+        } else {
+            record.from
+        };
+        said.push_str(&format!(
+            "\nthe move of home with {} is ended here, as it was. Run this there too: {APP_NAME} home off. Logins that are held stay so until `{APP_NAME} custody` settles them",
+            crate::action_card::escape_controls(&other.name)
+        ));
+    }
+    Ok(said)
+}
+
+fn end_move(store: &mut Store) -> Result<Option<Record>, StoreError> {
+    let receiving = store.receive()?;
+    let Some(mut record) = receiving.home_move()?.filter(Record::under_way) else {
+        return Ok(None);
+    };
+    record.phase = Phase::Ended;
+    receiving.put_home_move(&record)?;
+    receiving.commit()?;
+    Ok(Some(record))
+}
+
+/// Whether `sock` leads to another machine, whose files are not here.
+pub(crate) fn leads_away(sock: &Path) -> bool {
+    sock.parent().and_then(Path::file_name) == Some(LINKS.as_ref())
+}
+
+/// Whether other machines have used the logins here.
+pub(crate) fn shared(root: &Path) -> bool {
+    root.join(SHARED).try_exists().unwrap_or(true)
+}
+
+/// Why a router here runs nothing: one started before its home moved may still be asked.
+pub(crate) fn refuse(root: &Path) -> Option<String> {
+    elsewhere(root).map(|why| format!("{why}. Restart this agent to use them"))
+}
+
+/// How a person enrolls a key that approves, on this machine.
+pub(crate) fn how_to_enroll() -> String {
+    if cfg!(target_os = "macos") {
+        format!("`{APP_NAME} gate --enroll` (Touch ID) or `{APP_NAME} up --setup` (a phone)")
+    } else {
+        format!("`{APP_NAME} up --setup` (a phone)")
+    }
+}
+
+/// The same, on a machine that may be of any kind.
+pub(crate) fn how_to_enroll_there() -> String {
+    format!("`{APP_NAME} up --setup` (a phone), or on a Mac `{APP_NAME} gate --enroll` (Touch ID)")
+}
+
+/// Fails if other machines use the logins of `db` and no key that approves is enrolled. Which
+/// machine a call came from is not asked: a process can hide that, so every approval here needs
+/// a signature that no agent can make.
+pub(crate) fn ensure_enrolled(db: Option<&Path>) -> Result<(), StoreError> {
+    let Some(db) = db else { return Ok(()) };
+    let Some(root) = db.parent() else {
+        return Ok(());
+    };
+    if (shared(root) || load(root).is_err()) && presence::load(db)?.is_none() {
+        return Err(StoreError::NotEnrolled(how_to_enroll()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "home_tests.rs"]
+mod tests;

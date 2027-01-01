@@ -1,0 +1,376 @@
+//! This machine's side of the connection to home.
+//!
+//! What speaks to a daemon here speaks to a socket; this one leads to home's. Every connection
+//! to it is carried over one `ssh`, started when first needed and again after it dropped. If home
+//! can't be reached, a connection is answered with an error that names it.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
+
+use super::ssh::{self, By, Role};
+use crate::config::StatePaths;
+use crate::daemon::ipc::DataResponse;
+use crate::store::home::{self, CODE, Home};
+
+/// Most bytes of one connection in a frame.
+pub(super) const CHUNK: usize = 32 * 1024;
+/// Frames waiting for one connection or for `ssh`.
+pub(super) const QUEUE: usize = 64;
+/// Longest a connection takes to be open at home's daemon. Nothing was asked of it before.
+const OPEN: Duration = Duration::from_secs(30);
+/// Longest one connection that nobody reads holds up the others.
+const UNREAD: Duration = Duration::from_secs(30);
+/// How long a failure to reach home answers later calls too.
+const STILL_DOWN: Duration = Duration::from_secs(3);
+
+/// One step of one connection.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Frame {
+    Data(Vec<u8>),
+    /// The connection ended.
+    Closed,
+    /// Home could not take the connection, for this reason.
+    Refused(String),
+    /// A new connection.
+    Open,
+    /// Home's daemon has it.
+    Opened,
+}
+
+/// Writes `frame` of connection `id`: a kind, the ID and a length, then the bytes.
+pub(super) async fn write_frame(
+    out: &mut (impl AsyncWrite + Unpin),
+    id: u32,
+    frame: &Frame,
+) -> std::io::Result<()> {
+    let (kind, body): (u8, &[u8]) = match frame {
+        Frame::Data(bytes) => (0, bytes),
+        Frame::Closed => (1, &[]),
+        Frame::Refused(why) => (2, why.as_bytes()),
+        Frame::Open => (3, &[]),
+        Frame::Opened => (4, &[]),
+    };
+    let body = body.get(..body.len().min(CHUNK)).unwrap_or_default();
+    let mut bytes = Vec::with_capacity(9 + body.len());
+    bytes.push(kind);
+    bytes.extend_from_slice(&id.to_be_bytes());
+    bytes.extend_from_slice(&u32::try_from(body.len()).unwrap_or(0).to_be_bytes());
+    bytes.extend_from_slice(body);
+    out.write_all(&bytes).await?;
+    out.flush().await
+}
+
+/// The next frame. None at the end, or if it is not one.
+pub(super) async fn read_frame(input: &mut (impl AsyncRead + Unpin)) -> Option<(u32, Frame)> {
+    let kind = input.read_u8().await.ok()?;
+    let id = input.read_u32().await.ok()?;
+    let len = usize::try_from(input.read_u32().await.ok()?).ok()?;
+    if len > CHUNK {
+        return None;
+    }
+    let mut body = vec![0; len];
+    input.read_exact(&mut body).await.ok()?;
+    let frame = match kind {
+        0 => Frame::Data(body),
+        1 => Frame::Closed,
+        2 => Frame::Refused(String::from_utf8_lossy(&body).into_owned()),
+        3 => Frame::Open,
+        4 => Frame::Opened,
+        _ => return None,
+    };
+    Some((id, frame))
+}
+
+/// The open connections, by ID.
+pub(super) type Open = Arc<Mutex<HashMap<u32, mpsc::Sender<Frame>>>>;
+
+pub(super) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Passes `frame` on to its connection, and ends one that is not read.
+pub(super) async fn deliver(open: &Open, id: u32, frame: Frame) {
+    let conn = lock(open).get(&id).cloned();
+    if let Some(conn) = conn
+        && tokio::time::timeout(UNREAD, conn.send(frame))
+            .await
+            .is_err()
+    {
+        lock(open).remove(&id);
+    }
+}
+
+/// Carries one connection until either side ends it.
+pub(super) async fn carry(
+    stream: UnixStream,
+    id: u32,
+    out: &mpsc::Sender<(u32, Frame)>,
+    mut incoming: mpsc::Receiver<Frame>,
+) {
+    let (mut read, mut write) = stream.into_split();
+    let sending = async {
+        let mut buf = vec![0; CHUNK];
+        loop {
+            match read.read(&mut buf).await {
+                Ok(n) if n > 0 => {
+                    let bytes = buf.get(..n).unwrap_or_default().to_vec();
+                    if out.send((id, Frame::Data(bytes))).await.is_err() {
+                        return;
+                    }
+                }
+                _ => return,
+            }
+        }
+    };
+    let receiving = async {
+        while let Some(Frame::Data(bytes)) = incoming.recv().await {
+            if write.write_all(&bytes).await.is_err() {
+                return;
+            }
+        }
+    };
+    tokio::select! {
+        () = sending => {}
+        () = receiving => {}
+    }
+    let _ = out.send((id, Frame::Closed)).await;
+}
+
+/// A running `ssh` to home.
+struct Live {
+    out: mpsc::Sender<(u32, Frame)>,
+    open: Open,
+    next: u32,
+}
+
+struct Shared {
+    root: PathBuf,
+    /// Home when this started, and its SSH destination.
+    home: Home,
+    ssh: String,
+    live: AsyncMutex<Result<Live, (Instant, String)>>,
+}
+
+/// The socket that leads to home, while this is kept.
+pub(crate) struct Link {
+    sock: PathBuf,
+    accepting: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.accepting.abort();
+        let _ = std::fs::remove_file(&self.sock);
+    }
+}
+
+/// Where agents here are answered: this machine, or the home it was told of. Connects at once, so
+/// what stands in the way is said now.
+pub(crate) async fn reach(paths: StatePaths) -> Result<(StatePaths, Option<Link>), String> {
+    let home = match home::load(&paths.root)? {
+        None => return Ok((paths, None)),
+        Some(Home::Moved { .. }) => {
+            return Err(home::elsewhere(&paths.root).unwrap_or_default());
+        }
+        Some(home) => home,
+    };
+    let Home::At { ssh, machine_id } = &home else {
+        return Ok((paths, None));
+    };
+    let live = start(ssh, machine_id).await?;
+    let dir = paths.root.join(home::LINKS);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+    }
+    sweep(&dir);
+    let sock = dir.join(format!("{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&sock);
+    let listener = UnixListener::bind(&sock)
+        .map_err(|e| format!("cannot listen on {}: {e}", sock.display()))?;
+    let shared = Arc::new(Shared {
+        root: paths.root.clone(),
+        ssh: ssh.clone(),
+        home,
+        live: AsyncMutex::new(Ok(live)),
+    });
+    let accepting = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(one(stream, Arc::clone(&shared)));
+        }
+    });
+    let link = Link {
+        sock: sock.clone(),
+        accepting,
+    };
+    let paths = StatePaths {
+        data_sock: sock,
+        ..paths
+    };
+    Ok((paths, Some(link)))
+}
+
+/// Removes sockets whose process is gone.
+fn sweep(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let pid = path.file_stem().and_then(|s| s.to_str()?.parse().ok());
+        if pid.is_some_and(|pid| !crate::process::lives(pid)) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+async fn one(stream: UnixStream, shared: Arc<Shared>) {
+    let opened = tokio::time::timeout(OPEN, connection(&shared)).await;
+    let opened = opened.unwrap_or_else(|_| {
+        let seconds = OPEN.as_secs();
+        Err(format!(
+            "home {}: no answer in {seconds} seconds",
+            shared.ssh
+        ))
+    });
+    let why = match opened {
+        Ok(Connection {
+            id,
+            out,
+            open,
+            incoming,
+        }) => {
+            carry(stream, id, &out, incoming).await;
+            drop(open);
+            return;
+        }
+        Err(why) => why,
+    };
+    // The request is read first, so that whoever wrote it reads the answer.
+    let mut stream = BufReader::new(stream);
+    let _ = tokio::time::timeout(Duration::from_secs(1), stream.fill_buf()).await;
+    let error = DataResponse::Error {
+        code: CODE.to_owned(),
+        message: why,
+    };
+    if let Ok(mut line) = serde_json::to_vec(&error) {
+        line.push(b'\n');
+        let _ = stream.write_all(&line).await;
+    }
+}
+
+struct Connection {
+    id: u32,
+    out: mpsc::Sender<(u32, Frame)>,
+    open: Entry,
+    incoming: mpsc::Receiver<Frame>,
+}
+
+/// A connection's place among the open ones, which it loses when this is dropped.
+struct Entry(Open, u32);
+
+impl Drop for Entry {
+    fn drop(&mut self) {
+        lock(&self.0).remove(&self.1);
+    }
+}
+
+/// A new connection to home's daemon, over the running `ssh` or a new one.
+async fn connection(shared: &Shared) -> Result<Connection, String> {
+    if home::load(&shared.root)?.as_ref() != Some(&shared.home) {
+        return Err("home was changed since this agent started. Restart it".to_owned());
+    }
+    let (id, out, open, mut incoming) = {
+        let mut live = shared.live.lock().await;
+        let usable = match &*live {
+            Ok(live) => !live.out.is_closed(),
+            Err((at, why)) if at.elapsed() < STILL_DOWN => return Err(why.clone()),
+            Err(_) => false,
+        };
+        if !usable {
+            *live = start(&shared.ssh, shared.home.machine_id())
+                .await
+                .map_err(|why| (Instant::now(), why));
+        }
+        let live = match &mut *live {
+            Ok(live) => live,
+            Err((_, why)) => return Err(why.clone()),
+        };
+        let (tx, rx) = mpsc::channel(QUEUE);
+        live.next += 1;
+        lock(&live.open).insert(live.next, tx);
+        let open = Entry(Arc::clone(&live.open), live.next);
+        (live.next, live.out.clone(), open, rx)
+    };
+    let lost = || format!("home {}: the connection was lost", shared.ssh);
+    out.send((id, Frame::Open)).await.map_err(|_| lost())?;
+    match incoming.recv().await {
+        Some(Frame::Opened) => Ok(Connection {
+            id,
+            out,
+            open,
+            incoming,
+        }),
+        Some(Frame::Refused(why)) => Err(format!(
+            "home {}: {}",
+            shared.ssh,
+            crate::action_card::escape_controls(&why)
+        )),
+        _ => Err(lost()),
+    }
+}
+
+/// Starts `ssh` to home. It must be the machine it was: another one holds other logins.
+async fn start(ssh: &str, machine_id: &str) -> Result<Live, String> {
+    let remote = ssh::connect(ssh, Role::Serve, By::Agent)
+        .await
+        .map_err(|why| format!("home is down: {why}"))?;
+    if let Some(why) = &remote.hello.refused {
+        let why = crate::action_card::escape_controls(why);
+        return Err(format!("home {ssh}: {why}"));
+    }
+    if remote.hello.machine_id != machine_id {
+        return Err(format!(
+            "{ssh} is not the machine it was. If that is right: {} home {ssh}",
+            latch_kernel::brand::APP_NAME
+        ));
+    }
+    let ssh::Remote {
+        mut input,
+        mut output,
+        mut child,
+        ..
+    } = remote;
+    let (out, mut frames) = mpsc::channel::<(u32, Frame)>(QUEUE);
+    let open = Open::default();
+    let to = Arc::clone(&open);
+    tokio::spawn(async move {
+        let writing = async {
+            while let Some((id, frame)) = frames.recv().await {
+                if write_frame(&mut input, id, &frame).await.is_err() {
+                    break;
+                }
+            }
+        };
+        let reading = async {
+            while let Some((id, frame)) = read_frame(&mut output).await {
+                deliver(&to, id, frame).await;
+            }
+        };
+        tokio::select! {
+            () = writing => {}
+            () = reading => {}
+        }
+        // Closed first, so that no new connection joins ones that are about to end.
+        frames.close();
+        lock(&to).clear();
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    });
+    Ok(Live { out, open, next: 0 })
+}

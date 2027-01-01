@@ -34,10 +34,6 @@ use crate::store::{Store, UpsertAccount};
 
 mod older_archive;
 
-pub use crate::peer_transfer::{
-    PeerTransferHandle, receive_peer_transfer, start_peer_transfer_server,
-};
-
 const LOCAL_MAGIC: &[u8; 16] = b"LATCH-LOCAL-V1\0\0";
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 12;
@@ -140,6 +136,28 @@ pub(crate) enum ExportTo<'a> {
     Archive,
     /// Another laptop, or why it can't take a token.
     Peer(Result<&'a Destination, &'a str>),
+    /// The other machine of the move of home under way.
+    Home(&'a Destination),
+}
+
+/// Says what may be stored of a bundle, for a receiver that expects certain credentials. Asked
+/// in the transaction that stores them.
+pub(crate) trait Admit {
+    /// Whether to store it. False if it is there already. An error refuses the whole bundle.
+    fn admits(
+        &self,
+        receiving: &Receiving<'_>,
+        master_key: &MasterKey,
+        owner_id: [u8; 16],
+        entry: &ClonedSecretEntry,
+    ) -> Result<bool, String>;
+
+    fn stored(
+        &self,
+        receiving: &Receiving<'_>,
+        entry: &ClonedSecretEntry,
+        sealed: &[u8],
+    ) -> Result<(), String>;
 }
 
 pub(crate) struct PreparedBundle {
@@ -175,7 +193,9 @@ pub(crate) async fn prepare_local_bundle(
 ) -> Result<(PreparedBundle, Moving), String> {
     let cfg = exported_config(paths, opts)?;
     let mut moving = match to {
-        ExportTo::Peer(_) if opts.move_oauth => Moving::lock(paths, cfg.routes.keys()).await?,
+        ExportTo::Peer(_) | ExportTo::Home(_) if opts.move_oauth => {
+            Moving::lock(paths, cfg.routes.keys()).await?
+        }
         _ => Moving::default(),
     };
     moving.refuse_keys(paths, master_key)?;
@@ -183,6 +203,7 @@ pub(crate) async fn prepare_local_bundle(
         ExportTo::Archive => {}
         ExportTo::Peer(Ok(destination)) => moving.fence(paths, destination)?,
         ExportTo::Peer(Err(reason)) => moving.decline(reason),
+        ExportTo::Home(destination) => moving.fence_for_home(paths, destination)?,
     }
     match read_local_bundle(paths, master_key, &cfg, &moving) {
         Ok(prepared) => Ok((prepared, moving)),
@@ -312,7 +333,7 @@ pub fn apply_local_bundle(
     bundle: &LocalCloneBundle,
     replace_config: bool,
 ) -> Result<LocalRestoreReport, String> {
-    let applied = decide_local_bundle(paths, master_key, bundle, replace_config);
+    let applied = decide_local_bundle(paths, master_key, bundle, replace_config, None);
     applied.map(|(report, _)| report)
 }
 
@@ -322,6 +343,7 @@ pub(crate) fn decide_local_bundle(
     master_key: &MasterKey,
     bundle: &LocalCloneBundle,
     replace_config: bool,
+    admit: Option<&dyn Admit>,
 ) -> Result<(LocalRestoreReport, Decisions), String> {
     if bundle.version != 1 {
         return Err(format!(
@@ -332,6 +354,9 @@ pub(crate) fn decide_local_bundle(
     paths.ensure_dirs().map_err(|e| e.to_string())?;
     let incoming_cfg: UserConfig =
         toml::from_str(&bundle.config_toml).map_err(|e| format!("invalid bundle config: {e}"))?;
+    if let Some(required) = &incoming_cfg.min_version {
+        crate::compat::check_min_version("the config that came", required)?;
+    }
 
     let lock = ConfigLock::take(paths).map_err(|e| e.to_string())?;
     let before = match UserConfig::load(&paths.config_file) {
@@ -344,6 +369,8 @@ pub(crate) fn decide_local_bundle(
         incoming_cfg.clone()
     } else {
         let mut current = before.clone();
+        current.min_version =
+            crate::compat::newer_min_version(current.min_version, &incoming_cfg.min_version);
         for k in incoming_cfg.routes.keys() {
             copy_route(&mut current, &incoming_cfg, k);
         }
@@ -402,6 +429,11 @@ pub(crate) fn decide_local_bundle(
             }
             continue;
         }
+        if let Some(admit) = admit
+            && !admit.admits(&receiving, master_key, owner_id, entry)?
+        {
+            continue;
+        }
         new.push(route.as_str());
     }
     drop(receiving);
@@ -444,8 +476,16 @@ pub(crate) fn decide_local_bundle(
                 decisions.insert(id, decision);
                 continue;
             }
+            if let Some(admit) = admit
+                && !admit.admits(&receiving, master_key, owner_id, entry)?
+            {
+                continue;
+            }
             let (account_id, ciphertext) =
                 sealed_entry(&receiving, master_key, owner_id, entry, now)?;
+            if let Some(admit) = admit {
+                admit.stored(&receiving, entry, &ciphertext)?;
+            }
             match transfer_id {
                 Some(transfer_id) => {
                     let offer = Offered {
@@ -505,7 +545,7 @@ pub(crate) fn decide_local_bundle(
 }
 
 /// The entry's account, and its secret sealed for that account.
-fn sealed_entry(
+pub(crate) fn sealed_entry(
     receiving: &Receiving<'_>,
     master_key: &MasterKey,
     owner_id: [u8; 16],

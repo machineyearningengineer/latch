@@ -4,6 +4,11 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ## [Unreleased]
 
+### Added
+- **One machine can hold the logins for all of yours.** `latch home <user@host>` tells a machine which one that is. Its agents keep their settings, and `latch mcp serve`, `list` and `call` then use that machine's daemon over SSH. No login or key is stored on the other machine. If home can't be used, a call fails and names it, and nothing else answers. See [HOME.md](docs/HOME.md).
+- `latch home move <user@host|here>` moves every login, API key and route to another machine, checks there that every MCP server lists its tools, without running one, and then makes that machine home. Keys for plain HTTP APIs are copied and not tried. If a check fails, everything goes back. After a cut, the same command goes on. A login or key that someone stores on either machine meanwhile is kept. `--dry-run` shows what would move.
+- On a machine that others use as home, every approval needs an enrolled key (`latch gate --enroll` or a paired phone), also for calls made on that machine. With none enrolled, a call that needs approval is refused at once.
+
 ### Fixed
 - `latch revoke` now also ends a script's running call to an HTTP MCP server at once while other calls of that script wait for the state database. Before, its connection could stay open for up to about 5 seconds for each waiting call (#290).
 - `latch login` names the server as the server names itself (RFC 9728 `resource`), if that is the route's URL or a parent of it. Before, it always sent the route's URL, so AWS refused the sign-in with "400 Bad Request" for a URL ending in `?oauth=initialize`. It does not use a name with a fragment, user info or a query that the route doesn't have, nor one that other software could read as another address.

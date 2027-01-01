@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use latch_kernel::brand::APP_NAME;
 
 use crate::config::{RouteConfig, RouteKind, StatePaths, UserConfig};
-use crate::custody::moving::{settle_command, take_back};
+use crate::custody::moving::{how_to_settle, take_back};
 use crate::custody::oauth::now_unix_ms;
 use crate::process::ensure_not_inside_lease;
 use crate::store::{Store, StoreError};
@@ -34,8 +34,10 @@ pub(super) fn held(store: &Store, config: Option<&UserConfig>) -> Result<Vec<Hel
             && config.is_none_or(|config| {
                 config.routes.get(&route).and_then(RouteConfig::parsed_kind) == oauth2
             });
+        // That move knows its login, whatever kind the route has now.
+        let login = login || store.home_move_of(&fence)?.is_some();
         let settle = if login {
-            settle_command(&fence.destination, &route)
+            how_to_settle(store, &fence, &route)
         } else {
             format!(
                 "`{APP_NAME} revoke {route}` if the other machine has it, or `{APP_NAME} custody take-back {route}` if not"

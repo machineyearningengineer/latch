@@ -6,11 +6,11 @@ use std::sync::Arc;
 use latch_kernel::{RouteScope, ToolId};
 use serde_json::Value;
 
-use super::catalog::Seen;
 use super::modern;
 use crate::config::StatePaths;
 use crate::daemon::ipc::{DataRequest, DataResponse, IpcError, OUTCOME_UNKNOWN_CODE, send_data};
 use crate::daemon::session_client::{DaemonSession, HeldSession};
+use crate::pipe::mcp::definition::Seen;
 use crate::pipe::mcp::protocol::McpCallResult;
 use crate::pipe::mcp::session::{Attachment, Caller, SessionGrant, SessionKey};
 use crate::pipe::mcp::{McpError, McpRouter};

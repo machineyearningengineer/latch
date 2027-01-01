@@ -8,6 +8,10 @@
 use http::Response;
 use http::header::{HeaderMap, HeaderName, HeaderValue};
 
+/// The form in which `latch mcp serve` hands itself to the next build. A build only takes over
+/// from one that writes the form it reads.
+pub(crate) const STATE_FORM: u16 = 2;
+
 /// Current Edge <-> Hub wire protocol generation.
 pub const HUB_PROTOCOL_VERSION: u16 = 1;
 /// Lowest Edge <-> Hub wire protocol generation accepted by this Hub.
@@ -125,6 +129,12 @@ pub fn check_min_version(source: &str, required: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// The stricter of two `min_version`s. One that can't be read counts for nothing.
+pub(crate) fn newer_min_version(a: Option<String>, b: &Option<String>) -> Option<String> {
+    let of = |v: &Option<String>| v.as_deref().and_then(parse_semver);
+    if of(b) > of(&a) { b.clone() } else { a }
 }
 
 /// Finds unknown top-level keys in a TOML document without failing deserialization.

@@ -7,8 +7,10 @@ use latch_kernel::{CanonicalPath, CurrencyCode, HttpMethod, RouteKey, brand, par
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::mcp_serve::surface::{self, VirtualTool};
+use self::virtual_tools::VirtualTool;
 use crate::store::{Store, StoreError};
+
+pub mod virtual_tools;
 
 /// Errors raised when parsing or verifying a repository `latch.toml`.
 #[derive(Debug, Error)]
@@ -292,7 +294,8 @@ impl RepoManifest {
                 "budget_usd must be a non-negative finite number".to_owned(),
             ));
         }
-        surface::validate(&self.virtual_tools, &self.routes).map_err(TrustError::UnsafeManifest)
+        virtual_tools::validate(&self.virtual_tools, &self.routes)
+            .map_err(TrustError::UnsafeManifest)
     }
 
     /// Returns the effective repo budget cap in exact integer micro-units (`1.00 = 1_000_000`).
