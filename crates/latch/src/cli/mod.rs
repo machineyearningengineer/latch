@@ -28,7 +28,7 @@ use std::process::ExitCode;
 
 use latch_kernel::brand;
 
-use crate::add::service::Agreed;
+use crate::add::service::{Agreed, key_command};
 use crate::cli::hub::{cmd_grant, cmd_hub, cmd_up_oidc, cmd_up_pair};
 use crate::cli::m2::{cmd_add, cmd_approve, cmd_gate, cmd_run, cmd_trust};
 use crate::cli::mcp::{cmd_mcp, fetch_routes_via_daemon_or_local, print_route_table};
@@ -381,9 +381,9 @@ async fn sign_in(args: &[String], no_open: bool, agreed: Option<&Agreed>) -> Exi
     }
     if route_cfg.kind != "oauth2" {
         eprintln!(
-            "error: route '{route}' does not use OAuth ({}). Set its kind to \"oauth2\" to sign in, or store a key with `{} add {route}`",
+            "error: route '{route}' does not use OAuth ({}). Set its kind to \"oauth2\" to sign in, or store a key with `{}`",
             route_cfg.kind,
-            brand::APP_NAME
+            key_command(route)
         );
         return ExitCode::from(1);
     }

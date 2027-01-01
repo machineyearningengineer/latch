@@ -6,14 +6,15 @@
 mod catalogue;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use latch_kernel::RouteKey;
 use latch_kernel::brand::APP_NAME;
 
 use crate::action_card::escape_controls;
-use crate::config::{RouteConfig, StatePaths, UserConfig};
+use crate::config::{RouteConfig, RouteKind, StatePaths, UserConfig};
 use crate::custody::new_url::ConfigLock;
-use crate::custody::oauth::{DiscoveredOAuth, find_login, now_unix_ms, sign_in_page};
+use crate::custody::oauth::{DiscoveredOAuth, find_login, now_unix_ms};
 use crate::custody::{OAuthStaticConfig, is_yes};
 use crate::presets::{PresetRegistry, base_url_env};
 use crate::safe_http::validate_outbound_url;
@@ -21,6 +22,10 @@ use crate::store::{Store, StoreError};
 use catalogue::{Service, SignIn, Source};
 
 pub(crate) use catalogue::is_bundled;
+
+/// How long a server may take before the person is told who is waited for, and how long after that.
+const QUIET: Duration = Duration::from_secs(2);
+const WAIT: Duration = Duration::from_secs(28);
 
 /// A service that has its route.
 pub(crate) struct Added {
@@ -60,7 +65,8 @@ pub(crate) async fn add(
     if catalogue::in_registry(name) && !person {
         return Err(nobody_to_ask());
     }
-    let Some(service) = catalogue::find(paths, name).await? else {
+    let found = waiting("the MCP Registry", catalogue::find(paths, name));
+    let Some(service) = found.await? else {
         return Ok(None);
     };
     let bundled = service.source == Source::Bundled;
@@ -74,7 +80,8 @@ pub(crate) async fn add(
     let likely = route_of(&service, service.sign_in.unwrap_or(SignIn::Oauth));
     let before = has_unfinished(paths, name, route, &likely)?;
 
-    let login = login_of(&service).await?;
+    let host = service.url.host_str().unwrap_or_default();
+    let login = waiting(host, login_of(&service)).await?;
     show(&service, name, route, before, login.as_ref());
     if !bundled {
         eprint!("\n{} [y/N] ", if before { "Sign in?" } else { "Add it?" });
@@ -98,6 +105,11 @@ pub(crate) fn listed(paths: &StatePaths) -> String {
     catalogue::names(paths).join(", ")
 }
 
+/// The command that stores a key for `route`, also if a service has that name.
+pub(crate) fn key_command(route: &str) -> String {
+    format!("{APP_NAME} add {route} --api-key-stdin --url <address>")
+}
+
 fn presets(paths: &StatePaths) -> PresetRegistry {
     PresetRegistry::load(Some(&paths.root.join("presets")), None)
 }
@@ -108,6 +120,23 @@ fn nobody_to_ask() -> String {
 
 fn other_name(name: &str) -> String {
     format!("Give this one another name: {APP_NAME} add {name} --as <name>")
+}
+
+/// The result of `work`, which waits for `server`.
+async fn waiting<T>(
+    server: &str,
+    work: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    let mut work = std::pin::pin!(work);
+    if let Ok(done) = tokio::time::timeout(QUIET, &mut work).await {
+        return done;
+    }
+    eprintln!("Waiting for {server}");
+    tokio::time::timeout(WAIT, work).await.unwrap_or_else(|_| {
+        Err(format!(
+            "{server} took too long to answer. Nothing was added"
+        ))
+    })
 }
 
 /// Where the service signs in, as its server says, or None if it has no sign-in.
@@ -141,7 +170,8 @@ async fn login_of(service: &Service) -> Result<Option<DiscoveredOAuth>, String> 
             return refused(format!("has {what} that {why}"));
         }
     }
-    sign_in_page(page).map_err(|e| format!("{title}: {e}. Nothing was added"))?;
+    let signs_in = login.sign_in_page(service.url.as_str());
+    signs_in.map_err(|e| format!("{title}: {e}. Nothing was added"))?;
     // Without it, latch can't introduce itself: the login would need a client of the person's own.
     if login.registration_endpoint.is_none() {
         return refused(format!(
@@ -158,28 +188,33 @@ async fn login_of(service: &Service) -> Result<Option<DiscoveredOAuth>, String> 
     Ok(Some(login))
 }
 
-/// Where `address` is, or all of it if it asks for something there. It was checked.
+/// Where `address` is. It was checked.
 fn origin(address: &str) -> String {
-    match url::Url::parse(address) {
-        Ok(url) if url.query().is_none() => url.origin().ascii_serialization(),
-        _ => address.to_owned(),
-    }
+    url::Url::parse(address).map_or_else(
+        |_| address.to_owned(),
+        |url| url.origin().ascii_serialization(),
+    )
 }
 
 fn show(service: &Service, name: &str, route: &str, before: bool, login: Option<&DiscoveredOAuth>) {
-    eprintln!("{}", service.title);
-    if let Some(description) = &service.description {
-        eprintln!("{description}");
-    }
-    eprintln!();
-    let mut rows = vec![("Address", service.url.to_string())];
+    // Each with its label, so that no text from the entry looks like another row.
+    let mut rows = vec![("Name", service.title.clone())];
+    rows.extend(service.description.clone().map(|text| ("About", text)));
+    rows.push(("Address", service.url.to_string()));
     if let Some(login) = login {
-        let page = origin(&login.authorization_endpoint);
-        let tokens = origin(&login.token_endpoint);
-        if tokens != page {
+        let page = &login.authorization_endpoint;
+        let at = origin(page);
+        // All of it if it asks for something there.
+        let shown = if page.contains('?') { page } else { &at };
+        rows.push(("Sign in", format!("OAuth at {shown}")));
+        let elsewhere = |address: &str| Some(origin(address)).filter(|other| *other != at);
+        if let Some(tokens) = elsewhere(&login.token_endpoint) {
             rows.push(("Tokens", format!("from {tokens}")));
         }
-        rows.insert(1, ("Sign in", format!("OAuth at {page}")));
+        let registers = login.registration_endpoint.as_deref().and_then(elsewhere);
+        if let Some(registers) = registers {
+            rows.push(("Registers", format!("{APP_NAME} as an app at {registers}")));
+        }
         rows.push(("Scopes", scopes_shown(&login.scopes_supported)));
     } else {
         rows.push(("Sign in", "none".to_owned()));
@@ -277,8 +312,15 @@ fn has_unfinished(
         if unchanged && new.kind == "oauth2" && !stored {
             return Ok(true);
         }
+        let again = match own.and_then(RouteConfig::parsed_kind) {
+            Some(RouteKind::Oauth2) => {
+                format!(". To sign in to it again: {APP_NAME} login {route}")
+            }
+            Some(RouteKind::ApiKey) => format!(". To change its key: {}", key_command(route)),
+            _ => String::new(),
+        };
         return Err(format!(
-            "there is a route '{route}' already, and it stays as it is. For another account: {APP_NAME} add {name} --as <name>. To sign in to it again: {APP_NAME} login {route}"
+            "there is a route '{route}' already, and it stays as it is. To add this one too: {APP_NAME} add {name} --as <name>{again}"
         ));
     }
     if stored {
@@ -327,4 +369,22 @@ fn save(paths: &StatePaths, name: &str, route: &str, new: &RouteConfig) -> Resul
     }
     config.save(&paths.config_file).map_err(|e| e.to_string())?;
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_server_is_not_waited_for_without_end() {
+        let after = |secs| async move {
+            tokio::time::sleep(Duration::from_secs(secs)).await;
+            Ok(secs)
+        };
+        assert_eq!(waiting("h.example", after(25)).await, Ok(25));
+        let began = tokio::time::Instant::now();
+        let said = waiting("h.example", after(300)).await.unwrap_err();
+        assert!(said.contains("h.example took too long"), "{said}");
+        assert_eq!(began.elapsed().as_secs(), 30);
+    }
 }

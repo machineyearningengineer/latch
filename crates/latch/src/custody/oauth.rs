@@ -26,7 +26,7 @@ use crate::store::{AccountRow, Store};
 mod discovery;
 use discovery::MAX_ANSWER;
 pub use discovery::{DiscoveredOAuth, discover_oauth};
-pub(crate) use discovery::{discover_login, find_login, sign_in_page};
+pub(crate) use discovery::{discover_login, find_login};
 
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -97,9 +97,8 @@ pub(crate) async fn login_at(
             account.route_key
         )));
     }
-    let mut auth_url = sign_in_page(&discovered.authorization_endpoint)?;
-    // A provider may refuse any other spelling, such as the route's URL with its query.
-    let resource = discovered.resource.as_deref().unwrap_or(resource_url);
+    let mut auth_url = discovered.sign_in_page(resource_url)?;
+    let resource = discovered.resource_of(resource_url);
 
     // Bind local loopback callback listener (honoring static redirect_url port/path like porkbun).
     let (listener, redirect_uri, expected_path) =
@@ -169,9 +168,13 @@ pub(crate) async fn login_at(
         now_ms + 300_000,
     )?;
 
+    let there = |name: &str| auth_url.query_pairs().any(|(there, _)| there == name);
+    let (has_type, has_resource) = (there("response_type"), there("resource"));
     {
         let mut q = auth_url.query_pairs_mut();
-        q.append_pair("response_type", "code");
+        if !has_type {
+            q.append_pair("response_type", "code");
+        }
         q.append_pair("client_id", &client_id);
         q.append_pair("redirect_uri", &redirect_uri);
         q.append_pair("code_challenge", &challenge);
@@ -182,7 +185,9 @@ pub(crate) async fn login_at(
         if !scope.is_empty() {
             q.append_pair("scope", &scope);
         }
-        q.append_pair("resource", resource);
+        if !has_resource {
+            q.append_pair("resource", resource);
+        }
     }
 
     let answered = async {

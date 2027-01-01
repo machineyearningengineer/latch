@@ -1,5 +1,6 @@
 //! Where a server has people sign in: RFC 9728 and RFC 8414 metadata.
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 use latch_kernel::brand::APP_NAME;
@@ -156,9 +157,11 @@ async fn look(
             }
             if let Some(scopes) = meta.scopes_supported {
                 // A malformed list still says that the server has its own, so none are asked for
-                // rather than all that the sign-in server has.
-                // An empty list says the same.
-                prm_scopes = Some(serde_json::from_value(scopes).unwrap_or_default());
+                // rather than all that the sign-in server has. An empty one says nothing.
+                prm_scopes = match serde_json::from_value::<Vec<String>>(scopes) {
+                    Ok(scopes) => (!scopes.is_empty()).then_some(scopes),
+                    Err(_) => Some(Vec::new()),
+                };
             }
             if auth_server_issuer.is_some() {
                 resource = meta.resource.filter(|r| covers(r, &parsed_resource));
@@ -318,7 +321,8 @@ pub(crate) async fn find_login(
             Err(not_found(resource_url))
         };
     };
-    if let Some(scope) = asked.scope {
+    let scope = asked.scope.unwrap_or_default();
+    if !scope.trim().is_empty() {
         found.scopes_supported = scope.split_whitespace().map(str::to_owned).collect();
     }
     Ok(Some(found))
@@ -334,34 +338,48 @@ pub(crate) async fn discover_login(
         .ok_or_else(|| not_found(resource_url))
 }
 
-/// The sign-in page at `endpoint`, without latch's request in it. One that has a part of such a
-/// request already is refused: which of the two the server would heed is not known.
-pub(crate) fn sign_in_page(endpoint: &str) -> Result<Url, CustodyError> {
-    const OURS: [&str; 11] = [
-        "response_type",
-        "response_mode",
-        "client_id",
-        "redirect_uri",
-        "scope",
-        "state",
-        "resource",
-        "code_challenge",
-        "code_challenge_method",
-        // Either stands for all of the others (RFC 9101).
-        "request",
-        "request_uri",
-    ];
-    let invalid = |why: &str| CustodyError::OAuth(format!("invalid authorization_endpoint: {why}"));
-    let page = Url::parse(endpoint).map_err(|e| invalid(&e.to_string()))?;
-    // It is opened on this machine, where another kind of address can start a program.
-    if !matches!(page.scheme(), "https" | "http") {
-        return Err(invalid("not a web page"));
+impl DiscoveredOAuth {
+    /// What to call the server whose route has the URL `url`. A provider may refuse any other
+    /// spelling, such as the route's URL with its query.
+    pub(super) fn resource_of<'a>(&'a self, url: &'a str) -> &'a str {
+        self.resource.as_deref().unwrap_or(url)
     }
-    let ours = |name: &str| OURS.iter().any(|ours| ours.eq_ignore_ascii_case(name));
-    if page.query_pairs().any(|(name, _)| ours(&name)) {
-        return Err(invalid("it has a part of the sign-in request in it"));
+
+    /// The sign-in page for the route with the URL `url`, without latch's request in it. It may
+    /// have a part of that already if it is what latch sends. Otherwise it is refused: which of
+    /// the two the server would heed is not known.
+    pub(crate) fn sign_in_page(&self, url: &str) -> Result<Url, CustodyError> {
+        const OURS: [&str; 11] = [
+            "response_type",
+            "response_mode",
+            "client_id",
+            "redirect_uri",
+            "scope",
+            "state",
+            "resource",
+            "code_challenge",
+            "code_challenge_method",
+            // Either stands for all of the others (RFC 9101).
+            "request",
+            "request_uri",
+        ];
+        let invalid =
+            |why: &str| CustodyError::OAuth(format!("invalid authorization_endpoint: {why}"));
+        let page = Url::parse(&self.authorization_endpoint).map_err(|e| invalid(&e.to_string()))?;
+        // It is opened on this machine, where another kind of address can start a program.
+        if !matches!(page.scheme(), "https" | "http") {
+            return Err(invalid("not a web page"));
+        }
+        let conflicts = |(name, value): (Cow<'_, str>, Cow<'_, str>)| match &*name {
+            "response_type" => value != "code",
+            "resource" => value != self.resource_of(url),
+            _ => OURS.iter().any(|ours| ours.eq_ignore_ascii_case(&name)),
+        };
+        if page.query_pairs().any(conflicts) {
+            return Err(invalid("it has another sign-in request in it"));
+        }
+        Ok(page)
     }
-    Ok(page)
 }
 
 #[cfg(test)]
@@ -396,6 +414,34 @@ mod tests {
             ("a/mcp", false),
         ] {
             assert_eq!(covers(name, &url), used, "{name}");
+        }
+    }
+
+    /// An address may have a part of the request in it, if it is the part that latch sends.
+    #[test]
+    fn a_sign_in_page_never_has_another_request_in_it() {
+        let url = "https://h.example/mcp";
+        for (query, used) in [
+            ("", true),
+            ("?audience=x", true),
+            ("?response_type=code", true),
+            ("?resource=https%3A%2F%2Fh.example%2Fmcp", true),
+            ("?response_type=token", false),
+            ("?response_type=code&response_type=token", false),
+            ("?Response_Type=code", false),
+            ("?resource=https://other.example", false),
+            ("?scope=write", false),
+            ("?client_id=x", false),
+            ("?request_uri=x", false),
+        ] {
+            let found = serde_json::from_value::<DiscoveredOAuth>(serde_json::json!({
+                "issuer": "https://h.example",
+                "authorization_endpoint": format!("https://h.example/authorize{query}"),
+                "token_endpoint": "https://h.example/token",
+                "scopes_supported": [],
+                "client_id_metadata_document_supported": false,
+            }));
+            assert_eq!(found.unwrap().sign_in_page(url).is_ok(), used, "{query}");
         }
     }
 }

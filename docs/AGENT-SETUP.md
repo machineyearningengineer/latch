@@ -136,7 +136,8 @@ Code calls the same object `servers`: rename it there.
 Some servers put a key in their URL. latch prints a URL only if it belongs to a
 service that comes with latch, or has just a usual path such as `/mcp` after the
 host. It names the others. Look at each, and add it with `--include <route>` if it
-holds no key.
+holds no key. latch can't recognise a key in a host name, such as
+`https://<key>.example.com/mcp`, so look for those before you share the output.
 
 ### Connect MCP servers
 

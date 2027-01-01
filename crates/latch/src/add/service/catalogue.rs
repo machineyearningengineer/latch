@@ -326,13 +326,20 @@ fn names_loopback(url: &Url) -> bool {
     matches!(url.host_str(), Some("127.0.0.1" | "localhost"))
 }
 
-/// `text`, if all of it can be seen. Agents read a route's description too.
+/// `text`, if all of it can be seen, with single spaces: more could push what comes after them to
+/// where something else is shown. Agents read a route's description too.
 fn plain_text(what: &str, text: String) -> Result<String, String> {
-    let unseen = |c: char| matches!(c, '\u{ad}' | '\u{200b}'..='\u{200d}' | '\u{2028}' | '\u{2029}' | '\u{2060}'..='\u{2064}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}');
+    let unseen = |c: char| {
+        matches!(c, '\u{ad}' | '\u{34f}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+            | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200d}' | '\u{2028}' | '\u{2029}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}' | '\u{ffa0}' | '\u{e0000}'..='\u{e0fff}')
+    };
     if text.contains(unseen) || escape_controls(&text) != text {
         return Err(format!("its {what} has characters that can't be seen"));
     }
-    if text.trim().is_empty() || text.chars().count() > MAX_TEXT {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() || text.chars().count() > MAX_TEXT {
         return Err(format!("its {what} is empty or too long"));
     }
     Ok(text)

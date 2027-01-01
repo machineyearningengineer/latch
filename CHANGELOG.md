@@ -9,8 +9,7 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - `latch mcp export` prints your remote MCP servers as `mcpServers` JSON for other clients, without keys or logins. A URL that could hold a key is left out, unless you name its route with `--include`.
 
 ### Fixed
-- `latch login` refuses a sign-in address that is not a web page or that has a part of the sign-in request in it already, rather than open it. It limits the size of a sign-in server's answers, and connects to the address it checked.
-- `latch login` asks for no scopes if the server's own list of them is empty, rather than for all that its sign-in server has. To ask for some, set `requested_scope` under `[routes.<name>.oauth]`.
+- `latch login` refuses a sign-in address that is not a web page or that has a conflicting sign-in request in it already, rather than open it. It limits the size of a sign-in server's answers, and connects to the address it checked.
 - An MCP session belongs to the URL it was opened at. A route that gets another URL opens a new one.
 - An error about `config.toml` says where in the file it is, without repeating the line.
 - `latch revoke` now also ends a script's running call to an HTTP MCP server at once while other calls of that script wait for the state database. Before, its connection could stay open for up to about 5 seconds for each waiting call (#290).

@@ -25,20 +25,18 @@ use serve_env::Env;
 
 /// Runs a command on a terminal, where `argv[1]` is typed.
 const TERMINAL: &str = r#"
-import os, pty, sys
-pid, tty = pty.fork()
-if pid == 0:
-    os.execv(sys.argv[2], sys.argv[2:])
+import os, pty, select, subprocess, sys
+# This end keeps the terminal open, so that nothing is lost when the command ends.
+tty, its = pty.openpty()
+run = subprocess.Popen(sys.argv[2:], stdin=its, stdout=its, stderr=its, start_new_session=True)
 os.write(tty, sys.argv[1].encode() + b"\n")
 while True:
-    try:
-        shown = os.read(tty, 4096)
-    except OSError:
+    ended = run.poll() is not None
+    if select.select([tty], [], [], 0.05)[0]:
+        os.write(1, os.read(tty, 4096))
+    elif ended:
         break
-    if not shown:
-        break
-    os.write(1, shown)
-sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+sys.exit(run.returncode)
 "#;
 
 /// An MCP server with its own sign-in, and a registry, on one port of this machine.
@@ -252,7 +250,7 @@ impl Home {
         let mut shown = String::new();
         for line in BufReader::new(child.stdout.take().unwrap()).lines() {
             let line = line.unwrap();
-            if line.contains("/authorize?") {
+            if line.trim().starts_with("http") && line.contains("/authorize?") {
                 answer_sign_in(line.trim(), self.declines);
             }
             shown.push_str(&line);
@@ -505,6 +503,12 @@ fn names_that_meant_something_before_still_do() {
     assert!(added, "{text}");
     let config = UserConfig::load(&home.paths().config_file).unwrap();
     assert_eq!(config.routes["exa"].kind, "api-key");
+    // Each names the command that stores a key, not the other.
+    for args in [["add", "exa"], ["login", "exa"]] {
+        let (done, text) = home.run(&args);
+        let says = text.contains("latch add exa --api-key-stdin --url <address>");
+        assert!(!done && says && !text.contains("latch login"), "{text}");
+    }
     let (added, text) = home.run(&["add", "exa", "--as"]);
     assert!(!added && text.contains("--as requires a value"), "{text}");
     let (added, text) = home.run(&["add", "openai", "--as", "x"]);
@@ -528,11 +532,11 @@ fn what_a_person_agrees_to_is_what_happens() {
     for (says, why) in [
         (
             json!({"authorization_endpoint": of("/authorize?scope=write")}),
-            "sign-in request in it",
+            "another sign-in request in it",
         ),
         (
             json!({"authorization_endpoint": of("/authorize?request_uri=x")}),
-            "sign-in request in it",
+            "another sign-in request in it",
         ),
         (
             json!({"authorization_endpoint": "https://xn--xa-hlc.ai/a"}),
@@ -580,9 +584,23 @@ fn what_a_person_agrees_to_is_what_happens() {
         "token_endpoint": of("/other"),
         "scopes_supported": ["all", "admin"],
     });
-    fake.says.lock().unwrap().extend([json!({}), other]);
+    // The part of the request that latch sends may be there, and is sent once.
+    let first = json!({
+        "authorization_endpoint": of("/authorize?response_type=code"),
+        "registration_endpoint": of("/register").replace("127.0.0.1", "localhost"),
+    });
+    fake.says.lock().unwrap().extend([first, other]);
     let (added, shown) = add(&[]);
     assert!(added && shown.contains("Scopes      all\n"), "{shown}");
+    let (_, link) = shown.split_once("Sign in to mine:").unwrap();
+    assert_eq!(link.matches("response_type=").count(), 1, "{shown}");
+    let port = fake.url.rsplit(':').next().unwrap();
+    let registers = format!("Registers   latch as an app at http://localhost:{port}\n");
+    assert!(shown.contains(&registers), "{shown}");
+    assert!(
+        shown.contains("  Name        Example\n  About       Finds things.\n"),
+        "{shown}"
+    );
     assert!(
         shown.contains("/authorize?response_type=") && shown.contains("&scope=all&"),
         "{shown}"

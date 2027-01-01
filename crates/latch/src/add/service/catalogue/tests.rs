@@ -40,6 +40,8 @@ fn the_bundled_services_pass_the_checks() {
 fn an_entry_is_read() {
     let service = entry(|_| {}).unwrap();
     assert_eq!(service.title, "Example");
+    let wide = entry(|e| e["title"] = "A\u{a0}  b ".into()).unwrap();
+    assert_eq!(wide.title, "A b");
     assert_eq!(service.scopes, Some(vec!["read".to_owned()]));
     // An empty list is one too, and scopes are for a sign-in.
     let none = entry(|e| e["_meta"][EXTENSION] = json!({"scopes": []})).unwrap();
@@ -135,6 +137,11 @@ fn an_entry_can_only_ask_for_what_it_may_have() {
         "a\u{202e}b",
         "a\u{200b}b",
         "a\u{e0041}",
+        "a\u{3164}",
+        "a\u{34f}b",
+        "a\u{2800}b",
+        "a\u{180e}b",
+        "a\u{fe0f}",
         " ",
     ] {
         for field in ["title", "description"] {
