@@ -1,6 +1,7 @@
 //! Local SQLite persistence layer backed by STRICT tables and centralized queries.
 
 mod browser;
+pub(crate) mod busy;
 mod calls;
 pub mod custody_moves;
 mod custody_pushes;
@@ -208,7 +209,8 @@ impl Store {
             }
         }
 
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
+        conn.busy_handler(Some(busy::retry))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

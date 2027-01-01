@@ -90,6 +90,10 @@ impl Timer {
     }
 }
 tokio::task_local! { static TIMER: tokio::sync::watch::Sender<Timer>; }
+/// Whether this is a script's call: it runs on the script's own thread, with the script's others.
+pub(crate) fn on_script_thread() -> bool {
+    TIMER.try_with(|_| ()).is_ok()
+}
 pub(crate) struct WaitGuard(bool);
 impl WaitGuard {
     pub(crate) fn enter(gate: bool) -> Self {
@@ -314,6 +318,7 @@ impl EvalPool {
         let join = tokio::task::spawn_blocking(move || {
             let _pending = pending;
             let _active_guard = _active_guard;
+            let _own = crate::store::busy::OwnThread::enter();
             let local = tokio::task::LocalSet::new();
             let scoped = |work| super::progress::scope(reporter, work);
             rt_handle.block_on(local.run_until(scoped(TIMER.scope(tx.clone(), async move {

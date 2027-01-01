@@ -161,10 +161,7 @@ impl BudgetManager {
         &self,
         f: impl FnOnce(&mut Store) -> Result<T, BudgetError>,
     ) -> Result<T, BudgetError> {
-        let mut guard = self
-            .connection
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = crate::store::busy::lock(&self.connection);
         if guard.is_none() {
             *guard = Some(
                 match &self.db_path {

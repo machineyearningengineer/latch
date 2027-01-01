@@ -19,6 +19,7 @@ use crate::config::{RouteConfig, UserConfig};
 use crate::custody::oauth::now_unix_ms;
 use crate::pipe::http_proxy::HttpProxyState;
 use crate::pipe::mcp::protocol::parse_sse_events;
+use crate::pipe::revoking;
 use crate::presets::{ProviderPreset, TokenUsage, extract_usage};
 use crate::store::{NewEvent, Store};
 
@@ -392,6 +393,7 @@ pub(crate) async fn send_last<R: std::future::Future>(
     }
 }
 
+/// Records it from now on. What this returns ends once it is recorded, if anything waits for that.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn record_http_audit(
     state: &HttpProxyState,
@@ -403,15 +405,19 @@ pub(super) fn record_http_audit(
     start: Instant,
     usage: TokenUsage,
     cost_micros: u64,
-) {
+) -> impl Future<Output = ()> + Send + use<> {
     let latency_us = i64::try_from(start.elapsed().as_micros()).unwrap_or(i64::MAX);
-    if let Ok(store) = Store::open(&state.paths.db_file) {
+    let (db, principal_id) = (state.paths.db_file.clone(), state.owner_id);
+    let (route, model) = (route.to_owned(), model.map(str::to_owned));
+    let pricing = state.presets.pricing.version.clone();
+    revoking::store(move || {
+        let Ok(store) = Store::open(&db) else { return };
         let _ = store.record_event(&NewEvent {
             lease_id,
-            principal_id: state.owner_id,
+            principal_id,
             on_behalf_of_id: None,
-            route,
-            model,
+            route: &route,
+            model: model.as_deref(),
             decision: verdict as i64,
             status,
             latency_us,
@@ -420,9 +426,9 @@ pub(super) fn record_http_audit(
             cache_read_tokens: i64::try_from(usage.cache_read_tokens).unwrap_or(i64::MAX),
             cache_write_tokens: i64::try_from(usage.cache_write_tokens).unwrap_or(i64::MAX),
             cost_micros: i64::try_from(cost_micros).unwrap_or(i64::MAX),
-            pricing_ver: Some(state.presets.pricing.version.as_str()),
+            pricing_ver: Some(&pricing),
         });
-    }
+    })
 }
 
 pub(super) fn error_response(status: StatusCode, msg: &str) -> Response<ProxyBody> {

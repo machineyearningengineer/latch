@@ -155,7 +155,8 @@ impl McpRouter {
         let arrived = match arrived {
             Ok(lease) => lease,
             Err(e) => {
-                self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start);
+                self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start)
+                    .await;
                 return Err(e);
             }
         };
@@ -181,8 +182,9 @@ impl McpRouter {
         };
 
         // Ensure upstream tool annotations (e.g. `destructiveHint`) are cached before authorizing.
-        let refused = |why: McpError| {
-            self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start);
+        let refused = |why: McpError| async move {
+            self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start)
+                .await;
             Err(why)
         };
         let catalog = match self
@@ -191,7 +193,7 @@ impl McpRouter {
         {
             Ok(catalog) => catalog,
             Err(why @ (McpError::CatalogRefused(_) | McpError::RouteRevoked)) => {
-                return refused(why);
+                return refused(why).await;
             }
             Err(e) => return Err(e),
         };
@@ -203,15 +205,16 @@ impl McpRouter {
         let def = match (listed.next(), listed.next()) {
             (Some(def), None) => def,
             // The agent chose it from an earlier list.
-            (None, _) if selection.is_some() => return refused(changed()),
+            (None, _) if selection.is_some() => return refused(changed()).await,
             _ => {
                 return refused(McpError::Config(format!(
                     "tool '{tool}' is not listed exactly once by route '{route}'"
-                )));
+                )))
+                .await;
             }
         };
         if selection.is_some_and(|s| !crate::mcp_serve::catalog::matches_selection(def, s)) {
-            return refused(changed());
+            return refused(changed()).await;
         }
         let cached_annotations = def.kernel_annotations();
 
@@ -276,7 +279,7 @@ impl McpRouter {
                         // A revoke ends the wait, and its gate with it.
                         match super::unless_revoked(revoked.clone(), asked).await {
                             Some(waited) => waited,
-                            None => return refused(McpError::RouteRevoked),
+                            None => return refused(McpError::RouteRevoked).await,
                         }
                     }
                     OnGate::Open(_) => {
@@ -296,7 +299,8 @@ impl McpRouter {
                             .may_resume(lease_id.0, request_digest)
                             .map_err(|e| McpError::Upstream(format!("gate check failed: {e}")))?;
                         if !resumable {
-                            self.record_audit(lease_id.0, route, Verdict::Gate as i64, 403, start);
+                            self.record_audit(lease_id.0, route, Verdict::Gate as i64, 403, start)
+                                .await;
                             return Err(McpError::Upstream(
                                 "the task's approval no longer matches this call; start the call again"
                                     .into(),
@@ -324,12 +328,12 @@ impl McpRouter {
                             .await
                         {
                             Ok(now) => now,
-                            Err(why) => return refused(why),
+                            Err(why) => return refused(why).await,
                         };
                         let mut listed = now.iter().filter(|t| t.name == tool);
                         let same = listed.next().is_some_and(|d| d.defines_as(def));
                         if !same || listed.next().is_some() {
-                            return refused(changed());
+                            return refused(changed()).await;
                         }
                         let fresh = match (session, &check) {
                             (Some(_), Some(check)) => match check.verify() {
@@ -341,7 +345,8 @@ impl McpRouter {
                                         Verdict::Deny as i64,
                                         403,
                                         start,
-                                    );
+                                    )
+                                    .await;
                                     return Err(e);
                                 }
                             },
@@ -382,13 +387,15 @@ impl McpRouter {
                                     Verdict::Deny as i64,
                                     403,
                                     start,
-                                );
+                                )
+                                .await;
                                 return Err(McpError::Authorize(err));
                             }
                         }
                     }
                     Err(e) => {
-                        self.record_audit(lease_id.0, route, Verdict::Gate as i64, 403, start);
+                        self.record_audit(lease_id.0, route, Verdict::Gate as i64, 403, start)
+                            .await;
                         return Err(McpError::Upstream(format!("gate approval failed: {e}")));
                     }
                 }
@@ -399,7 +406,8 @@ impl McpRouter {
                 } else {
                     Verdict::Deny as i64
                 };
-                self.record_audit(lease_id.0, route, decision, 403, start);
+                self.record_audit(lease_id.0, route, decision, 403, start)
+                    .await;
                 return Err(McpError::Authorize(err));
             }
         };
@@ -412,10 +420,11 @@ impl McpRouter {
             .get(&(route.to_owned(), route_cfg.listed_for(session_id)))
             .is_some_and(|current| std::sync::Arc::ptr_eq(current, &slot))
         {
-            return refused(McpError::RouteRevoked);
+            return refused(McpError::RouteRevoked).await;
         }
         if resumed_task.is_some() && !approved {
-            self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start);
+            self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start)
+                .await;
             return Err(McpError::Upstream(
                 "the task was not approved; the call did not run".into(),
             ));
@@ -457,7 +466,8 @@ impl McpRouter {
         if matches!(result, Err(McpError::RouteRevoked))
             || session_refused && !matches!(result, Err(McpError::OutcomeUnknown(_)))
         {
-            self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start);
+            self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start)
+                .await;
             return result.map(Some);
         }
         let status_code = match &result {
@@ -474,7 +484,8 @@ impl McpRouter {
             Err(McpError::OutcomeUnknown(reason)) => Ok(McpCallResult::outcome_unknown(&reason)),
             other => other,
         };
-        self.record_audit(lease_id.0, route, Verdict::Allow as i64, status_code, start);
+        self.record_audit(lease_id.0, route, Verdict::Allow as i64, status_code, start)
+            .await;
         if status_code == 401 {
             self.extensions
                 .publish_event(
@@ -510,13 +521,18 @@ struct Unanswered<'a> {
 impl Drop for Unanswered<'_> {
     fn drop(&mut self) {
         if !self.settled && self.sent.load(std::sync::atomic::Ordering::SeqCst) {
-            self.router.record_audit(
-                self.lease_id,
-                self.route,
-                Verdict::Allow as i64,
-                OUTCOME_UNKNOWN_STATUS,
-                self.start,
-            );
+            // The caller is gone, and nothing can wait here.
+            if let Ok(store) = Store::open(&self.router.paths.db_file) {
+                let _ = super::audit_event(
+                    &store,
+                    self.router.owner_id,
+                    self.lease_id,
+                    self.route,
+                    Verdict::Allow as i64,
+                    OUTCOME_UNKNOWN_STATUS,
+                    self.start,
+                );
+            }
         }
     }
 }

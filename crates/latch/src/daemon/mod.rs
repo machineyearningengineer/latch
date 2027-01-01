@@ -3,6 +3,7 @@
 mod data;
 pub mod inbox;
 pub mod ipc;
+mod revoke;
 pub mod service;
 pub(crate) mod session;
 pub mod session_client;
@@ -34,6 +35,7 @@ use crate::daemon::ipc::{CtlRequest, CtlResponse, DataRequest};
 use crate::gate::parse_gate_id;
 use crate::pipe::http_proxy::{HttpProxyState, MintLeaseRequest, bind_http_proxy};
 use crate::pipe::mcp::McpRouter;
+use crate::pipe::revoking;
 use crate::run::build_http_policy;
 use crate::store::Store;
 
@@ -213,6 +215,7 @@ async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String
         } => {}
     }
 
+    let stopping = tokio::time::Instant::now();
     let _ = ctl_task.await;
     let _ = data_task.await;
     let _ = seam_task.await;
@@ -233,6 +236,13 @@ async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String
         for (path, ours) in owned_sockets {
             remove_owned_socket(path, ours);
         }
+    }
+    // The next build would end a write that still waits for the store.
+    let left = revoking::STORE_WAIT.saturating_sub(stopping.elapsed());
+    if !revoking::all_stored(left).await {
+        eprintln!(
+            "warning: a revoke or an audit record was still being stored when the daemon stopped"
+        );
     }
     Ok(replacement)
 }
@@ -413,34 +423,7 @@ async fn handle_ctl_conn(
                 message,
             },
         },
-        Ok(CtlRequest::Revoke { target }) => {
-            if let Ok(lease_uuid) = uuid::Uuid::parse_str(target.trim()) {
-                match http_state.revoke_lease(*lease_uuid.as_bytes()) {
-                    Ok(cut) => CtlResponse::Ok {
-                        message: if cut {
-                            format!("revoked lease '{target}'")
-                        } else {
-                            format!("lease '{target}' not active")
-                        },
-                    },
-                    Err(e) => revoke_failed(&e),
-                }
-            } else {
-                let cut_leases = http_state.revoke_leases_for_route(&target);
-                let changed = router.revoke_route(&target).await;
-                match (cut_leases, changed) {
-                    (Ok(cut_leases), Ok(changed)) => CtlResponse::Ok {
-                        message: if cut_leases > 0 || changed {
-                            format!("revoked '{target}' ({cut_leases} active lease(s) cut)")
-                        } else {
-                            format!("no active lease or session for '{target}'")
-                        },
-                    },
-                    (Err(e), _) => revoke_failed(&e),
-                    (_, Err(e)) => revoke_failed(&e),
-                }
-            }
-        }
+        Ok(CtlRequest::Revoke { target }) => revoke::revoke(&target, &http_state, &router).await,
         Ok(CtlRequest::MintLease {
             routes,
             hub_alias,
@@ -460,7 +443,8 @@ async fn handle_ctl_conn(
                 .iter()
                 .map(|r| RouteKey::parse(r).map_err(|e| format!("invalid route '{r}': {e}")))
                 .collect();
-            match parsed_routes.and_then(|rks| {
+            let state = Arc::clone(&http_state);
+            let mint = move |rks: Vec<RouteKey>| {
                 let need_set: BTreeSet<String> = needs.into_iter().collect();
                 let policy = build_http_policy(
                     &rks,
@@ -470,7 +454,7 @@ async fn handle_ctl_conn(
                     budget_micros,
                     allow_unpriced,
                 )?;
-                let minted = http_state.mint_lease(MintLeaseRequest {
+                let minted = state.mint_lease(MintLeaseRequest {
                     routes: rks,
                     hub_alias,
                     ephemeral_hub_session: None,
@@ -483,7 +467,8 @@ async fn handle_ctl_conn(
                     gate_wait_timeout: None,
                 })?;
                 Ok((minted, http_addr.unwrap_or_default()))
-            }) {
+            };
+            match revoking::store(|| parsed_routes.and_then(mint)).await {
                 Ok((minted, addr)) => CtlResponse::LeaseMinted {
                     lease_id: uuid::Uuid::from_bytes(minted.lease_id).to_string(),
                     token: minted.token,
@@ -552,13 +537,6 @@ async fn handle_ctl_conn(
     };
 
     let _ = write_json_line(reader.into_inner(), &resp).await;
-}
-
-fn revoke_failed(e: &dyn std::fmt::Display) -> CtlResponse {
-    CtlResponse::Error {
-        code: "revoke_failed".to_owned(),
-        message: e.to_string(),
-    }
 }
 
 pub(crate) fn peer_pid(stream: &UnixStream) -> Option<u32> {

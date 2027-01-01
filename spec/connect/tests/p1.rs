@@ -497,7 +497,7 @@ impl P1Driver {
         }
         let answers = w.sts_answers.load(Ordering::SeqCst);
         let start = tokio::time::Instant::now();
-        w.state.revoke_lease(w.lease_id).unwrap();
+        rt.block_on(w.state.revoke_lease(w.lease_id)).unwrap();
         for (r, stream) in &mut w.streams {
             if stream.sock.is_some() {
                 rt.block_on(stream.pump_until(start + WAIT, |_| false));

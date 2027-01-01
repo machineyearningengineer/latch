@@ -2,4 +2,5 @@
 
 pub mod http_proxy;
 pub mod mcp;
+pub(crate) mod revoking;
 pub mod tunnel;

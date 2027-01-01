@@ -142,8 +142,9 @@ impl McpRouter {
     /// An error leaves the task unsettled, so the next start audits it again.
     fn audit_recovered_unknown(&self, store: &Store, task: &TaskRow) -> Result<(), McpError> {
         if !store.has_lease_event(task.id, latch_kernel::Verdict::Allow as i64)? {
-            self.audit_event(
+            super::audit_event(
                 store,
+                self.owner_id,
                 task.id,
                 &task.route,
                 latch_kernel::Verdict::Allow as i64,
@@ -380,13 +381,15 @@ mod claim_tests {
         let store = Store::open_at_daemon_start(&paths.db_file).unwrap();
         store.insert_task(&TaskRow { id: other, ..task }).unwrap();
         assert!(router.claim_task(other).unwrap());
-        router.record_audit(
-            other,
-            "demo",
-            latch_kernel::Verdict::Allow as i64,
-            crate::pipe::mcp::call::OUTCOME_UNKNOWN_STATUS,
-            std::time::Instant::now(),
-        );
+        router
+            .record_audit(
+                other,
+                "demo",
+                latch_kernel::Verdict::Allow as i64,
+                crate::pipe::mcp::call::OUTCOME_UNKNOWN_STATUS,
+                std::time::Instant::now(),
+            )
+            .await;
 
         // The daemon stopped after the dispatch, before the reply.
         router.resume_tasks().unwrap();

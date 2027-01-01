@@ -176,7 +176,8 @@ impl GateBroker {
     }
 
     fn lock_checked(&self) -> std::sync::MutexGuard<'_, BTreeSet<[u8; 16]>> {
-        self.checked.lock().unwrap_or_else(PoisonError::into_inner)
+        // `decide` keeps it while it stores a decision.
+        crate::store::busy::lock(&self.checked)
     }
 
     fn was_checked(&self, gate_id: [u8; 16]) -> bool {
