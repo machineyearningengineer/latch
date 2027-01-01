@@ -242,6 +242,8 @@ pub(super) fn initialize_file(
     daemon_start: bool,
 ) -> Result<(), StoreError> {
     migrate(conn, path, daemon_start)?;
+    // Which URL a session is at. Older binaries ignore it.
+    add_column(conn, "upstream_sessions", "url")?;
     if daemon_start {
         add_tasks_table(conn)?;
         add_browser_tables(conn)?;
@@ -254,25 +256,30 @@ pub(super) fn initialize_file(
 pub(super) fn add_browser_tables(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(super::browser::BROWSER_DDL)?;
     conn.execute_batch(super::browser::queries::BROWSER_LEASE_DDL)?;
-    let missing = |conn: &Connection, table: &str| {
+    for table in ["browser_decisions", "browser_receipts"] {
+        add_column(conn, table, "acp_session")?;
+    }
+    Ok(())
+}
+
+/// Adds a text column to a table that an older binary created without it.
+fn add_column(conn: &Connection, table: &str, column: &str) -> Result<(), StoreError> {
+    let missing = |conn: &Connection| {
         conn.query_row(
-            "SELECT COUNT(*) = 0 FROM pragma_table_info(?1) WHERE name = 'acp_session'",
-            [table],
+            "SELECT COUNT(*) = 0 FROM pragma_table_info(?1) WHERE name = ?2",
+            [table, column],
             |r| r.get::<_, bool>(0),
         )
     };
-    for table in ["browser_decisions", "browser_receipts"] {
-        if !missing(conn, table)? {
-            continue;
-        }
-        // Looked up again under the write lock: another latch process may be adding it.
-        let tx =
-            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-        if missing(&tx, table)? {
-            tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN acp_session TEXT"))?;
-        }
-        tx.commit()?;
+    if !missing(conn)? {
+        return Ok(());
     }
+    // Looked up again under the write lock: another latch process may be adding it.
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    if missing(&tx)? {
+        tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"))?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -281,15 +288,7 @@ pub(super) fn add_browser_tables(conn: &Connection) -> Result<(), StoreError> {
 /// stays empty until the task is claimed or settled. Older binaries ignore it.
 pub(super) fn add_tasks_table(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(TASKS_DDL)?;
-    let present: bool = conn.query_row(
-        "SELECT COUNT(*) > 0 FROM pragma_table_info('mcp_tasks') WHERE name = 'selection'",
-        [],
-        |r| r.get(0),
-    )?;
-    if !present {
-        conn.execute_batch("ALTER TABLE mcp_tasks ADD COLUMN selection TEXT")?;
-    }
-    Ok(())
+    add_column(conn, "mcp_tasks", "selection")
 }
 
 fn migrate(conn: &Connection, path: Option<&Path>, daemon_start: bool) -> Result<(), StoreError> {

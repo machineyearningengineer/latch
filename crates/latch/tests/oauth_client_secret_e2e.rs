@@ -127,8 +127,8 @@ async fn a_malformed_name_or_scope_list_does_not_hide_the_sign_in_server() {
             r#"["a","admin"]"#,
             all,
         ),
-        ("null", "[]", r#"["a","admin"]"#, all),
         // Never more than the server may have meant.
+        ("null", "[]", r#"["a","admin"]"#, &[]),
         ("null", r#""a""#, r#"["a","admin"]"#, &[]),
         ("null", r#"["a",7]"#, r#"["a","admin"]"#, &[]),
         ("null", "null", r#""a admin""#, &[]),

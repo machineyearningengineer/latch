@@ -198,12 +198,13 @@ pub const UPSERT_REPO_TRUST: &str = "INSERT INTO repo_trust (repo_path, manifest
 
 pub const DELETE_REPO_TRUST: &str = "DELETE FROM repo_trust WHERE repo_path = ?1";
 
-pub const SELECT_UPSTREAM_SESSION: &str = "SELECT session_id, protocol_ver, updated_at_ms \
+pub const SELECT_UPSTREAM_SESSION: &str = "SELECT session_id, protocol_ver, updated_at_ms, url \
      FROM upstream_sessions WHERE route_key = ?1 AND client_key = ?2";
 
-pub const UPSERT_UPSTREAM_SESSION: &str = "INSERT INTO upstream_sessions (route_key, client_key, session_id, protocol_ver, updated_at_ms) \
-     VALUES (?1, ?2, ?3, ?4, ?5) \
+pub const UPSERT_UPSTREAM_SESSION: &str = "INSERT INTO upstream_sessions (route_key, client_key, session_id, protocol_ver, updated_at_ms, url) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
      ON CONFLICT(route_key, client_key) DO UPDATE SET \
+       url = excluded.url, \
        session_id = excluded.session_id, \
        protocol_ver = excluded.protocol_ver, \
        updated_at_ms = excluded.updated_at_ms";
@@ -219,10 +220,10 @@ pub const DELETE_ROUTE_UPSTREAM_SESSIONS: &str =
 
 pub const REPIN_UPSTREAM_SESSION: &str = "UPDATE upstream_sessions \
      SET session_id = ?4, protocol_ver = ?5, updated_at_ms = ?6 \
-     WHERE route_key = ?1 AND client_key = ?2 AND session_id = ?3";
+     WHERE route_key = ?1 AND client_key = ?2 AND session_id = ?3 AND url = ?7";
 
-pub const PIN_NEW_UPSTREAM_SESSION: &str = "INSERT INTO upstream_sessions (route_key, client_key, session_id, protocol_ver, updated_at_ms) \
-     VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(route_key, client_key) DO NOTHING";
+pub const PIN_NEW_UPSTREAM_SESSION: &str = "INSERT INTO upstream_sessions (route_key, client_key, session_id, protocol_ver, updated_at_ms, url) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(route_key, client_key) DO NOTHING";
 
 pub const DELETE_CLIENT_UPSTREAM_SESSIONS: &str =
     "DELETE FROM upstream_sessions WHERE client_key = ?1";
@@ -249,6 +250,9 @@ pub const SELECT_OAUTH_PENDING: &str = "SELECT route_key, pkce_verifier_ct, expi
      FROM oauth_pending WHERE state = ?1";
 
 pub const DELETE_OAUTH_PENDING: &str = "DELETE FROM oauth_pending WHERE state = ?1";
+
+/// Reads all of it, which is a row for each sign-in that is open.
+pub const SWEEP_OAUTH_PENDING: &str = "DELETE FROM oauth_pending WHERE expires_at_ms <= ?1";
 
 // --- Ledger & Dimensional Budget Counters ---
 pub const INSERT_EVENT: &str = "INSERT INTO events (id, lease_id, principal_id, on_behalf_of_id, route, model, decision, status, latency_us, \
@@ -609,6 +613,11 @@ pub const REGISTERED_QUERIES: &[RegisteredQuery] = &[
         name: "DELETE_OAUTH_PENDING",
         sql: DELETE_OAUTH_PENDING,
         explainable: true,
+    },
+    RegisteredQuery {
+        name: "SWEEP_OAUTH_PENDING",
+        sql: SWEEP_OAUTH_PENDING,
+        explainable: false,
     },
     RegisteredQuery {
         name: "INSERT_EVENT",

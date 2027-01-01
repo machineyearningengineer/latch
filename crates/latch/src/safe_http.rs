@@ -126,6 +126,34 @@ pub fn build_pinned_client(
         .map_err(|e| CustodyError::Http(e.to_string()))
 }
 
+/// A client for `url`, which was checked: see [`build_pinned_client`].
+pub async fn client_for(
+    url: &Url,
+    timeout: Duration,
+    allow_loopback: bool,
+) -> Result<reqwest::Client, CustodyError> {
+    let addrs = resolve_outbound_url(url, allow_loopback).await?;
+    build_pinned_client(timeout, url.host_str().unwrap_or_default(), &addrs)
+}
+
+/// The body of `reply`, if it is no longer than `limit`.
+pub async fn read_limited(
+    mut reply: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, CustodyError> {
+    let failed = |e: reqwest::Error| {
+        CustodyError::Http(format!("the answer was cut short: {}", e.without_url()))
+    };
+    let mut body = Vec::new();
+    while let Some(part) = reply.chunk().await.map_err(failed)? {
+        if body.len() + part.len() > limit {
+            return Err(CustodyError::Http("the answer is too large".to_owned()));
+        }
+        body.extend_from_slice(&part);
+    }
+    Ok(body)
+}
+
 /// Constructs an HTTP `Authorization: Bearer ...` header marked `sensitive(true)`
 /// so HTTP/2 HPACK never indexes plaintext tokens in its dynamic table.
 pub fn sensitive_bearer_header(token: &SecretBytes) -> Result<HeaderValue, CustodyError> {

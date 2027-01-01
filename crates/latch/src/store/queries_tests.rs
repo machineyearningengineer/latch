@@ -107,7 +107,14 @@ fn gate_sql_all_registered_queries_indexed() {
         .unwrap();
         conn.execute(
             UPSERT_UPSTREAM_SESSION,
-            rusqlite::params![route, "default", format!("sess-{idx}"), "2025-11-25", ts],
+            rusqlite::params![
+                route,
+                "default",
+                format!("sess-{idx}"),
+                "2025-11-25",
+                ts,
+                "u"
+            ],
         )
         .unwrap();
         conn.execute(

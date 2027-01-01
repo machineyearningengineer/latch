@@ -326,6 +326,7 @@ impl HttpMcpClient {
                         store.repin_upstream_session(
                             route_key,
                             client,
+                            to.url.as_str(),
                             session_id.as_deref(),
                             &new_sid,
                             &protocol_ver,
@@ -430,7 +431,8 @@ impl HttpMcpClient {
     }
 
     /// The client's pinned upstream session, or a new one. Concurrent first calls wait for one
-    /// `initialize` and share its session.
+    /// `initialize` and share its session. One pinned at another URL, which the route had before,
+    /// is forgotten.
     async fn session_for(
         &self,
         db_path: &Path,
@@ -440,8 +442,15 @@ impl HttpMcpClient {
         auth_header: Option<&HeaderValue>,
     ) -> Result<(Option<String>, String), McpError> {
         let pinned = || -> Result<_, McpError> {
-            let row = Store::open(db_path)?.get_upstream_session(route_key, client)?;
-            Ok(row.map(|row| (Some(row.session_id), row.protocol_ver)))
+            let store = Store::open(db_path)?;
+            let Some(row) = store.get_upstream_session(route_key, client)? else {
+                return Ok(None);
+            };
+            if row.url.as_deref() != Some(to.url.as_str()) {
+                store.delete_upstream_session_if(route_key, client, &row.session_id)?;
+                return Ok(None);
+            }
+            Ok(Some((Some(row.session_id), row.protocol_ver)))
         };
         if let Some(session) = pinned()? {
             return Ok(session);
@@ -536,7 +545,8 @@ impl HttpMcpClient {
 
         if let Some(sid) = &session_id {
             let store = Store::open(db_path)?;
-            store.upsert_upstream_session(route_key, client, sid, &protocol_ver, now_unix_ms())?;
+            let (url, now) = (to.url.as_str(), now_unix_ms());
+            store.upsert_upstream_session(route_key, client, url, sid, &protocol_ver, now)?;
         }
 
         Ok((session_id, protocol_ver))
