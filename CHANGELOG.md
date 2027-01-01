@@ -4,14 +4,16 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ## [Unreleased]
 
+## [0.5.0] - 2027-01-01
+
 ### Upgrading from 0.4.0
 
-- **Update your Hubs first, then the laptops, then push the routes again.** A 0.4.0 Hub holds a raw `tools/call` to none of its route's rules. So an updated laptop sends it no plain JSON-RPC `tools/call`, and pushes it no route with tool rules. If the Hub says that a route blocks tools, or the route's URL names an MCP server, the laptop also sends nothing there that could hide a call. Plain API requests to it work as before. A laptop that still runs 0.4.0 sends its calls to such a Hub unchecked.
-- **On every Hub, check what `latch hub status` lists under `tool_calls_refused` after the update.** These are the routes it had before, as it may lack some of their tool rules. It refuses tool calls there. Plain API requests work as before, so a route to a plain API needs nothing. For an MCP server, push the route again from a laptop you have updated: `latch push <hub> <route>`. If no laptop has the route, as after `latch add --hub`, or you wrote its rules in `hub.toml` yourself, check them there and add the line `tool_rules_complete = true` directly below the route's `key = ...` line.
-- **Until then a compressed tool call can pass on such a route if nothing says that it is an MCP server:** 0.4.0 dropped its rules, and its URL does not have `mcp` in it. Push those routes first, or add `mcp = true` to them in `hub.toml`.
-- **To go back to 0.4.0, stop the Hub and edit `hub.toml` first.** Delete every `tool_rules_complete` line and every argument rule with a `tool`, then start 0.4.0. It does not start with such a rule, and it leaves the line in place while its pushes drop rules, so a later update would trust a route that lacks some. After you update again, push the routes again.
-- **Run `latch up --restart` after an update.** `latch run` uses a proxy of its own, and says so, while an older daemon is still running.
-- **Say `mcp = true` on a route to an MCP server whose URL does not show it.** `latch login` and `latch import mcporter` do that for you. See [Tool rules](docs/HUB.md#tool-rules) for what is not checked without it.
+1. **Update your Hubs first.** A 0.4.0 Hub checks no rule on tools for a program that sends its own `tools/call`. An updated laptop sends it no plain tool calls, and pushes it no route with tool rules.
+2. **Update each laptop, then run `latch up --restart` there.** A laptop on 0.4.0 still sends its calls to a 0.4.0 Hub unchecked. For `latch home`, update both machines.
+3. **If a route to an MCP server has no `mcp` in its URL, add `mcp = true` to it,** on the laptop and in `hub.toml`. `latch login` and `latch import mcporter` do it on the laptop. Without it, latch can miss a tool call in a compressed body.
+4. **Push each MCP route to its Hub again:** `latch push <hub> <route>`. Until then the Hub refuses its tool calls, as it may lack some of the rules. `latch hub status` lists such routes under `tool_calls_refused`. A plain API there needs nothing. If no laptop has the route, check its rules in `hub.toml` and add `tool_rules_complete = true` directly below its `key = ...` line.
+
+To go back to 0.4.0 on a Hub, first stop it and delete every `tool_rules_complete` line and every argument rule with a `tool` from `hub.toml`. The state database is the same. [Tool rules](docs/HUB.md#tool-rules) has the details.
 
 ### Security
 - Rules on a tool now hold for every call to it. Before, `blocked_tools`, `gate_tools`, `argument_rules` with a `tool`, and the approval for destructive tools covered `latch mcp` only: a program that sent its own `tools/call` through `latch run` or a Hub could run a blocked tool, or one that needs an approval. Now a raw call to a blocked tool is refused, and so is one to a tool that needs an approval. It does not wait for one, as the person would have to approve a whole HTTP request, which could change before it is sent. Call such a tool with `latch mcp`, which asks as before. On a route with tool rules, or to an MCP server, latch also refuses what it can't read with certainty: batches, a key that is there twice, and bodies that are compressed or not UTF-8 JSON. On every other route a JSON-RPC `tools/call` that names a tool is still held to the rules. So is one without `jsonrpc`, to what the program itself may not call and to `require_env`. All other bodies are passed on as they came.
