@@ -11,7 +11,9 @@ const ADAPTER: &str = include_str!("../../../../tests/fixtures/lease_adapter.py"
 
 async fn heard(cfg: &RouteConfig) -> (StdioProcess, Value) {
     let ring = Arc::new(Mutex::new(VecDeque::new()));
-    let start = StdioProcess::spawn_and_init("adapter", cfg, Asker::nobody(), true, ring);
+    let running = revoke::Running::default();
+    let start =
+        StdioProcess::spawn_and_init("adapter", cfg, Asker::nobody(), (true, &running), ring);
     let mut proc = tokio::time::timeout(Duration::from_secs(15), start)
         .await
         .unwrap()

@@ -692,7 +692,7 @@ impl McpRouter {
         }
     }
 
-    async fn record_audit(
+    fn record_audit(
         &self,
         lease_id: [u8; 16],
         route: &str,
@@ -700,19 +700,11 @@ impl McpRouter {
         status: i64,
         start: Instant,
     ) {
-        let (db, owner_id) = (self.paths.db_file.clone(), self.owner_id);
-        let route = route.to_owned();
-        let write = move || {
-            if let Ok(store) = Store::open(&db) {
-                let _ = audit_event(&store, owner_id, lease_id, &route, decision, status, start);
-            }
-        };
-        if eval::on_script_thread() {
-            // That thread ends no stream. Left here, it would send the script's next call before
-            // the script hears that this one failed.
-            write();
-        } else {
-            revoking::store(write).await;
+        // A daemon that stops waits for it.
+        let _writing = revoking::Writing::start();
+        if let Ok(store) = Store::open(&self.paths.db_file) {
+            let owner_id = self.owner_id;
+            let _ = audit_event(&store, owner_id, lease_id, route, decision, status, start);
         }
     }
 }

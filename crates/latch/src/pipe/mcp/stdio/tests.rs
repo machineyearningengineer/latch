@@ -43,9 +43,15 @@ async fn child(
         "silence_secs": 20,
     }))
     .unwrap();
-    let proc = StdioProcess::spawn_and_init("seq", &cfg, Asker::nobody(), true, Arc::clone(ring))
-        .await
-        .unwrap();
+    let proc = StdioProcess::spawn_and_init(
+        "seq",
+        &cfg,
+        Asker::nobody(),
+        (true, &revoke::Running::default()),
+        Arc::clone(ring),
+    )
+    .await
+    .unwrap();
     (proc, dir)
 }
 
@@ -108,9 +114,15 @@ async fn a_call_that_went_silent_before_it_was_written_never_leaves() {
     }))
     .unwrap();
     let ring = Arc::new(Mutex::new(VecDeque::new()));
-    let mut proc = StdioProcess::spawn_and_init("late", &cfg, Asker::nobody(), true, ring)
-        .await
-        .unwrap();
+    let mut proc = StdioProcess::spawn_and_init(
+        "late",
+        &cfg,
+        Asker::nobody(),
+        (true, &revoke::Running::default()),
+        ring,
+    )
+    .await
+    .unwrap();
     // Short only now: a slow machine may need longer to start the child.
     proc.silence = Duration::from_secs(1);
     // A line of latch's own fills the pipe, so the call waits behind it.
@@ -194,9 +206,15 @@ async fn an_unsent_request_goes_silent(kind: &str, partial: bool) {
     }))
     .unwrap();
     let ring = Arc::new(Mutex::new(VecDeque::new()));
-    let mut proc = StdioProcess::spawn_and_init("early", &cfg, Asker::nobody(), true, ring)
-        .await
-        .unwrap();
+    let mut proc = StdioProcess::spawn_and_init(
+        "early",
+        &cfg,
+        Asker::nobody(),
+        (true, &revoke::Running::default()),
+        ring,
+    )
+    .await
+    .unwrap();
     proc.silence = Duration::from_secs(1);
     // The child reads nothing more: a line of latch's own fills the pipe, so the call waits;
     // or, partial, the call's own long line goes in only in part.
@@ -252,7 +270,9 @@ async fn a_child_that_stops_reading_fails_its_start() {
     }))
     .unwrap();
     let ring = Arc::new(Mutex::new(VecDeque::new()));
-    let start = StdioProcess::spawn_and_init("stops", &cfg, Asker::nobody(), true, ring);
+    let running = revoke::Running::default();
+    let start =
+        StdioProcess::spawn_and_init("stops", &cfg, Asker::nobody(), (true, &running), ring);
     let res = tokio::time::timeout(Duration::from_secs(20), start)
         .await
         .expect("the start waited past its silence window");

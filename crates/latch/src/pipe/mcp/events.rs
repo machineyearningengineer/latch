@@ -228,8 +228,7 @@ impl McpRouter {
             Err(e) if e.code == FORBIDDEN => (Verdict::Deny, 403),
             Err(_) => (Verdict::Allow, 502),
         };
-        self.record_audit(session.lease_id(), route, verdict as i64, status, start)
-            .await;
+        self.record_audit(session.lease_id(), route, verdict as i64, status, start);
         let (mut asked, cfg) = opened?;
         let mut active = false;
         let mut recheck = tokio::time::interval(RECHECK);

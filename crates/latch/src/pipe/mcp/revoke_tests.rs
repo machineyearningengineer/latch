@@ -227,6 +227,70 @@ async fn revoke_ends_a_call_while_the_store_is_held() {
     assert!(soon(revoke).await.unwrap().unwrap());
 }
 
+/// A script's calls share a thread. While one of them waits for the store, another cannot let go
+/// of its server: one for many calls, one for a single call, and one still starting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revoke_stops_a_server_whose_script_waits_for_the_store() {
+    for (lifecycle, held) in [
+        (KEPT, "running"),
+        (ON_DEMAND, "running"),
+        (KEPT, "initialize"),
+    ] {
+        let beside = Fixture::stdio(DIRECT, KEPT);
+        let other = beside.root.display();
+        let other =
+            format!("command = \"python3\"\nargs = [\"{other}/server.py\", \"{other}\"]\n{KEPT}");
+        let fix = Fixture::stdio(
+            DIRECT,
+            &format!("{lifecycle}[routes.beside]\nkind = \"stdio\"\n{other}"),
+        );
+        // Listed first, so that only the call starts a server.
+        fix.router.list_tools(&fix.route).await.unwrap();
+        fix.router.list_tools("beside").await.unwrap();
+        fix.router.stdio_pool.shutdown_all().await;
+        fix.hold(held);
+        beside.hold("sibling");
+        let script = format!(
+            "return latch.map({{1, 2}}, function(i)
+                if i == 1 then return latch.call('{}__ping', {{name = 'running'}}) end
+                return latch.call('beside__ping', {{name = 'sibling'}})
+            end)",
+            fix.route
+        );
+        let router = Arc::clone(&fix.router);
+        let script = tokio::spawn(async move { router.eval_luau(&script, None, vec![]).await });
+        fix.logs(&format!("held {held}"), 1).await;
+        beside.logs("held sibling", 1).await;
+        let db = rusqlite::Connection::open(fix.root.join("state.db")).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        // Answered now, it has an audit record to write.
+        beside.let_go("sibling");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let (router, route) = (Arc::clone(&fix.router), fix.route.clone());
+        let revoke = tokio::spawn(async move { router.revoke_route(&route).await });
+        assert!(fix.stops().await, "{held}: the server still runs");
+        assert!(!script.is_finished() && !revoke.is_finished());
+        db.execute_batch("ROLLBACK").unwrap();
+        assert!(soon(revoke).await.unwrap().unwrap());
+        // Nothing stops its thread, which would write its records to a folder that is gone.
+        let _ = soon(script).await.unwrap();
+    }
+}
+
+/// A revoke that comes just as a server is started finds it, or the server finds the revoke.
+#[tokio::test]
+async fn a_server_started_as_its_route_is_revoked_is_stopped() {
+    let fix = Fixture::stdio(DIRECT, KEPT);
+    let revoked = http::watch_route(&fix.route);
+    http::note_route_revoked(&fix.route);
+    let cfg = fix.router.config.read().await.routes[&fix.route].clone();
+    let start = fix.router.stdio_pool.list_tools(&fix.route, None, &cfg);
+    let refused = REVOKED.scope(revoked, start).await.unwrap_err();
+    assert!(matches!(refused, McpError::RouteRevoked), "{refused}");
+    assert_eq!(fix.logged("start"), 0);
+}
+
 /// Also once its login is cleared, and before it clears what was pinned since.
 #[tokio::test]
 async fn a_process_that_ends_waits_for_all_of_a_revoke() {
