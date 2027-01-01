@@ -15,7 +15,8 @@ use zeroize::Zeroizing;
 
 use crate::config::{RouteConfig, StatePaths, UserConfig};
 use crate::custody::client_auth::{
-    self, SecretSource, TokenError, non_empty_token, repeated, static_client_auth, token_request,
+    self, SecretSource, TokenError, lifetime, non_empty_token, repeated, static_client_auth,
+    token_request,
 };
 use crate::custody::crypto::MasterKey;
 use crate::custody::http::{build_safe_client, validate_outbound_url};
@@ -83,6 +84,7 @@ struct TokenEndpointResponse {
     #[serde(deserialize_with = "non_empty_token")]
     access_token: String,
     refresh_token: Option<String>,
+    #[serde(default, deserialize_with = "lifetime")]
     expires_in: Option<u64>,
     token_type: Option<String>,
     scope: Option<String>,
@@ -591,15 +593,10 @@ async fn exchange_authorization_code(
         CustodyError::OAuth("the provider's answer to the sign-in can't be read".to_owned())
     })?;
 
-    let now_ms = now_unix_ms();
-    let expires_at_ms = parsed
-        .expires_in
-        .map(|secs| now_ms.saturating_add(i64::try_from(secs).unwrap_or(3600) * 1000));
-
     Ok(OAuthTokenSet {
         access_token: parsed.access_token,
         refresh_token: parsed.refresh_token,
-        expires_at_ms,
+        expires_at_ms: parsed.expires_in.map(expires_at_ms),
         token_type: parsed.token_type.unwrap_or_else(|| "Bearer".to_owned()),
         scope: parsed.scope,
         client_id: client_id.to_owned(),
@@ -609,6 +606,12 @@ async fn exchange_authorization_code(
         issuer: issuer.to_owned(),
         resource: Some(resource_url.to_owned()),
     })
+}
+
+/// When a token that lasts `secs` from now ends, however long a provider says that is.
+pub(super) fn expires_at_ms(secs: u64) -> i64 {
+    let ms = i64::try_from(secs).unwrap_or(i64::MAX).saturating_mul(1000);
+    now_unix_ms().saturating_add(ms)
 }
 
 /// `url` as a URL library writes it: a provider may repeat it so, not as it was sent.

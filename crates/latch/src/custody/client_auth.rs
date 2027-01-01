@@ -7,8 +7,9 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use reqwest::RequestBuilder;
-use serde::de::Error as _;
+use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer};
+use serde_json::Value;
 use zeroize::Zeroizing;
 
 use crate::custody::crypto::MasterKey;
@@ -268,6 +269,70 @@ pub(crate) fn non_empty_token<'de, D: Deserializer<'de>>(d: D) -> Result<String,
     Ok(token)
 }
 
+/// Reads a part of a token answer that latch can do without, or nothing if it can't be read. The
+/// answer may hold the only refresh token that still works, so it must not be lost over this.
+fn if_readable<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    Ok(serde_json::from_value(Value::deserialize(d)?).unwrap_or_default())
+}
+
+/// Reads `expires_in`: seconds, which some providers write as `3600.0` or `"3600"`.
+pub(crate) fn lifetime<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::Number(n) => n.as_u64().or_else(|| {
+            let secs = n.as_f64().filter(|s| *s >= 0.0 && s.fract() == 0.0);
+            // One past the largest number there is becomes that.
+            secs.map(|secs| secs as u64)
+        }),
+        Value::String(s) => s.parse().ok(),
+        _ => None,
+    })
+}
+
+/// What a provider answers to a refresh.
+#[derive(Deserialize)]
+pub(super) struct RefreshResponse {
+    #[serde(deserialize_with = "non_empty_token")]
+    pub(super) access_token: String,
+    pub(super) refresh_token: Option<String>,
+    #[serde(default, deserialize_with = "lifetime")]
+    pub(super) expires_in: Option<u64>,
+    #[serde(default, deserialize_with = "if_readable")]
+    pub(super) token_type: Option<String>,
+    #[serde(default, deserialize_with = "if_readable")]
+    pub(super) scope: Option<String>,
+}
+
+/// The tokens alone, from an answer whose other parts can't be read, such as one given twice.
+#[derive(Deserialize)]
+struct NewTokens {
+    #[serde(deserialize_with = "non_empty_token")]
+    access_token: String,
+    refresh_token: Option<String>,
+}
+
+impl RefreshResponse {
+    pub(super) fn parse(body: &str) -> serde_json::Result<Self> {
+        // A list would be read as the fields in their order, and replace a login that works.
+        if !body.trim_start().starts_with('{') {
+            return Err(serde_json::Error::custom("not an object"));
+        }
+        serde_json::from_str(body).or_else(|_| {
+            let new: NewTokens = serde_json::from_str(body)?;
+            Ok(Self {
+                access_token: new.access_token,
+                refresh_token: new.refresh_token,
+                expires_in: None,
+                token_type: None,
+                scope: None,
+            })
+        })
+    }
+}
+
 /// An error a token endpoint gave as JSON (RFC 6749 section 5.2). Slack answers these with
 /// HTTP 200.
 #[derive(Deserialize)]
@@ -356,6 +421,41 @@ mod tests {
         assert_eq!(secret_method(None, None).unwrap(), BASIC);
         assert!(secret_method(None, Some(&list(&["private_key_jwt"]))).is_err());
         assert!(secret_method(Some("private_key_jwt"), None).is_err());
+    }
+
+    #[test]
+    fn a_lifetime_is_read_as_providers_write_it() {
+        #[derive(Deserialize)]
+        struct Answer {
+            #[serde(default, deserialize_with = "lifetime")]
+            expires_in: Option<u64>,
+        }
+        for (raw, secs) in [
+            ("3600", Some(3600)),
+            ("3600.0", Some(3600)),
+            ("3.6e3", Some(3600)),
+            ("\"3600\"", Some(3600)),
+            ("0", Some(0)),
+            ("18446744073709551615", Some(u64::MAX)),
+            ("18446744073709551616", Some(u64::MAX)),
+            ("1e20", Some(u64::MAX)),
+            ("3600.5", None),
+            ("-1", None),
+            ("null", None),
+            ("true", None),
+            ("\"\"", None),
+            ("\"1 hour\"", None),
+            ("[3600]", None),
+            ("{\"s\":3600}", None),
+        ] {
+            let answer = format!(r#"{{"expires_in":{raw}}}"#);
+            let read: Answer = serde_json::from_str(&answer).unwrap();
+            assert_eq!(read.expires_in, secs, "{raw}");
+        }
+        assert_eq!(
+            serde_json::from_str::<Answer>("{}").unwrap().expires_in,
+            None
+        );
     }
 
     #[test]

@@ -3,6 +3,9 @@
 All notable changes to `latch` are documented here. This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+### Fixed
+- A login is kept when latch can't read what the provider says of a new token besides the token itself, such as its life or scope. Before, such a refresh failed after the provider had used up the old refresh token, so the login was lost. A life written as `"3600"` or `3600.0` is now read, an absurdly long one no longer makes a token look expired, and an empty new refresh token no longer replaces the stored one.
+- A Hub workload whose `ttl_secs` is too large to count gets the default of 15 minutes.
 
 ## [0.5.0] - 2027-01-01
 

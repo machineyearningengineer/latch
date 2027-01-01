@@ -482,7 +482,6 @@ async fn handle_oidc_exchange(req: Request<Incoming>, state: &HubState) -> Respo
     };
 
     let dpop_jkt = ed25519_jwk_thumbprint(&holder_pk);
-    let ttl_ms = i64::try_from(verified.workload.ttl_secs).unwrap_or(900) * 1_000;
     match state.mint_root_lease(
         &store,
         &principal,
@@ -492,7 +491,7 @@ async fn handle_oidc_exchange(req: Request<Incoming>, state: &HubState) -> Respo
         &verified.workload.routes,
         verified.workload.budget_micros,
         false,
-        ttl_ms,
+        verified.workload.ttl_ms(),
     ) {
         Ok((chain, lease_chain_b64, expires_at_ms)) => json_ok(&serde_json::json!({
             "workload": verified.workload.name,
