@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 mod kani;
+mod layers;
 mod seam;
 
 const MAX_RS_LINES: usize = 800;
@@ -72,7 +73,6 @@ const BROWSER_USERS: &[&str] = &[
     "crates/latch/src/cli/m2/browser_gates.rs",
     "crates/latch/src/cli/relay.rs",
     "crates/latch/src/daemon/mod.rs",
-    "crates/latch/src/gate.rs",
     "crates/latch/src/hub/inbox/browser.rs",
     "crates/latch/src/pipe/mcp/mod.rs",
     "crates/latch/src/pipe/mcp/stdio.rs",
@@ -440,6 +440,7 @@ fn run_gate_types(root: &Path) -> Result<(), String> {
 
     let mut shell_files = Vec::new();
     collect_rs_files(&root.join("crates/latch/src"), &mut shell_files)?;
+    let mut sources = Vec::new();
     for file in shell_files {
         let rel = display_rel(root, &file);
         let text = fs::read_to_string(&file).map_err(|e| format!("read {rel}: {e}"))?;
@@ -501,13 +502,13 @@ fn run_gate_types(root: &Path) -> Result<(), String> {
                     idx + 1
                 ));
             }
-            if rel != "crates/latch/src/custody/http.rs"
+            if rel != "crates/latch/src/safe_http.rs"
                 && (line.contains("reqwest::Client::new")
                     || line.contains("reqwest::Client::builder")
                     || line.contains("reqwest::get("))
             {
                 violations.push(format!(
-                    "{rel}:{}: raw reqwest client construction forbidden; use crate::custody::http::build_safe_client",
+                    "{rel}:{}: raw reqwest client construction forbidden; use crate::safe_http::build_safe_client",
                     idx + 1
                 ));
             }
@@ -518,7 +519,11 @@ fn run_gate_types(root: &Path) -> Result<(), String> {
                 ));
             }
         }
+        sources.push((rel, text));
     }
+
+    // 5. Modules use only the ones below them.
+    violations.extend(layers::violations(&sources));
 
     if violations.is_empty() {
         Ok(())
@@ -674,7 +679,10 @@ mod tests {
     fn only_listed_files_reach_the_browser_module() {
         let line = "use crate::browser::policy;";
         assert!(crosses_browser_fence("crates/latch/src/budget.rs", line));
-        assert!(!crosses_browser_fence("crates/latch/src/gate.rs", line));
+        assert!(!crosses_browser_fence(
+            "crates/latch/src/daemon/mod.rs",
+            line
+        ));
         assert!(!crosses_browser_fence(
             "crates/latch/src/browser/card.rs",
             line

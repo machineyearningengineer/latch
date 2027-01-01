@@ -10,11 +10,15 @@ use std::process::Stdio;
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
 use latch_kernel::brand;
+use thiserror::Error;
 use zeroize::Zeroizing;
 
-use crate::custody::CustodyError;
 use crate::process::scrubbed_command;
 use crate::secret::SecretBytes;
+use crate::store::{Store, StoreError};
+
+#[cfg(not(target_os = "macos"))]
+mod service_key;
 
 const SEAL_VERSION_V1: u8 = 1;
 const NONCE_LEN: usize = 12;
@@ -23,6 +27,84 @@ const KEY_LEN: usize = 32;
 const KEYCHAIN_ACCOUNT: &str = "master-wrapping-key";
 #[cfg(target_os = "macos")]
 const ERR_SEC_ITEM_NOT_FOUND: i32 = 44;
+
+/// Why a stored login was not renewed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotRenewed {
+    /// The provider never gave a refresh token, so there was nothing to ask it with.
+    NoRefreshToken,
+    /// The provider answered with an error.
+    Refused {
+        status: u16,
+        /// Its error code (RFC 6749 section 5.2) if latch knows it, or else that it does not.
+        /// These are latch's own words: the provider's may hold what it was sent.
+        code: &'static str,
+    },
+    /// The provider could not be found or reached, or did not answer in time.
+    NoAnswer,
+    /// Its address is one that latch sends nothing to, such as a private one.
+    Blocked,
+    /// The provider's answer was no error, but held no usable token either.
+    Unusable,
+}
+
+impl fmt::Display for NotRenewed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoRefreshToken => f.write_str(
+                "its access token no longer works, and the provider gave no refresh token",
+            ),
+            Self::Refused { status, code } => {
+                write!(f, "the provider refused the refresh: HTTP {status}, {code}")
+            }
+            Self::NoAnswer => f.write_str("the provider can't be reached, or did not answer"),
+            Self::Blocked => f.write_str(
+                "the provider's address is private or otherwise blocked, so nothing was sent",
+            ),
+            Self::Unusable => f.write_str("the provider's answer can't be read"),
+        }
+    }
+}
+
+/// Custody and OAuth errors.
+#[derive(Debug, Error)]
+pub enum CustodyError {
+    #[error(
+        "authentication required for '{route_key}'{} — run: {} login {route_key}",
+        why.as_ref().map(|why| format!(": {why}")).unwrap_or_default(),
+        latch_kernel::brand::APP_NAME
+    )]
+    AuthRequired {
+        route_key: String,
+        /// Why the login there is can't be renewed.
+        why: Option<NotRenewed>,
+    },
+    #[error(
+        "the login for '{route_key}' was not renewed: {why}. It may still be good, so try again. If this goes on, run: {} login {route_key}",
+        latch_kernel::brand::APP_NAME
+    )]
+    NotRenewed { route_key: String, why: NotRenewed },
+    #[error("the token for '{route_key}' is being refreshed or moved; try again")]
+    Busy { route_key: String },
+    #[error(
+        "the token for '{route_key}' is held: its move to another machine was not confirmed. Settle it with {settle}"
+    )]
+    Held { route_key: String, settle: String },
+    #[error("store error: {0}")]
+    Store(#[from] StoreError),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("crypto error: {0}")]
+    Crypto(String),
+    #[error("keychain error: {0}")]
+    Keychain(String),
+    #[error("HTTP error: {0}")]
+    Http(String),
+    #[error("SSRF blocked: {0}")]
+    SsrfBlocked(String),
+    #[error("OAuth error: {0}")]
+    OAuth(String),
+}
 
 /// Active custody backend used to load or create the master wrapping key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -323,7 +405,7 @@ fn load_or_create(
         let path = state_dir.join("master.key");
         // Asked again without making one: another process may just have.
         for make in [new == NewKey::InStore && !path.exists(), false] {
-            let found = super::service_key::load_or_create("systemd-creds", state_dir, make)?;
+            let found = service_key::load_or_create("systemd-creds", state_dir, make)?;
             if let Some((key, path)) = found {
                 return Ok(LoadedMasterKey {
                     key,
@@ -352,7 +434,7 @@ pub(crate) fn key_before_file(
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let stored = super::service_key::load_or_create("systemd-creds", state_dir, false)?;
+        let stored = service_key::load_or_create("systemd-creds", state_dir, false)?;
         let other = stored.filter(|(stored, _)| stored.as_bytes() != key.as_bytes());
         Ok(other.map(|(_, path)| path))
     }
@@ -478,6 +560,45 @@ fn decode_hex_nibble(b: u8) -> Result<u8, CustodyError> {
         b'a'..=b'f' => Ok(b - b'a' + 10),
         b'A'..=b'F' => Ok(b - b'A' + 10),
         _ => Err(CustodyError::Crypto("invalid hex character".to_owned())),
+    }
+}
+
+impl Store {
+    /// Verifies `master_key` against the database's `key_canary`, or seeds the canary on first
+    /// open (after verifying against any existing sealed `account_secrets` row on legacy DBs).
+    pub fn verify_or_seed_master_key(&self, master_key: &MasterKey) -> Result<(), StoreError> {
+        const CANARY_AAD: &[u8] = b"latch:master-key-canary:v1";
+        const CANARY_PLAINTEXT: &[u8] = b"latch:ok:v1";
+
+        if let Some(blob) = self.key_canary()? {
+            let plain = master_key
+                .unseal(CANARY_AAD, &blob)
+                .map_err(|_| StoreError::MasterKeyMismatch)?;
+            if plain.as_slice() != CANARY_PLAINTEXT {
+                return Err(StoreError::MasterKeyMismatch);
+            }
+            return Ok(());
+        }
+
+        // No canary yet: if the DB already holds sealed secrets for local-owner, verify the key
+        // decrypts at least one row before seeding so a wrong key never poisons the canary.
+        if let Some(owner_raw) = self.local_owner()?
+            && let Ok(owner_id) = <[u8; 16]>::try_from(owner_raw.as_slice())
+        {
+            for acct in self.list_accounts(owner_id)? {
+                if let Some(secret) = self.get_secret(acct.id)? {
+                    master_key
+                        .unseal(&acct.id, &secret.ciphertext)
+                        .map_err(|_| StoreError::MasterKeyMismatch)?;
+                    break;
+                }
+            }
+        }
+
+        let verifier = master_key
+            .seal(CANARY_AAD, CANARY_PLAINTEXT)
+            .map_err(|_| StoreError::MasterKeyMismatch)?;
+        self.seed_key_canary(&verifier)
     }
 }
 

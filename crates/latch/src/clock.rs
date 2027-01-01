@@ -39,11 +39,6 @@ impl FixedClock {
     pub fn advance_ms(&self, delta_ms: i64) -> i64 {
         self.now_ms.fetch_add(delta_ms, Ordering::SeqCst) + delta_ms
     }
-
-    /// Sets the clock to an exact timestamp.
-    pub fn set_ms(&self, ms: i64) {
-        self.now_ms.store(ms, Ordering::SeqCst);
-    }
 }
 
 impl Clock for FixedClock {

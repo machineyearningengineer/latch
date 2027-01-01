@@ -6,7 +6,7 @@ use std::io::{IsTerminal, Read};
 use latch_kernel::brand;
 use zeroize::Zeroizing;
 
-use crate::add::read_hidden_tty;
+use crate::custody::read_hidden_tty;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct LoginArgs {

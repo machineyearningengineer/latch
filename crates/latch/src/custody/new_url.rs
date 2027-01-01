@@ -19,14 +19,13 @@ use tokio::net::UnixStream;
 use url::Url;
 
 use crate::action_card::escape_controls;
-use crate::add::AddError;
 use crate::config::{ConfigError, StatePaths, UserConfig};
 use crate::custody::CustodyError;
 use crate::custody::oauth::now_unix_ms;
 use crate::custody::refresh::{LOCK_RETRY, lock_file};
 use crate::daemon::inbox;
 use crate::daemon::ipc::{CtlRequest, CtlResponse, IpcError, send_ctl};
-use crate::daemon::running_daemon_pid;
+use crate::daemon_lock::running_daemon_pid;
 use crate::store::{Store, StoreError};
 use crate::upstream::base_url;
 
@@ -51,6 +50,51 @@ pub enum LockError {
     Busy,
     #[error("the config can't be locked: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// Why a route and its credential were not saved.
+#[derive(Debug, thiserror::Error)]
+pub enum AddError {
+    #[error("invalid route name '{0}': {1}")]
+    InvalidRoute(String, String),
+    #[error("empty secret provided")]
+    EmptySecret,
+    #[error("missing --url or --preset for route '{0}'")]
+    MissingEndpoint(String),
+    #[error("unknown preset '{0}'")]
+    UnknownPreset(String),
+    /// Without the URL, which can have a secret in it.
+    #[error("invalid URL: {0}")]
+    InvalidUrl(String),
+    #[error("no matching environment variable for route '{0}' in {1}")]
+    MissingEnvVar(String, String),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Locked(#[from] LockError),
+    #[error("config error: {0}")]
+    Config(#[from] ConfigError),
+    #[error(
+        "config error: {saving}. The credential of {routes} is lost too: it was deleted first, and could not be put back ({why}). Enter its key again, or log in again"
+    )]
+    NotPutBack {
+        saving: Box<ConfigError>,
+        routes: String,
+        why: Box<StoreError>,
+    },
+    /// The daemon runs and does not answer. Nothing was changed.
+    #[error(
+        "the running daemon does not answer ({0}), so nothing was changed. It may be starting or stopping: try again shortly. If it still does not answer, run: {app} up --restart",
+        app = latch_kernel::brand::APP_NAME
+    )]
+    DaemonStuck(String),
+    /// The config was saved, and then the credential could not be stored.
+    #[error("{0}")]
+    NotStored(String),
+    #[error("store error: {0}")]
+    Store(#[from] StoreError),
+    #[error("custody error: {0}")]
+    Custody(#[from] CustodyError),
 }
 
 /// Held from loading `config.toml` until the change is saved and its credential stored, so that two

@@ -1,7 +1,6 @@
 //! Serialized budget admission and settlement. Holds survive process failure and
 //! never age out of the hourly counter window without an explicit resolution.
 use super::{Store, StoreError, m2::BudgetScopeKind, queries as q};
-use crate::budget::{BudgetError, ScopeCap};
 use rusqlite::{Connection, TransactionBehavior, params};
 use uuid::Uuid;
 
@@ -32,6 +31,49 @@ fn totals(
     )?;
     let held = conn.query_row(q::HELD_BUDGET, params![kind as i64, id], |r| micros(r, 0))?;
     Ok((settled, held))
+}
+
+/// Budget enforcement errors.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum BudgetError {
+    #[error("budget ledger unavailable: {0}")]
+    Storage(String),
+    #[error(
+        "budget cap exceeded for scope ({scope_kind:?}): cap={cap_micros}us, committed={committed_micros}us, requested={requested_micros}us"
+    )]
+    Exceeded {
+        scope_kind: BudgetScopeKind,
+        cap_micros: u64,
+        committed_micros: u64,
+        requested_micros: u64,
+    },
+    #[error(
+        "unpriced model '{model}' blocked on budgeted lease (set allow_unpriced = true to override)"
+    )]
+    UnpricedModel { model: String },
+}
+
+impl BudgetError {
+    pub(crate) fn status(&self) -> http::StatusCode {
+        match self {
+            Self::Storage(_) => http::StatusCode::SERVICE_UNAVAILABLE,
+            _ => http::StatusCode::PAYMENT_REQUIRED,
+        }
+    }
+}
+
+impl From<rusqlite::Error> for BudgetError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Storage(e.to_string())
+    }
+}
+
+/// A single dimensional budget cap (one tier in `min(global, route, principal, repo, worktree)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeCap {
+    pub scope_kind: BudgetScopeKind,
+    pub scope_id: Vec<u8>,
+    pub cap_micros: u64,
 }
 
 #[derive(Debug, serde::Serialize)]

@@ -439,7 +439,7 @@ async fn handle_req(req: Request<Incoming>, state: Arc<SharedIntake>) -> Respons
                         &serde_json::json!({ "error": format!("{route}: missing upstream URL") }),
                     );
                 };
-                let api_json = serde_json::to_string(&crate::add::ApiKeySecret {
+                let api_json = serde_json::to_string(&crate::custody::ApiKeySecret {
                     header_name: hdr_name.clone(),
                     header_prefix: hdr_prefix.clone(),
                     value: secret.trim().to_owned(),

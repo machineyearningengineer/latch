@@ -1,8 +1,5 @@
 //! Inbound HMAC-SHA256 signed webhook verifier and `events/subscribe` SSE event bus.
 
-use std::collections::VecDeque;
-use std::sync::Mutex;
-
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -14,8 +11,6 @@ use crate::custody::oauth::now_unix_ms;
 use crate::hub::config::HubWebhookConfig;
 
 type HmacSha256 = Hmac<Sha256>;
-
-const MAX_RECENT_WEBHOOK_EVENTS: usize = 256;
 
 /// Errors returned when validating an inbound signed webhook.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -43,21 +38,17 @@ pub struct HubEvent {
 /// Bounded in-memory event bus bridging verified inbound webhooks to SSE subscribers.
 pub struct HubEventBus {
     tx: broadcast::Sender<HubEvent>,
-    recent: Mutex<VecDeque<HubEvent>>,
 }
 
 impl Default for HubEventBus {
     fn default() -> Self {
         let (tx, _) = broadcast::channel(256);
-        Self {
-            tx,
-            recent: Mutex::new(VecDeque::with_capacity(MAX_RECENT_WEBHOOK_EVENTS)),
-        }
+        Self { tx }
     }
 }
 
 impl HubEventBus {
-    /// Publishes an event to the ring buffer and all live subscribers.
+    /// Publishes an event to all live subscribers.
     pub fn publish(&self, topic: &str, source: &str, payload: serde_json::Value) -> HubEvent {
         let ev = HubEvent {
             id: Uuid::now_v7().to_string(),
@@ -66,15 +57,6 @@ impl HubEventBus {
             timestamp_ms: now_unix_ms(),
             payload,
         };
-        let mut ring = self
-            .recent
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if ring.len() >= MAX_RECENT_WEBHOOK_EVENTS {
-            ring.pop_front();
-        }
-        ring.push_back(ev.clone());
-        drop(ring);
         let _ = self.tx.send(ev.clone());
         ev
     }
@@ -83,21 +65,6 @@ impl HubEventBus {
     #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<HubEvent> {
         self.tx.subscribe()
-    }
-
-    /// Lists recent events optionally filtered by `topic`.
-    #[must_use]
-    pub fn list_recent(&self, topic_filter: Option<&str>, limit: usize) -> Vec<HubEvent> {
-        let ring = self
-            .recent
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        ring.iter()
-            .rev()
-            .filter(|e| topic_filter.is_none_or(|t| e.topic == t))
-            .take(limit)
-            .cloned()
-            .collect()
     }
 }
 

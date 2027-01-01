@@ -1,50 +1,11 @@
-//! Why a login was not renewed, in words for errors, the log and `latch doctor`.
+//! Tells why a login was not renewed: in the error, the log and `latch doctor`.
 
-use std::fmt;
 use std::path::Path;
 
-use crate::custody::CustodyError;
 use crate::custody::client_auth::{Fault, TokenError};
 use crate::custody::oauth::now_unix_ms;
+use crate::custody::{CustodyError, NotRenewed};
 use crate::store::{FailedRenewal, SealedSecretRow, Store};
-
-/// Why a stored login was not renewed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NotRenewed {
-    /// The provider never gave a refresh token, so there was nothing to ask it with.
-    NoRefreshToken,
-    /// The provider answered with an error.
-    Refused {
-        status: u16,
-        /// Its error code (RFC 6749 section 5.2) if latch knows it, or else that it does not.
-        /// These are latch's own words: the provider's may hold what it was sent.
-        code: &'static str,
-    },
-    /// The provider could not be found or reached, or did not answer in time.
-    NoAnswer,
-    /// Its address is one that latch sends nothing to, such as a private one.
-    Blocked,
-    /// The provider's answer was no error, but held no usable token either.
-    Unusable,
-}
-
-impl fmt::Display for NotRenewed {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NoRefreshToken => f.write_str(
-                "its access token no longer works, and the provider gave no refresh token",
-            ),
-            Self::Refused { status, code } => {
-                write!(f, "the provider refused the refresh: HTTP {status}, {code}")
-            }
-            Self::NoAnswer => f.write_str("the provider can't be reached, or did not answer"),
-            Self::Blocked => f.write_str(
-                "the provider's address is private or otherwise blocked, so nothing was sent",
-            ),
-            Self::Unusable => f.write_str("the provider's answer can't be read"),
-        }
-    }
-}
 
 /// The error for a provider that refused a refresh. It asks for a login only if the login may be
 /// at fault: a provider that finds fault with the request has said nothing about the login.

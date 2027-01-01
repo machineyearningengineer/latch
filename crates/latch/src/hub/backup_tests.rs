@@ -198,7 +198,7 @@ fn a_refused_restore_leaves_the_target_unchanged() {
     let issuer = Issuer::load(&src).unwrap().unwrap();
     // The issuer checks pass; the enrollment is refused after them.
     let mut bad_pin = payload(&mk, 2, Some(issuer.clone()));
-    bad_pin.enrollment = Some(crate::presence::Enrollment::Mac {
+    bad_pin.enrollment = Some(crate::store::presence::Enrollment::Mac {
         public: vec![1],
         wrapped: vec![2],
     });

@@ -4,6 +4,8 @@ use latch_kernel::ToolAnnotations;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+pub use crate::upstream::{JsonRpcNotification, JsonRpcRequest};
+
 /// MCP protocol revisions `latch mcp serve` answers `initialize` with, newest first.
 /// `2026-07-28` has no `initialize`; `server/discover` lists it ahead of these.
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
@@ -128,48 +130,6 @@ fn bounded(reason: &str) -> &str {
         end -= 1;
     }
     &reason[..end]
-}
-
-/// JSON-RPC 2.0 outbound request.
-#[derive(Debug, Clone, Serialize)]
-pub struct JsonRpcRequest {
-    pub jsonrpc: &'static str,
-    pub id: u64,
-    pub method: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub params: Option<Value>,
-}
-
-impl JsonRpcRequest {
-    #[must_use]
-    pub fn new(id: u64, method: impl Into<String>, params: Option<Value>) -> Self {
-        Self {
-            jsonrpc: "2.0",
-            id,
-            method: method.into(),
-            params,
-        }
-    }
-}
-
-/// JSON-RPC 2.0 outbound notification (no `id`).
-#[derive(Debug, Clone, Serialize)]
-pub struct JsonRpcNotification {
-    pub jsonrpc: &'static str,
-    pub method: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub params: Option<Value>,
-}
-
-impl JsonRpcNotification {
-    #[must_use]
-    pub fn new(method: impl Into<String>, params: Option<Value>) -> Self {
-        Self {
-            jsonrpc: "2.0",
-            method: method.into(),
-            params,
-        }
-    }
 }
 
 /// Builds a fail-closed JSON-RPC error rejecting upstream server-initiated requests

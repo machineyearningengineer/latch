@@ -17,9 +17,9 @@ use super::{
     Credentials, Destination, Exchanger, LeaseContext, OidcError, Provider, RoleArn, SignedRequest,
     Subject, Target, UnsignedRequest, prepare, sts_endpoint, validate_destination, validate_name,
 };
-use crate::custody::crypto::MasterKey;
-use crate::custody::http::build_safe_client;
-use crate::custody::oauth::now_unix_ms;
+use crate::clock::{Clock as _, SystemClock};
+use crate::crypto::MasterKey;
+use crate::safe_http::build_safe_client;
 
 /// A header to set on the upstream request.
 pub type AuthHeader = (http::HeaderName, http::HeaderValue);
@@ -200,7 +200,7 @@ impl OidcRoute<'_> {
         };
         let client =
             build_safe_client(std::time::Duration::from_secs(30)).map_err(|e| e.to_string())?;
-        let now = u64::try_from(now_unix_ms()).unwrap_or(0);
+        let now = u64::try_from(SystemClock.now_ms()).unwrap_or(0);
         exchanger
             .credentials(master, &client, lease, &target, revoked, now)
             .await
@@ -286,7 +286,7 @@ pub fn sign_aws(
             "expected AWS credentials".to_owned(),
         ));
     };
-    let now = u64::try_from(now_unix_ms()).unwrap_or(0) / 1_000;
+    let now = u64::try_from(SystemClock.now_ms()).unwrap_or(0) / 1_000;
     unsigned
         .sign(body, aws, now)
         .map_err(|e| (StatusCode::BAD_GATEWAY, e))

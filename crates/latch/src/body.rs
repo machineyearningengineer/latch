@@ -1,4 +1,4 @@
-//! Reads a request body up to a size and for a time.
+//! Reads a request body up to a size and for a time, and a line up to a size.
 
 use std::time::Duration;
 
@@ -6,6 +6,7 @@ use bytes::Bytes;
 use http::StatusCode;
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 use hyper::body::Body;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt as _};
 
 const KIB: usize = 1024;
 
@@ -57,6 +58,46 @@ where
             Err((StatusCode::PAYLOAD_TOO_LARGE, message))
         }
         Err(_) => Err((StatusCode::BAD_REQUEST, format!("failed reading {what}"))),
+    }
+}
+
+/// What [`read_line`] found.
+#[derive(Debug)]
+pub(crate) enum Line {
+    /// A whole line, its newline included.
+    Whole(Vec<u8>),
+    /// The other end closed it.
+    Closed,
+    /// Longer than `max` bytes.
+    TooLong,
+}
+
+/// Reads the next line into `partial`, which keeps what was read of it if this is dropped
+/// before the newline, so the next read goes on from there.
+pub(crate) async fn read_line<R: AsyncBufRead + Unpin>(
+    r: &mut R,
+    partial: &mut Vec<u8>,
+    max: usize,
+) -> std::io::Result<Line> {
+    loop {
+        let buf = r.fill_buf().await?;
+        if buf.is_empty() {
+            return Ok(Line::Closed);
+        }
+        let (take, whole) = match buf.iter().position(|b| *b == b'\n') {
+            Some(at) => (at + 1, true),
+            None => (buf.len(), false),
+        };
+        // No await between keeping these bytes and consuming them.
+        partial.extend_from_slice(&buf[..take]);
+        r.consume(take);
+        if partial.len() > max {
+            partial.clear();
+            return Ok(Line::TooLong);
+        }
+        if whole {
+            return Ok(Line::Whole(std::mem::take(partial)));
+        }
     }
 }
 

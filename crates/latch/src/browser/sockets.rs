@@ -18,8 +18,8 @@ use crate::browser::provider::channel::Provider;
 use crate::browser::provider::lease_wire::{Asker, answer};
 use crate::browser::provider::{ProviderKey, leases::LeaseIssuer};
 use crate::config::StatePaths;
-use crate::daemon;
 use crate::gate::GateBroker;
+use crate::process::{bind_private_socket, peer_pid};
 
 /// How long a caller may take over its one lease request.
 const WAIT: Duration = Duration::from_secs(30);
@@ -30,7 +30,7 @@ struct Listener(UnixListener, u32);
 impl Listener {
     /// Binds `path`. Without it Browser Relay cannot connect, and everything else still runs.
     fn bind(path: &Path) -> Option<Self> {
-        let bound = daemon::bind_private_socket(path).and_then(|listener| {
+        let bound = bind_private_socket(path).and_then(|listener| {
             let owner = path.metadata().map_err(|e| e.to_string())?.uid();
             Ok(Self(listener, owner))
         });
@@ -83,7 +83,7 @@ impl Sockets {
                 _ = stop.changed() => return,
                 (stream, owner) = Listener::next(self.lease.as_ref()) => {
                     // The agent that started this adapter may not approve what it asks for.
-                    if let Some(pid) = daemon::peer_pid(&stream) {
+                    if let Some(pid) = peer_pid(&stream) {
                         gates.note_tool_caller(pid);
                     }
                     let issuer = Arc::clone(&issuer);

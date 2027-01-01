@@ -10,13 +10,13 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use latch_kernel::{RouteScope, brand, decode_lease_chain};
 
 use super::mcp::fetch_tools_via_daemon_or_local;
-use crate::compat::{IPC_PROTOCOL_VERSION, current_version, probe_hub_health};
+use crate::compat::{IPC_PROTOCOL_VERSION, current_version};
 use crate::config::{RouteConfig, StatePaths, UserConfig};
 use crate::custody::crypto::load_or_create_master_key_with_backend;
 use crate::custody::oauth::now_unix_ms;
 use crate::daemon::ipc::{DataRequest, DataResponse, send_data};
 use crate::daemon::update::{Updates, scheduled};
-use crate::pipe::tunnel::{PairedHubSession, load_sealed_hub_session};
+use crate::pipe::tunnel::{PairedHubSession, load_sealed_hub_session, probe_hub_health};
 use crate::store::Store;
 
 pub async fn cmd_doctor(args: &[String]) -> ExitCode {

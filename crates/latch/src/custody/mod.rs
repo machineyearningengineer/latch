@@ -1,82 +1,42 @@
 //! Secret custody, AEAD sealing, and single-writer OAuth 2.1 lifecycle.
 
 pub(crate) mod client_auth;
-pub mod crypto;
-pub mod http;
 pub(crate) mod moving;
 pub(crate) mod new_url;
 pub mod oauth;
 pub mod refresh;
 pub(crate) mod renewal;
-#[cfg(not(target_os = "macos"))]
-mod service_key;
 
 use std::cell::LazyCell;
 use std::fmt;
-use std::io::{IsTerminal, Write};
+use std::io::{BufRead, IsTerminal, Write};
 
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 use zeroize::Zeroizing;
 
-use crate::add::ApiKeySecret;
+pub use crate::config::OAuthStaticConfig;
+use crate::config::RouteKind;
+pub use crate::crypto::{self, CustodyError, NotRenewed};
 use crate::process::scrubbed_command;
-use crate::store::{AccountRow, Store, StoreError};
-
-pub use renewal::NotRenewed;
+pub use crate::safe_http as http;
+use crate::store::{AccountRow, Store};
 
 /// Distinct CLI exit code when a non-interactive call requires `latch login <server>`.
 pub const AUTH_REQUIRED_EXIT_CODE: u8 = 10;
 
-/// Custody and OAuth errors.
-#[derive(Debug, Error)]
-pub enum CustodyError {
-    #[error(
-        "authentication required for '{route_key}'{} — run: {} login {route_key}",
-        why.as_ref().map(|why| format!(": {why}")).unwrap_or_default(),
-        latch_kernel::brand::APP_NAME
-    )]
-    AuthRequired {
-        route_key: String,
-        /// Why the login there is can't be renewed.
-        why: Option<NotRenewed>,
-    },
-    #[error(
-        "the login for '{route_key}' was not renewed: {why}. It may still be good, so try again. If this goes on, run: {} login {route_key}",
-        latch_kernel::brand::APP_NAME
-    )]
-    NotRenewed { route_key: String, why: NotRenewed },
-    #[error("the token for '{route_key}' is being refreshed or moved; try again")]
-    Busy { route_key: String },
-    #[error(
-        "the token for '{route_key}' is held: its move to another machine was not confirmed. Settle it with {settle}"
-    )]
-    Held { route_key: String, settle: String },
-    #[error("store error: {0}")]
-    Store(#[from] StoreError),
-    #[error("io error: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("crypto error: {0}")]
-    Crypto(String),
-    #[error("keychain error: {0}")]
-    Keychain(String),
-    #[error("HTTP error: {0}")]
-    Http(String),
-    #[error("SSRF blocked: {0}")]
-    SsrfBlocked(String),
-    #[error("OAuth error: {0}")]
-    OAuth(String),
+/// Sealed API key payload stored in `account_secrets.ciphertext` for `kind = "api-key"` routes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiKeySecret {
+    pub value: String,
+    pub header_name: String,
+    pub header_prefix: String,
 }
 
-/// Optional static OAuth 2.1 client overrides (e.g., `porkbun` static client + redirect URI).
-/// It is written to the config, so a client secret never goes here: see `client_auth`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct OAuthStaticConfig {
-    pub client_id: Option<String>,
-    pub redirect_url: Option<String>,
-    pub requested_scope: Option<String>,
-    pub token_endpoint_auth_method: Option<String>,
-    pub cimd_url: Option<String>,
+impl ApiKeySecret {
+    /// Whether an unsealed secret is an API key as `latch add` stores it.
+    pub(crate) fn is_in(secret: &[u8]) -> bool {
+        serde_json::from_slice::<Self>(secret).is_ok()
+    }
 }
 
 /// Sealed OAuth 2.1 token payload persisted inside `account_secrets.ciphertext`.
@@ -161,6 +121,14 @@ impl fmt::Debug for OAuthTokenSet {
     }
 }
 
+impl AccountRow {
+    /// Returns this account's typed [`RouteKind`].
+    #[must_use]
+    pub fn parsed_kind(&self) -> Option<RouteKind> {
+        RouteKind::parse(&self.kind)
+    }
+}
+
 /// Cycle-free UI/CLI prompt boundary for interactive OAuth authorization.
 pub trait AuthPrompt: Send + Sync {
     fn present_auth_url(&self, route_key: &str, url: &str) -> Result<(), CustodyError>;
@@ -201,6 +169,59 @@ impl AuthPrompt for NonInteractivePrompt {
 pub(crate) fn is_yes(answer: &str) -> bool {
     let answer = answer.trim();
     answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes")
+}
+
+/// Prompts for the secret `label` names on an interactive TTY with terminal echo disabled,
+/// unconditionally restoring echo on drop/error and zeroizing the read buffer.
+pub(crate) fn read_hidden_tty(label: &str) -> std::io::Result<Zeroizing<String>> {
+    struct EchoGuard {
+        disabled: bool,
+    }
+
+    impl Drop for EchoGuard {
+        fn drop(&mut self) {
+            if self.disabled {
+                let _ = set_tty_echo(true);
+            }
+        }
+    }
+
+    let mut stderr = std::io::stderr();
+    write!(stderr, "{label} (input hidden): ")?;
+    stderr.flush()?;
+
+    let disabled = set_tty_echo(false).is_ok();
+    let _guard = EchoGuard { disabled };
+
+    let mut raw = Zeroizing::new(String::new());
+    let mut reader = std::io::BufReader::new(std::io::stdin().lock());
+    reader.read_line(&mut raw)?;
+    drop(_guard);
+
+    let _ = writeln!(stderr);
+    let _ = stderr.flush();
+    Ok(raw)
+}
+
+#[cfg(unix)]
+fn set_tty_echo(enable: bool) -> std::io::Result<()> {
+    let tty = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")?;
+    let flag = if enable { "echo" } else { "-echo" };
+    let status = scrubbed_command("stty", Vec::<(&str, &str)>::new())
+        .map_err(std::io::Error::other)?
+        .arg(flag)
+        .stdin(std::process::Stdio::from(tty))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("stty failed to toggle terminal echo"))
+    }
 }
 
 /// Interactive browser prompt used exclusively by `latch login <server>`.
@@ -252,7 +273,7 @@ impl AuthPrompt for InteractiveBrowserPrompt {
         if !std::io::stdin().is_terminal() {
             return NonInteractivePrompt.client_secret(route_key);
         }
-        let raw = crate::add::read_hidden_tty(&format!("Client secret for {route_key}"))?;
+        let raw = read_hidden_tty(&format!("Client secret for {route_key}"))?;
         let secret = Zeroizing::new(raw.trim().to_owned());
         if secret.is_empty() {
             return Err(CustodyError::OAuth("empty client secret".to_owned()));

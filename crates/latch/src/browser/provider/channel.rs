@@ -22,9 +22,9 @@ use super::describe::{self, Described};
 use super::hosts::relay_host;
 use super::shape::{GENERATION, MAX_LINE, Tool, bytes, capabilities, generation, name, opaque};
 use super::{ProviderKey, decisions, passkey, receipt};
+use crate::body::{Line, read_line};
 use crate::browser::policy::{self, BrowserPolicyError};
 use crate::custody::oauth::now_unix_ms;
-use crate::pipe::mcp::stdio::io::{Line, read_line};
 use crate::store::{Revocation, Store, StoreError};
 
 const CAPABILITY: &str = "seam.provider";

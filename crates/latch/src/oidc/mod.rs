@@ -38,7 +38,7 @@ pub use trust::{REVOKE_POLICY_NAME, RoleArn, aws_revoke_sessions_policy, aws_tru
 
 use thiserror::Error;
 
-use crate::custody::CustodyError;
+use crate::crypto::CustodyError;
 
 /// Why an issuer operation failed.
 #[derive(Debug, Error)]
