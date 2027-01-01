@@ -55,6 +55,12 @@ pub(crate) fn is_mcp(setting: Option<bool>, kind: &str, url: &str) -> bool {
     setting.unwrap_or_else(|| kind == "mcp" || names_mcp(url))
 }
 
+/// The `mcp` setting of a route that is known to be an MCP server: as it is, or set if latch would
+/// not take the route for one without it.
+pub(crate) fn marked_mcp(setting: Option<bool>, kind: &str, url: &str) -> Option<bool> {
+    setting.or_else(|| (!is_mcp(None, kind, url)).then_some(true))
+}
+
 fn names_mcp(url: &str) -> bool {
     let Some(url) = url::Url::parse(url).ok().filter(url::Url::has_host) else {
         return false;
@@ -185,6 +191,8 @@ mod tests {
         ] {
             assert!(!is_mcp(None, "http", url), "{url}");
             assert!(is_mcp(Some(true), "http", url), "{url}");
+            assert_eq!(marked_mcp(None, "http", url), Some(true), "{url}");
+            assert_eq!(marked_mcp(Some(false), "http", url), Some(false), "{url}");
             assert!(is_mcp(None, "mcp", url), "{url}");
         }
     }

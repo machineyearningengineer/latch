@@ -32,6 +32,7 @@ use crate::peer_transfer::{receive_peer_transfer, start_peer_transfer_server};
 use crate::presets::PresetRegistry;
 use crate::process::ensure_not_inside_lease;
 use crate::store::Store;
+use crate::tool_rules::marked_mcp;
 
 /// Handles `latch hub pull <alias> [--json]` (and `latch pull <alias>`).
 pub async fn cmd_hub_pull(args: &[String]) -> ExitCode {
@@ -367,8 +368,8 @@ pub async fn cmd_login_to_hub(
             token_origin: updated_acct.token_origin,
             config_json: updated_acct.config_json,
             transfer_id: None,
-            // Who signs in like this does so to an MCP server.
-            mcp: tmp_route.mcp.or(Some(true)),
+            // Who signs in like this does so to an MCP server. The Hub goes by what it gets here.
+            mcp: marked_mcp(tmp_route.mcp, "http", &url_str),
             tool_rules: None,
             tool_rules_unchanged: false,
         };

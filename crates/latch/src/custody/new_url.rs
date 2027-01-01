@@ -27,6 +27,7 @@ use crate::daemon::inbox;
 use crate::daemon::ipc::{CtlRequest, CtlResponse, IpcError, send_ctl};
 use crate::daemon_lock::running_daemon_pid;
 use crate::store::{Store, StoreError};
+use crate::tool_rules::marked_mcp;
 use crate::upstream::base_url;
 
 /// The longest all of it waits: less than a sender waits for `latch receive` to say what it took.
@@ -123,15 +124,20 @@ impl ConfigLock {
     }
 }
 
-/// Marks a route that someone signed in to as an MCP server, unless its config says what it is:
-/// a login is found and made as MCP servers have it.
+/// Marks a route that someone signed in to as an MCP server, unless its config or its URL says
+/// so already: a login is found and made as MCP servers have it.
 pub(crate) fn note_mcp(paths: &StatePaths, route: &str) -> Result<(), ConfigError> {
     let _lock = ConfigLock::take(paths).map_err(|e| std::io::Error::other(e.to_string()))?;
     let mut cfg = UserConfig::load(&paths.config_file)?;
-    match cfg.routes.get_mut(route) {
-        Some(route) if route.mcp.is_none() => route.mcp = Some(true),
-        _ => return Ok(()),
+    let Some(route) = cfg.routes.get_mut(route) else {
+        return Ok(());
+    };
+    let url = route.url.as_deref().unwrap_or_default();
+    let mcp = marked_mcp(route.mcp, &route.kind, url);
+    if mcp == route.mcp {
+        return Ok(());
     }
+    route.mcp = mcp;
     cfg.save(&paths.config_file)
 }
 

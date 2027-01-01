@@ -227,10 +227,11 @@ refuses any body it can't read that way. A call is also refused if latch can't
 list the server's tools, as with servers that only speak the older SSE
 transport, or whose requests are signed for AWS: call those through `latch mcp`.
 
-`mcp = true` on a route says that it is an MCP server. `latch login` and `latch
-import mcporter` set it. Without it, latch goes by the route's URL: one with the
-word `mcp` in its host or path, or that ends in `/sse`. If that is wrong for a
-plain API, set `mcp = false`; rules on tools still hold. On a route that is
+`mcp = true` on a route says that it is an MCP server. Without it, latch goes by
+the route's URL: one with the word `mcp` in its host or path, or that ends in
+`/sse`. `latch login` and `latch import mcporter` set it where the URL does not
+show it, and leave a value that is there. If the URL is wrong about a plain API,
+set `mcp = false`; rules on tools still hold. On a route that is
 neither, latch checks a body only if all of it is a JSON-RPC `tools/call` that
 names a tool, or a batch with one. One without `jsonrpc` is held only to
 `require_env` and to `--block`. Latch does not look into compressed bodies, or

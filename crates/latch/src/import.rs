@@ -12,6 +12,7 @@ use crate::custody::OAuthStaticConfig;
 use crate::custody::new_url::{ConfigLock, LockError, NewUrl, keep_urls};
 use crate::custody::oauth::now_unix_ms;
 use crate::store::{Store, StoreError, UpsertAccount};
+use crate::tool_rules::marked_mcp;
 
 /// Errors produced when importing external MCP configurations.
 #[derive(Debug, Error)]
@@ -156,7 +157,8 @@ pub fn import_mcporter(
             .filter(|l| l == "keep-alive" || l == "idle" || l == "on-demand")
             .unwrap_or_else(|| "on-demand".to_owned());
 
-        let mcp = url.is_some().then_some(true);
+        let set = before.routes.get(&name).and_then(|route| route.mcp);
+        let mcp = url.as_deref().and_then(|url| marked_mcp(set, &kind, url));
         let route_cfg = RouteConfig {
             kind,
             description: srv.description,
@@ -261,7 +263,7 @@ mod tests {
                   "oauthRequestedScope": "api offline_access"
                 },
                 "search": {
-                  "baseUrl": "https://search.example.com/mcp",
+                  "baseUrl": "https://search.example.com/v1",
                   "auth": "oauth",
                   "oauthClientId": "cid-2",
                   "oauthClientSecret": "hush-import"
@@ -291,9 +293,17 @@ mod tests {
             loaded.routes["systems-learning"].blocked_tools,
             vec!["decide_proposal"]
         );
-        // Each of these is an MCP server. A command has no URL to say that of.
+        // Each of these is an MCP server. It is said where the URL does not show it. A command has
+        // no URL.
         assert_eq!(loaded.routes["search"].mcp, Some(true));
+        assert_eq!(loaded.routes["porkbun"].mcp, None);
         assert_eq!(loaded.routes["systems-learning"].mcp, None);
+        let mut own = loaded.clone();
+        own.routes.get_mut("search").unwrap().mcp = Some(false);
+        own.save(&paths.config_file).unwrap();
+        import_mcporter(&paths, &src).unwrap();
+        let again = UserConfig::load(&paths.config_file).unwrap();
+        assert_eq!(again.routes["search"].mcp, Some(false));
         let porkbun_oauth = loaded.routes["porkbun"].oauth.as_ref().unwrap();
         assert_eq!(porkbun_oauth.client_id.as_deref(), Some("cid-1"));
         assert_eq!(
