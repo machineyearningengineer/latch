@@ -28,6 +28,8 @@ const CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
 /// Discovered OAuth 2.1 server endpoints pinned to an issuer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscoveredOAuth {
+    /// What the server calls itself, if that covers the route's URL (RFC 9728 `resource`).
+    pub resource: Option<String>,
     pub issuer: String,
     pub authorization_endpoint: String,
     pub token_endpoint: String,
@@ -40,6 +42,7 @@ pub struct DiscoveredOAuth {
 
 #[derive(Debug, Deserialize)]
 struct ProtectedResourceMeta {
+    resource: Option<String>,
     authorization_servers: Option<Vec<String>>,
     scopes_supported: Option<Vec<String>>,
 }
@@ -98,6 +101,7 @@ pub async fn discover_oauth(
 
     let mut auth_server_issuer: Option<String> = None;
     let mut prm_scopes: Vec<String> = Vec::new();
+    let mut resource = None;
 
     for candidate in prm_candidates {
         if let Ok(url) = Url::parse(&candidate)
@@ -115,6 +119,7 @@ pub async fn discover_oauth(
                 prm_scopes = scopes;
             }
             if auth_server_issuer.is_some() {
+                resource = meta.resource.filter(|r| covers(r, &parsed_resource));
                 break;
             }
         }
@@ -159,6 +164,7 @@ pub async fn discover_oauth(
                 meta.scopes_supported.unwrap_or_default()
             };
             return Ok(DiscoveredOAuth {
+                resource,
                 issuer: meta.issuer.unwrap_or(issuer_base),
                 authorization_endpoint: meta.authorization_endpoint,
                 token_endpoint: meta.token_endpoint,
@@ -174,6 +180,19 @@ pub async fn discover_oauth(
         "could not discover OAuth metadata for {}",
         shown(resource_url).unwrap_or_else(|| "a URL that can't be read".to_owned())
     )))
+}
+
+/// Whether `resource`, as a server names itself, is `url` or a parent of it on the same origin.
+/// Any other name could ask for a token meant for somewhere else.
+fn covers(resource: &str, url: &Url) -> bool {
+    Url::parse(resource).is_ok_and(|r| {
+        let parent = r.path().trim_end_matches('/');
+        r.origin() == url.origin()
+            && url
+                .path()
+                .strip_prefix(parent)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
 }
 
 /// Probes `resource_url` without credentials to extract `resource_metadata` and `scope`
@@ -254,6 +273,8 @@ pub async fn run_interactive_login(
     }
     let (www_prm, www_scope) = probe_www_authenticate(resource_url, allow_loopback).await;
     let discovered = discover_oauth(resource_url, www_prm.as_deref(), allow_loopback).await?;
+    // A provider may refuse any other spelling, such as the route's URL with its query.
+    let resource = discovered.resource.as_deref().unwrap_or(resource_url);
 
     // Bind local loopback callback listener (honoring static redirect_url port/path like porkbun).
     let (listener, redirect_uri, expected_path) =
@@ -338,7 +359,7 @@ pub async fn run_interactive_login(
         } else if !discovered.scopes_supported.is_empty() {
             q.append_pair("scope", &discovered.scopes_supported.join(" "));
         }
-        q.append_pair("resource", resource_url);
+        q.append_pair("resource", resource);
     }
 
     prompt.present_auth_url(&account.route_key, auth_url.as_str())?;
@@ -366,7 +387,7 @@ pub async fn run_interactive_login(
         &redirect_uri,
         &code,
         verifier_str,
-        resource_url,
+        resource,
         &discovered.issuer,
         allow_loopback,
     )
