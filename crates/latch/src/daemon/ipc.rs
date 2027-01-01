@@ -13,6 +13,7 @@ use super::session::Working;
 use super::session_client::SILENCE;
 use crate::custody::CustodyError;
 use crate::daemon::session::Opening;
+use crate::pipe::ActiveLeaseSummary;
 use crate::pipe::mcp::events::Refused;
 use crate::pipe::mcp::protocol::McpCallResult;
 use crate::pipe::mcp::{McpError, NamespacedTool, RouteSummary};
@@ -249,16 +250,6 @@ pub struct PendingGateSummary {
     pub id: String,
     pub route: String,
     pub summary: String,
-}
-
-/// Live active lease entry shown in `latch top`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ActiveLeaseSummary {
-    pub id: String,
-    pub routes: Vec<String>,
-    pub budget_micros: Option<u64>,
-    pub spent_micros: u64,
-    pub expires_at_ms: i64,
 }
 
 /// Snapshot of daemon status and recent audit entries for `latch top`.
