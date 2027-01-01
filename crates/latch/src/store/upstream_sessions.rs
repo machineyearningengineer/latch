@@ -20,6 +20,7 @@ impl Store {
                         session_id: row.get(0)?,
                         protocol_ver: row.get(1)?,
                         updated_at_ms: row.get(2)?,
+                        url: row.get(3)?,
                     })
                 },
             )
@@ -27,18 +28,19 @@ impl Store {
             .map_err(StoreError::from)
     }
 
-    /// Persists a pinned upstream MCP session ID.
+    /// Persists a pinned upstream MCP session ID, which `url` gave.
     pub fn upsert_upstream_session(
         &self,
         route_key: &str,
         client_key: &str,
+        url: &str,
         session_id: &str,
         protocol_ver: &str,
         now_ms: i64,
     ) -> Result<(), StoreError> {
         self.conn.execute(
             queries::UPSERT_UPSTREAM_SESSION,
-            params![route_key, client_key, session_id, protocol_ver, now_ms],
+            params![route_key, client_key, session_id, protocol_ver, now_ms, url],
         )?;
         Ok(())
     }
@@ -79,11 +81,13 @@ impl Store {
     }
 
     /// Pins `session_id` in place of `was`, or where nothing is pinned when `was` is `None`,
-    /// so an answer arriving late never replaces a session pinned since.
+    /// so an answer arriving late never replaces a session pinned since. `url` gave both.
+    #[allow(clippy::too_many_arguments)]
     pub fn repin_upstream_session(
         &self,
         route_key: &str,
         client_key: &str,
+        url: &str,
         was: Option<&str>,
         session_id: &str,
         protocol_ver: &str,
@@ -92,11 +96,19 @@ impl Store {
         let affected = match was {
             Some(was) => self.conn.execute(
                 queries::REPIN_UPSTREAM_SESSION,
-                params![route_key, client_key, was, session_id, protocol_ver, now_ms],
+                params![
+                    route_key,
+                    client_key,
+                    was,
+                    session_id,
+                    protocol_ver,
+                    now_ms,
+                    url
+                ],
             )?,
             None => self.conn.execute(
                 queries::PIN_NEW_UPSTREAM_SESSION,
-                params![route_key, client_key, session_id, protocol_ver, now_ms],
+                params![route_key, client_key, session_id, protocol_ver, now_ms, url],
             )?,
         };
         Ok(affected > 0)

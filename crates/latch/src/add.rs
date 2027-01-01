@@ -16,6 +16,8 @@ use crate::custody::{ApiKeySecret, read_hidden_tty};
 use crate::presets::PresetRegistry;
 use crate::store::{Store, UpsertAccount};
 
+pub(crate) mod service;
+
 /// Options for adding a single API-key HTTP route.
 #[derive(Debug, Clone)]
 pub struct AddApiKeySpec {

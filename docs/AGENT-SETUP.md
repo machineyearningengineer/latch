@@ -68,6 +68,77 @@ blocked_tools = ["github__delete_repository"]
 gate_paths = ["POST /v1/batches"]
 ```
 
+### Add a listed service
+
+```sh
+latch add exa                     # comes with latch, as do parallel and context-dev
+latch add exa --as exa-work       # a second account
+latch add ai.exa/exa              # from registry.modelcontextprotocol.io
+latch add crm                     # from ~/.latch/services/crm.json
+```
+
+latch shows the address, the sign-in page and the scopes, writes the route and
+opens the sign-in. It signs in as shown and nowhere else. Only the services that
+come with latch are added without asking. For the others, a person at a terminal
+has to agree. Parallel has one scope, `*`, which is all your account can do there.
+If you don't finish the sign-in, run the same command again. If the provider only
+accepts apps registered with it beforehand, latch says so and adds nothing: see
+[Connect MCP servers](#connect-mcp-servers).
+
+A name is looked up in this order:
+
+1. With a flag for a key, such as `--api-key-stdin`, `--url`, `--web` or `--hub`,
+   and for a preset such as `openai`, `latch add` stores a key as before.
+2. A name with a slash is asked for in the MCP Registry. Nothing else uses the
+   registry. `LATCH_REGISTRY_URL` names another one with the same API.
+3. `~/.latch/services/<name>.json`, then the services that come with latch.
+
+The route is a copy. You can change or delete the list, and what you added keeps
+working. To change a route, edit `~/.latch/config.toml`.
+
+An entry is a [`server.json`](https://github.com/modelcontextprotocol/registry/tree/main/docs/reference/server-json),
+as the registry has them. latch uses its first `streamable-http` address. What
+that format has no field for goes under latch's own key, and all of it is
+optional:
+
+```json
+{
+  "name": "com.example/crm",
+  "title": "Example CRM",
+  "description": "Customers and deals.",
+  "version": "1.0.0",
+  "remotes": [{ "type": "streamable-http", "url": "https://mcp.example.com/mcp" }],
+  "_meta": {
+    "io.github.machineyearningengineer.latch/service": {
+      "signIn": "oauth",
+      "scopes": ["crm.read"],
+      "gateTools": ["delete_customer"]
+    }
+  }
+}
+```
+
+- `signIn` is `oauth` or `none`. Without it, latch asks the server, and adds
+  nothing if it can't find out.
+- `scopes` are those to ask for. Without them, latch asks for those the server
+  names. An empty list asks for none.
+- `gateTools` wait for your approval. An entry can't loosen a rule.
+
+latch refuses an entry that starts a program, needs a key in a header, or has an
+address that is not HTTPS or could be taken for another. One on this machine may
+have an `http://127.0.0.1` address.
+
+To use your servers in a client without latch, run `latch mcp export`. It prints
+the `mcpServers` JSON that Claude Code (`.mcp.json`), Cursor and VS Code's Copilot
+read, without any login, so each client signs in again. In `.vscode/mcp.json`, VS
+Code calls the same object `servers`: rename it there.
+
+Some servers put a key in their URL. latch prints a URL only if it belongs to a
+service that comes with latch, or has just a usual path such as `/mcp` after the
+host. It names the others. Look at each, and add it with `--include <route>` if it
+holds no key. latch can't recognise a key in a host name, such as
+`https://<key>.example.com/mcp`, so look for those before you share the output.
+
 ### Connect MCP servers
 
 ```sh

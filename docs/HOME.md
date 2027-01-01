@@ -39,7 +39,7 @@ latch home me@box
 This connects once as you, where SSH may ask you to accept the host key, and once as an agent would, with no one to ask. Then restart the agents that are running. Their settings stay the same: `latch mcp serve`, `latch mcp list` and `latch mcp call` now use home.
 
 - Only MCP works this way. `latch run` uses only keys stored on the machine it runs on. Away from home it stops and names home, unless you use `--hub` or `--grant-file`.
-- `latch login`, `latch add`, `latch import`, `latch receive` and `latch restore` stop too, as they would store a login or key away from home. Run them at home.
+- `latch login`, `latch add`, `latch import`, `latch receive` and `latch restore` stop too, as they would store a login or key away from home. So does `latch mcp export`, which lists the routes of the machine it runs on. Run them at home.
 - `--profile`, folder scopes and a repository's `latch.toml` are read on the machine the agent runs on. A route's own rules, such as `gate_tools` and `blocked_tools`, are enforced at home.
 - If home can't be used, a call fails and names it: at once if home refuses the connection, after about 15 seconds if it goes silent, and after at most 30 if its daemon hangs. Nothing on this machine answers instead. A call that was sent before that is reported as an unknown outcome, because it may have run. A call that runs long or waits for an approval keeps its usual limits.
 - `latch home off` makes this machine its own home again. On a home that others use, it also ends their connections. Remove their keys from `~/.ssh/authorized_keys` too, or they connect again.

@@ -473,7 +473,7 @@ mod tests {
         let holds = Holds::default();
         for resumed in [true, false] {
             store
-                .upsert_upstream_session("web", "c", "s-1", "2025-11-25", now_unix_ms())
+                .upsert_upstream_session("web", "c", "u", "s-1", "2025-11-25", now_unix_ms())
                 .unwrap();
             let hold = holds.hold("c", &db);
             assert!(!holds.may_forget("c"));
@@ -500,7 +500,7 @@ mod tests {
         let store = Store::open(&db).unwrap();
         let holds = Holds::default();
         store
-            .upsert_upstream_session("web", "c", "s-1", "2025-11-25", now_unix_ms())
+            .upsert_upstream_session("web", "c", "u", "s-1", "2025-11-25", now_unix_ms())
             .unwrap();
         let hold = holds.hold("c", &db);
         assert!(!holds.may_forget("c"));
@@ -533,7 +533,7 @@ mod tests {
             "returned too soon"
         );
         store
-            .upsert_upstream_session("web", "c", "s-2", "2025-11-25", now_unix_ms())
+            .upsert_upstream_session("web", "c", "u", "s-2", "2025-11-25", now_unix_ms())
             .unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
         let pin = store.get_upstream_session("web", "c").unwrap().unwrap();
