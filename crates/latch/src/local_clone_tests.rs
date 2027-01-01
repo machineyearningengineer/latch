@@ -167,6 +167,13 @@ fn a_refused_import_leaves_the_default_routes() {
         report.url_kept[0].take(&here.paths).unwrap();
         assert_eq!(defaults(), yes);
         assert_eq!(here.url().as_deref(), Some(NEW));
+        if had.is_empty() {
+            // `web` is in none of them once the config has lost it.
+            std::fs::write(&here.paths.config_file, other).unwrap();
+            let report = import(serde_json::json!({"web": web, "more": more}));
+            assert_eq!(report.url_kept.len(), 1);
+            assert_eq!(defaults(), ["more"]);
+        }
     }
     // A restore adds none to a list that is there, so a yes to it doesn't either.
     let here = Here::new();

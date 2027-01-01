@@ -386,3 +386,23 @@ async fn a_hub_route_with_no_host_in_its_url_sends_its_key_nowhere() {
     assert_eq!(call(&team).await.0, StatusCode::OK);
     assert_eq!(upstream.seen(), ["Bearer key"]);
 }
+
+/// The Hub's owner may have put a login or a token in a route's URL.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pull_lists_urls_without_their_secrets() {
+    let route = |key: &str, url: &str| {
+        format!("[[routes]]\nkey = \"{key}\"\nkind = \"http\"\nurl = \"{url}\"\n")
+    };
+    let more = route("one", "https://me:hush@one.example/v1?key=hush") + &route("bad", "hush");
+    let team = Paired::start(&more).await;
+    let out = team.on_laptop(&["pull", "team"]).await;
+    let said = format!("{out:?}");
+    assert!(out.status.success(), "{said}");
+    assert!(!said.contains("hush"), "{said}");
+    for part in [
+        "https://***@one.example/v1?key=***",
+        "a URL that can't be read",
+    ] {
+        assert!(said.contains(part), "no {part} in: {said}");
+    }
+}

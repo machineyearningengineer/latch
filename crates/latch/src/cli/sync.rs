@@ -16,6 +16,7 @@ use crate::cli::hub::flag_value;
 use crate::config::{RouteConfig, StatePaths, UserConfig};
 use crate::custody::crypto::load_or_create_master_key;
 use crate::custody::moving::NotMoved;
+use crate::custody::new_url::shown;
 use crate::custody::oauth::{now_unix_ms, run_interactive_login};
 use crate::custody::{InteractiveBrowserPrompt, OAuthStaticConfig};
 use crate::grant_bundle::ensure_private_file_mode;
@@ -72,7 +73,9 @@ pub async fn cmd_hub_pull(args: &[String]) -> ExitCode {
                 }
                 for r in &report.routes {
                     let sealed = if r.has_secret { "sealed" } else { "no-secret" };
-                    println!("  {:16} {:6} {:10} {}", r.key, r.kind, sealed, r.url);
+                    let url = shown(&r.url);
+                    let url = url.as_deref().unwrap_or("a URL that can't be read");
+                    println!("  {:16} {:6} {:10} {url}", r.key, r.kind, sealed);
                 }
             }
             ExitCode::SUCCESS
@@ -340,6 +343,8 @@ pub async fn cmd_login_to_hub(
             client_secret,
             &prompt,
             tmp_route.allows_loopback(),
+            // The Hub has the route, and gets the URL with the login.
+            None,
         )
         .await
         .map_err(|e| e.to_string())?;
