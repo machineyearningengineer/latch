@@ -28,8 +28,9 @@ pub enum AddError {
     MissingEndpoint(String),
     #[error("unknown preset '{0}'")]
     UnknownPreset(String),
-    #[error("invalid URL '{0}': {1}")]
-    InvalidUrl(String, String),
+    /// Without the URL, which can have a secret in it.
+    #[error("invalid URL: {0}")]
+    InvalidUrl(String),
     #[error("no matching environment variable for route '{0}' in {1}")]
     MissingEnvVar(String, String),
     #[error("io error: {0}")]
@@ -149,11 +150,9 @@ pub fn add_api_key_route(
         .clone()
         .or_else(|| preset.map(|p| p.base_url.clone()))
         .ok_or_else(|| AddError::MissingEndpoint(spec.route_key.clone()))?;
-    let parsed_url =
-        url::Url::parse(&url).map_err(|e| AddError::InvalidUrl(url.clone(), e.to_string()))?;
+    let parsed_url = url::Url::parse(&url).map_err(|e| AddError::InvalidUrl(e.to_string()))?;
     if !matches!(parsed_url.scheme(), "http" | "https") || parsed_url.host_str().is_none() {
         return Err(AddError::InvalidUrl(
-            url,
             "must be an http:// or https:// URL with a host".to_owned(),
         ));
     }

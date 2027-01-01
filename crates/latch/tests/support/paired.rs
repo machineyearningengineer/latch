@@ -211,6 +211,21 @@ allow_loopback = true
         }
     }
 
+    /// What `latch` with `args` says on the paired laptop.
+    pub async fn on_laptop(&self, args: &[&str]) -> std::process::Output {
+        let app = latch_kernel::brand::APP_NAME.to_ascii_uppercase();
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_latch"))
+            .args(args)
+            .env(format!("{app}_HOME"), self._dir.path().join("laptop"))
+            .env(
+                format!("{app}_MASTER_KEY_FILE"),
+                self._dir.path().join("laptop.key"),
+            )
+            .output()
+            .await
+            .unwrap()
+    }
+
     /// A new connection to the Hub.
     pub async fn dial(&self) -> SendRequest<ProxyBody> {
         let config = build_hub_client_config(Some(&self.hub.cert_pem)).unwrap();

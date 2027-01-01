@@ -434,6 +434,7 @@ async fn cmd_login(args: &[String]) -> ExitCode {
         client_secret,
         &prompt,
         route_cfg.allows_loopback(),
+        Some(&paths),
     )
     .await
     {

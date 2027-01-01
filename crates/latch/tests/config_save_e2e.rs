@@ -135,3 +135,18 @@ fn restored_keys_are_stored_though_the_configs_folder_cannot_be_synced() {
         assert_eq!(home.url_and_key(), (NEW.to_owned(), "new-key".to_owned()));
     }
 }
+
+/// A URL that is refused can have a login or a token in it.
+#[test]
+fn a_refused_url_is_not_repeated() {
+    let home = Home::new();
+    for url in [
+        "hush",
+        "https://me:hush@x.example:hush/",
+        "ftp://me:hush@x.example/?key=hush",
+    ] {
+        let (code, said) = home.add(url, "key");
+        assert!(code != 0 && said.contains("invalid URL: "), "{said}");
+        assert!(!said.contains("hush"), "{said}");
+    }
+}

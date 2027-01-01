@@ -12,11 +12,13 @@ use tokio::net::TcpListener;
 use url::Url;
 use zeroize::Zeroizing;
 
+use crate::config::{StatePaths, UserConfig};
 use crate::custody::client_auth::{
     self, SecretSource, TokenError, non_empty_token, static_client_auth, token_request,
 };
 use crate::custody::crypto::MasterKey;
 use crate::custody::http::{build_safe_client, validate_outbound_url};
+use crate::custody::new_url::{ConfigLock, same_url, shown};
 use crate::custody::{AuthPrompt, CustodyError, OAuthStaticConfig, OAuthTokenSet};
 use crate::store::{AccountRow, Store};
 
@@ -168,7 +170,8 @@ pub async fn discover_oauth(
     }
 
     Err(CustodyError::OAuth(format!(
-        "could not discover OAuth metadata for {resource_url}"
+        "could not discover OAuth metadata for {}",
+        shown(resource_url).unwrap_or_else(|| "a URL that can't be read".to_owned())
     )))
 }
 
@@ -228,7 +231,8 @@ fn extract_auth_param(header: &str, key: &str) -> Option<String> {
 }
 
 /// Runs an interactive OAuth 2.1 PKCE login flow for `account` and seals the resulting tokens.
-/// `client_secret` is the one just entered for a static client, sealed with them.
+/// `client_secret` is the one just entered for a static client, sealed with them. `config` is where
+/// the route is, if another command could change its URL meanwhile: then nothing is stored.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_interactive_login(
     store: &mut Store,
@@ -239,6 +243,7 @@ pub async fn run_interactive_login(
     client_secret: Option<Zeroizing<String>>,
     prompt: &dyn AuthPrompt,
     allow_loopback: bool,
+    config: Option<&StatePaths>,
 ) -> Result<OAuthTokenSet, CustodyError> {
     if client_secret.is_some() && static_cfg.client_id.is_none() {
         return Err(CustodyError::OAuth(format!(
@@ -375,6 +380,10 @@ pub async fn run_interactive_login(
             .map_err(|e| CustodyError::OAuth(format!("token serialize failed: {e}")))?,
     );
     let sealed = master_key.seal(&account.id, &serialized)?;
+    // Held until the login is stored. Not before: a person may take minutes to sign in.
+    let _lock = config
+        .map(|paths| unchanged(paths, &account.route_key, resource_url))
+        .transpose()?;
     store.replace_secret(account.id, &sealed, now_unix_ms())?;
 
     // Pin discovered RFC 9728 issuer + token_origin onto the account row.
@@ -393,6 +402,24 @@ pub async fn run_interactive_login(
     });
 
     Ok(token_set)
+}
+
+/// Keeps the config as it is, if `route` still has the URL `url` in it.
+fn unchanged(paths: &StatePaths, route: &str, url: &str) -> Result<ConfigLock, CustodyError> {
+    let not_stored = |why: &str| {
+        CustodyError::OAuth(format!("{why}, so the login was not stored. Log in again"))
+    };
+    let lock = ConfigLock::take(paths).map_err(|e| not_stored(&e.to_string()))?;
+    // Its error can quote the file, and so a secret in it.
+    let config =
+        UserConfig::load(&paths.config_file).map_err(|_| not_stored("the config can't be read"))?;
+    let now = config.routes.get(route).and_then(|r| r.url.as_deref());
+    if now.is_some_and(|now| same_url(now, url)) {
+        return Ok(lock);
+    }
+    Err(not_stored(&format!(
+        "the URL of '{route}' changed during the sign-in"
+    )))
 }
 
 async fn register_dynamic_client(
