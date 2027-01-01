@@ -63,10 +63,10 @@ struct Timer {
 }
 impl Timer {
     fn remaining(&self) -> Duration {
-        let credit = self
-            .parked
-            .map_or(Duration::ZERO, |t| t.elapsed().min(self.allowance));
-        (self.deadline + credit).saturating_duration_since(Instant::now())
+        // Read once: time that passes between two reads would count against the script.
+        let now = Instant::now();
+        let parked = self.parked.map_or(Duration::ZERO, |t| now - t);
+        (self.deadline + parked.min(self.allowance)).saturating_duration_since(now)
     }
 
     fn update(&mut self, gate: bool, enter: bool) {

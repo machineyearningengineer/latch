@@ -202,6 +202,35 @@ async fn max_8_concurrent_parked_vms_enforced() {
     assert_eq!(pool.active_vms(), 0);
 }
 
+/// The script's thread reads the time left while the clock runs on: waiting for approval never
+/// looks like running.
+#[tokio::test(start_paused = true)]
+async fn time_spent_waiting_for_approval_is_never_counted() {
+    let active = Duration::from_millis(180);
+    let timer = Timer {
+        deadline: Instant::now() + active,
+        allowance: Duration::MAX,
+        parked: Some(Instant::now()),
+        gates: 1,
+        calls: 1,
+    };
+    let over = Arc::new(AtomicBool::new(false));
+    let stop = Arc::clone(&over);
+    let reader = tokio::task::spawn_blocking(move || {
+        let mut least = Duration::MAX;
+        while !stop.load(Ordering::SeqCst) {
+            least = least.min(timer.remaining());
+        }
+        least
+    });
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_millis(200) {
+        tokio::time::advance(Duration::from_millis(240)).await;
+    }
+    over.store(true, Ordering::SeqCst);
+    assert_eq!(reader.await.unwrap(), active);
+}
+
 #[tokio::test(start_paused = true)]
 async fn gate_yield_resume_rechecks_revoked_lease_and_fails_closed() {
     let dir = std::env::temp_dir().join(format!("latch-eval-gate-{}", uuid::Uuid::now_v7()));
