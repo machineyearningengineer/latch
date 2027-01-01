@@ -72,7 +72,7 @@ struct BackupPayload {
     hub_identity_seed: Vec<u8>,
     sqlite_db_bytes: Vec<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    enrollment: Option<crate::presence::Enrollment>,
+    enrollment: Option<crate::store::presence::Enrollment>,
     /// Added after v1 shipped; absent in older archives.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     oidc_issuer: Option<Issuer>,
@@ -172,7 +172,7 @@ pub fn create_hub_backup(
         master_key_bytes: master_key.as_bytes().to_vec(),
         hub_identity_seed: seed.to_vec(),
         sqlite_db_bytes: sqlite_db_bytes.clone(),
-        enrollment: crate::presence::load(&db_path)?,
+        enrollment: crate::store::presence::load(&db_path)?,
         oidc_issuer,
     };
     let plaintext = Zeroizing::new(
@@ -307,10 +307,10 @@ pub fn restore_hub_backup(
     let db_path = target_state_dir.join("state.db");
     let enroll = match payload.enrollment {
         None => None,
-        Some(e) if !matches!(e, crate::presence::Enrollment::Hub { .. }) => {
+        Some(e) if !matches!(e, crate::store::presence::Enrollment::Hub { .. }) => {
             return Err(BackupError::InvalidArchive);
         }
-        Some(e) => match crate::presence::load(&db_path)? {
+        Some(e) => match crate::store::presence::load(&db_path)? {
             None => Some(e),
             Some(key) if serde_json::to_vec(&key).ok() == serde_json::to_vec(&e).ok() => None,
             Some(_) => return Err(BackupError::InvalidArchive),
@@ -334,7 +334,7 @@ pub fn restore_hub_backup(
     }
     // Install the pin before replacing the database. Never import live assertions.
     if let Some(enrollment) = enroll {
-        crate::presence::enroll(&db_path, &enrollment)?;
+        crate::store::presence::enroll(&db_path, &enrollment)?;
     }
     let _ = std::fs::remove_file(target_state_dir.join("state.db-wal"));
     let _ = std::fs::remove_file(target_state_dir.join("state.db-shm"));

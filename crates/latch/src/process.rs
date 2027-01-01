@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 
 use latch_kernel::brand;
 use thiserror::Error;
+use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Child;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
@@ -173,6 +174,26 @@ pub(crate) async fn received(signal: &mut Option<Signal>) {
         }
         None => std::future::pending().await,
     }
+}
+
+pub(crate) fn peer_pid(stream: &UnixStream) -> Option<u32> {
+    let pid = stream.peer_cred().ok()?.pid()?;
+    u32::try_from(pid).ok()
+}
+
+pub(crate) fn bind_private_socket(path: &Path) -> Result<UnixListener, String> {
+    if path.exists() {
+        let _ = std::fs::remove_file(path);
+    }
+    let listener = UnixListener::bind(path)
+        .map_err(|e| format!("failed binding socket {}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("failed setting 0600 on {}: {e}", path.display()))?;
+    }
+    Ok(listener)
 }
 
 /// Records a local runner without relying on the child's environment.

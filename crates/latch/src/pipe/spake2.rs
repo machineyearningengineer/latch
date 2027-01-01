@@ -189,7 +189,7 @@ impl PairingRegistry {
 
     /// Registers a new pairing slot and returns `(pair_id, 6-digit code)`. With the role go
     /// whether the one in `hub.toml` is preferred when the device pairs, and that one as it is now.
-    pub(super) fn create(
+    pub(crate) fn create(
         &mut self,
         subject: String,
         (role, role_from_config, listed): (String, bool, Option<String>),
@@ -269,7 +269,7 @@ impl PairingRegistry {
     }
 
     /// Round 2 on Hub: verifies client's `confirm_a` and consumes the slot atomically.
-    pub(super) fn finish(
+    pub(crate) fn finish(
         &mut self,
         pair_id: &str,
         client_confirm_a: &[u8; 32],

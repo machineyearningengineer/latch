@@ -10,8 +10,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::SigningKey;
 use latch::custody::crypto::load_or_create_master_key;
-use latch::grant_bundle::save_sealed_hub_session;
 use latch::pipe::tunnel::PairedHubSession;
+use latch::pipe::tunnel::save_sealed_hub_session;
 use latch::store::Store;
 use latch_kernel::{
     LeaseChain, LeaseId, PublicKeyBytes, RootGrant, RootGrantSpec, RouteKey, RouteScope, brand,

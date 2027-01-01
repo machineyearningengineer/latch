@@ -21,8 +21,8 @@ use super::Host;
 use super::api::{Reply, fail, unavailable};
 use super::pairing::{canonical_b64, key_id};
 use crate::custody::oauth::now_unix_ms;
-use crate::presence::{self, Enrollment};
 use crate::store::inbox::InboxDevice;
+use crate::store::presence::{self, Enrollment};
 use crate::store::{Store, StoreError};
 
 const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";

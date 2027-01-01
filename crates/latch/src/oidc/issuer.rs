@@ -21,7 +21,7 @@ use zeroize::Zeroizing;
 use super::OidcError;
 use super::key::{IssuerKey, KeyBackend};
 use super::store::write_atomic;
-use crate::custody::crypto::MasterKey;
+use crate::crypto::MasterKey;
 
 /// Lifetime of a minted token. Tokens are exchanged at once, never stored.
 pub const TOKEN_TTL_SECS: u64 = 300;

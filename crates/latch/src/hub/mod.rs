@@ -8,7 +8,6 @@ mod config_edit;
 pub mod custody_ext;
 pub mod custody_sync;
 pub mod custody_sync_client;
-pub mod dpop;
 pub mod inbox;
 pub mod obo;
 pub mod oidc;
@@ -20,8 +19,8 @@ mod push_url;
 mod replaces;
 pub mod roles;
 pub mod server;
-pub mod spake2;
 pub mod state;
 mod streams;
-pub mod tls;
 pub mod webhooks;
+
+pub use crate::pipe::{dpop, spake2, tls};

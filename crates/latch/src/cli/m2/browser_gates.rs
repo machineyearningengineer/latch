@@ -101,7 +101,7 @@ async fn try_answer(
     if approve {
         let id = uuid::Uuid::parse_str(&gate.request_id)?;
         let challenge = card::challenge(gate, remember, &[], 0);
-        crate::presence::sign_browser(&paths.db_file, id, &challenge)?;
+        crate::store::presence::sign_browser(&paths.db_file, id, &challenge)?;
     }
     let request = CtlRequest::AnswerBrowser {
         request_id: gate.request_id.clone(),

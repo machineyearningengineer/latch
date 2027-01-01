@@ -11,8 +11,6 @@ mod session_writer;
 pub mod update;
 
 use std::collections::BTreeSet;
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -22,9 +20,11 @@ use std::time::Duration;
 use latch_kernel::{RouteKey, brand};
 use serde::Serialize;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::UnixStream;
 use tokio::sync::watch;
 
+pub use crate::daemon_lock::running_daemon_pid;
+pub(crate) use crate::daemon_lock::{DAEMON_LOCK, acquire_daemon_lock};
 pub use service::{render_hub_systemd_unit, render_launch_agent_plist, render_systemd_user_unit};
 
 use crate::browser::provider::ProviderKey;
@@ -33,10 +33,11 @@ use crate::config::StatePaths;
 use crate::custody::crypto::load_or_create_master_key;
 use crate::daemon::ipc::{CtlRequest, CtlResponse, DataRequest};
 use crate::gate::parse_gate_id;
+use crate::pipe::build_http_policy;
 use crate::pipe::http_proxy::{HttpProxyState, MintLeaseRequest, bind_http_proxy};
 use crate::pipe::mcp::McpRouter;
 use crate::pipe::revoking;
-use crate::run::build_http_policy;
+use crate::process::{bind_private_socket, peer_pid};
 use crate::store::Store;
 
 /// Runs the local daemon until shutdown is requested via `ctl.sock` or `SIGINT`/`SIGTERM`.
@@ -247,29 +248,6 @@ async fn serve(paths: &StatePaths) -> Result<Option<update::Replacement>, String
     Ok(replacement)
 }
 
-pub(crate) const DAEMON_LOCK: &str = "daemon.lock";
-
-// A concurrently forked child may briefly hold a duplicate descriptor until
-// exec. Release ownership explicitly when the daemon finishes its cleanup.
-#[derive(Debug)]
-pub(crate) struct DaemonLock(File);
-impl Drop for DaemonLock {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
-
-/// Takes the exclusive `daemon.lock` for the daemon's lifetime; a second daemon fails here
-/// instead of rebinding the first one's sockets.
-pub(crate) fn acquire_daemon_lock(root: &Path) -> Result<DaemonLock, String> {
-    let mut lock = acquire_migration_lock(root)?;
-    lock.0
-        .set_len(0)
-        .and_then(|()| write!(lock.0, "{}", std::process::id()))
-        .map_err(|e| e.to_string())?;
-    Ok(lock)
-}
-
 /// Takes `daemon.lock` until the process exits. `run_daemon` returns while its runtime still
 /// runs the tasks it spawned, and one of them may yet write to the state directory: a stop, or
 /// a new daemon, waits until none can.
@@ -277,49 +255,6 @@ fn hold_daemon_lock(root: &Path) -> Result<(), String> {
     // Leaked: dropping it would release it.
     Box::leak(Box::new(acquire_daemon_lock(root)?));
     Ok(())
-}
-
-/// Standalone upgrades use the same lock without stamping a daemon PID.
-/// This leaves a never-managed Hub eligible for future standalone upgrades.
-pub(crate) fn acquire_migration_lock(root: &Path) -> Result<DaemonLock, String> {
-    let path = root.join(DAEMON_LOCK);
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&path)
-        .map_err(|e| format!("failed opening {}: {e}", path.display()))?;
-    match file.try_lock() {
-        Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => {
-            let pid = running_daemon_pid(root).unwrap_or_default();
-            return Err(format!("latch daemon already running (pid {pid})"));
-        }
-        Err(std::fs::TryLockError::Error(e)) => {
-            return Err(format!("failed locking {}: {e}", path.display()));
-        }
-    }
-    Ok(DaemonLock(file))
-}
-
-/// Returns the pid recorded by the daemon that holds `daemon.lock`, if one is running.
-#[must_use]
-pub fn running_daemon_pid(root: &Path) -> Option<String> {
-    let mut file = File::open(root.join(DAEMON_LOCK)).ok()?;
-    match file.try_lock() {
-        Ok(()) => {
-            // Release the probe even when a concurrent fork inherited its descriptor.
-            let _ = file.unlock();
-            None
-        }
-        Err(std::fs::TryLockError::WouldBlock) => {
-            let mut pid = String::new();
-            file.read_to_string(&mut pid).ok()?;
-            Some(pid.trim().to_owned())
-        }
-        Err(std::fs::TryLockError::Error(_)) => None,
-    }
 }
 
 /// Waits for the daemon to release its lock, as long as a service manager lets it stop, so
@@ -539,11 +474,6 @@ async fn handle_ctl_conn(
     let _ = write_json_line(reader.into_inner(), &resp).await;
 }
 
-pub(crate) fn peer_pid(stream: &UnixStream) -> Option<u32> {
-    let pid = stream.peer_cred().ok()?.pid()?;
-    u32::try_from(pid).ok()
-}
-
 async fn handle_data_conn(
     stream: UnixStream,
     router: Arc<McpRouter>,
@@ -607,21 +537,6 @@ async fn refuse_conn<T: Serialize>(stream: UnixStream, refusal: &T) {
     // Read first: closing with the request unread would reset the connection.
     let _ = tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut line)).await;
     let _ = write_json_line(reader.into_inner(), refusal).await;
-}
-
-pub(crate) fn bind_private_socket(path: &Path) -> Result<UnixListener, String> {
-    if path.exists() {
-        let _ = std::fs::remove_file(path);
-    }
-    let listener = UnixListener::bind(path)
-        .map_err(|e| format!("failed binding socket {}: {e}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("failed setting 0600 on {}: {e}", path.display()))?;
-    }
-    Ok(listener)
 }
 
 async fn write_json_line<T: Serialize>(mut stream: UnixStream, msg: &T) -> std::io::Result<()> {

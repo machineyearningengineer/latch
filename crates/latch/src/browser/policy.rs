@@ -15,8 +15,11 @@
 use latch_kernel::browser::{self as kernel, BrowserVerdict, Class, Facts, GateKind, Level};
 use serde_json::{Value, json};
 
+use crate::browser::card;
 use crate::browser::provider::ProviderKey;
-use crate::store::{BrowserGate, RelaxationScope, Store, StoreError};
+use crate::custody::oauth::now_unix_ms;
+use crate::gate::GateBroker;
+use crate::store::{BrowserGate, RelaxationScope, Store, StoreError, presence};
 
 /// How long a standing grant lasts unless a person says otherwise.
 pub const STANDING_GRANT_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
@@ -422,6 +425,36 @@ fn needs_verification(gate: &BrowserGate) -> bool {
             .as_ref()
             .and_then(ceremony)
             .is_none_or(|c| c["verification_required"] != false)
+}
+
+impl GateBroker {
+    /// Records a person's answer to browser request `request_id`. As for any gate, an approval is
+    /// taken only from the operator, and from an enrolled one only with their signature.
+    pub(crate) fn answer_browser(
+        &self,
+        peer: Option<u32>,
+        request_id: &str,
+        approve: bool,
+        remember: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let store = Store::open(&self.db_path)?;
+        store.ensure_browser_tables()?;
+        let now = now_unix_ms();
+        let mut by = By::Person;
+        if approve {
+            self.ensure_operator(peer)?;
+            let gate = store
+                .pending_browser_gate(request_id, now)?
+                .ok_or(BrowserPolicyError::AlreadySettled)?;
+            let challenge = card::challenge(&gate, remember, &[], 0);
+            let id = uuid::Uuid::parse_str(request_id)?;
+            if presence::check_browser(&self.db_path, id, &challenge)? {
+                by = By::Verified;
+            }
+        }
+        answer_by(&store, request_id, approve, remember, by, now)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

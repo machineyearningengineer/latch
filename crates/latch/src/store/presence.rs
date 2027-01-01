@@ -2,7 +2,7 @@
 //! cannot authorize an enrolled host. Proofs are checked again at consumption.
 use crate::store::{StoreError, m2::GateRow};
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
-use passkey_auth::PasskeyCredential;
+use passkey_auth::{Attachment, AuthenticationState, Challenge, PasskeyCredential, Webauthn};
 use serde::{Deserialize, Serialize};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::{
@@ -102,6 +102,39 @@ pub(crate) fn challenge(gate: &GateRow, nonce: &[u8], issued: u64) -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
+pub(crate) fn relying_party(origin: &str) -> Result<Webauthn, StoreError> {
+    let url = url::Url::parse(origin).map_err(|_| StoreError::Presence)?;
+    if url.scheme() != "https" || url.origin().ascii_serialization() != origin {
+        return Err(StoreError::Presence);
+    }
+    Ok(
+        Webauthn::new(url.domain().ok_or(StoreError::Presence)?, "Latch", origin)
+            .authenticator_attachment(Attachment::Any)
+            .require_user_verification(true)
+            .strict_base64(true),
+    )
+}
+
+pub(crate) fn verify_passkey(
+    origin: &str,
+    key: &PasskeyCredential,
+    digest: [u8; 32],
+    issued: u64,
+    response: &serde_json::Value,
+) -> Result<(), StoreError> {
+    let state = AuthenticationState {
+        challenge: Challenge(digest.into()),
+        allow_credentials: vec![key.id.clone()],
+        created_at: issued,
+        user_handle: None,
+    };
+    let response = serde_json::from_value(response.clone()).map_err(|_| StoreError::Presence)?;
+    relying_party(origin)?
+        .finish_authentication(&state, &response, key)
+        .map_err(|_| StoreError::Presence)?;
+    Ok(())
+}
+
 fn verify(key: &Enrollment, gate: &GateRow, proof: &Proof) -> Result<(), StoreError> {
     match (key, proof) {
         (Enrollment::Mac { public, .. }, Proof::Mac(sig)) => {
@@ -116,7 +149,7 @@ fn verify(key: &Enrollment, gate: &GateRow, proof: &Proof) -> Result<(), StoreEr
                 issued,
                 response,
             },
-        ) => crate::hub::passkey::verify(
+        ) => verify_passkey(
             origin,
             credential,
             challenge(gate, nonce, *issued),

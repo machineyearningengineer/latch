@@ -14,53 +14,7 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::custody::crypto::MasterKey;
-use crate::pipe::tunnel::{PairedHubSession, TunnelError};
-
-/// Saves a paired Hub session sealed with the local master wrapping key (`0600`).
-pub fn save_sealed_hub_session(
-    state_root: &Path,
-    master_key: &MasterKey,
-    session: &PairedHubSession,
-) -> Result<(), TunnelError> {
-    let hubs_dir = state_root.join("hubs");
-    std::fs::create_dir_all(&hubs_dir).map_err(|e| TunnelError::Storage(e.to_string()))?;
-    let raw = Zeroizing::new(
-        serde_json::to_vec(session).map_err(|e| TunnelError::Storage(e.to_string()))?,
-    );
-    let aad = format!("paired-hub-session:{}", session.alias);
-    let sealed = master_key
-        .seal(aad.as_bytes(), &raw)
-        .map_err(|e| TunnelError::Storage(e.to_string()))?;
-    let path = hubs_dir.join(format!("{}.sealed", session.alias));
-    std::fs::write(&path, sealed).map_err(|e| TunnelError::Storage(e.to_string()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
-}
-
-/// Loads a paired Hub session sealed inside `~/.latch/hubs/<alias>.sealed`.
-pub fn load_sealed_hub_session(
-    state_root: &Path,
-    master_key: &MasterKey,
-    alias: &str,
-) -> Result<Option<PairedHubSession>, TunnelError> {
-    let path = state_root.join("hubs").join(format!("{alias}.sealed"));
-    if !path.is_file() {
-        return Ok(None);
-    }
-    let sealed = std::fs::read(&path).map_err(|e| TunnelError::Storage(e.to_string()))?;
-    let aad = format!("paired-hub-session:{alias}");
-    let raw = master_key
-        .unseal(aad.as_bytes(), &sealed)
-        .map_err(|e| TunnelError::Storage(e.to_string()))?;
-    let sess =
-        serde_json::from_slice(raw.as_slice()).map_err(|e| TunnelError::Storage(e.to_string()))?;
-    Ok(Some(sess))
-}
+use crate::pipe::tunnel::PairedHubSession;
 
 /// Current portable grant JSON schema version.
 pub const PORTABLE_GRANT_VERSION: u8 = 1;

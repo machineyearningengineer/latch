@@ -27,12 +27,16 @@ use zeroize::Zeroizing;
 use crate::config::StatePaths;
 use crate::custody::crypto::{MasterKey, load_or_create_master_key};
 use crate::custody::oauth::now_unix_ms;
-use crate::hub::dpop::create_dpop_proof;
-use crate::hub::spake2::{SpakeClient, pairing_context, pairing_slot_id, parse_pair_target};
-use crate::hub::state::RevocationNotice;
-use crate::hub::tls::build_hub_client_config;
+use crate::pipe::dpop::create_dpop_proof;
 use crate::pipe::http_proxy::helpers::unless_ended;
+use crate::pipe::spake2::{SpakeClient, pairing_context, pairing_slot_id, parse_pair_target};
+use crate::pipe::tls::build_hub_client_config;
 use crate::store::Store;
+
+mod health;
+mod session;
+pub use health::{HubHealthInfo, probe_hub_health};
+pub use session::{PairedHubSession, load_sealed_hub_session, save_sealed_hub_session};
 
 /// How long a Hub has to accept a connection: TCP, TLS and HTTP/2.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -54,21 +58,11 @@ pub enum TunnelError {
     Storage(String),
 }
 
-/// Sealed client credentials stored locally after pairing with a Hub.
+/// Live revocation notification pushed over `/v1/leases/revocations` SSE stream.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PairedHubSession {
-    pub alias: String,
-    pub endpoint: String,
-    pub hub_pk_b64: String,
-    pub subject: String,
-    pub role: String,
+pub struct RevocationNotice {
     pub root_lease_id: String,
-    pub lease_chain_b64: String,
-    pub device_seed_b64: String,
-    pub expires_at_ms: i64,
-    pub routes: Vec<String>,
-    #[serde(default)]
-    pub ca_cert_pem: Option<String>,
+    pub revoked_at_ms: i64,
 }
 
 /// Result of a CI OIDC exchange (`latch up --oidc`).
@@ -549,8 +543,6 @@ pub async fn spawn_revocation_watcher(
     });
     Ok(handle)
 }
-
-pub use crate::grant_bundle::{load_sealed_hub_session, save_sealed_hub_session};
 
 fn tunnel_err_resp(status: StatusCode, msg: &str) -> Response<crate::pipe::http_proxy::ProxyBody> {
     use crate::pipe::http_proxy::ProxyBody;

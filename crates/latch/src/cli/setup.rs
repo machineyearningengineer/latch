@@ -22,10 +22,10 @@ use crate::daemon::ipc::{CtlRequest, is_daemon_alive, ping_daemon};
 use crate::daemon::service::{caller_path, comes_up, installed_service_manager, without_path};
 use crate::daemon::{render_launch_agent_plist, render_systemd_user_unit, wait_daemon_exit};
 use crate::hub::inbox::InboxCtl;
-use crate::presence::{self, Enrollment};
 use crate::process::{ensure_not_inside_lease, scrubbed_command};
 use crate::store::Store;
 use crate::store::inbox::Cursor;
+use crate::store::presence::{self, Enrollment};
 use crate::tailscale::{Route, Tailnet, Tailscale};
 
 const AGAIN: &str = "then run: latch up --setup";

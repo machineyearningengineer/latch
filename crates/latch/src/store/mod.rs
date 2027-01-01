@@ -9,6 +9,7 @@ pub mod inbox;
 pub mod ledger;
 pub mod m2;
 pub mod m4;
+pub(crate) mod presence;
 pub mod queries;
 pub mod queries_custody;
 pub mod queries_inbox;
@@ -18,6 +19,7 @@ mod upstream_sessions;
 
 pub use calls::CalledTool;
 
+pub(crate) use browser::valid_agent;
 pub use browser::{
     AgentGrant, BrowserDecision, BrowserGate, BrowserGrant, BrowserLease, BrowserReceipt,
     BrowserRelaxation, BrowserRevoke, Device, MAX_WAITING_DEVICES, REVOCATION_PAGE,
@@ -84,14 +86,6 @@ pub struct AccountRow {
     pub token_origin: Option<String>,
     pub config_json: String,
     pub updated_at_ms: i64,
-}
-
-impl AccountRow {
-    /// Returns this account's typed [`crate::config::RouteKind`].
-    #[must_use]
-    pub fn parsed_kind(&self) -> Option<crate::config::RouteKind> {
-        crate::config::RouteKind::parse(&self.kind)
-    }
 }
 
 /// Parameters to upsert an [`AccountRow`].
@@ -247,55 +241,22 @@ impl Store {
         Ok(())
     }
 
-    /// Verifies `master_key` against the database's `key_canary`, or seeds the canary on first
-    /// open (after verifying against any existing sealed `account_secrets` row on legacy DBs).
-    pub fn verify_or_seed_master_key(
-        &self,
-        master_key: &crate::custody::crypto::MasterKey,
-    ) -> Result<(), StoreError> {
-        const CANARY_AAD: &[u8] = b"latch:master-key-canary:v1";
-        const CANARY_PLAINTEXT: &[u8] = b"latch:ok:v1";
-
-        let existing: Option<Vec<u8>> = self
+    /// What the `key_canary` holds, sealed with the master key this database is used with.
+    pub(crate) fn key_canary(&self) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(self
             .conn
             .query_row(queries::SELECT_KEY_CANARY, [], |row| row.get(0))
-            .optional()?;
+            .optional()?)
+    }
 
-        if let Some(blob) = existing {
-            let plain = master_key
-                .unseal(CANARY_AAD, &blob)
-                .map_err(|_| StoreError::MasterKeyMismatch)?;
-            if plain.as_slice() != CANARY_PLAINTEXT {
-                return Err(StoreError::MasterKeyMismatch);
-            }
-            return Ok(());
-        }
-
-        // No canary yet: if the DB already holds sealed secrets for local-owner, verify the key
-        // decrypts at least one row before seeding so a wrong key never poisons the canary.
-        if let Some(owner_raw) = self.local_owner()?
-            && let Ok(owner_id) = <[u8; 16]>::try_from(owner_raw.as_slice())
-        {
-            for acct in self.list_accounts(owner_id)? {
-                if let Some(secret) = self.get_secret(acct.id)? {
-                    master_key
-                        .unseal(&acct.id, &secret.ciphertext)
-                        .map_err(|_| StoreError::MasterKeyMismatch)?;
-                    break;
-                }
-            }
-        }
-
-        let verifier = master_key
-            .seal(CANARY_AAD, CANARY_PLAINTEXT)
-            .map_err(|_| StoreError::MasterKeyMismatch)?;
+    pub(crate) fn seed_key_canary(&self, sealed: &[u8]) -> Result<(), StoreError> {
         self.conn
-            .execute(queries::INSERT_KEY_CANARY_IF_ABSENT, params![verifier])?;
+            .execute(queries::INSERT_KEY_CANARY_IF_ABSENT, params![sealed])?;
         Ok(())
     }
 
     /// The local human owner's stored ID, if there is one yet.
-    fn local_owner(&self) -> Result<Option<Vec<u8>>, StoreError> {
+    pub(crate) fn local_owner(&self) -> Result<Option<Vec<u8>>, StoreError> {
         let mut owner = self.conn.prepare(queries::SELECT_PRINCIPAL_BY_SUBJECT)?;
         Ok(owner
             .query_row([LOCAL_OWNER_SUBJECT], |row| row.get(0))

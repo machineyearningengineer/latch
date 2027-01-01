@@ -22,7 +22,7 @@ pub async fn cmd_gate(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
         return match StatePaths::resolve() {
-            Ok(p) => crate::presence::configure(&p.db_file, args[0] == "--enroll"),
+            Ok(p) => crate::store::presence::configure(&p.db_file, args[0] == "--enroll"),
             Err(e) => {
                 eprintln!("error: {e}");
                 ExitCode::FAILURE
@@ -205,7 +205,7 @@ pub async fn cmd_approve(args: &[String]) -> ExitCode {
         }
     }
 
-    if !deny && let Err(e) = crate::presence::sign(&paths.db_file, &gate) {
+    if !deny && let Err(e) = crate::store::presence::sign(&paths.db_file, &gate) {
         eprintln!("error: {e}");
         return ExitCode::FAILURE;
     }

@@ -7,9 +7,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 
-use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
+pub(super) use crate::body::{Line, read_line};
 use crate::pipe::mcp::McpError;
 
 /// Checks again, just before a line starts out, that its call may still be sent.
@@ -286,46 +287,6 @@ async fn write_rest<W: AsyncWrite + Unpin>(
     w.flush()
         .await
         .map_err(|e| McpError::OutcomeUnknown(format!("stdin flush failed: {e}")))
-}
-
-/// What [`read_line`] found.
-#[derive(Debug)]
-pub(crate) enum Line {
-    /// A whole line, its newline included.
-    Whole(Vec<u8>),
-    /// The child closed stdout.
-    Closed,
-    /// Longer than `max` bytes.
-    TooLong,
-}
-
-/// Reads the next line into `partial`, which keeps what was read of it if this is dropped
-/// before the newline, so the next read goes on from there.
-pub(crate) async fn read_line<R: AsyncBufRead + Unpin>(
-    r: &mut R,
-    partial: &mut Vec<u8>,
-    max: usize,
-) -> std::io::Result<Line> {
-    loop {
-        let buf = r.fill_buf().await?;
-        if buf.is_empty() {
-            return Ok(Line::Closed);
-        }
-        let (take, whole) = match buf.iter().position(|b| *b == b'\n') {
-            Some(at) => (at + 1, true),
-            None => (buf.len(), false),
-        };
-        // No await between keeping these bytes and consuming them.
-        partial.extend_from_slice(&buf[..take]);
-        r.consume(take);
-        if partial.len() > max {
-            partial.clear();
-            return Ok(Line::TooLong);
-        }
-        if whole {
-            return Ok(Line::Whole(std::mem::take(partial)));
-        }
-    }
 }
 
 #[cfg(test)]

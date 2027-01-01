@@ -24,8 +24,8 @@ use latch_kernel::{
 
 use super::{McpError, McpRouter};
 use crate::custody::oauth::now_unix_ms;
-use crate::store::Store;
 use crate::store::m2::NewLease;
+use crate::store::{Store, valid_agent};
 
 /// How long a session lease lives after it is issued or renewed.
 pub(crate) const SESSION_TTL_MS: u64 = 24 * 60 * 60 * 1000;
@@ -117,15 +117,6 @@ pub fn parse_presenter(raw: &str) -> Option<PublicKeyBytes> {
 #[must_use]
 pub fn encode_presenter(key: &PublicKeyBytes) -> String {
     URL_SAFE_NO_PAD.encode(key.0)
-}
-
-/// Whether `name` may name an agent (`AgentName` of `seam/v1`).
-pub(crate) fn valid_agent(name: &str) -> bool {
-    name.len() <= 64
-        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
-        && name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
 }
 
 /// Who a call comes from: the caller's ACP session tag (correlation only) and the agent

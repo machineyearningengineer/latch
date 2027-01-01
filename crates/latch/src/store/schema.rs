@@ -350,7 +350,7 @@ fn check(
     if db_ver < SCHEMA_VERSION
         && !daemon_start
         && let Some(path) = path
-        && let marker = path.with_file_name(crate::daemon::DAEMON_LOCK)
+        && let marker = path.with_file_name(crate::daemon_lock::DAEMON_LOCK)
         && marker.try_exists()?
         && marker.metadata()?.len() > 0
     {
@@ -374,7 +374,7 @@ pub(crate) fn preflight(path: &Path) -> Result<(), StoreError> {
 fn guard_upgrade(
     conn: &Connection,
     daemon_start: bool,
-) -> Result<Option<crate::daemon::DaemonLock>, StoreError> {
+) -> Result<Option<crate::daemon_lock::DaemonLock>, StoreError> {
     use crate::store::StoreError;
     let root = conn
         .path()
@@ -383,7 +383,7 @@ fn guard_upgrade(
     let lock = if daemon_start {
         None
     } else {
-        Some(crate::daemon::acquire_migration_lock(root).map_err(StoreError::MigrationBusy)?)
+        Some(crate::daemon_lock::acquire_migration_lock(root).map_err(StoreError::MigrationBusy)?)
     };
     // v0.1.9 predates daemon.lock. Probe the old daemon and Hub too.
     for name in [
@@ -460,7 +460,7 @@ mod tests {
         conn.execute("INSERT INTO budget_counters VALUES(5,?1,0,1,0,37)", [root])?;
         drop(conn);
         std::fs::copy(&db, &backup)?;
-        let daemon = crate::daemon::acquire_migration_lock(&dir)?;
+        let daemon = crate::daemon_lock::acquire_migration_lock(&dir)?;
         assert!(matches!(
             Store::open(&db),
             Err(StoreError::MigrationBusy(_))

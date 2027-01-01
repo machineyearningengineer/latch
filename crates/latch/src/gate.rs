@@ -11,8 +11,6 @@ use thiserror::Error;
 use tokio::sync::Notify;
 
 use crate::action_card::{ActionCard, stderr_supports_color};
-use crate::browser::card;
-use crate::browser::policy::{self, BrowserPolicyError, By};
 use crate::custody::oauth::now_unix_ms;
 use crate::process::{command_line, descends_from, parent_pid};
 use crate::store::m2::GateStatus;
@@ -123,7 +121,7 @@ pub const MAX_PENDING_GATES_PER_ROUTE: i64 = 8;
 /// Coordinates pending single-use digest-bound gates and live wakeups.
 #[derive(Clone)]
 pub struct GateBroker {
-    db_path: PathBuf,
+    pub(crate) db_path: PathBuf,
     notify: Arc<Notify>,
     requesters: Arc<Mutex<Requesters>>,
     /// Gates approved through [`GateBroker::decide`], which its callers reach only after checking
@@ -418,34 +416,6 @@ impl GateBroker {
             self.notify.notify_waiters();
         }
         Ok(changed)
-    }
-
-    /// Records a person's answer to browser request `request_id`. As for any gate, an approval is
-    /// taken only from the operator, and from an enrolled one only with their signature.
-    pub(crate) fn answer_browser(
-        &self,
-        peer: Option<u32>,
-        request_id: &str,
-        approve: bool,
-        remember: bool,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let store = Store::open(&self.db_path)?;
-        store.ensure_browser_tables()?;
-        let now = now_unix_ms();
-        let mut by = By::Person;
-        if approve {
-            self.ensure_operator(peer)?;
-            let gate = store
-                .pending_browser_gate(request_id, now)?
-                .ok_or(BrowserPolicyError::AlreadySettled)?;
-            let challenge = card::challenge(&gate, remember, &[], 0);
-            let id = uuid::Uuid::parse_str(request_id)?;
-            if crate::presence::check_browser(&self.db_path, id, &challenge)? {
-                by = By::Verified;
-            }
-        }
-        policy::answer_by(&store, request_id, approve, remember, by, now)?;
-        Ok(())
     }
 
     /// Wakes waiters after an external SQLite approval (e.g., direct CLI approve).

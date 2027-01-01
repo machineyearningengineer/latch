@@ -265,7 +265,7 @@ impl Store {
         )?;
         if affected == 1 && approved {
             let gate = self.get_gate_by_id(gate_id)?.ok_or(StoreError::Presence)?;
-            crate::presence::check(self.path.as_deref(), &gate, false)?;
+            crate::store::presence::check(self.path.as_deref(), &gate, false)?;
         }
         tx.commit()?;
         Ok(affected == 1)
@@ -291,7 +291,7 @@ impl Store {
         let row = self
             .get_gate_by_lease_digest(lease_id, request_digest)?
             .ok_or(StoreError::Presence)?;
-        crate::presence::check(self.path.as_deref(), &row, true)?;
+        crate::store::presence::check(self.path.as_deref(), &row, true)?;
         tx.commit()?;
         Ok(Some(row.id))
     }
