@@ -30,7 +30,7 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - A login held for a move no longer comes back with a new URL after `latch restore` or `latch receive` stopped halfway. It is now deleted before the new URL is saved, and the error says so.
 - `latch up --setup` keeps the command of a Browser Relay route that works. It replaces only one that is gone.
 - A route whose URL can't be read fails with an error that names it, on a laptop and on a Hub.
-- `latch login` stores a login only if its route still uses OAuth at the URL the sign-in began with (#274), and only once a running daemon has loaded that URL. If not, it stores nothing and says what to do. The messages and errors of `latch login`, `latch add` and `latch pull` no longer print user names, passwords or query values that are part of a route's URL. Two things still contain that URL in full, so don't share them: the sign-in address `latch login` prints, and the output of `latch pull --json`.
+- `latch login` stores a login only if its route still uses OAuth at the URL the sign-in began with (#274), and only once a running daemon has loaded that URL. If not, it stores nothing and says what to do. The messages and errors of `latch login`, `latch add` and `latch pull` no longer print user names, passwords or query values that are part of a route's URL. A provider's own error can still repeat part of it. Two things still contain that URL in full, so don't share them: the sign-in address `latch login` prints, and the output of `latch pull --json`.
 - Approval cards show the invisible marks that change the direction of text as text.
 
 ## [0.3.0] - 2026-12-26

@@ -13,6 +13,8 @@ use latch::store::Store;
 mod oauth_provider;
 use oauth_provider::{CLIENT, Machine, Rules, provider, resource, static_client};
 
+const NOT_STORED: &str = "OAuth error: the login was not stored: ";
+
 /// An import can give the route another URL while the sign-in waits for the person: nothing is saved
 /// for the route yet, so it has nothing to ask about.
 #[tokio::test(flavor = "multi_thread")]
@@ -37,7 +39,10 @@ async fn a_login_is_not_stored_for_a_url_it_was_not_made_for() {
     let said = said.await;
     assert!(machine.tokens().is_none(), "stored for the new URL");
     let said = said.unwrap_err().to_string();
-    assert!(said.contains("the URL of 'google' changed"), "{said}");
+    assert!(
+        said.contains(&format!("{NOT_STORED}the URL of 'google' changed")),
+        "{said}"
+    );
 
     let file = machine.paths.config_file.clone();
     let broken = move || std::fs::write(&file, "key = \"hush\" oops").unwrap();
@@ -45,7 +50,8 @@ async fn a_login_is_not_stored_for_a_url_it_was_not_made_for() {
     assert!(machine.tokens().is_none());
     let said = said.to_string();
     assert!(
-        said.contains("can't be read") && !said.contains("hush"),
+        said.contains(&format!("{NOT_STORED}the config can't be read. Correct "))
+            && !said.contains("hush"),
         "{said}"
     );
 
@@ -82,7 +88,14 @@ async fn a_login_does_not_replace_a_key_added_meanwhile() {
     let add = move || add_api_key_route(&paths, &key, &spec, "added".to_owned().into()).unwrap();
     let said = machine.login_while(&provider, add).await;
     let said = said.unwrap_err().to_string();
-    assert!(said.contains("'google' stopped using OAuth"), "{said}");
+    assert!(
+        said.contains(&format!("{NOT_STORED}'google' stopped using OAuth")),
+        "{said}"
+    );
+    assert!(
+        said.ends_with("set its kind to \"oauth2\", then log in again"),
+        "{said}"
+    );
     let store = Store::open(&machine.paths.db_file).unwrap();
     let stored = store.get_secret(machine.account.id).unwrap().unwrap();
     let stored = machine.key.unseal(&machine.account.id, &stored.ciphertext);
@@ -218,6 +231,17 @@ async fn a_refusal_that_repeats_the_url_is_shown_without_it() {
     let said = said.to_string();
     let hidden = "not [redacted] or [redacted] or [redacted] now";
     assert!(said.contains(hidden), "{said}");
+
+    // The browser can bring such an error back too.
+    let form = |s: &str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
+    let denied = form(&format!("\u{1b}[31mno {url} or {read} or {}", form(&url)));
+    provider.rules.lock().unwrap().denies = Some(denied.leak());
+    let said = machine.login(&provider, None, None).await.unwrap_err();
+    assert_eq!(
+        said.to_string(),
+        "OAuth error: authorization error: [31mno [redacted] or [redacted] or [redacted]"
+    );
+    provider.rules.lock().unwrap().denies = None;
 
     let mut machine = machine;
     machine.oauth.redirect_url = Some("http://me:abc123@[".to_owned());
