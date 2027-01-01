@@ -1,6 +1,8 @@
 //! What `latch restore`, `latch receive` and `latch import` ask before a saved key or login goes to a
 //! new URL.
 
+use latch_kernel::brand::APP_NAME;
+
 use super::relay::person;
 use crate::action_card::escape_controls;
 use crate::config::{StatePaths, UserConfig};
@@ -49,7 +51,7 @@ pub(super) fn ask(
                 if let Err(why) = reload_daemon(paths) {
                     let why = escape_controls(&why);
                     eprintln!(
-                        "error: the running daemon still uses the old URL of '{route}' ({why})"
+                        "error: the running daemon still uses the old URL of '{route}' ({why}). Run: {APP_NAME} up --restart"
                     );
                     settled = false;
                 }

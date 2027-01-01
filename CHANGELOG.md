@@ -7,6 +7,7 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 ### Changed
 - `latch backup` no longer takes `--move-oauth`: it fails before it writes or deletes anything. Two machines could restore the same archive and end the login on both (#189). Use `latch send --move-oauth` to move a login. `latch restore` leaves the logins of an older archive in the file, names their routes, and restores the rest. An API key that such an archive has as a login does not replace a login on this machine.
 - `latch restore` and `latch receive` ask before a key or login saved on this machine goes to a new URL. On no, the route keeps its URL. With nobody to ask, as in a script, it does too, and the command exits with 1. They show each URL as latch uses it, so a look-alike letter in a host appears as `xn--`.
+- `latch import mcporter` asks the same before a saved key or login goes to a new URL. With nobody to ask, it keeps the route, imports the other servers and exits with 1. A route that is not taken is not added to the default routes. All three commands hide user names, passwords and query values in the URLs they show, and refuse a URL that can't be read without asking (#266).
 
 ### Fixed
 - `latch login --hub` and `latch add --hub` end the hold on an older login that a `latch push` to the same Hub left on this machine. Before, repeating that push replaced the newer credential with the older one, also after the Hub's answer was lost (#229).
@@ -28,6 +29,8 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - Two latch commands that change `config.toml` at the same time no longer undo each other's change, or pair one's key with the other's URL (#267). The second waits up to 10 seconds.
 - A login held for a move no longer comes back with a new URL after `latch restore` or `latch receive` stopped halfway. It is now deleted before the new URL is saved, and the error says so.
 - `latch up --setup` keeps the command of a Browser Relay route that works. It replaces only one that is gone.
+- A route whose URL can't be read fails with an error that names it, on a laptop and on a Hub.
+- `latch login` stores a login only if its route still has the URL the sign-in began with (#274), and only once a running daemon has loaded that URL. If not, it stores nothing and says what to do. `latch login`, `latch add` and `latch pull` no longer print user names, passwords or query values that are part of a URL; `latch pull --json` still prints URLs in full.
 - Approval cards show the invisible marks that change the direction of text as text.
 
 ## [0.3.0] - 2026-12-26

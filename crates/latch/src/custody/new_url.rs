@@ -262,7 +262,7 @@ pub(crate) fn shown(url: &str) -> Option<String> {
     if let Some(query) = url.query() {
         let parts = query.split('&').map(|part| match part.split_once('=') {
             // With nothing but `=` after it, the name may be a secret in base64.
-            Some((name, value)) if value.contains(|c| c != '=') => format!("{name}={HIDDEN}"),
+            Some((name, value)) if !only_equals(value) => format!("{name}={HIDDEN}"),
             _ => HIDDEN.to_owned(),
         });
         let parts = parts.collect::<Vec<_>>().join("&");
@@ -272,6 +272,12 @@ pub(crate) fn shown(url: &str) -> Option<String> {
         url.set_fragment(Some(HIDDEN));
     }
     Some(escape_controls(url.as_str()))
+}
+
+/// Whether `value` is no more than `=` signs, escaped or not.
+fn only_equals(value: &str) -> bool {
+    let value = value.replace("%3D", "=").replace("%3d", "=");
+    value.chars().all(|c| c == '=')
 }
 
 fn as_shown<S: Serializer>(url: &str, to: S) -> Result<S::Ok, S::Error> {

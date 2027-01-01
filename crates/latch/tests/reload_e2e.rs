@@ -497,7 +497,7 @@ fn a_saved_login_does_not_go_to_an_imported_url_unasked() {
 fn an_address_is_shown_without_its_secrets() {
     let (from, to) = (
         home(
-            "https://me:hush-1@new.example/mcp?key=hush-2&a=b&hush-3&hush-8==&hush-9=#hush-4",
+            "https://me:hush-1@new.example/mcp?key=hush-2&a=b&hush-3&hush-8==&hush-9=&hush-10=%3D&hush-11=%3d=#hush-4",
             "new",
         ),
         home("https://hush-5@old.example/mcp?token=hush-6", "old"),
@@ -510,7 +510,7 @@ fn an_address_is_shown_without_its_secrets() {
         assert_eq!(out.status.code(), Some(1), "{said}");
         assert!(!said.contains("hush") && !said.contains("me:"), "{said}");
         for part in [
-            "https://***@new.example/mcp?key=***&a=***&***&***&***#***",
+            "https://***@new.example/mcp?key=***&a=***&***&***&***&***&***#***",
             "https://***@old.example/mcp?token=***",
         ] {
             assert!(said.contains(part), "no {part} in: {said}");
@@ -616,6 +616,33 @@ fn a_url_that_cannot_be_read_is_refused_without_asking() {
             kept(&to, &old, &new);
         }
     }
+}
+
+/// The URL is saved then, and the daemon has the old one.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_yes_the_daemon_cannot_load_is_an_error() {
+    let (old, new) = (Server::new(), Server::new());
+    let to = home(&old.url, "old");
+    let import = format!("import mcporter {}", servers(&to, &new.url));
+    run(&to, &["up"]);
+    let (code, said) = in_terminal(&to, &import, ("y", false), || {
+        let db = rusqlite::Connection::open(to.state.join("state.db")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER no BEFORE INSERT ON accounts BEGIN SELECT RAISE(ABORT, 'no luck'); END",
+        )
+        .unwrap();
+    });
+    assert_eq!(code, Some(1), "{said}");
+    for part in [
+        "still uses the old URL of 'web'",
+        "no luck",
+        "up --restart",
+        "imported 2 routes",
+    ] {
+        assert!(said.contains(part), "no {part} in: {said}");
+    }
+    assert!(config(&to).contains(&new.url));
 }
 
 /// The config changes, or breaks, while the person reads the question.
