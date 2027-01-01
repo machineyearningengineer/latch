@@ -13,10 +13,11 @@ use zeroize::Zeroizing;
 use crate::custody::client_auth::{TokenError, non_empty_token, token_request};
 use crate::custody::crypto::MasterKey;
 use crate::custody::http::{build_safe_client, validate_outbound_url};
-use crate::custody::moving::settle_command;
+use crate::custody::moving::how_to_settle;
 use crate::custody::oauth::now_unix_ms;
 use crate::custody::{CustodyError, NotRenewed, OAuthTokenSet, renewal};
 use crate::secret::SecretBytes;
+use crate::store::home_move::What;
 use crate::store::{CasOutcome, SealedSecretRow, Store};
 
 /// Refresh window ahead of token expiry (60 seconds).
@@ -349,9 +350,17 @@ pub async fn close_refreshes(wait: Duration) -> bool {
 /// Why the account has no token to use: it is held for an unsettled move, or needs a login.
 fn no_token(store: &Store, account_id: [u8; 16], route_key: &str) -> CustodyError {
     let route_key = route_key.to_owned();
+    if let (Ok(Some(record)), Ok(me)) = (store.home_move(), store.machine_id())
+        && record.under_way()
+        && let Some(item) = record.routes.get(&route_key)
+        && item.what == What::Login
+    {
+        let settle = record.command(&me);
+        return CustodyError::Moving { route_key, settle };
+    }
     match store.fence_of(account_id) {
         Ok(Some(fence)) => CustodyError::Held {
-            settle: settle_command(&fence.destination, &route_key),
+            settle: how_to_settle(store, &fence, &route_key),
             route_key,
         },
         Ok(None) => CustodyError::AuthRequired {

@@ -118,7 +118,7 @@ lifecycle="keep-alive"
         "read_tool",
         json!({"tool":"demo__ping"}),
         false,
-        &crate::mcp_serve::catalog::Seen::new(),
+        &crate::pipe::mcp::definition::Seen::new(),
     ) else {
         panic!("read missing")
     };
@@ -141,7 +141,7 @@ lifecycle="keep-alive"
 
 #[test]
 fn a_selection_follows_the_upstream_definition_not_the_tightened_copy() {
-    use crate::mcp_serve::catalog::{fingerprint, matches_selection, normalize};
+    use crate::pipe::mcp::definition::{fingerprint, matches_selection, normalize};
     let schema = |max: f64| json!({"type":"object","properties":{"n":{"type":"number","maximum":max},"free":{"type":"object","properties":{"a":{}}}}});
     let mut tool = NamespacedTool {
         route: "demo".into(),

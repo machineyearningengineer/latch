@@ -19,10 +19,8 @@ use latch::custody::crypto::load_or_create_master_key;
 use latch::custody::oauth::now_unix_ms;
 use latch::hub::custody_sync::{pull_hub_metadata, push_routes_to_hub};
 use latch::hub::server::start_hub_server;
-use latch::local_clone::{
-    LocalExportOptions, create_local_backup, receive_peer_transfer, restore_local_backup,
-    start_peer_transfer_server,
-};
+use latch::local_clone::{LocalExportOptions, create_local_backup, restore_local_backup};
+use latch::peer_transfer::{receive_peer_transfer, start_peer_transfer_server};
 use latch::pipe::tunnel::{HubH2Client, load_sealed_hub_session, pair_with_hub};
 use latch::store::{Store, UpsertAccount};
 use latch::web_intake::{WebIntakeOptions, WebIntakeOutcome, start_web_intake};

@@ -15,13 +15,10 @@ use tokio::sync::watch;
 use zeroize::Zeroizing;
 
 use super::admission::Admission;
-use super::catalog::Seen;
 use super::surface::Surface;
 use crate::daemon::session_client::HeldSession;
 use crate::daemon::update::{Approved, Watch};
-
-/// The form of [`State`]. A build only takes over from one that writes the form it reads.
-pub(crate) const STATE_FORM: u16 = 2;
+use crate::pipe::mcp::definition::Seen;
 
 /// Longest state a new build reads.
 const MAX_STATE: u64 = 1 << 20;

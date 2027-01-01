@@ -325,3 +325,98 @@ async fn closing_a_stream_cancels_it_upstream() {
     assert!(log.contains("stream") && !log.contains("secret"), "{log}");
     fix.call(&session, json!({})).await.unwrap();
 }
+
+fn move_home(root: &Path) {
+    let home = r#"{"home":"moved","to":"box","machine_id":"m"}"#;
+    std::fs::write(root.join("home.json"), home).unwrap();
+}
+
+/// An agent that runs its own router, without a daemon, was started before home moved.
+#[tokio::test]
+async fn nothing_is_answered_or_heard_once_home_is_elsewhere() {
+    let fix = Fixture::new("");
+    let session = fix.session();
+    fix.call(&session, json!({})).await.unwrap();
+    let mut stream = fix.stream(&session, Value::Null);
+    stream.next("active").await;
+    move_home(&fix.root);
+    fix.happens("private");
+    let why = stream.next("terminated").await.to_string();
+    assert!(why.contains("moved from here to box"), "{why}");
+    assert_eq!(stream.ended().await, Ok(()));
+    assert!(fix.stream(&session, Value::Null).ended().await.is_err());
+    let router = &fix.router;
+    let polled = router
+        .poll_events("browser", "browser.control", &json!({}), &session)
+        .await;
+    assert_eq!(polled.unwrap_err().code, FORBIDDEN);
+    let caller = crate::pipe::mcp::session::Caller {
+        acp_session: None,
+        session: None,
+    };
+    let script = "return 1";
+    let run = router.eval_luau_as(script, None, vec![], caller, Default::default());
+    assert!(matches!(run.await, Err(McpError::Home(_))));
+    let called = fix.call(&session, json!({})).await;
+    assert!(matches!(called, Err(McpError::Home(_))), "{called:?}");
+}
+
+/// A call or a task that waits for its approval runs on no machine that home has left.
+#[tokio::test]
+async fn an_approval_that_comes_after_home_moved_runs_nothing() {
+    let fix = Fixture::new("gate_tools = [\"act\"]\n");
+    let store = Store::open(&fix.root.join("state.db")).unwrap();
+    // As a daemon does when it starts.
+    store.cancel_route_tasks("browser", now_unix_ms()).unwrap();
+    let session = fix.session();
+    let started = fix.router.call_selected_task(
+        "browser",
+        "act",
+        json!({"task": 1}),
+        None,
+        None,
+        None,
+        None,
+        Some(&session),
+    );
+    let crate::pipe::mcp::tasks::CallOrTask::Task(task) = started.await.unwrap() else {
+        panic!("not gated");
+    };
+    let owner = store.ensure_local_owner(now_unix_ms()).unwrap();
+    let approve = async {
+        let mut approved = 0;
+        for _ in 0..200 {
+            let gates = store.list_pending_gates(now_unix_ms(), 9).unwrap();
+            if approved == 0 && gates.len() < 2 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+            move_home(&fix.root);
+            for gate in gates {
+                assert!(
+                    store
+                        .decide_gate(gate.id, true, owner, now_unix_ms())
+                        .unwrap()
+                );
+                approved += 1;
+            }
+            fix.router.gates.notify_update();
+            return approved;
+        }
+        panic!("no gate was opened");
+    };
+    let (called, approved) = tokio::join!(fix.call(&session, json!({"call": 1})), approve);
+    assert_eq!(approved, 2);
+    assert!(matches!(called, Err(McpError::Home(_))), "{called:?}");
+    let id = task["taskId"].as_str().unwrap();
+    for _ in 0..200 {
+        let now = fix.router.get_task(id).unwrap();
+        if now["status"] != "working" {
+            assert_eq!(now["status"], "failed", "{now}");
+            assert!(now.to_string().contains("moved from here"), "{now}");
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the task still waits");
+}

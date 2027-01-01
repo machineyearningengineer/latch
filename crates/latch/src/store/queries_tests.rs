@@ -169,5 +169,5 @@ fn gate_sql_all_registered_queries_indexed() {
         .chain(crate::store::queries_custody::MOVE_QUERIES)
         .filter(|q| q.explainable)
         .count();
-    assert_eq!(plans.len(), 60 + added + 14);
+    assert_eq!(plans.len(), 61 + added + 14);
 }

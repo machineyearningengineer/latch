@@ -104,7 +104,10 @@ fn decided(tx: &Transaction<'_>, id: Uuid) -> rusqlite::Result<Option<Decision>>
 }
 
 /// The stored token's ciphertext.
-fn token(tx: &Transaction<'_>, account_id: [u8; 16]) -> rusqlite::Result<Option<Vec<u8>>> {
+pub(super) fn token(
+    tx: &Transaction<'_>,
+    account_id: [u8; 16],
+) -> rusqlite::Result<Option<Vec<u8>>> {
     tx.query_row(q::SELECT_ACCOUNT_SECRET, [account_id.as_slice()], |r| {
         r.get(1)
     })
@@ -112,12 +115,12 @@ fn token(tx: &Transaction<'_>, account_id: [u8; 16]) -> rusqlite::Result<Option<
 }
 
 /// The account's fence.
-fn held(tx: &Transaction<'_>, account_id: [u8; 16]) -> rusqlite::Result<Option<Fence>> {
+pub(super) fn held(tx: &Transaction<'_>, account_id: [u8; 16]) -> rusqlite::Result<Option<Fence>> {
     tx.query_row(SELECT_FENCE, [account_id.as_slice()], fence)
         .optional()
 }
 
-fn insert_fence(tx: &Transaction<'_>, new: &Fence) -> rusqlite::Result<usize> {
+pub(super) fn insert_fence(tx: &Transaction<'_>, new: &Fence) -> rusqlite::Result<usize> {
     tx.execute(
         INSERT_FENCE,
         params![
@@ -129,6 +132,27 @@ fn insert_fence(tx: &Transaction<'_>, new: &Fence) -> rusqlite::Result<usize> {
             new.created_at_ms
         ],
     )
+}
+
+/// [`Store::settle_fence`], within a transaction.
+pub(super) fn settle(
+    tx: &Transaction<'_>,
+    account_id: [u8; 16],
+    transfer_id: Uuid,
+    decision: Decision,
+    now_ms: i64,
+) -> Result<bool, StoreError> {
+    let held = held(tx, account_id)?.filter(|f| f.transfer_id == transfer_id);
+    let Some(held) = held else { return Ok(false) };
+    tx.execute(DELETE_FENCE, [account_id.as_slice()])?;
+    // A login since then has its own token, which stays.
+    if decision == Decision::Refused && token(tx, account_id)?.is_none() {
+        tx.execute(
+            q::INSERT_ACCOUNT_SECRET,
+            params![account_id.as_slice(), held.ciphertext, now_ms],
+        )?;
+    }
+    Ok(true)
 }
 
 impl Store {
@@ -201,18 +225,9 @@ impl Store {
         now_ms: i64,
     ) -> Result<bool, StoreError> {
         let tx = self.moves()?;
-        let held = held(&tx, account_id)?.filter(|f| f.transfer_id == transfer_id);
-        let Some(held) = held else { return Ok(false) };
-        tx.execute(DELETE_FENCE, [account_id.as_slice()])?;
-        // A login since then has its own token, which stays.
-        if decision == Decision::Refused && token(&tx, account_id)?.is_none() {
-            tx.execute(
-                q::INSERT_ACCOUNT_SECRET,
-                params![account_id.as_slice(), held.ciphertext, now_ms],
-            )?;
-        }
+        let ended = settle(&tx, account_id, transfer_id, decision, now_ms)?;
         tx.commit()?;
-        Ok(true)
+        Ok(ended)
     }
 
     /// Stores a new login or key over whatever the account has, a token held for a move included.

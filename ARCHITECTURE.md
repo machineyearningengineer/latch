@@ -42,7 +42,7 @@ flowchart LR
   H --> U2
 ```
 
-- **Honest threat model:** Defends against prompt-injected agents, `.env`/log/transcript secret leaks, cross-origin browser CSRF/DNS rebinding, untrusted cloned repos, concurrent OAuth refresh races, and runaway `$` spend. Does **not** defend against root or an unsandboxed same-user debugger (`ptrace`). Gate approvals are refused from the gated agent's own process tree; unenrolled hosts trust same-user processes outside that tree. [Enrolled hosts](docs/HUB.md#operator-approvals) also verify the signature over the gate and request at decision and consumption. Protect the enrollment directory separately from SQLite. A deliberately hostile same-user agent needs OS-level isolation (a separate user or sandbox). App-internal strings (`DATABASE_URL`, `SESSION_SECRET`) stay outside `latch`'s scope.
+- **Honest threat model:** Defends against prompt-injected agents, `.env`/log/transcript secret leaks, cross-origin browser CSRF/DNS rebinding, untrusted cloned repos, concurrent OAuth refresh races, and runaway `$` spend. Does **not** defend against root or an unsandboxed same-user debugger (`ptrace`). Gate approvals are refused from the gated agent's own process tree; unenrolled hosts trust same-user processes outside that tree. A machine that others use as [home](docs/HOME.md#who-can-approve) can't see the caller's process tree, so there every approval needs an enrolled key. [Enrolled hosts](docs/HUB.md#operator-approvals) also verify the signature over the gate and request at decision and consumption. Protect the enrollment directory separately from SQLite. A deliberately hostile same-user agent needs OS-level isolation (a separate user or sandbox). App-internal strings (`DATABASE_URL`, `SESSION_SECRET`) stay outside `latch`'s scope.
 
 ## 2. Request Lifecycle & Policy Verdicts
 
@@ -91,6 +91,7 @@ latch/
 │       ├── safe_http.rs       # SSRF-safe outbound HTTP clients
 │       ├── custody/           # OAuth 2.1 single-writer login, refresh & moves
 │       ├── daemon/            # Split ctl.sock / data.sock IPC & local daemon supervisor, this machine's approval inbox
+│       ├── home/              # Using another machine's logins over SSH, and moving home (docs/HOME.md)
 │       ├── hub/               # PQC TLS 1.3 Hub, SPAKE2+ pairing, DPoP, CI OIDC, OBO, webhooks, vault sync, approval inbox (`hub/inbox/`)
 │       ├── pipe/              # Loopback HTTP/2 proxy, MCP router (+ sandboxed Luau eval), Hub tunnel
 │       ├── store/             # STRICT SQLite schema + centralized indexed query registry
@@ -114,7 +115,7 @@ A module of `crates/latch/src` uses only modules before its own:
 2. **State and settings:** `store`, `crypto`, `safe_http`, `oidc`, `trust`, `config`
 3. **Credentials, and who may use them:** `upstream`, `custody`, `budget`, `gate`, `browser`
 4. **Calls:** `pipe`, `hub`, `daemon`, `run`, `mcp_serve`
-5. **Commands:** `add`, `import`, `local_clone`, `peer_transfer`, `cli`
+5. **Commands:** `add`, `import`, `local_clone`, `peer_transfer`, `home`, `cli`
 
 [`xtask/src/layers.rs`](./xtask/src/layers.rs) has the full order, and `cargo xtask gate-types` fails on an import that goes up. If two modules need the same thing, move it down to the lower one. The few upward imports still there are listed in that file with the reason; the list only gets shorter. Tests may use any module.
 
