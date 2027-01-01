@@ -309,6 +309,9 @@ async fn revoke_closes_the_connection_of_a_script_that_waits_for_the_store() {
         let port = listen(move |asked, mut stream| {
             use std::io::{Read as _, Write as _};
             let method = asked["method"].as_str().unwrap().to_owned();
+            if method == "notifications/cancelled" {
+                heard.send("cancelled").unwrap();
+            }
             let waits = method == held || held == "streamed" && method == "tools/call";
             if !(waits && hold.load(std::sync::atomic::Ordering::SeqCst)) {
                 let result = result_of(&asked);
@@ -352,8 +355,9 @@ async fn revoke_closes_the_connection_of_a_script_that_waits_for_the_store() {
         let ended = soon(script).await.unwrap();
         let unknown = matches!(&ended, Err(McpError::OutcomeUnknown(_)));
         assert_eq!(unknown, !held.contains("initialize"), "{held}: {ended:?}");
-        // Nothing more is sent, not even a cancel.
-        assert!(on.try_recv().is_err(), "{held}");
+        // No cancel goes out after the revoke.
+        let more = tokio::time::timeout(Duration::from_millis(300), on.recv()).await;
+        assert!(more.is_err(), "{held}: {more:?}");
     }
 }
 

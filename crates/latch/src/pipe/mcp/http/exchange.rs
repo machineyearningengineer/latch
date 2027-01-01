@@ -176,7 +176,8 @@ mod tests {
         let caller = tokio::spawn(apart(endless(says)));
         assert_eq!(said.recv().await, Some("begun"));
         caller.abort();
-        assert_eq!(said.recv().await, Some("stopped"));
+        let stopped = tokio::time::timeout(Duration::from_secs(5), said.recv()).await;
+        assert_eq!(stopped, Ok(Some("stopped")));
     }
 
     /// Nothing starts on a route revoked since its call was let through.
