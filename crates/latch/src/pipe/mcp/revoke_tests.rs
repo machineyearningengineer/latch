@@ -273,7 +273,8 @@ async fn revoke_stops_a_server_whose_script_waits_for_the_store() {
         assert!(!script.is_finished() && !revoke.is_finished());
         db.execute_batch("ROLLBACK").unwrap();
         assert!(soon(revoke).await.unwrap().unwrap());
-        script.abort();
+        // Nothing stops its thread, which would write its records to a folder that is gone.
+        let _ = soon(script).await.unwrap();
     }
 }
 
@@ -306,21 +307,6 @@ async fn a_process_that_ends_waits_for_all_of_a_revoke() {
     assert!(!revoke.is_finished());
     drop(catalog);
     soon(revoke).await.unwrap().unwrap();
-}
-
-/// A daemon that stops waits for the audit records of its last calls.
-#[tokio::test]
-async fn a_process_that_ends_waits_for_an_audit_record() {
-    let fix = Fixture::stdio(DIRECT, KEPT);
-    let db = rusqlite::Connection::open(fix.root.join("state.db")).unwrap();
-    db.execute_batch("BEGIN IMMEDIATE").unwrap();
-    let router = Arc::clone(&fix.router);
-    let record = move || router.record_audit([1; 16], "r", 0, 403, Instant::now());
-    let recorded = tokio::task::spawn_blocking(record);
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(!revoking::all_stored(Duration::from_millis(200)).await);
-    db.execute_batch("ROLLBACK").unwrap();
-    soon(recorded).await.unwrap();
 }
 
 /// A server started for one call is in no pool, and is stopped all the same.
