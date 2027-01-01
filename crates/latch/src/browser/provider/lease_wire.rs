@@ -14,9 +14,9 @@ use super::shape::{
     GENERATION, MAX_LINE, Tool, bytes, capabilities, digit, generation, list, lower, name, opaque,
     present,
 };
+use crate::body::{Line, read_line};
 use crate::custody::oauth::now_unix_ms;
-use crate::pipe::mcp::session::valid_agent;
-use crate::pipe::mcp::stdio::io::{Line, read_line};
+use crate::store::valid_agent;
 
 const CAPABILITY: &str = "seam.lease";
 

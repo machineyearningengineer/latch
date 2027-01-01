@@ -14,6 +14,15 @@ use crate::store::{Store, StoreError};
 /// How many log entries one `revocations` answer may carry (SEAM C5).
 pub const REVOCATION_PAGE: usize = 256;
 
+/// Whether `name` may name an agent (`AgentName` of `seam/v1`).
+pub(crate) fn valid_agent(name: &str) -> bool {
+    name.len() <= 64
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+}
+
 /// What a person lets one agent do in browsers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentGrant {

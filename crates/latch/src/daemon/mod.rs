@@ -20,7 +20,7 @@ use std::time::Duration;
 use latch_kernel::{RouteKey, brand};
 use serde::Serialize;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::UnixStream;
 use tokio::sync::watch;
 
 pub use crate::daemon_lock::running_daemon_pid;
@@ -36,6 +36,7 @@ use crate::gate::parse_gate_id;
 use crate::pipe::http_proxy::{HttpProxyState, MintLeaseRequest, bind_http_proxy};
 use crate::pipe::mcp::McpRouter;
 use crate::pipe::revoking;
+use crate::process::{bind_private_socket, peer_pid};
 use crate::run::build_http_policy;
 use crate::store::Store;
 
@@ -473,11 +474,6 @@ async fn handle_ctl_conn(
     let _ = write_json_line(reader.into_inner(), &resp).await;
 }
 
-pub(crate) fn peer_pid(stream: &UnixStream) -> Option<u32> {
-    let pid = stream.peer_cred().ok()?.pid()?;
-    u32::try_from(pid).ok()
-}
-
 async fn handle_data_conn(
     stream: UnixStream,
     router: Arc<McpRouter>,
@@ -541,21 +537,6 @@ async fn refuse_conn<T: Serialize>(stream: UnixStream, refusal: &T) {
     // Read first: closing with the request unread would reset the connection.
     let _ = tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut line)).await;
     let _ = write_json_line(reader.into_inner(), refusal).await;
-}
-
-pub(crate) fn bind_private_socket(path: &Path) -> Result<UnixListener, String> {
-    if path.exists() {
-        let _ = std::fs::remove_file(path);
-    }
-    let listener = UnixListener::bind(path)
-        .map_err(|e| format!("failed binding socket {}: {e}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("failed setting 0600 on {}: {e}", path.display()))?;
-    }
-    Ok(listener)
 }
 
 async fn write_json_line<T: Serialize>(mut stream: UnixStream, msg: &T) -> std::io::Result<()> {

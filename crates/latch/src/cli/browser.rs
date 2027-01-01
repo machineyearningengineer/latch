@@ -12,8 +12,8 @@ use crate::browser::provider::{ProviderKey, hosts::relay_host};
 use crate::config::StatePaths;
 use crate::custody::crypto::load_or_create_master_key;
 use crate::custody::oauth::now_unix_ms;
-use crate::pipe::mcp::session::valid_agent;
 use crate::process::ensure_not_inside_lease;
+use crate::store::valid_agent;
 use crate::store::{
     AgentGrant, BrowserRevoke, Device, MAX_WAITING_DEVICES, Store, identity_prefix,
 };

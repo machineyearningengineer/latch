@@ -16,10 +16,10 @@ use crate::daemon::ipc::{DataRequest, DataResponse, is_daemon_alive, send_data};
 use crate::gate::{GATE_WAIT, format_gate_id};
 
 use crate::pipe::mcp::protocol::McpCallResult;
-use crate::pipe::mcp::session::valid_agent;
 use crate::pipe::mcp::{McpError, McpRouter, NamespacedTool, RouteSummary};
 use crate::store::Store;
 use crate::store::m2::GateRow;
+use crate::store::valid_agent;
 
 /// Handles `latch mcp <list | call | serve>`.
 pub async fn cmd_mcp(args: &[String]) -> ExitCode {

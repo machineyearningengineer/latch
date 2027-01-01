@@ -11,6 +11,7 @@ pub(super) mod queries;
 
 pub use decisions::{BrowserDecision, BrowserReceipt};
 pub use devices::{Device, MAX_WAITING_DEVICES};
+pub(crate) use leases::valid_agent;
 pub use leases::{
     AgentGrant, BrowserLease, BrowserRevoke, REVOCATION_PAGE, RelayHost, Revocation, Revoked,
     SessionLinks, identity_prefix,

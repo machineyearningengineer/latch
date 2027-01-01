@@ -19,6 +19,7 @@ mod upstream_sessions;
 
 pub use calls::CalledTool;
 
+pub(crate) use browser::valid_agent;
 pub use browser::{
     AgentGrant, BrowserDecision, BrowserGate, BrowserGrant, BrowserLease, BrowserReceipt,
     BrowserRelaxation, BrowserRevoke, Device, MAX_WAITING_DEVICES, REVOCATION_PAGE,
