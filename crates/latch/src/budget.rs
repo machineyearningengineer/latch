@@ -3,48 +3,13 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use thiserror::Error;
-
 use crate::clock::{Clock, SystemClock};
 use crate::store::Store;
+pub use crate::store::ledger::{BudgetError, ScopeCap};
 use crate::store::m2::BudgetScopeKind;
 
 fn storage(e: impl std::fmt::Display) -> BudgetError {
     BudgetError::Storage(e.to_string())
-}
-impl From<rusqlite::Error> for BudgetError {
-    fn from(e: rusqlite::Error) -> Self {
-        storage(e)
-    }
-}
-
-/// Budget enforcement errors.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum BudgetError {
-    #[error("budget ledger unavailable: {0}")]
-    Storage(String),
-    #[error(
-        "budget cap exceeded for scope ({scope_kind:?}): cap={cap_micros}us, committed={committed_micros}us, requested={requested_micros}us"
-    )]
-    Exceeded {
-        scope_kind: BudgetScopeKind,
-        cap_micros: u64,
-        committed_micros: u64,
-        requested_micros: u64,
-    },
-    #[error(
-        "unpriced model '{model}' blocked on budgeted lease (set allow_unpriced = true to override)"
-    )]
-    UnpricedModel { model: String },
-}
-
-impl BudgetError {
-    pub(crate) fn status(&self) -> http::StatusCode {
-        match self {
-            Self::Storage(_) => http::StatusCode::SERVICE_UNAVAILABLE,
-            _ => http::StatusCode::PAYMENT_REQUIRED,
-        }
-    }
 }
 
 // Only these canonical metadata requests are known to be unmetered.
@@ -63,14 +28,6 @@ pub(crate) fn metadata_request(method: &str, path: &str) -> bool {
         "POST" => path == "messages/count_tokens",
         _ => false,
     }
-}
-
-/// A single dimensional budget cap (one tier in `min(global, route, principal, repo, worktree)`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ScopeCap {
-    pub scope_kind: BudgetScopeKind,
-    pub scope_id: Vec<u8>,
-    pub cap_micros: u64,
 }
 
 /// Coordinates atomic pre-stream micro-dollar reservations across all budget scopes.
