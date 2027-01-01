@@ -87,11 +87,7 @@ pub(super) fn open(
 }
 
 fn lock(state: &dyn Host) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, Slot>> {
-    state
-        .runtime()
-        .pairings
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    crate::store::busy::lock(&state.runtime().pairings)
 }
 
 #[derive(Deserialize)]

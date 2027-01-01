@@ -3,6 +3,7 @@
 //! A write waits while another process holds the store. On one of the runtime's own threads it
 //! would keep the task that the revoke just woke from running: the stream would go on until then.
 
+use std::future::Future;
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -11,10 +12,19 @@ use tokio::sync::watch;
 /// How many are being written.
 static WRITING: LazyLock<watch::Sender<usize>> = LazyLock::new(|| watch::channel(0).0);
 
-/// How long a process that ends waits for them: longer than the store waits for its lock.
-pub(crate) const STORE_WAIT: Duration = Duration::from_secs(10);
+/// How long a process that ends waits for them, from when it began to end: each write can wait five
+/// seconds for the store, and the service managers give latch sixty.
+pub(crate) const STORE_WAIT: Duration = Duration::from_secs(55);
 
-struct Writing;
+/// Counted as being written, until this is dropped.
+pub(crate) struct Writing(());
+
+impl Writing {
+    pub(crate) fn start() -> Self {
+        WRITING.send_modify(|n| *n += 1);
+        Self(())
+    }
+}
 
 impl Drop for Writing {
     fn drop(&mut self) {
@@ -22,19 +32,24 @@ impl Drop for Writing {
     }
 }
 
-/// Runs `write` on a thread of its own, to its end even if what waits for it here is dropped.
-pub(crate) async fn store<T: Send + 'static>(write: impl FnOnce() -> T + Send + 'static) -> T {
-    WRITING.send_modify(|n| *n += 1);
-    let writing = Writing;
+/// Runs `write` on a thread of its own, from now and to its end, even if nothing waits for it here.
+pub(crate) fn store<T, W>(write: W) -> impl Future<Output = T> + Send + use<T, W>
+where
+    T: Send + 'static,
+    W: FnOnce() -> T + Send + 'static,
+{
+    let writing = Writing::start();
     let task = tokio::task::spawn_blocking(move || {
         let _writing = writing;
         write()
     });
-    match task.await {
-        Ok(stored) => stored,
-        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
-        // The runtime is ending, and this task with it.
-        Err(_) => std::future::pending().await,
+    async move {
+        match task.await {
+            Ok(stored) => stored,
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            // The runtime is ending, and this task with it.
+            Err(_) => std::future::pending().await,
+        }
     }
 }
 

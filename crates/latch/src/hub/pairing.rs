@@ -100,10 +100,7 @@ pub(super) async fn finish(req: Request<Incoming>, state: &HubState) -> Response
 /// Gives the device its lease by what `hub.toml` says now, which may have changed since the
 /// code was made. No change is applied until the lease is recorded, so the next one finds it.
 fn grant(state: &HubState, pairing: PendingPairing, device_pk: [u8; 32]) -> Response<ProxyBody> {
-    let _changing = state
-        .config_change
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _changing = crate::store::busy::lock(&state.config_change);
     if let Err(e) = state.reload_if_changed() {
         tracing::warn!("no device can pair until hub.toml is readable: {e}");
         let message = "the hub cannot read its configuration: ask for a new pairing code";

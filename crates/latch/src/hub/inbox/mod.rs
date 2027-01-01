@@ -104,9 +104,7 @@ pub struct Runtime {
 
 impl Runtime {
     fn settle(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.settling
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        crate::store::busy::lock(&self.settling)
     }
 }
 

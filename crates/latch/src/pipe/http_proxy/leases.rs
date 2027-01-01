@@ -320,28 +320,26 @@ impl HttpProxyState {
     #[must_use]
     pub fn active_lease_summaries(&self) -> Vec<ActiveLeaseSummary> {
         let now_ms = u64::try_from(now_unix_ms()).unwrap_or(0);
-        let leases = self.leases();
-        let mut out = Vec::new();
-        for lease in leases.by_token.values() {
-            if *lease.revoke_rx.borrow() || lease.verified.expires_at_ms() <= now_ms {
-                continue;
-            }
-            let routes = match lease.verified.routes() {
+        let active: Vec<_> = {
+            let leases = self.leases();
+            let live = leases.by_token.values().filter(|lease| {
+                !*lease.revoke_rx.borrow() && lease.verified.expires_at_ms() > now_ms
+            });
+            live.map(|lease| (lease.root_lease_id, lease.lease_id, lease.verified.clone()))
+                .collect()
+        };
+        // Without the leases' lock: what was spent is in the store, and a revoke needs that lock.
+        let summary = |(root, id, lease): ([u8; 16], [u8; 16], VerifiedLease)| ActiveLeaseSummary {
+            id: uuid::Uuid::from_bytes(id).to_string(),
+            routes: match lease.routes() {
                 RouteScope::All => vec!["*".to_owned()],
                 RouteScope::Only(set) => set.iter().map(|r| r.as_str().to_owned()).collect(),
-            };
-            let spent_micros = self
-                .budgets
-                .spent_micros(BudgetScopeKind::Worktree, &lease.root_lease_id);
-            out.push(ActiveLeaseSummary {
-                id: uuid::Uuid::from_bytes(lease.lease_id).to_string(),
-                routes,
-                budget_micros: lease.verified.budget_micros(),
-                spent_micros,
-                expires_at_ms: i64::try_from(lease.verified.expires_at_ms()).unwrap_or(i64::MAX),
-            });
-        }
-        out
+            },
+            budget_micros: lease.budget_micros(),
+            spent_micros: self.budgets.spent_micros(BudgetScopeKind::Worktree, &root),
+            expires_at_ms: i64::try_from(lease.expires_at_ms()).unwrap_or(i64::MAX),
+        };
+        active.into_iter().map(summary).collect()
     }
 
     /// How many OIDC credentials are cached, across every lease. Read-only;

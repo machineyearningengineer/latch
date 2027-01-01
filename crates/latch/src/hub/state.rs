@@ -350,10 +350,7 @@ impl HubState {
     /// Checks `hub.toml` BLAKE3 digest and hot-reloads if changed, immediately revoking
     /// active leases for any principals removed from GitOps config.
     pub fn hot_reload_if_changed(&self) -> Result<bool, String> {
-        let _changing = self
-            .config_change
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _changing = crate::store::busy::lock(&self.config_change);
         self.reload_if_changed()
     }
 

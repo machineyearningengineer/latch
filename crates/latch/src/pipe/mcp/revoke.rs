@@ -11,12 +11,16 @@ impl McpRouter {
     /// Revokes a route immediately: cuts its running calls, kills its stdio children, clears pinned
     /// sessions, and clears cached OAuth session tokens while preserving operator-sealed `api-key`
     /// secrets. A call that may have reached its server ends as an unknown outcome.
+    /// Until it ends, nothing else on the route runs.
     pub async fn revoke_route(&self, route: &str) -> Result<bool, McpError> {
+        // A process that ends waits for all of it, also between two writes.
+        let _writing = revoking::Writing::start();
+        let _clearing = http::Clearing::start(route);
         let (cut, processes) = self.cut_route(route).await;
         // Neither waits for the other: the store may be slow, and a call slow to let go.
         let killing = self.stdio_pool.kill(processes);
         let (cleared, killed) = tokio::join!(self.clear_route(route), killing);
-        // Again, for what started meanwhile with the login just cleared.
+        // Again, for what was looking the route up as the first cut came.
         let (cut_again, started) = self.cut_route(route).await;
         // A call cut only now may have pinned a session since. A login made since stays.
         let (db, name) = (self.paths.db_file.clone(), route.to_owned());

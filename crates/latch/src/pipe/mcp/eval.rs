@@ -318,6 +318,7 @@ impl EvalPool {
         let join = tokio::task::spawn_blocking(move || {
             let _pending = pending;
             let _active_guard = _active_guard;
+            let _own = crate::store::busy::OwnThread::enter();
             let local = tokio::task::LocalSet::new();
             let scoped = |work| super::progress::scope(reporter, work);
             rt_handle.block_on(local.run_until(scoped(TIMER.scope(tx.clone(), async move {
