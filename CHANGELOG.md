@@ -4,6 +4,10 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ## [Unreleased]
 
+### Fixed
+- `latch login` names the server as the server names itself (RFC 9728 `resource`), if that is the route's URL or a parent of it. Before, it always sent the route's URL, so AWS refused the sign-in with "400 Bad Request" for a URL ending in `?oauth=initialize`.
+- Calls to an HTTP MCP server number their requests within 32 bits. AWS answered larger numbers under a different one, so every AWS tool call ended as "Outcome unknown", though AWS had run it.
+
 ## [0.4.0] - 2027-01-01
 
 ### Upgrading from 0.3.0
