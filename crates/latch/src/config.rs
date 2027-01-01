@@ -13,10 +13,12 @@ use url::Url;
 
 use crate::action_card::ActionTemplate;
 use crate::argument_config::{ArgumentRuleConfig, compile_rules, rules_or_refusal};
-use crate::custody::OAuthStaticConfig;
 use crate::oidc::OidcError;
 use crate::oidc::store::Staged;
 use crate::trust::{ScopeConfig, scope_pattern_matches};
+
+mod oauth;
+pub use oauth::OAuthStaticConfig;
 
 mod edit;
 mod paths;

@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::add::ApiKeySecret;
+pub use crate::config::OAuthStaticConfig;
+use crate::config::RouteKind;
 pub use crate::crypto::{self, CustodyError};
 use crate::process::scrubbed_command;
 pub use crate::safe_http as http;
@@ -21,17 +23,6 @@ use crate::store::{AccountRow, Store};
 
 /// Distinct CLI exit code when a non-interactive call requires `latch login <server>`.
 pub const AUTH_REQUIRED_EXIT_CODE: u8 = 10;
-
-/// Optional static OAuth 2.1 client overrides (e.g., `porkbun` static client + redirect URI).
-/// It is written to the config, so a client secret never goes here: see `client_auth`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct OAuthStaticConfig {
-    pub client_id: Option<String>,
-    pub redirect_url: Option<String>,
-    pub requested_scope: Option<String>,
-    pub token_endpoint_auth_method: Option<String>,
-    pub cimd_url: Option<String>,
-}
 
 /// Sealed OAuth 2.1 token payload persisted inside `account_secrets.ciphertext`.
 #[derive(Clone, Serialize, Deserialize)]
@@ -108,6 +99,14 @@ impl fmt::Debug for OAuthTokenSet {
             .field("token_endpoint", &self.token_endpoint)
             .field("expires_at_ms", &self.expires_at_ms)
             .finish_non_exhaustive()
+    }
+}
+
+impl AccountRow {
+    /// Returns this account's typed [`RouteKind`].
+    #[must_use]
+    pub fn parsed_kind(&self) -> Option<RouteKind> {
+        RouteKind::parse(&self.kind)
     }
 }
 

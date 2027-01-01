@@ -87,14 +87,6 @@ pub struct AccountRow {
     pub updated_at_ms: i64,
 }
 
-impl AccountRow {
-    /// Returns this account's typed [`crate::config::RouteKind`].
-    #[must_use]
-    pub fn parsed_kind(&self) -> Option<crate::config::RouteKind> {
-        crate::config::RouteKind::parse(&self.kind)
-    }
-}
-
 /// Parameters to upsert an [`AccountRow`].
 #[derive(Debug, Clone)]
 pub struct UpsertAccount<'a> {
