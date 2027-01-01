@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use latch_kernel::brand::APP_NAME;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -18,7 +19,7 @@ use crate::custody::client_auth::{
 };
 use crate::custody::crypto::MasterKey;
 use crate::custody::http::{build_safe_client, validate_outbound_url};
-use crate::custody::new_url::{ConfigLock, same_url, shown};
+use crate::custody::new_url::{ConfigLock, reload_daemon, same_url, shown};
 use crate::custody::{AuthPrompt, CustodyError, OAuthStaticConfig, OAuthTokenSet};
 use crate::store::{AccountRow, Store};
 
@@ -404,7 +405,8 @@ pub async fn run_interactive_login(
     Ok(token_set)
 }
 
-/// Keeps the config as it is, if `route` still has the URL `url` in it.
+/// Keeps the config as it is, if `route` still has the URL `url` in it. A running daemon has loaded
+/// it when this returns, as it would else send the login to the URL it had before.
 fn unchanged(paths: &StatePaths, route: &str, url: &str) -> Result<ConfigLock, CustodyError> {
     let not_stored = |why: &str| {
         CustodyError::OAuth(format!("{why}, so the login was not stored. Log in again"))
@@ -414,12 +416,16 @@ fn unchanged(paths: &StatePaths, route: &str, url: &str) -> Result<ConfigLock, C
     let config =
         UserConfig::load(&paths.config_file).map_err(|_| not_stored("the config can't be read"))?;
     let now = config.routes.get(route).and_then(|r| r.url.as_deref());
-    if now.is_some_and(|now| same_url(now, url)) {
-        return Ok(lock);
+    if !now.is_some_and(|now| same_url(now, url)) {
+        let why = format!("the URL of '{route}' changed during the sign-in");
+        return Err(not_stored(&why));
     }
-    Err(not_stored(&format!(
-        "the URL of '{route}' changed during the sign-in"
-    )))
+    reload_daemon(paths).map_err(|why| {
+        CustodyError::OAuth(format!(
+            "the running daemon did not load the config ({why}), so the login was not stored. Run: {APP_NAME} up --restart, then log in again"
+        ))
+    })?;
+    Ok(lock)
 }
 
 async fn register_dynamic_client(

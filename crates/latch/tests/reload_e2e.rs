@@ -19,6 +19,9 @@ use serde_json::{Value, json};
 #[path = "support/serve_env.rs"]
 mod serve_env;
 use serve_env::Env;
+#[path = "support/oauth_provider.rs"]
+mod oauth_provider;
+use oauth_provider::{Machine, Rules, provider, resource, static_client};
 
 /// An MCP server that notes the access token of each request, empty if it has none.
 struct Server {
@@ -692,4 +695,52 @@ fn a_person_may_send_a_saved_login_to_a_new_url() {
     assert_eq!(old.seen(), [""; 0], "sent to the old URL");
     assert!(new.seen().contains(&"Bearer old".to_owned()));
     assert_eq!(stored(&to).as_deref(), Some("old"));
+}
+
+/// `env` as a machine whose person signs in to `web` at `url`, which they have put in its config.
+fn signing_in(env: &Env, old: &Server, url: &str) -> Machine {
+    let file = env.state.join(latch_kernel::brand::CONFIG_FILE);
+    std::fs::write(file, config(env).replace(&old.url, url)).unwrap();
+    let paths = latch::config::StatePaths::from_root(env.state.clone(), Some(env.key.clone()));
+    let store = Store::open(&paths.db_file).unwrap();
+    let owner = store.ensure_local_owner(1).unwrap();
+    Machine {
+        // `env` removes its own.
+        dir: env.tmp.join("machine"),
+        key: load_or_create_master_key(&env.state, Some(&env.key)).unwrap(),
+        account: store.get_account(owner, "web").unwrap().unwrap(),
+        oauth: static_client(),
+        resource: url.to_owned(),
+        paths,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_login_does_not_go_to_a_url_edited_by_hand() {
+    let old = Server::new();
+    let to = home(&old.url, "old");
+    run(&to, &["up"]);
+    run(&to, &["mcp", "call", "web.look"]);
+    assert!(old.seen().contains(&"Bearer old".to_owned()));
+    let provider = provider(Rules::default()).await;
+    let machine = signing_in(&to, &old, &resource(&provider));
+    // The daemon can't load the config.
+    let db = rusqlite::Connection::open(to.state.join("state.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER no BEFORE INSERT ON accounts BEGIN SELECT RAISE(ABORT, 'no luck'); END",
+    )
+    .unwrap();
+    let said = machine.login_while(&provider, || ()).await.unwrap_err();
+    let said = said.to_string();
+    for part in ["did not load the config", "no luck", "up --restart"] {
+        assert!(said.contains(part), "no {part} in: {said}");
+    }
+    assert_eq!(stored(&to).as_deref(), Some("old"));
+    db.execute_batch("DROP TRIGGER no").unwrap();
+
+    machine.login_while(&provider, || ()).await.unwrap();
+    assert_eq!(stored(&to).as_deref(), Some("at-2"));
+    // The provider has no tools, so this fails.
+    output(&to, &["mcp", "call", "web.look"]);
+    assert_eq!(old.seen(), [""; 0], "sent to the old URL");
 }
