@@ -87,7 +87,9 @@ latch/
 ├── crates/latch/
 │   ├── presets/               # Compiled-in TOML provider presets & pricing.toml
 │   └── src/
-│       ├── custody/           # OS Keychain AEAD sealing, OAuth 2.1 single-writer refresh, SSRF-safe HTTP
+│       ├── crypto.rs          # OS Keychain master key & AEAD sealing
+│       ├── safe_http.rs       # SSRF-safe outbound HTTP clients
+│       ├── custody/           # OAuth 2.1 single-writer login, refresh & moves
 │       ├── daemon/            # Split ctl.sock / data.sock IPC & local daemon supervisor, this machine's approval inbox
 │       ├── hub/               # PQC TLS 1.3 Hub, SPAKE2+ pairing, DPoP, CI OIDC, OBO, webhooks, vault sync, approval inbox (`hub/inbox/`)
 │       ├── pipe/              # Loopback HTTP/2 proxy, MCP router (+ sandboxed Luau eval), Hub tunnel
@@ -103,6 +105,18 @@ latch/
 │       └── gate.rs            # Single-use BLAKE3 human approval broker
 └── xtask/                     # Mechanical workspace gate (`cargo xtask gate`)
 ```
+
+### Module order
+
+A module of `crates/latch/src` uses only modules before its own:
+
+1. **No latch state:** `process`, `secret`, `action_card`, `presets`, `compat` and other small helpers, on top of `latch-kernel`
+2. **State and settings:** `store`, `crypto`, `safe_http`, `oidc`, `trust`, `config`
+3. **Credentials, and who may use them:** `upstream`, `custody`, `budget`, `gate`, `browser`
+4. **Calls:** `pipe`, `hub`, `daemon`, `run`, `mcp_serve`
+5. **Commands:** `add`, `import`, `local_clone`, `peer_transfer`, `cli`
+
+[`xtask/src/layers.rs`](./xtask/src/layers.rs) has the full order, and `cargo xtask gate-types` fails on an import that goes up. If two modules need the same thing, move it down to the lower one. The few upward imports still there are listed in that file with the reason; the list only gets shorter. Tests may use any module.
 
 ## 5. Core Invariants
 

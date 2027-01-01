@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 mod kani;
+mod layers;
 mod seam;
 
 const MAX_RS_LINES: usize = 800;
@@ -439,6 +440,7 @@ fn run_gate_types(root: &Path) -> Result<(), String> {
 
     let mut shell_files = Vec::new();
     collect_rs_files(&root.join("crates/latch/src"), &mut shell_files)?;
+    let mut sources = Vec::new();
     for file in shell_files {
         let rel = display_rel(root, &file);
         let text = fs::read_to_string(&file).map_err(|e| format!("read {rel}: {e}"))?;
@@ -517,7 +519,11 @@ fn run_gate_types(root: &Path) -> Result<(), String> {
                 ));
             }
         }
+        sources.push((rel, text));
     }
+
+    // 5. Modules use only the ones below them.
+    violations.extend(layers::violations(&sources));
 
     if violations.is_empty() {
         Ok(())
