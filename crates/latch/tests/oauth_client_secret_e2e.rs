@@ -117,12 +117,27 @@ async fn a_login_names_the_resource_as_the_server_does() {
 /// The MCP server and the sign-in server are on different hosts, so a login needs the metadata.
 #[tokio::test]
 async fn a_malformed_name_or_scope_list_does_not_hide_the_sign_in_server() {
-    let p = provider(Rules::default()).await;
-    for (resource, scopes) in [
-        ("7", r#"["a"]"#),
-        (r#"["https://h.example/mcp"]"#, r#"["a"]"#),
-        ("null", r#""a b""#),
+    let all: &[&str] = &["a", "admin"];
+    // (`resource`, the MCP server's scopes, the sign-in server's scopes, those asked for)
+    for (resource, scopes, offered, want) in [
+        ("7", r#"["a"]"#, r#"["a","admin"]"#, &all[..1]),
+        (
+            r#"["https://h.example/mcp"]"#,
+            "null",
+            r#"["a","admin"]"#,
+            all,
+        ),
+        ("null", "[]", r#"["a","admin"]"#, all),
+        // Never more than the server may have meant.
+        ("null", r#""a""#, r#"["a","admin"]"#, &[]),
+        ("null", r#"["a",7]"#, r#"["a","admin"]"#, &[]),
+        ("null", "null", r#""a admin""#, &[]),
     ] {
+        let p = provider(Rules {
+            scopes: Some(offered),
+            ..Rules::default()
+        })
+        .await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let route = format!("http://{}/mcp", listener.local_addr().unwrap());
         let body = format!(
@@ -143,8 +158,7 @@ async fn a_malformed_name_or_scope_list_does_not_hide_the_sign_in_server() {
         let found = discover_oauth(&route, None, true).await.unwrap();
         assert_eq!(found.issuer, p.url);
         assert_eq!(found.resource, None);
-        let want: &[&str] = if scopes.starts_with('[') { &["a"] } else { &[] };
-        assert_eq!(found.scopes_supported, want);
+        assert_eq!(found.scopes_supported, want, "{scopes} {offered}");
         server.abort();
     }
 }

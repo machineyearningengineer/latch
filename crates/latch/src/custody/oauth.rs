@@ -45,8 +45,7 @@ struct ProtectedResourceMeta {
     #[serde(default, deserialize_with = "if_well_formed")]
     resource: Option<String>,
     authorization_servers: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "if_well_formed")]
-    scopes_supported: Option<Vec<String>>,
+    scopes_supported: Option<serde_json::Value>,
 }
 
 /// A field that login can do without. In the wrong form it is left out, so that it doesn't cost
@@ -114,7 +113,7 @@ pub async fn discover_oauth(
     prm_candidates.push(format!("{origin}/.well-known/oauth-protected-resource"));
 
     let mut auth_server_issuer: Option<String> = None;
-    let mut prm_scopes: Vec<String> = Vec::new();
+    let mut prm_scopes: Option<Vec<String>> = None;
     let mut resource = None;
 
     for candidate in prm_candidates {
@@ -130,7 +129,12 @@ pub async fn discover_oauth(
                 auth_server_issuer = Some(first);
             }
             if let Some(scopes) = meta.scopes_supported {
-                prm_scopes = scopes;
+                // A malformed list still says that the server has its own, so none are asked for
+                // rather than all that the sign-in server has.
+                prm_scopes = match serde_json::from_value::<Vec<String>>(scopes) {
+                    Ok(scopes) => (!scopes.is_empty()).then_some(scopes),
+                    Err(_) => Some(Vec::new()),
+                };
             }
             if auth_server_issuer.is_some() {
                 resource = meta.resource.filter(|r| covers(r, &parsed_resource));
@@ -172,11 +176,7 @@ pub async fn discover_oauth(
         {
             // Prefer resource-scoped PRM scopes over broad authorization-server scopes
             // (e.g., executor-google PRM scopes `mcp offline_access` vs AS `mcp executor desktop offline_access`).
-            let scopes = if !prm_scopes.is_empty() {
-                prm_scopes
-            } else {
-                meta.scopes_supported.unwrap_or_default()
-            };
+            let scopes = prm_scopes.unwrap_or_else(|| meta.scopes_supported.unwrap_or_default());
             return Ok(DiscoveredOAuth {
                 resource,
                 issuer: meta.issuer.unwrap_or(issuer_base),
