@@ -444,12 +444,11 @@ pub async fn handle_custody_push(
         };
         match earlier {
             Ok(None) => {}
-            // The route may have another credential or URL since. Where the Hub keeps its own
-            // credential, it takes the rules alone.
+            // The route may have another credential or URL since, and those stay. Its rules may
+            // be newer than the decision, so the Hub takes them alone.
             Ok(Some(decision)) => {
                 let synced = cfg
                     .route(&spec.key)
-                    .filter(|_| kept.contains(&spec.key))
                     .map(|prev| {
                         (
                             prev,

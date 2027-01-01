@@ -328,3 +328,40 @@ async fn a_rule_conflict_is_found_before_a_login_is_fenced() {
     assert_eq!((marks, fences(&team)), (0, 0));
     let _ = std::fs::remove_dir_all(&team.tmp);
 }
+
+/// The Hub took the login, but its answer was lost. By the time it is sent again, the route has
+/// another rule here, and another credential and URL there.
+#[tokio::test]
+async fn a_repeated_transfer_brings_its_new_rules() {
+    let team = Paired::new("ruleagain").await;
+    log_in(&team.paths, &team.mk, "linear", "login");
+    let id = uuid::Uuid::now_v7();
+    let transfer = async |rules: Value| {
+        let route = json!({"key": "linear", "kind": "http", "url": URL, "transfer_id": id,
+            "credential_kind": "oauth2", "secret_value": "login", "tool_rules": rules});
+        let reply = send(&team, &json!({"routes": [route]})).await;
+        assert_eq!(reply["results"][0]["decided"], "took", "{reply}");
+        reply["results"][0]["action"].clone()
+    };
+    let first = json!({"blocked_tools": ["drop"]});
+    assert_eq!(transfer(first.clone()).await, "create");
+    let other = "https://other.example";
+    let key = json!({"key": "linear", "kind": "http", "url": other, "credential_kind": "api-key",
+        "secret_value": "sk", "tool_rules": first});
+    send(&team, &json!({"routes": [key]})).await;
+    let login = team.on_hub("linear");
+
+    let now = json!({"blocked_tools": ["drop"], "gate_tools": ["send"], "allow_destructive": true});
+    assert_eq!(transfer(now.clone()).await, "update");
+    let route = on_hub(&team);
+    assert_eq!(route["gate_tools"], json!(["send"]));
+    // It frees nothing, and the rest is as it was.
+    assert_eq!(route["allow_destructive"], json!(null));
+    assert_eq!(
+        (&route["url"], &route["tool_rules_complete"]),
+        (&json!(other), &json!(true))
+    );
+    assert_eq!(team.on_hub("linear"), login);
+    assert_eq!(transfer(now).await, "unchanged");
+    let _ = std::fs::remove_dir_all(&team.tmp);
+}
