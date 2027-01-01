@@ -337,6 +337,8 @@ async fn a_daemon_that_is_replaced_stores_the_revoke_first() {
             // It gives its replies two seconds, and the store its lock five.
             tokio::time::sleep(Duration::from_millis(2500)).await;
         }
+        // By now it has stopped listening, and would be gone but for what it still has to store.
+        stopped_meanwhile &= UnixStream::connect(&paths.ctl_sock).is_err();
         assert!(!is_revoked(&proxy.db(), lease));
         drop(held);
         becomes_revoked(&proxy.db(), lease).await;

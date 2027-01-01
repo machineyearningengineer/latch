@@ -381,15 +381,13 @@ mod claim_tests {
         let store = Store::open_at_daemon_start(&paths.db_file).unwrap();
         store.insert_task(&TaskRow { id: other, ..task }).unwrap();
         assert!(router.claim_task(other).unwrap());
-        router
-            .record_audit(
-                other,
-                "demo",
-                latch_kernel::Verdict::Allow as i64,
-                crate::pipe::mcp::call::OUTCOME_UNKNOWN_STATUS,
-                std::time::Instant::now(),
-            )
-            .await;
+        router.record_audit(
+            other,
+            "demo",
+            latch_kernel::Verdict::Allow as i64,
+            crate::pipe::mcp::call::OUTCOME_UNKNOWN_STATUS,
+            std::time::Instant::now(),
+        );
 
         // The daemon stopped after the dispatch, before the reply.
         router.resume_tasks().unwrap();

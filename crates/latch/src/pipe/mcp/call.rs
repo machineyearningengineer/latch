@@ -155,8 +155,7 @@ impl McpRouter {
         let arrived = match arrived {
             Ok(lease) => lease,
             Err(e) => {
-                self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start)
-                    .await;
+                self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start);
                 return Err(e);
             }
         };
@@ -183,8 +182,7 @@ impl McpRouter {
 
         // Ensure upstream tool annotations (e.g. `destructiveHint`) are cached before authorizing.
         let refused = |why: McpError| async move {
-            self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start)
-                .await;
+            self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start);
             Err(why)
         };
         let catalog = match self
@@ -299,8 +297,7 @@ impl McpRouter {
                             .may_resume(lease_id.0, request_digest)
                             .map_err(|e| McpError::Upstream(format!("gate check failed: {e}")))?;
                         if !resumable {
-                            self.record_audit(lease_id.0, route, Verdict::Gate as i64, 403, start)
-                                .await;
+                            self.record_audit(lease_id.0, route, Verdict::Gate as i64, 403, start);
                             return Err(McpError::Upstream(
                                 "the task's approval no longer matches this call; start the call again"
                                     .into(),
@@ -345,8 +342,7 @@ impl McpRouter {
                                         Verdict::Deny as i64,
                                         403,
                                         start,
-                                    )
-                                    .await;
+                                    );
                                     return Err(e);
                                 }
                             },
@@ -387,15 +383,13 @@ impl McpRouter {
                                     Verdict::Deny as i64,
                                     403,
                                     start,
-                                )
-                                .await;
+                                );
                                 return Err(McpError::Authorize(err));
                             }
                         }
                     }
                     Err(e) => {
-                        self.record_audit(lease_id.0, route, Verdict::Gate as i64, 403, start)
-                            .await;
+                        self.record_audit(lease_id.0, route, Verdict::Gate as i64, 403, start);
                         return Err(McpError::Upstream(format!("gate approval failed: {e}")));
                     }
                 }
@@ -406,8 +400,7 @@ impl McpRouter {
                 } else {
                     Verdict::Deny as i64
                 };
-                self.record_audit(lease_id.0, route, decision, 403, start)
-                    .await;
+                self.record_audit(lease_id.0, route, decision, 403, start);
                 return Err(McpError::Authorize(err));
             }
         };
@@ -423,8 +416,7 @@ impl McpRouter {
             return refused(McpError::RouteRevoked).await;
         }
         if resumed_task.is_some() && !approved {
-            self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start)
-                .await;
+            self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start);
             return Err(McpError::Upstream(
                 "the task was not approved; the call did not run".into(),
             ));
@@ -466,8 +458,7 @@ impl McpRouter {
         if matches!(result, Err(McpError::RouteRevoked))
             || session_refused && !matches!(result, Err(McpError::OutcomeUnknown(_)))
         {
-            self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start)
-                .await;
+            self.record_audit(lease_id.0, route, Verdict::Deny as i64, 403, start);
             return result.map(Some);
         }
         let status_code = match &result {
@@ -484,8 +475,7 @@ impl McpRouter {
             Err(McpError::OutcomeUnknown(reason)) => Ok(McpCallResult::outcome_unknown(&reason)),
             other => other,
         };
-        self.record_audit(lease_id.0, route, Verdict::Allow as i64, status_code, start)
-            .await;
+        self.record_audit(lease_id.0, route, Verdict::Allow as i64, status_code, start);
         if status_code == 401 {
             self.extensions
                 .publish_event(

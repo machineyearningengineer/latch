@@ -62,7 +62,7 @@ impl StdioProcess {
         route_key: &str,
         cfg: &RouteConfig,
         leases: Asker,
-        own_group: bool,
+        (own_group, running): (bool, &revoke::Running),
         stderr_ring: Arc<Mutex<VecDeque<String>>>,
     ) -> Result<Self, McpError> {
         let program = cfg.command.as_deref().ok_or_else(|| {
@@ -85,6 +85,7 @@ impl StdioProcess {
 
         let mut child = Child::spawn(std_cmd, own_group)
             .map_err(|e| McpError::Process(format!("failed spawning '{program}': {e}")))?;
+        running.add(route_key, &child)?;
 
         let stdin = child
             .stdin
@@ -423,6 +424,7 @@ type SlotKey = (String, Option<[u8; 16]>);
 /// A session's calls go to a process of its own, never shared with another session.
 pub struct StdioMcpPool {
     processes: Mutex<HashMap<SlotKey, Slot>>,
+    running: revoke::Running,
     stderr_logs: Mutex<HashMap<String, Arc<Mutex<VecDeque<String>>>>>,
     /// Where `on-demand` tool lists are cached so listing never launches the server.
     tool_cache_dir: PathBuf,
@@ -437,6 +439,7 @@ impl StdioMcpPool {
     pub fn new(tool_cache_dir: PathBuf, issuer: LeaseIssuer, own_groups: bool) -> Self {
         Self {
             processes: Mutex::default(),
+            running: revoke::Running::default(),
             stderr_logs: Mutex::default(),
             tool_cache_dir,
             issuer: Arc::new(issuer),
@@ -453,7 +456,8 @@ impl StdioMcpPool {
         ring: &Arc<Mutex<VecDeque<String>>>,
     ) -> Result<StdioProcess, McpError> {
         let asker = Asker::Fronted(Arc::clone(&self.issuer), session);
-        StdioProcess::spawn_and_init(route_key, cfg, asker, self.own_groups, Arc::clone(ring)).await
+        let kept = (self.own_groups, &self.running);
+        StdioProcess::spawn_and_init(route_key, cfg, asker, kept, Arc::clone(ring)).await
     }
 
     async fn ring_for(&self, route_key: &str) -> Arc<Mutex<VecDeque<String>>> {
