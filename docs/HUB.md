@@ -293,6 +293,8 @@ latch login linear && latch push team linear --replace   # or in one step: latch
 
 `--replace` applies to every route the push names, so name the route. An API key replaces a key on the Hub without the flag, as every push copies the keys again. A laptop with version 0.3.0 does not have this check: update every laptop that pushes logins.
 
+A credential on the Hub never follows a URL that a push brings. If a route has a key or login on the Hub and the push has another URL for it without a new one, the Hub refuses the whole push, names the route and changes nothing. `--dry-run` says so too. If the new URL is right, push the route with its own key or login, for example with `latch add exa --hub team --url <url>`. A push can't replace what `hub.toml` names for the route (`secret_env`, `github_app`, `oidc_exchange` or a vault item) or a member's own key, so there change the URL in `hub.toml`. Such a credential also keeps its `auth_header` and `auth_prefix`. A new URL in `hub.toml` is the operator's choice: from the next reload, the route's credential goes there.
+
 A Hub restored from a backup has forgotten the moves it confirmed since. Before you repeat an unconfirmed move to it, log in again instead.
 
 ## 5. Day-2 operations

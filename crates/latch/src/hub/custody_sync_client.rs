@@ -146,11 +146,21 @@ pub async fn push_routes_to_hub(
     if keep_oauth {
         moving.skip_fenced(paths)?;
     }
-    // Asked before anything is fenced, as the Hub may have another rule under the same name, or be
-    // too old to keep rules. It decides again when it takes the push.
-    let sent = cfg.routes.iter().filter(|(key, _)| chosen(key));
-    if let Some(rehearsal) = tool_rules::rehearsal(sent).filter(|_| !dry_run) {
-        send_custody_push(&sess, &rehearsal, CANCEL_TIMEOUT).await?;
+    // Asked before anything is fenced, as the Hub may have a credential for another URL or another
+    // rule under the same name, or be too old to keep rules. It decides again when it takes the push.
+    if !dry_run {
+        let mut sent = Vec::new();
+        let store = Store::open(&paths.db_file).map_err(|e| e.to_string())?;
+        for (key, route) in cfg.routes.iter().filter(|(key, _)| chosen(key)) {
+            let holders = store.credential_holders(key).map_err(|e| e.to_string())?;
+            let url = route.url.as_deref();
+            sent.extend(url.map(|url| (key.as_str(), url, !holders.is_empty())));
+        }
+        let moves = !moving.is_empty();
+        drop(store);
+        if let Some(rehearsal) = tool_rules::rehearsal(&cfg, sent.into_iter(), moves) {
+            send_custody_push(&sess, &rehearsal, CANCEL_TIMEOUT).await?;
+        }
     }
     let hub = if dry_run || moving.is_empty() {
         None
@@ -268,16 +278,18 @@ pub async fn push_routes_to_hub(
     })
 }
 
-/// Refuses to hand `route` to a Hub that would not take the rules this laptop has for it. Asked
-/// before anyone signs in.
-pub(crate) async fn check_hub_takes_rules(
+/// Refuses to hand a login for `route` at `url` to a Hub that would not take it, or the rules this
+/// laptop has for the route. Asked before anyone signs in.
+pub(crate) async fn check_hub_takes_login(
     paths: &StatePaths,
     master_key: &MasterKey,
     hub_alias: &str,
     route: &str,
+    url: &str,
 ) -> Result<(), String> {
     let cfg = UserConfig::load(&paths.config_file).map_err(|e| e.to_string())?;
-    let Some(rehearsal) = tool_rules::rehearsal(cfg.routes.get_key_value(route).into_iter()) else {
+    let Some(rehearsal) = tool_rules::rehearsal(&cfg, [(route, url, true)].into_iter(), true)
+    else {
         return Ok(());
     };
     let sess = load_paired_session_or_err(paths, master_key, hub_alias)?;

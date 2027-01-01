@@ -216,17 +216,26 @@ pub(super) fn ruled(spec: &PushRouteSpec) -> bool {
     })
 }
 
-/// A dry run of a push with what this laptop's `routes` say of their tools, and no credential.
-/// None if they have no rules.
+/// A dry run of a push of `routes`, each with its URL and whether a credential comes with it. That
+/// is not in it. Only routes with rules are, unless `moves` a login.
 pub(super) fn rehearsal<'r>(
-    routes: impl Iterator<Item = (&'r String, &'r RouteConfig)>,
+    cfg: &UserConfig,
+    routes: impl Iterator<Item = (&'r str, &'r str, bool)>,
+    moves: bool,
 ) -> Option<HubCustodyPushRequest> {
-    let specs = routes.filter_map(|(key, route)| {
-        let spec = serde_json::json!({"key": key, "url": route.url.as_ref()?,
-            "allow_loopback": route.allows_loopback(), "tool_rules": route.tool_rules()});
-        serde_json::from_value(spec).ok()
+    let specs = routes.filter_map(|(key, url, credential)| {
+        let loopback = cfg
+            .routes
+            .get(key)
+            .is_some_and(RouteConfig::allows_loopback);
+        let kind = if credential { "api-key" } else { "none" };
+        let spec = serde_json::json!({"key": key, "url": url, "allow_loopback": loopback,
+            "credential_kind": kind});
+        let mut spec = serde_json::from_value(spec).ok()?;
+        add_rules(&mut spec, cfg);
+        Some(spec)
     });
-    let routes: Vec<_> = specs.filter(ruled).collect();
+    let routes: Vec<_> = specs.filter(|spec| moves || ruled(spec)).collect();
     (!routes.is_empty()).then(|| HubCustodyPushRequest {
         dry_run: true,
         routes,

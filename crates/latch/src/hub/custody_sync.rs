@@ -412,8 +412,18 @@ pub async fn handle_custody_push(
         Ok(kept) => kept,
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
+    // One that stays, or was decided before, leaves the route's URL as it is.
+    let skipped = |spec: &PushRouteSpec| {
+        kept.contains(&spec.key) || moves_oauth(spec) && late.contains(&spec.key)
+    };
+    let cfg = state.current_config();
+    let staying = push_url::check_destinations(&store, &cfg, state.hub_owner_id, &parsed, skipped);
+    let staying = match staying {
+        Ok(staying) => staying,
+        Err((status, why)) => return json_error(status, &why),
+    };
     if !parsed.dry_run
-        && let Err(e) = push_url::begin(&mut store, &state.current_config(), &parsed.routes, &kept)
+        && let Err(e) = push_url::begin(&mut store, &cfg, &parsed.routes, &kept)
     {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
     }
@@ -427,7 +437,6 @@ pub async fn handle_custody_push(
             Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
         }
     };
-    let cfg = state.current_config();
     let mut changed = Vec::new();
 
     let mut created = 0usize;
@@ -487,7 +496,12 @@ pub async fn handle_custody_push(
             }
             Some(idx) => {
                 let prev = &cfg.routes[idx];
-                let merged = tool_rules::merge(prev, spec);
+                let mut merged = tool_rules::merge(prev, spec);
+                // In another header, the upstream might log it or send it back.
+                if staying.contains(&spec.key) {
+                    merged.auth_header.clone_from(&prev.auth_header);
+                    merged.auth_prefix.clone_from(&prev.auth_prefix);
+                }
                 let differs = tool_rules::differs(prev, &merged);
                 if differs || has_secret_input {
                     updated += 1;
