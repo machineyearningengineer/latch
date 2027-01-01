@@ -6,6 +6,7 @@ pub mod argument_config;
 mod body;
 pub mod browser;
 pub mod budget;
+mod catalogue;
 pub mod cli;
 pub mod clock;
 pub mod compat;

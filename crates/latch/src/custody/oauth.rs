@@ -274,6 +274,20 @@ fn extract_auth_param(header: &str, key: &str) -> Option<String> {
     Some(rest[..end].to_owned())
 }
 
+/// Asks the server at `resource_url` how to sign in to it. `scopes_supported` are then those its own
+/// challenge names, if it has one.
+pub(crate) async fn discover_login(
+    resource_url: &str,
+    allow_loopback: bool,
+) -> Result<DiscoveredOAuth, CustodyError> {
+    let (www_prm, www_scope) = probe_www_authenticate(resource_url, allow_loopback).await;
+    let mut found = discover_oauth(resource_url, www_prm.as_deref(), allow_loopback).await?;
+    if let Some(scope) = www_scope {
+        found.scopes_supported = scope.split_whitespace().map(str::to_owned).collect();
+    }
+    Ok(found)
+}
+
 /// Runs an interactive OAuth 2.1 PKCE login flow for `account` and seals the resulting tokens.
 /// `client_secret` is the one just entered for a static client, sealed with them. `config` is where
 /// the route is, if another command could change its URL meanwhile: then nothing is stored.
@@ -295,8 +309,7 @@ pub async fn run_interactive_login(
             account.route_key
         )));
     }
-    let (www_prm, www_scope) = probe_www_authenticate(resource_url, allow_loopback).await;
-    let discovered = discover_oauth(resource_url, www_prm.as_deref(), allow_loopback).await?;
+    let discovered = discover_login(resource_url, allow_loopback).await?;
     // A provider may refuse any other spelling, such as the route's URL with its query.
     let resource = discovered.resource.as_deref().unwrap_or(resource_url);
 
@@ -368,6 +381,12 @@ pub async fn run_interactive_login(
 
     let mut auth_url = Url::parse(&discovered.authorization_endpoint)
         .map_err(|e| CustodyError::OAuth(format!("invalid authorization_endpoint: {e}")))?;
+    // It is opened on this machine, where another kind of address can start a program.
+    if !matches!(auth_url.scheme(), "https" | "http") {
+        return Err(CustodyError::OAuth(
+            "invalid authorization_endpoint: not a web page".to_owned(),
+        ));
+    }
     {
         let mut q = auth_url.query_pairs_mut();
         q.append_pair("response_type", "code");
@@ -377,8 +396,6 @@ pub async fn run_interactive_login(
         q.append_pair("code_challenge_method", "S256");
         q.append_pair("state", &state);
         if let Some(scope) = &static_cfg.requested_scope {
-            q.append_pair("scope", scope);
-        } else if let Some(scope) = &www_scope {
             q.append_pair("scope", scope);
         } else if !discovered.scopes_supported.is_empty() {
             q.append_pair("scope", &discovered.scopes_supported.join(" "));

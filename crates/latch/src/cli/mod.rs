@@ -1,5 +1,6 @@
 //! Quiet, literal CLI command dispatch for `latch`.
 
+mod add_service;
 mod agents;
 mod browser;
 mod custody;
@@ -11,6 +12,7 @@ mod inbox;
 mod login_args;
 mod m2;
 mod mcp;
+mod mcp_export;
 mod new_urls;
 mod oidc;
 mod pair_args;
@@ -32,7 +34,7 @@ use crate::cli::mcp::{cmd_mcp, fetch_routes_via_daemon_or_local, print_route_tab
 use crate::config::{StatePaths, UserConfig};
 use crate::custody::crypto::load_or_create_master_key;
 use crate::custody::oauth::{now_unix_ms, run_interactive_login};
-use crate::custody::{InteractiveBrowserPrompt, OAuthStaticConfig};
+use crate::custody::{AuthPrompt, CustodyError, InteractiveBrowserPrompt, OAuthStaticConfig};
 use crate::daemon::ipc::{
     CtlRequest, CtlResponse, DataRequest, DataResponse, is_daemon_alive, send_ctl, send_data,
 };
@@ -305,7 +307,21 @@ async fn cmd_import(args: &[String]) -> ExitCode {
     }
 }
 
+/// Prints the address to sign in at, and leaves opening it to the person (`--no-open`).
+struct PrintedPrompt;
+
+impl AuthPrompt for PrintedPrompt {
+    fn present_auth_url(&self, route_key: &str, url: &str) -> Result<(), CustodyError> {
+        eprintln!("Sign in to {route_key}:\n  {url}");
+        Ok(())
+    }
+}
+
 async fn cmd_login(args: &[String]) -> ExitCode {
+    sign_in(args, false).await
+}
+
+async fn sign_in(args: &[String], no_open: bool) -> ExitCode {
     if let Err(err) = ensure_not_inside_lease() {
         eprintln!("error: {err}");
         return ExitCode::from(2);
@@ -423,7 +439,11 @@ async fn cmd_login(args: &[String]) -> ExitCode {
         .oauth
         .clone()
         .unwrap_or_else(OAuthStaticConfig::default);
-    let prompt = InteractiveBrowserPrompt;
+    let prompt: &dyn AuthPrompt = if no_open {
+        &PrintedPrompt
+    } else {
+        &InteractiveBrowserPrompt
+    };
 
     match run_interactive_login(
         &mut store,
@@ -432,7 +452,7 @@ async fn cmd_login(args: &[String]) -> ExitCode {
         url,
         &static_cfg,
         client_secret,
-        &prompt,
+        prompt,
         route_cfg.allows_loopback(),
         Some(&paths),
     )
@@ -635,9 +655,9 @@ fn print_usage() {
         "{app} {}  Use credentials. Never hold them.\n\n\
          Core:\n  \
            {app} up [--setup | --install-agent | --restart | --reload | --stop | --foreground]\n  \
-           {app} add [routes...] --web [--hub <alias>] | <name> [--hub <alias>] [--api-key-stdin] | --from-env <.env>\n  \
+           {app} add <service> [--as <name>] | [routes...] --web [--hub <alias>] | <name> [--hub <alias>] [--api-key-stdin] | --from-env <.env>\n  \
            {app} run [--profile <name>] [--hub <alias>] [--budget <amount>] [--route <r>] -- <cmd>\n  \
-           {app} mcp <list|call|serve|nanocode> [--servers <a,b>] [--profile <name>] [--compact] [--json]\n  \
+           {app} mcp <list|call|serve|nanocode|export> [--servers <a,b>] [--profile <name>] [--compact] [--json]\n  \
            {app} login <server> [--hub <alias>] [--url <url>] [--client-secret-stdin]\n  \
            {app} gate --enroll | --unenroll\n  \
            {app} inbox [pair | devices | unpair <kid> | off]\n  \

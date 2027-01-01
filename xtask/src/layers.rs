@@ -44,8 +44,13 @@ const LAYERS: &[&str] = &[
     "web_intake",
     "local_clone",
     "peer_transfer",
+    "catalogue",
     "cli",
 ];
+
+/// The only file outside `catalogue` that may read a catalogue. A route has all it needs once it is
+/// added, so nothing else has a reason to look its entry up.
+const CATALOGUE_USER: &str = "cli/add_service.rs";
 
 /// Upward imports that are still there: the file, what it uses, and why. Only ever remove from it,
 /// and lower its length.
@@ -116,6 +121,11 @@ pub fn violations(files: &[(String, String)]) -> Vec<String> {
                 )),
             }
         }
+        if let Some(line) = reads_catalogue(file, text) {
+            found.push(format!(
+                "{rel}:{line}: only {SRC}{CATALOGUE_USER} may use crate::catalogue"
+            ));
+        }
     }
     for ((file, name, _), needed) in STILL_UPWARD.iter().zip(needed) {
         if !needed {
@@ -127,22 +137,53 @@ pub fn violations(files: &[(String, String)]) -> Vec<String> {
     found
 }
 
-/// The modules `file` uses that are not below its own, each with its line. Tests may use any.
-fn upward(file: &str, text: &str) -> Vec<(usize, String)> {
+/// The line on which `file` uses `catalogue`, if it may not.
+fn reads_catalogue(file: &str, text: &str) -> Option<usize> {
+    let own = file == "catalogue.rs" || file.starts_with("catalogue/");
+    if own || file == CATALOGUE_USER {
+        return None;
+    }
+    let used = used(&modules(file), text);
+    let read = used.into_iter().find(|(_, name)| name == "catalogue");
+    read.map(|(line, _)| line)
+}
+
+/// The path of `file`'s module. Empty for tests, which may use any.
+fn modules(file: &str) -> Vec<String> {
     let path = Path::new(file).with_extension("");
-    let mut modules: Vec<_> = path.iter().filter_map(|part| part.to_str()).collect();
-    if modules.last() == Some(&"mod") {
+    let parts = path.iter().filter_map(|part| part.to_str());
+    let mut modules: Vec<_> = parts.map(str::to_owned).collect();
+    if modules.last().is_some_and(|last| last == "mod") {
         modules.pop();
     }
-    let Some(&own) = modules.first() else {
+    if modules.iter().any(|m| m.ends_with("tests")) {
+        modules.clear();
+    }
+    modules
+}
+
+/// The modules `file` uses that are not below its own, each with its line.
+fn upward(file: &str, text: &str) -> Vec<(usize, String)> {
+    let modules = modules(file);
+    let Some(own) = modules.first() else {
         return Vec::new();
     };
-    if matches!(own, "lib" | "main") || modules.iter().any(|m| m.ends_with("tests")) {
+    if matches!(own.as_str(), "lib" | "main") {
         return Vec::new();
     }
     let Some(level) = LAYERS.iter().position(|layer| *layer == own) else {
         return vec![(1, format!("{own}, which LAYERS does not list"))];
     };
+    let mut used = used(&modules, text);
+    used.retain(|(_, name)| LAYERS[level + 1..].contains(&name.as_str()));
+    used
+}
+
+/// The modules of the crate that the module at `modules` names, each with its line.
+fn used(modules: &[String], text: &str) -> Vec<(usize, String)> {
+    if modules.is_empty() {
+        return Vec::new();
+    }
     let code = without_tests(text);
     // Both name a module of the crate from here.
     let roots = ["crate::".to_owned(), "super::".repeat(modules.len())];
@@ -154,9 +195,7 @@ fn upward(file: &str, text: &str) -> Vec<(usize, String)> {
                 continue;
             }
             for name in first_names(&code[at + root.len()..]) {
-                if LAYERS[level + 1..].contains(&name) {
-                    found.push((before.matches('\n').count() + 1, name.to_owned()));
-                }
+                found.push((before.matches('\n').count() + 1, name.to_owned()));
             }
         }
     }
@@ -270,5 +309,30 @@ mod tests {
         ] {
             assert_eq!(names(file, text), [], "{file}: {text}");
         }
+    }
+
+    #[test]
+    fn only_add_reads_a_catalogue() {
+        for (file, text, line) in [
+            ("daemon/mod.rs", "use crate::catalogue;", Some(1)),
+            (
+                "cli/mod.rs",
+                "\nuse crate::{\n    add, catalogue::find,\n};",
+                Some(2),
+            ),
+            ("cli/m2.rs", "use super::super::catalogue;", Some(1)),
+            ("main.rs", "fn f() { crate::catalogue::find() }", Some(1)),
+            ("new_module.rs", "use crate::catalogue;", Some(1)),
+            (CATALOGUE_USER, "use crate::catalogue;", None),
+            ("catalogue/registry.rs", "use crate::catalogue::find;", None),
+            ("cli/mod.rs", "// crate::catalogue\nmod catalogue_x;", None),
+        ] {
+            assert_eq!(reads_catalogue(file, text), line, "{file}: {text}");
+        }
+        let used = |root: &str| {
+            let read = std::fs::read_to_string(format!("../{SRC}{root}"));
+            read.is_ok_and(|text| text.contains("catalogue::"))
+        };
+        assert!(used(CATALOGUE_USER));
     }
 }

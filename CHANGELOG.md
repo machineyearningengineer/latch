@@ -4,7 +4,12 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ## [Unreleased]
 
+### Added
+- `latch add <service>` adds a listed MCP server and signs in to it. Exa, Parallel and Context.dev come with latch. `latch add ai.exa/exa` takes one from the MCP Registry, and files in `~/.latch/services/` are your own list. `--as <name>` adds a second account. The route is a copy, so the list can be changed or deleted without touching it. Unless the service comes with latch, a person has to agree to its address first. Names and flags that stored a key before still do. See [Add a listed service](docs/AGENT-SETUP.md#add-a-listed-service).
+- `latch mcp export` prints your remote MCP servers as `mcpServers` JSON for other clients, without keys or logins.
+
 ### Fixed
+- `latch login` refuses a sign-in address that is not a web page, rather than open it.
 - `latch revoke` now also ends a script's running call to an HTTP MCP server at once while other calls of that script wait for the state database. Before, its connection could stay open for up to about 5 seconds for each waiting call (#290).
 - `latch login` names the server as the server names itself (RFC 9728 `resource`), if that is the route's URL or a parent of it. Before, it always sent the route's URL, so AWS refused the sign-in with "400 Bad Request" for a URL ending in `?oauth=initialize`. It does not use a name with a fragment, user info or a query that the route doesn't have, nor one that other software could read as another address.
 - `latch login` still finds the sign-in server when the server's list of scopes is malformed. It then asks for no scopes, rather than for more than the server may have meant. If such a login gets too little access, set `requested_scope` under `[routes.<name>.oauth]` and sign in again.

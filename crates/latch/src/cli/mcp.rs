@@ -25,7 +25,7 @@ use crate::store::valid_agent;
 pub async fn cmd_mcp(args: &[String]) -> ExitCode {
     let Some(sub) = args.first().map(String::as_str) else {
         eprintln!(
-            "usage: {} mcp <list [server] [--schema] [--json] [--refresh] | call <server>.<tool> [--args '<json>'] [--json] | nanocode --servers <a,b> [--profile <name>] [--agent <name>] | serve [--servers <a,b>] [--profile <name>] [--agent <name>] [--compact] [--read-only] [--toolsets <a,b>]>",
+            "usage: {} mcp <list [server] [--schema] [--json] [--refresh] | call <server>.<tool> [--args '<json>'] [--json] | export | nanocode --servers <a,b> [--profile <name>] [--agent <name>] | serve [--servers <a,b>] [--profile <name>] [--agent <name>] [--compact] [--read-only] [--toolsets <a,b>]>",
             brand::APP_NAME
         );
         return ExitCode::from(2);
@@ -41,6 +41,7 @@ pub async fn cmd_mcp(args: &[String]) -> ExitCode {
     match sub {
         "list" => cmd_mcp_list(&paths, &args[1..]).await,
         "call" => cmd_mcp_call(&paths, &args[1..]).await,
+        "export" => super::mcp_export::command(&paths, &args[1..]),
         "serve" | "nanocode" => {
             let mut compact = false;
             let mut read_only = false;

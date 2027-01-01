@@ -86,6 +86,7 @@ latch/
 ├── crates/latch-kernel/       # Pure policy, money, canonicalization & Ed25519 LeaseChain core (zero I/O)
 ├── crates/latch/
 │   ├── presets/               # Compiled-in TOML provider presets & pricing.toml
+│   ├── services/              # Compiled-in service entries (`server.json`)
 │   └── src/
 │       ├── crypto.rs          # OS Keychain master key & AEAD sealing
 │       ├── safe_http.rs       # SSRF-safe outbound HTTP clients
@@ -99,6 +100,7 @@ latch/
 │       ├── tailscale.rs       # Publishes the approval inbox on the tailnet with Tailscale Serve
 │       ├── trust.rs           # 3-layer monotonic scoping ([scopes], --profile, .config/latch.toml TOFU)
 │       ├── add.rs             # CLI/stdin/.env secret ingestion & targeted --shred
+│       ├── catalogue.rs      # Services `latch add <service>` knows: bundled and own files, the MCP Registry. Read by `cli/add_service.rs` alone
 │       ├── web_intake.rs      # One-shot loopback browser card for single & batch secret sealing
 │       ├── browser/           # Everything for Browser Relay: decisions, approval cards, provider channel, lease.sock & provider.sock
 │       ├── budget.rs          # Atomic pre-stream reservations
@@ -114,7 +116,7 @@ A module of `crates/latch/src` uses only modules before its own:
 2. **State and settings:** `store`, `crypto`, `safe_http`, `oidc`, `trust`, `config`
 3. **Credentials, and who may use them:** `upstream`, `custody`, `budget`, `gate`, `browser`
 4. **Calls:** `pipe`, `hub`, `daemon`, `run`, `mcp_serve`
-5. **Commands:** `add`, `import`, `local_clone`, `peer_transfer`, `cli`
+5. **Commands:** `add`, `import`, `local_clone`, `peer_transfer`, `catalogue`, `cli`
 
 [`xtask/src/layers.rs`](./xtask/src/layers.rs) has the full order, and `cargo xtask gate-types` fails on an import that goes up. If two modules need the same thing, move it down to the lower one. The few upward imports still there are listed in that file with the reason; the list only gets shorter. Tests may use any module.
 
@@ -125,6 +127,7 @@ A module of `crates/latch/src` uses only modules before its own:
 - **One upstream request shape:** [`latch_kernel::UpstreamRequest`](./crates/latch-kernel/src/request.rs) holds the method, upstream host, exact raw path, ordered query and forwardable caller headers. Authorization and request signing read the same value. Input a URL parser would rewrite (dot segments, characters it percent-encodes) is rejected, never normalised, so the request authorized, signed and sent are byte-identical.
 - **One browser policy table:** [`latch_kernel::browser::decide`](./crates/latch-kernel/src/browser.rs) answers each browser operation from its policy level, consequence class and what the provider knows (grants, adapter evidence, password switch, spend cap), as SEAM C3's matrix. Rules combine by precedence (deny, human step, ask, allow), so a grant or relaxation never makes an answer stricter and a new rule never makes one looser. It must pass every vector in `seam/v1/suite/policy-matrix.json`.
 - **Three-layer monotonic narrowing:** User `[scopes."<glob>"]` ∩ `--profile <name>` ∩ optional trusted `.config/latch.toml` (or `latch.toml`) ∩ CLI flags. Repo manifests are strictly narrow-only (`#[serde(deny_unknown_fields)]`), require interactive TTY `latch trust`, and fail closed if modified, ambiguous, or deleted.
+- **A catalogue is read once:** `latch add <service>` copies what the route needs into `config.toml`. `cargo xtask gate-types` lets only `cli/add_service.rs` use `catalogue`, so calls, refreshes, restarts, pushes and backups can't depend on it. Entries are untrusted: one that is not bundled needs a person's yes, and none can change a route, take over a saved credential or start a program.
 - **Control/data isolation:** Operator commands hard-refuse when `LATCH_LEASE` is set. Loopback HTTP (`127.0.0.1:4731`) requires a per-lease token, enforces a strict `Host` allowlist, and rejects browser headers (`Origin`, `Sec-Fetch-*`, `Referer`).
 - **Sound crypto & transport:** Delegated Ed25519 `LeaseChain` (`LCH1` binary codec; caveats can only narrow, never strip), RFC 9449 DPoP with replay cache, SPAKE2+ 6-digit pairing, and outbound HTTP/2 over TLS 1.3 (`X25519MLKEM768` post-quantum hybrid).
 - **Single-writer OAuth 2.1 refresh:** In-process `tokio::sync::Mutex` + cross-process `flock` + SQLite `BEGIN IMMEDIATE` CAS on the generation and ciphertext read. Outbound HTTP enforces `redirect::Policy::none()`, connect-time bogon-IP SSRF blocking, `HeaderValue::set_sensitive(true)`, and `RLIMIT_CORE = 0`.

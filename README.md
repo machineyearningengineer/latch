@@ -40,6 +40,7 @@ latch up --setup   # the service, your agents and phone approvals
 ### Local: zero `.env` secrets and one shared MCP daemon
 
 ```sh
+latch add exa                                # a listed MCP server, with its sign-in
 latch add openai --from-env .env --shred
 latch run --budget 2.50 --route openai -- pnpm dev
 latch mcp serve --servers github,linear --compact
