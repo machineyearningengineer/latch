@@ -4,7 +4,7 @@ use std::fmt;
 use std::path::Path;
 
 use crate::custody::CustodyError;
-use crate::custody::client_auth::TokenError;
+use crate::custody::client_auth::{Fault, TokenError};
 use crate::custody::oauth::now_unix_ms;
 use crate::store::{FailedRenewal, SealedSecretRow, Store};
 
@@ -16,12 +16,14 @@ pub enum NotRenewed {
     /// The provider answered with an error.
     Refused {
         status: u16,
-        /// Its error code (RFC 6749 section 5.2), if it gave one. Nothing else it says is
-        /// repeated: it may hold what was sent.
-        code: Option<String>,
+        /// Its error code (RFC 6749 section 5.2) if latch knows it, or else that it does not.
+        /// These are latch's own words: the provider's may hold what it was sent.
+        code: &'static str,
     },
-    /// The provider could not be reached, or did not answer in time.
+    /// The provider could not be found or reached, or did not answer in time.
     NoAnswer,
+    /// Its address is one that latch sends nothing to, such as a private one.
+    Blocked,
     /// The provider's answer was no error, but held no usable token either.
     Unusable,
 }
@@ -33,10 +35,12 @@ impl fmt::Display for NotRenewed {
                 "its access token no longer works, and the provider gave no refresh token",
             ),
             Self::Refused { status, code } => {
-                let code = code.as_deref().unwrap_or("no usable error code");
                 write!(f, "the provider refused the refresh: HTTP {status}, {code}")
             }
-            Self::NoAnswer => f.write_str("the provider did not answer"),
+            Self::NoAnswer => f.write_str("the provider can't be reached, or did not answer"),
+            Self::Blocked => f.write_str(
+                "the provider's address is private or otherwise blocked, so nothing was sent",
+            ),
             Self::Unusable => f.write_str("the provider's answer can't be read"),
         }
     }
@@ -44,19 +48,19 @@ impl fmt::Display for NotRenewed {
 
 /// The error for a provider that refused a refresh. It asks for a login only if the login may be
 /// at fault: a provider that finds fault with the request has said nothing about the login.
-/// `secrets` are those the request held.
-pub(super) fn refused(
-    route_key: &str,
-    status: u16,
-    refusal: Option<&TokenError>,
-    secrets: &[&str],
-) -> CustodyError {
-    let needs_login = match refusal {
-        Some(e) => e.needs_login() || matches!(status, 400 | 401) && !e.blames_request(),
-        None => matches!(status, 400 | 401),
+pub(super) fn refused(route_key: &str, status: u16, refusal: Option<&TokenError>) -> CustodyError {
+    let (code, fault) = match refusal {
+        Some(e) => e
+            .code()
+            .unwrap_or(("an error code latch doesn't know", Fault::Unclear)),
+        None => ("no error code", Fault::Unclear),
+    };
+    let needs_login = match fault {
+        Fault::Login => true,
+        Fault::Request => false,
+        Fault::Unclear => matches!(status, 400 | 401),
     };
     let route_key = route_key.to_owned();
-    let code = refusal.and_then(|e| e.code(secrets));
     let why = NotRenewed::Refused { status, code };
     if needs_login {
         CustodyError::AuthRequired {
@@ -80,7 +84,7 @@ pub(super) fn note(
     let (why, needs_login) = match err {
         CustodyError::AuthRequired { why: Some(why), .. } => (why, true),
         CustodyError::NotRenewed { why, .. } => (why, false),
-        // Nothing was sent.
+        // No try to renew it, such as while latch stops.
         _ => return,
     };
     let failed = FailedRenewal {

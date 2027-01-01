@@ -53,6 +53,8 @@ pub struct Rules {
     pub no_refresh_token: bool,
     /// The status and body of every answer to a refresh.
     pub on_refresh: Option<(u16, &'static str)>,
+    /// Hangs up in the middle of the body of `on_refresh`.
+    pub cuts_off: bool,
     /// Hangs up on a refresh without an answer.
     pub hangs_up: bool,
     /// Is an MCP server too, whose one tool answers every call with 401.
@@ -189,7 +191,11 @@ pub async fn provider(rules: Rules) -> Provider {
                         continue;
                     }
                     if let Some((status, body)) = on_refresh {
-                        let _ = sock.write_all(response(status, body).as_bytes()).await;
+                        let mut answer = response(status, body);
+                        if rules.cuts_off {
+                            answer.truncate(answer.len() - 1);
+                        }
+                        let _ = sock.write_all(answer.as_bytes()).await;
                         continue;
                     }
                     if let Some(detail) = rules.busy {

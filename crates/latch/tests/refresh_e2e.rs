@@ -122,17 +122,22 @@ async fn a_failed_refresh_says_why_and_doctor_names_the_route() {
             400,
             r#"{"error":"TOKEN_EXPIRED"}"#,
             true,
-            "HTTP 400, TOKEN_EXPIRED",
+            "HTTP 400, token_expired",
         ),
         (
             403,
             r#"{"error":"USER_CREDENTIALS_CHANGED"}"#,
             true,
-            "HTTP 403, USER_CREDENTIALS_CHANGED",
+            "HTTP 403, user_credentials_changed",
         ),
         // Codes latch doesn't know, and none: as before.
-        (400, r#"{"error":"odd"}"#, true, "HTTP 400, odd"),
-        (401, "", true, "HTTP 401, no usable error code"),
+        (
+            400,
+            r#"{"error":"odd"}"#,
+            true,
+            "HTTP 400, an error code latch doesn't know",
+        ),
+        (401, "", true, "HTTP 401, no error code"),
         // The request is at fault, or the provider.
         (
             400,
@@ -144,7 +149,7 @@ async fn a_failed_refresh_says_why_and_doctor_names_the_route() {
             400,
             r#"{"error":"INVALID_REQUEST"}"#,
             false,
-            "HTTP 400, INVALID_REQUEST",
+            "HTTP 400, invalid_request",
         ),
         (
             400,
@@ -158,7 +163,7 @@ async fn a_failed_refresh_says_why_and_doctor_names_the_route() {
             false,
             "HTTP 429, rate_exceeded",
         ),
-        (503, "<html>", false, "HTTP 503, no usable error code"),
+        (503, "<html>", false, "HTTP 503, no error code"),
         (
             200,
             r#"{"error":"server_error"}"#,
@@ -188,18 +193,39 @@ async fn a_failed_refresh_says_why_and_doctor_names_the_route() {
         assert_eq!(doctor(&m), "");
     }
 
-    let p = provider(Rules {
+    let hangs_up = Rules {
         hangs_up: true,
         ..Rules::default()
-    })
-    .await;
-    let m = machine(&p, "/mcp");
-    m.login(&p, None, None).await.unwrap();
-    let told = failed(&m, false).await;
-    assert!(
-        told.iter().all(|text| text.contains("did not answer")),
-        "{told:?}"
-    );
+    };
+    let cuts_off = |status| Rules {
+        cuts_off: true,
+        on_refresh: Some((status, r#"{"error":"invalid_request"}"#)),
+        ..Rules::default()
+    };
+    for (rules, endpoint, login, said) in [
+        (hangs_up, None, false, "did not answer"),
+        (cuts_off(200), None, false, "did not answer"),
+        (cuts_off(401), None, true, "HTTP 401, no error code"),
+        (Rules::default(), Some(NO_HOST), false, "can't be reached"),
+        (Rules::default(), Some(PRIVATE), false, "blocked"),
+    ] {
+        let p = provider(rules).await;
+        let m = machine(&p, "/mcp");
+        m.login(&p, None, None).await.unwrap();
+        renew_at(&m, endpoint);
+        let told = failed(&m, login).await;
+        assert!(told.iter().all(|text| text.contains(said)), "{told:?}");
+    }
+}
+
+/// Token endpoints whose name can't be looked up, and that latch sends nothing to.
+const NO_HOST: &str = "http://provider.invalid/token";
+const PRIVATE: &str = "http://10.0.0.1/token";
+
+fn renew_at(m: &Machine, endpoint: Option<&str>) {
+    if let Some(endpoint) = endpoint {
+        store(m, |tokens| endpoint.clone_into(&mut tokens.token_endpoint));
+    }
 }
 
 /// What the caller and `latch doctor` are told of a refresh that fails.
@@ -216,9 +242,9 @@ async fn failed(m: &Machine, login: bool) -> [String; 2] {
     told
 }
 
-/// A provider may repeat what it was sent, in whatever spelling and field. Of its words only a
-/// plain error code is repeated, so the tokens, the client's secret and a key in the route's URL
-/// are not.
+/// A provider may repeat what it was sent, in whatever spelling and field. Of its words only an
+/// error code that latch knows is told, so the tokens, the client's secret and a key in the
+/// route's URL are not.
 #[tokio::test]
 async fn nothing_a_provider_repeats_of_a_refresh_is_told() {
     let mut echoes = Vec::new();
@@ -234,13 +260,21 @@ async fn nothing_a_provider_repeats_of_a_refresh_is_told() {
         "hushSECRET",
         "http://h/mcp?key=qSECRET",
         "qSECRET",
+        "unknown_key_qSECRET",
+        "token_plainSECRET",
+        "client_hushSECRE",
+        "PLAINSECRETTOKEN",
+        // Its access token in hex and in base64.
+        "706c61696e534543524554746f6b656e",
+        "cGxhaW5TRUNSRVR0b2tlbg",
     ] {
-        echoes.push(format!(r#"{{"error":"{echo}"}}"#));
-        echoes.push(format!(
-            r#"{{"error":"invalid_target","error_description":"no {echo}"}}"#
+        echoes.push((echo, format!(r#"{{"error":"{echo}"}}"#)));
+        echoes.push((
+            echo,
+            format!(r#"{{"error":"invalid_target","error_description":"no {echo}"}}"#),
         ));
     }
-    for body in echoes {
+    for (echo, body) in echoes {
         let p = provider(Rules::default()).await;
         let m = machine(&p, "/mcp?key=qSECRET");
         m.login(&p, None, None).await.unwrap();
@@ -251,28 +285,27 @@ async fn nothing_a_provider_repeats_of_a_refresh_is_told() {
         });
         p.rules.lock().unwrap().on_refresh = Some((400, String::leak(body.clone())));
         let told = failed(&m, !body.contains("invalid_target")).await;
-        assert!(!told.concat().contains("SECRET"), "{body}: {told:?}");
+        let holds = |text: &str| text.contains("SECRE") || text.contains(echo);
+        assert!(!holds(&told.concat()), "{body}: {told:?}");
         let db = std::fs::read(&m.paths.db_file).unwrap();
         let wal = std::fs::read(m.paths.db_file.with_extension("db-wal")).unwrap_or_default();
         let kept = String::from_utf8_lossy(&[db, wal].concat()).into_owned();
         assert!(kept.contains("the provider refused the refresh"));
         // The route's own URL is in the database as part of its config.
-        assert!(
-            !kept.replace("/mcp?key=qSECRET", "").contains("SECRET"),
-            "{body}"
-        );
+        assert!(!holds(&kept.replace("/mcp?key=qSECRET", "")), "{body}");
     }
 }
 
 /// The call is not sent again, and its caller learns why the login was not renewed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_answered_401_says_why_the_login_was_not_renewed() {
-    for (rules, exit, said) in [
+    for (rules, endpoint, exit, said) in [
         (
             Rules {
                 on_refresh: Some((400, r#"{"error":"invalid_grant"}"#)),
                 ..Rules::default()
             },
+            None,
             10,
             "HTTP 400, invalid_grant",
         ),
@@ -281,6 +314,7 @@ async fn a_call_answered_401_says_why_the_login_was_not_renewed() {
                 on_refresh: Some((400, r#"{"error":"invalid_request"}"#)),
                 ..Rules::default()
             },
+            None,
             1,
             "HTTP 400, invalid_request",
         ),
@@ -289,11 +323,14 @@ async fn a_call_answered_401_says_why_the_login_was_not_renewed() {
                 hangs_up: true,
                 ..Rules::default()
             },
+            None,
             1,
             "did not answer",
         ),
+        (Rules::default(), Some(NO_HOST), 1, "can't be reached"),
+        (Rules::default(), Some(PRIVATE), 1, "blocked"),
         // Renewed, for the next call.
-        (Rules::default(), 10, "authentication required"),
+        (Rules::default(), None, 10, "authentication required"),
     ] {
         let p = provider(Rules {
             refuses_calls: true,
@@ -302,13 +339,17 @@ async fn a_call_answered_401_says_why_the_login_was_not_renewed() {
         .await;
         let m = machine(&p, "/mcp");
         m.login(&p, None, None).await.unwrap();
+        renew_at(&m, endpoint);
         let out = latch(&m, &["mcp", "call", "google.read"]);
         let err = String::from_utf8_lossy(&out.stderr).into_owned();
         assert_eq!(out.status.code(), Some(exit), "{err}");
         let last = err.lines().last().unwrap();
         assert!(last.starts_with("error: ") && last.contains(said), "{err}");
         assert_eq!(p.calls.load(Ordering::SeqCst), 1);
-        assert_eq!(p.seen.lock().unwrap().len(), 2, "one login, one refresh");
+        let asked = 1 + usize::from(endpoint.is_none());
+        assert_eq!(p.seen.lock().unwrap().len(), asked, "a login, a refresh");
+        let renewed = said == "authentication required";
+        assert_eq!(doctor(&m).contains(said), !renewed, "{}", doctor(&m));
     }
 }
 
@@ -396,15 +437,30 @@ fn result(renewed: Result<Vec<u8>, CustodyError>) -> String {
             CustodyError::AuthRequired { why: Some(why), .. }
             | CustodyError::NotRenewed { why, .. },
         ) => match why {
-            NotRenewed::Refused { status, code } => {
-                let code = code.unwrap_or_else(|| "no usable error code".to_owned());
-                format!("refused, HTTP {status}, {code}")
-            }
+            NotRenewed::Refused { status, code } => format!("refused, HTTP {status}, {code}"),
             NotRenewed::NoRefreshToken => "not tried, as there is no refresh token".to_owned(),
             NotRenewed::NoAnswer => "no answer".to_owned(),
+            NotRenewed::Blocked => "not sent, as the address is blocked".to_owned(),
             NotRenewed::Unusable => "answered without a usable token".to_owned(),
         },
         Err(_) => "not sent".to_owned(),
+    }
+}
+
+/// A failed sign-in in words without a secret: the provider's own may hold the code it was sent.
+fn not_signed_in(err: &CustodyError) -> String {
+    let text = err.to_string();
+    let status = text
+        .strip_prefix("OAuth error: token exchange failed (HTTP ")
+        .and_then(|rest| rest.get(..3))
+        .filter(|status| status.bytes().all(|b| b.is_ascii_digit()));
+    match (status, err) {
+        (Some(status), _) => format!("the provider refused the code, HTTP {status}"),
+        (None, CustodyError::Http(_)) => "a request got no answer".to_owned(),
+        (None, CustodyError::OAuth(_)) => {
+            "it was denied, not finished in time, or answered in a way latch can't read".to_owned()
+        }
+        (None, _) => "something failed on this machine".to_owned(),
     }
 }
 
@@ -476,7 +532,7 @@ async fn the_proof_tells_what_a_provider_wants() {
             },
             "yes",
             "renewed",
-            "refused, HTTP 400, INVALID_REQUEST",
+            "refused, HTTP 400, invalid_request",
         ),
         (Rules::default(), "yes", "renewed", "renewed"),
         (
@@ -498,6 +554,38 @@ async fn the_proof_tells_what_a_provider_wants() {
         assert_eq!(said(&report, "refresh without `resource`"), without);
         let all = format!("{report:?}");
         assert!(!all.contains("at-") && !all.contains("rt-"), "{all}");
+    }
+}
+
+#[tokio::test]
+async fn the_proof_quotes_nothing_of_a_refused_sign_in() {
+    for (rules, want) in [
+        (
+            Rules {
+                busy: Some("code c%2fo SECRET"),
+                ..Rules::default()
+            },
+            "HTTP 200",
+        ),
+        (
+            Rules {
+                secret: Some("wanted"),
+                ..Rules::default()
+            },
+            "HTTP 401",
+        ),
+        (
+            Rules {
+                denies: Some("SECRET"),
+                ..Rules::default()
+            },
+            "denied",
+        ),
+    ] {
+        let p = provider(rules).await;
+        let err = machine(&p, "/mcp").login(&p, None, None).await.unwrap_err();
+        let said = not_signed_in(&err);
+        assert!(said.contains(want) && !said.contains("SECRET"), "{said}");
     }
 }
 
@@ -527,8 +615,11 @@ async fn against_a_real_provider() {
         Err(_) => Vec::new(),
     };
     let _ = std::fs::remove_dir_all(&m.dir);
-    login.unwrap();
     for (what, said) in report {
         println!("{what}: {said}");
+    }
+    if let Err(e) = login {
+        println!("not signed in: {}", not_signed_in(&e));
+        panic!("nothing was proved");
     }
 }

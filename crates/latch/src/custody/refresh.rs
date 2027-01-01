@@ -388,7 +388,19 @@ async fn execute_refresh(
 ) -> Result<(OAuthTokenSet, Sent), CustodyError> {
     let url = Url::parse(&current.token_endpoint)
         .map_err(|e| CustodyError::OAuth(format!("invalid token_endpoint: {e}")))?;
-    validate_outbound_url(&url, allow_loopback).await?;
+    let not_renewed = |why| CustodyError::NotRenewed {
+        route_key: route_key.to_owned(),
+        why,
+    };
+    validate_outbound_url(&url, allow_loopback)
+        .await
+        .map_err(|e| {
+            not_renewed(match e {
+                CustodyError::SsrfBlocked(_) => NotRenewed::Blocked,
+                // Its name can't be looked up.
+                _ => NotRenewed::NoAnswer,
+            })
+        })?;
     // Admitted only now, the address checked, just before the request goes: from here the
     // provider may rotate the refresh token, so a stopping process waits for this one, which
     // its timeout bounds, until the new token is stored. A process already stopping sends none.
@@ -413,11 +425,10 @@ async fn execute_refresh(
         &current.token_endpoint_auth_method,
     );
 
-    let no_answer = || CustodyError::NotRenewed {
-        route_key: route_key.to_owned(),
-        why: NotRenewed::NoAnswer,
-    };
-    let resp = request.send().await.map_err(|_| no_answer())?;
+    let resp = request
+        .send()
+        .await
+        .map_err(|_| not_renewed(NotRenewed::NoAnswer))?;
 
     let status = resp.status();
     let body = resp.text().await;
@@ -425,29 +436,16 @@ async fn execute_refresh(
         Ok(body) => body,
         // The status says enough.
         Err(_) if !status.is_success() => String::new(),
-        Err(_) => return Err(no_answer()),
+        Err(_) => return Err(not_renewed(NotRenewed::NoAnswer)),
     });
     let refusal = TokenError::parse(&raw_body);
     if !status.is_success() || refusal.is_some() {
-        let secrets = [
-            refresh_token,
-            &current.access_token,
-            current.client_secret.as_deref().unwrap_or_default(),
-            current.resource.as_deref().unwrap_or_default(),
-        ];
-        return Err(renewal::refused(
-            route_key,
-            status.as_u16(),
-            refusal.as_ref(),
-            &secrets,
-        ));
+        let status = status.as_u16();
+        return Err(renewal::refused(route_key, status, refusal.as_ref()));
     }
     // A parser's error can quote the answer, and so a token in it.
     let parsed: RefreshResponse =
-        serde_json::from_str(&raw_body).map_err(|_| CustodyError::NotRenewed {
-            route_key: route_key.to_owned(),
-            why: NotRenewed::Unusable,
-        })?;
+        serde_json::from_str(&raw_body).map_err(|_| not_renewed(NotRenewed::Unusable))?;
 
     let now_ms = now_unix_ms();
     let expires_at_ms = parsed
@@ -637,6 +635,18 @@ mod tests {
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A parser's error quotes what it can't read.
+    #[test]
+    fn a_stored_login_that_cannot_be_read_is_not_quoted() {
+        let key = MasterKey::generate().unwrap();
+        let sealed = key.seal(
+            &[1; 16],
+            br#"{"access_token":"at","expires_at_ms":"SECRET"}"#,
+        );
+        let err = decode_tokens(&key, [1; 16], &sealed.unwrap()).unwrap_err();
+        assert!(!err.to_string().contains("SECRET"), "{err}");
     }
 
     /// A caller dropped while another process holds the lock, as when its agent cancels the
