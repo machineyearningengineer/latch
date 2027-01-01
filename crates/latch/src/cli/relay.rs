@@ -22,6 +22,7 @@ use super::doctor::command_exists;
 use super::{agents, browser};
 use crate::browser::provider::hosts::relay_host;
 use crate::config::{RouteConfig, StatePaths, UserConfig};
+use crate::custody::new_url::ConfigLock;
 use crate::custody::oauth::now_unix_ms;
 use crate::daemon::inbox::{PORT, Settings};
 use crate::process::{find_on_path, scrubbed_command};
@@ -219,14 +220,11 @@ fn join(
     let text = |e: &dyn std::fmt::Display| e.to_string();
     let store = Store::open(&paths.db_file).map_err(|e| text(&e))?;
     store.ensure_browser_tables().map_err(|e| text(&e))?;
-    let mut config = UserConfig::load(&paths.config_file).map_err(|e| text(&e))?;
+    let config = UserConfig::load(&paths.config_file).map_err(|e| text(&e))?;
     let name = config.routes.iter().find(|(_, route)| route.lease_channel);
     let name = name.map(|(name, _)| name.clone());
     if name.is_none() && config.routes.contains_key(ROUTE) {
-        return Err(format!(
-            "not set up: {} already has a route named {ROUTE}. Rename it, then run: latch up --setup",
-            paths.config_file.display()
-        ));
+        return Err(name_taken(paths));
     }
     let key = browser::key(paths, &store).map_err(|e| text(&e))?;
     let at = now_unix_ms();
@@ -279,14 +277,7 @@ fn join(
             return Ok(());
         }
         // Last, so a run that fails before it is a run that starts over.
-        match name.and_then(|name| config.routes.get_mut(&name)) {
-            // Its command is gone; the rest is the person's.
-            Some(route) => route.command = Some(program.display().to_string()),
-            None => {
-                config.routes.insert(ROUTE.to_owned(), route(program)?);
-            }
-        }
-        config.save(&paths.config_file).map_err(|e| text(&e))
+        save_route(paths, program)
     };
     take().map_err(|e| {
         format!(
@@ -311,6 +302,30 @@ fn join(
             && viewer.is_some_and(|viewer| link.starts_with(&format!("{viewer}/#")))
     });
     Ok(())
+}
+
+fn name_taken(paths: &StatePaths) -> String {
+    format!(
+        "not set up: {} already has a route named {ROUTE}. Rename it, then run: latch up --setup",
+        paths.config_file.display()
+    )
+}
+
+/// Adds Relay's route, or gives it the command it has now. Looks again at what is there: the person
+/// may have taken their time.
+fn save_route(paths: &StatePaths, program: &Path) -> Result<(), String> {
+    let _lock = ConfigLock::take(paths).map_err(|e| e.to_string())?;
+    let mut config = UserConfig::load(&paths.config_file).map_err(|e| e.to_string())?;
+    let taken = config.routes.contains_key(ROUTE);
+    match config.routes.values_mut().find(|route| route.lease_channel) {
+        // Its command is gone; the rest is the person's.
+        Some(route) => route.command = Some(program.display().to_string()),
+        None if taken => return Err(name_taken(paths)),
+        None => {
+            config.routes.insert(ROUTE.to_owned(), route(program)?);
+        }
+    }
+    config.save(&paths.config_file).map_err(|e| e.to_string())
 }
 
 /// Runs Relay and reads its one line. The person reads the rest, unless `quiet`.
@@ -455,6 +470,26 @@ mod tests {
             .revoke_browser(BrowserRevoke::Agent("codex"), 3)
             .unwrap();
         assert_eq!(agents(&store, &both, 4).unwrap(), (vec![], vec!["codex"]));
+    }
+
+    /// Another command may add a route of that name while the person reads.
+    #[test]
+    fn a_route_of_the_same_name_is_never_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StatePaths::from_root(dir.path().join("s"), None);
+        paths.ensure_dirs().unwrap();
+        let own = "[routes.browser]\nkind = \"http\"\nurl = \"https://own.example\"\n";
+        std::fs::write(&paths.config_file, own).unwrap();
+        let said = save_route(&paths, Path::new("/opt/browser-relay")).unwrap_err();
+        assert!(said.contains("already has a route named browser"), "{said}");
+        assert_eq!(std::fs::read_to_string(&paths.config_file).unwrap(), own);
+        // Its own route gets the command it has now.
+        std::fs::write(&paths.config_file, "").unwrap();
+        for program in ["/opt/browser-relay", "/usr/bin/browser-relay"] {
+            save_route(&paths, Path::new(program)).unwrap();
+            let now = UserConfig::load(&paths.config_file).unwrap();
+            assert_eq!(now.routes[ROUTE].command.as_deref(), Some(program));
+        }
     }
 
     fn now(on: bool, does: &[&str], undo: &[&str]) -> Now {

@@ -27,7 +27,7 @@ use crate::config::{RouteKind, StatePaths, UserConfig};
 use crate::custody::OAuthTokenSet;
 use crate::custody::crypto::MasterKey;
 use crate::custody::moving::{Decisions, Moving, NotMoved, failed};
-use crate::custody::new_url::{reload_daemon, save_config};
+use crate::custody::new_url::{ConfigLock, reload_daemon, save_config};
 use crate::custody::oauth::now_unix_ms;
 use crate::store::custody_moves::{Decision, Destination, Offered, Receiving};
 use crate::store::{Store, UpsertAccount};
@@ -142,6 +142,7 @@ impl NewUrl {
     /// Takes the route as it came. Its saved key or login goes to the new URL from then on, so only
     /// a person may say so.
     pub(crate) fn take(self, paths: &StatePaths) -> Result<(), String> {
+        let _lock = ConfigLock::take(paths).map_err(|e| e.to_string())?;
         let mut config = UserConfig::load(&paths.config_file).map_err(|e| e.to_string())?;
         let now = config.routes.get(&self.route).and_then(|r| r.url.as_ref());
         if now.is_some_and(|url| *url != self.kept) {
@@ -377,6 +378,7 @@ pub(crate) fn decide_local_bundle(
     let incoming_cfg: UserConfig =
         toml::from_str(&bundle.config_toml).map_err(|e| format!("invalid bundle config: {e}"))?;
 
+    let lock = ConfigLock::take(paths).map_err(|e| e.to_string())?;
     let before = match UserConfig::load(&paths.config_file) {
         Ok(before) => before,
         // It is replaced whole, so it need not load.
@@ -479,8 +481,15 @@ pub(crate) fn decide_local_bundle(
             incoming: incoming_cfg.clone(),
         });
     }
-    let moved = save_config(&mut store, owner_id, paths, (&before, &merged_cfg), new)
-        .map_err(|e| e.to_string())?;
+    let moved = save_config(
+        &lock,
+        &mut store,
+        owner_id,
+        paths,
+        (&before, &merged_cfg),
+        new,
+    )
+    .map_err(|e| e.to_string())?;
 
     let late = |why: String| moved.not_stored(why).to_string();
     let presets_restored =
