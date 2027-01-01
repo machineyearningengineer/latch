@@ -5,7 +5,9 @@ use std::process::ExitCode;
 use latch_kernel::brand::APP_NAME;
 
 use crate::config::StatePaths;
-use crate::daemon::ipc::{CtlRequest, CtlResponse, IpcError, send_ctl};
+use crate::custody::oauth::now_unix_ms;
+use crate::daemon::ipc::{CtlRequest, CtlResponse, IpcError};
+use crate::daemon::remote;
 use crate::home::plan::Options;
 use crate::home::ssh::{self, By, Role};
 use crate::home::{end, moving, serve};
@@ -153,7 +155,7 @@ fn quoted(path: &std::path::Path) -> Result<String, String> {
 
 /// Fails for a process beneath an agent, which a running daemon knows.
 async fn operator(paths: &StatePaths) -> Result<(), String> {
-    match send_ctl(&paths.ctl_sock, &CtlRequest::CheckOperator).await {
+    match remote::ask(paths, &CtlRequest::CheckOperator).await? {
         Ok(CtlResponse::Error { message, .. }) => Err(message),
         Ok(_) | Err(IpcError::DaemonUnavailable) => Ok(()),
         Err(e) => Err(e.to_string()),
@@ -202,7 +204,7 @@ async fn set(paths: &StatePaths, dest: &str) -> Result<(), String> {
         );
     }
     let owner = store
-        .ensure_local_owner(crate::custody::oauth::now_unix_ms())
+        .ensure_local_owner(now_unix_ms())
         .and_then(|owner| store.list_accounts(owner))
         .map_err(|e| e.to_string())?;
     let own: Vec<_> = owner
@@ -229,12 +231,13 @@ fn idle(store: &Store, me: &str) -> Result<(), String> {
 /// The daemon does it, as it has the connections of other machines.
 async fn off(paths: &StatePaths) -> Result<(), String> {
     paths.ensure_dirs().map_err(|e| e.to_string())?;
-    let said = match send_ctl(&paths.ctl_sock, &CtlRequest::HomeOff).await {
+    let asked = remote::ask(paths, &CtlRequest::HomeOff).await;
+    let said = match asked.map_err(|why| format!("nothing was changed yet: {why}"))? {
         Ok(CtlResponse::Ok { message }) => message,
         Ok(CtlResponse::Error { message, .. }) => return Err(message),
         Ok(_) => return Err("unexpected daemon response".to_owned()),
         Err(IpcError::DaemonUnavailable) => {
-            home::off(&Changing::take(&paths.root)?, &paths.db_file)?
+            home::off(&Changing::take(&paths.root)?, &paths.db_file, now_unix_ms())?
         }
         Err(e) => return Err(e.to_string()),
     };

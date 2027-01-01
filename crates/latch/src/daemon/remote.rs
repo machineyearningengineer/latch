@@ -12,8 +12,12 @@ use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, Buf
 use tokio::net::UnixStream;
 use tokio::sync::watch;
 
-use super::ipc::{DAEMON_RESTARTING_CODE, DataRequest, DataResponse, daemon_process_lives};
+use super::ipc::{
+    CtlRequest, CtlResponse, DAEMON_RESTARTING_CODE, DataRequest, DataResponse, IpcError,
+    daemon_pid, daemon_process_lives, send_ctl,
+};
 use crate::config::StatePaths;
+use crate::custody::oauth::now_unix_ms;
 use crate::store::home::{self, Changing};
 
 /// Longest a connection waits for a daemon that is switching builds.
@@ -85,7 +89,7 @@ fn error(message: String) -> DataResponse {
 pub(super) fn withdraw(db: &Path) -> Result<String, String> {
     let root = db.parent().ok_or("the state has no directory")?;
     let changing = Changing::take(root)?;
-    let said = home::off(&changing, db)?;
+    let said = home::off(&changing, db, now_unix_ms())?;
     WITHDRAWN.send_modify(|times| *times += 1);
     Ok(said)
 }
@@ -103,7 +107,13 @@ pub(super) fn refused(
             message: "not for other machines".to_owned(),
         });
     }
-    refuse_agent(db, request, in_session).map(error)
+    let why = refuse_agent(db, request, in_session)?;
+    // What to do on this machine is no help on that one.
+    let why = match db.parent().and_then(home::where_else) {
+        Some(moved) if remote => format!("{moved}. Restart this agent"),
+        _ => why,
+    };
+    Some(error(why))
 }
 
 /// Why the daemon of `db` does not answer `request`. Listing tools runs none, and is how a move
@@ -148,7 +158,7 @@ pub(crate) async fn dial(sock: &Path) -> Result<UnixStream, String> {
     let end = tokio::time::Instant::now() + DAEMON_BACK;
     loop {
         match tokio::time::timeout(ANSWER, greet(sock)).await {
-            Err(_) => return Err(stuck()),
+            Err(_) => return Err(stuck(sock)),
             Ok(Ok(Some(stream))) => return Ok(stream),
             Ok(Err(why)) => return Err(why),
             Ok(Ok(None)) => {}
@@ -189,7 +199,7 @@ async fn greet(sock: &Path) -> Result<Option<UnixStream>, String> {
 pub(crate) async fn ready(paths: &StatePaths) -> Result<(), String> {
     let asked = super::ipc::send_data(&paths.data_sock, &DataRequest::Ping);
     match tokio::time::timeout(ANSWER, asked).await {
-        Err(_) => Err(stuck()),
+        Err(_) => Err(stuck(&paths.data_sock)),
         Ok(Ok(DataResponse::Pong { home: true, .. })) => Ok(()),
         Ok(Ok(_)) => Err(older()),
         Ok(Err(_)) => Err(format!(
@@ -202,8 +212,30 @@ fn older() -> String {
     format!("its daemon is an older build. Run there: {APP_NAME} up --restart")
 }
 
-fn stuck() -> String {
-    format!("its daemon does not answer. Run there: {APP_NAME} up --restart")
+/// `latch up --restart` would wait for it too.
+fn stuck(sock: &Path) -> String {
+    let Some(pid) = daemon_pid(sock) else {
+        return format!("its daemon does not answer. Run there: {APP_NAME} up --restart");
+    };
+    format!(
+        "its daemon (PID {pid}) does not answer. Stop it on its machine with `kill -9 {pid}`, then run there: {APP_NAME} up"
+    )
+}
+
+/// Asks the daemon here, and does not wait for one that is stuck.
+pub(crate) async fn ask(
+    paths: &StatePaths,
+    request: &CtlRequest,
+) -> Result<Result<CtlResponse, IpcError>, String> {
+    let asked = tokio::time::timeout(ANSWER, send_ctl(&paths.ctl_sock, request)).await;
+    Ok(match asked.map_err(|_| stuck(&paths.data_sock))? {
+        // No approval was asked for.
+        Ok(CtlResponse::Error { code, .. }) if code == "not_operator" => Ok(CtlResponse::Error {
+            code,
+            message: "only a person can do this, and this runs beneath an agent".to_owned(),
+        }),
+        reply => reply,
+    })
 }
 
 #[cfg(test)]

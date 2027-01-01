@@ -114,13 +114,13 @@ impl Side {
     async fn look(&mut self, key: &Key) -> Result<Look, Stop> {
         match self.ask(Ask::Look { key: key.clone() }).await? {
             // Names are printed, and go back in what is asked next.
-            Said::Looked(look)
-                if look
-                    .routes
-                    .keys()
-                    .all(|name| latch_kernel::RouteKey::parse(name).is_ok()) =>
-            {
-                Ok(*look)
+            Said::Looked(mut look) => {
+                let moving = look.moving.as_mut().is_none_or(Record::clean);
+                if moving && names(look.routes.keys()) {
+                    Ok(*look)
+                } else {
+                    Err(self.confused())
+                }
             }
             _ => Err(self.confused()),
         }
@@ -156,6 +156,11 @@ impl Side {
             *self = side;
         }
     }
+}
+
+/// Whether each is the name of a route, and so safe to print.
+fn names<'a>(mut names: impl Iterator<Item = &'a String>) -> bool {
+    names.all(|name| latch_kernel::RouteKey::parse(name).is_ok())
 }
 
 fn first_line(text: &str) -> String {
@@ -247,8 +252,9 @@ struct Pair {
     to: Side,
 }
 
-fn row(name: &str, what: What, state: &str) {
+fn row(look: &Look, name: &str, what: What, state: &str) {
     let what = match what {
+        What::Settings if look.routes.get(name).is_some_and(|r| r.signs_in) => "no login",
         What::Settings => "no key",
         What::Key => "API key",
         What::Login => "login",
@@ -352,7 +358,7 @@ impl Pair {
         }
         if options.dry_run {
             for (name, what) in &plan.routes {
-                row(name, *what, &state(checked.get(name)));
+                row(old, name, *what, &state(checked.get(name)));
             }
             println!("nothing was moved (dry run)");
             return Ok(());
@@ -489,7 +495,7 @@ impl Pair {
                         checked.map_or_else(|| "no answer".to_owned(), |c| state(Some(c)))
                     )));
                 }
-                row(name, *what, &state(checked));
+                row(&old, name, *what, &state(checked));
             }
         }
         // What a person changed on the old home during the move would be lost there.
@@ -533,6 +539,9 @@ impl Pair {
         let Said::Retired { left } = self.from.ask(Ask::Retire { id, home }).await? else {
             return Err(self.from.confused());
         };
+        if !names(left.iter()) {
+            return Err(self.from.confused());
+        }
         self.to.done(Ask::Finish { id }).await?;
         if !left.is_empty() {
             println!(
@@ -555,12 +564,20 @@ impl Pair {
         self.to.again().await;
         let back = self.back(record).await;
         let failed = match back {
-            // The answer that was lost may have been the last one.
-            Err(Stop::Cut(why)) => match self.now(record).await {
-                Some((Phase::Ended, _)) => None,
-                _ => Some(why),
+            Ok(()) => None,
+            Err(stop) => match (self.now(record).await, stop) {
+                // The same command ran twice at once, and the other one is through.
+                (Some((Phase::Taken | Phase::Ended, true)), _) => {
+                    println!(
+                        "home is now {}. Another run of this command moved it",
+                        self.to.name
+                    );
+                    return Ok(());
+                }
+                // The answer that was lost may have been the last one.
+                (Some((Phase::Ended, _)), Stop::Cut(_)) => None,
+                (_, stop) => Some(stop.why()),
             },
-            back => back.err().map(Stop::why),
         };
         let now = match failed {
             None => self.returned(record).await,

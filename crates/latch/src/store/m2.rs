@@ -240,6 +240,12 @@ impl Store {
         Ok(())
     }
 
+    /// Ends every gate that waits for a decision.
+    pub(crate) fn expire_gates(&self, now: i64) -> Result<(), StoreError> {
+        self.conn.execute(queries::EXPIRE_GATES, [now])?;
+        Ok(())
+    }
+
     /// Records an operator's approve/deny decision on a pending unexpired gate.
     pub fn decide_gate(
         &self,

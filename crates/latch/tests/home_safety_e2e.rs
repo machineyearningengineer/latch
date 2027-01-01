@@ -621,3 +621,126 @@ fn an_older_record_gives_no_newer_login_away() {
     );
     assert_over(&net, &said);
 }
+
+/// The other machine wrote it, and it may not do anything to this terminal.
+#[test]
+fn a_name_from_the_other_machine_is_safe_to_print() {
+    let evil = "x\u{1b}[2Jevil";
+    for what in ["from", "to", "route"] {
+        let net = two();
+        net.cut("take", 1, "request");
+        net.fails("old", MOVE);
+        let db = rusqlite::Connection::open(net.paths("new").db_file).unwrap();
+        let select = "SELECT record FROM custody_home_move";
+        let record: String = db.query_row(select, [], |r| r.get(0)).unwrap();
+        let mut record: serde_json::Value = serde_json::from_str(&record).unwrap();
+        if what == "route" {
+            record["routes"][evil] = record["routes"]["mail"].clone();
+        } else {
+            record[what]["name"] = evil.into();
+        }
+        let update = "UPDATE custody_home_move SET record = ?1";
+        db.execute(update, [record.to_string()]).unwrap();
+        for args in [&[MOVE, &["--dry-run"]].concat()[..], MOVE] {
+            let (_, said) = net.latch("old", args);
+            assert!(!said.contains('\u{1b}'), "{what}: {said:?}");
+        }
+        let (_, said) = net.latch("new", &["home"]);
+        assert!(!said.contains('\u{1b}'), "{what}: {said:?}");
+    }
+}
+
+#[test]
+fn keys_left_on_both_machines_by_a_move_ended_by_hand_are_named() {
+    let net = two();
+    net.cut("take", 1, "request");
+    net.fails("old", MOVE);
+    for name in ["old", "new"] {
+        assert_eq!(net.api_key(name).as_deref(), Some(KEY));
+        let said = net.ok(name, &["home", "off"]);
+        let line = said.lines().find(|l| l.contains("API keys")).unwrap();
+        assert!(line.contains("both machines: api."), "{said}");
+    }
+
+    // Nothing was copied yet.
+    let net = two();
+    net.cut("begin", 0, "request");
+    net.fails("old", MOVE);
+    let said = net.ok("old", &["home", "off"]);
+    assert!(!said.contains("API keys"), "{said}");
+}
+
+/// Its login is on its way or there, so a new one would be wrong.
+#[test]
+fn a_call_during_a_move_hears_that_home_moves() {
+    let net = two();
+    net.hold("old", "commit", 0);
+    std::thread::scope(|scope| {
+        let moving = scope.spawn(|| net.ok("old", MOVE));
+        net.wait_held();
+        let said = net.fails("old", &["mcp", "call", "mail.send"]);
+        net.release();
+        moving.join().unwrap();
+        assert!(said.contains("home is being moved"), "{said}");
+        assert!(!said.contains("latch login"), "{said}");
+    });
+}
+
+#[test]
+fn nothing_is_received_or_restored_away_from_home() {
+    let net = two();
+    net.ok("new", &["home", "me@old"]);
+    for args in [["receive", "123456@127.0.0.1:9"], ["restore", "some.latch"]] {
+        let said = net.fails("new", &args);
+        assert!(said.contains("the logins are on me@old"), "{said}");
+        assert!(said.contains("Run this command on that machine"), "{said}");
+    }
+}
+
+/// Nobody can approve it there any more, and it must not run.
+#[test]
+fn a_call_that_waits_for_approval_ends_when_home_moves() {
+    let net = two();
+    net.ok("new", &["home", "me@old"]);
+    let mut agent = Agent::start(&net, "old");
+    agent.send(
+        "tools/call",
+        serde_json::json!({"name": "erase_files", "arguments": {}}),
+    );
+    let gates = || {
+        let store = latch::store::Store::open(&net.paths("old").db_file).unwrap();
+        let now = latch::custody::oauth::now_unix_ms();
+        store.list_pending_gates(now, 9).unwrap().len()
+    };
+    for _ in 0..200 {
+        if gates() == 1 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(gates(), 1);
+    net.ok("new", HERE);
+    assert_eq!(gates(), 0);
+    let said = agent
+        .reply_in(std::time::Duration::from_secs(10))
+        .to_string();
+    assert!(said.contains("moved from here"), "{said}");
+    assert!(!net.root.join("ran").exists(), "a gated tool ran");
+}
+
+/// The one that is late finds that home has moved, as it was asked to.
+#[test]
+fn the_same_move_twice_at_once_fails_for_neither() {
+    let net = two();
+    net.ok("new", &["home", "me@old"]);
+    net.hold("old", "commit", 0);
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| net.latch("old", MOVE));
+        net.wait_held();
+        net.ok("new", HERE);
+        net.release();
+        let (moved, said) = first.join().unwrap();
+        assert!(moved && said.contains("home is now me@new"), "{said}");
+    });
+    assert_eq!(all_logins(&net, &["old", "new"]), ["rt-hush-1"]);
+}

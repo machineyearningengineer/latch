@@ -476,10 +476,14 @@ const RESTART_GAP: Duration = Duration::from_secs(5);
 /// Whether the process that last held the daemon's lock is running. It keeps its PID through a
 /// switch. This does not try the lock, which could stop a daemon that is just taking it.
 pub(crate) fn daemon_process_lives(sock: &Path) -> bool {
-    std::fs::read_to_string(sock.with_file_name(super::DAEMON_LOCK))
-        .ok()
-        .and_then(|pid| pid.trim().parse().ok())
-        .is_some_and(crate::process::lives)
+    daemon_pid(sock).is_some()
+}
+
+/// That process, if it is running.
+pub(crate) fn daemon_pid(sock: &Path) -> Option<u32> {
+    let pid = std::fs::read_to_string(sock.with_file_name(super::DAEMON_LOCK)).ok()?;
+    let pid = pid.trim().parse().ok()?;
+    crate::process::lives(pid).then_some(pid)
 }
 
 /// How long to keep looking for a daemon that went away.

@@ -83,6 +83,17 @@ pub(crate) struct Record {
 }
 
 impl Record {
+    /// Makes the names safe to print, as another machine wrote this. False if a route's is no name.
+    pub(crate) fn clean(&mut self) -> bool {
+        let name = crate::action_card::escape_controls;
+        self.from.name = name(&self.from.name);
+        self.to.name = name(&self.to.name);
+        self.ssh = self.ssh.as_deref().map(name);
+        self.routes
+            .keys()
+            .all(|route| latch_kernel::RouteKey::parse(route).is_ok())
+    }
+
     pub(crate) fn under_way(&self) -> bool {
         self.phase != Phase::Ended
     }

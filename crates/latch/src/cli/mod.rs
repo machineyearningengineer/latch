@@ -72,7 +72,9 @@ pub async fn dispatch(args: Vec<String>) -> ExitCode {
                 unknown_command(cmd)
             }
         }
-        "login" | "add" | "import" if home::refuses(&args) => ExitCode::from(1),
+        "login" | "add" | "import" | "receive" | "restore" if home::refuses(&args) => {
+            ExitCode::from(1)
+        }
         "up" => cmd_up(&args[1..]).await,
         "import" => cmd_import(&args[1..]).await,
         "mcp" => cmd_mcp(&args[1..]).await,

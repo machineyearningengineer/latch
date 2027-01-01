@@ -15,13 +15,14 @@ use uuid::Uuid;
 use super::arriving::{Arriving, Settings, changed, settings};
 use super::serve::{hello, write_line};
 use super::ssh::Role;
+use crate::action_card::escape_controls;
 use crate::config::{RouteConfig, RouteKind, StatePaths, UserConfig};
 use crate::crypto::{MasterKey, load_or_create_master_key};
 use crate::custody::OAuthTokenSet;
 use crate::custody::moving::Decisions;
 use crate::custody::new_url::reload_daemon;
 use crate::custody::oauth::now_unix_ms;
-use crate::daemon::ipc::{CtlRequest, CtlResponse, DataRequest, DataResponse, send_ctl, send_data};
+use crate::daemon::ipc::{CtlRequest, CtlResponse, DataRequest, DataResponse, send_data};
 use crate::daemon::remote;
 use crate::local_clone::{ExportTo, LocalExportOptions, load_presets_dir, sealed_entry};
 use crate::peer_transfer::{Offer, PeerAckMsg, PeerBundleMsg, acknowledge, open_bundle, take};
@@ -184,7 +185,7 @@ impl End {
         crate::process::ensure_not_inside_lease().map_err(|e| e.to_string())?;
         paths.ensure_dirs().map_err(|e| e.to_string())?;
         remote::ready(&paths).await?;
-        match send_ctl(&paths.ctl_sock, &CtlRequest::CheckOperator).await {
+        match remote::ask(&paths, &CtlRequest::CheckOperator).await? {
             Ok(CtlResponse::Ok { .. }) => {}
             Ok(CtlResponse::Error { message, .. }) => return Err(message),
             Ok(_) => return Err("its daemon can't tell who asks".to_owned()),
@@ -214,7 +215,7 @@ impl End {
             Ask::Settle { ack } => Ok(self.settle(ack)),
             Ask::Take { key, id, sealed } => self.take(&key, id, &sealed),
             Ask::Commit { id } => self.commit(id).await,
-            Ask::Retire { id, home } => self.retire(id, &home),
+            Ask::Retire { id, home } => self.retire(id, home),
             Ask::TurnBack { id } => self.turn_back(id),
             Ask::Undo { id, decided } => self.undo(id, &decided),
             Ask::Finish { id } => self.finish(id),
@@ -358,6 +359,9 @@ impl End {
     }
 
     fn begin(&self, key: &Key, mut record: Record, seen: &Look) -> Result<Said, String> {
+        if !record.clean() {
+            return Err("the move names a route that is none".to_owned());
+        }
         let me = self.me()?;
         let text = |e: crate::store::StoreError| e.to_string();
         let _changing = Changing::take(&self.paths.root)?;
@@ -555,7 +559,9 @@ impl End {
         Ok(Said::Done)
     }
 
-    fn retire(&self, id: Uuid, home: &Home) -> Result<Said, String> {
+    fn retire(&self, id: Uuid, mut home: Home) -> Result<Said, String> {
+        let (Home::At { ssh: name, .. } | Home::Moved { to: name, .. }) = &mut home;
+        *name = escape_controls(name);
         let changing = Changing::take(&self.paths.root)?;
         let points = load(&self.paths.root)?.is_some_and(|h| h.machine_id() == home.machine_id());
         self.part(id, |_, _, record| match record.phase {
@@ -564,7 +570,7 @@ impl End {
             _ => Err("this move was ended there".to_owned()),
         })?;
         // First, so that no agent here is answered while its keys go.
-        changing.save(Some(home))?;
+        changing.save(Some(&home))?;
         self.part(id, |receiving, owner, record| {
             let text = |e: crate::store::StoreError| e.to_string();
             for (route, item) in &record.routes {
@@ -575,6 +581,11 @@ impl End {
             record.phase = Phase::Ended;
             Ok(())
         })?;
+        // Nobody can approve what waits here any more.
+        let (store, _) = self.store()?;
+        store
+            .expire_gates(now_unix_ms())
+            .map_err(|e| e.to_string())?;
         let routes = self.look(&Key::of(id))?.routes.into_iter();
         let left = routes.filter(|(_, route)| route.has != Has::Nothing);
         let left = left.map(|(name, _)| name).collect();

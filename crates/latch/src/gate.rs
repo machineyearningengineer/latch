@@ -33,6 +33,8 @@ pub enum GateError {
     Declined,
     #[error("approval timed out")]
     TimedOut,
+    #[error("{0}")]
+    Moved(String),
     #[error("too many approvals already pending on this route")]
     TooManyPending,
     #[error("gate not found or already decided")]
@@ -384,7 +386,9 @@ impl GateBroker {
                         return Err(GateError::Declined);
                     }
                     if row.expires_at_ms <= now {
-                        return Err(GateError::TimedOut);
+                        // Home moved, which ends what waits.
+                        let moved = self.db_path.parent().and_then(crate::store::home::refuse);
+                        return Err(moved.map_or(GateError::TimedOut, GateError::Moved));
                     }
                 }
             }

@@ -188,11 +188,13 @@ fn a_frozen_daemon_at_home_is_an_error_soon() {
             agent.send("tools/call", json!({"name": "read_files", "arguments": {}}));
             agent.reply_in(Duration::from_secs(60)).to_string()
         });
-        [new.join().unwrap(), old.join().unwrap()]
+        let off = scope.spawn(|| net.fails("home", &["home", "off"]));
+        [new, old, off].map(|said| said.join().unwrap())
     });
     let took = started.elapsed();
     signal("-CONT");
     assert!(said[0].contains("does not answer"), "{said:?}");
+    assert!(said[2].contains(&format!("PID {}", pid.trim())), "{said:?}");
     assert!(said[1].contains("\"isError\":true"), "{said:?}");
     assert!(took < Duration::from_secs(40), "{took:?}: {said:?}");
 }

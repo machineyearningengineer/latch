@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use latch_kernel::brand::APP_NAME;
 use serde::{Deserialize, Serialize};
 
-use super::home_move::{Phase, Record};
+use super::home_move::{Phase, Record, What, name_of};
 use super::{Store, StoreError, presence};
 
 const FILE: &str = "home.json";
@@ -61,12 +61,21 @@ pub(crate) fn load(root: &Path) -> Result<Option<Home>, String> {
 
 /// Why agents must not be answered from this machine, if its home is elsewhere.
 pub(crate) fn elsewhere(root: &Path) -> Option<String> {
+    let why = where_else(root)?;
+    Some(match load(root) {
+        Ok(Some(Home::Moved { .. })) => {
+            format!("{why}. To use them from this machine: {APP_NAME} home <user@host>")
+        }
+        _ => why,
+    })
+}
+
+/// Where the logins are, if not here.
+pub(crate) fn where_else(root: &Path) -> Option<String> {
     match load(root) {
         Ok(None) => None,
         Ok(Some(Home::At { ssh, .. })) => Some(format!("the logins are on {ssh}, not here")),
-        Ok(Some(Home::Moved { to, .. })) => Some(format!(
-            "the logins moved from here to {to}. To use them from this machine: {APP_NAME} home <user@host>"
-        )),
+        Ok(Some(Home::Moved { to, .. })) => Some(format!("the logins moved from here to {to}")),
         Err(why) => Some(why),
     }
 }
@@ -148,17 +157,17 @@ fn remove(path: &Path) -> Result<(), String> {
 
 /// `latch home off`: this machine is home, to its own agents alone, and takes part in no move.
 /// Says so.
-pub(crate) fn off(changing: &Changing, db: &Path) -> Result<String, String> {
+pub(crate) fn off(changing: &Changing, db: &Path, now_ms: i64) -> Result<String, String> {
     let root = &changing.root;
     let (was, was_shared) = (load(root), shared(root));
     let mut store = Store::open(db).map_err(|e| e.to_string())?;
-    let ended = end_move(&mut store).map_err(|e| e.to_string())?;
+    let ended = end_move(&mut store, now_ms).map_err(|e| e.to_string())?;
     changing.withdraw()?;
     let mut said = "home is this machine".to_owned();
     if was_shared && !matches!(was, Ok(Some(_))) {
         said.push_str(", for its own agents. A machine that connects again is still let in: to stop it, remove its key from ~/.ssh/authorized_keys");
     }
-    if let Some(record) = ended {
+    if let Some((record, keys)) = ended {
         let other = if store.machine_id().is_ok_and(|me| me == record.from.id) {
             record.to
         } else {
@@ -168,19 +177,43 @@ pub(crate) fn off(changing: &Changing, db: &Path) -> Result<String, String> {
             "\nthe move of home with {} is ended here, as it was. Run this there too: {APP_NAME} home off. Logins that are held stay so until `{APP_NAME} custody` settles them",
             crate::action_card::escape_controls(&other.name)
         ));
+        if !keys.is_empty() {
+            said.push_str(&format!(
+                "\nthese API keys are here, and may be on both machines: {}. A key works from both until it is replaced at its provider",
+                keys.join(", ")
+            ));
+        }
     }
     Ok(said)
 }
 
-fn end_move(store: &mut Store) -> Result<Option<Record>, StoreError> {
+/// The move that was under way, and the routes whose API keys are here and may be there too.
+fn end_move(store: &mut Store, now_ms: i64) -> Result<Option<(Record, Vec<String>)>, StoreError> {
+    let (me, owner) = (store.machine_id()?, store.ensure_local_owner(now_ms)?);
     let receiving = store.receive()?;
     let Some(mut record) = receiving.home_move()?.filter(Record::under_way) else {
         return Ok(None);
     };
+    let mut keys = Vec::new();
+    for (route, item) in &record.routes {
+        // A key that came is the one that arrived. One that leaves is copied once it is offered.
+        let copied = if record.to.id == me {
+            item.arrived.as_ref()
+        } else {
+            item.had.as_ref().filter(|_| record.phase != Phase::Begun)
+        };
+        let now = receiving
+            .credential(owner, route)?
+            .and_then(|now| now.sealed);
+        let now = now.map(|sealed| name_of(&sealed));
+        if item.what == What::Key && now.is_some() && now.as_ref() == copied {
+            keys.push(route.clone());
+        }
+    }
     record.phase = Phase::Ended;
     receiving.put_home_move(&record)?;
     receiving.commit()?;
-    Ok(Some(record))
+    Ok(Some((record, keys)))
 }
 
 /// Whether `sock` leads to another machine, whose files are not here.

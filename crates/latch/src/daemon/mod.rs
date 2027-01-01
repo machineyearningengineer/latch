@@ -425,23 +425,23 @@ async fn handle_ctl_conn(
                 message: e.to_string(),
             },
         },
-        Ok(CtlRequest::HomeOff) => {
-            let operator = http_state.gates.ensure_operator(peer);
-            let db = http_state.gates.db_path.clone();
-            let off = match operator.map_err(|e| e.to_string()) {
-                Ok(()) => tokio::task::spawn_blocking(move || remote::withdraw(&db))
-                    .await
-                    .unwrap_or_else(|e| Err(e.to_string())),
-                Err(why) => Err(why),
-            };
-            match off {
-                Ok(message) => CtlResponse::Ok { message },
-                Err(message) => CtlResponse::Error {
-                    code: crate::store::home::CODE.to_owned(),
-                    message,
-                },
+        Ok(CtlRequest::HomeOff) => match http_state.gates.ensure_operator(peer) {
+            Ok(()) => {
+                let db = http_state.gates.db_path.clone();
+                let off = tokio::task::spawn_blocking(move || remote::withdraw(&db)).await;
+                match off.unwrap_or_else(|e| Err(e.to_string())) {
+                    Ok(message) => CtlResponse::Ok { message },
+                    Err(message) => CtlResponse::Error {
+                        code: crate::store::home::CODE.to_owned(),
+                        message,
+                    },
+                }
             }
-        }
+            Err(e) => CtlResponse::Error {
+                code: "not_operator".into(),
+                message: e.to_string(),
+            },
+        },
         Ok(CtlRequest::DecideGate { gate_id, approve }) => match parse_gate_id(&gate_id) {
             Ok(id) => match (if approve {
                 http_state.gates.ensure_operator(peer)
