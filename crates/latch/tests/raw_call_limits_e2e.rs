@@ -59,6 +59,30 @@ async fn a_path_or_a_rule_on_requests_makes_no_mcp_server() {
     }
 }
 
+/// Nothing says that the route has tools, but a call to one is a call, with `jsonrpc` or without.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_waits_for_the_variable_its_route_needs() {
+    let body = call("look", &json!({}));
+    let bare = body.replace(r#""jsonrpc":"2.0","#, "");
+    assert_ne!(body, bare);
+    for (server, proxy) in both("/api", json!({"require_env": ["LATCH_TEST_UNSET"]})).await {
+        for body in [&body, &bare] {
+            let (status, answer) = proxy.post(body).await;
+            assert_eq!(status, 403, "{answer}");
+            assert!(answer.contains("need is not satisfied"), "{answer}");
+        }
+        assert!(server.all().is_empty());
+        for body in [r#"{"model":"m"}"#, r#"{"at":1,"method":"tools/call"}"#] {
+            assert_eq!(proxy.post(body).await.0, 200);
+        }
+        assert_eq!(server.all().len(), 2);
+    }
+    for (server, proxy) in both("/api", json!({"require_env": ["PATH"]})).await {
+        assert_eq!(proxy.post(&bare).await.0, 200);
+        assert_eq!(server.all().pop().unwrap().body, bare);
+    }
+}
+
 /// The operator says so, or has a rule that is for tools alone, whatever else was said.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_route_with_tools_is_read_closely() {

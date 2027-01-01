@@ -163,20 +163,21 @@ impl Caller<'_> {
         let Some(call) = message::read(from.query, from.headers, from.body, care)? else {
             return Ok(None);
         };
+        let own = rules.map(|rules| {
+            let tool = call.tool.as_str();
+            let ungated = rules.ungated(tool, &call.arguments);
+            rules.compile_policy(self.route, ungated.then_some(tool))
+        });
         if !call.certain {
-            // What the sender itself may not call stays back all the same.
-            self.check(&call, None, None, HARMLESS)?;
+            // What the sender may not call stays back all the same, and so does every call while
+            // the route lacks a variable it needs.
+            self.check(&call, rules, own, HARMLESS)?;
             return Ok(None);
         }
         if from.method != HttpMethod::Post {
             let why = "the request was not sent: a tools/call must be a POST";
             return Err((StatusCode::METHOD_NOT_ALLOWED, why.to_owned()));
         }
-        let own = rules.map(|rules| {
-            let tool = call.tool.as_str();
-            let ungated = rules.ungated(tool, &call.arguments);
-            rules.compile_policy(self.route, ungated.then_some(tool))
-        });
         self.check(&call, rules, own, HARMLESS)?;
         Ok(Some(call))
     }
