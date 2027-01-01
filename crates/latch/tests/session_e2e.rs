@@ -383,6 +383,41 @@ fn a_call_waiting_to_be_written_sees_the_revoke_through_the_daemon() {
     a_call_waiting_to_be_written_sees_the_revoke(true);
 }
 
+/// A script waits for an approval that comes only after its session was revoked: neither that
+/// call is sent nor one the script makes next.
+#[test]
+fn a_resumed_script_sees_the_revoke() {
+    let env = Env::new();
+    env.write_gated_tool(UNGATED);
+    let mut one = Serve::spawn_as(&env, r#""$BIN" mcp serve --compact"#, "");
+    let script = r#"
+        local _, gated = pcall(latch.call, "mock__write_thing", {x = 1})
+        local _, next = pcall(latch.call, "mock__write_thing", {operation = "list", input = {}})
+        return {tostring(gated), tostring(next)}"#;
+    let msg = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": "eval", "arguments": {"script": script},
+        "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {}}}});
+    writeln!(one.stdin, "{msg}").unwrap();
+    let gate = env.wait_pending(1).remove(0);
+    let session = session_of(&env, &gate);
+    assert!(env.run(&["revoke", &uuid(session)]).status.success());
+    assert!(
+        env.run(&["approve", &uuid(gate.id), "--yes"])
+            .status
+            .success()
+    );
+    let reply = reply(&one);
+    let said = reply["result"]["structuredContent"].as_array().unwrap();
+    assert_eq!(said.len(), 2, "{reply}");
+    for said in said {
+        let said = said.as_str().unwrap();
+        assert!(said.contains("session lease no longer valid"), "{reply}");
+    }
+    assert_eq!(env.upstream_count(), 0);
+    one.close();
+}
+
 /// A request line longer than the daemon reads ends the session; nothing of it runs.
 #[test]
 fn a_request_past_the_line_limit_ends_the_session() {
