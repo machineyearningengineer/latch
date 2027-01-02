@@ -84,6 +84,11 @@ pub enum CustodyError {
         latch_kernel::brand::APP_NAME
     )]
     NotRenewed { route_key: String, why: NotRenewed },
+    /// The server rejected a tool call, which is not sent twice. The next one has a new login.
+    #[error(
+        "the server for '{route_key}' rejected this call's login. The login is renewed now, so try the call again. If this goes on, '{route_key}' needs a new login"
+    )]
+    Renewed { route_key: String },
     #[error("the token for '{route_key}' is being refreshed or moved; try again")]
     Busy { route_key: String },
     #[error(

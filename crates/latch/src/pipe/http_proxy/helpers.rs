@@ -19,6 +19,7 @@ use crate::custody::ApiKeySecret;
 use crate::custody::oauth::now_unix_ms;
 use crate::pipe::http_proxy::HttpProxyState;
 use crate::pipe::mcp::protocol::parse_sse_events;
+use crate::pipe::renewing::Credential;
 use crate::pipe::revoking;
 use crate::presets::{ProviderPreset, TokenUsage, extract_usage};
 use crate::store::{NewEvent, Store};
@@ -149,16 +150,28 @@ impl Body for ProxyBody {
     }
 }
 
+/// The credential stored for the route. `rejected` is a login that its server no longer takes.
 pub(super) async fn load_route_auth_header(
     state: &HttpProxyState,
     route: &str,
     route_cfg: &RouteConfig,
-) -> Result<Option<(HeaderName, HeaderValue)>, String> {
+    rejected: Option<&[u8]>,
+) -> Result<Option<Credential>, String> {
     if route_cfg.parsed_kind() == Some(crate::config::RouteKind::Http) {
         return Ok(None);
     }
-    let read = stored_auth_header(state, route, route_cfg);
+    let read = stored_auth_header(state, route, route_cfg, rejected);
     while_unchanged(state, route, route_cfg, read).await
+}
+
+/// The same in place of `login`, which its server no longer takes.
+pub(super) async fn renewed_auth_header(
+    state: &HttpProxyState,
+    route: &str,
+    route_cfg: &RouteConfig,
+    login: Vec<u8>,
+) -> Result<Option<Credential>, String> {
+    load_route_auth_header(state, route, route_cfg, Some(&login)).await
 }
 
 /// What `read` gives, if the route has the URL of `route_cfg` both before and after it.
@@ -190,7 +203,8 @@ async fn stored_auth_header(
     state: &HttpProxyState,
     route: &str,
     route_cfg: &RouteConfig,
-) -> Result<Option<(HeaderName, HeaderValue)>, String> {
+    rejected: Option<&[u8]>,
+) -> Result<Option<Credential>, String> {
     let store = Store::open(&state.paths.db_file).map_err(|e| e.to_string())?;
     let acct = store
         .get_account(state.owner_id, route)
@@ -198,15 +212,14 @@ async fn stored_auth_header(
         .ok_or_else(|| format!("account '{route}' not configured"))?;
 
     if route_cfg.parsed_kind() == Some(crate::config::RouteKind::Oauth2) {
-        let token = state
+        let (token, login) = state
             .refresh
-            .get_or_refresh_bearer(
+            .bearer_and_source(
                 &state.paths.db_file,
                 &state.master_key,
                 acct.id,
-                route,
-                route_cfg.allows_loopback(),
-                false,
+                (route, route_cfg.allows_loopback()),
+                rejected,
             )
             .await
             .map_err(|e| e.to_string())?;
@@ -216,7 +229,10 @@ async fn stored_auth_header(
         );
         let hdr_val = HeaderValue::from_str(&format!("Bearer {}", token_str.as_str()))
             .map_err(|_| "invalid oauth2 access token header".to_owned())?;
-        return Ok(Some((http::header::AUTHORIZATION, hdr_val)));
+        return Ok(Some(Credential {
+            header: (http::header::AUTHORIZATION, hdr_val),
+            login: Some(login),
+        }));
     }
 
     let sealed = store
@@ -234,7 +250,7 @@ async fn stored_auth_header(
         .map_err(|_| "invalid auth header name".to_owned())?;
     let hdr_val = HeaderValue::from_str(&format!("{}{}", api_key.header_prefix, api_key.value))
         .map_err(|_| "invalid auth header value".to_owned())?;
-    Ok(Some((hdr_name, hdr_val)))
+    Ok(Some((hdr_name, hdr_val).into()))
 }
 
 pub(crate) fn extract_sse_usage_incremental(
@@ -606,19 +622,19 @@ mod tests {
             UserConfig::load(&paths.config_file).unwrap().routes["web"].clone()
         };
         let old = add("https://old.example");
-        let header = load_route_auth_header(&state, "web", &old).await;
+        let header = load_route_auth_header(&state, "web", &old, None).await;
         assert!(header.unwrap().is_some());
         let new = add("https://new.example");
-        let refused = load_route_auth_header(&state, "web", &old)
+        let refused = load_route_auth_header(&state, "web", &old, None)
             .await
             .unwrap_err();
         assert!(refused.contains("changed during the request"), "{refused}");
-        let header = load_route_auth_header(&state, "web", &new).await;
+        let header = load_route_auth_header(&state, "web", &new, None).await;
         assert!(header.unwrap().is_some());
         // The URL changes after the first look at it, and before the key is read.
         let read = async {
             add("https://newer.example");
-            stored_auth_header(&state, "web", &new).await
+            stored_auth_header(&state, "web", &new, None).await
         };
         let refused = while_unchanged(&state, "web", &new, read)
             .await

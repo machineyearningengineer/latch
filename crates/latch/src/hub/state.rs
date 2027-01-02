@@ -33,6 +33,7 @@ use crate::hub::roles::{RevokeReport, revoke_principal_cascade, sync_config_prin
 use crate::hub::spake2::PairingRegistry;
 use crate::hub::webhooks::HubEventBus;
 use crate::open_limit::OpenLimit;
+use crate::pipe::renewing::Credential;
 use crate::pipe::tunnel::RevocationNotice;
 use crate::presets::PresetRegistry;
 use crate::store::Store;
@@ -564,17 +565,20 @@ impl HubState {
 
     /// Resolves upstream auth header `(name, value)` for a Hub route, supporting
     /// per-user/Hub sealed secrets, `secret_env`, `github-app`, and `oidc` STS exchange.
-    /// An OIDC route is resolved for `lease` and never also uses a stored secret.
+    /// An OIDC route is resolved for `lease` and never also uses a stored secret. `rejected` is a
+    /// login that the upstream no longer takes.
     pub async fn resolve_upstream_auth(
         &self,
         route_cfg: &crate::hub::config::HubRouteConfig,
         account: Option<&crate::store::AccountRow>,
         lease: &crate::oidc::LeaseContext,
-    ) -> Result<Option<(http::HeaderName, http::HeaderValue)>, String> {
+        rejected: Option<&[u8]>,
+    ) -> Result<Option<Credential>, String> {
         if let Some(oidc_cfg) = route_cfg.oidc_exchange.as_ref() {
-            return self
+            let header = self
                 .oidc_upstream_auth(route_cfg, oidc_cfg, account, lease)
-                .await;
+                .await?;
+            return Ok(header.map(Credential::from));
         }
         let hdr_name_str = route_cfg.auth_header.as_deref().unwrap_or("authorization");
         let prefix = route_cfg.auth_prefix.as_deref().unwrap_or("Bearer ");
@@ -584,15 +588,14 @@ impl HubState {
         // 1. Sealed per-user or Hub account secret in SQLite (OAuth2, ApiKeySecret JSON, or raw secret).
         if let Some(acct) = account {
             if acct.parsed_kind() == Some(crate::config::RouteKind::Oauth2) {
-                let token = self
+                let (token, login) = self
                     .refresh
-                    .get_or_refresh_bearer(
+                    .bearer_and_source(
                         &self.db_path,
                         &self.master_key,
                         acct.id,
-                        &route_cfg.key,
-                        route_cfg.allow_loopback,
-                        false,
+                        (&route_cfg.key, route_cfg.allow_loopback),
+                        rejected,
                     )
                     .await
                     .map_err(|e| e.to_string())?;
@@ -603,7 +606,10 @@ impl HubState {
                 let mut val = http::HeaderValue::from_str(&format!("Bearer {}", tok_str.as_str()))
                     .map_err(|_| "invalid oauth2 header value".to_owned())?;
                 val.set_sensitive(true);
-                return Ok(Some((http::header::AUTHORIZATION, val)));
+                return Ok(Some(Credential {
+                    header: (http::header::AUTHORIZATION, val),
+                    login: Some(login),
+                }));
             }
             let store = Store::open(&self.db_path).map_err(|e| e.to_string())?;
             if let Ok(Some(row)) = store.get_secret(acct.id) {
@@ -622,7 +628,7 @@ impl HubState {
                     ))
                     .map_err(|_| "invalid api-key header value".to_owned())?;
                     val.set_sensitive(true);
-                    return Ok(Some((name, val)));
+                    return Ok(Some((name, val).into()));
                 }
                 // An older version could store one as a key.
                 if OAuthTokenSet::is_in(raw.as_slice()) {
@@ -636,7 +642,7 @@ impl HubState {
                 let mut val = http::HeaderValue::from_str(&format!("{prefix}{secret_str}"))
                     .map_err(|_| "invalid header value".to_owned())?;
                 val.set_sensitive(true);
-                return Ok(Some((hdr_name, val)));
+                return Ok(Some((hdr_name, val).into()));
             }
         }
 
@@ -650,7 +656,7 @@ impl HubState {
             let mut val = http::HeaderValue::from_str(&format!("{prefix}{tok}"))
                 .map_err(|_| "invalid header value".to_owned())?;
             val.set_sensitive(true);
-            return Ok(Some((hdr_name, val)));
+            return Ok(Some((hdr_name, val).into()));
         }
 
         // 3. Optional Hub server-side `secret_env` (never exposed to Edge or agents).
@@ -661,7 +667,7 @@ impl HubState {
             let mut val = http::HeaderValue::from_str(&format!("{prefix}{val_str}"))
                 .map_err(|_| "invalid header value".to_owned())?;
             val.set_sensitive(true);
-            return Ok(Some((hdr_name, val)));
+            return Ok(Some((hdr_name, val).into()));
         }
 
         Ok(None)

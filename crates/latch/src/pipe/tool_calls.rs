@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use http::{HeaderMap, StatusCode};
 use latch_kernel::{
     AuthorizeError, EvalContext, HttpMethod, Policy, RequestFrame, RequestTarget, RouteKey,
     ToolAnnotations, VerifiedLease, authorize_hop, brand::APP_NAME,
@@ -23,9 +23,10 @@ use crate::custody::http::validate_outbound_url;
 use crate::pipe::mcp::UngatedCalls;
 use crate::pipe::mcp::http::list_tools_at;
 use crate::pipe::mcp::protocol::McpToolDef;
+use crate::pipe::renewing::Credential;
 use crate::tool_rules::ToolRules;
 use crate::upstream::AuthorizedHttpClient;
-pub(crate) use message::{Care, Looks, ToolCall, looks};
+pub(crate) use message::{Care, Looks, ToolCall, looks, mcp_read};
 
 /// Why a call was not sent, as its sender is told.
 pub(crate) type Refused = (StatusCode, String);
@@ -37,7 +38,23 @@ const LIST_TTL: Duration = Duration::from_secs(60);
 /// query are part of the address, as they may name another server.
 const MAX_LISTS: usize = 16;
 
-type Tools = Result<Arc<Vec<McpToolDef>>, Refused>;
+type Tools = Result<Arc<Vec<McpToolDef>>, NotListed>;
+
+#[derive(Clone)]
+struct NotListed {
+    why: Refused,
+    /// The server no longer takes the login.
+    rejected: bool,
+}
+
+impl From<Refused> for NotListed {
+    fn from(why: Refused) -> Self {
+        Self {
+            why,
+            rejected: false,
+        }
+    }
+}
 
 /// The tool lists a proxy has read.
 #[derive(Default)]
@@ -56,7 +73,7 @@ pub(crate) struct Upstream<'a> {
     pub(crate) route: &'a str,
     pub(crate) client: &'a AuthorizedHttpClient,
     pub(crate) url: Url,
-    pub(crate) auth: Option<(HeaderName, HeaderValue)>,
+    pub(crate) auth: Option<Credential>,
     pub(crate) allow_loopback: bool,
 }
 
@@ -70,11 +87,32 @@ impl Upstream<'_> {
 }
 
 impl ToolLists {
-    /// The tools listed where the call goes.
-    async fn read(&self, from: &Upstream<'_>) -> Tools {
+    /// The tools listed where the call goes, and whether its login was renewed for that: `renew`
+    /// gives the same with a login in place of the rejected one.
+    pub(crate) async fn read<'a, Renewing>(
+        &self,
+        from: Upstream<'a>,
+        renew: impl FnOnce(Vec<u8>) -> Renewing,
+    ) -> Result<(Arc<Vec<McpToolDef>>, bool), Refused>
+    where
+        Renewing: Future<Output = Result<Upstream<'a>, Refused>>,
+    {
+        let not_listed = match self.list(&from).await {
+            Ok(tools) => return Ok((tools, false)),
+            Err(e) => e,
+        };
+        let login = from.auth.and_then(|auth| auth.login);
+        let Some(login) = login.filter(|_| not_listed.rejected) else {
+            return Err(not_listed.why);
+        };
+        let tools = self.list(&renew(login).await?).await;
+        tools.map(|tools| (tools, true)).map_err(|e| e.why)
+    }
+
+    async fn list(&self, from: &Upstream<'_>) -> Tools {
         let asked = Instant::now();
-        let (name, value) = (from.auth.as_ref()).map_or(("", &b""[..]), |(name, value)| {
-            (name.as_str(), value.as_bytes())
+        let (name, value) = (from.auth.as_ref()).map_or(("", &b""[..]), |auth| {
+            (auth.header.0.as_str(), auth.header.1.as_bytes())
         });
         let hash = |parts: &[&[u8]]| {
             let mut all = blake3::Hasher::new();
@@ -92,7 +130,7 @@ impl ToolLists {
             let others = lists.values().filter(|l| l.route == route).count();
             if others >= MAX_LISTS && !lists.contains_key(&key) {
                 let why = "the call was not sent: this route was called at too many addresses within a minute";
-                return Err((StatusCode::TOO_MANY_REQUESTS, why.to_owned()));
+                return Err((StatusCode::TOO_MANY_REQUESTS, why.to_owned()).into());
             }
             let listing = lists.entry(key).or_insert_with(|| Listing {
                 route,
@@ -119,10 +157,14 @@ impl Upstream<'_> {
         validate_outbound_url(&self.url, self.allow_loopback)
             .await
             .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
-        let tools = list_tools_at(self.client, &self.url, self.auth.as_ref()).await;
-        tools.map(Arc::new).map_err(|e| {
+        let auth = self.auth.as_ref().map(|auth| &auth.header);
+        let tools = list_tools_at(self.client, &self.url, auth).await;
+        tools.map(Arc::new).map_err(|(e, rejected)| {
             let why = format!("the call was not sent: the tools there can't be listed: {e}");
-            (StatusCode::BAD_GATEWAY, why)
+            NotListed {
+                why: (StatusCode::BAD_GATEWAY, why),
+                rejected,
+            }
         })
     }
 }
@@ -182,17 +224,15 @@ impl Caller<'_> {
         Ok(Some(call))
     }
 
-    /// Judges a call by what its server says of the tool. The caller has authorized the request
-    /// that carries it.
-    pub(crate) async fn judge(
+    /// Judges a call by what its server says of the tool, in the list `tools`. The caller has
+    /// authorized the request that carries it.
+    pub(crate) fn judge(
         &self,
         call: &ToolCall,
         rules: &ToolRules,
         ungated: &UngatedCalls,
-        lists: &ToolLists,
-        to: &Upstream<'_>,
+        tools: &[McpToolDef],
     ) -> Result<(), Refused> {
-        let tools = lists.read(to).await?;
         let (route, tool) = (self.route, call.tool.as_str());
         let mut listed = tools.iter().filter(|t| t.name == tool);
         let (Some(def), None) = (listed.next(), listed.next()) else {

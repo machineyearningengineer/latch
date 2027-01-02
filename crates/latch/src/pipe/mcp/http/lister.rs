@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use http::header::CONTENT_TYPE;
-use http::{HeaderName, HeaderValue};
+use http::{HeaderName, HeaderValue, StatusCode};
 use serde_json::{Value, json};
 use url::Url;
 
@@ -28,15 +28,17 @@ struct Lister<'a> {
     session: Option<String>,
     version: String,
     next_id: u64,
+    /// Whether the server answered that the credential is not one it takes.
+    rejected: bool,
 }
 
 /// Lists every tool at `url`, in a session of its own. The caller has checked that requests may
-/// go there.
+/// go there. An error comes with whether the server rejected the credential.
 pub(crate) async fn list_tools_at(
     client: &AuthorizedHttpClient,
     url: &Url,
     auth: Option<&(HeaderName, HeaderValue)>,
-) -> Result<Vec<McpToolDef>, McpError> {
+) -> Result<Vec<McpToolDef>, (McpError, bool)> {
     let secrets = Secrets::of(url, auth.map(|(_, value)| value));
     let mut lister = Lister {
         client,
@@ -45,6 +47,7 @@ pub(crate) async fn list_tools_at(
         session: None,
         version: DEFAULT_INIT_PROTOCOL_VERSION.to_owned(),
         next_id: first_request_id(),
+        rejected: false,
     };
     let listing = tokio::time::timeout(LISTING, lister.all(&secrets)).await;
     listing
@@ -52,7 +55,7 @@ pub(crate) async fn list_tools_at(
             let secs = LISTING.as_secs();
             Err(McpError::Transport(format!("no tool list within {secs}s")))
         })
-        .map_err(|e| secrets.scrub_error(e))
+        .map_err(|e| (secrets.scrub_error(e), lister.rejected))
 }
 
 impl Lister<'_> {
@@ -98,6 +101,7 @@ impl Lister<'_> {
         self.next_id += 1;
         let mut resp = self.post(message, Some(id), params).await?;
         let status = resp.status();
+        self.rejected = status == StatusCode::UNAUTHORIZED;
         let header = |name: &str| {
             let value = resp.headers().get(name).and_then(|v| v.to_str().ok());
             value.map(str::to_owned)
