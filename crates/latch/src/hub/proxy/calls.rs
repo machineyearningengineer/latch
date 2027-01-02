@@ -38,6 +38,8 @@ impl Sender<'_> {
 
     /// The call in a request, if it is one.
     pub(super) fn read(&self, request: &Carrier<'_>) -> Result<Option<ToolCall>, Refused> {
+        // What can't be sent is refused before anyone is asked to approve it.
+        join_url(self.route.as_str(), &self.route_cfg.url, "/", request.query)?;
         let (rules, care) = (
             self.route_cfg.tool_rules(),
             tool_rules::care(self.route_cfg),

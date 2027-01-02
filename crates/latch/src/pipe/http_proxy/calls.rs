@@ -41,6 +41,10 @@ pub(super) fn read(
     let Some(route_cfg) = cfg.routes.get(route.as_str()) else {
         return Ok(None);
     };
+    // What can't be sent is refused before anyone is asked to approve it.
+    if let Some(base) = &route_cfg.url {
+        join_url(route.as_str(), base, "/", request.query)?;
+    }
     let rules = route_cfg.tool_rules();
     let care = if named || rules.name_tools() || route_cfg.is_mcp() {
         Care::Strict

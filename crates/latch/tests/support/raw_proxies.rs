@@ -4,11 +4,11 @@
 
 use std::path::{Path, PathBuf};
 
-use http::Method;
+use http::{Method, Response};
 use latch::pipe::http_proxy::ProxyBody;
 use serde_json::{Value, json};
 
-use super::paired::{Paired, ask};
+use super::paired::{Paired, answer, ask};
 use super::raw_mcp::{Laptop, Server};
 
 /// What an agent sends its requests to. Both hold a call to the same rules.
@@ -65,6 +65,17 @@ impl Proxy {
         }
         let (status, text) = ask(&mut team.dial().await, request).await;
         (status.as_u16(), text)
+    }
+
+    /// What a `GET` of `path` is answered, not followed if it is a redirect.
+    pub async fn get(&self, path: &str) -> Response<String> {
+        let team = match self {
+            Self::Laptop(laptop) => return laptop.get(path).await,
+            Self::Hub(team) => team,
+        };
+        let at = format!("/v1/up/mcp{path}");
+        let request = team.signed(&team.lease, "GET", &at, ProxyBody::full(""));
+        answer(&mut team.dial().await, request).await
     }
 
     pub async fn post(&self, body: &str) -> (u16, String) {
