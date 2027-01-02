@@ -3,29 +3,26 @@
 All notable changes to `latch` are documented here. This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+
+### Added
+- `latch add <service>` adds a listed MCP server and signs in to it. Exa, Parallel and Context.dev come with latch. `latch add ai.exa/exa` takes one from the MCP Registry, and files in `~/.latch/services/` are your own list. `--as <name>` adds a second account. The route is a copy, so the list can be changed or deleted without touching it. Unless the service comes with latch, a person has to agree to its address first. latch signs in where it said, with the scopes it said. Names and flags that stored a key before still do. See [Add a listed service](docs/AGENT-SETUP.md#add-a-listed-service).
+- `latch mcp export` prints your remote MCP servers as `mcpServers` JSON for other clients, without keys or logins. A URL that could hold a key is left out, unless you name its route with `--include`.
+- With `LATCH_NO_OPEN=1` set, `latch login`, `latch add <service>` and `latch add --web` print their link and open no browser. Without it nothing changes.
+- When a saved login ends and only a new sign-in helps, the paired phone says so once: which route, on which machine, why, and the command to run. Before, only the agent, the log and `latch doctor` said it. It goes away once you sign in again, or the login is renewed, revoked or moved. If no daemon ran when the login ended, the phone hears of it when one starts. A login without a refresh token is told only once its access token's time is up: a server that turns down one call says too little. A Hub tells its owner the same of the logins it shares, not of a member's own.
+
+### Changed
+- **After `latch home`, agents keep the servers that run on their own machine.** A `stdio` route, or an `http` route to loopback, without a login or key is used beside home's routes, through the same `latch mcp serve`, `list` and `call`, and also while home is down. This machine's own rules and approvals hold for it. `latch home move` leaves such routes where they are and says so. Before, it moved them, and the ones on a machine away from home were not used. If home has a route of the same name, home's is used and latch says so. A script runs on one of the two machines. See [What runs on this machine](docs/HOME.md#what-runs-on-this-machine).
+
 ### Fixed
 - A login is kept when latch can't read what the provider says of a new token besides the token itself, such as its life or scope. Before, such a refresh failed after the provider had used up the old refresh token, so the login was lost. A life written as `"3600"` or `3600.0` is now read, an absurdly long one no longer makes a token look expired, and an empty new refresh token no longer replaces the stored one.
 - A Hub workload whose `ttl_secs` is too large to count gets the default of 15 minutes.
 - A login that its server no longer takes is now renewed for requests through a Hub and the laptop's HTTP proxy too, as it was for `latch mcp`. Before, a login whose end was not known, or that ended early, failed there until someone signed in again. The rejected request is sent once more if it only reads: a `GET`, `HEAD` or `OPTIONS`, or an MCP request such as `tools/list`. Any other is not sent twice, as the server may have acted on it. Requests rejected together share one renewal.
 - A route whose URL has a query, such as `https://mcp.exa.ai/mcp?login`, is asked at the right address through the laptop's HTTP proxy and a Hub. Before, the request's path was put after the query. A request that sets one of the URL's own parameters again is refused with 400, as the server could take either. An error about a server that can't be reached no longer shows the route's URL, as its query may hold a key.
 - A tool call whose login was rejected and then renewed now says so, and that the call can be tried again. Before, `latch mcp` asked for a new login there, with exit code 10. The exit code is now 1.
-
-### Changed
-- **After `latch home`, agents keep the servers that run on their own machine.** A `stdio` route, or an `http` route to loopback, without a login or key is used beside home's routes, through the same `latch mcp serve`, `list` and `call`, and also while home is down. This machine's own rules and approvals hold for it. `latch home move` leaves such routes where they are and says so. Before, it moved them, and the ones on a machine away from home were not used. If home has a route of the same name, home's is used and latch says so. A script runs on one of the two machines. See [What runs on this machine](docs/HOME.md#what-runs-on-this-machine).
-
-### Added
-- `latch add <service>` adds a listed MCP server and signs in to it. Exa, Parallel and Context.dev come with latch. `latch add ai.exa/exa` takes one from the MCP Registry, and files in `~/.latch/services/` are your own list. `--as <name>` adds a second account. The route is a copy, so the list can be changed or deleted without touching it. Unless the service comes with latch, a person has to agree to its address first. latch signs in where it said, with the scopes it said. Names and flags that stored a key before still do. See [Add a listed service](docs/AGENT-SETUP.md#add-a-listed-service).
-- `latch mcp export` prints your remote MCP servers as `mcpServers` JSON for other clients, without keys or logins. A URL that could hold a key is left out, unless you name its route with `--include`.
-- With `LATCH_NO_OPEN=1` set, `latch login`, `latch add <service>` and `latch add --web` print their link and open no browser. Without it nothing changes.
-
-### Fixed
 - `latch login` refuses a sign-in address that is not a web page or that has a conflicting sign-in request in it already, rather than open it. It limits the size of a sign-in server's answers, and connects to the address it checked.
 - `events/list` has the events of home's servers too, also if this machine has no route of that name.
 - An MCP session belongs to the URL it was opened at. A route that gets another URL opens a new one.
 - An error about `config.toml` says where in the file it is, without repeating the line.
-
-### Added
-- When a saved login ends and only a new sign-in helps, the paired phone says so once: which route, on which machine, why, and the command to run. Before, only the agent, the log and `latch doctor` said it. It goes away once you sign in again, or the login is renewed, revoked or moved. If no daemon ran when the login ended, the phone hears of it when one starts. A login without a refresh token is told only once its access token's time is up: a server that turns down one call says too little. A Hub tells its owner the same of the logins it shares, not of a member's own.
 
 ## [0.5.0] - 2027-01-01
 
