@@ -8,7 +8,8 @@ mod serve_env;
 use serve_env::Env;
 
 /// Runs latch in the test's own folder, with no variable of the caller's but `PATH`. If a
-/// command here ever does more than it should, it finds no daemon, Hub or key of the developer's.
+/// command here ever does more than it should, it finds no daemon, Hub, key or browser of the
+/// developer's.
 fn latch(env: &Env, args: &[&str]) -> std::process::Output {
     let vars = |name: &str, dir: &str| (format!("LATCH_{name}"), env.tmp.join(dir));
     std::process::Command::new(env.bin)
@@ -16,6 +17,7 @@ fn latch(env: &Env, args: &[&str]) -> std::process::Output {
         .current_dir(&env.tmp)
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("LATCH_NO_OPEN", "1")
         .env("HOME", &env.tmp)
         .env("XDG_RUNTIME_DIR", &env.tmp)
         .env("TMPDIR", &env.tmp)

@@ -3,7 +3,7 @@
 //! `against_a_real_provider` does it once with a real provider, in a folder of its own:
 //!
 //! ```text
-//! cargo test --workspace --test refresh_e2e -- --ignored --nocapture against_a_real_provider
+//! LATCH_NO_OPEN=0 cargo test --workspace --test refresh_e2e -- --ignored --nocapture against_a_real_provider
 //! ```
 //!
 //! It opens the browser for one sign-in, at AWS unless `LATCH_LIVE_URL` names another MCP server,

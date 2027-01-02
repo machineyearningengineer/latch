@@ -10,6 +10,7 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 ### Added
 - `latch add <service>` adds a listed MCP server and signs in to it. Exa, Parallel and Context.dev come with latch. `latch add ai.exa/exa` takes one from the MCP Registry, and files in `~/.latch/services/` are your own list. `--as <name>` adds a second account. The route is a copy, so the list can be changed or deleted without touching it. Unless the service comes with latch, a person has to agree to its address first. latch signs in where it said, with the scopes it said. Names and flags that stored a key before still do. See [Add a listed service](docs/AGENT-SETUP.md#add-a-listed-service).
 - `latch mcp export` prints your remote MCP servers as `mcpServers` JSON for other clients, without keys or logins. A URL that could hold a key is left out, unless you name its route with `--include`.
+- With `LATCH_NO_OPEN=1` set, `latch login`, `latch add <service>` and `latch add --web` print their link and open no browser. Without it nothing changes.
 
 ### Fixed
 - `latch login` refuses a sign-in address that is not a web page or that has a conflicting sign-in request in it already, rather than open it. It limits the size of a sign-in server's answers, and connects to the address it checked.

@@ -35,7 +35,8 @@ if os.path.exists(machine + "/down"):
     sys.stderr.write("ssh: connect to host port 22: Connection refused\n")
     sys.exit(255)
 env = {"HOME": machine, "PATH": root + "/bin:/usr/bin:/bin", "LATCH_HOME": machine + "/s",
-       "LATCH_MASTER_KEY_FILE": machine + "/k", "LATCH_HTTP_PORT": "0"}
+       "LATCH_MASTER_KEY_FILE": machine + "/k", "LATCH_HTTP_PORT": "0",
+       "LATCH_NO_OPEN": "1"}
 if os.path.exists(machine + "/restricted"):
     command = "latch home serve"
 print("Welcome. {not json}", flush=True)
@@ -435,6 +436,7 @@ impl Net {
             .env("LATCH_HOME", dir.join("s"))
             .env("LATCH_MASTER_KEY_FILE", dir.join("k"))
             .env("LATCH_HTTP_PORT", "0")
+            .env("LATCH_NO_OPEN", "1")
             .current_dir(&self.root);
         command
     }

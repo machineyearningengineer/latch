@@ -541,6 +541,7 @@ fn in_terminal(
     let command = format!("{} {args}", env.bin);
     script.args(["-qec", &command, "/dev/null"]).env_clear();
     script.env("PATH", "/usr/bin:/bin");
+    script.env("LATCH_NO_OPEN", "1");
     script
         .env(Env::home_key(), &env.state)
         .env(Env::key_env(), &env.key);
