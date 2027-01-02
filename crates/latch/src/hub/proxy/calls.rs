@@ -10,6 +10,7 @@ use crate::hub::obo::{ResolvedIdentity, resolve_account_for_identity};
 use crate::hub::state::HubState;
 use crate::hub::{push_url, tool_rules};
 use crate::pipe::http_proxy::helpers::wait_ended;
+use crate::pipe::renewing::Rejected;
 use crate::pipe::tool_calls::{Caller, Carrier, Refused, ToolCall, Upstream};
 use crate::store::Store;
 use crate::upstream::join_url;
@@ -48,20 +49,21 @@ impl Sender<'_> {
         Ok(call)
     }
 
-    /// Judges the call that an authorized request carries, unless the lease ends first.
+    /// Judges the call that an authorized request carries, unless the lease ends first, and says
+    /// what to do if the server rejects it.
     pub(super) async fn judge(
         &self,
         hop: &AuthorizedHop<'_>,
         call: &ToolCall,
-    ) -> Result<(), Refused> {
+    ) -> Result<Rejected, Refused> {
         let state = self.state;
         let judged = async {
-            let to = self.upstream(hop).await?;
+            let to = self.upstream(hop, None).await?;
+            let renew = |login: Vec<u8>| async move { self.upstream(hop, Some(&login)).await };
+            let (tools, renewed) = state.tool_lists.read(to, renew).await?;
             let (rules, ungated) = (self.route_cfg.tool_rules(), &state.gates.ungated);
-            let caller = self.caller();
-            caller
-                .judge(call, &rules, ungated, &state.tool_lists, &to)
-                .await
+            self.caller().judge(call, &rules, ungated, &tools)?;
+            Ok(Rejected::for_call(renewed))
         };
         let mut epoch: watch::Receiver<u64> = state.revoke_epoch_tx.subscribe();
         let root = self.lease.root_lease_id().0;
@@ -75,7 +77,11 @@ impl Sender<'_> {
         }
     }
 
-    async fn upstream(&self, hop: &AuthorizedHop<'_>) -> Result<Upstream<'_>, Refused> {
+    async fn upstream(
+        &self,
+        hop: &AuthorizedHop<'_>,
+        rejected: Option<&[u8]>,
+    ) -> Result<Upstream<'_>, Refused> {
         let (state, route_cfg, key) = (self.state, self.route_cfg, self.route.as_str());
         let path = match &hop.frame().target {
             RequestTarget::Http { path, .. } => path.as_str(),
@@ -95,7 +101,7 @@ impl Sender<'_> {
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let lease = crate::oidc::lease_context(self.lease, self.lineage, self.lease.jti().0);
         let auth = state
-            .resolve_upstream_auth(route_cfg, account.as_ref(), &lease)
+            .resolve_upstream_auth(route_cfg, account.as_ref(), &lease, rejected)
             .await
             .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
         push_url::check_unchanged(state, route_cfg)

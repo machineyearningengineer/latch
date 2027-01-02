@@ -84,47 +84,53 @@ impl RefreshCoordinator {
         allow_loopback: bool,
         force: bool,
     ) -> Result<SecretBytes, CustodyError> {
+        let rejected = if force {
+            let store = Store::open(db_path)?;
+            match store.get_secret(account_id)? {
+                Some(row) => Some(row.ciphertext),
+                // On its way to another machine: the same one is back if the move is refused.
+                None => store.fence_of(account_id)?.map(|fence| fence.ciphertext),
+            }
+        } else {
+            None
+        };
+        let route = (route_key, allow_loopback);
         let (token, _) = self
-            .bearer_and_source(
-                db_path,
-                master_key,
-                account_id,
-                route_key,
-                allow_loopback,
-                force,
-            )
+            .bearer_and_source(db_path, master_key, account_id, route, rejected.as_deref())
             .await?;
         Ok(token)
     }
 
     /// As [`Self::get_or_refresh_bearer`], with the stored secret, sealed, the token came from:
-    /// what tells this credential from one stored after it.
+    /// what tells this credential from one stored after it. `rejected` is the one that the server
+    /// no longer takes. All who were rejected with it share one refresh, however late they ask.
     pub async fn bearer_and_source(
         &self,
         db_path: &Path,
         master_key: &MasterKey,
         account_id: [u8; 16],
-        route_key: &str,
-        allow_loopback: bool,
-        force: bool,
+        (route_key, allow_loopback): (&str, bool),
+        rejected: Option<&[u8]>,
     ) -> Result<(SecretBytes, Vec<u8>), CustodyError> {
-        // Fast path without taking refresh lock if token is still fresh and not forced.
-        let observed_gen = {
+        let usable = |row: &SealedSecretRow, tokens: &OAuthTokenSet| {
+            rejected != Some(row.ciphertext.as_slice()) && !is_expiring(tokens, now_unix_ms())
+        };
+        // Fast path without taking refresh lock if token is still fresh and was not rejected.
+        {
             let store = Store::open(db_path)?;
             match store.get_secret(account_id)? {
                 Some(row) => {
                     let tokens = decode_tokens(master_key, account_id, &row.ciphertext)?;
-                    if !force && !is_expiring(&tokens, now_unix_ms()) {
+                    if usable(&row, &tokens) {
                         let token = SecretBytes::from_vec(tokens.access_token.into_bytes());
                         return Ok((token, row.ciphertext));
                     }
-                    row.generation
                 }
                 // On its way to another machine: once the move ends, it may be back.
-                None if store.fence_of(account_id)?.is_some() => i64::MAX,
+                None if store.fence_of(account_id)?.is_some() => {}
                 None => return Err(no_token(&store, account_id, route_key)),
             }
-        };
+        }
 
         // A caller dropped while it waits for either lock, as when an agent cancels its call,
         // asks for no refresh.
@@ -139,7 +145,7 @@ impl RefreshCoordinator {
                 return Err(no_token(&store, account_id, route_key));
             };
             let tokens = decode_tokens(master_key, account_id, &row.ciphertext)?;
-            if (row.generation > observed_gen || !force) && !is_expiring(&tokens, now_unix_ms()) {
+            if usable(&row, &tokens) {
                 let token = SecretBytes::from_vec(tokens.access_token.into_bytes());
                 return Ok((token, row.ciphertext));
             }

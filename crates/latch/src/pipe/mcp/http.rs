@@ -203,7 +203,7 @@ impl HttpMcpClient {
                 db_path,
                 master_key,
                 (owner_id, route_key, cfg, allow_loopback),
-                false,
+                None,
             )
             .await?;
         validate_outbound_url(&url, allow_loopback).await?;
@@ -260,16 +260,22 @@ impl HttpMcpClient {
                                 route_key,
                                 cfg,
                                 allow_loopback,
-                                true,
+                                to.standing.secret.as_deref(),
                             )
                             .await;
-                        // The call's answer stands: a failed refresh only means the next call
-                        // asks again. Why it failed says more than that a login is needed.
-                        if let Err(err @ (McpError::Custody(_) | McpError::Store(_))) = refreshed {
-                            return Err(err);
+                        // Not resent: the refresh readies the next call, and the agent learns to
+                        // try again, or why there was none.
+                        match refreshed {
+                            Ok(_) => {
+                                let route_key = route_key.to_owned();
+                                return Err(CustodyError::Renewed { route_key }.into());
+                            }
+                            Err(err @ (McpError::Custody(_) | McpError::Store(_))) => {
+                                return Err(err);
+                            }
+                            Err(_) => {}
                         }
                     }
-                    // Not resent: the refresh readies the next call, and the agent learns to log in.
                     return Err(McpError::Unauthorized);
                 }
                 Err(McpError::Unauthorized) if attempt == 0 && cfg.kind == "oauth2" => {
@@ -281,7 +287,7 @@ impl HttpMcpClient {
                             route_key,
                             cfg,
                             allow_loopback,
-                            true,
+                            to.standing.secret.as_deref(),
                         )
                         .await?;
                 }
@@ -385,11 +391,11 @@ impl HttpMcpClient {
         route_key: &str,
         cfg: &RouteConfig,
         allow_loopback: bool,
-        force_refresh: bool,
+        rejected: Option<&[u8]>,
     ) -> Result<Option<HeaderValue>, McpError> {
         let route = (owner_id, route_key, cfg, allow_loopback);
         let (header, _) = self
-            .resolve_bearer(db_path, master_key, route, force_refresh)
+            .resolve_bearer(db_path, master_key, route, rejected)
             .await?;
         Ok(header)
     }
@@ -400,7 +406,7 @@ impl HttpMcpClient {
         db_path: &Path,
         master_key: &MasterKey,
         (owner_id, route_key, cfg, allow_loopback): ([u8; 16], &str, &RouteConfig, bool),
-        force_refresh: bool,
+        rejected: Option<&[u8]>,
     ) -> Result<(Option<HeaderValue>, Option<Vec<u8>>), McpError> {
         if cfg.kind != "oauth2" {
             return Ok((None, None));
@@ -421,9 +427,8 @@ impl HttpMcpClient {
                 db_path,
                 master_key,
                 acct.id,
-                route_key,
-                allow_loopback,
-                force_refresh,
+                (route_key, allow_loopback),
+                rejected,
             )
             .await?;
         // A login stored for another URL is stored once this route has ended, so one read before

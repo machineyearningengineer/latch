@@ -40,6 +40,8 @@ pub struct Seen {
     pub path: String,
     pub body: String,
     pub raw: Vec<u8>,
+    /// What it sent as `authorization`.
+    pub auth: String,
 }
 
 /// An MCP server on loopback. Anything that is not an MCP message it knows gets `plain`.
@@ -50,6 +52,31 @@ pub struct Server {
     pub listed: Arc<Mutex<Value>>,
     /// How the server answers `tools/list`.
     pub listing: Arc<Mutex<Listing>>,
+    /// Whom it lets in, if not everyone.
+    pub door: Arc<Mutex<Option<Door>>>,
+}
+
+/// A server that wants a login, and the provider that renews it at `/token`. Each refresh token
+/// works once, and only the newest access token is let in.
+#[derive(Clone, Debug, Default)]
+pub struct Door {
+    /// The number of the newest tokens, `at-N` and `rt-N`. The first login has 0.
+    pub issued: u32,
+    /// The newest access token is let in no more, until the login is renewed.
+    pub ended: bool,
+    /// Lets no one in, whatever they bring.
+    pub shut: bool,
+    /// Renews no login.
+    pub no_renewal: bool,
+    pub renewal_takes: Duration,
+    /// Says that its refusal is longer than what it sends.
+    pub breaks_off: bool,
+    /// How long it takes to refuse each request in turn.
+    pub refuses_after: std::collections::VecDeque<Duration>,
+    /// The refresh tokens it was sent.
+    pub refreshes: Vec<String>,
+    /// The tools listed once a login was renewed, if others than before.
+    pub then_lists: Option<Value>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -71,6 +98,7 @@ impl Server {
             seen: Arc::default(),
             listed: Arc::new(Mutex::new(tools())),
             listing: Arc::default(),
+            door: Arc::default(),
         };
         let shared = server.clone();
         tokio::spawn(async move {
@@ -93,12 +121,42 @@ impl Server {
     async fn answer(&self, req: Request<Incoming>) -> Response<ProxyBody> {
         let (head, body) = req.into_parts();
         let body = body.collect().await.unwrap().to_bytes();
+        if head.uri.path() == "/token" {
+            let (answer, wait) = (self.renew(&body), self.door.lock().unwrap().clone());
+            tokio::time::sleep(wait.unwrap().renewal_takes).await;
+            return answer;
+        }
+        let auth = head.headers.get("authorization");
+        let auth = auth.map_or("", |v| v.to_str().unwrap()).to_owned();
         self.seen.lock().unwrap().push(Seen {
             method: head.method.to_string(),
             path: head.uri.to_string(),
             body: String::from_utf8_lossy(&body).into_owned(),
             raw: body.to_vec(),
+            auth: auth.clone(),
         });
+        let refused = self.door.lock().unwrap().as_mut().and_then(|door| {
+            let newest = format!("Bearer at-{}", door.issued);
+            let out = door.shut || door.ended || auth != newest;
+            out.then(|| door.refuses_after.pop_front().unwrap_or_default())
+        });
+        if let Some(wait) = refused {
+            tokio::time::sleep(wait).await;
+            let breaks_off = self.door.lock().unwrap().as_ref().unwrap().breaks_off;
+            let mut out = Response::new(ProxyBody::full("who are you?"));
+            if breaks_off {
+                let (tx, rx) = tokio::sync::mpsc::channel(1);
+                let part = hyper::body::Frame::data("who".into());
+                tx.try_send(Ok(part)).unwrap();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let _ = tx.send(Err(std::io::Error::other("cut"))).await;
+                });
+                out = Response::new(ProxyBody::stream(rx));
+            }
+            *out.status_mut() = http::StatusCode::UNAUTHORIZED;
+            return out;
+        }
         let mut msg: Value = serde_json::from_slice(&body).unwrap_or_default();
         if msg["method"] == "tools/list" {
             let listing = *self.listing.lock().unwrap();
@@ -130,7 +188,35 @@ impl Server {
             .unwrap()
     }
 
-    /// Everything that reached it.
+    fn renew(&self, form: &[u8]) -> Response<ProxyBody> {
+        let mut door = self.door.lock().unwrap();
+        let door = door.as_mut().unwrap();
+        let sent = url::form_urlencoded::parse(form).find(|(k, _)| k == "refresh_token");
+        let sent = sent.unwrap().1.into_owned();
+        door.refreshes.push(sent.clone());
+        let (status, answer) = if door.no_renewal || sent != format!("rt-{}", door.issued) {
+            (400, json!({"error": "invalid_grant"}))
+        } else {
+            door.issued += 1;
+            door.ended = false;
+            if let Some(tools) = door.then_lists.take() {
+                *self.listed.lock().unwrap() = tools;
+            }
+            let (access, refresh) = (format!("at-{}", door.issued), format!("rt-{}", door.issued));
+            // It does not say how long they last.
+            (
+                200,
+                json!({"access_token": access, "refresh_token": refresh}),
+            )
+        };
+        Response::builder()
+            .status(status)
+            .header("content-type", "application/json")
+            .body(ProxyBody::full(answer.to_string()))
+            .unwrap()
+    }
+
+    /// Everything that reached it, but for refreshes.
     pub fn all(&self) -> Vec<Seen> {
         self.seen.lock().unwrap().clone()
     }

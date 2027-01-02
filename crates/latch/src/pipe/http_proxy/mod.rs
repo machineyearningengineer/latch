@@ -40,10 +40,11 @@ use crate::open_limit::Permit;
 use crate::pipe::http_proxy::helpers::{
     acting_for, current_eval_context, error_response, expired, extract_sse_usage_incremental,
     header_pairs, is_allowed_loopback_host, load_route_auth_header, parse_capability_route,
-    record_http_audit, send_last, unless_ended, wait_ended, wait_revoked,
+    record_http_audit, renewed_auth_header, send_last, unless_ended, wait_ended, wait_revoked,
 };
 use crate::pipe::http_proxy::leases::ActiveLease;
 use crate::pipe::http_proxy::stalled::{StreamExecutor, until_stalled};
+use crate::pipe::renewing::{self, Rejected};
 use crate::pipe::tool_calls::Carrier;
 use crate::presets::{TokenUsage, extract_usage};
 use crate::store::m2::BudgetScopeKind;
@@ -351,11 +352,11 @@ async fn handle_request(
         .map(|body| body.holding(open));
     }
 
-    if let (Some(call), Some(cfg)) = (&call, &cfg)
-        && let Err(why) = calls::judge(&state, &active_lease, cfg, &hop, call).await
-    {
-        return refuse(Verdict::Deny, why).await;
-    }
+    let (cfg_now, call) = (cfg.as_ref(), call.as_ref());
+    let rejected = match calls::judge(&state, &active_lease, cfg_now, &hop, call).await {
+        Ok(rejected) => rejected,
+        Err(why) => return refuse(Verdict::Deny, why).await,
+    };
 
     dispatch_authorized_http(
         hop,
@@ -366,6 +367,7 @@ async fn handle_request(
         &upstream_path_raw,
         start,
         (active, Arc::clone(&open)),
+        rejected,
     )
     .await
     .map(|body| body.holding(open))
@@ -381,6 +383,7 @@ async fn dispatch_authorized_http<'frame>(
     upstream_path_raw: &str,
     start: Instant,
     active: (Share, Arc<Permit>),
+    rejected: Rejected,
 ) -> Response<ProxyBody> {
     // The query and headers the approval bound, never the caller's copies.
     let (raw_query, forwarded) = (hop.frame().query, hop.frame().headers);
@@ -517,8 +520,8 @@ async fn dispatch_authorized_http<'frame>(
     }
 
     let injected_header = match oidc_header {
-        Some(h) => Some(h),
-        None => match load_route_auth_header(state, route.as_str(), route_cfg).await {
+        Some(h) => Some(h.into()),
+        None => match load_route_auth_header(state, route.as_str(), route_cfg, None).await {
             Ok(h) => h,
             Err(msg) => return error_response(StatusCode::UNAUTHORIZED, &msg),
         },
@@ -537,10 +540,6 @@ async fn dispatch_authorized_http<'frame>(
     for (k, v) in forwarded.iter().filter(|_| !is_signed) {
         builder = builder.header(k, v);
     }
-    if let Some((hdr_name, mut hdr_val)) = injected_header {
-        hdr_val.set_sensitive(true);
-        builder = builder.header(hdr_name, hdr_val);
-    }
     if !body_bytes.is_empty() {
         builder = builder.body(body_bytes);
     }
@@ -550,6 +549,7 @@ async fn dispatch_authorized_http<'frame>(
         return error_response(StatusCode::FORBIDDEN, "lease expired");
     }
     let mut revoke_rx = active_lease.revoke_rx.clone();
+    let renew = |login| renewed_auth_header(state, route.as_str(), route_cfg, login);
     let send_res = tokio::select! {
         biased;
         why = wait_ended(wait_revoked(&mut revoke_rx), expires) => {
@@ -557,7 +557,7 @@ async fn dispatch_authorized_http<'frame>(
             drop(record_http_audit(state, hop.lease_id().0, route.as_str(), model_name.as_deref(), Verdict::Deny, 499, start, TokenUsage::default(), 0));
             return error_response(StatusCode::FORBIDDEN, why);
         }
-        res = BudgetReservation::send(reservation.as_mut(), builder) => res,
+        res = renewing::send(route.as_str(), reservation.as_mut(), builder, injected_header, rejected, renew) => res,
     };
 
     let mut upstream_resp = match send_res {

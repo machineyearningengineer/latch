@@ -330,7 +330,7 @@ async fn a_call_answered_401_says_why_the_login_was_not_renewed() {
         (Rules::default(), Some(NO_HOST), 1, "can't be reached"),
         (Rules::default(), Some(PRIVATE), 1, "blocked"),
         // Renewed, for the next call.
-        (Rules::default(), None, 10, "authentication required"),
+        (Rules::default(), None, 1, "The login is renewed now"),
     ] {
         let p = provider(Rules {
             refuses_calls: true,
@@ -348,7 +348,7 @@ async fn a_call_answered_401_says_why_the_login_was_not_renewed() {
         assert_eq!(p.calls.load(Ordering::SeqCst), 1);
         let asked = 1 + usize::from(endpoint.is_none());
         assert_eq!(p.seen.lock().unwrap().len(), asked, "a login, a refresh");
-        let renewed = said == "authentication required";
+        let renewed = said == "The login is renewed now";
         assert_eq!(doctor(&m).contains(said), !renewed, "{}", doctor(&m));
     }
 }
