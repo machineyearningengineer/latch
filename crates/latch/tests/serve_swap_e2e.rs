@@ -228,6 +228,12 @@ fn a_client_keeps_its_session_through_new_builds() {
         let start = Instant::now();
         while client.relisted < usize::try_from(round).unwrap() {
             assert!(start.elapsed() < Duration::from_secs(45), "never switched");
+            // A slow machine may answer late. Past 64 open requests latch refuses more.
+            let answered = client.replies.range(101..).count();
+            if usize::try_from(id - 100).unwrap() - answered >= 32 {
+                client.read(Duration::from_millis(7));
+                continue;
+            }
             // Messages in pieces, with gaps no longer than the switch takes.
             id += 1;
             let msg = json!({"jsonrpc": "2.0", "id": id, "method": "ping"}).to_string();
@@ -246,7 +252,8 @@ fn a_client_keeps_its_session_through_new_builds() {
         assert_eq!(client.text(20 + round), format!("{process}call {next}"));
     }
     for ping in 101..=id {
-        assert_eq!(client.reply(ping)["result"], json!({}));
+        let reply = client.reply(ping);
+        assert_eq!(reply["result"], json!({}), "{reply}");
     }
     // The same session throughout: no build opened another.
     assert_eq!(home.leases() - leases, 0);
