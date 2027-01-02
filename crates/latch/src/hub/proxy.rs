@@ -509,7 +509,7 @@ pub async fn handle_hub_upstream_proxy(
     let (path, query) = (canonical_path.as_str(), hop.frame().query);
     let joined = match join_url(route_key.as_str(), &route_cfg.url, path, query) {
         Ok(url) => url,
-        Err(e) => return json_error(StatusCode::BAD_GATEWAY, &e),
+        Err((status, e)) => return json_error(status, &e),
     };
 
     let account = match resolve_account_for_identity(
@@ -614,7 +614,7 @@ pub async fn handle_hub_upstream_proxy(
         res = renewing::send(route_key.as_str(), reservation.as_mut(), builder, injected_auth, rejected, renew) => res,
     };
 
-    let mut upstream_resp = match send_res {
+    let mut upstream_resp = match send_res.map_err(reqwest::Error::without_url) {
         Ok(r) => r,
         Err(e) => return json_error(StatusCode::BAD_GATEWAY, &format!("upstream error: {e}")),
     };

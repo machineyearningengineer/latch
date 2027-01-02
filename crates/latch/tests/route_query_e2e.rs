@@ -73,12 +73,33 @@ async fn a_request_has_its_own_path_and_query_besides_the_routes() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_cannot_set_a_parameter_that_the_routes_url_sets() {
     for (server, proxy) in both("/api?read_only=true", json!({})).await {
-        for query in ["read_only=false", "a=b&Read%5Fonly=false", "read_only"] {
+        for query in [
+            "read_only=false",
+            "a=b&Read%5Fonly=false",
+            "read_only[]=false",
+            "a=b;read_only=false",
+        ] {
             let asked = format!("/items?{query}");
             let (status, answer) = proxy.send(Method::GET, &asked, &[], "").await;
-            assert_eq!(status, 502, "{query}: {answer}");
+            assert_eq!(status, 400, "{query}: {answer}");
             assert!(answer.contains("sets it already"), "{answer}");
         }
         assert!(server.all().is_empty());
+    }
+}
+
+/// The query may hold a key.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_error_does_not_show_the_routes_query() {
+    for (server, proxy) in both("/api?api_key=SECRETVALUE", json!({})).await {
+        server.stop().await;
+        let (status, answer) = proxy.send(Method::GET, "/items", &[], "").await;
+        assert_eq!(status, 502, "{answer}");
+        assert!(answer.contains("upstream error"), "{answer}");
+        assert!(!answer.contains("SECRETVALUE"), "{answer}");
+        // A tool call reads the list of tools first.
+        let (status, answer) = proxy.post(&call("look", &json!({}))).await;
+        assert_ne!(status, 200, "{answer}");
+        assert!(!answer.contains("SECRETVALUE"), "{answer}");
     }
 }
