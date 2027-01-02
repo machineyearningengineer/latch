@@ -31,6 +31,7 @@ use crate::hub::push_url;
 use crate::hub::state::HubState;
 use crate::pipe::http_proxy::ProxyBody;
 use crate::pipe::http_proxy::helpers::{expired, wait_ended};
+use crate::pipe::renewing::{self, Rejected};
 use crate::pipe::tool_calls::Carrier;
 use crate::presets::{TokenUsage, extract_usage};
 use crate::store::Store;
@@ -364,15 +365,14 @@ pub async fn handle_hub_upstream_proxy(
         Err(e) => return refuse((StatusCode::FORBIDDEN, e.to_string())),
     };
 
-    match call {
-        Ok(None) => {}
-        Ok(Some(call)) => {
-            if let Err(why) = sender.judge(&hop, &call).await {
-                return refuse(why);
-            }
-        }
+    let rejected = match call {
+        Ok(None) => Rejected::for_request(hop.frame()),
+        Ok(Some(call)) => match sender.judge(&hop, &call).await {
+            Ok(rejected) => rejected,
+            Err(why) => return refuse(why),
+        },
         Err(why) => return refuse(why),
-    }
+    };
 
     // Reserve hierarchical `min()` budget across route + principal + lease.
     let preset = state.presets.provider(route_key.as_str()).cloned();
@@ -554,7 +554,7 @@ pub async fn handle_hub_upstream_proxy(
     let injected_auth = match &signed {
         Some(_) => None,
         None => match state
-            .resolve_upstream_auth(&route_cfg, account.as_ref(), &lease_ctx)
+            .resolve_upstream_auth(&route_cfg, account.as_ref(), &lease_ctx, None)
             .await
         {
             Ok(a) => a,
@@ -581,9 +581,6 @@ pub async fn handle_hub_upstream_proxy(
     for (k, v) in hop.frame().headers.iter().filter(|_| signed.is_none()) {
         builder = builder.header(k, v);
     }
-    if let Some((hdr_name, hdr_val)) = injected_auth {
-        builder = builder.header(hdr_name, hdr_val);
-    }
     if !forward_body.is_empty() {
         builder = builder.body(forward_body.clone());
     }
@@ -599,12 +596,22 @@ pub async fn handle_hub_upstream_proxy(
     if expired(expires) {
         return json_error(StatusCode::FORBIDDEN, "lease expired");
     }
+    let renew = |login: Vec<u8>| {
+        let (state, route_cfg) = (&state, &route_cfg);
+        let (account, lease) = (account.as_ref(), &lease_ctx);
+        async move {
+            let auth = state.resolve_upstream_auth(route_cfg, account, lease, Some(&login));
+            let auth = auth.await?;
+            push_url::check_unchanged(state, route_cfg)?;
+            Ok(auth)
+        }
+    };
     let send_res = tokio::select! {
         biased;
         why = wait_ended(wait_hub_revoked(&state, &mut revoke_rx, root_id, &lineage), expires) => {
             return json_error(StatusCode::FORBIDDEN, why);
         }
-        res = BudgetReservation::send(reservation.as_mut(), builder) => res,
+        res = renewing::send(route_key.as_str(), reservation.as_mut(), builder, injected_auth, rejected, renew) => res,
     };
 
     let mut upstream_resp = match send_res {

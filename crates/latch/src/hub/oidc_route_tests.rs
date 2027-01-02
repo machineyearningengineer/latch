@@ -62,7 +62,8 @@ fn lease(n: u8) -> LeaseContext {
 async fn resolve(state: &HubState, l: &LeaseContext) -> Result<String, String> {
     let cfg = state.current_config();
     let route = cfg.route("cloud").unwrap();
-    let (name, value) = state.resolve_upstream_auth(route, None, l).await?.unwrap();
+    let auth = state.resolve_upstream_auth(route, None, l, None).await?;
+    let (name, value) = auth.unwrap().header;
     assert_eq!(name, http::header::AUTHORIZATION);
     assert!(value.is_sensitive());
     Ok(value.to_str().unwrap().to_owned())
@@ -153,7 +154,7 @@ async fn an_oidc_route_never_also_uses_a_stored_secret() {
     let cfg = state.current_config();
     let route = cfg.route("cloud").unwrap();
     let err = state
-        .resolve_upstream_auth(route, Some(&account), &lease(3))
+        .resolve_upstream_auth(route, Some(&account), &lease(3), None)
         .await
         .unwrap_err();
     assert_eq!(

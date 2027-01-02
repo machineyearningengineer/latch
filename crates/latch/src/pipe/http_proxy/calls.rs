@@ -9,6 +9,7 @@ use super::helpers::{load_route_auth_header, unless_ended};
 use super::leases::{ActiveLease, HttpProxyState};
 use super::oidc;
 use crate::config::{RouteConfig, UserConfig};
+use crate::pipe::renewing::Rejected;
 use crate::pipe::tool_calls::{Caller, Care, Carrier, Refused, ToolCall, Upstream};
 use crate::upstream::join_url;
 
@@ -49,34 +50,34 @@ pub(super) fn read(
     caller.read(request, Some(&rules), care)
 }
 
-/// Judges the call that an authorized request to this laptop's own route carries.
+/// Judges the call that an authorized request to this laptop's own route carries, if any, and says
+/// what to do if the server rejects the request.
 pub(super) async fn judge(
     state: &HttpProxyState,
     lease: &ActiveLease,
-    cfg: &UserConfig,
+    cfg: Option<&UserConfig>,
     hop: &AuthorizedHop<'_>,
-    call: &ToolCall,
-) -> Result<(), Refused> {
+    call: Option<&ToolCall>,
+) -> Result<Rejected, Refused> {
+    let (Some(call), Some(cfg)) = (call, cfg) else {
+        return Ok(Rejected::for_request(hop.frame()));
+    };
     let RequestTarget::Http { route, path, .. } = &hop.frame().target else {
-        return Ok(());
+        return Ok(Rejected::Keep);
     };
     let Some(route_cfg) = cfg.routes.get(route.as_str()) else {
-        return Ok(());
+        return Ok(Rejected::Keep);
     };
     let judged = async {
-        let to = upstream(
-            state,
-            lease,
-            cfg,
-            route_cfg,
-            (route, path, hop.frame().query),
-        )
-        .await?;
+        let target = (route, path, hop.frame().query);
+        let to = upstream(state, lease, cfg, route_cfg, target, None).await?;
+        let renew = |login: Vec<u8>| async move {
+            upstream(state, lease, cfg, route_cfg, target, Some(&login)).await
+        };
+        let (tools, renewed) = state.tool_lists.read(to, renew).await?;
         let (rules, ungated) = (route_cfg.tool_rules(), &state.gates.ungated);
-        let caller = caller(lease, route);
-        caller
-            .judge(call, &rules, ungated, &state.tool_lists, &to)
-            .await
+        caller(lease, route).judge(call, &rules, ungated, &tools)?;
+        Ok(Rejected::for_call(renewed))
     };
     let expires = lease.verified.expires_at_ms();
     unless_ended(&mut lease.revoke_rx.clone(), expires, judged)
@@ -90,6 +91,7 @@ async fn upstream<'s>(
     cfg: &UserConfig,
     route_cfg: &RouteConfig,
     (route, path, query): (&'s RouteKey, &CanonicalPath, Option<&str>),
+    rejected: Option<&[u8]>,
 ) -> Result<Upstream<'s>, Refused> {
     let (route, path) = (route.as_str(), path.as_str());
     let base = route_cfg.url.as_deref().unwrap_or_default();
@@ -107,9 +109,9 @@ async fn upstream<'s>(
         body: b"",
     };
     let auth = match oidc::oidc_auth(state, lease, cfg, route, route_cfg, &listing).await? {
-        oidc::OidcAuth::Header(header) => Some(header),
+        oidc::OidcAuth::Header(header) => Some(header.into()),
         oidc::OidcAuth::Signed(_) => return Err(Upstream::signed()),
-        oidc::OidcAuth::None => load_route_auth_header(state, route, route_cfg)
+        oidc::OidcAuth::None => load_route_auth_header(state, route, route_cfg, rejected)
             .await
             .map_err(|e| (StatusCode::UNAUTHORIZED, e))?,
     };
