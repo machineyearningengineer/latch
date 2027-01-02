@@ -20,8 +20,15 @@ let viewer = null
 // What just happened goes by itself. An error stays until the next thing happens.
 const SHOWN_FOR = 5000
 let fading = null
+// Whether the error shown is only that the list could not be read, so the next list clears it.
+let unread = false
+// When the page last moved. A tap aimed at what was there before must not answer a request.
+const SETTLE = 500
+let moved = 0
 function status(text, error = false) {
   clearTimeout(fading)
+  unread = false
+  if (error !== el('status').classList.contains('error')) moved = Date.now()
   el('status').textContent = text
   el('status').classList.toggle('error', error)
   el('status').classList.toggle('loading', false)
@@ -155,6 +162,7 @@ async function recover(code) {
   if (!reply.ok) throw new Error(reply.data.error || 'Latch refused this request.')
   showRecovery(reply.data.recovery)
   device = { key: keys.privateKey, kid: reply.data.paired, hub: unb64url(reply.data.key) }
+  arrange()
   await stored(device)
   await stored(null, 'recovering')
 }
@@ -205,6 +213,7 @@ const opened = new Set()
 // Requests whose "remember" the person unticked, kept across refreshes.
 const once = new Set()
 let scrolled = false
+let inBrowser = false
 // What was on the page before, so that only what is new moves.
 let shown = new Set()
 
@@ -230,6 +239,7 @@ function money({ minor, currency }) {
   return `${digits.slice(0, digits.length - places)}${places ? `.${digits.slice(-places)}` : ''} ${currency}`
 }
 
+const settled = (work) => () => { if (Date.now() - moved >= SETTLE) work() }
 const fresh = (id) => (shown.has(id) ? '' : ' new')
 
 function waiting(item, now) {
@@ -246,10 +256,10 @@ function waiting(item, now) {
   const browser = item.kind === 'browser'
   if (item.kind === 'human_step') {
     const dismiss = node('button', { className: 'deny', textContent: 'Dismiss' })
-    dismiss.onclick = () => act(dismiss, async () => {
+    dismiss.onclick = settled(() => act(dismiss, async () => {
       await api({ type: 'browser_deny', request: item.id })
       status('Dismissed.')
-    })
+    }))
     // The viewer shows the step this names, or just opens if it no longer waits (SEAM C4).
     const open = viewer
       ? node('a', { className: 'button primary', href: `${viewer.split('#')[0]}#step=${item.id}`, target: '_blank', rel: 'noopener noreferrer', textContent: 'Open the browser' })
@@ -266,7 +276,7 @@ function waiting(item, now) {
   }
   const approve = node('button', { className: 'primary', textContent: item.verb || 'Allow' })
   const deny = node('button', { className: 'deny', textContent: 'Deny' })
-  approve.onclick = () => act(approve, async () => {
+  approve.onclick = settled(() => act(approve, async () => {
     const kept = Boolean(remember && remember.checked)
     const start = await api(browser
       ? { type: 'browser_approve_start', request: item.id, remember: kept }
@@ -274,11 +284,11 @@ function waiting(item, now) {
     const credential = await navigator.credentials.get({ publicKey: publicKeyOptions(start.get) })
     await api({ type: 'approve_finish', ticket: start.ticket, response: credentialJson(credential) })
     status(kept ? 'Approved, and allowed for 30 days.' : 'Approved. It can be used once.')
-  })
-  deny.onclick = () => act(deny, async () => {
+  }))
+  deny.onclick = settled(() => act(deny, async () => {
     await api(browser ? { type: 'browser_deny', request: item.id } : { type: 'deny', gate: item.id })
     status('Denied.')
-  })
+  }))
   card.append(node('div', { className: 'choices' }, deny, approve))
   return card
 }
@@ -334,19 +344,27 @@ const nothing = () => node('div', { className: 'rest' }, node('img', { src: 'ico
   node('h3', { textContent: 'Nothing is waiting.' }),
   node('p', { textContent: 'When an agent needs your approval, you see it here.' }))
 
-// One thing to do fills the page. Notifications can wait, so a request goes before them, and
-// then they are one line.
-let passkey = false
-let wanting = 0
+// One thing to do fills the page, and is one line while a request waits: that can be read and
+// denied without a passkey, and comes before notifications. Nothing is known before the first list.
+let passkey = null
+let waits = []
 let later = false
+let drawn = ''
 function arrange() {
-  const saving = !el('recovery').hidden
-  const asking = !el('notify').hidden && !later && wanting === 0
-  el('inbox').hidden = saving || !device
-  el('enroll').hidden = passkey
+  const idle = waits.length === 0
+  const known = passkey !== null
+  const creating = known && !passkey && idle
+  const asking = passkey && !el('notify').hidden && !later && idle
+  if (device) el('pairing').hidden = el('install').hidden = true
+  el('inbox').hidden = !el('recovery').hidden || !device
+  el('enroll').hidden = !known || passkey
+  el('enroll').className = creating ? 'step' : 'strip'
   el('notify').className = asking ? 'step' : 'strip'
-  el('home').hidden = !passkey || asking
-  el('settings').hidden = !passkey || asking
+  el('home').hidden = !known || creating || asking
+  el('settings').hidden = !known
+  const now = [...waits, el('inbox').hidden, el('enroll').hidden, el('viewer').hidden, el('notify').hidden, asking].join()
+  if (now !== drawn) moved = Date.now()
+  drawn = now
 }
 
 // Every page of every list, so nothing is cut off.
@@ -407,15 +425,18 @@ async function refreshOnce() {
         again = true
         return
       }
+      // It was paired here, so it can be again.
+      inBrowser = true
       showPairing()
       status(`This device was unpaired. Run ${COMMAND} pair and enter the new code to pair it again.`, true)
       return
     }
     status(error.message, true)
+    unread = true
     return
   }
   if (device !== asked) return
-  el('pairing').hidden = true
+  if (unread) status('')
   passkey = data.passkey
   el('renew').hidden = !data.new_recovery
   lastVapid = data.vapid
@@ -428,14 +449,14 @@ async function refreshOnce() {
   viewer = data.viewer
   const items = [...data.items, ...data.browser].sort((a, b) => a.expires_at_ms - b.expires_at_ms)
   const logins = data.logins || []
-  wanting = items.length + logins.length
-  el('items').replaceChildren(...(wanting ? [...items.map((i) => waiting(i, now)), ...logins.map(endedLogin)] : [nothing()]))
-  shown = new Set([...items, ...logins].map((i) => i.id))
+  waits = [...items, ...logins].map((i) => i.id)
+  el('items').replaceChildren(...(waits.length ? [...items.map((i) => waiting(i, now)), ...logins.map(endedLogin)] : [nothing()]))
+  shown = new Set(waits)
   el('access').hidden = data.grants.length === 0
   el('grants').replaceChildren(...data.grants.map(standingGrant))
   el('devices').replaceChildren(...data.devices.map(pairedDevice))
   arrange()
-  const wanted = !scrolled && location.hash.startsWith('#item=') && el(`item-${location.hash.slice(6)}`)
+  const wanted = !scrolled && !el('inbox').hidden && location.hash.startsWith('#item=') && el(`item-${location.hash.slice(6)}`)
   if (wanted) {
     scrolled = true
     wanted.scrollIntoView()
@@ -540,8 +561,8 @@ async function turnOnNotifications() {
   }
 }
 
-let inBrowser = false
 function showPairing() {
+  passkey = null
   el('inbox').hidden = true
   // An iPhone keeps the Home Screen's pairing apart from Safari's, and notifies only from there.
   const install = /iP(hone|ad|od)/.test(navigator.userAgent) && !navigator.standalone && !inBrowser
@@ -549,9 +570,9 @@ function showPairing() {
   el('pairing').hidden = install
 }
 
-// On a tailnet, the machine's name says enough.
-el('host').textContent = location.hostname.endsWith('.ts.net') ? location.hostname.split('.')[0] : location.host
-el('host').title = location.host
+// On a tailnet, the machine's own inbox goes by the machine's name. The whole address is below.
+el('host').textContent = location.host.replace(/^([^.]+)\..+\.ts\.net:4732$/, '$1')
+el('address').textContent = `This inbox is at ${location.host}`
 el('install-skip').onclick = () => { inBrowser = true; showPairing() }
 el('code').oninput = () => {
   const code = el('code')

@@ -85,7 +85,9 @@ async function open({ permission, push, ready = Promise.resolve(), paired = true
       const data = right ? { paired: 'new', key: 'AQID', recovery: 'NEXT-CODE' } : { error: 'this recovery code does not work' }
       return { ok: right, status: right ? 200 : 403, json: async () => data }
     }
+    if (hub.lose) throw new Error('the connection was lost')
     const { op } = JSON.parse(body)
+    if (hub.refuse && op.type !== 'list') return { ok: false, status: 409, json: async () => ({ error: hub.refuse }) }
     hub.ops.push(op)
     let data = {}
     if (op.type === 'list') {
@@ -114,6 +116,10 @@ async function arrivesAndIsDenied(page) {
   page.hub.items = [request]
   tick(15000)
   await until('the request is shown', () => page.shows('Place order'))
+  page.button('Deny').onclick()
+  await settle()
+  assert.equal(page.sent('deny'), 0, 'a tap meant for what was there before answers nothing')
+  tick(500)
   page.button('Deny').onclick()
   await until('the request is denied', () => page.sent('deny') === 1 && page.shows('Nothing is waiting.'))
 }
@@ -257,8 +263,8 @@ for (const viewer of ['https://relay.test/view', 'https://relay.test/view#old'])
   assert.equal(ids.inbox.hidden, false)
 }
 
-// One thing to do fills the page. A
-// request goes before notifications, which are then one line, as they are after "Not now".
+// One thing to do fills the page. While a request waits it is one line, so that the request can
+// be read, and denied, without it. Notifications stay one line after "Not now".
 {
   const page = await open({ permission: 'default', push: {} })
   const { ids, hub } = page
@@ -270,19 +276,47 @@ for (const viewer of ['https://relay.test/view', 'https://relay.test/view#old'])
   }
   const showing = () => ['recovery', 'inbox', 'enroll', 'home', 'settings'].filter((id) => !ids[id].hidden).join()
   await until('notifications are asked', () => !ids.notify.hidden)
-  assert.deepEqual([showing(), ids.notify.className], ['inbox', 'step'])
+  assert.deepEqual([showing(), ids.notify.className], ['inbox,settings', 'step'])
   hub.items = [request]
   await poll()
   assert.deepEqual([showing(), ids.notify.className], ['inbox,home,settings', 'strip'])
   hub.items = []
   await poll()
-  assert.equal(showing(), 'inbox')
+  assert.equal(showing(), 'inbox,settings')
   ids['notify-later'].onclick()
   assert.deepEqual([showing(), ids.notify.className], ['inbox,home,settings', 'strip'])
   await until('the answer is kept', () => page.kept.later === true)
   hub.passkey = false
   await poll()
-  assert.deepEqual([showing(), ids.notify.hidden], ['inbox,enroll', true])
+  assert.deepEqual([showing(), ids.enroll.className, ids.notify.hidden], ['inbox,enroll,settings', 'step', true])
+  hub.items = [request]
+  await poll()
+  assert.deepEqual([showing(), ids.enroll.className], ['inbox,enroll,home,settings', 'strip'])
+  tick(500)
+  page.button('Deny').onclick()
+  await until('it is denied without a passkey', () => page.sent('deny') === 1)
+}
+
+// An error about the list goes with the next list, and one about something else stays.
+{
+  const page = await open({ permission: 'default', push: {} })
+  const { ids, hub } = page
+  hub.lose = true
+  tick(15000)
+  await until('the lost connection is told', () => /was lost/.test(ids.status.textContent))
+  hub.lose = false
+  tick(15000)
+  await until('it is told no more', () => ids.status.textContent === '')
+  hub.refuse = 'already decided or expired'
+  hub.items = [request]
+  tick(15000)
+  await until('the request is shown', () => page.shows('Place order'))
+  tick(500)
+  page.button('Deny').onclick()
+  await until('the refusal is told', () => ids.status.textContent === hub.refuse)
+  tick(15000)
+  await settle()
+  assert.equal(ids.status.textContent, hub.refuse)
 }
 
 console.log('the inbox page asks one thing at a time, keeps working while a push service hangs, unpairs on two taps, links each step, and recovers with a code')

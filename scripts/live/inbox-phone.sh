@@ -25,7 +25,7 @@
 #   d. Lock the phone and run `request`. Within a few seconds a notification
 #      says "Something is waiting for you." and nothing else. Tap it: the
 #      inbox opens on the request. Nothing is approved until you tap Place
-#      with passkey and pass Face ID.
+#      and pass Face ID.
 #   e. Run `status`: the request no longer waits. Run `request` again and
 #      tap Deny instead; no passkey is asked for.
 # Builds latch from this checkout; needs cargo and python3.
