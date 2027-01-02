@@ -10,10 +10,11 @@
 
 mod own_query;
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use http::StatusCode;
-use latch_kernel::{AuthorizedHop, RequestTarget};
+use latch_kernel::{AuthorizedHop, RequestTarget, query_name_readings};
 use serde::Serialize;
 use serde_json::Value;
 use url::Url;
@@ -216,21 +217,18 @@ pub(crate) fn join_url(
 }
 
 /// A parameter of `query` that `own` has too. A server may take either, and the route's own may be
-/// a limit. Names are compared as argument rules compare them: some servers split on `;` too, read
-/// `name[]` as `name`, or ignore case and spaces around it.
+/// a limit. Names are compared as argument rules compare them, and some servers split on `;` too.
 fn set_by_both(own: &str, query: &str) -> Option<String> {
-    let names = |query: &str| -> Vec<String> {
-        let query = query.replace(';', "&");
-        let pairs = url::form_urlencoded::parse(query.as_bytes());
-        pairs
-            .map(|(name, _)| {
-                let name = name.split('[').next().unwrap_or_default();
-                name.trim().to_lowercase()
-            })
-            .collect()
+    let names = |query: &str| -> Vec<[String; 3]> {
+        let split = query.contains(';').then(|| query.replace(';', "&"));
+        let queries = [Some(query), split.as_deref()].into_iter().flatten();
+        let pairs = queries.flat_map(|query| url::form_urlencoded::parse(query.as_bytes()));
+        pairs.map(|(name, _)| query_name_readings(&name)).collect()
     };
-    let own = names(own);
-    names(query).into_iter().find(|name| own.contains(name))
+    let own: HashSet<String> = names(own).into_iter().flatten().collect();
+    let mut names = names(query).into_iter();
+    let [name, ..] = names.find(|name| name.iter().any(|name| own.contains(name)))?;
+    Some(name)
 }
 
 #[cfg(test)]
@@ -323,8 +321,38 @@ mod tests {
                 assert!(why.contains("it has 'k'"), "{query}: {why}");
             }
         }
+        // PHP puts `_` for a space, a dot and a `[` that stays open.
+        let spellings = [
+            "a_b", "a.b", "a%20b", "a+b", "a[b", "A.b[]", "+a_b[0]", "a.b%00c",
+        ];
+        for own in spellings {
+            for name in spellings {
+                let base = format!("https://a.example/m?{own}=1");
+                let refused = join_url("web", &base, "/x", Some(&format!("c&{name}=2")));
+                assert_eq!(
+                    refused.unwrap_err().0,
+                    StatusCode::BAD_REQUEST,
+                    "{own} {name}"
+                );
+            }
+        }
+        for (own, name) in [
+            ("k%20[0]", "k_[1]"),
+            ("k_[1]", "k%20[0]"),
+            ("a...", "a_[."),
+            ("a.b%20", "a_b%20"),
+            ("%09a.b", "%09a_b"),
+            ("a;b", "a%3Bb"),
+            ("a%3Bb", "a;b"),
+        ] {
+            let base = format!("https://a.example/m?{own}=1");
+            join_url("web", &base, "/x", Some(name)).unwrap_err();
+        }
+        // PHP tells these apart.
+        let base = "https://a.example/m?date_range[from]=1";
+        join_url("web", base, "/x", Some("date[range_from]=2")).unwrap();
         // Only the name counts.
-        for query in ["kk=1", "c=k", "c[k]=1", "c=1;d=k"] {
+        for query in ["kk=1", "c=k", "c[k]=1", "c=1;d=k", "k.c=1", "c_k", "k-"] {
             join_url("web", "https://a.example/m?k=1", "/x", Some(query)).unwrap();
         }
         for base in ["https://?k=/a.example", "https:?k", "https://#a.example"] {

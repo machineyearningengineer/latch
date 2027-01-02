@@ -18,7 +18,7 @@ pub mod request;
 
 pub use argument::{
     ArgumentCheck, ArgumentPattern, ArgumentPatternError, ArgumentRule, ArgumentValue,
-    ArgumentViolation,
+    ArgumentViolation, query_name_readings,
 };
 pub use canonical::{CanonicalError, CanonicalPath, HttpMethod, RouteKey, ToolId, ToolName};
 pub use hop::{ApprovalProof, AuthorizeError, AuthorizedHop, RequestFrame, authorize_hop};

@@ -5,8 +5,8 @@
 //! refuses: it never rewrites a call and never makes one more permitted.
 //!
 //! Anything two programs could read differently is refused: a repeated name, a
-//! name that differs only in case, `;` or `+` in a query, a payload that is not
-//! JSON. HTTP bodies are not read.
+//! name that differs only in case, `;` or `+` in a query, a query name that some
+//! server reads as another, a payload that is not JSON. HTTP bodies are not read.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -289,9 +289,7 @@ fn find_in_query(query: Option<&str>, path: &[String]) -> Found<String> {
         let Ok(key) = String::from_utf8(decode(&raw_name.replace('+', " "))) else {
             return Found::Unclear;
         };
-        // `name[]` and `name[0]` set `name` on many servers.
-        let base = key.split('[').next().unwrap_or(&key);
-        if !same_name(base.trim(), name) && !same_name(&key, name) {
+        if !reads_as(&key, name) {
             continue;
         }
         let value = String::from_utf8(decode(raw_value));
@@ -303,6 +301,37 @@ fn find_in_query(query: Option<&str>, path: &[String]) -> Found<String> {
         }
     }
     found
+}
+
+/// Whether some server takes `key`, a decoded name in a query, for `name`.
+fn reads_as(key: &str, name: &str) -> bool {
+    let readings = query_name_readings(key);
+    same_name(key, name)
+        || readings.contains(&name.to_lowercase())
+        || readings.contains(&php_name(name))
+}
+
+/// What servers may take a decoded name in a query for, in lower case. Two names that share one
+/// may be the same parameter.
+#[must_use]
+pub fn query_name_readings(name: &str) -> [String; 3] {
+    // PHP ends a name at a NUL.
+    let name = name.split('\0').next().unwrap_or_default();
+    // `name[]` and `name[0]` set `name` on many servers.
+    let base = name.split('[').next().unwrap_or_default();
+    [base.trim().to_lowercase(), php_name(base), php_name(name)]
+}
+
+/// PHP drops spaces before a name. It reads any other, a dot and a `[` that stays open as `_`.
+fn php_name(name: &str) -> String {
+    let name = name.trim_start_matches(' ');
+    let (base, list) = name.split_at(name.find('[').unwrap_or(name.len()));
+    let list = if list.contains(']') {
+        list.to_owned()
+    } else {
+        list.replace([' ', '.', '['], "_")
+    };
+    (base.replace([' ', '.'], "_") + &list).to_lowercase()
 }
 
 /// Some readers ignore case in names, so names differing only in case clash.

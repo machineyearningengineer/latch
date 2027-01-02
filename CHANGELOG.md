@@ -9,6 +9,7 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ### Fixed
 - The inbox has its icon on an iPhone's Home Screen, which takes no SVG.
+- Parameters whose names PHP reads as one, such as `read.only`, `read only` and `read_only`, count as the same one. A request that sets one of them is refused if a route's URL or an argument rule names another, as it is for `name[]` and `NAME`. Redirects and links that name one of the URL's own parameters in PHP's way reach callers without it too.
 
 ## [0.6.0] - 2027-01-02
 
