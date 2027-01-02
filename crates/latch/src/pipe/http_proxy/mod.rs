@@ -408,7 +408,7 @@ async fn dispatch_authorized_http<'frame>(
     };
     let joined = match join_url(route.as_str(), base_url_str, path.as_str(), raw_query) {
         Ok(url) => url,
-        Err(e) => return error_response(StatusCode::BAD_GATEWAY, &e),
+        Err((status, e)) => return error_response(status, &e),
     };
     let preset = state.presets.provider(route.as_str()).cloned();
 
@@ -560,7 +560,7 @@ async fn dispatch_authorized_http<'frame>(
         res = renewing::send(route.as_str(), reservation.as_mut(), builder, injected_header, rejected, renew) => res,
     };
 
-    let mut upstream_resp = match send_res {
+    let mut upstream_resp = match send_res.map_err(reqwest::Error::without_url) {
         Ok(r) => r,
         Err(e) => {
             record_http_audit(

@@ -10,6 +10,7 @@
 
 use std::time::Duration;
 
+use http::StatusCode;
 use latch_kernel::{AuthorizedHop, RequestTarget};
 use serde::Serialize;
 use serde_json::Value;
@@ -172,20 +173,61 @@ pub(crate) fn base_url(url: &str) -> Option<Url> {
 }
 
 /// The URL for a request to `path` on the route `key` at `base`. Without a host in `base`, the first
-/// part of `path` would be read as one.
+/// part of `path` would be read as one. A query in `base` is sent with every request, before the
+/// request's own, and a request to `/` then goes to `base` as it is, as in `latch mcp`.
 pub(crate) fn join_url(
     key: &str,
     base: &str,
     path: &str,
     query: Option<&str>,
-) -> Result<Url, String> {
-    let mut url = format!("{}{path}", base.trim_end_matches('/'));
+) -> Result<Url, (StatusCode, String)> {
+    let unreadable = || {
+        let why = format!("the URL of route '{key}' can't be read; correct it in the config");
+        (StatusCode::BAD_GATEWAY, why)
+    };
+    let read = base_url(base).ok_or_else(unreadable)?;
+    let own = read.query().unwrap_or_default();
+    let at = base.split(['?', '#']).next().unwrap_or(base);
+    let mut url = if path == "/" && !own.is_empty() {
+        at.to_owned()
+    } else {
+        format!("{}{path}", at.trim_end_matches('/'))
+    };
+    let query = match query {
+        None | Some("") if !own.is_empty() => Some(own.to_owned()),
+        Some(query) if !own.is_empty() => {
+            if let Some(name) = set_by_both(own, query) {
+                let why = format!(
+                    "the request was not sent: it has '{name}' in its query, and the URL of route '{key}' sets it already"
+                );
+                return Err((StatusCode::BAD_REQUEST, why));
+            }
+            Some(format!("{own}&{query}"))
+        }
+        query => query.map(str::to_owned),
+    };
     if let Some(query) = query {
         url = format!("{url}?{query}");
     }
-    base_url(base)
-        .and_then(|_| Url::parse(&url).ok())
-        .ok_or_else(|| format!("the URL of route '{key}' can't be read; correct it in the config"))
+    Url::parse(&url).map_err(|_| unreadable())
+}
+
+/// A parameter of `query` that `own` has too. A server may take either, and the route's own may be
+/// a limit. Names are compared as argument rules compare them: some servers split on `;` too, read
+/// `name[]` as `name`, or ignore case and spaces around it.
+fn set_by_both(own: &str, query: &str) -> Option<String> {
+    let names = |query: &str| -> Vec<String> {
+        let query = query.replace(';', "&");
+        let pairs = url::form_urlencoded::parse(query.as_bytes());
+        pairs
+            .map(|(name, _)| {
+                let name = name.split('[').next().unwrap_or_default();
+                name.trim().to_lowercase()
+            })
+            .collect()
+    };
+    let own = names(own);
+    names(query).into_iter().find(|name| own.contains(name))
 }
 
 #[cfg(test)]
@@ -213,7 +255,9 @@ mod tests {
             "",
             "a.example",
         ] {
-            let refused = join_url("web", base, "/evil.example/x", None).unwrap_err();
+            let refused = join_url("web", base, "/evil.example/x", None)
+                .unwrap_err()
+                .1;
             assert!(refused.contains("'web' can't be read"), "{base}: {refused}");
         }
         for (base, query, url) in [
@@ -232,6 +276,59 @@ mod tests {
         ] {
             let joined = join_url("web", base, "/b/x", query).unwrap();
             assert_eq!(joined.as_str(), url);
+        }
+    }
+
+    #[test]
+    fn a_routes_own_query_is_sent_with_every_request() {
+        for (base, path, query, url) in [
+            ("https://a.example/m?k", "/", None, "/m?k"),
+            ("https://a.example/m?k", "/", Some(""), "/m?k"),
+            (
+                "https://a.example/m/?k=1#f",
+                "/",
+                Some("c=d"),
+                "/m/?k=1&c=d",
+            ),
+            ("https://a.example/m/?k=a/b?c", "/x", None, "/m/x?k=a/b?c"),
+            ("https://a.example?k=1&", "/x/", Some("c"), "/x/?k=1&&c"),
+            ("https://a.example?k", "/", None, "/?k"),
+            // Without one, the path is put at the end.
+            ("https://a.example/m", "/", None, "/m/"),
+            ("https://a.example/m", "/", Some(""), "/m/?"),
+            ("https://a.example/m?", "/x", Some("c"), "/m/x?c"),
+            ("https://a.example/m#f?k", "/x", None, "/m/x"),
+        ] {
+            let joined = join_url("web", base, path, query).unwrap();
+            let joined = joined.as_str().strip_prefix("https://a.example").unwrap();
+            assert_eq!(joined, url, "{base} {path} {query:?}");
+        }
+        for query in [
+            "k=2",
+            "c&K",
+            "%6B=2",
+            "c=d&k",
+            "k[]=2",
+            "k%5B0%5D=2",
+            "c=1;k=2",
+            "+k=2",
+            "k%20=2",
+        ] {
+            for base in ["https://a.example/m?k=1", "https://a.example/m?\tk[]=1 "] {
+                let (status, why) = join_url("web", base, "/x", Some(query)).unwrap_err();
+                assert_eq!(status, StatusCode::BAD_REQUEST);
+                assert!(why.contains("it has 'k'"), "{query}: {why}");
+            }
+        }
+        // Only the name counts.
+        for query in ["kk=1", "c=k", "c[k]=1", "c=1;d=k"] {
+            join_url("web", "https://a.example/m?k=1", "/x", Some(query)).unwrap();
+        }
+        for base in ["https://?k=/a.example", "https:?k", "https://#a.example"] {
+            let refused = join_url("web", base, "/evil.example/x", None)
+                .unwrap_err()
+                .1;
+            assert!(refused.contains("'web' can't be read"), "{base}: {refused}");
         }
     }
 

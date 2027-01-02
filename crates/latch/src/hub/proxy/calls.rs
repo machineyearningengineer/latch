@@ -87,8 +87,7 @@ impl Sender<'_> {
             RequestTarget::Http { path, .. } => path.as_str(),
             RequestTarget::McpTool { .. } => "/",
         };
-        let url = join_url(key, &route_cfg.url, path, hop.frame().query)
-            .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+        let url = join_url(key, &route_cfg.url, path, hop.frame().query)?;
         if let Some(oidc) = &route_cfg.oidc_exchange
             && oidc.signs_requests()
         {

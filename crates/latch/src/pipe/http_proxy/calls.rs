@@ -95,7 +95,7 @@ async fn upstream<'s>(
 ) -> Result<Upstream<'s>, Refused> {
     let (route, path) = (route.as_str(), path.as_str());
     let base = route_cfg.url.as_deref().unwrap_or_default();
-    let url = join_url(route, base, path, query).map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+    let url = join_url(route, base, path, query)?;
     if let Some(oidc) = cfg.oidc_exchange.get(route)
         && oidc.signs_requests()
     {

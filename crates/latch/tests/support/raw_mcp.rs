@@ -54,6 +54,7 @@ pub struct Server {
     pub listing: Arc<Mutex<Listing>>,
     /// Whom it lets in, if not everyone.
     pub door: Arc<Mutex<Option<Door>>>,
+    listener: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
 
 /// A server that wants a login, and the provider that renews it at `/token`. Each refresh token
@@ -99,9 +100,10 @@ impl Server {
             listed: Arc::new(Mutex::new(tools())),
             listing: Arc::default(),
             door: Arc::default(),
+            listener: Arc::default(),
         };
         let shared = server.clone();
-        tokio::spawn(async move {
+        let listener = tokio::spawn(async move {
             while let Ok((sock, _)) = listener.accept().await {
                 let shared = shared.clone();
                 let service = service_fn(move |req| {
@@ -115,7 +117,15 @@ impl Server {
                 });
             }
         });
+        *server.listener.lock().unwrap() = Some(listener);
         server
+    }
+
+    /// Takes no more connections.
+    pub async fn stop(&self) {
+        let listener = self.listener.lock().unwrap().take().unwrap();
+        listener.abort();
+        let _ = listener.await;
     }
 
     async fn answer(&self, req: Request<Incoming>) -> Response<ProxyBody> {
