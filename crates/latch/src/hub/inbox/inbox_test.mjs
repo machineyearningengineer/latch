@@ -29,7 +29,10 @@ function tick(ms) {
   }
 }
 set('setTimeout', (run, ms) => { const t = { run, at: clock + ms }; timers.push(t); return t })
-Date.now = () => clock
+set('performance', { now: () => clock })
+// The time of day, which a correction can move.
+let corrected = 0
+Date.now = () => clock + corrected
 set('clearTimeout', (t) => { timers = timers.filter((x) => x !== t) })
 set('setInterval', (run, ms) => { const t = { run, at: clock + ms, every: ms }; timers.push(t); return t })
 
@@ -40,7 +43,7 @@ function element() {
     classList: { toggle: (name, on) => (on ? classes.add(name) : classes.delete(name)), contains: (name) => classes.has(name) },
     append(...nodes) { this.children.push(...nodes) },
     replaceChildren(...nodes) { this.children = nodes },
-    scrollIntoView() {},
+    scrollIntoView() { this.scrolledTo = true },
   }
 }
 const all = (node) => [node, ...(node.children || []).flatMap(all)]
@@ -51,7 +54,7 @@ let loads = 0
 
 /** Loads a fresh page, paired, over a push manager and a Hub the test controls. */
 async function open({ permission, push, ready = Promise.resolve(), paired = true }) {
-  clock = 0
+  clock = corrected = 0
   timers = []
   const ids = {}
   for (const [tag, id] of html.matchAll(/<[^>]* id="([^"]+)"[^>]*>/g)) ids[id] = Object.assign(element(), { hidden: / hidden/.test(tag) })
@@ -297,6 +300,27 @@ for (const viewer of ['https://relay.test/view', 'https://relay.test/view#old'])
   await until('it is denied without a passkey', () => page.sent('deny') === 1)
 }
 
+// A notification brings its request into view. A tap aimed at what was there before is ignored,
+// and a correction of the clock does not hold up the next one.
+{
+  const page = await open({ permission: 'default', push: {} })
+  const { ids, hub } = page
+  hub.items = [request]
+  tick(15000)
+  await until('the request is shown', () => page.shows('Place order'))
+  const card = ids[`item-${request.id}`] = element()
+  location.hash = `#item=${request.id}`
+  tick(15000)
+  await until('it is brought into view', () => card.scrolledTo)
+  page.button('Deny').onclick()
+  await settle()
+  assert.equal(page.sent('deny'), 0)
+  corrected = -300000
+  tick(500)
+  page.button('Deny').onclick()
+  await until('the request is denied', () => page.sent('deny') === 1)
+}
+
 // An error about the list goes with the next list, and one about something else stays.
 {
   const page = await open({ permission: 'default', push: {} })
@@ -314,6 +338,7 @@ for (const viewer of ['https://relay.test/view', 'https://relay.test/view#old'])
   tick(500)
   page.button('Deny').onclick()
   await until('the refusal is told', () => ids.status.textContent === hub.refuse)
+  assert.equal(ids.status.scrolledTo, true, 'the refusal is in view')
   tick(15000)
   await settle()
   assert.equal(ids.status.textContent, hub.refuse)

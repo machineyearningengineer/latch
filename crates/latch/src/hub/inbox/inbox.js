@@ -23,12 +23,14 @@ let fading = null
 // Whether the error shown is only that the list could not be read, so the next list clears it.
 let unread = false
 // When the page last moved. A tap aimed at what was there before must not answer a request.
+// Not by the time of day, which can be set back.
 const SETTLE = 500
-let moved = 0
+let moved = -SETTLE
+const moving = () => { moved = performance.now() }
 function status(text, error = false) {
   clearTimeout(fading)
   unread = false
-  if (error !== el('status').classList.contains('error')) moved = Date.now()
+  if (error !== el('status').classList.contains('error')) moving()
   el('status').textContent = text
   el('status').classList.toggle('error', error)
   el('status').classList.toggle('loading', false)
@@ -145,6 +147,7 @@ async function pair(code) {
     throw e
   }
   device = found
+  arrange()
   await stored(device)
 }
 
@@ -224,7 +227,13 @@ async function act(button, work) {
   try {
     await work()
   } catch (error) {
-    status(error.name === 'NotAllowedError' ? 'Cancelled.' : error.message, error.name !== 'NotAllowedError')
+    const failed = error.name !== 'NotAllowedError'
+    status(failed ? error.message : 'Cancelled.', failed)
+    // It is at the top of the page, which may be out of sight.
+    if (failed) {
+      el('status').scrollIntoView({ block: 'nearest' })
+      moving()
+    }
   } finally {
     busy = false
     button.disabled = false
@@ -239,7 +248,7 @@ function money({ minor, currency }) {
   return `${digits.slice(0, digits.length - places)}${places ? `.${digits.slice(-places)}` : ''} ${currency}`
 }
 
-const settled = (work) => () => { if (Date.now() - moved >= SETTLE) work() }
+const settled = (work) => () => { if (performance.now() - moved >= SETTLE) work() }
 const fresh = (id) => (shown.has(id) ? '' : ' new')
 
 function waiting(item, now) {
@@ -363,7 +372,7 @@ function arrange() {
   el('home').hidden = !known || creating || asking
   el('settings').hidden = !known
   const now = [...waits, el('inbox').hidden, el('enroll').hidden, el('viewer').hidden, el('notify').hidden, asking].join()
-  if (now !== drawn) moved = Date.now()
+  if (now !== drawn) moving()
   drawn = now
 }
 
@@ -460,6 +469,7 @@ async function refreshOnce() {
   if (wanted) {
     scrolled = true
     wanted.scrollIntoView()
+    moving()
   }
 }
 
@@ -605,6 +615,7 @@ el('recovery-saved').onclick = () => {
   el('recovery').hidden = true
   el('recovery-code').textContent = ''
   arrange()
+  refresh()
 }
 el('recovery-copy').onclick = () => navigator.clipboard.writeText(el('recovery-code').textContent)
   .then(() => status('Copied.'), () => status('Copying did not work. Write it down.', true))
