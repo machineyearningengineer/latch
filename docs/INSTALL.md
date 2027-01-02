@@ -178,7 +178,7 @@ before its unknown outcome reached the audit log.
 
 ### Going back to an older version
 
-Releases from 0.2.1 to 0.6.0 use the same database form, so your saved logins,
+Releases from 0.2.1 to 0.6.1 use the same database form, so your saved logins,
 API keys and routes stay as they are, also those stored by the newer version.
 Don't put an old copy of `state.db` or `~/.latch` back: it can hold a login that
 was renewed since, and such a login no longer works.
