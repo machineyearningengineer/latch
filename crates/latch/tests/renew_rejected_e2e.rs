@@ -50,10 +50,14 @@ fn store(server: &Server, proxy: &Proxy, kind: &str, secret: &impl serde::Serial
 
 /// Stores the login `at-0`, which has no known end, for the route.
 fn log_in(server: &Server, proxy: &Proxy) {
+    log_in_with(server, proxy, Some("rt-0"));
+}
+
+fn log_in_with(server: &Server, proxy: &Proxy, refresh_token: Option<&str>) {
     let origin = format!("http://{}", server.addr);
     let login = OAuthTokenSet {
         access_token: "at-0".to_owned(),
-        refresh_token: Some("rt-0".to_owned()),
+        refresh_token: refresh_token.map(str::to_owned),
         expires_at_ms: None,
         token_type: "Bearer".to_owned(),
         scope: None,
@@ -77,6 +81,18 @@ async fn signed_in(path: &str, rules: Value, door: &Door) -> [(Server, Proxy); 2
         *server.door.lock().unwrap() = Some(door.clone());
     }
     pairs
+}
+
+/// Whether only a new login helps, by what latch noted when it last failed to renew this one.
+fn needs_login(proxy: &Proxy) -> Option<bool> {
+    let owner_id = match proxy {
+        Proxy::Laptop(laptop) => laptop.state.owner_id,
+        Proxy::Hub(team) => team.hub.state.hub_owner_id,
+    };
+    let store = Store::open(&proxy.db()).unwrap();
+    let account = store.get_account(owner_id, "mcp").unwrap().unwrap();
+    let failed = store.failed_renewal(account.id).unwrap();
+    failed.map(|failed| failed.needs_login)
 }
 
 fn refreshes(server: &Server) -> Vec<String> {
@@ -202,6 +218,31 @@ async fn a_request_whose_login_is_not_renewed_is_not_sent_again() {
         let (status, answer) = proxy.send(Method::GET, "/", &[], "").await;
         assert_eq!((status, &*answer), (401, "who are you?"));
         assert_eq!(auths(&server), ["Bearer at-0"]);
+    }
+}
+
+/// A server may refuse one path to a login that works elsewhere. Without a refresh token it can't
+/// be renewed, but it is used all the same, and latch does not say that it needs a new one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_refused_at_one_path_is_still_used_at_another() {
+    let door = Door {
+        shut_path: Some("/api/shut"),
+        ..Door::default()
+    };
+    for (server, proxy) in both("/api", json!({"kind": "oauth2"})).await {
+        log_in_with(&server, &proxy, None);
+        *server.door.lock().unwrap() = Some(door.clone());
+        for _ in 0..2 {
+            let (status, answer) = proxy.send(Method::GET, "/shut", &[], "").await;
+            assert_eq!((status, &*answer), (401, "who are you?"));
+            assert_eq!(needs_login(&proxy), Some(false));
+            for method in [Method::GET, Method::POST] {
+                let (status, answer) = proxy.send(method, "/open", &[], "").await;
+                assert_eq!((status, &*answer), (200, "plain"));
+            }
+        }
+        assert_eq!(auths(&server), ["Bearer at-0"; 6]);
+        assert!(refreshes(&server).is_empty());
     }
 }
 
