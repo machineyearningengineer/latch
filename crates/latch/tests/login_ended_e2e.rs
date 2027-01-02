@@ -176,6 +176,33 @@ async fn an_ended_login_is_told_once_until_someone_signs_in() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_login_without_a_refresh_token_is_told_only_once_its_time_is_up() {
+    let net = Net::new();
+    net.machine("home");
+    net.with_logins("home");
+    let mut phone = Phone::paired(&net).await;
+    let mut agent = Agent::start(&net, "home");
+
+    // The server turns this call down, and perhaps no other: the provider was not asked.
+    net.sign_in("home", "");
+    expire(&net);
+    let reply = agent.call("send_mail").to_string();
+    assert!(reply.contains("latch login mail"), "{reply}");
+    phone.no_push().await;
+    assert_eq!(phone.logins().await, [] as [Value; 0]);
+    let doctor = net.latch("home", &["doctor"]).1;
+    assert!(
+        doctor.contains("no refresh token (if this goes on, run: latch login mail)"),
+        "{doctor}"
+    );
+
+    net.sign_in_for("home", "", 0);
+    agent.call("send_mail");
+    let text = phone.told().await["text"].to_string();
+    assert!(text.contains("no refresh token"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_login_that_ended_without_a_daemon_is_told_once_one_starts() {
     let net = Net::new();
     net.machine("home");

@@ -320,12 +320,17 @@ impl Net {
 
     /// Signs in to `mail` on `name`. The refresh token tells this login from another.
     pub fn sign_in(&self, name: &str, refresh: &str) {
+        self.sign_in_for(name, refresh, 3_600_000);
+    }
+
+    /// As [`Self::sign_in`], with an access token that lasts `ms`. An empty `refresh` is none.
+    pub fn sign_in_for(&self, name: &str, refresh: &str, ms: i64) {
         let (paths, key) = (self.paths(name), self.key(name));
         let n = self.mail.taken.load(Ordering::SeqCst);
         let tokens = OAuthTokenSet {
             access_token: format!("at-hush-{n}"),
             refresh_token: Some(refresh.to_owned()),
-            expires_at_ms: Some(now_unix_ms() + 3_600_000),
+            expires_at_ms: Some(now_unix_ms() + ms),
             token_type: "Bearer".into(),
             scope: None,
             client_id: "client".into(),
