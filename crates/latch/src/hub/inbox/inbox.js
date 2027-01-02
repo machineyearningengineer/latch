@@ -220,6 +220,13 @@ let inBrowser = false
 // What was on the page before, so that only what is new moves.
 let shown = new Set()
 
+// What was tapped did not work. The error is at the top of the page, which may be out of sight.
+function failed(error) {
+  status(error.message, true)
+  el('status').scrollIntoView({ block: 'nearest' })
+  moving()
+}
+
 async function act(button, work) {
   if (busy) return
   busy = true
@@ -227,13 +234,8 @@ async function act(button, work) {
   try {
     await work()
   } catch (error) {
-    const failed = error.name !== 'NotAllowedError'
-    status(failed ? error.message : 'Cancelled.', failed)
-    // It is at the top of the page, which may be out of sight.
-    if (failed) {
-      el('status').scrollIntoView({ block: 'nearest' })
-      moving()
-    }
+    if (error.name === 'NotAllowedError') status('Cancelled.')
+    else failed(error)
   } finally {
     busy = false
     button.disabled = false
@@ -564,7 +566,7 @@ async function turnOnNotifications() {
     arrange()
     status('Notifications are on.')
   } catch (error) {
-    if (device === asked) status(error.message, true)
+    if (device === asked) failed(error)
   } finally {
     button.disabled = false
     if (!busy) refresh()
