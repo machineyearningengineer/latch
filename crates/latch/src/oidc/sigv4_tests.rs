@@ -439,7 +439,7 @@ fn bearer_error_bodies_never_reach_the_caller() {
     held.push(b"{\"error\":\"bad token ya29.SECRET\"}");
     assert!(held.drops(&CONTENT_ENCODING) && held.drops(&CONTENT_TYPE) && held.drops(&ETAG));
     assert!(!held.drops(&SERVER));
-    assert_eq!(held.content_type(), "application/json");
+    assert_eq!(held.content_type().unwrap(), "application/json");
     let body = held.finish();
     let body = String::from_utf8_lossy(&body);
     assert!(

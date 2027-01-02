@@ -399,6 +399,8 @@ pub struct HeldErrorBody {
     bodyless: bool,
     /// The status for a bearer route's body; `None` for S3.
     bearer: Option<u16>,
+    /// Whether the reply says what type its body is.
+    typed: bool,
 }
 
 impl HeldErrorBody {
@@ -418,7 +420,18 @@ impl HeldErrorBody {
             held: Vec::new(),
             bodyless: head || status == http::StatusCode::NOT_MODIFIED,
             bearer: (!signed).then_some(status.as_u16()),
+            typed: true,
         })
+    }
+
+    /// Sends no body at all in place of the upstream one.
+    pub(crate) const fn empty() -> Self {
+        Self {
+            held: Vec::new(),
+            bodyless: true,
+            bearer: None,
+            typed: false,
+        }
     }
 
     /// Whether to drop this upstream header, which describes the body
@@ -438,12 +451,13 @@ impl HeldErrorBody {
 
     /// The type of the body sent in place of the upstream one.
     #[must_use]
-    pub fn content_type(&self) -> http::HeaderValue {
-        http::HeaderValue::from_static(if self.bearer.is_some() {
+    pub fn content_type(&self) -> Option<http::HeaderValue> {
+        let of = if self.bearer.is_some() {
             "application/json"
         } else {
             "application/xml"
-        })
+        };
+        self.typed.then(|| http::HeaderValue::from_static(of))
     }
 
     /// Keeps at most the first 64 KiB of the upstream body.

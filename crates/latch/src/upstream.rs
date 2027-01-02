@@ -8,6 +8,8 @@
 //! the call's hop, and [`AuthorizedHttpClient::mcp_control`], for the few messages that run no
 //! tool and so have no hop: [`McpControl`] names each of them.
 
+mod own_query;
+
 use std::time::Duration;
 
 use http::StatusCode;
@@ -16,6 +18,7 @@ use serde::Serialize;
 use serde_json::Value;
 use url::Url;
 
+pub(crate) use self::own_query::OwnQuery;
 use crate::crypto::CustodyError;
 use crate::safe_http::{build_safe_client_without_deadline, build_safe_streaming_client};
 

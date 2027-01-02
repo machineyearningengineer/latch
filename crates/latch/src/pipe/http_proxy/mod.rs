@@ -15,9 +15,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bytes::Bytes;
-use http::header::{
-    AUTHORIZATION, CONTENT_TYPE, COOKIE, HOST, ORIGIN, REFERER, SET_COOKIE, WWW_AUTHENTICATE,
-};
+use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
 use http::{Request, Response, StatusCode};
 use hyper::body::{Frame, Incoming};
 use hyper::service::service_fn;
@@ -36,11 +34,13 @@ use crate::budget::{BudgetError, BudgetReservation, ScopeCap};
 use crate::config::UserConfig;
 use crate::custody::http::validate_outbound_url;
 use crate::custody::oauth::now_unix_ms;
+use crate::oidc::HeldErrorBody;
 use crate::open_limit::Permit;
 use crate::pipe::http_proxy::helpers::{
     acting_for, current_eval_context, error_response, expired, extract_sse_usage_incremental,
     header_pairs, is_allowed_loopback_host, load_route_auth_header, parse_capability_route,
-    record_http_audit, renewed_auth_header, send_last, unless_ended, wait_ended, wait_revoked,
+    record_http_audit, renewed_auth_header, reply_head, send_last, unless_ended, wait_ended,
+    wait_revoked,
 };
 use crate::pipe::http_proxy::leases::ActiveLease;
 use crate::pipe::http_proxy::stalled::{StreamExecutor, until_stalled};
@@ -48,7 +48,7 @@ use crate::pipe::renewing::{self, Rejected};
 use crate::pipe::tool_calls::Carrier;
 use crate::presets::{TokenUsage, extract_usage};
 use crate::store::m2::BudgetScopeKind;
-use crate::upstream::join_url;
+use crate::upstream::{OwnQuery, join_url};
 
 const FORBIDDEN_BROWSER_HEADERS: &[&str] = &[
     "origin",
@@ -230,8 +230,10 @@ async fn handle_request(
         Ok(h) => h,
         Err(AuthorizeError::GateRequired { .. }) if !matches!(call, Ok(None)) => {
             let caller = calls::caller(&active_lease, &route_key);
-            let why = call.err().unwrap_or_else(|| caller.needs_approval(""));
-            return refuse(Verdict::Gate, why).await;
+            return match call {
+                Err(why) => refuse(Verdict::Deny, why).await,
+                Ok(_) => refuse(Verdict::Gate, caller.needs_approval("")).await,
+            };
         }
         Err(AuthorizeError::GateRequired { request_digest }) => {
             cfg = None; // Read again after the wait.
@@ -410,6 +412,7 @@ async fn dispatch_authorized_http<'frame>(
         Ok(url) => url,
         Err((status, e)) => return error_response(status, &e),
     };
+    let own = OwnQuery::of(base_url_str, path.as_str(), raw_query);
     let preset = state.presets.provider(route.as_str()).cloned();
 
     let mut model_name: Option<String> = None;
@@ -582,7 +585,9 @@ async fn dispatch_authorized_http<'frame>(
     let status = upstream_resp.status();
     // OIDC error bodies can echo the credential sent; hold them back.
     let head = method.as_str() == "HEAD";
-    let mut held = crate::oidc::HeldErrorBody::for_reply(is_signed, is_bearer, head, status);
+    let in_page = own.in_page(status, upstream_resp.headers());
+    let mut held = HeldErrorBody::for_reply(is_signed, is_bearer, head, status)
+        .or_else(|| in_page.then(HeldErrorBody::empty));
     let content_type = upstream_resp
         .headers()
         .get(CONTENT_TYPE)
@@ -590,27 +595,8 @@ async fn dispatch_authorized_http<'frame>(
         .unwrap_or_default()
         .to_owned();
 
-    let mut resp_builder = Response::builder().status(status);
-    for (k, v) in upstream_resp.headers() {
-        // A fixed length lets a client observe EOF and retry before settlement.
-        // Let the downstream transport signal EOF when the sender drops instead.
-        if (reservation.is_some() && *k == http::header::CONTENT_LENGTH)
-            || held.as_ref().is_some_and(|h| h.drops(k))
-            || *k == SET_COOKIE
-            || *k == WWW_AUTHENTICATE
-            || *k == AUTHORIZATION
-            || *k == COOKIE
-            || *k == ORIGIN
-            || *k == REFERER
-            || (is_signed && !crate::oidc::keep_s3_response_header(k))
-        {
-            continue;
-        }
-        resp_builder = resp_builder.header(k, v);
-    }
-    if let Some(h) = &held {
-        resp_builder = resp_builder.header(CONTENT_TYPE, h.content_type());
-    }
+    let metered = reservation.is_some();
+    let resp_builder = reply_head(&upstream_resp, held.as_ref(), metered, is_signed, &own);
 
     let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(16);
     let state_bg = Arc::clone(state);
