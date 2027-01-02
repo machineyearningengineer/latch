@@ -6,7 +6,10 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http::header::CONTENT_TYPE;
+use http::header::{
+    AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, ORIGIN, REFERER, SET_COOKIE,
+    WWW_AUTHENTICATE,
+};
 use http::{HeaderName, HeaderValue, Response, StatusCode};
 use http_body_util::Full;
 use hyper::body::{Body, Frame};
@@ -17,12 +20,14 @@ use tokio::sync::{mpsc, watch};
 use crate::config::{RouteConfig, UserConfig};
 use crate::custody::ApiKeySecret;
 use crate::custody::oauth::now_unix_ms;
+use crate::oidc::HeldErrorBody;
 use crate::pipe::http_proxy::HttpProxyState;
 use crate::pipe::mcp::protocol::parse_sse_events;
 use crate::pipe::renewing::Credential;
 use crate::pipe::revoking;
 use crate::presets::{ProviderPreset, TokenUsage, extract_usage};
 use crate::store::{NewEvent, Store};
+use crate::upstream::OwnQuery;
 
 /// Streaming response body that aborts immediately when the sender drops on revocation.
 pub struct ProxyBody {
@@ -346,6 +351,44 @@ pub(crate) fn hub_headers(
         out.insert(OBO_USER_HEADER, http::HeaderValue::from_str(user).ok()?);
     }
     Some(out)
+}
+
+/// The reply to a caller up to its body: what the server sent, but for what is not the caller's to
+/// see. `held` takes the place of the server's body.
+pub(crate) fn reply_head(
+    upstream: &reqwest::Response,
+    held: Option<&HeldErrorBody>,
+    metered: bool,
+    signed: bool,
+    own: &OwnQuery,
+) -> http::response::Builder {
+    const WITHHELD: [HeaderName; 6] = [
+        SET_COOKIE,
+        WWW_AUTHENTICATE,
+        AUTHORIZATION,
+        COOKIE,
+        ORIGIN,
+        REFERER,
+    ];
+    let mut reply = Response::builder().status(upstream.status());
+    for (name, value) in upstream.headers() {
+        // A fixed length lets a client observe EOF and retry before settlement.
+        // Let the downstream transport signal EOF when the sender drops instead.
+        if (metered && *name == CONTENT_LENGTH)
+            || held.is_some_and(|h| h.drops(name))
+            || WITHHELD.contains(name)
+            || (signed && !crate::oidc::keep_s3_response_header(name))
+        {
+            continue;
+        }
+        if let Some(value) = own.strip(value) {
+            reply = reply.header(name, value);
+        }
+    }
+    match held.and_then(HeldErrorBody::content_type) {
+        Some(of) => reply.header(CONTENT_TYPE, of),
+        None => reply,
+    }
 }
 
 pub(crate) async fn wait_revoked(rx: &mut watch::Receiver<bool>) {

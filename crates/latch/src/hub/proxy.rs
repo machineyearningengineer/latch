@@ -12,7 +12,7 @@ use std::time::Instant;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
-use http::header::{AUTHORIZATION, COOKIE, ORIGIN, REFERER, SET_COOKIE, WWW_AUTHENTICATE};
+use http::header::AUTHORIZATION;
 use http::{HeaderMap, Request, Response, StatusCode};
 use hyper::body::{Frame, Incoming};
 use latch_kernel::{
@@ -29,14 +29,15 @@ use crate::hub::dpop::VerifiedDpop;
 use crate::hub::obo::{resolve_account_for_identity, resolve_obo_identity};
 use crate::hub::push_url;
 use crate::hub::state::HubState;
+use crate::oidc::HeldErrorBody;
 use crate::pipe::http_proxy::ProxyBody;
-use crate::pipe::http_proxy::helpers::{expired, wait_ended};
+use crate::pipe::http_proxy::helpers::{expired, reply_head, wait_ended};
 use crate::pipe::renewing::{self, Rejected};
 use crate::pipe::tool_calls::Carrier;
 use crate::presets::{TokenUsage, extract_usage};
 use crate::store::Store;
 use crate::store::m2::BudgetScopeKind;
-use crate::upstream::join_url;
+use crate::upstream::{OwnQuery, join_url};
 use audit::record_hub_event;
 pub(crate) use revoke::{hub_body, wait_hub_revoked};
 
@@ -511,6 +512,7 @@ pub async fn handle_hub_upstream_proxy(
         Ok(url) => url,
         Err((status, e)) => return json_error(status, &e),
     };
+    let own = OwnQuery::of(&route_cfg.url, path, query);
 
     let account = match resolve_account_for_identity(
         &store,
@@ -623,7 +625,9 @@ pub async fn handle_hub_upstream_proxy(
     // OIDC error bodies can echo the credential sent; hold them back.
     let (is_signed, is_bearer) = (signed.is_some(), route_cfg.oidc_exchange.is_some());
     let head = method == HttpMethod::Head;
-    let mut held = crate::oidc::HeldErrorBody::for_reply(is_signed, is_bearer, head, status);
+    let in_page = own.in_page(status, upstream_resp.headers());
+    let mut held = HeldErrorBody::for_reply(is_signed, is_bearer, head, status)
+        .or_else(|| in_page.then(HeldErrorBody::empty));
     tracing::info!(
         route = %route_key.as_str(),
         subject = %resolved.principal.subject,
@@ -635,27 +639,8 @@ pub async fn handle_hub_upstream_proxy(
         .get(http::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|ct| ct.contains("text/event-stream"));
-    let mut resp_builder = Response::builder().status(status);
-    for (k, v) in upstream_resp.headers() {
-        // A fixed length lets a client observe EOF and retry before settlement.
-        // Let the downstream transport signal EOF when the sender drops instead.
-        if (reservation.is_some() && *k == http::header::CONTENT_LENGTH)
-            || held.as_ref().is_some_and(|h| h.drops(k))
-            || *k == SET_COOKIE
-            || *k == WWW_AUTHENTICATE
-            || *k == AUTHORIZATION
-            || *k == COOKIE
-            || *k == ORIGIN
-            || *k == REFERER
-            || (is_signed && !crate::oidc::keep_s3_response_header(k))
-        {
-            continue;
-        }
-        resp_builder = resp_builder.header(k, v);
-    }
-    if let Some(h) = &held {
-        resp_builder = resp_builder.header(http::header::CONTENT_TYPE, h.content_type());
-    }
+    let metered = reservation.is_some();
+    let resp_builder = reply_head(&upstream_resp, held.as_ref(), metered, is_signed, &own);
 
     let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(16);
     let state_bg = Arc::clone(&state);

@@ -55,6 +55,8 @@ pub struct Server {
     /// Whom it lets in, if not everyone.
     pub door: Arc<Mutex<Option<Door>>>,
     listener: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    /// Sent in place of `plain`, if set.
+    pub page: Arc<Mutex<Option<Response<String>>>>,
 }
 
 /// A server that wants a login, and the provider that renews it at `/token`. Each refresh token
@@ -103,6 +105,7 @@ impl Server {
             listing: Arc::default(),
             door: Arc::default(),
             listener: Arc::default(),
+            page: Arc::default(),
         };
         let shared = server.clone();
         let listener = tokio::spawn(async move {
@@ -192,7 +195,11 @@ impl Server {
                 tokio::spawn(async move { tx.closed().await });
                 return Response::new(ProxyBody::stream(rx));
             }
-            _ => return Response::new(ProxyBody::full("plain")),
+            _ => {
+                let page = self.page.lock().unwrap().clone();
+                let page = page.unwrap_or_else(|| Response::new("plain".to_owned()));
+                return page.map(ProxyBody::full);
+            }
         };
         let reply = json!({"jsonrpc": "2.0", "id": msg["id"], "result": result});
         Response::builder()
@@ -347,6 +354,19 @@ impl Laptop {
         }
         let answer = request.body(body.into()).send().await.unwrap();
         (answer.status().as_u16(), answer.text().await.unwrap())
+    }
+
+    /// What a `GET` of `path` is answered, not followed if it is a redirect.
+    pub async fn get(&self, path: &str) -> Response<String> {
+        let (proxy, token, hub) = (self.proxy, &self.lease.token, &self.hub);
+        let url = format!("http://{proxy}/l/{token}/up/{hub}/mcp{path}");
+        let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+        let answer = client.build().unwrap().get(url).send().await.unwrap();
+        let mut out = Response::new(String::new());
+        *out.status_mut() = answer.status();
+        *out.headers_mut() = answer.headers().clone();
+        *out.body_mut() = answer.text().await.unwrap();
+        out
     }
 
     pub async fn post(&self, body: &str) -> (u16, String) {

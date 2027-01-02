@@ -381,10 +381,18 @@ pub async fn ask(
     client: &mut SendRequest<ProxyBody>,
     request: Request<ProxyBody>,
 ) -> (StatusCode, String) {
+    let answer = answer(client, request).await;
+    (answer.status(), answer.into_body())
+}
+
+/// The same with the answer's headers.
+pub async fn answer(
+    client: &mut SendRequest<ProxyBody>,
+    request: Request<ProxyBody>,
+) -> Response<String> {
     client.ready().await.unwrap();
     let response = within(20, client.send_request(request)).await.unwrap();
-    let status = response.status();
-    let body = within(20, response.into_body().collect()).await.unwrap();
-    let text = String::from_utf8_lossy(&body.to_bytes()).into_owned();
-    (status, text)
+    let (head, body) = response.into_parts();
+    let body = within(20, body.collect()).await.unwrap().to_bytes();
+    Response::from_parts(head, String::from_utf8_lossy(&body).into_owned())
 }
