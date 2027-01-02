@@ -4,12 +4,16 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 
 ## [Unreleased]
 
+### Fixed
+- Parameters whose names PHP reads as one, such as `read.only`, `read only` and `read_only`, count as the same one. A request that sets one of them is refused if a route's URL or an argument rule names another, as it is for `name[]` and `NAME`. Redirects and links that name one of the URL's own parameters in PHP's way reach callers without it too.
+
+## [0.6.1] - 2027-01-02
+
 ### Changed
 - The approval inbox is made for a phone. It asks one thing at a time: pair, create the passkey, save the recovery code, turn on notifications. A waiting request fills the page, with **Deny** and the action itself as its two buttons, and comes before notifications. What is left to set up is then one line. Paired devices and standing grants are under **Devices and access**. In Safari on an iPhone it first says how to add it to the Home Screen, as a pairing in Safari doesn't carry over and gets no notifications. What a request needs is the same: your passkey for that request.
 
 ### Fixed
 - The inbox has its icon on an iPhone's Home Screen, which takes no SVG.
-- Parameters whose names PHP reads as one, such as `read.only`, `read only` and `read_only`, count as the same one. A request that sets one of them is refused if a route's URL or an argument rule names another, as it is for `name[]` and `NAME`. Redirects and links that name one of the URL's own parameters in PHP's way reach callers without it too.
 
 ## [0.6.0] - 2027-01-02
 
