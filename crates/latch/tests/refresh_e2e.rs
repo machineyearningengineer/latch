@@ -3,7 +3,7 @@
 //! `against_a_real_provider` does it once with a real provider, in a folder of its own:
 //!
 //! ```text
-//! cargo test --workspace --test refresh_e2e -- --ignored --nocapture against_a_real_provider
+//! LATCH_NO_OPEN=0 cargo test --workspace --test refresh_e2e -- --ignored --nocapture against_a_real_provider
 //! ```
 //!
 //! It opens the browser for one sign-in, at AWS unless `LATCH_LIVE_URL` names another MCP server,
@@ -54,8 +54,8 @@ fn latch(m: &Machine, args: &[&str]) -> Output {
 /// As builds up to 0.4.0 stored it: without the name it was for.
 fn forget_resource(m: &Machine) {
     store(m, |tokens| tokens.resource = None);
-    let json = serde_json::to_string(&m.tokens().unwrap()).unwrap();
-    assert!(!json.contains("\"resource\""));
+    let json = serde_json::to_value(m.tokens().unwrap()).unwrap();
+    assert_eq!(json.get("resource"), None);
 }
 
 /// What `latch doctor` says about the route.
@@ -353,11 +353,108 @@ async fn a_call_answered_401_says_why_the_login_was_not_renewed() {
     }
 }
 
+/// Any other failure to renew it is passed on too, such as a lock that can't be had.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_answered_401_says_what_else_kept_the_login_from_being_renewed() {
+    let p = provider(Rules {
+        refuses_calls: true,
+        ..Rules::default()
+    })
+    .await;
+    let m = machine(&p, "/mcp");
+    m.login(&p, None, None).await.unwrap();
+    let id: String = m.account.id.iter().map(|b| format!("{b:02x}")).collect();
+    let lock = m.paths.lock_dir.join(format!("{id}.lock"));
+    let _ = std::fs::remove_file(&lock);
+    std::fs::create_dir(&lock).unwrap();
+    let out = latch(&m, &["mcp", "call", "google.read"]);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("io error"), "{err}");
+    assert_eq!(p.calls.load(Ordering::SeqCst), 1);
+}
+
+/// Whatever a provider says of its new tokens, they are stored: the old refresh token is used up
+/// by then.
+#[tokio::test]
+async fn new_tokens_are_kept_whatever_is_said_of_them() {
+    for (said, lasts) in [
+        (r#""expires_in":100000000000000000"#, Some(i64::MAX)),
+        (r#""expires_in":18446744073709551615"#, Some(i64::MAX)),
+        (r#""expires_in":"3600""#, Some(3_600_000)),
+        (r#""expires_in":3600.0"#, Some(3_600_000)),
+        (r#""expires_in":"soon""#, None),
+        (r#""expires_in":-1"#, None),
+        (r#""expires_in":1e999"#, None),
+        (r#""expires_in":{"s":3600}"#, None),
+        (r#""expires_in":3600,"expires_in":3600"#, None),
+        (
+            r#""scope":["a","b"],"token_type":7,"expires_in":3600"#,
+            Some(3_600_000),
+        ),
+        (r#""scope":"\ud800""#, None),
+    ] {
+        let p = provider(Rules::default()).await;
+        let m = machine(&p, "/mcp");
+        m.login(&p, None, None).await.unwrap();
+        let body = format!(r#"{{"access_token":"at-9","refresh_token":"rt-9",{said}}}"#);
+        p.rules.lock().unwrap().on_refresh = Some((200, String::leak(body)));
+        let before = now_unix_ms();
+        assert_eq!(m.refresh().await.unwrap(), b"at-9", "{said}");
+        let tokens = m.tokens().unwrap();
+        assert_eq!(tokens.refresh_token.as_deref(), Some("rt-9"), "{said}");
+        let now = now_unix_ms();
+        match (tokens.expires_at_ms, lasts) {
+            (Some(end), Some(ms)) => {
+                let right = before.saturating_add(ms)..=now.saturating_add(ms);
+                assert!(right.contains(&end), "{said}: {end}");
+            }
+            (end, lasts) => assert_eq!(end, lasts, "{said}"),
+        }
+        assert_eq!(tokens.token_type, "Bearer", "{said}");
+    }
+}
+
+/// An empty refresh token is none: the one that was stored may still work.
+#[tokio::test]
+async fn an_empty_new_refresh_token_does_not_replace_the_stored_one() {
+    let p = provider(Rules {
+        on_refresh: Some((200, r#"{"access_token":"at-9","refresh_token":""}"#)),
+        ..Rules::default()
+    })
+    .await;
+    let m = machine(&p, "/mcp");
+    m.login(&p, None, None).await.unwrap();
+    assert_eq!(m.refresh().await.unwrap(), b"at-9");
+    let stored = m.tokens().unwrap().refresh_token;
+    assert_eq!(stored.as_deref(), Some("rt-1"));
+}
+
+/// A list holds no tokens, whatever its items are.
+#[tokio::test]
+async fn a_list_is_not_read_as_new_tokens() {
+    for said in [
+        r#"["invalid_grant","gone"]"#,
+        r#" ["at-9","rt-9",3600,"Bearer","s"]"#,
+    ] {
+        let p = provider(Rules {
+            on_refresh: Some((200, said)),
+            ..Rules::default()
+        })
+        .await;
+        let m = machine(&p, "/mcp");
+        m.login(&p, None, None).await.unwrap();
+        assert!(m.refresh().await.is_err(), "{said}");
+        let stored = m.tokens().unwrap().refresh_token;
+        assert_eq!(stored.as_deref(), Some("rt-1"), "{said}");
+    }
+}
+
 /// A parser's error quotes what it can't read.
 #[tokio::test]
 async fn a_sign_in_answer_that_cannot_be_read_is_not_quoted() {
     let p = provider(Rules {
-        extra: Some(("expires_in", "at-SECRET")),
+        on_sign_in: Some(r#"{"access_token":["at-SECRET"]}"#),
         ..Rules::default()
     })
     .await;

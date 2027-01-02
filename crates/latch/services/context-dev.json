@@ -1,0 +1,16 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "dev.context/mcp",
+  "title": "Context.dev",
+  "description": "Live web search, page scraping and company data.",
+  "version": "2.0.0",
+  "websiteUrl": "https://docs.context.dev/install-mcp",
+  "remotes": [{ "type": "streamable-http", "url": "https://mcp.context.dev/mcp" }],
+  "_meta": {
+    "io.github.machineyearningengineer.latch/service": {
+      "signIn": "oauth",
+      "scopes": ["api.read", "api.feedback"],
+      "gateTools": ["feedback"]
+    }
+  }
+}

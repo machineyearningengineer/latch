@@ -1,5 +1,6 @@
 //! Quiet, literal CLI command dispatch for `latch`.
 
+mod add_service;
 mod agents;
 mod browser;
 mod custody;
@@ -12,6 +13,7 @@ mod inbox;
 mod login_args;
 mod m2;
 mod mcp;
+mod mcp_export;
 mod new_urls;
 mod oidc;
 mod pair_args;
@@ -27,13 +29,14 @@ use std::process::ExitCode;
 
 use latch_kernel::brand;
 
+use crate::add::service::{Agreed, key_command};
 use crate::cli::hub::{cmd_grant, cmd_hub, cmd_up_oidc, cmd_up_pair};
 use crate::cli::m2::{cmd_add, cmd_approve, cmd_gate, cmd_run, cmd_trust};
 use crate::cli::mcp::{cmd_mcp, fetch_routes_via_daemon_or_local, print_route_table};
 use crate::config::{StatePaths, UserConfig};
 use crate::custody::crypto::load_or_create_master_key;
-use crate::custody::oauth::{now_unix_ms, run_interactive_login};
-use crate::custody::{InteractiveBrowserPrompt, OAuthStaticConfig};
+use crate::custody::oauth::{discover_login, login_at, now_unix_ms};
+use crate::custody::{AuthPrompt, CustodyError, InteractiveBrowserPrompt, OAuthStaticConfig};
 use crate::daemon::ipc::{
     CtlRequest, CtlResponse, DataRequest, DataResponse, is_daemon_alive, send_ctl, send_data,
 };
@@ -73,6 +76,10 @@ pub async fn dispatch(args: Vec<String>) -> ExitCode {
             }
         }
         "login" | "add" | "import" | "receive" | "restore" if home::refuses(&args) => {
+            ExitCode::from(1)
+        }
+        // Its list would be of the routes here, which no agent uses.
+        "mcp" if args.get(1).is_some_and(|sub| sub == "export") && home::refuses(&args) => {
             ExitCode::from(1)
         }
         "up" => cmd_up(&args[1..]).await,
@@ -310,7 +317,22 @@ async fn cmd_import(args: &[String]) -> ExitCode {
     }
 }
 
+/// Prints the address to sign in at, and leaves opening it to the person (`--no-open`).
+struct PrintedPrompt;
+
+impl AuthPrompt for PrintedPrompt {
+    fn present_auth_url(&self, route_key: &str, url: &str) -> Result<(), CustodyError> {
+        eprintln!("Sign in to {route_key}:\n  {url}");
+        Ok(())
+    }
+}
+
 async fn cmd_login(args: &[String]) -> ExitCode {
+    sign_in(args, false, None).await
+}
+
+/// `agreed` is what the person was shown before this, if they were: nothing else is used then.
+async fn sign_in(args: &[String], no_open: bool, agreed: Option<&Agreed>) -> ExitCode {
     if let Err(err) = ensure_not_inside_lease() {
         eprintln!("error: {err}");
         return ExitCode::from(2);
@@ -362,11 +384,15 @@ async fn cmd_login(args: &[String]) -> ExitCode {
         eprintln!("error: route '{route}' not found");
         return ExitCode::from(1);
     };
+    if agreed.is_some_and(|agreed| !agreed.is_for(route_cfg)) {
+        eprintln!("error: route '{route}' was changed meanwhile");
+        return ExitCode::from(1);
+    }
     if route_cfg.kind != "oauth2" {
         eprintln!(
-            "error: route '{route}' does not use OAuth ({}). Set its kind to \"oauth2\" to sign in, or store a key with `{} add {route}`",
+            "error: route '{route}' does not use OAuth ({}). Set its kind to \"oauth2\" to sign in, or store a key with `{}`",
             route_cfg.kind,
-            brand::APP_NAME
+            key_command(route)
         );
         return ExitCode::from(1);
     }
@@ -428,21 +454,36 @@ async fn cmd_login(args: &[String]) -> ExitCode {
         .oauth
         .clone()
         .unwrap_or_else(OAuthStaticConfig::default);
-    let prompt = InteractiveBrowserPrompt;
+    let prompt: &dyn AuthPrompt = if no_open {
+        &PrintedPrompt
+    } else {
+        &InteractiveBrowserPrompt
+    };
 
-    match run_interactive_login(
-        &mut store,
-        &master_key,
-        &account,
-        url,
-        &static_cfg,
-        client_secret,
-        &prompt,
-        route_cfg.allows_loopback(),
-        Some(&paths),
-    )
-    .await
-    {
+    let here = route_cfg.allows_loopback();
+    let login = match agreed {
+        Some(agreed) => Ok(agreed.login.clone()),
+        None => discover_login(url, here).await,
+    };
+    let signed_in = match login {
+        Ok(login) => {
+            login_at(
+                login,
+                &mut store,
+                &master_key,
+                &account,
+                url,
+                &static_cfg,
+                client_secret,
+                prompt,
+                here,
+                Some(&paths),
+            )
+            .await
+        }
+        Err(e) => Err(e),
+    };
+    match signed_in {
         Ok(_) => {
             println!("signed in to {route}");
             if let Err(e) = crate::custody::new_url::note_mcp(&paths, route) {
@@ -643,9 +684,9 @@ fn print_usage() {
         "{app} {}  Use credentials. Never hold them.\n\n\
          Core:\n  \
            {app} up [--setup | --install-agent | --restart | --reload | --stop | --foreground]\n  \
-           {app} add [routes...] --web [--hub <alias>] | <name> [--hub <alias>] [--api-key-stdin] | --from-env <.env>\n  \
+           {app} add <service> [--as <name>] | [routes...] --web [--hub <alias>] | <name> [--hub <alias>] [--api-key-stdin] | --from-env <.env>\n  \
            {app} run [--profile <name>] [--hub <alias>] [--budget <amount>] [--route <r>] -- <cmd>\n  \
-           {app} mcp <list|call|serve|nanocode> [--servers <a,b>] [--profile <name>] [--compact] [--json]\n  \
+           {app} mcp <list|call|serve|nanocode|export> [--servers <a,b>] [--profile <name>] [--compact] [--json]\n  \
            {app} home [<user@host> | off | move <user@host|here> [--dry-run] [--without <a,b>] [--replace] [--no-approver]]\n  \
            {app} login <server> [--hub <alias>] [--url <url>] [--client-secret-stdin]\n  \
            {app} gate --enroll | --unenroll\n  \

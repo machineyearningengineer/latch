@@ -1,0 +1,10 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "ai.exa/exa",
+  "title": "Exa",
+  "description": "Web search, page fetching and multi-step research.",
+  "version": "3.7.0",
+  "websiteUrl": "https://exa.ai/docs/get-started/exa-mcp",
+  "remotes": [{ "type": "streamable-http", "url": "https://mcp.exa.ai/mcp?login" }],
+  "_meta": { "io.github.machineyearningengineer.latch/service": { "signIn": "oauth" } }
+}

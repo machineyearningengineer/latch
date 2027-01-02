@@ -165,6 +165,7 @@ impl Machine {
                 format!("{}:/usr/bin:/bin", self.path("bin").display()),
             )
             .env("LATCH_HTTP_PORT", "0")
+            .env("LATCH_NO_OPEN", "1")
             .envs(env.iter().copied())
             .output()
             .unwrap();
@@ -192,6 +193,7 @@ impl Machine {
                 format!("{}:/usr/bin:/bin", self.path("bin").display()),
             )
             .env("LATCH_HTTP_PORT", "0")
+            .env("LATCH_NO_OPEN", "1")
             .envs(env.iter().copied())
             .output()
             .unwrap();

@@ -3,6 +3,19 @@
 All notable changes to `latch` are documented here. This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+### Fixed
+- A login is kept when latch can't read what the provider says of a new token besides the token itself, such as its life or scope. Before, such a refresh failed after the provider had used up the old refresh token, so the login was lost. A life written as `"3600"` or `3600.0` is now read, an absurdly long one no longer makes a token look expired, and an empty new refresh token no longer replaces the stored one.
+- A Hub workload whose `ttl_secs` is too large to count gets the default of 15 minutes.
+
+### Added
+- `latch add <service>` adds a listed MCP server and signs in to it. Exa, Parallel and Context.dev come with latch. `latch add ai.exa/exa` takes one from the MCP Registry, and files in `~/.latch/services/` are your own list. `--as <name>` adds a second account. The route is a copy, so the list can be changed or deleted without touching it. Unless the service comes with latch, a person has to agree to its address first. latch signs in where it said, with the scopes it said. Names and flags that stored a key before still do. See [Add a listed service](docs/AGENT-SETUP.md#add-a-listed-service).
+- `latch mcp export` prints your remote MCP servers as `mcpServers` JSON for other clients, without keys or logins. A URL that could hold a key is left out, unless you name its route with `--include`.
+- With `LATCH_NO_OPEN=1` set, `latch login`, `latch add <service>` and `latch add --web` print their link and open no browser. Without it nothing changes.
+
+### Fixed
+- `latch login` refuses a sign-in address that is not a web page or that has a conflicting sign-in request in it already, rather than open it. It limits the size of a sign-in server's answers, and connects to the address it checked.
+- An MCP session belongs to the URL it was opened at. A route that gets another URL opens a new one.
+- An error about `config.toml` says where in the file it is, without repeating the line.
 
 ### Added
 - When a saved login ends and only a new sign-in helps, the paired phone says so once: which route, on which machine, why, and the command to run. Before, only the agent, the log and `latch doctor` said it. It goes away once you sign in again, or the login is renewed, revoked or moved. If no daemon ran when the login ended, the phone hears of it when one starts. A Hub tells its owner the same of the logins it shares, not of a member's own.

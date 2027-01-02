@@ -78,10 +78,60 @@ pub(in crate::pipe::mcp) fn result_of(asked: &Value) -> Value {
 
 fn router(root: &std::path::Path, port: u16) -> Arc<McpRouter> {
     let paths = StatePaths::from_root(root.to_owned(), None);
-    paths.ensure_dirs().unwrap();
-    let route = format!("[routes.web]\nkind = \"http\"\nurl = \"http://127.0.0.1:{port}/mcp\"\n");
-    std::fs::write(&paths.config_file, route).unwrap();
+    route_to(root, "web", port);
     McpRouter::new(paths, MasterKey::generate().unwrap()).unwrap()
+}
+
+fn route_to(root: &std::path::Path, route: &str, port: u16) {
+    let paths = StatePaths::from_root(root.to_owned(), None);
+    paths.ensure_dirs().unwrap();
+    let route =
+        format!("[routes.{route}]\nkind = \"http\"\nurl = \"http://127.0.0.1:{port}/mcp\"\n");
+    std::fs::write(&paths.config_file, route).unwrap();
+}
+
+/// A name that gets another URL, however that came about, never takes the session there: the new
+/// server is asked for one of its own.
+#[tokio::test]
+async fn a_session_stays_with_the_url_it_was_opened_at() {
+    let server = |session: &'static str| {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&asked);
+        let port = serve(move |message| {
+            let method = message["method"].as_str().unwrap().to_owned();
+            seen.lock().unwrap().push(method);
+            (result_of(message), Some(session))
+        });
+        (port, asked)
+    };
+    for restarted in [false, true] {
+        let ((old, _), (new, asked)) = (server("old"), server("new"));
+        let tmp = tempfile::tempdir().unwrap();
+        // Of its own: a route's revokes count for all of this process.
+        route_to(tmp.path(), "moved", old);
+        let open = || {
+            let paths = StatePaths::from_root(tmp.path().to_owned(), None);
+            McpRouter::new(paths, MasterKey::from_bytes([7; 32])).unwrap()
+        };
+        let mut router = open();
+        let call = |router: Arc<McpRouter>| async move {
+            let called = router.call_with_context("moved", "ping", json!({}), None, None);
+            called.await.unwrap();
+        };
+        call(Arc::clone(&router)).await;
+        route_to(tmp.path(), "moved", new);
+        if restarted {
+            router = open();
+        } else {
+            router.reload_config().await.unwrap();
+        }
+        call(router).await;
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked[0], "initialize", "restarted={restarted}: {asked:?}");
+        let store = Store::open(&tmp.path().join("state.db")).unwrap();
+        let pinned = store.get_upstream_session("moved", "default").unwrap();
+        assert_eq!(pinned.unwrap().session_id, "new");
+    }
 }
 
 /// Once a server has answered `initialize` without a session, calls open theirs side by side.
