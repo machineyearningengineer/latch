@@ -59,6 +59,17 @@ impl OwnQuery {
                 params.extend(pair.split(';').map(Param::read));
             }
         }
+        // PHP drops spaces before a name.
+        let trimmed = params.iter().filter_map(|param| {
+            let spaces = param.name.iter().take_while(|b| **b == b' ').count();
+            (0 < spaces && spaces < param.name.len()).then(|| Param {
+                name: param.name.iter().skip(spaces).copied().collect(),
+                value: param.value.clone(),
+                asked: false,
+            })
+        });
+        let trimmed: Vec<_> = trimmed.collect();
+        params.extend(trimmed);
         params.retain(|param| !param.name.is_empty() || !param.value.is_empty());
         let request = format!("{path}?{}", query.unwrap_or_default());
         let asked = |param: Param| {
@@ -175,8 +186,10 @@ impl Param {
             let decoded = decoded(&chars).unwrap_or(chars);
             decoded.iter().map(|c| c.byte).collect()
         };
-        let mut name = decode(name);
-        if let Some(list) = name.iter().position(|b| *b == b'[') {
+        let mut name = decode(&name.replace('+', " "));
+        if let Some(list) = name.iter().position(|b| *b == b'[')
+            && name.get(list..).is_some_and(|list| list.contains(&b']'))
+        {
             name.truncate(list);
         }
         Self {
@@ -192,7 +205,8 @@ impl Param {
         if self.value.is_empty() && matches!(before.byte, b'#' | b'=') {
             return None;
         }
-        let mut len = starts(chars, &self.name)?;
+        // PHP puts `_` for these.
+        let mut len = starts(chars, &self.name, b" .[")?;
         let lists = chars.len().min(len + LIST);
         while chars.get(len).is_some_and(|c| c.byte == b'[') {
             let mut list = chars.get(len..lists)?.iter();
@@ -203,7 +217,7 @@ impl Param {
             return None;
         }
         len += usize::from(equals.is_some());
-        len += starts(chars.get(len..)?, &self.value)?;
+        len += starts(chars.get(len..)?, &self.value, b"")?;
         let Some(next) = chars.get(len) else {
             return Some(len);
         };
@@ -219,10 +233,13 @@ impl Param {
 }
 
 /// The length of `text` at the start of `chars`, if it is there. A `+` can be a space, and servers
-/// may change the case.
-fn starts(chars: &[Char], text: &[u8]) -> Option<usize> {
-    let same =
-        |a: u8, b: u8| a.eq_ignore_ascii_case(&b) || [a, b].iter().all(|c| b"+ ".contains(c));
+/// may change the case or put `_` for one of `replaced`.
+fn starts(chars: &[Char], text: &[u8], replaced: &[u8]) -> Option<usize> {
+    let same = |a: u8, b: u8| {
+        a.eq_ignore_ascii_case(&b)
+            || [a, b].iter().all(|c| b"+ ".contains(c))
+            || a == b'_' && replaced.contains(&b)
+    };
     let found = chars.get(..text.len())?;
     let same = found.iter().zip(text).all(|(c, b)| same(c.byte, *b));
     same.then_some(text.len())
@@ -353,6 +370,33 @@ mod tests {
             told("https://a.example?a=1;b=2", None, "/x?a=1%3Bb=2"),
             "/x"
         );
+        // As PHP writes the names.
+        let base = "https://a.example?a.b=S.1&c%20d[]=2&e[f=3";
+        for header in [
+            "/x?a_b=S.1&c_d[0]=2&e_f=3&g",
+            "/x?g&a.b=S.1&c+d=2&e[f=3",
+            "/x?g&A%5Fb=S.1",
+        ] {
+            assert_eq!(told(base, None, header), "/x?g", "{header}");
+        }
+        assert_eq!(told(base, None, "/x?a_b=S_1&ab=S.1"), "/x?a_b=S_1&ab=S.1");
+        assert_eq!(
+            told("https://a.example? k=1", None, "/x?k=1&+k=1&g"),
+            "/x?g"
+        );
+        let odd = told("https://a.example?%20=1", None, "/x?a==1&c");
+        assert_eq!(odd, "/x?a==1&c");
+        // But not the other way round: these are a caller's own.
+        for (own, header) in [
+            ("page_size=", "/x?page[size]=10&c"),
+            ("sort_by", "/x?c&sort[by]=name"),
+            ("a_=", "/x?a[]=1"),
+            ("a_b=1", "/x?a.b=1"),
+            ("a%2Bb=1", "/x?a_b=1"),
+        ] {
+            let base = format!("https://a.example?{own}");
+            assert_eq!(told(&base, None, header), header, "{own}");
+        }
     }
 
     #[test]

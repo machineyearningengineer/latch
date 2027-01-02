@@ -2,6 +2,11 @@
 
 All notable changes to `latch` are documented here. This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- Parameters whose names PHP reads as one, such as `read.only`, `read only` and `read_only`, count as the same one. A request that sets one of them is refused if a route's URL or an argument rule names another, as it is for `name[]` and `NAME`. Redirects and links that name one of the URL's own parameters in PHP's way reach callers without it too.
+
 ## [0.6.1] - 2027-01-02
 
 ### Changed

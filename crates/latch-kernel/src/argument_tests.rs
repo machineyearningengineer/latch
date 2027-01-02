@@ -223,6 +223,49 @@ fn a_pattern_keeps_its_text() {
     assert_eq!(ArgumentPattern::parse("a/*").unwrap().as_str(), "a/*");
 }
 
+/// PHP puts `_` for a space, a dot and a `[` that stays open, and ends a name at a NUL.
+#[test]
+fn a_query_name_that_php_reads_as_the_argument_is_unclear() {
+    for (argument, names) in [
+        (
+            "read_only",
+            "read.only read%20only read+only read[only %20READ.only read.only[] read.only[0][x]",
+        ),
+        ("read.only", "read_only read%20only read[only %09Read.only"),
+        ("read only", "read_only read.only"),
+        ("a_b_c", "a[b.c a[b[c a.b[c"),
+        ("env", "env%00 env%00x %20env%00[y] env[]%00 %09env env%09"),
+        ("env\0x", "ENV%00x"),
+        ("a.b[c.d]", "a_b[c.d] a%20B[c.d]"),
+        ("a.Σ", "a_Σ"),
+        ("env_", "env%20 env. env["),
+    ] {
+        let check = one_of(&["test"]);
+        let rule = rule(&[argument], check, true);
+        let once = format!("{}=test", argument.replace(' ', "%20").replace('\0', "%00"));
+        assert!(http(&rule, "/deploy", Some(&once)), "{once}");
+        for name in names.split(' ') {
+            let query = format!("{name}=test");
+            assert!(!http(&rule, "/deploy", Some(&query)), "{query}");
+            let twice = format!("{once}&{name}=prod");
+            assert!(!http(&rule, "/deploy", Some(&twice)), "{twice}");
+        }
+        for other in [
+            "readonly",
+            "read-only",
+            "env.x",
+            "x.env",
+            "a[b]c",
+            "a[b_c.d]",
+            "a_b[c_d]",
+            "x%00env",
+        ] {
+            let query = format!("{once}&{other}=prod");
+            assert!(http(&rule, "/deploy", Some(&query)), "{query}");
+        }
+    }
+}
+
 /// The value is one the rule allows, so only the spelling is refused.
 #[test]
 fn an_allowed_query_value_is_refused_under_an_unclear_spelling() {
