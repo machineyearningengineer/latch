@@ -30,7 +30,8 @@ pub(super) fn spawn_mock_upstream(listener: TcpListener, expected_secret: &'stat
                     if path == "/stream" {
                         let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(8);
                         tokio::spawn(async move {
-                            for i in 0..40 {
+                            // 30 s: longer than any test waits for the stream to be cut.
+                            for i in 0..600 {
                                 let msg = format!("data: chunk-{i}\n\n");
                                 if tx.send(Ok(Frame::data(Bytes::from(msg)))).await.is_err() {
                                     break;

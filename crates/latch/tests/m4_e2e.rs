@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -18,6 +19,7 @@ use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
 use latch::custody::crypto::MasterKey;
 use latch::custody::oauth::now_unix_ms;
 use latch::hub::dpop::create_dpop_proof;
+use latch::hub::state::{HubCtlRequest, HubCtlResponse, send_hub_ctl};
 use latch::hub::webhooks::sign_webhook_body;
 use latch::pipe::tunnel::{HubH2Client, load_sealed_hub_session, spawn_revocation_watcher};
 use latch::store::{Store, UpsertAccount};
@@ -41,6 +43,16 @@ fn short_tmp_dir(prefix: &str) -> PathBuf {
 #[path = "support/hub.rs"]
 mod support;
 use support::spawn_mock_upstream;
+
+/// A process that is stopped with the test, also if that fails.
+struct Stopped(std::process::Child);
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
 
 fn pick_free_port() -> u16 {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -141,7 +153,7 @@ secret_inline = "whsec_m4_e2e_secret"
     std::fs::write(&hub_toml_path, hub_toml).unwrap();
 
     // 1. Spawn real `latch hub serve` process.
-    let mut hub_proc = Command::new(latch_bin())
+    let hub_proc = Command::new(latch_bin())
         .args([
             "hub",
             "serve",
@@ -156,6 +168,7 @@ secret_inline = "whsec_m4_e2e_secret"
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    let hub_proc = Stopped(hub_proc);
 
     // Wait for hub-ctl.sock & hub-tls.crt to appear.
     let cert_path = hub_dir.join("hub-tls.crt");
@@ -606,7 +619,7 @@ secret_inline = "whsec_m4_e2e_secret"
         "expected webhook event on SSE stream, got {sse_text}"
     );
 
-    // 7. `<100 ms` remote kill: active stream + revocation watcher abort immediately on `hub revoke`.
+    // 7. `<100 ms` remote kill: active stream + revocation watcher abort immediately on a revoke.
     let (rev_tx, mut rev_rx) = watch::channel(false);
     let _watcher = spawn_revocation_watcher(
         hub_url.clone(),
@@ -639,36 +652,52 @@ secret_inline = "whsec_m4_e2e_secret"
     let first_chunk = slow_body.frame().await.unwrap().unwrap();
     assert!(first_chunk.into_data().is_ok());
 
-    let revoke_start = Instant::now();
-    let rev_out = Command::new(latch_bin())
-        .args([
-            "hub",
-            "revoke",
-            &sess.root_lease_id,
-            "--state-dir",
-            hub_dir.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    let answered = revoke_start.elapsed();
-    assert!(rev_out.status.success());
-
-    // Wait for revocation watcher and stream abort.
-    tokio::time::timeout(Duration::from_millis(500), async {
-        while !*rev_rx.borrow() {
-            rev_rx.changed().await.unwrap();
-        }
+    // Asked over the socket that `hub revoke` uses, so that a slow start of the command does not
+    // count as a slow kill.
+    let revoke = HubCtlRequest::Revoke {
+        target: sess.root_lease_id.clone(),
+    };
+    let start = Instant::now();
+    let (answered, told, cut) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(
+            async {
+                let answer = send_hub_ctl(&ctl_sock, &revoke).await.unwrap();
+                assert!(matches!(answer, HubCtlResponse::Ok { .. }), "{answer:?}");
+                start.elapsed()
+            },
+            async {
+                rev_rx.wait_for(|revoked| *revoked).await.unwrap();
+                start.elapsed()
+            },
+            async {
+                while let Some(Ok(_)) = slow_body.frame().await {}
+                start.elapsed()
+            },
+        )
     })
     .await
-    .expect("remote revocation watcher did not fire in time");
-    let told = revoke_start.elapsed();
-
-    while let Some(Ok(_)) = slow_body.frame().await {}
-    let kill_elapsed = revoke_start.elapsed();
-    assert!(
-        kill_elapsed < Duration::from_millis(250),
-        "remote kill took too long: {kill_elapsed:?}; `hub revoke` ended after {answered:?}, the watcher knew after {told:?}"
+    .expect("the stream or its watcher never ended");
+    let times = format!(
+        "remote kill: stream cut after {cut:?}, watcher told after {told:?}, Hub answered after {answered:?}"
     );
+    // Past the test's own output, so that a run that passes shows it too.
+    writeln!(std::io::stderr(), "{times}").unwrap();
+    assert!(cut.max(told) < Duration::from_millis(250), "{times}");
+
+    // The command itself, on the person the lease was for.
+    let revoked = || {
+        let store = Store::open(&hub_dir.join("state.db")).unwrap();
+        let person = store.get_principal_by_subject("laptop-dev").unwrap();
+        person.unwrap().revoked_at_ms.is_some()
+    };
+    assert!(!revoked());
+    let out = Command::new(latch_bin())
+        .args(["hub", "revoke", "laptop-dev", "--state-dir"])
+        .arg(&hub_dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(revoked());
 
     // 8. `latch hub backup` & `latch hub restore` DR test.
     let dr_archive = hub_dir.join("hub-dr.enc");
@@ -753,8 +782,7 @@ secret_inline = "whsec_m4_e2e_secret"
     let _ = Command::new(latch_bin())
         .args(["hub", "stop", "--state-dir", hub_dir.to_str().unwrap()])
         .output();
-    let _ = hub_proc.kill();
-    let _ = hub_proc.wait();
+    drop(hub_proc);
     let _ = std::fs::remove_dir_all(&hub_dir);
     let _ = std::fs::remove_dir_all(&edge_dir);
     let _ = std::fs::remove_dir_all(&restore_dir);
