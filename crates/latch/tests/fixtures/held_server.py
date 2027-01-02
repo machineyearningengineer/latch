@@ -20,8 +20,9 @@ def hold(name):
             time.sleep(0.02)
 
 
-def watch_channel():
+def watch_channel(leaves):
     os.setsid()
+    os.close(leaves)
     for fd in range(3):
         os.close(fd)
     if select.select([3], [], [], 60)[0] and not os.read(3, 1):
@@ -29,8 +30,13 @@ def watch_channel():
     os._exit(0)
 
 
-if "--lease-fd" in sys.argv and os.fork() == 0:
-    watch_channel()
+if "--lease-fd" in sys.argv:
+    left, leaves = os.pipe()
+    if os.fork() == 0:
+        watch_channel(leaves)
+    # Until it has left the group, a revoke would kill it too.
+    os.close(leaves)
+    os.read(left, 1)
 # The helper must not inherit the lock. Multiple servers can share a test directory.
 signal.alarm(60)
 lifetime = open(f"{root}/server.lock", "a")
