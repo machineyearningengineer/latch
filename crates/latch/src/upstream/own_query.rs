@@ -150,7 +150,8 @@ impl OwnQuery {
                     continue;
                 }
             }
-            if char.ends() {
+            // An encoded space is part of an address.
+            if char.len() == 1 && char.ends() {
                 (in_query, asks) = (false, [0; DEPTH + 1]);
             }
             in_query |= matches!(char.byte, b'?' | b'#');
@@ -320,6 +321,16 @@ mod tests {
             ("/in?to=/b?on%26a%3D1&c=2", "/in?to=/b?a%3D1&c=2"),
             ("/in?to=/b?on&c=2", "/in?to=/b?c=2"),
             ("/in?args=key=S/x+y&page=2", "/in?args=page=2"),
+            // An encoded space does not end the address.
+            (
+                "/in?q=a%20b&to=%2Fb?key=S%2Fx+y%26a=1",
+                "/in?q=a%20b&to=%2Fb?a=1",
+            ),
+            (
+                "/in?q=a%20b&args=key=S/x+y&page=2",
+                "/in?q=a%20b&args=page=2",
+            ),
+            ("/b?q=a%20b;key=S/x+y;page=2", "/b?q=a%20b;page=2"),
             ("/in?args=key%3DS%252Fx%2By%26a%3D1&c", "/in?args=a%3D1&c"),
             ("/in?args=a%3D1%26key%3DS%252Fx%2By&c", "/in?args=a%3D1&c"),
             // Refresh and Link.
@@ -379,7 +390,12 @@ mod tests {
     #[test]
     fn a_requests_own_values_stay() {
         let base = "https://a.example/api?on=1";
-        for own in ["to=%2Fb%3Fon%3D1%26c", "to=/b?on=1", "c=2&to=%3Fon%3D1"] {
+        for own in [
+            "to=%2Fb%3Fon%3D1%26c",
+            "to=/b?on=1",
+            "c=2&to=%3Fon%3D1",
+            "q=x%20y&to=/b?on=1",
+        ] {
             let header = format!("/api/b/?on=1&{own}");
             assert_eq!(told(base, Some(own), &header), format!("/api/b/?{own}"));
             let header = format!("/api/b/?{own}&on=1");
