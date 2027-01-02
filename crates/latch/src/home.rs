@@ -13,18 +13,6 @@ pub(crate) mod plan;
 pub(crate) mod serve;
 pub(crate) mod ssh;
 
-/// This machine's name, for a person to read.
-pub(crate) fn this_machine() -> String {
-    let name = rustix::system::uname();
-    let name = name.nodename().to_string_lossy();
-    let name = crate::action_card::escape_controls(&name);
-    if name.is_empty() {
-        "another machine".to_owned()
-    } else {
-        name
-    }
-}
-
 #[cfg(test)]
 #[path = "home/tests.rs"]
 mod tests;

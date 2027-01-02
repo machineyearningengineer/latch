@@ -34,15 +34,20 @@ pub(super) fn refused(route_key: &str, status: u16, refusal: Option<&TokenError>
 }
 
 /// Keeps why `secret` was not renewed for `latch doctor`, and logs it unless it was the same the
-/// last time: an agent may try again and again.
+/// last time: an agent may try again and again. `over` is whether its access token's time is up.
 pub(super) fn note(
     db_path: &Path,
     account_id: [u8; 16],
-    secret: &SealedSecretRow,
+    (secret, over): (&SealedSecretRow, bool),
     route_key: &str,
     err: &CustodyError,
 ) {
     let (why, needs_login) = match err {
+        // Here only the server said no, perhaps to this one request. The provider was not asked.
+        CustodyError::AuthRequired {
+            why: Some(why @ NotRenewed::NoRefreshToken),
+            ..
+        } => (why, over),
         CustodyError::AuthRequired { why: Some(why), .. } => (why, true),
         CustodyError::NotRenewed { why, .. } => (why, false),
         // No try to renew it, such as while latch stops.

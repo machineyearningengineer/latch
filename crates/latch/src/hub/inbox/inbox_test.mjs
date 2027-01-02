@@ -91,6 +91,7 @@ async function open({ permission, push, ready = Promise.resolve(), paired = true
     if (op.type === 'list') {
       data = { items: hub.items, browser: hub.browser, grants: [], devices: hub.devices, next: {}, passkey: true, push: hub.push, vapid: hub.vapid, viewer: hub.viewer, now_ms: 0 }
     }
+    if (hub.logins && data.items) data.logins = hub.logins
     if (op.type === 'deny') hub.items = hub.items.filter((i) => i.id !== op.gate)
     if (op.type === 'subscribe') hub.push = true
     return { ok: true, status: 200, json: async () => data }
@@ -206,6 +207,20 @@ for (const viewer of ['https://relay.test/view', 'https://relay.test/view#old'])
   tick(15000)
   await until('there is no link', () => page.shows('Do this step in the relay viewer.'))
   assert.equal(page.button('Open the browser'), undefined)
+}
+
+// A login that ended is told with its command and no button, beside what waits for an answer.
+{
+  const page = await open({ permission: 'default', push: {} })
+  const command = 'latch login mail'
+  Object.assign(page.hub, { items: [request], logins: [{ id: 'a'.repeat(32), text: 'The login for mail was not renewed.', command }] })
+  tick(15000)
+  await until('the login is shown', () => page.shows('The login for mail was not renewed.') && page.shows(command) && page.shows('Place order'))
+  assert.equal(all(page.ids.items.children[0]).some((n) => n.onclick), false)
+  page.hub.items = []
+  page.hub.logins = []
+  tick(15000)
+  await until('it is gone', () => page.shows('Nothing is waiting.'))
 }
 
 // A recovery code pairs a device that has none, and the next code is shown until it is saved.

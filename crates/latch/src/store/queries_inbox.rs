@@ -65,6 +65,10 @@ pub const DELETE_INBOX_PUSH_ENDPOINT: &str =
 pub const INSERT_INBOX_NOTIFIED: &str =
     "INSERT OR IGNORE INTO inbox_notified (item, at_ms) VALUES (?1, ?2)";
 pub const PRUNE_INBOX_NOTIFIED: &str = "DELETE FROM inbox_notified WHERE at_ms < ?1";
+/// For an ended login, `at_ms` is when it may be pushed again.
+pub const SELECT_LOGIN_NOTICE: &str = "SELECT at_ms FROM inbox_notified WHERE item = ?1";
+pub const PUT_LOGIN_NOTICE: &str = "INSERT INTO inbox_notified (item, at_ms) VALUES (?1, ?2) \
+     ON CONFLICT(item) DO UPDATE SET at_ms = excluded.at_ms WHERE inbox_notified.at_ms <= ?3";
 
 /// The new code of whoever holds the passkey, so it is not lost and nobody need replace it.
 pub const REPLACE_INBOX_RECOVERY: &str = "INSERT INTO inbox_recovery (id, hash, made_at_ms) VALUES (1, ?1, ?2) \
@@ -111,6 +115,8 @@ pub const INBOX_QUERIES: &[RegisteredQuery] = &[
     ),
     q("INSERT_INBOX_NOTIFIED", INSERT_INBOX_NOTIFIED, false),
     q("PRUNE_INBOX_NOTIFIED", PRUNE_INBOX_NOTIFIED, true),
+    q("SELECT_LOGIN_NOTICE", SELECT_LOGIN_NOTICE, true),
+    q("PUT_LOGIN_NOTICE", PUT_LOGIN_NOTICE, false),
     q("REPLACE_INBOX_RECOVERY", REPLACE_INBOX_RECOVERY, false),
     q("USE_INBOX_RECOVERY", USE_INBOX_RECOVERY, true),
     q("REPEAT_INBOX_RECOVERY", REPEAT_INBOX_RECOVERY, true),
