@@ -196,6 +196,12 @@ async fn a_login_without_a_refresh_token_is_told_only_once_its_time_is_up() {
         "{doctor}"
     );
 
+    // Every other call still works with it.
+    net.mail.taken.fetch_sub(100, Ordering::SeqCst);
+    let reply = agent.call("send_mail").to_string();
+    assert!(!reply.contains("latch login"), "{reply}");
+    assert_eq!(phone.logins().await, [] as [Value; 0]);
+
     net.sign_in_for("home", "", 0);
     agent.call("send_mail");
     let text = phone.told().await["text"].to_string();
