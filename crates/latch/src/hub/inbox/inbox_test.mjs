@@ -29,7 +29,10 @@ function tick(ms) {
   }
 }
 set('setTimeout', (run, ms) => { const t = { run, at: clock + ms }; timers.push(t); return t })
-Date.now = () => clock
+set('performance', { now: () => clock })
+// The time of day, which a correction can move.
+let corrected = 0
+Date.now = () => clock + corrected
 set('clearTimeout', (t) => { timers = timers.filter((x) => x !== t) })
 set('setInterval', (run, ms) => { const t = { run, at: clock + ms, every: ms }; timers.push(t); return t })
 
@@ -40,7 +43,7 @@ function element() {
     classList: { toggle: (name, on) => (on ? classes.add(name) : classes.delete(name)), contains: (name) => classes.has(name) },
     append(...nodes) { this.children.push(...nodes) },
     replaceChildren(...nodes) { this.children = nodes },
-    scrollIntoView() {},
+    scrollIntoView() { this.scrolledTo = true },
   }
 }
 const all = (node) => [node, ...(node.children || []).flatMap(all)]
@@ -51,14 +54,14 @@ let loads = 0
 
 /** Loads a fresh page, paired, over a push manager and a Hub the test controls. */
 async function open({ permission, push, ready = Promise.resolve(), paired = true }) {
-  clock = 0
+  clock = corrected = 0
   timers = []
   const ids = {}
   for (const [tag, id] of html.matchAll(/<[^>]* id="([^"]+)"[^>]*>/g)) ids[id] = Object.assign(element(), { hidden: / hidden/.test(tag) })
-  const hub = { keys: [], items: [], devices: [], push: false, ops: [], vapid: 'AQID', browser: [], viewer: null }
+  const hub = { keys: [], items: [], devices: [], push: false, ops: [], vapid: 'AQID', browser: [], viewer: null, passkey: true }
   set('window', globalThis)
   set('document', { getElementById: (id) => ids[id], createElement: element, addEventListener() {}, hidden: false })
-  set('location', { origin: 'https://hub.test', host: 'hub.test', hash: '' })
+  set('location', { origin: 'https://hub.test', host: 'hub.test', hostname: 'hub.test', hash: '' })
   set('PublicKeyCredential', class {})
   set('PushManager', class {})
   set('Notification', { permission, async requestPermission() { this.permission = 'granted'; return 'granted' } })
@@ -85,11 +88,13 @@ async function open({ permission, push, ready = Promise.resolve(), paired = true
       const data = right ? { paired: 'new', key: 'AQID', recovery: 'NEXT-CODE' } : { error: 'this recovery code does not work' }
       return { ok: right, status: right ? 200 : 403, json: async () => data }
     }
+    if (hub.lose) throw new Error('the connection was lost')
     const { op } = JSON.parse(body)
+    if (hub.refuse && op.type !== 'list') return { ok: false, status: 409, json: async () => ({ error: hub.refuse }) }
     hub.ops.push(op)
     let data = {}
     if (op.type === 'list') {
-      data = { items: hub.items, browser: hub.browser, grants: [], devices: hub.devices, next: {}, passkey: true, push: hub.push, vapid: hub.vapid, viewer: hub.viewer, now_ms: 0 }
+      data = { items: hub.items, browser: hub.browser, grants: [], devices: hub.devices, next: {}, passkey: hub.passkey, push: hub.push, vapid: hub.vapid, viewer: hub.viewer, now_ms: 0 }
     }
     if (hub.logins && data.items) data.logins = hub.logins
     if (op.type === 'deny') hub.items = hub.items.filter((i) => i.id !== op.gate)
@@ -114,6 +119,10 @@ async function arrivesAndIsDenied(page) {
   page.hub.items = [request]
   tick(15000)
   await until('the request is shown', () => page.shows('Place order'))
+  page.button('Deny').onclick()
+  await settle()
+  assert.equal(page.sent('deny'), 0, 'a tap meant for what was there before answers nothing')
+  tick(500)
   page.button('Deny').onclick()
   await until('the request is denied', () => page.sent('deny') === 1 && page.shows('Nothing is waiting.'))
 }
@@ -216,7 +225,7 @@ for (const viewer of ['https://relay.test/view', 'https://relay.test/view#old'])
   Object.assign(page.hub, { items: [request], logins: [{ id: 'a'.repeat(32), text: 'The login for mail was not renewed.', command }] })
   tick(15000)
   await until('the login is shown', () => page.shows('The login for mail was not renewed.') && page.shows(command) && page.shows('Place order'))
-  assert.equal(all(page.ids.items.children[0]).some((n) => n.onclick), false)
+  assert.equal(page.ids.items.children.map((i) => all(i).some((n) => n.onclick)).join(), 'true,false', 'what can be answered comes first')
   page.hub.items = []
   page.hub.logins = []
   tick(15000)
@@ -241,7 +250,7 @@ for (const viewer of ['https://relay.test/view', 'https://relay.test/view#old'])
   assert.equal(kept.self, undefined)
   hub.lose = false
   ids.recover.onclick()
-  await until('the inbox opens', () => !ids.inbox.hidden && ids.pairing.hidden)
+  await until('the next code is shown, and nothing else', () => !ids.recovery.hidden && ids.inbox.hidden && ids.pairing.hidden)
   assert.equal(kept.self.kid, 'new')
   assert.equal(new Set(hub.keys.slice(-2)).size, 1, 'both tries used one key')
   await until('the spare key is dropped', () => !kept.recovering)
@@ -254,6 +263,85 @@ for (const viewer of ['https://relay.test/view', 'https://relay.test/view#old'])
   ids['recovery-saved'].onclick()
   assert.equal(ids.recovery.hidden, true)
   assert.equal(ids['recovery-code'].textContent, '')
+  assert.equal(ids.inbox.hidden, false)
 }
 
-console.log('the inbox page keeps working while a push service hangs, unpairs on two taps, links each step, and recovers with a code')
+// One thing to do fills the page. While a request waits it is one line, so that the request can
+// be read, and denied, without it. Notifications stay one line after "Not now".
+{
+  const page = await open({ permission: 'default', push: {} })
+  const { ids, hub } = page
+  const poll = async () => {
+    const before = page.sent('list')
+    tick(15000)
+    await until('the page is drawn again', () => page.sent('list') > before)
+    await settle()
+  }
+  const showing = () => ['recovery', 'inbox', 'enroll', 'home', 'settings'].filter((id) => !ids[id].hidden).join()
+  await until('notifications are asked', () => !ids.notify.hidden)
+  assert.deepEqual([showing(), ids.notify.className], ['inbox,settings', 'step'])
+  hub.items = [request]
+  await poll()
+  assert.deepEqual([showing(), ids.notify.className], ['inbox,home,settings', 'strip'])
+  hub.items = []
+  await poll()
+  assert.equal(showing(), 'inbox,settings')
+  ids['notify-later'].onclick()
+  assert.deepEqual([showing(), ids.notify.className], ['inbox,home,settings', 'strip'])
+  await until('the answer is kept', () => page.kept.later === true)
+  hub.passkey = false
+  await poll()
+  assert.deepEqual([showing(), ids.enroll.className, ids.notify.hidden], ['inbox,enroll,settings', 'step', true])
+  hub.items = [request]
+  await poll()
+  assert.deepEqual([showing(), ids.enroll.className], ['inbox,enroll,home,settings', 'strip'])
+  tick(500)
+  page.button('Deny').onclick()
+  await until('it is denied without a passkey', () => page.sent('deny') === 1)
+}
+
+// A notification brings its request into view. A tap aimed at what was there before is ignored,
+// and a correction of the clock does not hold up the next one.
+{
+  const page = await open({ permission: 'default', push: {} })
+  const { ids, hub } = page
+  hub.items = [request]
+  tick(15000)
+  await until('the request is shown', () => page.shows('Place order'))
+  const card = ids[`item-${request.id}`] = element()
+  location.hash = `#item=${request.id}`
+  tick(15000)
+  await until('it is brought into view', () => card.scrolledTo)
+  page.button('Deny').onclick()
+  await settle()
+  assert.equal(page.sent('deny'), 0)
+  corrected = -300000
+  tick(500)
+  page.button('Deny').onclick()
+  await until('the request is denied', () => page.sent('deny') === 1)
+}
+
+// An error about the list goes with the next list, and one about something else stays.
+{
+  const page = await open({ permission: 'default', push: {} })
+  const { ids, hub } = page
+  hub.lose = true
+  tick(15000)
+  await until('the lost connection is told', () => /was lost/.test(ids.status.textContent))
+  hub.lose = false
+  tick(15000)
+  await until('it is told no more', () => ids.status.textContent === '')
+  hub.refuse = 'already decided or expired'
+  hub.items = [request]
+  tick(15000)
+  await until('the request is shown', () => page.shows('Place order'))
+  tick(500)
+  page.button('Deny').onclick()
+  await until('the refusal is told', () => ids.status.textContent === hub.refuse)
+  assert.equal(ids.status.scrolledTo, true, 'the refusal is in view')
+  tick(15000)
+  await settle()
+  assert.equal(ids.status.textContent, hub.refuse)
+}
+
+console.log('the inbox page asks one thing at a time, keeps working while a push service hangs, unpairs on two taps, links each step, and recovers with a code')

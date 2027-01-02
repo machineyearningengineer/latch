@@ -216,6 +216,12 @@ pub(crate) async fn serve(req: Request<Incoming>, state: &dyn Host) -> Response<
         (Method::GET, "/v1/inbox/icon.svg") => {
             respond(StatusCode::OK, "image/svg+xml", include_str!("icon.svg"))
         }
+        // An iPhone takes no SVG for its Home Screen.
+        (Method::GET, "/v1/inbox/icon.png") => respond(
+            StatusCode::OK,
+            "image/png",
+            include_bytes!("icon.png").as_slice(),
+        ),
         (Method::GET, "/v1/inbox/pair.mjs") => respond(
             StatusCode::OK,
             "text/javascript; charset=utf-8",
@@ -291,7 +297,11 @@ fn json(result: Result<serde_json::Value, (StatusCode, serde_json::Value)>) -> R
     respond(status, "application/json", body.to_string())
 }
 
-fn respond(status: StatusCode, kind: &'static str, body: impl Into<String>) -> Response<ProxyBody> {
+fn respond(
+    status: StatusCode,
+    kind: &'static str,
+    body: impl Into<bytes::Bytes>,
+) -> Response<ProxyBody> {
     let mut result = Response::new(ProxyBody::full(body.into()));
     *result.status_mut() = status;
     for (name, value) in [

@@ -17,9 +17,24 @@ let loaded = false
 let lastVapid = null
 let viewer = null
 
+// What just happened goes by itself. An error stays until the next thing happens.
+const SHOWN_FOR = 5000
+let fading = null
+// Whether the error shown is only that the list could not be read, so the next list clears it.
+let unread = false
+// When the page last moved. A tap aimed at what was there before must not answer a request.
+// Not by the time of day, which can be set back.
+const SETTLE = 500
+let moved = -SETTLE
+const moving = () => { moved = performance.now() }
 function status(text, error = false) {
+  clearTimeout(fading)
+  unread = false
+  if (error !== el('status').classList.contains('error')) moving()
   el('status').textContent = text
   el('status').classList.toggle('error', error)
+  el('status').classList.toggle('loading', false)
+  if (text && !error && !text.endsWith('…')) fading = setTimeout(() => { el('status').textContent = '' }, SHOWN_FOR)
 }
 
 function db() {
@@ -132,6 +147,7 @@ async function pair(code) {
     throw e
   }
   device = found
+  arrange()
   await stored(device)
 }
 
@@ -149,6 +165,7 @@ async function recover(code) {
   if (!reply.ok) throw new Error(reply.data.error || 'Latch refused this request.')
   showRecovery(reply.data.recovery)
   device = { key: keys.privateKey, kid: reply.data.paired, hub: unb64url(reply.data.key) }
+  arrange()
   await stored(device)
   await stored(null, 'recovering')
 }
@@ -158,6 +175,7 @@ function showRecovery(code) {
   if (!code) return
   el('recovery-code').textContent = code
   el('recovery').hidden = false
+  arrange()
 }
 
 const ERROR_TAGS = new Set([
@@ -191,13 +209,23 @@ function node(tag, props = {}, ...children) {
   return out
 }
 
-const minutes = (ms) => Math.max(0, Math.round(ms / 60000))
+const left = (ms) => (ms < 60000 ? 'in under a minute' : `in ${Math.round(ms / 60000)} min`)
 
 // Details the person opened, kept open across refreshes.
 const opened = new Set()
 // Requests whose "remember" the person unticked, kept across refreshes.
 const once = new Set()
 let scrolled = false
+let inBrowser = false
+// What was on the page before, so that only what is new moves.
+let shown = new Set()
+
+// What was tapped did not work. The error is at the top of the page, which may be out of sight.
+function failed(error) {
+  status(error.message, true)
+  el('status').scrollIntoView({ block: 'nearest' })
+  moving()
+}
 
 async function act(button, work) {
   if (busy) return
@@ -206,7 +234,8 @@ async function act(button, work) {
   try {
     await work()
   } catch (error) {
-    status(error.name === 'NotAllowedError' ? 'Cancelled.' : error.message, error.name !== 'NotAllowedError')
+    if (error.name === 'NotAllowedError') status('Cancelled.')
+    else failed(error)
   } finally {
     busy = false
     button.disabled = false
@@ -221,28 +250,33 @@ function money({ minor, currency }) {
   return `${digits.slice(0, digits.length - places)}${places ? `.${digits.slice(-places)}` : ''} ${currency}`
 }
 
+const settled = (work) => () => { if (performance.now() - moved >= SETTLE) work() }
+const fresh = (id) => (shown.has(id) ? '' : ' new')
+
 function waiting(item, now) {
-  const card = node('article', { className: item.destructive ? 'item waiting destructive' : 'item waiting', id: `item-${item.id}` })
+  const card = node('article', { className: `item waiting${item.destructive ? ' destructive' : ''}${fresh(item.id)}`, id: `item-${item.id}` })
   card.append(node('h3', { textContent: item.headline }))
   const fields = [...(item.fields || []), ...(item.amount ? [['Amount', money(item.amount)]] : [])]
-  for (const [label, value] of fields) card.append(node('div', { className: 'meta', textContent: `${label.padEnd(9)} ${value}` }))
-  card.append(node('div', { className: 'meta', textContent: `Expires in ${minutes(item.expires_at_ms - now)} min` }))
+  fields.push(['Expires', left(item.expires_at_ms - now)])
+  card.append(node('dl', { className: 'fields' }, ...fields.flatMap(([label, value]) => [
+    node('dt', { textContent: label }), node('dd', { textContent: value }),
+  ])))
   const details = node('details', { open: opened.has(item.id) }, node('summary', { textContent: 'Details' }), node('pre', { textContent: item.details }))
   details.ontoggle = () => { if (details.open) opened.add(item.id); else opened.delete(item.id) }
   card.append(details)
   const browser = item.kind === 'browser'
   if (item.kind === 'human_step') {
     const dismiss = node('button', { className: 'deny', textContent: 'Dismiss' })
-    dismiss.onclick = () => act(dismiss, async () => {
+    dismiss.onclick = settled(() => act(dismiss, async () => {
       await api({ type: 'browser_deny', request: item.id })
       status('Dismissed.')
-    })
+    }))
     // The viewer shows the step this names, or just opens if it no longer waits (SEAM C4).
     const open = viewer
       ? node('a', { className: 'button primary', href: `${viewer.split('#')[0]}#step=${item.id}`, target: '_blank', rel: 'noopener noreferrer', textContent: 'Open the browser' })
       : null
-    if (!open) card.append(node('div', { className: 'meta', textContent: 'Do this step in the relay viewer.' }))
-    card.append(node('div', { className: 'row' }, open, dismiss))
+    if (!open) card.append(node('p', { textContent: 'Do this step in the relay viewer.' }))
+    card.append(node('div', { className: 'choices' }, dismiss, open))
     return card
   }
   let remember = null
@@ -251,9 +285,9 @@ function waiting(item, now) {
     remember.onchange = () => { if (remember.checked) once.delete(item.id); else once.add(item.id) }
     card.append(node('label', { className: 'remember' }, remember, 'Allow this agent to do this here for 30 days'))
   }
-  const approve = node('button', { className: 'primary', textContent: `${item.verb || 'Allow'} with passkey` })
+  const approve = node('button', { className: 'primary', textContent: item.verb || 'Allow' })
   const deny = node('button', { className: 'deny', textContent: 'Deny' })
-  approve.onclick = () => act(approve, async () => {
+  approve.onclick = settled(() => act(approve, async () => {
     const kept = Boolean(remember && remember.checked)
     const start = await api(browser
       ? { type: 'browser_approve_start', request: item.id, remember: kept }
@@ -261,28 +295,27 @@ function waiting(item, now) {
     const credential = await navigator.credentials.get({ publicKey: publicKeyOptions(start.get) })
     await api({ type: 'approve_finish', ticket: start.ticket, response: credentialJson(credential) })
     status(kept ? 'Approved, and allowed for 30 days.' : 'Approved. It can be used once.')
-  })
-  deny.onclick = () => act(deny, async () => {
+  }))
+  deny.onclick = settled(() => act(deny, async () => {
     await api(browser ? { type: 'browser_deny', request: item.id } : { type: 'deny', gate: item.id })
     status('Denied.')
-  })
-  card.append(node('div', { className: 'row' }, approve, deny))
+  }))
+  card.append(node('div', { className: 'choices' }, deny, approve))
   return card
 }
 
 // A login that ended: what happened, and the command that signs in again. Nothing to approve.
-const endedLogin = (l) => node('article', { className: 'item', id: `item-${l.id}` },
+const endedLogin = (l) => node('article', { className: `item note${fresh(l.id)}`, id: `item-${l.id}` },
   node('h3', { textContent: l.text }), node('pre', { textContent: l.command }))
 
 function standingGrant(g) {
-  const revoke = node('button', { className: 'deny', textContent: 'Revoke' })
+  const revoke = node('button', { className: 'small', textContent: 'Revoke' })
   revoke.onclick = () => act(revoke, async () => {
     await api({ type: 'revoke_grant', grant: g.id })
     status('Revoked. The agent has to ask again.')
   })
-  return node('div', { className: 'item' }, node('h3', { textContent: `${g.agent} may ${g.class} on ${g.origin}` }),
-    node('div', { className: 'meta', textContent: `Identity  ${g.identity}\nUntil     ${new Date(g.expires_at_ms).toLocaleDateString()}` }),
-    node('div', { className: 'row' }, revoke))
+  return node('div', { className: 'entry' }, node('div', {}, node('h3', { textContent: `${g.agent} may ${g.class} on ${g.origin}` }),
+    node('p', { textContent: `As ${g.identity}\nUntil ${new Date(g.expires_at_ms).toLocaleDateString()}` })), revoke)
 }
 
 // The device whose first unpair tap waits for the second, kept across refreshes for 20 s.
@@ -290,9 +323,12 @@ let armed = { kid: null, until: 0 }
 const ARMED_FOR = 20000
 
 function pairedDevice(d) {
-  const unpair = node('button', { className: 'deny' })
+  const unpair = node('button', { className: 'small' })
   const isArmed = () => armed.kid === d.kid && Date.now() < armed.until
-  const label = () => { unpair.textContent = isArmed() ? 'Tap again to unpair' : d.this ? 'Unpair this device' : 'Unpair' }
+  const label = () => {
+    unpair.textContent = isArmed() ? 'Tap again to unpair' : 'Unpair'
+    unpair.className = isArmed() ? 'small deny' : 'small'
+  }
   label()
   unpair.onclick = () => {
     if (!isArmed()) {
@@ -311,13 +347,35 @@ function pairedDevice(d) {
       status('Unpaired.')
     })
   }
-  return node('div', { className: 'item' }, node('h3', { textContent: d.label }),
-    node('div', { className: 'meta', textContent: d.this ? 'This device' : `Paired ${new Date(d.paired_at_ms).toLocaleDateString()}` }),
-    node('div', { className: 'row' }, unpair))
+  return node('div', { className: 'entry' }, node('div', {}, node('h3', { textContent: d.label }),
+    node('p', { textContent: d.this ? 'This device' : `Paired ${new Date(d.paired_at_ms).toLocaleDateString()}` })), unpair)
 }
 
-function list(target, nodes, empty) {
-  el(target).replaceChildren(...(nodes.length ? nodes : [node('p', { className: 'empty', textContent: empty })]))
+const nothing = () => node('div', { className: 'rest' }, node('img', { src: 'icon.svg', alt: '' }),
+  node('h3', { textContent: 'Nothing is waiting.' }),
+  node('p', { textContent: 'When an agent needs your approval, you see it here.' }))
+
+// One thing to do fills the page, and is one line while a request waits: that can be read and
+// denied without a passkey, and comes before notifications. Nothing is known before the first list.
+let passkey = null
+let waits = []
+let later = false
+let drawn = ''
+function arrange() {
+  const idle = waits.length === 0
+  const known = passkey !== null
+  const creating = known && !passkey && idle
+  const asking = passkey && !el('notify').hidden && !later && idle
+  if (device) el('pairing').hidden = el('install').hidden = true
+  el('inbox').hidden = !el('recovery').hidden || !device
+  el('enroll').hidden = !known || passkey
+  el('enroll').className = creating ? 'step' : 'strip'
+  el('notify').className = asking ? 'step' : 'strip'
+  el('home').hidden = !known || creating || asking
+  el('settings').hidden = !known
+  const now = [...waits, el('inbox').hidden, el('enroll').hidden, el('viewer').hidden, el('notify').hidden, asking].join()
+  if (now !== drawn) moving()
+  drawn = now
 }
 
 // Every page of every list, so nothing is cut off.
@@ -378,17 +436,19 @@ async function refreshOnce() {
         again = true
         return
       }
+      // It was paired here, so it can be again.
+      inBrowser = true
       showPairing()
       status(`This device was unpaired. Run ${COMMAND} pair and enter the new code to pair it again.`, true)
       return
     }
     status(error.message, true)
+    unread = true
     return
   }
   if (device !== asked) return
-  el('pairing').hidden = true
-  el('inbox').hidden = false
-  el('enroll').hidden = data.passkey
+  if (unread) status('')
+  passkey = data.passkey
   el('renew').hidden = !data.new_recovery
   lastVapid = data.vapid
   syncPush(data)
@@ -399,13 +459,19 @@ async function refreshOnce() {
   const now = data.now_ms
   viewer = data.viewer
   const items = [...data.items, ...data.browser].sort((a, b) => a.expires_at_ms - b.expires_at_ms)
-  list('items', [...(data.logins || []).map(endedLogin), ...items.map((i) => waiting(i, now))], 'Nothing is waiting.')
-  list('grants', data.grants.map(standingGrant), 'No standing grants.')
-  list('devices', data.devices.map(pairedDevice), 'No paired devices.')
-  const wanted = !scrolled && location.hash.startsWith('#item=') && el(`item-${location.hash.slice(6)}`)
+  const logins = data.logins || []
+  waits = [...items, ...logins].map((i) => i.id)
+  el('items').replaceChildren(...(waits.length ? [...items.map((i) => waiting(i, now)), ...logins.map(endedLogin)] : [nothing()]))
+  shown = new Set(waits)
+  el('access').hidden = data.grants.length === 0
+  el('grants').replaceChildren(...data.grants.map(standingGrant))
+  el('devices').replaceChildren(...data.devices.map(pairedDevice))
+  arrange()
+  const wanted = !scrolled && !el('inbox').hidden && location.hash.startsWith('#item=') && el(`item-${location.hash.slice(6)}`)
   if (wanted) {
     scrolled = true
     wanted.scrollIntoView()
+    moving()
   }
 }
 
@@ -470,7 +536,8 @@ async function syncPush(data) {
     pushLocal = found
   }
   // The button stays until both the Hub and this browser have a subscription.
-  el('notify').hidden = !can || (granted && data.push && pushLocal)
+  el('notify').hidden = !passkey || !can || (granted && data.push && pushLocal)
+  arrange()
 }
 
 // Not an `act`: requests can be approved, denied and refreshed while this waits.
@@ -496,9 +563,10 @@ async function turnOnNotifications() {
     if (device !== asked) return
     pushLocal = true
     el('notify').hidden = true
+    arrange()
     status('Notifications are on.')
   } catch (error) {
-    if (device === asked) status(error.message, true)
+    if (device === asked) failed(error)
   } finally {
     button.disabled = false
     if (!busy) refresh()
@@ -506,13 +574,25 @@ async function turnOnNotifications() {
 }
 
 function showPairing() {
+  passkey = null
   el('inbox').hidden = true
-  el('pairing').hidden = false
-  const ios = /iP(hone|ad|od)/.test(navigator.userAgent)
-  el('homescreen').hidden = !(ios && !navigator.standalone)
+  // An iPhone keeps the Home Screen's pairing apart from Safari's, and notifies only from there.
+  const install = /iP(hone|ad|od)/.test(navigator.userAgent) && !navigator.standalone && !inBrowser
+  el('install').hidden = !install
+  el('pairing').hidden = install
 }
 
-el('host').textContent = location.host
+// On a tailnet, the machine's own inbox goes by the machine's name. The whole address is below.
+el('host').textContent = location.host.replace(/^([^.]+)\..+\.ts\.net:4732$/, '$1')
+el('address').textContent = `This inbox is at ${location.host}`
+el('install-skip').onclick = () => { inBrowser = true; showPairing() }
+el('code').oninput = () => {
+  const code = el('code')
+  const digits = code.value.replace(/[^0-9]/g, '').slice(0, 6)
+  if (code.selectionEnd === code.value.length) code.value = digits.length > 3 ? `${digits.slice(0, 3)}-${digits.slice(3)}` : digits
+  el('pair').disabled = digits.length !== 6
+}
+el('code').onkeydown = (event) => { if (event.key === 'Enter' && !el('pair').disabled) el('pair').onclick() }
 el('pair').onclick = () => {
   const code = el('code').value.replace(/[^0-9]/g, '')
   if (code.length !== 6) return status('The code has six digits.', true)
@@ -536,6 +616,15 @@ el('recover').onclick = () => act(el('recover'), async () => {
 el('recovery-saved').onclick = () => {
   el('recovery').hidden = true
   el('recovery-code').textContent = ''
+  arrange()
+  refresh()
+}
+el('recovery-copy').onclick = () => navigator.clipboard.writeText(el('recovery-code').textContent)
+  .then(() => status('Copied.'), () => status('Copying did not work. Write it down.', true))
+el('notify-later').onclick = () => {
+  later = true
+  arrange()
+  stored(true, 'later').catch(() => {})
 }
 // The link works once, so it goes once it is used.
 el('viewer-link').onclick = () => { setTimeout(() => { el('viewer').hidden = true }, 0) }
@@ -544,7 +633,6 @@ el('renew-button').onclick = () => act(el('renew-button'), async () => {
   const credential = await navigator.credentials.get({ publicKey: publicKeyOptions(start.get) })
   const done = await api({ type: 'recovery_finish', ticket: start.ticket, response: credentialJson(credential) })
   showRecovery(done.recovery)
-  el('recovery').scrollIntoView()
   status('The last recovery code no longer works.')
 })
 el('enroll-button').onclick = () => act(el('enroll-button'), async () => {
@@ -561,6 +649,7 @@ setInterval(() => { if (!document.hidden && !busy) refresh() }, 15000)
 if (!window.PublicKeyCredential || !crypto.subtle || !window.indexedDB) {
   status('This browser cannot hold a passkey or a device key. Open the inbox in Safari, Chrome or Firefox.', true)
 } else {
-  stored().then((saved) => { device = saved || null; return refresh() })
+  Promise.all([stored(), stored(undefined, 'later')])
+    .then(([saved, asked]) => { device = saved || null; later = Boolean(asked); return refresh() })
     .catch(() => status('This browser blocked local storage, which the inbox needs.', true))
 }
