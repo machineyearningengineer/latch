@@ -24,6 +24,8 @@ use crate::store::home::{self, Changing};
 const DAEMON_BACK: Duration = Duration::from_secs(5);
 /// Longest a running daemon takes to answer before it counts as stuck.
 pub(crate) const ANSWER: Duration = Duration::from_secs(20);
+/// Longest home holds up what needs nothing of it.
+const QUICK: Duration = Duration::from_secs(3);
 const MAX_ANSWER: u64 = 64 * 1024;
 
 /// Counts how often home was withdrawn from the other machines.
@@ -208,10 +210,16 @@ async fn greet(sock: &Path) -> Result<Option<UnixStream>, String> {
 }
 
 /// Asks home, which `paths` leads to, for the names of its routes, and keeps them: a route here of
-/// the same name is not used. An error is why home can't be used.
-pub(crate) async fn learn(paths: &StatePaths) -> Result<(), String> {
+/// the same name is not used. An error is why home can't be used. `quick` is for when the names it
+/// said before will do.
+pub(crate) async fn learn(paths: &StatePaths, quick: bool) -> Result<(), String> {
     let asked = super::ipc::send_data(&paths.data_sock, &DataRequest::ListRoutes);
-    let routes = match asked.await.map_err(|e| e.to_string())? {
+    let limit = if quick { QUICK } else { Duration::MAX };
+    let said = tokio::time::timeout(limit, asked).await.map_err(|_| {
+        let home = home::where_else(&paths.root).unwrap_or_default();
+        format!("{home}: no answer in {} seconds", limit.as_secs())
+    })?;
+    let routes = match said.map_err(|e| e.to_string())? {
         DataResponse::Routes { routes } => routes,
         DataResponse::Error { message, .. } => return Err(message),
         _ => return Err("unexpected daemon response".to_owned()),
@@ -225,6 +233,18 @@ pub(crate) async fn learn(paths: &StatePaths) -> Result<(), String> {
         Changing::take(&paths.root)?.save_names(at.machine_id(), &names)?;
     }
     Ok(())
+}
+
+/// What the daemon here says to a request for this machine's own routes. Only an older build, which
+/// knows none, answers that home is elsewhere, and to restart the agent does not help then.
+pub(crate) fn for_own(said: DataResponse) -> DataResponse {
+    match said {
+        DataResponse::Error { code, .. } if code == home::CODE => error(format!(
+            "the daemon on this machine is an older build, and does not run its own routes while home is elsewhere. Run: {} up --restart",
+            latch_kernel::brand::APP_NAME
+        )),
+        said => said,
+    }
 }
 
 /// Why the daemon here can't serve. One from before this could be approved by an agent.

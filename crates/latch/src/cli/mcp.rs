@@ -41,7 +41,12 @@ pub async fn cmd_mcp(args: &[String]) -> ExitCode {
 
     // Leads to home's daemon, if home is another machine.
     let reached = match sub {
-        "list" | "call" | "serve" => reach(paths.clone()).await,
+        "serve" => reach(paths.clone(), None).await,
+        "list" | "call" => {
+            let named = args.get(1).filter(|arg| !arg.starts_with('-'));
+            let route = named.and_then(|arg| arg.split("__").next()?.split('.').next());
+            reach(paths.clone(), route).await
+        }
         _ => Ok(Reached::here(paths.clone())),
     };
     let reached = match reached {
@@ -359,7 +364,9 @@ async fn fetch_all_routes(reached: &Reached) -> Result<Vec<RouteSummary>, String
         Some(_) => Vec::new(),
         None => fetch_routes_via_daemon_or_local(&reached.paths).await?,
     };
-    if let Some(here) = &reached.here {
+    if let Some(here) = &reached.here
+        && !reached.own.routes.is_empty()
+    {
         let mut own = fetch_routes_via_daemon_or_local(here).await?;
         own.retain(|r| reached.own.routes.contains(&r.route));
         own.iter_mut().for_each(|r| r.own = true);
@@ -452,7 +459,11 @@ async fn call_tool_via_daemon_or_local(
             }
             other => other,
         };
-        return match reply.map_err(|e| (1u8, e.to_string()))? {
+        let mut reply = reply.map_err(|e| (1u8, e.to_string()))?;
+        if !crate::store::home::leads_away(&paths.data_sock) {
+            reply = crate::daemon::remote::for_own(reply);
+        }
+        return match reply {
             DataResponse::CallResult { result } => Ok(result),
             DataResponse::Error { code, message } => {
                 let exit = if code == "auth_required" {

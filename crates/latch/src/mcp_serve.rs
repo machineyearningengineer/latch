@@ -117,11 +117,12 @@ pub(crate) async fn serve(
         None => (None, false, None, Seen::new()),
     };
     let here = match own {
-        Some(own) => {
+        // Without a daemon to ask, a route that is added later needs a new session.
+        Some(own) if !own.1.routes.is_empty() || is_daemon_alive(&own.0.data_sock).await => {
             let routes = effective_servers.as_ref();
             Some(Here::open(own, routes, &lease_scope, agent.clone()).await?)
         }
-        None => None,
+        _ => None,
     };
     let link = match held {
         // Home may be down, and the routes here are used all the same.
@@ -640,14 +641,14 @@ async fn handle_tools_call(
             return rpc_error(id, -32602, "eval requires string argument 'script'");
         };
         let acp = crate::pipe::mcp::caller_meta::acp_session(params);
-        let runs = match serve.script(script) {
+        let (side, allowed, note) = match serve.script(script) {
             Ok(runs) => runs,
             Err(why) => return rpc_error(id, -32602, &why),
         };
         return match backend::run_eval_luau(
-            runs.side,
+            side,
             script,
-            runs.allowed.as_deref(),
+            allowed.as_deref(),
             &serve.repo_blocked_vec,
             acp,
             seen,
@@ -657,7 +658,7 @@ async fn handle_tools_call(
             Ok((val, shown)) => {
                 *received = shown;
                 let text = serde_json::to_string(&val).unwrap_or_else(|_| "null".to_owned());
-                let content: Vec<_> = std::iter::once(text).chain(runs.note).collect();
+                let content: Vec<_> = std::iter::once(text).chain(note).collect();
                 json!({
                     "jsonrpc": "2.0",
                     "id": id,

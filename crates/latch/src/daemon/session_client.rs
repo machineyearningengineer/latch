@@ -24,6 +24,7 @@ use super::ipc::{
     DataRequest, DataResponse, IPC_TIMEOUT, IpcError, RESTART_WAIT, Returning, is_restarting,
     send_data,
 };
+use super::remote::for_own;
 use super::session::{
     HEARTBEAT, Opening, SessionCancel, SessionEvent, SessionProgress, SessionProof, SessionReply,
     SessionReturning, Working,
@@ -415,7 +416,7 @@ impl DaemonSession {
                     continue;
                 }
             }
-            return answered;
+            return answered.map(|said| if self.own { for_own(said) } else { said });
         }
         Err(IpcError::DaemonUnavailable)
     }

@@ -9,7 +9,7 @@ use std::path::Path;
 
 use super::{RouteKind, UserConfig};
 use crate::clock::{Clock as _, SystemClock};
-use crate::store::{Store, StoreError, home};
+use crate::store::{Store, StoreError, home, home_move::What};
 
 /// The routes of a machine whose home is another one that agents there still use.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -46,12 +46,16 @@ impl UserConfig {
         };
         let store = Store::open(db)?;
         let owner = store.ensure_local_owner(SystemClock.now_ms())?;
+        let moved = store.home_move()?.map(|moved| moved.routes);
         for route in here {
+            // Without the credential that went to home, it is not what it was.
+            let item = moved.as_ref().and_then(|moved| moved.get(route));
+            let went = item.is_some_and(|item| item.what != What::Settings);
             let stored = match store.get_account(owner, route)? {
                 Some(a) => store.get_secret(a.id)?.is_some() || store.fence_of(a.id)?.is_some(),
                 None => false,
             };
-            if stored {
+            if stored || (went && !at_home.contains(route)) {
                 continue;
             }
             let of = if at_home.contains(route) {

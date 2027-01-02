@@ -84,14 +84,8 @@ impl Here {
     }
 }
 
-/// Where a script runs.
-pub(super) struct Script<'a> {
-    pub(super) side: Side<'a>,
-    /// The routes it may use there.
-    pub(super) allowed: Option<Vec<String>>,
-    /// What its searches leave out.
-    pub(super) note: Option<String>,
-}
+/// Where a script runs, the routes it may use there, and what its searches leave out.
+type Script<'a> = (Side<'a>, Option<Vec<String>>, Option<String>);
 
 impl Serve {
     pub(super) fn home(&self) -> Side<'_> {
@@ -123,13 +117,8 @@ impl Serve {
 
     /// Where `script` runs. Its calls and searches can't leave that machine.
     pub(super) fn script(&self, script: &str) -> Result<Script<'_>, String> {
-        let mut at_home = Script {
-            side: self.home(),
-            allowed: self.effective_servers.clone(),
-            note: None,
-        };
         let Some(here) = &self.here else {
-            return Ok(at_home);
+            return Ok((self.home(), self.effective_servers.clone(), None));
         };
         let own = here.now().own.routes.clone();
         let names = home::names(&self.paths.root).unwrap_or_default();
@@ -137,30 +126,25 @@ impl Serve {
         let named: BTreeSet<_> = words
             .filter_map(|w| Some(w.split_once("__")?.0.to_owned()))
             .collect();
-        // Whoever searches in a script has to hear what was not searched.
-        let note = |text: String| script.contains("search").then_some(text);
-        let allowed = self.allowed(&own);
-        let Some(ours) = named.intersection(&own).next() else {
-            if let Some(one) = allowed.first() {
-                let all = allowed.iter().map(String::as_str).collect::<Vec<_>>();
-                at_home.note = note(format!(
-                    "This script ran at home, and latch.search covered home only. Not searched: {}, on this machine. A script that names one of their tools, such as {one}__<tool>, runs here and searches here.",
-                    all.join(", ")
-                ));
-            }
-            return Ok(at_home);
-        };
-        if let Some(theirs) = named.intersection(&names).next() {
+        let ours = named.intersection(&own).next();
+        if let (Some(ours), Some(theirs)) = (ours, named.intersection(&names).next()) {
             return Err(format!(
                 "A script runs on one machine, and this one uses two: {ours} is on this machine and {theirs} at home. Nothing ran. Use a script for each, or call the tools one by one."
             ));
         }
-        Ok(Script {
-            side: here.side(),
-            allowed: Some(allowed.into_iter().collect()),
-            note: note(format!(
-                "This script ran on this machine, as it names a tool of {ours}, and latch.search covered this machine only. A script that names no tool of this machine runs at home and searches there."
-            )),
+        let usable = Vec::from_iter(self.allowed(&own));
+        // Whoever searches in a script has to hear what was not searched.
+        let partly = !usable.is_empty() && script.contains("latch.search");
+        let note = partly.then(|| {
+            format!(
+                "latch.search covered {} only. A script that names a tool of this machine (<route>__<tool>; routes: {}) runs here, any other at home.",
+                if ours.is_some() { "this machine" } else { "home" },
+                usable.join(", ")
+            )
+        });
+        Ok(match ours {
+            Some(_) => (here.side(), Some(usable), note),
+            None => (self.home(), self.effective_servers.clone(), note),
         })
     }
 
@@ -177,7 +161,8 @@ impl Serve {
         let Some(here) = &self.here else {
             return fetch_all_visible_tools(self.home(), all, blocked).await;
         };
-        let own = here.renew(learn(&self.paths).await.err());
+        let quick = !here.now().own.routes.is_empty();
+        let own = here.renew(learn(&self.paths, quick).await.err());
         let (ours, theirs) = (self.allowed(&own), all.map(|all| all - &own));
         let at_home = async {
             match self.down() {

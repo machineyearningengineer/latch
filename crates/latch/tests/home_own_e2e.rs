@@ -282,31 +282,33 @@ fn only_homes_routes_fail_while_home_is_down() {
     assert_eq!(text(&agent.call("send_mail")), "sent");
 }
 
-/// Each with a credential of some kind: home's alone, and there is none of that name.
-#[test]
-fn a_route_that_gets_a_login_or_key_is_no_longer_this_machines_own() {
-    let net = moved();
-    let paths = net.paths("old");
-    let mut agent = Agent::start(&net, "old");
-    assert_eq!(text(&agent.call("read_files")), "files on old");
-    let mut store = Store::open(&paths.db_file).unwrap();
+/// Stores a key for the stdio route `route` on `old`.
+fn keep_key(net: &Net, route: &str) {
+    let mut store = Store::open(&net.paths("old").db_file).unwrap();
     let account = UpsertAccount {
         owner_id: store.ensure_local_owner(now_unix_ms()).unwrap(),
-        route_key: "files",
+        route_key: route,
         kind: "stdio",
-        destination_origin: "stdio://files",
+        destination_origin: &format!("stdio://{route}"),
         issuer: None,
         token_origin: None,
         config_json: "{}",
         now_ms: now_unix_ms(),
     };
     let id = store.upsert_account(&account).unwrap().id;
-    let sealed = net
-        .key("old")
-        .seal(&id, br#"{"value":"sk-hush-late"}"#)
-        .unwrap();
+    let value = br#"{"value":"sk-hush-late"}"#;
+    let sealed = net.key("old").seal(&id, value).unwrap();
     let stored = store.put_or_cas_secret(id, None, &sealed, now_unix_ms());
     stored.unwrap().stored().unwrap();
+}
+
+/// Each with a credential of some kind: home's alone, and there is none of that name.
+#[test]
+fn a_route_that_gets_a_login_or_key_is_no_longer_this_machines_own() {
+    let net = moved();
+    let mut agent = Agent::start(&net, "old");
+    assert_eq!(text(&agent.call("read_files")), "files on old");
+    keep_key(&net, "files");
     // Also for the agent that used it until now.
     let said = text(&agent.call("read_files"));
     assert!(!said.contains("files on"), "{said}");
@@ -318,6 +320,26 @@ fn a_route_that_gets_a_login_or_key_is_no_longer_this_machines_own() {
     add(&net, "old", "\n[routes.port.oauth]\n");
     let said = net.fails("old", &["mcp", "call", "port.read"]);
     assert!(said.contains("'port'"), "{said}");
+}
+
+/// Its key went with it, so without home's it is nothing this machine can use.
+#[test]
+fn a_route_that_moved_with_its_key_does_not_come_back_without_it() {
+    let net = two();
+    add(&net, "old", &stdio(&net, "old", "keyed"));
+    keep_key(&net, "keyed");
+    net.ok("old", MOVE);
+    assert!(net.routes("new").contains(&"keyed".to_owned()));
+    let all = config(&net, "new");
+    let at = all.find("[routes.keyed]").unwrap();
+    let end = all[at + 1..]
+        .find("\n[")
+        .map_or(all.len(), |end| at + 1 + end);
+    write(&net, "new", &format!("{}{}", &all[..at], &all[end..]));
+    let said = net.fails("old", &["mcp", "call", "keyed.read"]);
+    assert!(said.contains("'keyed' not found"), "{said}");
+    let said = net.ok("old", &["home"]);
+    assert!(said.contains("this machine's own: files, port"), "{said}");
 }
 
 /// As if this machine were its own home: its config, its key, its records.
@@ -444,7 +466,7 @@ fn a_script_runs_on_one_machine_and_says_what_it_did_not_search() {
     assert!(note(&here).contains("covered this machine only"), "{here}");
     assert!(note(&there).contains("covered home only"), "{there}");
     assert!(
-        note(&there).contains("files, port") && note(&there).contains("files__<tool>"),
+        note(&there).contains("<route>__<tool>; routes: files, port"),
         "{there}"
     );
     // What a script finds is as before, and one that does not search hears nothing of it.
@@ -452,7 +474,9 @@ fn a_script_runs_on_one_machine_and_says_what_it_did_not_search() {
     let tools = found["result"]["structuredContent"].as_array().unwrap();
     let all = |name| tools.iter().any(|t| t["route"] == name);
     assert!(all("mail") && !all("files"), "{found}");
-    assert!(note(&run("return 1")) == "null");
+    for other in ["return 1", "return 'hs__search_issues'"] {
+        assert_eq!(note(&run(other)), "null");
+    }
     let found = run("local one = 'files__read'; return latch.search('')");
     let tools = found["result"]["structuredContent"].as_array().unwrap();
     assert!(tools.iter().all(|t| t["route"] != "mail"), "{found}");

@@ -46,10 +46,13 @@ This connects once as you, where SSH may ask you to accept the host key, and onc
 
 ## What runs on this machine
 
-A server that runs on this machine and needs nothing latch stores stays this machine's own: a `stdio` route, or an `http` route to `127.0.0.1` or `localhost`, without a login, a key or cloud credentials. Agents here use it together with home's, in the same session, also while home is down. This follows from the route, and there is no setting for it. One that gets a login or key is no longer local. `latch home`, `latch doctor` and `latch mcp list` say which routes are local.
+A server that runs on this machine and needs nothing latch stores stays this machine's own: a `stdio` route, or an `http` route to `127.0.0.1` or `localhost`, without a login, a key or cloud credentials. Agents here use it together with home's, in the same session, also while home is down. This follows from the route, and there is no setting for it. One that gets a login or key is no longer local. Nor is one that went to home with its key, also after it is removed there. `latch home`, `latch doctor` and `latch mcp list` say which routes are local.
 
 - This machine's rules, folder scopes, approvals and records hold for them. Agents on other machines can't use them.
 - If home has a route of the same name, home's is used, also while home is down, and latch says so. To use both, rename one. latch keeps the names home last said in `home-routes.json`. Until home has said them once, no local route is used.
+- If home's daemon hangs, local routes wait for it for 3 seconds at most, and then go by the saved names. Calls to home's tools wait as long as before.
+- A local route added while an agent runs is used at once if this machine's daemon runs, or if the agent had a local route already. Otherwise, restart the agent.
+- A local server that asks for a login can't be used: only home keeps logins.
 - A script (`eval`) runs on one machine: on this one if it names a tool of a local route, as `<route>__<tool>`, and else at home. One that names tools of both is refused, and nothing runs. If a script uses `latch.search`, its result says which machine was searched and how to search the other.
 
 ## Move home

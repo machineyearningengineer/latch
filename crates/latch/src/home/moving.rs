@@ -302,7 +302,7 @@ impl Pair {
         if !plan.local.is_empty() {
             let local = plan.local.join(", ");
             println!(
-                "these run on {from} and need no login. They stay there, for its own agents: {local}"
+                "these run on {from}, and latch stores nothing for them. They stay there, for its own agents: {local}"
             );
         }
         if !plan.taken.is_empty() {

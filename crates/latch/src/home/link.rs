@@ -154,7 +154,8 @@ struct Shared {
     root: PathBuf,
     /// Home when this started.
     home: Home,
-    live: AsyncMutex<Result<Live, (Instant, String)>>,
+    /// The running `ssh`, or when and why there last was none. Nothing was tried without a time.
+    live: AsyncMutex<Result<Live, (Option<Instant>, String)>>,
 }
 
 /// The socket that leads to home, while this is kept.
@@ -174,7 +175,7 @@ impl Drop for Link {
 pub(crate) struct Reached {
     /// This machine's, or what leads to the home it was told of.
     pub(crate) paths: StatePaths,
-    /// This machine's, if home is another one and this one has routes of its own.
+    /// This machine's, if home is another one.
     pub(crate) here: Option<StatePaths>,
     pub(crate) own: Own,
     /// Why home can't be used. Only said if there are routes here that can.
@@ -216,24 +217,23 @@ impl Reached {
 }
 
 /// Finds where agents here are answered. Connects to home at once, so what stands in the way is
-/// said now.
-pub(crate) async fn reach(here: StatePaths) -> Result<Reached, String> {
+/// said now. That holds up this machine's own routes for a moment only: `route`, or any.
+pub(crate) async fn reach(here: StatePaths, route: Option<&str>) -> Result<Reached, String> {
     let Some(home) = home::load(&here.root)? else {
         return Ok(Reached::here(here));
     };
-    let live = connect(&here.root, &home).await;
-    let mut down = live.as_ref().err().cloned();
-    let (paths, link) = listen(&here, home, live)?;
-    if down.is_none() {
-        down = learn(&paths).await.err();
-    }
-    let own = UserConfig::load(&here.config_file)
-        .map_err(|e| e.to_string())
-        .and_then(|c| c.own(&here.root, &here.db_file).map_err(|e| e.to_string()));
-    let own = own.unwrap_or_else(|why| {
-        eprintln!("latch: this machine's own routes can't be used: {why}");
-        Own::default()
-    });
+    let (paths, link) = listen(&here, home)?;
+    let own = || {
+        let config = UserConfig::load(&here.config_file).map_err(|e| e.to_string())?;
+        let own = config.own(&here.root, &here.db_file);
+        own.map_err(|e| e.to_string())
+    };
+    let before = own().unwrap_or_default().routes;
+    let quick = route.map_or(!before.is_empty(), |route| before.contains(route));
+    let down = learn(&paths, quick).await.err();
+    let own =
+        own().inspect_err(|why| eprintln!("latch: this machine's own routes can't be used: {why}"));
+    let own = own.unwrap_or_default();
     if own.routes.is_empty()
         && let Some(why) = down
     {
@@ -241,7 +241,7 @@ pub(crate) async fn reach(here: StatePaths) -> Result<Reached, String> {
     }
     Ok(Reached {
         paths,
-        here: (!own.routes.is_empty()).then_some(here),
+        here: Some(here),
         own,
         down,
         _link: Some(link),
@@ -249,11 +249,7 @@ pub(crate) async fn reach(here: StatePaths) -> Result<Reached, String> {
 }
 
 /// A socket that leads to `home`, and the paths with it.
-fn listen(
-    paths: &StatePaths,
-    home: Home,
-    live: Result<Live, String>,
-) -> Result<(StatePaths, Link), String> {
+fn listen(paths: &StatePaths, home: Home) -> Result<(StatePaths, Link), String> {
     let dir = paths.root.join(home::LINKS);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     {
@@ -269,7 +265,7 @@ fn listen(
     let shared = Arc::new(Shared {
         root: paths.root.clone(),
         home,
-        live: AsyncMutex::new(live.map_err(|why| (Instant::now(), why))),
+        live: AsyncMutex::new(Err((None, String::new()))),
     });
     let accepting = tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
@@ -358,13 +354,13 @@ async fn connection(shared: &Shared) -> Result<Connection, String> {
         let mut live = shared.live.lock().await;
         let usable = match &*live {
             Ok(live) => !live.out.is_closed(),
-            Err((at, why)) if at.elapsed() < STILL_DOWN => return Err(why.clone()),
+            Err((Some(at), why)) if at.elapsed() < STILL_DOWN => return Err(why.clone()),
             Err(_) => false,
         };
         if !usable {
             *live = connect(&shared.root, &shared.home)
                 .await
-                .map_err(|why| (Instant::now(), why));
+                .map_err(|why| (Some(Instant::now()), why));
         }
         let live = match &mut *live {
             Ok(live) => live,
