@@ -66,6 +66,8 @@ pub struct Door {
     pub ended: bool,
     /// Lets no one in, whatever they bring.
     pub shut: bool,
+    /// Lets no one in at this path.
+    pub shut_path: Option<&'static str>,
     /// Renews no login.
     pub no_renewal: bool,
     pub renewal_takes: Duration,
@@ -138,6 +140,7 @@ impl Server {
         let refused = self.door.lock().unwrap().as_mut().and_then(|door| {
             let newest = format!("Bearer at-{}", door.issued);
             let out = door.shut || door.ended || auth != newest;
+            let out = out || door.shut_path == Some(head.uri.path());
             out.then(|| door.refuses_after.pop_front().unwrap_or_default())
         });
         if let Some(wait) = refused {
