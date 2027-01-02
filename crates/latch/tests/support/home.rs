@@ -5,7 +5,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,81 +23,7 @@ pub const KEY: &str = "sk-hush-key";
 /// connection, and `restricted` is a key that may run one command only. `cut` loses one step of a
 /// move: the request, or the reply after the step was done. `hold` stops one machine's move before
 /// a step until the file is gone.
-const SSH: &str = r#"#!/usr/bin/python3
-import json, os, subprocess, sys, time
-root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-args = sys.argv[1:]
-with open(root + "/ssh.log", "a") as log:
-    log.write(json.dumps({"args": args, "env": dict(os.environ)}) + "\n")
-dest, command = args[args.index("--") + 1:]
-machine = root + "/" + dest.split("@")[1]
-if os.path.exists(machine + "/down"):
-    sys.stderr.write("ssh: connect to host port 22: Connection refused\n")
-    sys.exit(255)
-env = {"HOME": machine, "PATH": machine + "/bin:" + root + "/bin:/usr/bin:/bin", "LATCH_HOME": machine + "/s",
-       "LATCH_MASTER_KEY_FILE": machine + "/k", "LATCH_HTTP_PORT": "0"}
-if os.path.exists(machine + "/restricted"):
-    command = "latch home serve"
-print("Welcome. {not json}", flush=True)
-# As under sshd, no process of the calling machine is above the command.
-alive, living = os.pipe()
-if os.fork():
-    os.close(living)
-    os.read(alive, 1)
-    os._exit(255)
-if os.fork():
-    os._exit(0)
-if command.rstrip("'").endswith("home serve"):
-    served = os.fork()
-    if not served:
-        os.close(living)
-        os.execve("/bin/sh", ["sh", "-c", "exec " + command], env)
-    with open(machine + "/serving", "a") as pids:
-        pids.write("%d\n" % served)
-    os.close(0)
-    os.close(1)
-    os.waitpid(served, 0)
-    os._exit(0)
-end = subprocess.Popen(["/bin/sh", "-c", "exec " + command], stdin=subprocess.PIPE,
-                       stdout=subprocess.PIPE, env=env)
-def leave():
-    end.stdin.close()
-    end.wait()
-    sys.exit(255)
-sys.stdout.buffer.write(end.stdout.readline())
-sys.stdout.flush()
-for line in sys.stdin.buffer:
-    step, hit = json.loads(line)["ask"], None
-    cut = json.load(open(root + "/cut")) if os.path.exists(root + "/cut") else None
-    if cut and cut["step"] == step:
-        if cut["after"] == 0:
-            os.remove(root + "/cut")
-            hit = cut["lose"]
-        else:
-            cut["after"] -= 1
-            json.dump(cut, open(root + "/cut", "w"))
-    if hit == "request":
-        leave()
-    hold = root + "/hold"
-    if os.path.exists(hold):
-        wanted = json.load(open(hold))
-        if wanted["by"] == os.path.basename(os.environ["HOME"]) and wanted["step"] == step:
-            if wanted["after"] == 0:
-                open(root + "/holding", "w").close()
-                while os.path.exists(hold):
-                    time.sleep(0.02)
-            else:
-                wanted["after"] -= 1
-                json.dump(wanted, open(hold, "w"))
-    end.stdin.write(line)
-    end.stdin.flush()
-    reply = end.stdout.readline()
-    if hit == "reply" or not reply:
-        leave()
-    sys.stdout.buffer.write(reply)
-    sys.stdout.flush()
-leave()
-"#;
+const SSH: &str = include_str!("ssh.py");
 
 /// An MCP server without a key.
 const FILES: &str = r#"import json, sys
@@ -127,6 +53,8 @@ pub struct Mail {
     pub taken: Arc<AtomicUsize>,
     /// How many more times it lists its tools.
     pub lists: Arc<AtomicUsize>,
+    /// Whether its token endpoint answers 503.
+    pub down: Arc<AtomicBool>,
     /// Every refresh token used, and whether it was the newest.
     pub refreshed: Arc<Mutex<Vec<(String, bool)>>>,
     pub site: Arc<Site>,
@@ -148,6 +76,7 @@ impl Mail {
             newest: Arc::new(AtomicUsize::new(1)),
             taken: Arc::new(AtomicUsize::new(1)),
             lists: Arc::new(AtomicUsize::new(usize::MAX)),
+            down: Arc::default(),
             refreshed: Arc::default(),
             site: Arc::new(Site {
                 lists: AtomicUsize::new(usize::MAX),
@@ -156,10 +85,10 @@ impl Mail {
         };
         let (newest, lists) = (Arc::clone(&mail.newest), Arc::clone(&mail.lists));
         let (refreshed, taken) = (Arc::clone(&mail.refreshed), Arc::clone(&mail.taken));
-        let site = Arc::clone(&mail.site);
+        let (site, down) = (Arc::clone(&mail.site), Arc::clone(&mail.down));
         std::thread::spawn(move || {
             for stream in listener.incoming().map_while(Result::ok) {
-                let _ = serve_mail(stream, &newest, &taken, &lists, &refreshed, &site);
+                let _ = serve_mail(stream, &newest, &taken, &lists, &down, &refreshed, &site);
             }
         });
         mail
@@ -171,6 +100,7 @@ fn serve_mail(
     newest: &AtomicUsize,
     taken: &AtomicUsize,
     lists: &AtomicUsize,
+    down: &AtomicBool,
     refreshed: &Mutex<Vec<(String, bool)>>,
     site: &Site,
 ) -> std::io::Result<()> {
@@ -191,7 +121,9 @@ fn serve_mail(
     }
     let mut body = vec![0; length];
     reader.read_exact(&mut body)?;
-    let (status, answer) = if head.contains("/token") {
+    let (status, answer) = if head.contains("/token") && down.load(Ordering::SeqCst) {
+        (503, json!({}))
+    } else if head.contains("/token") {
         let sent = url::form_urlencoded::parse(&body)
             .find(|(k, _)| k == "refresh_token")
             .map(|(_, v)| v.into_owned())
@@ -370,12 +302,17 @@ impl Net {
 
     /// Signs in to `mail` on `name`. The refresh token tells this login from another.
     pub fn sign_in(&self, name: &str, refresh: &str) {
+        self.sign_in_for(name, refresh, 3_600_000);
+    }
+
+    /// As [`Self::sign_in`], with an access token that lasts `ms`. An empty `refresh` is none.
+    pub fn sign_in_for(&self, name: &str, refresh: &str, ms: i64) {
         let (paths, key) = (self.paths(name), self.key(name));
         let n = self.mail.taken.load(Ordering::SeqCst);
         let tokens = OAuthTokenSet {
             access_token: format!("at-hush-{n}"),
             refresh_token: Some(refresh.to_owned()),
-            expires_at_ms: Some(now_unix_ms() + 3_600_000),
+            expires_at_ms: Some(now_unix_ms() + ms),
             token_type: "Bearer".into(),
             scope: None,
             client_id: "client".into(),
@@ -514,6 +451,7 @@ impl Net {
             .env("LATCH_HOME", dir.join("s"))
             .env("LATCH_MASTER_KEY_FILE", dir.join("k"))
             .env("LATCH_HTTP_PORT", "0")
+            .env("LATCH_NO_OPEN", "1")
             .current_dir(&self.root);
         command
     }
@@ -582,6 +520,45 @@ impl Net {
         let secret = self.key(name).unseal(&account.id, &row.ciphertext).unwrap();
         let secret: Value = serde_json::from_slice(secret.as_slice()).unwrap();
         Some(secret["value"].as_str().unwrap().to_owned())
+    }
+
+    /// Opens home's inbox and puts TLS in front of it, as Tailscale Serve does. Returns its
+    /// address and certificate.
+    pub async fn inbox_over_tls(&self) -> (String, String) {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let inner = free.local_addr().unwrap();
+        drop(free);
+        let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("https://localhost:{}", front.local_addr().unwrap().port());
+        std::fs::write(
+            self.root.join("home/s/inbox.json"),
+            json!({"origin": origin, "port": inner.port(), "push_loopback": true}).to_string(),
+        )
+        .unwrap();
+        self.ok("home", &["up", "--reload"]);
+
+        let cert = rcgen::generate_simple_self_signed(["localhost".to_owned()]).unwrap();
+        let pem = cert.cert.pem();
+        let key =
+            rustls::pki_types::PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let mut config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.cert.der().clone()], key)
+            .unwrap();
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        let tls = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = front.accept().await {
+                let tls = tls.clone();
+                tokio::spawn(async move {
+                    let mut stream = tls.accept(stream).await.unwrap();
+                    let mut to = tokio::net::TcpStream::connect(inner).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut to).await;
+                });
+            }
+        });
+        (origin, pem)
     }
 
     /// The names of all credentials stored on the machine, held ones too.

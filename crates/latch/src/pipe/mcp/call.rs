@@ -470,6 +470,7 @@ impl McpRouter {
             Err(McpError::Unauthorized | McpError::Custody(CustodyError::AuthRequired { .. })) => {
                 401
             }
+            Err(McpError::Custody(CustodyError::Renewed { .. })) => 401,
             Err(McpError::OutcomeUnknown(_)) => OUTCOME_UNKNOWN_STATUS,
             Err(_) => 502,
         };
@@ -479,7 +480,8 @@ impl McpRouter {
             other => other,
         };
         self.record_audit(lease_id.0, route, Verdict::Allow as i64, status_code, start);
-        if status_code == 401 {
+        let renewed = matches!(result, Err(McpError::Custody(CustodyError::Renewed { .. })));
+        if status_code == 401 && !renewed {
             self.extensions
                 .publish_event(
                     "auth/required",

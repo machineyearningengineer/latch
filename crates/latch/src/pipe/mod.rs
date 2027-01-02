@@ -6,6 +6,7 @@ pub mod dpop;
 mod http_policy;
 pub mod http_proxy;
 pub mod mcp;
+pub(crate) mod renewing;
 pub(crate) mod revoking;
 pub mod spake2;
 pub mod tls;

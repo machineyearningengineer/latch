@@ -3,7 +3,7 @@
 //! `against_a_real_provider` does it once with a real provider, in a folder of its own:
 //!
 //! ```text
-//! cargo test --workspace --test refresh_e2e -- --ignored --nocapture against_a_real_provider
+//! LATCH_NO_OPEN=0 cargo test --workspace --test refresh_e2e -- --ignored --nocapture against_a_real_provider
 //! ```
 //!
 //! It opens the browser for one sign-in, at AWS unless `LATCH_LIVE_URL` names another MCP server,
@@ -330,7 +330,7 @@ async fn a_call_answered_401_says_why_the_login_was_not_renewed() {
         (Rules::default(), Some(NO_HOST), 1, "can't be reached"),
         (Rules::default(), Some(PRIVATE), 1, "blocked"),
         // Renewed, for the next call.
-        (Rules::default(), None, 10, "authentication required"),
+        (Rules::default(), None, 1, "The login is renewed now"),
     ] {
         let p = provider(Rules {
             refuses_calls: true,
@@ -348,7 +348,7 @@ async fn a_call_answered_401_says_why_the_login_was_not_renewed() {
         assert_eq!(p.calls.load(Ordering::SeqCst), 1);
         let asked = 1 + usize::from(endpoint.is_none());
         assert_eq!(p.seen.lock().unwrap().len(), asked, "a login, a refresh");
-        let renewed = said == "authentication required";
+        let renewed = said == "The login is renewed now";
         assert_eq!(doctor(&m).contains(said), !renewed, "{}", doctor(&m));
     }
 }
@@ -481,6 +481,8 @@ async fn a_login_without_a_refresh_token_is_told_apart() {
         let p = provider(rules).await;
         let m = machine(&p, "/mcp");
         m.login(&p, None, None).await.unwrap();
+        // Before that, `latch doctor` says less: the server may have turned down one call only.
+        store(&m, |tokens| tokens.expires_at_ms = Some(0));
         for text in failed(&m, true).await {
             assert!(
                 text.contains("the provider gave no refresh token"),

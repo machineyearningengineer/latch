@@ -68,6 +68,8 @@ pub struct PushSubscription {
 
 /// How long the Hub remembers that it already notified an item.
 pub const NOTIFIED_KEEP_MS: i64 = 24 * 60 * 60 * 1_000;
+/// How long after a push about an ended login that reached no device the next one goes.
+pub(crate) const LOGIN_RETRY_MS: i64 = 60 * 1_000;
 /// How long a recovered device may ask again, if the answer never reached it.
 pub const REPEAT_MS: i64 = 24 * 60 * 60 * 1_000;
 
@@ -303,6 +305,29 @@ impl Store {
             .conn
             .execute(q::INSERT_INBOX_NOTIFIED, params![item, now_ms])?
             == 1)
+    }
+
+    /// Whether to push that the login `id` ended. Not again once [`Self::login_notice_sent`]; until
+    /// then, again after [`LOGIN_RETRY_MS`], as the network may be down when the daemon starts.
+    pub(crate) fn claim_login_notice(&self, id: &str, now_ms: i64) -> Result<bool, StoreError> {
+        self.ensure_inbox_tables()?;
+        // Asked every second while a login is ended, so it only reads if there is nothing to do.
+        let next: Option<i64> = self
+            .conn
+            .query_row(q::SELECT_LOGIN_NOTICE, params![id], |row| row.get(0))
+            .optional()?;
+        if next.is_some_and(|next| next > now_ms) {
+            return Ok(false);
+        }
+        let claim = params![id, now_ms + LOGIN_RETRY_MS, now_ms];
+        Ok(self.conn.execute(q::PUT_LOGIN_NOTICE, claim)? == 1)
+    }
+
+    /// The push reached a device's push service. Kept for good: the login may stay ended for weeks.
+    pub(crate) fn login_notice_sent(&self, id: &str) -> Result<(), StoreError> {
+        let sent = params![id, i64::MAX, i64::MAX];
+        self.conn.execute(q::PUT_LOGIN_NOTICE, sent)?;
+        Ok(())
     }
 
     /// Up to `limit` waiting gates, soonest expiry first, after `after`.

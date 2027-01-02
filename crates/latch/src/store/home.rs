@@ -111,6 +111,18 @@ pub(crate) fn where_else(root: &Path) -> Option<String> {
     }
 }
 
+/// This machine's name, for a person to read.
+pub(crate) fn this_machine() -> String {
+    let name = rustix::system::uname();
+    let name = name.nodename().to_string_lossy();
+    let name = crate::action_card::escape_controls(&name);
+    if name.is_empty() {
+        "another machine".to_owned()
+    } else {
+        name
+    }
+}
+
 /// Held while what this machine is changes, so that a connection from another machine and a
 /// command here can't undo each other's change.
 pub(crate) struct Changing {

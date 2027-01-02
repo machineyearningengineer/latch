@@ -10,7 +10,7 @@ Keep pull requests small, focused, and easy to verify.
 ## PR Rules
 
 1. **One change per PR.** Split unrelated work into separate pull requests.
-2. **Verify against the real binary.** Test behavior end-to-end with the compiled `latch` executable, not only unit tests.
+2. **Verify against the real binary.** Test behavior end-to-end with the compiled `latch` executable, not only unit tests. Give it a folder and a key of its own with `LATCH_HOME` and `LATCH_MASTER_KEY_FILE`, and set `LATCH_NO_OPEN=1` so that `latch login`, `latch add <service>` and `latch add --web` print their link and open no browser. Cargo sets `LATCH_NO_OPEN` for tests and `cargo run`.
 3. **AI-assisted PRs are welcome** when you understand the diff, strip dead code, and verify locally.
 4. **Pass the workspace gate before review:**
 

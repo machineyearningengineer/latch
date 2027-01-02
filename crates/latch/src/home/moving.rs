@@ -23,10 +23,9 @@ use super::end::{Ask, Checked, End, Has, Key, Look, Said, read_line};
 use super::plan::{Options, ensure_fit, home_is, only_begun, plan, points_to, under_way};
 use super::serve::write_line;
 use super::ssh::{self, By, Remote, Role};
-use super::this_machine;
 use crate::action_card::escape_controls;
 use crate::config::StatePaths;
-use crate::store::home::{Home, elsewhere, how_to_enroll, load};
+use crate::store::home::{Home, elsewhere, how_to_enroll, load, this_machine};
 use crate::store::home_move::{Item, Machine, Phase, Record, What};
 
 /// Longest one step takes: a server that starts for the first time, and a login being refreshed.

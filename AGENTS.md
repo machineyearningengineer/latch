@@ -1,6 +1,6 @@
 # Agent Contributor Guide
 
-Mechanical checks live in `cargo xtask gate` (`fmt`, `clippy`, `msrv` when that Rust is installed, `gate-repo`, `gate-types`, unit/E2E/proptests). Run `cargo xtask quick` while iterating and `cargo xtask gate` before finishing. For one test file, run `cargo test --workspace --test NAME`: `-p latch-cli` picks other dependency features, so it compiles them again. Kani proofs of the kernel laws run separately with `cargo xtask kani` (`spec/kani/README.md`).
+Mechanical checks live in `cargo xtask gate` (`fmt`, `clippy`, `msrv` when that Rust is installed, `gate-repo`, `gate-types`, unit/E2E/proptests). Run `cargo xtask quick` while iterating and `cargo xtask gate` before finishing. For one test file, run `cargo test --workspace --test NAME`: `-p latch-cli` picks other dependency features, so it compiles them again. To run `latch` itself by hand, set `LATCH_HOME` and `LATCH_MASTER_KEY_FILE` to a temporary folder and a file in it, and `LATCH_NO_OPEN=1`, so that it opens no page in the person's browser. Kani proofs of the kernel laws run separately with `cargo xtask kani` (`spec/kani/README.md`).
 
 This file covers only the judgment boundaries no linter can decide.
 

@@ -248,7 +248,8 @@ impl Home {
             .env("HOME", &self.env.tmp)
             .env(Env::home_key(), &self.env.state)
             .env(Env::key_env(), &self.env.key)
-            .env("LATCH_REGISTRY_URL", &self.registry);
+            .env("LATCH_REGISTRY_URL", &self.registry)
+            .env("LATCH_NO_OPEN", "1");
         command
     }
 

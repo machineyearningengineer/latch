@@ -262,7 +262,9 @@ async fn a_remote_agent_cannot_approve_itself_and_the_enrolled_key_can() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_paired_phone_approves_a_call_from_the_other_machine() {
     let net = pair();
-    let (origin, client) = inbox_over_tls(&net).await;
+    let (origin, pem) = net.inbox_over_tls().await;
+    let client = latch::pipe::tunnel::HubH2Client::connect(&origin, Some(pem.as_bytes()));
+    let client = client.await.unwrap();
     let mut hub = phone::Hub {
         _dir: tempfile::tempdir().unwrap(),
         home: net.root.join("home/s"),
@@ -297,45 +299,6 @@ async fn a_paired_phone_approves_a_call_from_the_other_machine() {
     let (status, done) = phone::approve_finish(&mut hub, &device, &start, &start).await;
     assert_eq!(status, 200, "{done}");
     assert_eq!(text(&agent.reply()), "files on home");
-}
-
-/// Opens home's inbox and puts TLS in front of it, as Tailscale Serve does.
-async fn inbox_over_tls(net: &Net) -> (String, latch::pipe::tunnel::HubH2Client) {
-    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let inner = free.local_addr().unwrap();
-    drop(free);
-    let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin = format!("https://localhost:{}", front.local_addr().unwrap().port());
-    std::fs::write(
-        net.root.join("home/s/inbox.json"),
-        json!({"origin": origin, "port": inner.port()}).to_string(),
-    )
-    .unwrap();
-    net.ok("home", &["up", "--reload"]);
-
-    let cert = rcgen::generate_simple_self_signed(["localhost".to_owned()]).unwrap();
-    let pem = cert.cert.pem();
-    let key = rustls::pki_types::PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let mut config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert.cert.der().clone()], key)
-        .unwrap();
-    config.alpn_protocols = vec![b"h2".to_vec()];
-    let tls = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
-    tokio::spawn(async move {
-        while let Ok((stream, _)) = front.accept().await {
-            let tls = tls.clone();
-            tokio::spawn(async move {
-                let mut stream = tls.accept(stream).await.unwrap();
-                let mut to = tokio::net::TcpStream::connect(inner).await.unwrap();
-                let _ = tokio::io::copy_bidirectional(&mut stream, &mut to).await;
-            });
-        }
-    });
-    let client = latch::pipe::tunnel::HubH2Client::connect(&origin, Some(pem.as_bytes()));
-    let client = client.await.unwrap();
-    (origin, client)
 }
 
 async fn pending(db: &std::path::Path) -> latch::store::m2::GateRow {

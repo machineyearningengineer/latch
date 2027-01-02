@@ -52,7 +52,7 @@ impl Sshd {
         let dir = net.root.join("ssh");
         let (root, new) = (net.root.display(), net.root.join("new"));
         let script = format!(
-            "#!/bin/sh\nexec env -i HOME={0} PATH={root}/bin:/usr/bin:/bin LATCH_HOME={0}/s LATCH_MASTER_KEY_FILE={0}/k LATCH_HTTP_PORT=0 {command}\n",
+            "#!/bin/sh\nexec env -i HOME={0} PATH={root}/bin:/usr/bin:/bin LATCH_HOME={0}/s LATCH_MASTER_KEY_FILE={0}/k LATCH_HTTP_PORT=0 LATCH_NO_OPEN=1 {command}\n",
             new.display()
         );
         let run = dir.join("run");

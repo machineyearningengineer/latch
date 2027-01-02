@@ -1,2 +1,7 @@
 [alias]
 xtask = "run --package xtask --"
+
+# So that no test opens a page in the browser of whoever runs it. `LATCH_NO_OPEN=0` before the
+# command turns it off.
+[env]
+LATCH_NO_OPEN = "1"

@@ -97,6 +97,7 @@ pub(super) fn list(state: &dyn Host, kid: &str) -> Reply {
         page(&store, Of::Devices, kid, now, &Cursor::START).map_err(unavailable)?;
     let browser = super::browser::waiting(&store, now).map_err(unavailable)?;
     let grants = super::browser::grants(&store, now).map_err(unavailable)?;
+    let logins = super::logins::ended(state, &store).map_err(unavailable)?;
     let push = store
         .get_push_subscription(kid)
         .map_err(unavailable)?
@@ -115,6 +116,7 @@ pub(super) fn list(state: &dyn Host, kid: &str) -> Reply {
         "items": items,
         "browser": browser,
         "grants": grants,
+        "logins": logins,
         "viewer": viewer(state),
         "devices": devices,
         "next": {"items": next_items, "devices": next_devices},

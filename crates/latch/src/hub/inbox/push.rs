@@ -22,6 +22,8 @@ use crate::store::inbox::PushSubscription;
 
 /// How long a push service keeps an undelivered push: about a gate's lifetime.
 const TTL_SECS: u32 = 600;
+/// The same for an ended login, which waits for a person and not for an agent.
+const LOGIN_TTL_SECS: u32 = 24 * 60 * 60;
 const RECORD_SIZE: u32 = 4096;
 const VAPID_FILE: &str = "inbox-vapid.p8";
 
@@ -188,7 +190,7 @@ pub(super) async fn valid_subscription(sub: &PushSubscription, allow_loopback: b
             .is_ok()
 }
 
-/// Sends one push carrying only `item`. Never retries: the inbox keeps the item either way.
+/// Sends one push carrying only `item`. The inbox keeps the item either way.
 /// The connection goes only to the addresses checked here, so a changed DNS answer is never
 /// used.
 pub(super) async fn send(
@@ -196,6 +198,7 @@ pub(super) async fn send(
     subject: &str,
     sub: &PushSubscription,
     item: &str,
+    ttl_secs: u32,
     allow_loopback: bool,
 ) -> Outcome {
     let Ok(url) = url::Url::parse(&sub.endpoint) else {
@@ -225,7 +228,7 @@ pub(super) async fn send(
     };
     let sent = client
         .post(url)
-        .header("ttl", TTL_SECS.to_string())
+        .header("ttl", ttl_secs.to_string())
         .header("urgency", "high")
         // Lets the push service replace an undelivered push for the same item.
         .header("topic", vapid.topic(item))
@@ -247,7 +250,7 @@ const CONCURRENT_PUSHES: usize = 8;
 
 /// Announces each new waiting item once to every subscribed device, at most
 /// [`CONCURRENT_PUSHES`] at a time; the next tick waits for this one. A push that fails is not
-/// retried; the item waits in the inbox regardless.
+/// retried, unless it is about an ended login; the item waits in the inbox regardless.
 pub(super) async fn announce_new(state: &dyn super::Host) {
     use crate::custody::oauth::now_unix_ms;
     use crate::store::inbox::Cursor;
@@ -282,31 +285,41 @@ pub(super) async fn announce_new(state: &dyn super::Host) {
             fresh.push(id);
         }
     }
-    if fresh.is_empty() {
+    let Ok(subs) = store.list_push_subscriptions() else {
+        return;
+    };
+    // These wait until a device asks for notifications.
+    let logins = if subs.is_empty() {
+        Vec::new()
+    } else {
+        super::logins::to_announce(state, &store, now).unwrap_or_default()
+    };
+    if fresh.is_empty() && logins.is_empty() {
         return;
     }
-    let (Ok(subs), Some(sender), Ok(subject)) = (
-        store.list_push_subscriptions(),
-        super::sender(state),
-        state.origin(),
-    ) else {
+    let (Some(sender), Ok(subject)) = (super::sender(state), state.origin()) else {
         return;
     };
     let loopback = state.push_loopback();
-    let jobs: Vec<(String, PushSubscription)> = fresh
-        .iter()
-        .flat_map(|item| subs.iter().map(move |sub| (item.clone(), sub.clone())))
+    let fresh = fresh.into_iter().map(|item| (item, TTL_SECS));
+    let logins = logins.into_iter().map(|item| (item, LOGIN_TTL_SECS));
+    let jobs: Vec<(String, u32, PushSubscription)> = fresh
+        .chain(logins)
+        .flat_map(|(item, ttl)| subs.iter().map(move |sub| (item.clone(), ttl, sub.clone())))
         .collect();
     futures_util::stream::iter(jobs)
-        .map(|(item, sub)| {
+        .map(|(item, ttl, sub)| {
             let (sender, subject) = (std::sync::Arc::clone(&sender), subject.clone());
             async move {
-                let outcome = send(&sender, &subject, &sub, &item, loopback).await;
-                if matches!(outcome, Outcome::Gone)
-                    && let Ok(store) = crate::store::Store::open(state.db_path())
-                {
-                    let _ = store.delete_push_subscription(&sub.kid, Some(&sub.endpoint));
-                }
+                let outcome = send(&sender, &subject, &sub, &item, ttl, loopback).await;
+                let Ok(store) = crate::store::Store::open(state.db_path()) else {
+                    return;
+                };
+                let _ = match outcome {
+                    Outcome::Gone => store.delete_push_subscription(&sub.kid, Some(&sub.endpoint)),
+                    Outcome::Sent if ttl == LOGIN_TTL_SECS => store.login_notice_sent(&item),
+                    _ => Ok(()),
+                };
             }
         })
         .buffer_unordered(CONCURRENT_PUSHES)

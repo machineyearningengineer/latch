@@ -126,6 +126,29 @@ pub(crate) fn looks(query: Option<&str>, headers: &HeaderMap, body: &[u8]) -> Lo
     }
 }
 
+/// The MCP requests that only read.
+const READS: [&str; 8] = [
+    "initialize",
+    "ping",
+    "tools/list",
+    "resources/list",
+    "resources/templates/list",
+    "resources/read",
+    "prompts/list",
+    "prompts/get",
+];
+
+/// Whether a body names one of them as its method. Only what [`looks`] harmless has no other reading.
+pub(crate) fn mcp_read(body: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Message {
+        #[serde(rename = "jsonrpc")]
+        _jsonrpc: IgnoredAny,
+        method: String,
+    }
+    serde_json::from_slice::<Message>(body).is_ok_and(|m| READS.contains(&&*m.method))
+}
+
 fn unclear() -> Refused {
     refused("its body is not JSON with one reading, so latch can't tell which tool it calls")
 }
