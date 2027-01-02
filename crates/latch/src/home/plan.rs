@@ -30,6 +30,10 @@ pub(super) struct Plan {
     pub(super) changed: Vec<String>,
     /// Logins and keys that stay on the old home.
     pub(super) stay: Vec<String>,
+    /// The old home's own routes, which stay there and are used there.
+    pub(super) local: Vec<String>,
+    /// Routes that would be, and the new home has one of the same name.
+    pub(super) taken: Vec<String>,
 }
 
 /// What `name` has set up in another way there, if it is there.
@@ -64,6 +68,16 @@ pub(super) fn plan(from: &Look, to: &Look, options: &Options) -> Result<Plan, Ve
             .is_some_and(|r| r.to.id == to.machine_id);
     for (name, here) in &from.routes {
         if again && here.has == Has::Nothing {
+            continue;
+        }
+        if here.local && here.has == Has::Nothing {
+            let there = to.settings.contains_key(name);
+            let list = if there {
+                &mut plan.taken
+            } else {
+                &mut plan.local
+            };
+            list.push(name.clone());
             continue;
         }
         let set_up = from.settings.get(name);

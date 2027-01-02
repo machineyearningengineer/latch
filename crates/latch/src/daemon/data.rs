@@ -46,7 +46,7 @@ pub(super) async fn answer(
     } = ctx;
     let peer = *peer;
     if let Ok(request) = &request
-        && let Some(refusal) = refused(db_path, request, session.is_some(), *remote)
+        && let Some(refusal) = refused(db_path, request, session.map(|s| s.own), *remote)
     {
         return refusal;
     }

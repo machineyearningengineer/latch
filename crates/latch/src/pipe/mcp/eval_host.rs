@@ -41,7 +41,7 @@ impl McpRouter {
         caller: Caller,
         seen: Seen,
     ) -> Result<(Value, Seen), McpError> {
-        self.ensure_home()?;
+        self.ensure_home(None, caller.session.as_ref()).await?;
         struct RouterEvalHost {
             router: Arc<McpRouter>,
             caller: Caller,

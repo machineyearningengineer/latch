@@ -15,6 +15,7 @@ fn two() -> Net {
     let net = Net::new();
     net.machine("old");
     net.with_logins("old");
+    net.with_site("old");
     net.machine("new");
     for name in ["old", "new"] {
         net.enroll(name);
@@ -28,8 +29,12 @@ fn assert_home(net: &Net, home: &str, other: &str) {
     assert_eq!(net.api_key(home).as_deref(), Some(KEY), "{home}");
     assert_eq!(net.stored(other), [""; 0], "{other}");
     for agent in [home, other] {
-        let called = net.ok(agent, &["mcp", "call", "files.read"]);
-        assert_eq!(called.trim(), "files on old", "{agent}");
+        // It runs on the old machine, for the agents there, and for the others while that is home.
+        let (ran, said) = net.latch(agent, &["mcp", "call", "files.read"]);
+        assert_eq!(ran, home == "old" || agent == "old", "{agent}: {said}");
+        assert!(!ran || said.trim() == "files on old", "{agent}: {said}");
+        let called = net.ok(agent, &["mcp", "call", "site.read"]);
+        assert_eq!(called.trim(), "the site", "{agent}");
         assert_eq!(net.ok(agent, &["mcp", "call", "mail.send"]).trim(), "sent");
     }
     // No refresh token was used twice: only one machine ever had it.
@@ -50,8 +55,8 @@ fn home_moves_with_everything_and_moves_back() {
     assert!(said.contains("home is now me@new"), "{said}");
     for (route, what, state) in [
         ("api", "API key", "not tried"),
-        ("files", "no key", "works"),
         ("mail", "login", "works"),
+        ("site", "no key", "works"),
     ] {
         let row = said.lines().find(|l| l.trim_start().starts_with(route));
         let row = row.unwrap_or_else(|| unreachable!("{said}"));
@@ -60,7 +65,8 @@ fn home_moves_with_everything_and_moves_back() {
     assert!(!said.contains("hush"), "{said}");
     assert_home(&net, "new", "old");
     let config = UserConfig::load(&net.paths("new").config_file).unwrap();
-    assert_eq!(config.routes["files"].gate_tools, ["erase"]);
+    assert_eq!(config.routes["site"].gate_tools, ["erase"]);
+    assert!(!config.routes.contains_key("files"));
     assert!(config.profiles.contains_key("work"));
     // The old one keeps what a person wrote.
     let kept = std::fs::read_to_string(net.paths("old").config_file).unwrap();
@@ -76,7 +82,7 @@ fn home_moves_with_everything_and_moves_back() {
     assert!(said.contains("home is now this machine"), "{said}");
     assert!(net.ok("new", &["home"]).contains("home moved to"));
     assert_eq!(net.stored("new"), [""; 0]);
-    let said = net.fails("new", &["mcp", "call", "files.read"]);
+    let said = net.fails("new", &["mcp", "call", "site.read"]);
     assert!(said.contains("the logins moved from here"), "{said}");
     net.ok("new", &["home", "me@old"]);
     assert_home(&net, "old", "new");
@@ -124,22 +130,25 @@ fn every_rule_on_tools_moves_and_holds_for_the_other_machine() {
     write("old", &strict);
     write("new", "");
     net.ok("old", &["home", "move", "me@new"]);
-    let files = |name: &str| {
+    let site = |name: &str| {
         let config = UserConfig::load(&config(name)).unwrap();
-        toml::Table::try_from(&config.routes["files"]).unwrap()
+        toml::Table::try_from(&config.routes["site"]).unwrap()
     };
-    assert_eq!(files("new"), files("old"));
+    assert_eq!(site("new"), site("old"));
 
     // What its own config says counts for nothing now.
     std::fs::write(config("old"), &bare).unwrap();
     for (tool, why) in [
-        ("files.erase", "denied by policy"),
-        ("files.read", "need is not satisfied"),
+        ("site.erase", "denied by policy"),
+        ("site.read", "need is not satisfied"),
     ] {
         let said = net.fails("old", &["mcp", "call", tool]);
         assert!(said.contains(why), "{tool}: {said}");
     }
-    assert!(!net.root.join("ran").exists(), "a refused tool ran");
+    assert!(
+        net.mail.site.ran.lock().unwrap().is_empty(),
+        "a refused tool ran"
+    );
 }
 
 /// An agent connected to the old home before it moved is told, and not answered from there.
@@ -324,29 +333,13 @@ fn a_cut_on_the_way_back_is_settled_too() {
 }
 
 #[test]
-fn a_server_that_does_not_start_there_moves_no_login() {
+fn a_server_that_does_not_work_there_moves_no_login() {
     let net = two();
-    // Its command works with a file in the old machine's home directory only.
-    std::fs::write(net.root.join("old/only-here"), "").unwrap();
-    let start = net.root.join("start.sh");
-    let script = "[ -f \"$HOME/only-here\" ] && exec /usr/bin/python3 \"$@\"";
-    std::fs::write(&start, script).unwrap();
-    let path = net.paths("old").config_file;
-    let config = std::fs::read_to_string(&path).unwrap();
-    let args = format!("args = [\"{}\", ", start.display());
-    let config = config
-        .replace("\"/usr/bin/python3\"", "\"/bin/sh\"")
-        .replace("args = [", &args);
-    std::fs::write(&path, config).unwrap();
-    net.ok("old", &["up", "--reload"]);
-    assert_eq!(
-        net.ok("old", &["mcp", "call", "files.read"]).trim(),
-        "files on old"
-    );
-
+    // It lists its tools once more: on the old home, before anything moves.
+    net.mail.site.lists.store(1, Ordering::SeqCst);
     let said = net.fails("old", &["home", "move", "me@new"]);
     assert!(
-        said.contains("the check of 'files' on me@new failed"),
+        said.contains("the check of 'site' on me@new failed"),
         "{said}"
     );
     assert!(said.contains("home is still"), "{said}");

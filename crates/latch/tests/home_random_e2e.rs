@@ -85,6 +85,7 @@ fn round(seed: u64) -> Seen {
     for (name, key) in sources.iter().zip(&keys) {
         net.machine(name);
         net.with_logins(name);
+        net.with_site(name);
         net.set_key(name, key);
         net.sign_in(name, &format!("rt-hush-{name}"));
         logins.insert(format!("rt-hush-{name}"));

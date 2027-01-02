@@ -23,8 +23,10 @@ mod oauth;
 pub use oauth::OAuthStaticConfig;
 
 mod edit;
+mod own;
 mod paths;
 
+pub(crate) use own::Own;
 pub use paths::StatePaths;
 
 /// Configuration errors.

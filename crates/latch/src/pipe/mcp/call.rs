@@ -103,7 +103,7 @@ impl McpRouter {
         session: Option<&SessionGrant>,
         on_gate: OnGate,
     ) -> Result<Option<McpCallResult>, McpError> {
-        self.ensure_home()?;
+        self.ensure_home(Some(route), session).await?;
         let start = Instant::now();
         // Only a valid ACP session tag is shown on an approval card or forwarded upstream.
         let acp_session = acp_session.and_then(super::caller_meta::caller_tag);
@@ -320,7 +320,7 @@ impl McpRouter {
                 match waited {
                     Ok(proof) => {
                         approved = true;
-                        self.ensure_home()?;
+                        self.ensure_home(Some(route), session).await?;
                         // The approval may have taken long: it stands only for the tool as it
                         // was when it was asked for.
                         let now = match self

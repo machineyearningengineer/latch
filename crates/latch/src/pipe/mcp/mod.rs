@@ -106,6 +106,9 @@ pub struct RouteSummary {
     pub description: Option<String>,
     pub has_token: bool,
     pub blocked_tools: usize,
+    /// It is this machine's own, while its home is another one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own: bool,
 }
 
 /// Tool entry returned in search or aggregated listings (always namespaced `<route>__<tool>`).
@@ -286,7 +289,9 @@ impl McpRouter {
     /// too, and one may ask on the terminal.
     pub fn new(paths: StatePaths, master_key: MasterKey) -> Result<Arc<Self>, McpError> {
         // Nothing here answers in home's place.
-        if let Some(why) = crate::store::home::elsewhere(&paths.root) {
+        if crate::store::home::leads_away(&paths.data_sock)
+            && let Some(why) = crate::store::home::elsewhere(&paths.root)
+        {
             return Err(McpError::Home(why));
         }
         let gates = GateBroker::new(paths.db_file.clone());
@@ -361,9 +366,43 @@ impl McpRouter {
         Ok(router)
     }
 
-    /// Fails once home is another machine, which this router may have been started before.
-    pub(crate) fn ensure_home(&self) -> Result<(), McpError> {
-        crate::store::home::refuse(&self.paths.root).map_or(Ok(()), |why| Err(McpError::Home(why)))
+    /// Fails once home is another machine, which this router may predate. `route` may still be
+    /// used if it is this machine's own, but not by a session opened before: it may mean home's.
+    pub(crate) async fn ensure_home(
+        &self,
+        route: Option<&str>,
+        session: Option<&session::SessionGrant>,
+    ) -> Result<(), McpError> {
+        let Some(why) = crate::store::home::refuse(&self.paths.root) else {
+            return Ok(());
+        };
+        match (route, session.map(|session| session.own)) {
+            (None, Some(true)) => Ok(()),
+            (Some(route), own) if own != Some(false) && self.is_own(route).await => Ok(()),
+            (Some(route), Some(true)) => Err(McpError::UnknownRoute(route.to_owned())),
+            _ => Err(McpError::Home(why)),
+        }
+    }
+
+    async fn is_own(&self, route: &str) -> bool {
+        (self.own_routes().await).is_some_and(|own| own.contains(route))
+    }
+
+    /// The server of `route` asked for a login. One for this machine's own can't be stored here.
+    async fn wants_login(&self, route: &str) -> McpError {
+        if self.is_own(route).await {
+            let why = format!("'{route}' asks for a login, which only home keeps");
+            return McpError::Upstream(why);
+        }
+        let (route_key, why) = (route.to_owned(), None);
+        McpError::Custody(CustodyError::AuthRequired { route_key, why })
+    }
+
+    /// This machine's own routes, if its home is another one.
+    pub(crate) async fn own_routes(&self) -> Option<BTreeSet<String>> {
+        crate::store::home::elsewhere(&self.paths.root)?;
+        let own = (self.config.read().await).own(&self.paths.root, &self.paths.db_file);
+        Some(own.map(|own| own.routes).unwrap_or_default())
     }
 
     /// Returns the MCP `events` extension hub.
@@ -436,6 +475,7 @@ impl McpRouter {
                 description: route_cfg.description.clone(),
                 has_token,
                 blocked_tools: route_cfg.blocked_tools.len(),
+                own: false,
             });
         }
         Ok(out)
@@ -512,12 +552,7 @@ impl McpRouter {
                     .await
                 {
                     Ok(t) => t,
-                    Err(McpError::Unauthorized) => {
-                        return Err(McpError::Custody(CustodyError::AuthRequired {
-                            route_key: route.to_owned(),
-                            why: None,
-                        }));
-                    }
+                    Err(McpError::Unauthorized) => return Err(self.wants_login(route).await),
                     Err(err) => return Err(err),
                 }
             }
@@ -625,12 +660,7 @@ impl McpRouter {
                     .await
                 {
                     Ok(res) => Ok(res),
-                    Err(McpError::Unauthorized) => {
-                        Err(McpError::Custody(CustodyError::AuthRequired {
-                            route_key: route.as_str().to_owned(),
-                            why: None,
-                        }))
-                    }
+                    Err(McpError::Unauthorized) => Err(self.wants_login(route.as_str()).await),
                     Err(err) => Err(err),
                 }
             }

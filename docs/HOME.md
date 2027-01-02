@@ -36,13 +36,24 @@ and tell latch:
 latch home me@box
 ```
 
-This connects once as you, where SSH may ask you to accept the host key, and once as an agent would, with no one to ask. Then restart the agents that are running. Their settings stay the same: `latch mcp serve`, `latch mcp list` and `latch mcp call` now use home.
+This connects once as you, where SSH may ask you to accept the host key, and once as an agent would, with no one to ask. Then restart the agents that are running. Their settings stay the same: `latch mcp serve`, `latch mcp list` and `latch mcp call` now use home, and [what runs on this machine](#what-runs-on-this-machine) beside it.
 
 - Only MCP works this way. `latch run` uses only keys stored on the machine it runs on. Away from home it stops and names home, unless you use `--hub` or `--grant-file`.
 - `latch login`, `latch add`, `latch import`, `latch receive` and `latch restore` stop too, as they would store a login or key away from home. So does `latch mcp export`, which lists the routes of the machine it runs on. Run them at home.
-- `--profile`, folder scopes and a repository's `latch.toml` are read on the machine the agent runs on. A route's own rules, such as `gate_tools` and `blocked_tools`, are enforced at home.
-- If home can't be used, a call fails and names it: at once if home refuses the connection, after about 15 seconds if it goes silent, and after at most 30 if its daemon hangs. Nothing on this machine answers instead. A call that was sent before that is reported as an unknown outcome, because it may have run. A call that runs long or waits for an approval keeps its usual limits.
+- `--profile`, folder scopes and a repository's `latch.toml` are read on the machine the agent runs on. A route's own rules, such as `gate_tools` and `blocked_tools`, are enforced where the route runs.
+- If home can't be used, a call fails and names it: at once if home refuses the connection, after about 15 seconds if it goes silent, and after at most 30 if its daemon hangs. Nothing on this machine answers instead: only its own routes go on. A call that was sent before that is reported as an unknown outcome, because it may have run. A call that runs long or waits for an approval keeps its usual limits.
 - `latch home off` makes this machine its own home again. On a home that others use, it also ends their connections. Remove their keys from `~/.ssh/authorized_keys` too, or they connect again.
+
+## What runs on this machine
+
+A server that runs on this machine and needs nothing latch stores stays this machine's own: a `stdio` route, or an `http` route to `127.0.0.1` or `localhost`, without a login, a key or cloud credentials. Agents here use it together with home's, in the same session, also while home is down. This follows from the route, and there is no setting for it. One that gets a login or key is no longer local. Nor is one that went to home with its key, also after it is removed there. `latch home`, `latch doctor` and `latch mcp list` say which routes are local.
+
+- This machine's rules, folder scopes, approvals and records hold for them. Agents on other machines can't use them.
+- If home has a route of the same name, home's is used, also while home is down, and latch says so. To use both, rename one. latch keeps the names home last said in `home-routes.json`. Until home has said them once, no local route is used.
+- If home's daemon hangs, local routes wait for it for 3 seconds at most, and then go by the saved names. Calls to home's tools wait as long as before.
+- A local route added while an agent runs is used at once if this machine's daemon runs, or if the agent had a local route already. Otherwise, restart the agent.
+- A local server that asks for a login can't be used: only home keeps logins.
+- A script (`eval`) runs on one machine: on this one if it names a tool of a local route, as `<route>__<tool>`, and else at home. One that names tools of both is refused, and nothing runs. If a script uses `latch.search`, its result says which machine was searched and how to search the other.
 
 ## Move home
 
@@ -57,7 +68,7 @@ Run it on one of the two machines: on home, with the new machine's SSH destinati
 A Mac keeps latch's master key in its login Keychain, which can be locked for an SSH login. If the other machine is a Mac and the move says that the Keychain can't be opened, run the move on that Mac instead, in its own terminal. If both are Macs, run `security unlock-keychain` in an SSH login to the other one first, and try again.
 
 1. Nothing starts while a route does not work at home, a login is held by another move, the new machine has a credential or other settings of its own for a route, or nobody can approve there. Each is named, with what to do. `--without mail` leaves a route behind, where agents can no longer use it. `--replace` replaces the credentials and settings the new machine has now: a route's rules, such as `gate_tools`, and a profile, folder scope or preset of the same name. `--no-approver` moves without an enrolled phone or Touch ID.
-2. The routes, their rules and the API keys are copied. Each MCP server without a login must list its tools there.
+2. The routes, their rules and the API keys are copied. Each MCP server without a login must list its tools there. Routes that [run on the old home alone](#what-runs-on-this-machine) are not copied or checked. They stay as they are, for its own agents, and the command names them.
 3. The logins move. Each is held on the old home, taken once by the new one, and deleted on the old home only when the new one confirms.
 4. Each login must list its tools on the new home, asked afresh. No tool is run.
 5. The new home takes over. The old one deletes the API keys that moved, and its agents use the new home.
@@ -77,7 +88,7 @@ What a check does not prove:
 - An API key for a plain HTTP API is copied and not tried. The list says so.
 - A login whose access token is still valid is not renewed, so a dead refresh token shows only later.
 
-What stays on the old machine: the enrolled key that approves, paired phones, browser grants, trusted repositories, spending records, logs, pairings with a Hub, and routes that get cloud credentials from this machine's own issuer (`[oidc_exchange]`). The route settings stay in its `config.toml` too, unused.
+What stays on the old machine: the enrolled key that approves, paired phones, browser grants, trusted repositories, spending records, logs, pairings with a Hub, and routes that get cloud credentials from this machine's own issuer (`[oidc_exchange]`). Its local routes stay and go on working there. The settings of the other routes stay in its `config.toml` too, unused.
 
 ### If home dies without warning
 

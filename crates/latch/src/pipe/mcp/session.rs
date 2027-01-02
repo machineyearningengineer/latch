@@ -138,6 +138,8 @@ pub struct SessionGrant {
     root: LeaseId,
     /// The link delegated to the session key. Neither ID ever changes.
     link: LeaseId,
+    /// It is for this machine's own routes, while its home is another one.
+    pub(crate) own: bool,
 }
 
 impl SessionGrant {
@@ -149,6 +151,7 @@ impl SessionGrant {
             presenter,
             root,
             link,
+            own: false,
         }
     }
 
