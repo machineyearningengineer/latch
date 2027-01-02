@@ -2,6 +2,14 @@
 
 All notable changes to `latch` are documented here. This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+- The approval inbox is made for a phone. It asks one thing at a time: pair, create the passkey, save the recovery code, turn on notifications. A waiting request fills the page, with **Deny** and the action itself as its two buttons, and comes before everything else. Paired devices and standing grants are under **Devices and access**. In Safari on an iPhone it first says how to add it to the Home Screen, as a pairing in Safari doesn't carry over and gets no notifications. What a request needs is the same: your passkey for that request.
+
+### Fixed
+- The inbox has its icon on an iPhone's Home Screen, which takes no SVG.
+
 ## [0.6.0] - 2027-01-02
 
 ### Added

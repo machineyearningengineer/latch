@@ -55,10 +55,10 @@ async function open({ permission, push, ready = Promise.resolve(), paired = true
   timers = []
   const ids = {}
   for (const [tag, id] of html.matchAll(/<[^>]* id="([^"]+)"[^>]*>/g)) ids[id] = Object.assign(element(), { hidden: / hidden/.test(tag) })
-  const hub = { keys: [], items: [], devices: [], push: false, ops: [], vapid: 'AQID', browser: [], viewer: null }
+  const hub = { keys: [], items: [], devices: [], push: false, ops: [], vapid: 'AQID', browser: [], viewer: null, passkey: true }
   set('window', globalThis)
   set('document', { getElementById: (id) => ids[id], createElement: element, addEventListener() {}, hidden: false })
-  set('location', { origin: 'https://hub.test', host: 'hub.test', hash: '' })
+  set('location', { origin: 'https://hub.test', host: 'hub.test', hostname: 'hub.test', hash: '' })
   set('PublicKeyCredential', class {})
   set('PushManager', class {})
   set('Notification', { permission, async requestPermission() { this.permission = 'granted'; return 'granted' } })
@@ -89,7 +89,7 @@ async function open({ permission, push, ready = Promise.resolve(), paired = true
     hub.ops.push(op)
     let data = {}
     if (op.type === 'list') {
-      data = { items: hub.items, browser: hub.browser, grants: [], devices: hub.devices, next: {}, passkey: true, push: hub.push, vapid: hub.vapid, viewer: hub.viewer, now_ms: 0 }
+      data = { items: hub.items, browser: hub.browser, grants: [], devices: hub.devices, next: {}, passkey: hub.passkey, push: hub.push, vapid: hub.vapid, viewer: hub.viewer, now_ms: 0 }
     }
     if (hub.logins && data.items) data.logins = hub.logins
     if (op.type === 'deny') hub.items = hub.items.filter((i) => i.id !== op.gate)
@@ -216,7 +216,7 @@ for (const viewer of ['https://relay.test/view', 'https://relay.test/view#old'])
   Object.assign(page.hub, { items: [request], logins: [{ id: 'a'.repeat(32), text: 'The login for mail was not renewed.', command }] })
   tick(15000)
   await until('the login is shown', () => page.shows('The login for mail was not renewed.') && page.shows(command) && page.shows('Place order'))
-  assert.equal(all(page.ids.items.children[0]).some((n) => n.onclick), false)
+  assert.equal(page.ids.items.children.map((i) => all(i).some((n) => n.onclick)).join(), 'true,false', 'what can be answered comes first')
   page.hub.items = []
   page.hub.logins = []
   tick(15000)
@@ -241,7 +241,7 @@ for (const viewer of ['https://relay.test/view', 'https://relay.test/view#old'])
   assert.equal(kept.self, undefined)
   hub.lose = false
   ids.recover.onclick()
-  await until('the inbox opens', () => !ids.inbox.hidden && ids.pairing.hidden)
+  await until('the next code is shown, and nothing else', () => !ids.recovery.hidden && ids.inbox.hidden && ids.pairing.hidden)
   assert.equal(kept.self.kid, 'new')
   assert.equal(new Set(hub.keys.slice(-2)).size, 1, 'both tries used one key')
   await until('the spare key is dropped', () => !kept.recovering)
@@ -254,6 +254,35 @@ for (const viewer of ['https://relay.test/view', 'https://relay.test/view#old'])
   ids['recovery-saved'].onclick()
   assert.equal(ids.recovery.hidden, true)
   assert.equal(ids['recovery-code'].textContent, '')
+  assert.equal(ids.inbox.hidden, false)
 }
 
-console.log('the inbox page keeps working while a push service hangs, unpairs on two taps, links each step, and recovers with a code')
+// One thing to do fills the page. A
+// request goes before notifications, which are then one line, as they are after "Not now".
+{
+  const page = await open({ permission: 'default', push: {} })
+  const { ids, hub } = page
+  const poll = async () => {
+    const before = page.sent('list')
+    tick(15000)
+    await until('the page is drawn again', () => page.sent('list') > before)
+    await settle()
+  }
+  const showing = () => ['recovery', 'inbox', 'enroll', 'home', 'settings'].filter((id) => !ids[id].hidden).join()
+  await until('notifications are asked', () => !ids.notify.hidden)
+  assert.deepEqual([showing(), ids.notify.className], ['inbox', 'step'])
+  hub.items = [request]
+  await poll()
+  assert.deepEqual([showing(), ids.notify.className], ['inbox,home,settings', 'strip'])
+  hub.items = []
+  await poll()
+  assert.equal(showing(), 'inbox')
+  ids['notify-later'].onclick()
+  assert.deepEqual([showing(), ids.notify.className], ['inbox,home,settings', 'strip'])
+  await until('the answer is kept', () => page.kept.later === true)
+  hub.passkey = false
+  await poll()
+  assert.deepEqual([showing(), ids.notify.hidden], ['inbox,enroll', true])
+}
+
+console.log('the inbox page asks one thing at a time, keeps working while a push service hangs, unpairs on two taps, links each step, and recovers with a code')

@@ -9,87 +9,164 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
-<link rel="apple-touch-icon" href="icon.svg">
+<link rel="apple-touch-icon" href="icon.png">
 <title>Latch inbox</title>
 <style>
-:root{color-scheme:dark;background:#131317;color:#fafafa;font:16px/1.55 system-ui,sans-serif;--muted:#b2b2bd;--amber:#fbbf24;--coral:#f87171}
-body{margin:0 auto;max-width:36rem;padding:max(1.5rem,env(safe-area-inset-top)) 1rem 4rem;overflow-wrap:anywhere}
-header{display:flex;justify-content:space-between;gap:1rem;font:14px/1.6 ui-monospace,monospace;color:var(--muted);margin-bottom:1.5rem}
-header strong{color:#fff}
-h2{font-size:1rem;font-weight:600;color:var(--muted);margin:2.5rem 0 .5rem}
-section>p,.empty{color:var(--muted);margin:.5rem 0}
-.item{padding:1rem 0 1rem 1.25rem;position:relative}
-.item.waiting::before,.item.waiting::after{position:absolute;left:0;color:var(--amber);font:14px/1 ui-monospace,monospace}
-.item.waiting::before{content:"\250C";top:.9rem}
-.item.waiting::after{content:"\2514";bottom:.9rem}
-.item.destructive::before,.item.destructive::after{color:var(--coral)}
-.item h3{font-size:1.2rem;line-height:1.3;margin:0 0 .25rem}
-.meta{white-space:pre-wrap}
-.meta,pre,summary{font:13px/1.6 ui-monospace,monospace;color:var(--muted)}
-pre{white-space:pre-wrap;margin:.5rem 0}
-summary{cursor:pointer}
-.row{display:flex;gap:.75rem;flex-wrap:wrap;align-items:center;margin-top:.75rem}
-button,a.button{font:600 1rem system-ui;border-radius:999px;padding:.75rem 1.3rem;cursor:pointer;border:1px solid #4a4a52;background:transparent;color:#fafafa;min-height:44px}
-a.button{text-decoration:none;box-sizing:border-box}
-.remember{display:flex;gap:.6rem;align-items:center;min-height:44px;margin-top:.5rem}
-.remember input{width:1.25rem;height:1.25rem;accent-color:#fafafa}
-button.primary,a.button.primary{background:#fafafa;color:#131317;border-color:#fafafa}
-button.deny{color:var(--coral);border-color:var(--coral)}
-button:disabled{opacity:.6;cursor:wait}
+:root{color-scheme:dark;background:#131317;color:#fafafa;font:16px/1.5 system-ui,sans-serif;--muted:#b2b2bd;--raised:#1f1f25;--amber:#fbbf24;--coral:#f87171;-webkit-text-size-adjust:100%;-webkit-tap-highlight-color:transparent}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:30rem;min-height:100dvh;display:flex;flex-direction:column;padding:max(1rem,env(safe-area-inset-top)) max(1.25rem,env(safe-area-inset-right)) max(1.5rem,env(safe-area-inset-bottom)) max(1.25rem,env(safe-area-inset-left));overflow-wrap:anywhere}
+header{display:flex;justify-content:space-between;align-items:center;gap:1rem;min-height:2.75rem;color:var(--muted);font-size:.875rem}
+header strong{display:flex;align-items:center;gap:.25rem;color:#fff;font-size:1rem}
+header img{width:1.75rem;height:1.75rem;margin-left:-.3rem}
+main,#inbox{flex:1;display:flex;flex-direction:column}
+h1{font-size:1.75rem;line-height:1.2;font-weight:650;letter-spacing:-.02em;margin:0 0 .75rem;text-wrap:balance}
+h2{font-size:.875rem;font-weight:500;color:var(--muted);margin:1.5rem 0 .25rem}
+p{margin:0 0 1rem;color:var(--muted);text-wrap:pretty}
+code{color:#fafafa;font:.9375em ui-monospace,monospace}
+
+/* One thing to do: what it is at the top, the button at the thumb. */
+.step{flex:1;display:flex;flex-direction:column;padding-top:12vh;animation:in .3s ease-out}
+.step .actions{margin-top:auto;padding-top:2rem;display:grid;gap:.5rem}
+.step ol{margin:.5rem 0 0;padding:0;list-style:none;counter-reset:n;display:grid;gap:1.25rem}
+.step li{counter-increment:n;display:grid;grid-template-columns:2rem 1fr;color:#fafafa}
+.step li::before{content:counter(n);color:var(--muted)}
+.strip{display:flex;justify-content:space-between;align-items:center;gap:1rem;margin-top:1.5rem}
+.strip h1{font-size:1rem;letter-spacing:0;margin:0;font-weight:500}
+.strip p,.strip #notify-later{display:none}
+.strip .actions{flex:none}
+.strip button.primary{background:var(--raised);color:#fafafa;font-size:.9375rem;min-height:44px;padding:.5rem 1rem}
+
+#items{display:grid;gap:2.5rem;padding-top:2rem}
+.item{position:relative;padding:.25rem 0 .25rem 1.25rem}
+.item.note{padding-left:0}
+.item.new{animation:in .35s ease-out}
+.item.waiting::before,.item.waiting::after{content:"";position:absolute;left:0;width:.6rem;height:.6rem;border:2px solid var(--amber);border-width:2px 0 0 2px}
+.item.waiting::before{top:0}
+.item.waiting::after{bottom:0;border-width:0 0 2px 2px}
+.item.destructive::before,.item.destructive::after{border-color:var(--coral)}
+.item h3{font-size:1.5rem;line-height:1.25;font-weight:650;letter-spacing:-.015em;margin:0 0 .75rem;text-wrap:balance}
+.item.note h3{font-size:1rem;line-height:1.5;font-weight:500;letter-spacing:0}
+.fields{display:grid;grid-template-columns:5rem 1fr;gap:.35rem .75rem;margin:0}
+.fields dt{color:var(--muted)}
+.fields dd{margin:0;white-space:pre-wrap}
+pre{white-space:pre-wrap;margin:.5rem 0;font:13px/1.6 ui-monospace,monospace;color:var(--muted)}
+.note pre{background:var(--raised);color:#fafafa;border-radius:12px;padding:.75rem 1rem;margin:0;user-select:all;-webkit-user-select:all}
+summary{cursor:pointer;color:var(--muted);min-height:44px;display:flex;align-items:center;gap:.5rem;list-style:none;font-size:.9375rem}
+summary::-webkit-details-marker{display:none}
+summary::after{content:"";width:.4rem;height:.4rem;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(45deg) translate(-.1rem,-.1rem);transition:transform .2s}
+details[open]>summary::after{transform:rotate(225deg) translate(-.1rem,-.1rem)}
+.choices{display:grid;grid-template-columns:1fr 1.6fr;gap:.75rem;margin-top:.75rem}
+.choices>:only-child{grid-column:1/-1}
+
+button,a.button{font:600 1.0625rem/1.25 system-ui;border-radius:999px;padding:.75rem 1.25rem;cursor:pointer;border:0;background:var(--raised);color:#fafafa;min-height:52px;touch-action:manipulation;transition:transform .12s,opacity .2s;display:flex;align-items:center;justify-content:center;text-align:center;text-decoration:none}
+button:active,a.button:active{transform:scale(.97)}
+button.primary,a.button.primary{background:#fafafa;color:#131317}
+button.deny{color:var(--coral)}
+button.quiet{background:none;color:var(--muted);font-weight:500;font-size:1rem;min-height:44px}
+button.small{font-size:.9375rem;min-height:44px;padding:.5rem 1rem}
+button:disabled{opacity:.45;cursor:default}
 button:focus-visible,a.button:focus-visible,input:focus-visible,summary:focus-visible{outline:3px solid #fff;outline-offset:3px}
-input[type=text]{font:1.5rem ui-monospace,monospace;letter-spacing:.2em;width:9ch;padding:.5rem .75rem;background:#1c1c21;color:#fff;border:1px solid #4a4a52;border-radius:12px}
-#recovery-input{font-size:1rem;letter-spacing:0;width:100%;box-sizing:border-box}
-#recovery-code{font-size:1.05rem;color:#fff}
-#status{min-height:1.5rem;color:var(--muted)}
+.remember{display:flex;gap:.75rem;align-items:center;min-height:44px}
+.remember input{width:1.35rem;height:1.35rem;margin:0;flex:none;accent-color:#fafafa}
+input[type=text]{font:1rem ui-monospace,monospace;width:100%;min-height:52px;padding:.5rem 1rem;background:var(--raised);color:#fff;border:0;border-radius:16px}
+#code{font-size:2.25rem;font-variant-numeric:tabular-nums;letter-spacing:.08em;text-align:center;min-height:5rem;margin-top:.5rem}
+#pair{margin-top:1rem}
+#renew{padding-top:1rem}
+#code::placeholder{color:#55555f}
+#recovery-code{font-size:1.25rem;line-height:1.6;color:#fff;background:var(--raised);border-radius:16px;padding:1.25rem;margin:.5rem 0 0;user-select:all;-webkit-user-select:all}
+
+.rest{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;min-height:50vh}
+.rest img{width:5.5rem;height:5.5rem;margin-bottom:1rem}
+.rest h3{font-size:1.25rem;font-weight:600;margin:0 0 .25rem}
+.rest p{margin:0;max-width:18rem}
+#settings{margin-top:auto;padding-top:2rem}
+.entry{display:flex;justify-content:space-between;align-items:center;gap:1rem;padding:.5rem 0}
+.entry h3{font-size:1rem;font-weight:500;margin:0}
+.entry p{font-size:.875rem;margin:0;white-space:pre-line}
+.entry button{flex:none}
+
+/* What just happened, over the page, so that nothing jumps. */
+#status{position:fixed;z-index:1;top:max(.75rem,env(safe-area-inset-top));left:50%;translate:-50% 0;width:max-content;max-width:min(27rem,calc(100vw - 2rem));margin:0;padding:.75rem 1.25rem;border-radius:1.5rem;background:#2b2b33;color:#fafafa;text-align:center;box-shadow:0 8px 32px #0008;animation:drop .25s ease-out}
+#status:empty{display:none}
+#status.loading{animation:drop .25s ease-out .8s backwards}
 #status.error{color:var(--coral)}
+@keyframes in{from{opacity:0;transform:translateY(.75rem)}}
+@keyframes drop{from{opacity:0;transform:translateY(-1rem)}}
+@media (prefers-reduced-motion:reduce){*,::before,::after{animation-duration:.01ms!important;transition:none!important}}
 [hidden]{display:none!important}
 </style>
-<header><strong>Latch</strong><span id="host"></span></header>
+<header><strong><img src="icon.svg" alt="">Latch</strong><span id="host"></span></header>
+<p role="status" id="status" class="loading" aria-live="polite">Loading…</p>
 <main>
-<p role="status" id="status" aria-live="polite">Loading…</p>
 
-<section id="pairing" hidden>
-<h2>Pair this device</h2>
-<p id="homescreen" hidden>On an iPhone, add this page to the Home Screen first (Share, then Add to Home Screen) and pair from there, so notifications reach it.</p>
+<section id="install" class="step" hidden>
+<h1>Add Latch to your Home Screen</h1>
+<p>It opens like an app there, and can notify you.</p>
+<ol>
+<li>Tap Share, in Safari's toolbar.</li>
+<li>Tap Add to Home Screen.</li>
+<li>Open Latch from its new icon, and pair there.</li>
+</ol>
+<div class="actions"><button id="install-skip" class="quiet">Pair in the browser instead</button></div>
+</section>
+
+<section id="pairing" class="step" hidden>
+<h1>Pair this device</h1>
 <p>Enter the code from <code><span id="command">{{command}}</span> pair</code>.</p>
-<div class="row"><input id="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="7" aria-label="Pairing code"><button id="pair" class="primary">Pair</button></div>
+<input id="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="7" placeholder="000-000" aria-label="Pairing code">
+<button id="pair" class="primary" disabled>Pair</button>
+<div class="actions">
 <details>
 <summary>Lost your paired device?</summary>
 <p>Your recovery code pairs this device and unpairs every other.</p>
-<div class="row"><input id="recovery-input" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="40" aria-label="Recovery code"><button id="recover">Use recovery code</button></div>
+<input id="recovery-input" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="40" aria-label="Recovery code">
+<div class="choices"><button id="recover">Use recovery code</button></div>
 </details>
+</div>
 </section>
 
-<section id="recovery" hidden>
-<h2>Recovery code</h2>
+<section id="recovery" class="step" hidden>
+<h1>Save your recovery code</h1>
 <p>If you lose this device, this code pairs a new one. It is shown only now. Keep it somewhere else.</p>
 <pre id="recovery-code"></pre>
-<div class="row"><button id="recovery-saved" class="primary">I saved it</button></div>
+<div class="actions">
+<button id="recovery-saved" class="primary">I saved it</button>
+<button id="recovery-copy" class="quiet">Copy</button>
+</div>
 </section>
 
 <section id="inbox" hidden>
-<div id="enroll" hidden>
-<h2>Passkey</h2>
-<p>Approvals need a passkey. Create one you can reach from your other devices.</p>
-<div class="row"><button id="enroll-button" class="primary">Create passkey</button></div>
+<div id="enroll" class="step" hidden>
+<h1>Create your passkey</h1>
+<p>You approve with it, so nobody else can. It uses your face, your fingerprint or this device's code.</p>
+<div class="actions"><button id="enroll-button" class="primary">Create passkey</button></div>
 </div>
-<div id="notify" hidden>
-<h2>Notifications</h2>
-<p>Get a notification when something is waiting. It says only that; the details stay here.</p>
-<div class="row"><button id="notify-button" class="primary">Turn on notifications</button></div>
-</div>
+<div id="home" hidden>
 <div id="viewer" hidden>
 <h2>Browser</h2>
 <p>Some steps in the browser your agents use are only yours to do, such as signing in. Connect this device to it.</p>
-<div class="row"><a id="viewer-link" class="button primary" target="_blank" rel="noopener noreferrer">Connect the browser</a></div>
+<a id="viewer-link" class="button primary" target="_blank" rel="noopener noreferrer">Connect the browser</a>
 </div>
-<h2>Waiting for you</h2>
 <div id="items"></div>
-<h2>Standing grants</h2>
+</div>
+<div id="notify" class="step" hidden>
+<h1>Turn on notifications</h1>
+<p>Hear at once when something waits for you. A notification says only that. The details stay here.</p>
+<div class="actions">
+<button id="notify-button" class="primary">Turn on</button>
+<button id="notify-later" class="quiet">Not now</button>
+</div>
+</div>
+<details id="settings" hidden>
+<summary>Devices and access</summary>
+<div id="access" hidden>
+<h2>Allowed without asking</h2>
 <div id="grants"></div>
+</div>
 <h2>Paired devices</h2>
 <div id="devices"></div>
-<div class="row" id="renew" hidden><button id="renew-button">New recovery code</button></div>
+<div id="renew" hidden><button id="renew-button" class="small">New recovery code</button></div>
+</details>
 </section>
 </main>
 <script type="module" src="inbox.js"></script>

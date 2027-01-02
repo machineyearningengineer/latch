@@ -44,7 +44,7 @@ curl -fsSL https://raw.githubusercontent.com/machineyearningengineer/latch/main/
 
 Open the address on the phone and enter the code. Then tap **Create passkey**,
 keep the recovery code it shows somewhere other than the phone, and tap **Turn
-on notifications**.
+on** for notifications.
 
 From then on an agent's risky step reaches the phone, and you approve it with
 the passkey. Until a passkey exists you approve with `latch gate`; after that,
