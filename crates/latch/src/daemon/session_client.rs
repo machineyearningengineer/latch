@@ -24,6 +24,7 @@ use super::ipc::{
     DataRequest, DataResponse, IPC_TIMEOUT, IpcError, RESTART_WAIT, Returning, is_restarting,
     send_data,
 };
+use super::remote::for_own;
 use super::session::{
     HEARTBEAT, Opening, SessionCancel, SessionEvent, SessionProgress, SessionProof, SessionReply,
     SessionReturning, Working,
@@ -161,6 +162,8 @@ pub struct DaemonSession {
     routes: Option<Vec<String>>,
     /// The agent this session is for.
     agent: Option<String>,
+    /// It is for this machine's own routes, as its home is another one.
+    own: bool,
     /// It has said that the daemon does not know the agent.
     told_unnamed: AtomicBool,
     lease: Mutex<Option<HeldLease>>,
@@ -192,6 +195,20 @@ impl DaemonSession {
         }
     }
 
+    /// A session that its first request opens: what stands in the way is that request's error.
+    /// `own` is for this machine's own routes, as its home is another one.
+    pub(crate) fn later(
+        sock: PathBuf,
+        routes: Option<Vec<String>>,
+        agent: Option<String>,
+        own: bool,
+    ) -> Result<Self, String> {
+        let key = SessionKey::generate().map_err(|e| e.to_string())?;
+        let mut session = Self::with(sock, routes, agent, key, None);
+        session.own = own;
+        Ok(session)
+    }
+
     fn with(
         sock: PathBuf,
         routes: Option<Vec<String>>,
@@ -204,6 +221,7 @@ impl DaemonSession {
             key,
             routes,
             agent,
+            own: false,
             told_unnamed: AtomicBool::new(false),
             lease: Mutex::new(lease),
             legacy: AtomicBool::new(false),
@@ -398,7 +416,7 @@ impl DaemonSession {
                     continue;
                 }
             }
-            return answered;
+            return answered.map(|said| if self.own { for_own(said) } else { said });
         }
         Err(IpcError::DaemonUnavailable)
     }
@@ -489,6 +507,7 @@ impl DaemonSession {
             progress: true,
             returns: true,
             events: true,
+            own: self.own,
         });
         write_line(&mut write, &open).await?;
         let nonce = match read_reply(&mut read).await? {

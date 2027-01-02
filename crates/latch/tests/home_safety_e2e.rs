@@ -20,6 +20,7 @@ fn two() -> Net {
         net.enroll(name);
     }
     net.with_logins("old");
+    net.with_site("old");
     net
 }
 
@@ -49,6 +50,7 @@ fn two_machines_moving_to_one_lose_nothing() {
         }
         for (name, login, key) in [("a", "login-a", "key-a"), ("b", "login-b", "key-b")] {
             net.with_logins(name);
+            net.with_site(name);
             net.sign_in(name, login);
             net.set_key(name, key);
         }
@@ -207,28 +209,16 @@ fn a_login_that_works_nowhere_does_not_move() {
     net.ok("old", &[MOVE, &["--without", "mail"]].concat());
 }
 
-/// The new machine listed the server's tools before, and can't start it any more.
+/// The new machine listed the server's tools before, and can't reach it any more.
 #[test]
 fn a_check_does_not_take_an_old_answer() {
     let net = two();
-    let start = net.root.join("start.sh");
-    let script = "[ -f \"$HOME/starts\" ] && exec /usr/bin/python3 \"$@\"";
-    std::fs::write(&start, script).unwrap();
-    let config = std::fs::read_to_string(net.paths("old").config_file).unwrap();
-    let config = config
-        .replace("\"/usr/bin/python3\"", "\"/bin/sh\"")
-        .replace("args = [", &format!("args = [\"{}\", ", start.display()));
-    for name in ["old", "new"] {
-        std::fs::write(net.root.join(name).join("starts"), "").unwrap();
-        let files = config.split("[routes.mail]").next().unwrap();
-        let config = if name == "old" { &config } else { files };
-        std::fs::write(net.paths(name).config_file, config).unwrap();
-        net.ok(name, &["up", "--reload"]);
-        assert!(net.ok(name, &["mcp", "list", "files"]).contains("read"));
-    }
-    std::fs::remove_file(net.root.join("new/starts")).unwrap();
+    net.with_site("new");
+    assert!(net.ok("new", &["mcp", "list", "site"]).contains("read"));
+    // Once more, for the old home.
+    net.mail.site.lists.store(1, Ordering::SeqCst);
     let said = net.fails("old", MOVE);
-    assert!(said.contains("the check of 'files'"), "{said}");
+    assert!(said.contains("the check of 'site'"), "{said}");
     assert_eq!(net.login("old"), Login::Usable);
 }
 
@@ -424,7 +414,7 @@ fn a_finished_move_run_again_changes_nothing() {
     net.ok("old", MOVE);
     assert_eq!(net.login("new"), Login::Usable);
     assert_eq!(
-        config(&net, "new").routes["files"].gate_tools,
+        config(&net, "new").routes["site"].gate_tools,
         ["erase", "read"]
     );
     let said = net.ok("old", MOVE);
@@ -440,7 +430,7 @@ fn a_rule_there_is_replaced_only_when_asked() {
     let before = net.settings("new");
     for more in [&[][..], &["--dry-run"]] {
         let said = net.fails("old", &[MOVE, more].concat());
-        for named in ["'files'", "gate_tools", "profile 'work'", "--replace"] {
+        for named in ["'site'", "gate_tools", "profile 'work'", "--replace"] {
             assert!(said.contains(named), "{named}: {said}");
         }
         assert!(said.contains("nothing was moved"), "{said}");
@@ -448,10 +438,10 @@ fn a_rule_there_is_replaced_only_when_asked() {
     }
     let said = net.ok("old", &[MOVE, &["--replace"]].concat());
     assert!(
-        said.contains("files") && said.contains("profile 'work'"),
+        said.contains("site") && said.contains("profile 'work'"),
         "{said}"
     );
-    assert_eq!(config(&net, "new").routes["files"].gate_tools, ["erase"]);
+    assert_eq!(config(&net, "new").routes["site"].gate_tools, ["erase"]);
 }
 
 /// The rule was made after the move began, so nobody agreed to replace it.
@@ -467,11 +457,11 @@ fn a_rule_made_there_during_a_move_stays() {
         edit(&net, "new", "[\"erase\"]", "[\"erase\", \"read\"]");
         let said = net.fails("old", &args);
         assert!(
-            said.contains("files") && said.contains("home is still"),
+            said.contains("site") && said.contains("home is still"),
             "{said}"
         );
         assert_eq!(
-            config(&net, "new").routes["files"].gate_tools,
+            config(&net, "new").routes["site"].gate_tools,
             ["erase", "read"]
         );
         assert_eq!(net.logins("old"), (some("rt-hush-1"), None), "{said}");
@@ -491,7 +481,7 @@ fn assert_over(net: &Net, said: &str) {
 fn a_move_of_nothing_does_not_begin() {
     let net = two();
     for more in [&[][..], &["--dry-run"]] {
-        let args = [MOVE, &["--without", "api,mail,files"], more].concat();
+        let args = [MOVE, &["--without", "api,mail,site"], more].concat();
         let said = net.fails("old", &args);
         assert!(said.contains("there is nothing to move"), "{said}");
         assert!(!said.contains("Run the same command again"), "{said}");

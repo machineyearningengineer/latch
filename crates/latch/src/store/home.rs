@@ -4,7 +4,9 @@
 //!
 //! `home.json` in the state directory says where home is, if not here. `home-shared` says that
 //! other machines have used the logins here, so that every approval needs an enrolled key.
+//! `home-routes.json` has the names of home's routes, as it last said them.
 
+use std::collections::BTreeSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -15,6 +17,7 @@ use super::home_move::{Phase, Record, What, name_of};
 use super::{Store, StoreError, presence};
 
 const FILE: &str = "home.json";
+const NAMES: &str = "home-routes.json";
 const SHARED: &str = "home-shared";
 /// The directory of the sockets that lead to home, apart from the daemon's lock, which says
 /// nothing about home.
@@ -39,6 +42,13 @@ pub(crate) enum Home {
 }
 
 impl Home {
+    /// Its SSH destination, or its name if it has none here.
+    pub(crate) fn name(&self) -> &str {
+        match self {
+            Self::At { ssh: name, .. } | Self::Moved { to: name, .. } => name,
+        }
+    }
+
     pub(crate) fn machine_id(&self) -> &str {
         match self {
             Self::At { machine_id, .. } | Self::Moved { machine_id, .. } => machine_id,
@@ -57,6 +67,27 @@ pub(crate) fn load(root: &Path) -> Result<Option<Home>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(unreadable(&e)),
     }
+}
+
+/// The names of home's routes, and the machine that said them.
+#[derive(Serialize, Deserialize)]
+struct Names {
+    machine_id: String,
+    routes: BTreeSet<String>,
+}
+
+/// The names of home's routes, as it last said them. None if it has not, or if they can't be read.
+pub(crate) fn names(root: &Path) -> Option<BTreeSet<String>> {
+    let home = load(root).ok()??;
+    let names: Names = serde_json::from_slice(&std::fs::read(root.join(NAMES)).ok()?).ok()?;
+    (names.machine_id == home.machine_id()).then_some(names.routes)
+}
+
+/// What to tell a person about a route here that is not used, as home has one of its name.
+pub(crate) fn taken(route: &str) -> String {
+    format!(
+        "home has a route '{route}' too, so the one on this machine is not used. To use both, rename one"
+    )
 }
 
 /// Why agents must not be answered from this machine, if its home is elsewhere.
@@ -120,6 +151,19 @@ impl Changing {
         };
         let bytes = serde_json::to_vec_pretty(home).map_err(|e| e.to_string())?;
         write(&path, &bytes)
+    }
+
+    pub(crate) fn save_names(
+        &self,
+        machine_id: &str,
+        routes: &BTreeSet<String>,
+    ) -> Result<(), String> {
+        let names = Names {
+            machine_id: machine_id.to_owned(),
+            routes: routes.clone(),
+        };
+        let bytes = serde_json::to_vec_pretty(&names).map_err(|e| e.to_string())?;
+        write(&self.root.join(NAMES), &bytes)
     }
 
     /// Another machine is about to use the logins here. Fails if they are elsewhere.

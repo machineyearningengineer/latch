@@ -133,7 +133,7 @@ impl McpRouter {
     /// The events `route`'s server offers and policy lets an agent see, as it describes them.
     /// None if it offers none, cannot say in time, or is not a kept-alive stdio server.
     pub(crate) async fn list_events(&self, route: &str, session: Option<[u8; 16]>) -> Vec<Value> {
-        if self.ensure_home().is_err() {
+        if self.ensure_home(Some(route), None).await.is_err() {
             return Vec::new();
         }
         let Ok((cfg, _, revoked)) = self.route_snapshot(route, session).await else {
@@ -283,7 +283,7 @@ impl McpRouter {
         let Ok((cfg, _, revoked)) = self.route_snapshot(route, id).await else {
             return Err(Refused::no_events());
         };
-        self.may_hear(route, event, &cfg, session)?;
+        self.may_hear(route, event, &cfg, session).await?;
         if cfg.kind != "stdio" {
             return Err(Refused::no_events());
         }
@@ -314,20 +314,21 @@ impl McpRouter {
         let Ok((now, ..)) = self.route_snapshot(route, Some(session.lease_id())).await else {
             return Err(Refused::no_events());
         };
-        self.may_hear(route, event, &now, session)?;
+        self.may_hear(route, event, &now, session).await?;
         Ok(same_launch(&now, asked))
     }
 
     /// Whether `session` may hear `event` now: its lease holds and covers the route, and policy
     /// allows the event.
-    fn may_hear(
+    async fn may_hear(
         &self,
         route: &str,
         event: &str,
         cfg: &RouteConfig,
         session: &SessionGrant,
     ) -> Result<(), Refused> {
-        self.ensure_home()
+        self.ensure_home(Some(route), Some(session))
+            .await
             .map_err(|e| Refused::forbidden(&e.to_string()))?;
         let key = RouteKey::parse(route).map_err(|_| Refused::no_events())?;
         let target = target(&key, event)

@@ -113,6 +113,9 @@ fn the_steps_of_a_move_keep_their_form() {
         format!(
             r#"{{"ask":"retire","id":"{id}","home":{{"home":"at","ssh":"me@b","machine_id":"n"}}}}"#
         ),
+        format!(
+            r#"{{"ask":"retire","id":"{id}","home":{{"home":"at","ssh":"me@b","machine_id":"n"}},"routes":["a"]}}"#
+        ),
         format!(r#"{{"ask":"turn-back","id":"{id}"}}"#),
         format!(r#"{{"ask":"undo","id":"{id}","decided":{{"{id}":"took"}}}}"#),
         format!(r#"{{"ask":"finish","id":"{id}"}}"#),
@@ -120,8 +123,11 @@ fn the_steps_of_a_move_keep_their_form() {
         let ask: Ask = serde_json::from_str(&text).unwrap();
         assert_eq!(serde_json::to_string(&ask).unwrap(), text);
     }
+    let local = look.replace(r#""misfit":false}}"#, r#""misfit":false,"local":true}}"#);
+    assert_ne!(local, look);
     for text in [
         format!(r#"{{"said":"looked",{look}}}"#),
+        format!(r#"{{"said":"looked",{local}}}"#),
         r#"{"said":"checked","routes":{"a":"works","b":"no-login","c":{"fails":"why"}}}"#
             .to_owned(),
         format!(r#"{{"said":"offered","sealed":{sealed}}}"#),

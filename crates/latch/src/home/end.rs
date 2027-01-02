@@ -92,7 +92,13 @@ pub(super) enum Ask {
     /// The new home's: everything is there and works. From here the move only goes on.
     Commit { id: Uuid },
     /// The old home's: home is elsewhere from now on. Deletes the API keys that moved.
-    Retire { id: Uuid, home: Home },
+    Retire {
+        id: Uuid,
+        home: Home,
+        /// The names of the new home's routes. None from a build without this.
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        routes: BTreeSet<String>,
+    },
     /// The new home's: the move failed. Refuses each login it has not taken yet.
     TurnBack { id: Uuid },
     /// The old home's: the move failed, and this is what the new one decided.
@@ -141,6 +147,15 @@ pub(super) struct Look {
     pub(super) settings: Settings,
 }
 
+impl Look {
+    /// The names of its routes. One with a credential alone is none.
+    pub(super) fn names(mut self) -> BTreeSet<String> {
+        self.routes
+            .retain(|name, _| self.settings.contains_key(name));
+        self.routes.into_keys().collect()
+    }
+}
+
 /// A route, or a login or key whose route is gone.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Route {
@@ -151,6 +166,9 @@ pub(super) struct Route {
     pub(super) has: Has,
     /// Its kind and what is stored do not fit, so a transfer leaves it out.
     pub(super) misfit: bool,
+    /// It runs on its machine and is set up to take no credential. A build without this moves it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) local: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -215,7 +233,7 @@ impl End {
             Ask::Settle { ack } => Ok(self.settle(ack)),
             Ask::Take { key, id, sealed } => self.take(&key, id, &sealed),
             Ask::Commit { id } => self.commit(id).await,
-            Ask::Retire { id, home } => self.retire(id, home),
+            Ask::Retire { id, home, routes } => self.retire(id, home, &routes),
             Ask::TurnBack { id } => self.turn_back(id),
             Ask::Undo { id, decided } => self.undo(id, &decided),
             Ask::Finish { id } => self.finish(id),
@@ -247,6 +265,7 @@ impl End {
             let route = Route {
                 lists: lists(route),
                 signs_in: route.parsed_kind() == Some(RouteKind::Oauth2),
+                local: config.runs_here(name),
                 ..Route::default()
             };
             routes.insert(name.clone(), route);
@@ -559,7 +578,7 @@ impl End {
         Ok(Said::Done)
     }
 
-    fn retire(&self, id: Uuid, mut home: Home) -> Result<Said, String> {
+    fn retire(&self, id: Uuid, mut home: Home, routes: &BTreeSet<String>) -> Result<Said, String> {
         let (Home::At { ssh: name, .. } | Home::Moved { to: name, .. }) = &mut home;
         *name = escape_controls(name);
         let changing = Changing::take(&self.paths.root)?;
@@ -569,6 +588,9 @@ impl End {
             Phase::Ended if points => Ok(()),
             _ => Err("this move was ended there".to_owned()),
         })?;
+        if !routes.is_empty() {
+            changing.save_names(home.machine_id(), routes)?;
+        }
         // First, so that no agent here is answered while its keys go.
         changing.save(Some(&home))?;
         self.part(id, |receiving, owner, record| {

@@ -223,7 +223,6 @@ async fn a_remote_agent_cannot_approve_itself_and_the_enrolled_key_can() {
     let net = pair();
     let db = net.paths("home").db_file;
     let key = net.enroll("home");
-    let presence = net.root.join("home/s/state.db.presence");
 
     let mut agent = Agent::start(&net, "away");
     agent.send(
@@ -253,20 +252,7 @@ async fn a_remote_agent_cannot_approve_itself_and_the_enrolled_key_can() {
     );
     assert!(!net.root.join("ran").exists(), "a gated tool ran");
 
-    let mut challenge = blake3::Hasher::new_derive_key("Latch approval v1");
-    challenge
-        .update(&gate.id)
-        .update(&gate.lease_id)
-        .update(&gate.request_digest)
-        .update(&gate.expires_at_ms.to_be_bytes())
-        .update(&0u64.to_be_bytes());
-    let random = aws_lc_rs::rand::SystemRandom::new();
-    let signed = key.sign(&random, challenge.finalize().as_bytes()).unwrap();
-    std::fs::write(
-        presence.join(&id),
-        json!({"Mac": signed.as_ref()}).to_string(),
-    )
-    .unwrap();
+    net.sign("home", &key, &gate);
     let said = send_ctl(&ctl, &decide()).await.unwrap();
     assert!(matches!(said, CtlResponse::Ok { .. }), "{said:?}");
     assert_eq!(text(&agent.reply()), "files on home");

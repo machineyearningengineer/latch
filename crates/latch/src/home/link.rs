@@ -14,8 +14,9 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use super::ssh::{self, By, Role};
-use crate::config::StatePaths;
+use crate::config::{Own, StatePaths, UserConfig};
 use crate::daemon::ipc::DataResponse;
+use crate::daemon::remote::learn;
 use crate::store::home::{self, CODE, Home};
 
 /// Most bytes of one connection in a frame.
@@ -151,10 +152,10 @@ struct Live {
 
 struct Shared {
     root: PathBuf,
-    /// Home when this started, and its SSH destination.
+    /// Home when this started.
     home: Home,
-    ssh: String,
-    live: AsyncMutex<Result<Live, (Instant, String)>>,
+    /// The running `ssh`, or when and why there last was none. Nothing was tried without a time.
+    live: AsyncMutex<Result<Live, (Option<Instant>, String)>>,
 }
 
 /// The socket that leads to home, while this is kept.
@@ -170,20 +171,85 @@ impl Drop for Link {
     }
 }
 
-/// Where agents here are answered: this machine, or the home it was told of. Connects at once, so
-/// what stands in the way is said now.
-pub(crate) async fn reach(paths: StatePaths) -> Result<(StatePaths, Option<Link>), String> {
-    let home = match home::load(&paths.root)? {
-        None => return Ok((paths, None)),
-        Some(Home::Moved { .. }) => {
-            return Err(home::elsewhere(&paths.root).unwrap_or_default());
+/// Where agents here are answered.
+pub(crate) struct Reached {
+    /// This machine's, or what leads to the home it was told of.
+    pub(crate) paths: StatePaths,
+    /// This machine's, if home is another one.
+    pub(crate) here: Option<StatePaths>,
+    pub(crate) own: Own,
+    /// Why home can't be used. Only said if there are routes here that can.
+    pub(crate) down: Option<String>,
+    _link: Option<Link>,
+}
+
+impl Reached {
+    /// This machine is home.
+    pub(crate) fn here(paths: StatePaths) -> Self {
+        Self {
+            paths,
+            here: None,
+            own: Own::default(),
+            down: None,
+            _link: None,
         }
-        Some(home) => home,
+    }
+
+    /// What a person should know of routes that are missing.
+    pub(crate) fn notes(&self) -> Vec<String> {
+        let taken = self.own.taken.iter().map(|route| home::taken(route));
+        let down = self.down.iter().map(|why| {
+            let names = home::names(&self.paths.root).unwrap_or_default();
+            let names = Vec::from_iter(names).join(", ");
+            format!("{why}. These are at home and missing: {names}")
+        });
+        taken.chain(down).collect()
+    }
+
+    /// Where `route` is used.
+    pub(crate) fn at(&self, route: &str) -> Result<&StatePaths, String> {
+        match (&self.here, &self.down) {
+            (Some(here), _) if self.own.routes.contains(route) => Ok(here),
+            (_, Some(why)) => Err(why.clone()),
+            _ => Ok(&self.paths),
+        }
+    }
+}
+
+/// Finds where agents here are answered. Connects to home at once, so what stands in the way is
+/// said now. That holds up this machine's own routes for a moment only: `route`, or any.
+pub(crate) async fn reach(here: StatePaths, route: Option<&str>) -> Result<Reached, String> {
+    let Some(home) = home::load(&here.root)? else {
+        return Ok(Reached::here(here));
     };
-    let Home::At { ssh, machine_id } = &home else {
-        return Ok((paths, None));
+    let (paths, link) = listen(&here, home)?;
+    let own = || {
+        let config = UserConfig::load(&here.config_file).map_err(|e| e.to_string())?;
+        let own = config.own(&here.root, &here.db_file);
+        own.map_err(|e| e.to_string())
     };
-    let live = start(ssh, machine_id).await?;
+    let before = own().unwrap_or_default().routes;
+    let quick = route.map_or(!before.is_empty(), |route| before.contains(route));
+    let down = learn(&paths, quick).await.err();
+    let own =
+        own().inspect_err(|why| eprintln!("latch: this machine's own routes can't be used: {why}"));
+    let own = own.unwrap_or_default();
+    if own.routes.is_empty()
+        && let Some(why) = down
+    {
+        return Err(why);
+    }
+    Ok(Reached {
+        paths,
+        here: Some(here),
+        own,
+        down,
+        _link: Some(link),
+    })
+}
+
+/// A socket that leads to `home`, and the paths with it.
+fn listen(paths: &StatePaths, home: Home) -> Result<(StatePaths, Link), String> {
     let dir = paths.root.join(home::LINKS);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     {
@@ -198,9 +264,8 @@ pub(crate) async fn reach(paths: StatePaths) -> Result<(StatePaths, Option<Link>
         .map_err(|e| format!("cannot listen on {}: {e}", sock.display()))?;
     let shared = Arc::new(Shared {
         root: paths.root.clone(),
-        ssh: ssh.clone(),
         home,
-        live: AsyncMutex::new(Ok(live)),
+        live: AsyncMutex::new(Err((None, String::new()))),
     });
     let accepting = tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
@@ -213,9 +278,9 @@ pub(crate) async fn reach(paths: StatePaths) -> Result<(StatePaths, Option<Link>
     };
     let paths = StatePaths {
         data_sock: sock,
-        ..paths
+        ..paths.clone()
     };
-    Ok((paths, Some(link)))
+    Ok((paths, link))
 }
 
 /// Removes sockets whose process is gone.
@@ -235,7 +300,7 @@ async fn one(stream: UnixStream, shared: Arc<Shared>) {
         let seconds = OPEN.as_secs();
         Err(format!(
             "home {}: no answer in {seconds} seconds",
-            shared.ssh
+            shared.home.name()
         ))
     });
     let why = match opened {
@@ -289,13 +354,13 @@ async fn connection(shared: &Shared) -> Result<Connection, String> {
         let mut live = shared.live.lock().await;
         let usable = match &*live {
             Ok(live) => !live.out.is_closed(),
-            Err((at, why)) if at.elapsed() < STILL_DOWN => return Err(why.clone()),
+            Err((Some(at), why)) if at.elapsed() < STILL_DOWN => return Err(why.clone()),
             Err(_) => false,
         };
         if !usable {
-            *live = start(&shared.ssh, shared.home.machine_id())
+            *live = connect(&shared.root, &shared.home)
                 .await
-                .map_err(|why| (Instant::now(), why));
+                .map_err(|why| (Some(Instant::now()), why));
         }
         let live = match &mut *live {
             Ok(live) => live,
@@ -307,7 +372,7 @@ async fn connection(shared: &Shared) -> Result<Connection, String> {
         let open = Entry(Arc::clone(&live.open), live.next);
         (live.next, live.out.clone(), open, rx)
     };
-    let lost = || format!("home {}: the connection was lost", shared.ssh);
+    let lost = || format!("home {}: the connection was lost", shared.home.name());
     out.send((id, Frame::Open)).await.map_err(|_| lost())?;
     match incoming.recv().await {
         Some(Frame::Opened) => Ok(Connection {
@@ -318,10 +383,17 @@ async fn connection(shared: &Shared) -> Result<Connection, String> {
         }),
         Some(Frame::Refused(why)) => Err(format!(
             "home {}: {}",
-            shared.ssh,
+            shared.home.name(),
             crate::action_card::escape_controls(&why)
         )),
         _ => Err(lost()),
+    }
+}
+
+async fn connect(root: &Path, home: &Home) -> Result<Live, String> {
+    match home {
+        Home::At { ssh, machine_id } => start(ssh, machine_id).await,
+        Home::Moved { .. } => Err(home::elsewhere(root).unwrap_or_default()),
     }
 }
 

@@ -529,7 +529,9 @@ async fn handle_data_conn(
         peer,
         remote: remote.is_some(),
     });
-    if let Ok(DataRequest::OpenSession(opening)) = request {
+    if let Ok(DataRequest::OpenSession(mut opening)) = request {
+        // What is this machine's own is not for agents on another one.
+        opening.own &= !ctx.remote;
         let router = Arc::clone(&ctx.router);
         // From here each of the session's requests holds its own.
         drop(replying);

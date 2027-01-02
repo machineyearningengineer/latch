@@ -297,6 +297,19 @@ impl Pair {
             format!("nothing was moved:{}", lines.collect::<String>())
         };
         let plan = plan(old, new, options).map_err(|wrong| nothing(&wrong))?;
+        let from = &self.from.name;
+        if !plan.local.is_empty() {
+            let local = plan.local.join(", ");
+            println!(
+                "these run on {from}, and latch stores nothing for them. They stay there, for its own agents: {local}"
+            );
+        }
+        if !plan.taken.is_empty() {
+            let (to, taken) = (&self.to.name, plan.taken.join(", "));
+            println!(
+                "these are on both, and agents on {from} will use the ones on {to}. To use both, rename one: {taken}"
+            );
+        }
         if plan.routes.is_empty() {
             let (from, to) = (&self.from.name, &self.to.name);
             if points_to(old.home.as_ref(), &new.machine_id) {
@@ -535,7 +548,12 @@ impl Pair {
                 machine_id: record.to.id.clone(),
             },
         };
-        let Said::Retired { left } = self.from.ask(Ask::Retire { id, home }).await? else {
+        let key = Key::new().map_err(Stop::Failed)?;
+        // If it can't say now, the old home asks it when an agent there first uses it.
+        let new = self.to.look(&key).await;
+        let routes = new.map(Look::names).unwrap_or_default();
+        let retire = Ask::Retire { id, home, routes };
+        let Said::Retired { left } = self.from.ask(retire).await? else {
             return Err(self.from.confused());
         };
         if !names(left.iter()) {

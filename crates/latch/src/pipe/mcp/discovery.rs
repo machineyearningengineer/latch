@@ -85,6 +85,9 @@ impl McpRouter {
             }
         };
         routes.retain(|(r, _)| allowed.is_none_or(|a| a.contains(r)));
+        if let Some(own) = self.own_routes().await {
+            routes.retain(|(r, _)| own.contains(r));
+        }
         // One deadline for all of them, however many are slow.
         let deadline = Instant::now() + wait;
         let mut listings: Vec<_> = futures_util::stream::iter(routes.into_iter().enumerate())

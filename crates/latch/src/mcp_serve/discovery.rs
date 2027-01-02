@@ -90,17 +90,6 @@ impl Serve {
         })
     }
 
-    async fn fetch(&self) -> Result<Found, String> {
-        fetch_all_visible_tools(
-            &self.paths,
-            self.local_router.as_ref(),
-            &self.link,
-            self.allowed_set.as_ref(),
-            &self.repo_blocked,
-        )
-        .await
-    }
-
     /// Fetches and publishes the catalog. Returns whether what it lists changed. On failure the
     /// last one stays: a call checked against it is checked again where it runs.
     pub(super) async fn renew(
@@ -123,8 +112,10 @@ impl Serve {
         let fresh = Catalog::renew(old.as_deref(), tools, unavailable, layout, &self.surface);
         report(old.as_deref(), &fresh);
         let relisted = old.is_some_and(|old| old.listed != fresh.listed);
+        // A home that is down is not looked for at every search, which would hold up each one.
+        let whole = fresh.unavailable.is_empty() || self.down().is_some();
         let mut state = self.state();
-        state.loaded_at = fresh.unavailable.is_empty().then(Instant::now);
+        state.loaded_at = whole.then(Instant::now);
         state.catalog = Some(Arc::new(fresh));
         Ok(relisted)
     }
@@ -190,21 +181,26 @@ fn report(old: Option<&Catalog>, fresh: &Catalog) {
     }
 }
 
-type Found = (
+pub(super) type Found = (
     Vec<crate::pipe::mcp::NamespacedTool>,
     // Routes that did not answer. `None` from a daemon too old to say.
     Option<Vec<String>>,
 );
 
-async fn fetch_all_visible_tools(
-    paths: &StatePaths,
-    local_router: Option<&Arc<McpRouter>>,
-    link: &SessionLink,
+pub(super) async fn fetch_all_visible_tools(
+    Side {
+        paths,
+        router: local_router,
+        link,
+    }: Side<'_>,
     allowed_set: Option<&BTreeSet<String>>,
     repo_blocked: &BTreeSet<String>,
 ) -> Result<Found, String> {
     let (mut tools, unavailable) = if let Some(router) = local_router {
-        router.ensure_home().map_err(|e| e.to_string())?;
+        router
+            .ensure_home(None, link.grant())
+            .await
+            .map_err(|e| e.to_string())?;
         let (tools, unavailable) = router
             .discover(
                 "",
