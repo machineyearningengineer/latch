@@ -191,6 +191,11 @@ async fn handle_request(
         record_http_audit(&state, id, route, None, verdict, code, start, usage, 0).await;
         error_response(status, &why)
     };
+    // Before anything is said of a route here.
+    if hub_alias != active_lease.hub_alias {
+        let why = "lease is not authorized for this hub target".to_owned();
+        return refuse(Verdict::Deny, (StatusCode::FORBIDDEN, why)).await;
+    }
     let cfg = (!to_hub).then(|| UserConfig::load(&state.paths.config_file));
     let mut cfg = match cfg.transpose() {
         Ok(cfg) => cfg,
@@ -296,12 +301,6 @@ async fn handle_request(
         || active_lease.verified.expires_at_ms() <= u64::try_from(now_unix_ms()).unwrap_or(u64::MAX)
     {
         return error_response(StatusCode::FORBIDDEN, "lease expired or revoked");
-    }
-    if hub_alias != active_lease.hub_alias {
-        return error_response(
-            StatusCode::FORBIDDEN,
-            "lease is not authorized for this hub target",
-        );
     }
 
     // A Hub gets the caller's path as written, so it judges the bytes it
@@ -410,7 +409,13 @@ async fn dispatch_authorized_http<'frame>(
     };
     let joined = match join_url(route.as_str(), base_url_str, path.as_str(), raw_query) {
         Ok(url) => url,
-        Err((status, e)) => return error_response(status, &e),
+        // The URL can have changed while a person was asked.
+        Err((status, e)) => {
+            let (id, code) = (hop.lease_id().0, i64::from(status.as_u16()));
+            let (route, usage) = (route.as_str(), TokenUsage::default());
+            record_http_audit(state, id, route, None, Verdict::Deny, code, start, usage, 0).await;
+            return error_response(status, &e);
+        }
     };
     let own = OwnQuery::of(base_url_str, path.as_str(), raw_query);
     let preset = state.presets.provider(route.as_str()).cloned();

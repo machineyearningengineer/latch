@@ -7,7 +7,7 @@ use super::base_url;
 
 /// How often an address inside an address inside another is decoded.
 const DEPTH: usize = 8;
-/// The longest `[key]` after a parameter's name.
+/// The longest `[a][b]` after a parameter's name.
 const LIST: usize = 100;
 
 /// The parameters in a route's URL, for the reply to one request.
@@ -33,6 +33,11 @@ struct Char {
 impl Char {
     const fn len(self) -> usize {
         self.end - self.start
+    }
+
+    /// How often it is encoded: `?`, `%3F`, `%253F`.
+    const fn depth(self) -> usize {
+        self.len() / 2
     }
 
     /// Ends an address in a header.
@@ -94,34 +99,51 @@ impl OwnQuery {
     /// Takes each parameter out with one separator, so the rest is still a query.
     fn pass(&self, chars: &[Char]) -> Vec<Char> {
         let mut kept: Vec<Char> = Vec::with_capacity(chars.len());
-        // Whether a query began in this address, and how many plain `?` it has.
-        let (mut in_query, mut plain) = (false, 0);
+        // How many `?` this address has so far, by how often each is encoded.
+        let mut asks = [0_usize; DEPTH + 1];
+        let mut in_query = false;
         let mut at = 0;
         while let Some(&char) = chars.get(at) {
             if let Some(&before) = kept.last()
-                && matches!(before.byte, b'?' | b'&' | b'#' | b';')
-                && (before.byte != b';' || in_query)
+                && (matches!(before.byte, b'?' | b'&' | b'#')
+                    || in_query && matches!(before.byte, b';' | b'='))
             {
-                // Not inside a value of another parameter.
-                let outer = before.len() == 1 && (plain == 1 || plain > 1 && before.byte != b'?');
+                let [plain, ..] = asks;
+                let same = asks.get(before.depth()).copied().unwrap_or_default();
+                // Inside a value, where some servers leave the `?` as it is.
+                let inside = before.byte == b'=' || same > 1;
+                // Not inside one for sure.
+                let outer = before.len() == 1
+                    && match before.byte {
+                        b'=' => false,
+                        b'?' => plain == 1,
+                        _ => plain > 0,
+                    };
                 let rest = chars.get(at..).unwrap_or_default();
                 let found = self.0.iter().filter(|param| outer || !param.asked);
-                if let Some(len) = found.filter_map(|param| param.at(before, rest)).max() {
+                let found = found.filter_map(|param| param.at(before, inside, rest));
+                if let Some(len) = found.max() {
                     at += len;
+                    let after = chars.get(at + 1);
                     match chars.get(at) {
                         Some(next)
-                            if matches!(next.byte, b'&' | b';') && next.len() == before.len() =>
+                            if next.len() >= before.len()
+                                && (next.byte == b'&'
+                                    || next.byte == b';' && after.is_some_and(|c| !c.ends())) =>
                         {
                             at += 1;
                         }
+                        _ if before.byte == b'=' => {}
                         _ => {
                             kept.pop();
                             let first = kept.last().is_none_or(|c| c.ends() || c.byte == b'=');
                             if before.byte == b'?' && first {
                                 // Without it, this would be no address.
                                 kept.push(before);
-                            } else if before.byte == b'?' && before.len() == 1 {
-                                plain -= 1;
+                            } else if before.byte == b'?'
+                                && let Some(asks) = asks.get_mut(before.depth())
+                            {
+                                *asks = asks.saturating_sub(1);
                             }
                         }
                     }
@@ -129,10 +151,14 @@ impl OwnQuery {
                 }
             }
             if char.ends() {
-                (in_query, plain) = (false, 0);
+                (in_query, asks) = (false, [0; DEPTH + 1]);
             }
             in_query |= matches!(char.byte, b'?' | b'#');
-            plain += usize::from(char.byte == b'?' && char.len() == 1);
+            if char.byte == b'?'
+                && let Some(asks) = asks.get_mut(char.depth())
+            {
+                *asks += 1;
+            }
             kept.push(char);
             at += 1;
         }
@@ -159,28 +185,35 @@ impl Param {
         }
     }
 
-    /// The length of this parameter at the start of `chars`, after the separator `before`.
-    fn at(&self, before: Char, chars: &[Char]) -> Option<usize> {
-        let mut len = starts(chars, &self.name)?;
-        while chars.get(len).is_some_and(|c| c.byte == b'[') {
-            let mut list = chars.get(len..)?.iter().take(LIST);
-            len += list.position(|c| c.byte == b']')? + 1;
-        }
-        let equals = chars.get(len).is_some_and(|c| c.byte == b'=');
-        if !self.value.is_empty() && !equals || self.value.is_empty() && before.byte == b'#' {
+    /// The length of this parameter at the start of `chars`, after `before`. `inside` if that is
+    /// inside the value of another.
+    fn at(&self, before: Char, inside: bool, chars: &[Char]) -> Option<usize> {
+        if self.value.is_empty() && matches!(before.byte, b'#' | b'=') {
             return None;
         }
-        len += usize::from(equals);
+        let mut len = starts(chars, &self.name)?;
+        let lists = chars.len().min(len + LIST);
+        while chars.get(len).is_some_and(|c| c.byte == b'[') {
+            let mut list = chars.get(len..lists)?.iter();
+            len += list.position(|c| c.byte == b']')? + 1;
+        }
+        let equals = chars.get(len).filter(|c| c.byte == b'=');
+        if !self.value.is_empty() && equals.is_none() {
+            return None;
+        }
+        len += usize::from(equals.is_some());
         len += starts(chars.get(len..)?, &self.value)?;
-        let ended = match chars.get(len) {
-            None => true,
-            // Encoded, it is part of the value.
-            Some(next) if matches!(next.byte, b'&' | b';' | b'#') => next.len() <= before.len(),
-            // A list of addresses, not of values.
-            Some(next) if next.byte == b',' => chars.get(len + 1).is_none_or(|c| c.ends()),
-            Some(next) => next.ends() || b"/?')]}|\\`".contains(&next.byte),
+        let Some(next) = chars.get(len) else {
+            return Some(len);
         };
-        ended.then_some(len)
+        // Encoded more often than what is around it, a character is part of the value.
+        let depth = (before.depth() + usize::from(inside)).max(equals.map_or(0, |c| c.depth()));
+        let ends = match next.byte {
+            // A list of addresses, not of values.
+            b',' => chars.get(len + 1).is_none_or(|c| c.ends()),
+            byte => next.ends() || b"&;#/?')]}|\\`".contains(&byte),
+        };
+        (ends && next.depth() <= depth).then_some(len)
     }
 }
 
@@ -277,9 +310,22 @@ mod tests {
                 "/in?to=%2Fin%3Fto%3D%252Fapi%253Fkey%253DS%25252Fx%252By%26c%3D2",
                 "/in?to=%2Fin%3Fto%3D%252Fapi%26c%3D2",
             ),
+            // Inside one where not all is encoded.
+            ("/in?to=/b?key%3DS%252Fx%2By%26a%3D1", "/in?to=/b?a%3D1"),
+            ("/in?to=%2Fb?key=S%2Fx+y%26a=1", "/in?to=%2Fb?a=1"),
+            (
+                "/in?to=%2Fb?a=1%26key=S%2Fx+y%23top",
+                "/in?to=%2Fb?a=1%23top",
+            ),
+            ("/in?to=/b?on%26a%3D1&c=2", "/in?to=/b?a%3D1&c=2"),
+            ("/in?to=/b?on&c=2", "/in?to=/b?c=2"),
+            ("/in?args=key=S/x+y&page=2", "/in?args=page=2"),
+            ("/in?args=key%3DS%252Fx%2By%26a%3D1&c", "/in?args=a%3D1&c"),
+            ("/in?args=a%3D1%26key%3DS%252Fx%2By&c", "/in?args=a%3D1&c"),
             // Refresh and Link.
             ("5; url=/b?on&a=1", "5; url=/b?a=1"),
             ("0;url='/b?on'", "0;url='/b'"),
+            ("report-uri /b?on; img-src *", "report-uri /b; img-src *"),
             (
                 "</b?on&page=2>; rel=\"next\", </b?page=1&on>; rel=\"prev\"",
                 "</b?page=2>; rel=\"next\", </b?page=1>; rel=\"prev\"",
@@ -304,8 +350,13 @@ mod tests {
             "/b?key=S&on=1&only&page=2",
             "/b?key=S/x+y1&a=on",
             "/b?key=S/x+y%26c",
-            "/b?a=key=S/x+y",
+            "/b?a=on&b=on",
             "/on?a#on",
+            // Values that only begin with the route's.
+            "/b?key=S/x+y%20z&a=1",
+            "/b?key=S/x+y%2Fz",
+            "/b?key=S/x+y%22",
+            "/in?to=%2Fb%3Fkey%3DS%252Fx%2By%2520z",
             "100%",
             "%",
             "/b?a=%zz&b=%2",
@@ -339,8 +390,18 @@ mod tests {
     #[test]
     fn a_long_header_takes_no_time() {
         let began = std::time::Instant::now();
-        for part in ["?on", "%25", "&key=S/x+", "&on[", "?on=1&"] {
-            told(BASE, None, &part.repeat(60_000));
+        for part in [
+            "?on",
+            "%25",
+            "&key=S/x+",
+            "&on[",
+            "&on[]",
+            "[&on[]",
+            "?on=1&",
+        ] {
+            told(BASE, None, &format!("/b?on{}x", part.repeat(60_000)));
+            let encoded = format!("/b?on{}x", part.repeat(60_000).replace('[', "%5B"));
+            told(BASE, Some(&encoded), &encoded);
         }
         assert!(began.elapsed() < std::time::Duration::from_secs(20));
     }

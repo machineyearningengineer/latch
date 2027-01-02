@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use http::{Method, Response};
 use latch::pipe::build_http_policy;
-use latch::pipe::http_proxy::MintLeaseRequest;
+use latch::pipe::http_proxy::{MintLeaseRequest, MintedLease};
 use latch_kernel::RouteKey;
 use serde_json::json;
 
@@ -108,16 +108,14 @@ async fn an_error_does_not_show_the_routes_query() {
     }
 }
 
-/// Both proxies, where a person approves each `DELETE`.
-async fn both_with_gates(path: &str) -> [(Server, Proxy); 2] {
-    let (a, b) = (Server::start().await, Server::start().await);
-    let mut laptop = Laptop::start(&a, path, json!({}), &[]).await;
+/// A lease for the route on `hub`, under which a person approves each `DELETE`.
+fn lease_with_gates(laptop: &Laptop, hub: Option<&str>) -> MintedLease {
     let route = RouteKey::parse("mcp").unwrap();
     let (one, gates) = (std::slice::from_ref(&route), ["DELETE /".to_owned()]);
     let policy = build_http_policy(one, &gates, &[], &BTreeSet::new(), None, true).unwrap();
     let lease = MintLeaseRequest {
         routes: vec![route],
-        hub_alias: None,
+        hub_alias: hub.map(str::to_owned),
         ephemeral_hub_session: None,
         policy,
         budget_micros: None,
@@ -128,7 +126,14 @@ async fn both_with_gates(path: &str) -> [(Server, Proxy); 2] {
         tool_routes: BTreeSet::new(),
         gate_wait_timeout: Some(std::time::Duration::from_secs(2)),
     };
-    laptop.lease = laptop.state.mint_lease(lease).unwrap();
+    laptop.state.mint_lease(lease).unwrap()
+}
+
+/// Both proxies, where a person approves each `DELETE`.
+async fn both_with_gates(path: &str) -> [(Server, Proxy); 2] {
+    let (a, b) = (Server::start().await, Server::start().await);
+    let mut laptop = Laptop::start(&a, path, json!({}), &[]).await;
+    laptop.lease = lease_with_gates(&laptop, None);
     let route = json!({"key": "mcp", "kind": "http", "url": format!("http://{}{path}", b.addr),
         "allow_unpriced": true, "allow_loopback": true, "gate_methods": ["DELETE"]});
     let hub = Paired::start(&toml_route(&route)).await;
@@ -184,6 +189,24 @@ async fn a_repeated_parameter_is_refused_before_any_approval_and_is_in_the_audit
     assert!(server.all().is_empty());
 }
 
+/// A lease for a Hub's route says nothing of this laptop's route by that name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lease_for_a_hub_does_not_learn_what_the_laptops_url_sets() {
+    let server = Server::start().await;
+    let mut laptop = Laptop::start(&server, "/api?login=1", json!({}), &[]).await;
+    laptop.lease = lease_with_gates(&laptop, Some("team"));
+    for method in [Method::GET, Method::DELETE] {
+        for query in ["a=2", "login=2"] {
+            let asked = format!("/x?{query}");
+            let (status, answer) = laptop.send(method.clone(), &asked, &[], "").await;
+            assert_eq!(status, 403, "{answer}");
+            assert!(answer.contains("not authorized for this hub"), "{answer}");
+        }
+    }
+    assert_eq!(gates_opened(&laptop.state.paths.db_file), 0);
+    assert!(server.all().is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reply_names_addresses_without_the_routes_query() {
     let page = |base: &str| {
@@ -223,6 +246,8 @@ async fn a_reply_names_addresses_without_the_routes_query() {
             // The page names the address too.
             assert_eq!(answer.body(), "");
             assert!(told("content-type").is_empty());
+            let length = told("content-length");
+            assert!(length.iter().all(|l| l == "0"), "{length:?}");
         }
     }
 }
