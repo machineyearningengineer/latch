@@ -55,6 +55,8 @@ allow = ["test", "staging"]  # or match = ["feature/*"]
 
 A request that breaks a rule gets a 403 naming the rule. It is refused before any approval, so nobody can approve it. A request the rule covers must send the parameter exactly once, unless the rule has `optional = true`.
 
+A route's URL can have a query of its own. The Hub refuses a request that sets one of those parameters again. Only the Hub knows the URL, so a laptop whose own settings need an approval may ask for it first, and the Hub then still refuses.
+
 In `match`, `**` stands for any text, and `*` for any text without spaces or `/ \ ? # @ : %`. A value with a `..` path segment never matches.
 
 With `tool` in place of `path` and `methods`, a rule covers an argument of that MCP tool, as on a laptop. Apart from that, rules read the query only, not request bodies. A Hub older than this feature ignores them with at most a warning: set `min_version` if you rely on one.

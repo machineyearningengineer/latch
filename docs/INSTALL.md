@@ -176,6 +176,42 @@ or more, start the newer daemon once first. Version 0.2.1 and earlier delete
 every stored MCP task older than 24 hours, including one a crash cut off
 before its unknown outcome reached the audit log.
 
+### Going back to an older version
+
+Releases from 0.2.1 to 0.6.0 use the same database form, so your saved logins,
+API keys and routes stay as they are, also those stored by the newer version.
+Don't put an old copy of `state.db` or `~/.latch` back: it can hold a login that
+was renewed since, and such a login no longer works.
+
+With the installer, turn off automatic updates if you use them, move the newer
+program aside and install the version you want:
+
+```sh
+python3 scripts/auto-update.py disable   # only if you turned them on
+mv ~/.local/bin/latch ~/.local/bin/latch.newer
+curl -fsSL https://raw.githubusercontent.com/machineyearningengineer/latch/main/scripts/install.sh | LATCH_VERSION=v0.5.0 sh
+latch up --restart
+latch doctor
+```
+
+The restart can interrupt running calls, so check `latch top` first. Reconnect
+agents that are still open. The install is now pinned to that version. To go
+forward again, run the installer without `LATCH_VERSION`, then
+`latch up --restart`, and turn automatic updates on again. With Cargo, use
+`cargo install latch-cli --version 0.5.0 --force`; with npm, install
+`@machineyearningengineer/latch@0.5.0`.
+
+An older version ignores what it doesn't know, so check these first:
+
+- **Before 0.6.0,** a machine that uses another one as home no longer gets its own
+  servers next to home's, only those of home. Nobody is told on the phone that a
+  login ended. Routes made with `latch add <service>` stay and work.
+- **Before 0.5.0,** there is no `latch home`. If another machine holds your logins,
+  run `latch home move here` first. Rules on tools also no longer hold for programs
+  that send their own tool calls.
+- **On a Hub, before 0.5.0,** first change `hub.toml` as
+  [HUB.md](HUB.md#tool-rules) says.
+
 ### Automatic updates on macOS and Linux
 
 Choose one channel per user. The scheduler uses launchd on macOS or the
