@@ -5,7 +5,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -128,6 +128,8 @@ pub struct Mail {
     pub taken: Arc<AtomicUsize>,
     /// How many more times it lists its tools.
     pub lists: Arc<AtomicUsize>,
+    /// Whether its token endpoint answers 503.
+    pub down: Arc<AtomicBool>,
     /// Every refresh token used, and whether it was the newest.
     pub refreshed: Arc<Mutex<Vec<(String, bool)>>>,
 }
@@ -140,13 +142,15 @@ impl Mail {
             newest: Arc::new(AtomicUsize::new(1)),
             taken: Arc::new(AtomicUsize::new(1)),
             lists: Arc::new(AtomicUsize::new(usize::MAX)),
+            down: Arc::default(),
             refreshed: Arc::default(),
         };
         let (newest, lists) = (Arc::clone(&mail.newest), Arc::clone(&mail.lists));
         let (refreshed, taken) = (Arc::clone(&mail.refreshed), Arc::clone(&mail.taken));
+        let down = Arc::clone(&mail.down);
         std::thread::spawn(move || {
             for stream in listener.incoming().map_while(Result::ok) {
-                let _ = serve_mail(stream, &newest, &taken, &lists, &refreshed);
+                let _ = serve_mail(stream, &newest, &taken, &lists, &down, &refreshed);
             }
         });
         mail
@@ -158,6 +162,7 @@ fn serve_mail(
     newest: &AtomicUsize,
     taken: &AtomicUsize,
     lists: &AtomicUsize,
+    down: &AtomicBool,
     refreshed: &Mutex<Vec<(String, bool)>>,
 ) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream);
@@ -177,7 +182,9 @@ fn serve_mail(
     }
     let mut body = vec![0; length];
     reader.read_exact(&mut body)?;
-    let (status, answer) = if head.contains("/token") {
+    let (status, answer) = if head.contains("/token") && down.load(Ordering::SeqCst) {
+        (503, json!({}))
+    } else if head.contains("/token") {
         let sent = url::form_urlencoded::parse(&body)
             .find(|(k, _)| k == "refresh_token")
             .map(|(_, v)| v.into_owned())
@@ -313,12 +320,17 @@ impl Net {
 
     /// Signs in to `mail` on `name`. The refresh token tells this login from another.
     pub fn sign_in(&self, name: &str, refresh: &str) {
+        self.sign_in_for(name, refresh, 3_600_000);
+    }
+
+    /// As [`Self::sign_in`], with an access token that lasts `ms`. An empty `refresh` is none.
+    pub fn sign_in_for(&self, name: &str, refresh: &str, ms: i64) {
         let (paths, key) = (self.paths(name), self.key(name));
         let n = self.mail.taken.load(Ordering::SeqCst);
         let tokens = OAuthTokenSet {
             access_token: format!("at-hush-{n}"),
             refresh_token: Some(refresh.to_owned()),
-            expires_at_ms: Some(now_unix_ms() + 3_600_000),
+            expires_at_ms: Some(now_unix_ms() + ms),
             token_type: "Bearer".into(),
             scope: None,
             client_id: "client".into(),
@@ -488,6 +500,45 @@ impl Net {
         let secret = self.key(name).unseal(&account.id, &row.ciphertext).unwrap();
         let secret: Value = serde_json::from_slice(secret.as_slice()).unwrap();
         Some(secret["value"].as_str().unwrap().to_owned())
+    }
+
+    /// Opens home's inbox and puts TLS in front of it, as Tailscale Serve does. Returns its
+    /// address and certificate.
+    pub async fn inbox_over_tls(&self) -> (String, String) {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let inner = free.local_addr().unwrap();
+        drop(free);
+        let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("https://localhost:{}", front.local_addr().unwrap().port());
+        std::fs::write(
+            self.root.join("home/s/inbox.json"),
+            json!({"origin": origin, "port": inner.port(), "push_loopback": true}).to_string(),
+        )
+        .unwrap();
+        self.ok("home", &["up", "--reload"]);
+
+        let cert = rcgen::generate_simple_self_signed(["localhost".to_owned()]).unwrap();
+        let pem = cert.cert.pem();
+        let key =
+            rustls::pki_types::PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let mut config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.cert.der().clone()], key)
+            .unwrap();
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        let tls = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = front.accept().await {
+                let tls = tls.clone();
+                tokio::spawn(async move {
+                    let mut stream = tls.accept(stream).await.unwrap();
+                    let mut to = tokio::net::TcpStream::connect(inner).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut to).await;
+                });
+            }
+        });
+        (origin, pem)
     }
 
     /// The names of all credentials stored on the machine, held ones too.

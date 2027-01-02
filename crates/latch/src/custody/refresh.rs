@@ -240,8 +240,10 @@ async fn refresh_locked(
             why: Some(NotRenewed::NoRefreshToken),
         }),
     };
-    let (refreshed, _sent) =
-        renewed.inspect_err(|e| renewal::note(&db_path, account_id, &current, &route_key, e))?;
+    let (refreshed, _sent) = renewed.inspect_err(|e| {
+        let over = is_expiring(&current_tokens, now_unix_ms());
+        renewal::note(&db_path, account_id, (&current, over), &route_key, e);
+    })?;
     let access_bytes = refreshed.access_token.as_bytes().to_vec();
 
     let serialized = Zeroizing::new(

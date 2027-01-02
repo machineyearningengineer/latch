@@ -270,6 +270,10 @@ function waiting(item, now) {
   return card
 }
 
+// A login that ended: what happened, and the command that signs in again. Nothing to approve.
+const endedLogin = (l) => node('article', { className: 'item', id: `item-${l.id}` },
+  node('h3', { textContent: l.text }), node('pre', { textContent: l.command }))
+
 function standingGrant(g) {
   const revoke = node('button', { className: 'deny', textContent: 'Revoke' })
   revoke.onclick = () => act(revoke, async () => {
@@ -395,7 +399,7 @@ async function refreshOnce() {
   const now = data.now_ms
   viewer = data.viewer
   const items = [...data.items, ...data.browser].sort((a, b) => a.expires_at_ms - b.expires_at_ms)
-  list('items', items.map((i) => waiting(i, now)), 'Nothing is waiting.')
+  list('items', [...(data.logins || []).map(endedLogin), ...items.map((i) => waiting(i, now))], 'Nothing is waiting.')
   list('grants', data.grants.map(standingGrant), 'No standing grants.')
   list('devices', data.devices.map(pairedDevice), 'No paired devices.')
   const wanted = !scrolled && location.hash.startsWith('#item=') && el(`item-${location.hash.slice(6)}`)

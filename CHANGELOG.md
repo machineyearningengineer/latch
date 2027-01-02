@@ -22,6 +22,9 @@ All notable changes to `latch` are documented here. This project follows [Keep a
 - An MCP session belongs to the URL it was opened at. A route that gets another URL opens a new one.
 - An error about `config.toml` says where in the file it is, without repeating the line.
 
+### Added
+- When a saved login ends and only a new sign-in helps, the paired phone says so once: which route, on which machine, why, and the command to run. Before, only the agent, the log and `latch doctor` said it. It goes away once you sign in again, or the login is renewed, revoked or moved. If no daemon ran when the login ended, the phone hears of it when one starts. A login without a refresh token is told only once its access token's time is up: a server that turns down one call says too little. A Hub tells its owner the same of the logins it shares, not of a member's own.
+
 ## [0.5.0] - 2027-01-01
 
 ### Upgrading from 0.4.0

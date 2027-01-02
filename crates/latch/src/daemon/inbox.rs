@@ -15,14 +15,17 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
+use latch_kernel::brand::APP_NAME;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, watch};
 
+use crate::config::{RouteConfig, RouteKind, UserConfig};
 use crate::gate::GateBroker;
 use crate::hub::inbox::{self, Host, InboxCtl, Runtime};
 use crate::pipe::http_proxy::stalled::{StreamExecutor, until_stalled};
 use crate::pipe::http_proxy::{HttpProxyState, ProxyBody};
+use crate::store::home;
 
 const FILE: &str = "inbox.json";
 /// The code of an error about the inbox alone. A reload that gives it has loaded the routes.
@@ -91,6 +94,7 @@ impl Settings {
 pub(crate) struct Inbox {
     root: PathBuf,
     db: PathBuf,
+    config: PathBuf,
     gates: GateBroker,
     owner_id: [u8; 16],
     public_key: [u8; 32],
@@ -111,6 +115,7 @@ impl Inbox {
         Arc::new(Self {
             root: http.paths.root.clone(),
             db: http.paths.db_file.clone(),
+            config: http.paths.config_file.clone(),
             gates: http.gates.clone(),
             owner_id: http.owner_id,
             public_key,
@@ -270,6 +275,18 @@ impl Host for Inbox {
     }
     fn stopping(&self) -> watch::Receiver<bool> {
         self.stop.clone()
+    }
+    fn sign_in(&self, route: &str) -> Option<(String, String)> {
+        // With home elsewhere, agents use the login there.
+        if home::where_else(&self.root).is_some() {
+            return None;
+        }
+        // A file that can't be read says nothing against the login.
+        let used = UserConfig::load(&self.config).map_or(true, |config| {
+            let route = config.routes.get(route);
+            route.and_then(RouteConfig::parsed_kind) == Some(RouteKind::Oauth2)
+        });
+        used.then(|| (home::this_machine(), format!("{APP_NAME} login {route}")))
     }
     fn command(&self) -> &'static str {
         "latch inbox"

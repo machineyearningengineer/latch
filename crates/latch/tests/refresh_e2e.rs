@@ -481,6 +481,8 @@ async fn a_login_without_a_refresh_token_is_told_apart() {
         let p = provider(rules).await;
         let m = machine(&p, "/mcp");
         m.login(&p, None, None).await.unwrap();
+        // Before that, `latch doctor` says less: the server may have turned down one call only.
+        store(&m, |tokens| tokens.expires_at_ms = Some(0));
         for text in failed(&m, true).await {
             assert!(
                 text.contains("the provider gave no refresh token"),
